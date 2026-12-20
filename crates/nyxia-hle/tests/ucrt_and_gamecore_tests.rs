@@ -1,3 +1,4 @@
+use nyxia_hle::{nyxia_guest_fn, nyxia_guest_fn_ptr};
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
@@ -517,13 +518,13 @@ fn ucrt_math_string_convert_qsort_and_time_thunks_execute_cleanly() {
     };
 
     // Math
-    let erff_fn: unsafe extern "win64" fn(f32) -> f32 =
+    let erff_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(f32) -> f32) =
         unsafe { std::mem::transmute(resolve("ucrtbase", "erff")) };
-    let lroundf_fn: unsafe extern "win64" fn(f32) -> i32 =
+    let lroundf_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(f32) -> i32) =
         unsafe { std::mem::transmute(resolve("ucrtbase", "lroundf")) };
-    let modff_fn: unsafe extern "win64" fn(f32, *mut f32) -> f32 =
+    let modff_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(f32, *mut f32) -> f32) =
         unsafe { std::mem::transmute(resolve("ucrtbase", "modff")) };
-    let fdtest_fn: unsafe extern "win64" fn(*const f32) -> i16 =
+    let fdtest_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const f32) -> i16) =
         unsafe { std::mem::transmute(resolve("ucrtbase", "_fdtest")) };
     unsafe {
         assert!((erff_fn(1.0) - 0.842_700_8).abs() < 1e-5);
@@ -537,12 +538,15 @@ fn ucrt_math_string_convert_qsort_and_time_thunks_execute_cleanly() {
     }
 
     // String & convert
-    let strcpy_s_fn: unsafe extern "win64" fn(*mut u8, usize, *const u8) -> i32 =
-        unsafe { std::mem::transmute(resolve("ucrtbase", "strcpy_s")) };
-    let strtok_s_fn: unsafe extern "win64" fn(*mut u8, *const u8, *mut *mut u8) -> *mut u8 =
-        unsafe { std::mem::transmute(resolve("ucrtbase", "strtok_s")) };
-    let strtoll_fn: unsafe extern "win64" fn(*const u8, *mut *mut u8, i32) -> i64 =
-        unsafe { std::mem::transmute(resolve("ucrtbase", "strtoll")) };
+    let strcpy_s_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut u8, usize, *const u8) -> i32
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "strcpy_s")) };
+    let strtok_s_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut u8, *const u8, *mut *mut u8) -> *mut u8
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "strtok_s")) };
+    let strtoll_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const u8, *mut *mut u8, i32) -> i64
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "strtoll")) };
     unsafe {
         let mut buf = [0u8; 32];
         assert_eq!(
@@ -561,24 +565,30 @@ fn ucrt_math_string_convert_qsort_and_time_thunks_execute_cleanly() {
     }
 
     // qsort & bsearch
+    nyxia_guest_fn! {
     unsafe extern "win64" fn cmp_i32(a: *const u8, b: *const u8) -> i32 {
-        let va = unsafe { *(a as *const i32) };
-        let vb = unsafe { *(b as *const i32) };
-        va.cmp(&vb) as i32
+            let va = unsafe { *(a as *const i32) };
+            let vb = unsafe { *(b as *const i32) };
+            va.cmp(&vb) as i32
+        }
     }
-    let qsort_fn: unsafe extern "win64" fn(
-        *mut u8,
-        usize,
-        usize,
-        unsafe extern "win64" fn(*const u8, *const u8) -> i32,
+    let qsort_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut u8,
+            usize,
+            usize,
+            nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u8, *const u8) -> i32),
+        )
     ) = unsafe { std::mem::transmute(resolve("ucrtbase", "qsort")) };
-    let bsearch_fn: unsafe extern "win64" fn(
-        *const u8,
-        *const u8,
-        usize,
-        usize,
-        unsafe extern "win64" fn(*const u8, *const u8) -> i32,
-    ) -> *const u8 = unsafe { std::mem::transmute(resolve("ucrtbase", "bsearch")) };
+    let bsearch_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *const u8,
+            *const u8,
+            usize,
+            usize,
+            nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u8, *const u8) -> i32),
+        ) -> *const u8
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "bsearch")) };
     let mut nums = [42i32, -5, 17, 0, 99, 3];
     unsafe {
         qsort_fn(
@@ -601,10 +611,11 @@ fn ucrt_math_string_convert_qsort_and_time_thunks_execute_cleanly() {
     }
 
     // Time
-    let gmtime_s: unsafe extern "win64" fn(*mut CrtTm, *const i64) -> i32 =
+    let gmtime_s: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut CrtTm, *const i64) -> i32) =
         unsafe { std::mem::transmute(resolve("ucrtbase", "_gmtime64_s")) };
-    let strftime_fn: unsafe extern "win64" fn(*mut u8, usize, *const u8, *const CrtTm) -> usize =
-        unsafe { std::mem::transmute(resolve("ucrtbase", "strftime")) };
+    let strftime_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut u8, usize, *const u8, *const CrtTm) -> usize
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "strftime")) };
     unsafe {
         let ts = 1_700_000_000i64; // 2023-11-14 22:13:20 UTC
         let mut tm = CrtTm::default();
@@ -660,26 +671,24 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
     };
 
     // stdio fopen / fread / fseek / ftell / fclose + _wstat64 + vsprintf
-    let fopen_fn: unsafe extern "win64" fn(*const u8, *const u8) -> *mut c_void =
-        unsafe { std::mem::transmute(resolve("ucrtbase", "fopen")) };
-    let fread_fn: unsafe extern "win64" fn(*mut u8, usize, usize, *mut c_void) -> usize =
-        unsafe { std::mem::transmute(resolve("ucrtbase", "fread")) };
-    let fseek_fn: unsafe extern "win64" fn(*mut c_void, i32, i32) -> i32 =
+    let fopen_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const u8, *const u8) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "fopen")) };
+    let fread_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut u8, usize, usize, *mut c_void) -> usize
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "fread")) };
+    let fseek_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, i32, i32) -> i32) =
         unsafe { std::mem::transmute(resolve("ucrtbase", "fseek")) };
-    let ftell_fn: unsafe extern "win64" fn(*mut c_void) -> i32 =
+    let ftell_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> i32) =
         unsafe { std::mem::transmute(resolve("ucrtbase", "ftell")) };
-    let fclose_fn: unsafe extern "win64" fn(*mut c_void) -> i32 =
+    let fclose_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> i32) =
         unsafe { std::mem::transmute(resolve("ucrtbase", "fclose")) };
-    let wstat64_fn: unsafe extern "win64" fn(*const u16, *mut CrtStat64) -> i32 =
-        unsafe { std::mem::transmute(resolve("ucrtbase", "_wstat64")) };
-    let vsprintf_fn: unsafe extern "win64" fn(
-        u64,
-        *mut u8,
-        usize,
-        *const u8,
-        usize,
-        *const usize,
-    ) -> i32 = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsprintf")) };
+    let wstat64_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const u16, *mut CrtStat64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "_wstat64")) };
+    let vsprintf_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u64, *mut u8, usize, *const u8, usize, *const usize) -> i32
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsprintf")) };
 
     unsafe {
         let f = fopen_fn(b"hello.txt\0".as_ptr(), b"rb\0".as_ptr());
@@ -732,14 +741,9 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         assert_eq!(rendered, "1.23e+03 0.005 -0042 0xab ");
 
         // Verify %i base detection in vsscanf
-        let vsscanf_fn: unsafe extern "win64" fn(
-            u64,
-            *const u8,
-            usize,
-            *const u8,
-            usize,
-            *const usize,
-        ) -> i32 = std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsscanf"));
+        let vsscanf_fn: nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(u64, *const u8, usize, *const u8, usize, *const usize) -> i32
+        ) = std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsscanf"));
         let mut out_hex = 0i32;
         let mut out_oct = 0i32;
         let scan_args = [(&raw mut out_hex) as usize, (&raw mut out_oct) as usize];
@@ -757,9 +761,10 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
     }
 
     // VirtualQueryEx & GetLogicalProcessorInformation
-    let vqe_fn: unsafe extern "win64" fn(usize, usize, *mut usize, usize) -> usize =
-        unsafe { std::mem::transmute(resolve("kernelbase", "VirtualQueryEx")) };
-    let glpi_fn: unsafe extern "win64" fn(*mut u8, *mut u32) -> i32 =
+    let vqe_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(usize, usize, *mut usize, usize) -> usize
+    ) = unsafe { std::mem::transmute(resolve("kernelbase", "VirtualQueryEx")) };
+    let glpi_fn: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut u8, *mut u32) -> i32) =
         unsafe { std::mem::transmute(resolve("kernelbase", "GetLogicalProcessorInformation")) };
     unsafe {
         let mut mbi = [0usize; 6];
@@ -775,27 +780,26 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
 
     // gameinput.dll Ordinal(#1) -> IGameInput -> GetCurrentReading -> GetGamepadState
     let gi_create_addr = reg.resolve("gameinput", &ImportSymbol::Ordinal(1)).unwrap();
-    let gi_create: unsafe extern "win64" fn(*mut *mut c_void) -> i32 =
+    let gi_create: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut *mut c_void) -> i32) =
         unsafe { std::mem::transmute(gi_create_addr) };
     unsafe {
         let mut gi_ptr: *mut c_void = std::ptr::null_mut();
         assert_eq!(gi_create(&mut gi_ptr), 0);
         assert!(!gi_ptr.is_null());
         let vtbl = *(gi_ptr as *const *const usize);
-        let get_reading: unsafe extern "win64" fn(
-            *mut c_void,
-            u32,
-            *mut c_void,
-            *mut *mut c_void,
-        ) -> i32 = std::mem::transmute(*vtbl.add(4));
-        let release_gi: unsafe extern "win64" fn(*mut c_void) -> u32 =
+        let get_reading: nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(*mut c_void, u32, *mut c_void, *mut *mut c_void) -> i32
+        ) = std::mem::transmute(*vtbl.add(4));
+        let release_gi: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32) =
             std::mem::transmute(*vtbl.add(2));
 
-        let unregister_cb: unsafe extern "win64" fn(*mut c_void, u64, u64) -> bool =
-            std::mem::transmute(*vtbl.add(13));
-        let create_disp: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32 =
-            std::mem::transmute(*vtbl.add(14));
-        let set_focus: unsafe extern "win64" fn(*mut c_void, u32) =
+        let unregister_cb: nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(*mut c_void, u64, u64) -> bool
+        ) = std::mem::transmute(*vtbl.add(13));
+        let create_disp: nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32
+        ) = std::mem::transmute(*vtbl.add(14));
+        let set_focus: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32)) =
             std::mem::transmute(*vtbl.add(21));
         assert!(!unregister_cb(gi_ptr, 999, 0));
         let mut disp_ptr: *mut c_void = std::ptr::null_mut();
@@ -809,13 +813,14 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         );
         assert!(!reading_ptr.is_null());
         let r_vtbl = *(reading_ptr as *const *const usize);
-        let get_gp: unsafe extern "win64" fn(*mut c_void, *mut GameInputGamepadState) -> bool =
-            std::mem::transmute(*r_vtbl.add(22));
-        let get_wheel: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool =
+        let get_gp: nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(*mut c_void, *mut GameInputGamepadState) -> bool
+        ) = std::mem::transmute(*r_vtbl.add(22));
+        let get_wheel: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool) =
             std::mem::transmute(*r_vtbl.add(23));
-        let get_ui: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool =
+        let get_ui: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool) =
             std::mem::transmute(*r_vtbl.add(24));
-        let release_r: unsafe extern "win64" fn(*mut c_void) -> u32 =
+        let release_r: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32) =
             std::mem::transmute(*r_vtbl.add(2));
         let mut gp = GameInputGamepadState::default();
         assert!(get_gp(reading_ptr, &mut gp));
@@ -828,30 +833,33 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
     }
 
     // xcrdapi!DStorageGetFactory
-    let ds_factory_fn: unsafe extern "win64" fn(*const u8, *mut *mut c_void) -> i32 =
-        unsafe { std::mem::transmute(resolve("xcrdapi", "DStorageGetFactory")) };
+    let ds_factory_fn: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const u8, *mut *mut c_void) -> i32
+    ) = unsafe { std::mem::transmute(resolve("xcrdapi", "DStorageGetFactory")) };
     unsafe {
         let mut factory: *mut c_void = std::ptr::null_mut();
         assert_eq!(ds_factory_fn(std::ptr::null(), &mut factory), 0);
         assert!(!factory.is_null());
         let vtbl = *(factory as *const *const usize);
-        let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+        let release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32) =
             std::mem::transmute(*vtbl.add(2));
         assert_eq!(release(factory), 0);
     }
 
     // xmem
-    let xmem_alloc: unsafe extern "win64" fn(usize, u64) -> *mut c_void =
+    let xmem_alloc: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, u64) -> *mut c_void) =
         unsafe { std::mem::transmute(resolve("xmem", "XMemAlloc")) };
-    let xmem_free: unsafe extern "win64" fn(*mut c_void, u64) =
+    let xmem_free: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u64)) =
         unsafe { std::mem::transmute(resolve("xmem", "XMemFree")) };
-    let xmem_alloc_phys: unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32 =
-        unsafe { std::mem::transmute(resolve("xmem", "XMemAllocatePhysicalPages")) };
-    let xmem_free_phys: unsafe extern "win64" fn(usize, *const u64) -> i32 =
+    let xmem_alloc_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("xmem", "XMemAllocatePhysicalPages")) };
+    let xmem_free_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *const u64) -> i32) =
         unsafe { std::mem::transmute(resolve("xmem", "XMemFreePhysicalPages")) };
-    let xmem_stats: unsafe extern "win64" fn(u32, *mut XMemWorkingSetStatistics) -> i32 =
-        unsafe { std::mem::transmute(resolve("xmem", "XMemGetWorkingSetStatistics")) };
-    let xmem_tools: unsafe extern "win64" fn() -> i32 =
+    let xmem_stats: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut XMemWorkingSetStatistics) -> i32
+    ) = unsafe { std::mem::transmute(resolve("xmem", "XMemGetWorkingSetStatistics")) };
+    let xmem_tools: nyxia_guest_fn_ptr!(unsafe extern "win64" fn() -> i32) =
         unsafe { std::mem::transmute(resolve("xmem", "XMemIsToolsMemAvailable")) };
     unsafe {
         let p = xmem_alloc(1024, 0);
@@ -871,11 +879,13 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
     }
 
     // d3d12_xs & xg_xs
-    let ser_rs: unsafe extern "win64" fn(*const c_void, *mut *mut c_void, *mut *mut c_void) -> i32 =
-        unsafe { std::mem::transmute(resolve("d3d12_xs", "D3D12SerializeVersionedRootSignature")) };
-    let xg_create: unsafe extern "win64" fn(*const XGResourceDesc, *mut *mut c_void) -> i32 =
-        unsafe { std::mem::transmute(resolve("xg_xs", "XGCreateTextureComputer")) };
-    let xg_swizzle: unsafe extern "win64" fn(u32, u32, u32, u32) -> u32 =
+    let ser_rs: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const c_void, *mut *mut c_void, *mut *mut c_void) -> i32
+    ) = unsafe { std::mem::transmute(resolve("d3d12_xs", "D3D12SerializeVersionedRootSignature")) };
+    let xg_create: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const XGResourceDesc, *mut *mut c_void) -> i32
+    ) = unsafe { std::mem::transmute(resolve("xg_xs", "XGCreateTextureComputer")) };
+    let xg_swizzle: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u32, u32, u32, u32) -> u32) =
         unsafe { std::mem::transmute(resolve("xg_xs", "XGSuggestSwizzleMode")) };
     unsafe {
         let dummy_desc = 1usize;
@@ -890,9 +900,9 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         );
         assert!(!blob.is_null());
         let b_vtbl = *(blob as *const *const usize);
-        let get_size: unsafe extern "win64" fn(*mut c_void) -> usize =
+        let get_size: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> usize) =
             std::mem::transmute(*b_vtbl.add(4));
-        let release_b: unsafe extern "win64" fn(*mut c_void) -> u32 =
+        let release_b: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32) =
             std::mem::transmute(*b_vtbl.add(2));
         assert_eq!(get_size(blob), 32);
         assert_eq!(release_b(blob), 0);
@@ -914,11 +924,12 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         let mut comp: *mut c_void = std::ptr::null_mut();
         assert_eq!(xg_create(&desc, &mut comp), 0);
         let c_vtbl = *(comp as *const *const usize);
-        let get_layout: unsafe extern "win64" fn(*mut c_void, *mut XGResourceLayout) -> i32 =
-            std::mem::transmute(*c_vtbl.add(3));
-        let get_res_size: unsafe extern "win64" fn(*mut c_void) -> u64 =
+        let get_layout: nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(*mut c_void, *mut XGResourceLayout) -> i32
+        ) = std::mem::transmute(*c_vtbl.add(3));
+        let get_res_size: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64) =
             std::mem::transmute(*c_vtbl.add(4));
-        let release_c: unsafe extern "win64" fn(*mut c_void) -> u32 =
+        let release_c: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32) =
             std::mem::transmute(*c_vtbl.add(2));
         let mut layout = XGResourceLayout::default();
         assert_ne!(get_layout(comp, &mut layout), 0); // E_NOTIMPL
@@ -953,30 +964,25 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         let mut comp_bc1_t: *mut c_void = std::ptr::null_mut();
         assert_eq!(xg_create(&desc_bc1_tiled, &mut comp_bc1_t), 0);
         let ct_vtbl = *(comp_bc1_t as *const *const usize);
-        let get_texel_off: unsafe extern "win64" fn(
-            *mut c_void,
-            u32,
-            u32,
-            u64,
-            u64,
-            u32,
-            u32,
-        ) -> u64 = std::mem::transmute(*ct_vtbl.add(7));
+        let get_texel_off: nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u64, u32, u32) -> u64
+        ) = std::mem::transmute(*ct_vtbl.add(7));
         assert_eq!(get_texel_off(comp_bc1_t, 0, 0, 8, 0, 0, 0), 32);
         assert_eq!(get_texel_off(comp_bc1_t, 0, 0, 32, 0, 0, 0), 128);
         assert_eq!(release_c(comp_bc1_t), 0);
     }
 
     // bcrypt & ole32
-    let bc_open: unsafe extern "win64" fn(*mut isize, *const u16, *const u16, u32) -> i32 =
-        unsafe { std::mem::transmute(resolve("bcrypt", "BCryptOpenAlgorithmProvider")) };
-    let bc_rand: unsafe extern "win64" fn(isize, *mut u8, u32, u32) -> i32 =
+    let bc_open: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut isize, *const u16, *const u16, u32) -> i32
+    ) = unsafe { std::mem::transmute(resolve("bcrypt", "BCryptOpenAlgorithmProvider")) };
+    let bc_rand: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(isize, *mut u8, u32, u32) -> i32) =
         unsafe { std::mem::transmute(resolve("bcrypt", "BCryptGenRandom")) };
-    let bc_close: unsafe extern "win64" fn(isize, u32) -> i32 =
+    let bc_close: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(isize, u32) -> i32) =
         unsafe { std::mem::transmute(resolve("bcrypt", "BCryptCloseAlgorithmProvider")) };
-    let co_guid: unsafe extern "win64" fn(*mut GUID) -> i32 =
+    let co_guid: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut GUID) -> i32) =
         unsafe { std::mem::transmute(resolve("ole32", "CoCreateGuid")) };
-    let str_guid: unsafe extern "win64" fn(*const GUID, *mut u16, i32) -> i32 =
+    let str_guid: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const GUID, *mut u16, i32) -> i32) =
         unsafe { std::mem::transmute(resolve("ole32", "StringFromGUID2")) };
     unsafe {
         let mut alg = 0isize;
@@ -1032,19 +1038,20 @@ fn xmem_virtual_alloc_reserve_commit_subrange_and_map_physical_pages() {
         .unwrap_or_else(|| panic!("missing xmem!{name}"))
     };
 
-    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void =
-        unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
-    let xmem_vquery: unsafe extern "win64" fn(
-        *const c_void,
-        *mut TestMemoryBasicInformation,
-        usize,
-    ) -> usize = unsafe { std::mem::transmute(resolve("XMemVirtualQuery")) };
-    let xmem_alloc_phys: unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32 =
-        unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
-    let xmem_free_phys: unsafe extern "win64" fn(usize, *const u64) -> i32 =
+    let xmem_valloc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
+    let xmem_vquery: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const c_void, *mut TestMemoryBasicInformation, usize) -> usize
+    ) = unsafe { std::mem::transmute(resolve("XMemVirtualQuery")) };
+    let xmem_alloc_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
+    let xmem_free_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *const u64) -> i32) =
         unsafe { std::mem::transmute(resolve("XMemFreePhysicalPages")) };
-    let xmem_map_phys: unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void =
-        unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
+    let xmem_map_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
 
     unsafe {
         let base = xmem_valloc(
@@ -1196,13 +1203,12 @@ fn xmem_virtual_alloc_normalizes_xbox_protection_flags_and_decommits_bitset() {
         .unwrap_or_else(|| panic!("missing xmem!{name}"))
     };
 
-    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void =
-        unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
-    let xmem_vquery: unsafe extern "win64" fn(
-        *const c_void,
-        *mut TestMemoryBasicInformation,
-        usize,
-    ) -> usize = unsafe { std::mem::transmute(resolve("XMemVirtualQuery")) };
+    let xmem_valloc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
+    let xmem_vquery: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const c_void, *mut TestMemoryBasicInformation, usize) -> usize
+    ) = unsafe { std::mem::transmute(resolve("XMemVirtualQuery")) };
 
     unsafe {
         let base = xmem_valloc(
@@ -1473,26 +1479,29 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
         .unwrap_or_else(|| panic!("missing xmem!{name}"))
     };
 
-    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void =
-        unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
-    let xmem_vquery: unsafe extern "win64" fn(
-        *const c_void,
-        *mut TestMemoryBasicInformation,
-        usize,
-    ) -> usize = unsafe { std::mem::transmute(resolve("XMemVirtualQuery")) };
-    let xmem_alloc_phys: unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32 =
-        unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
-    let xmem_free_phys: unsafe extern "win64" fn(usize, *const u64) -> i32 =
+    let xmem_valloc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
+    let xmem_vquery: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const c_void, *mut TestMemoryBasicInformation, usize) -> usize
+    ) = unsafe { std::mem::transmute(resolve("XMemVirtualQuery")) };
+    let xmem_alloc_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
+    let xmem_free_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *const u64) -> i32) =
         unsafe { std::mem::transmute(resolve("XMemFreePhysicalPages")) };
-    let xmem_map_phys: unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void =
-        unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
-    let xmem_map_scatter: unsafe extern "win64" fn(*const *mut c_void, usize, *const u64) -> i32 =
-        unsafe { std::mem::transmute(resolve("XMemMapPhysicalPagesScatter")) };
-    let xmem_transfer: unsafe extern "win64" fn(u32, usize) -> i32 =
+    let xmem_map_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
+    let xmem_map_scatter: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const *mut c_void, usize, *const u64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemMapPhysicalPagesScatter")) };
+    let xmem_transfer: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u32, usize) -> i32) =
         unsafe { std::mem::transmute(resolve("XMemTransferMemory")) };
-    let xmem_stats: unsafe extern "win64" fn(u32, *mut XMemWorkingSetStatistics) -> i32 =
-        unsafe { std::mem::transmute(resolve("XMemGetWorkingSetStatistics")) };
-    let xmem_tools: unsafe extern "win64" fn() -> i32 =
+    let xmem_stats: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut XMemWorkingSetStatistics) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemGetWorkingSetStatistics")) };
+    let xmem_tools: nyxia_guest_fn_ptr!(unsafe extern "win64" fn() -> i32) =
         unsafe { std::mem::transmute(resolve("XMemIsToolsMemAvailable")) };
 
     unsafe {
@@ -1985,14 +1994,17 @@ fn xmem_virtual_alloc_five_arg_abi_and_placeholder_lifecycle() {
         .unwrap_or_else(|| panic!("missing xmem!{name}"))
     };
 
-    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void =
-        unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
-    let xmem_alloc_phys: unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32 =
-        unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
-    let xmem_free_phys: unsafe extern "win64" fn(usize, *const u64) -> i32 =
+    let xmem_valloc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
+    let xmem_alloc_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
+    let xmem_free_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *const u64) -> i32) =
         unsafe { std::mem::transmute(resolve("XMemFreePhysicalPages")) };
-    let xmem_map_phys: unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void =
-        unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
+    let xmem_map_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
 
     unsafe {
         // 1. Public 5-arg ABI: XMemFlags must not be interpreted as protection.
@@ -2273,39 +2285,18 @@ fn ucrt_vsscanf_and_vswscanf_pointer_width_and_length_modifiers() {
         .unwrap_or_else(|| panic!("missing {dll}!{name}"))
     };
 
-    let vsnprintf_s: unsafe extern "win64" fn(
-        u64,
-        *mut u8,
-        usize,
-        usize,
-        *const u8,
-        usize,
-        *const usize,
-    ) -> i32 = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsnprintf_s")) };
-    let vsprintf: unsafe extern "win64" fn(
-        u64,
-        *mut u8,
-        usize,
-        *const u8,
-        usize,
-        *const usize,
-    ) -> i32 = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsprintf")) };
-    let vsscanf: unsafe extern "win64" fn(
-        u64,
-        *const u8,
-        usize,
-        *const u8,
-        usize,
-        *const usize,
-    ) -> i32 = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsscanf")) };
-    let vswscanf: unsafe extern "win64" fn(
-        u64,
-        *const u16,
-        usize,
-        *const u16,
-        usize,
-        *const usize,
-    ) -> i32 = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vswscanf")) };
+    let vsnprintf_s: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u64, *mut u8, usize, usize, *const u8, usize, *const usize) -> i32
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsnprintf_s")) };
+    let vsprintf: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u64, *mut u8, usize, *const u8, usize, *const usize) -> i32
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsprintf")) };
+    let vsscanf: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u64, *const u8, usize, *const u8, usize, *const usize) -> i32
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vsscanf")) };
+    let vswscanf: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u64, *const u16, usize, *const u16, usize, *const usize) -> i32
+    ) = unsafe { std::mem::transmute(resolve("ucrtbase", "__stdio_common_vswscanf")) };
 
     unsafe {
         // 1. %p round-trip via __stdio_common_vsnprintf_s and __stdio_common_vsprintf.

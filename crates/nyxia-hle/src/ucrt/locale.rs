@@ -94,6 +94,7 @@ unsafe fn read_cstr_bytes<'a>(s: *const u8) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(s, len) }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_setlocale(category: i32, locale: *const u8) -> *mut u8 {
     if !(LC_ALL..=LC_TIME).contains(&category) {
         set_errno_val(EINVAL);
@@ -110,29 +111,41 @@ unsafe extern "win64" fn win64_setlocale(category: i32, locale: *const u8) -> *m
         std::ptr::null_mut()
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_lc_codepage_func() -> u32 {
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_lc_collate_cp_func() -> u32 {
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_lc_locale_name_func() -> *mut *mut u16 {
     C_LOCALE_NAMES.0.as_ptr().cast_mut()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_mb_cur_max_func() -> i32 {
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_pctype_func() -> *const u16 {
     // SAFETY: `C_CTYPE_TABLE` has 257 entries; index 1 corresponds to byte 0,
     // and index 0 (`ptr.sub(1)`) corresponds to EOF (-1).
     unsafe { C_CTYPE_TABLE.as_ptr().add(1) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_lock_locales() {
     let me = current_thread_tag();
     let mut state = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -142,7 +155,9 @@ unsafe extern "win64" fn win64_lock_locales() {
     state.owner = me;
     state.depth = state.depth.saturating_add(1);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_unlock_locales() {
     let me = current_thread_tag();
     let mut state = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -154,6 +169,7 @@ unsafe extern "win64" fn win64_unlock_locales() {
         state.owner = 0;
         LOCALE_CV.notify_one();
     }
+}
 }
 
 /// Register locale tail exports on `ucrtbase`.

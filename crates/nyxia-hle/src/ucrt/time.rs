@@ -136,6 +136,7 @@ fn current_unix_millis() -> (i64, u16) {
     (dur.as_secs() as i64, dur.subsec_millis() as u16)
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_time64(timer: *mut i64) -> i64 {
     let (secs, _) = current_unix_millis();
     if !timer.is_null() {
@@ -144,7 +145,9 @@ unsafe extern "win64" fn win64_time64(timer: *mut i64) -> i64 {
     }
     secs
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_ftime64(tp: *mut CrtTimeb64) {
     if tp.is_null() {
         return;
@@ -160,7 +163,9 @@ unsafe extern "win64" fn win64_ftime64(tp: *mut CrtTimeb64) {
         };
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_gmtime64_s(tm_out: *mut CrtTm, source_time: *const i64) -> i32 {
     if tm_out.is_null() || source_time.is_null() {
         set_errno_val(EINVAL);
@@ -176,7 +181,9 @@ unsafe extern "win64" fn win64_gmtime64_s(tm_out: *mut CrtTm, source_time: *cons
     unsafe { *tm_out = tm };
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_gmtime64(source_time: *const i64) -> *mut CrtTm {
     if source_time.is_null() {
         set_errno_val(EINVAL);
@@ -196,7 +203,9 @@ unsafe extern "win64" fn win64_gmtime64(source_time: *const i64) -> *mut CrtTm {
         }
     })
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_mkgmtime64(tm_ptr: *mut CrtTm) -> i64 {
     if tm_ptr.is_null() {
         set_errno_val(EINVAL);
@@ -206,11 +215,15 @@ unsafe extern "win64" fn win64_mkgmtime64(tm_ptr: *mut CrtTm) -> i64 {
     let tm = unsafe { &mut *tm_ptr };
     tm_to_timestamp(tm)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_difftime64(time1: i64, time0: i64) -> f64 {
     (time1 - time0) as f64
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strftime(
     str_dest: *mut u8,
     maxsize: usize,
@@ -364,6 +377,7 @@ unsafe extern "win64" fn win64_strftime(
     }
     bytes.len()
 }
+}
 
 const MSVC_DAYS_STR: &[u8] =
     b":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday\0";
@@ -392,30 +406,43 @@ fn alloc_wide_copy(ascii_with_nul: &[u8]) -> *mut u16 {
     ptr
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_getdays() -> *mut u8 {
     alloc_narrow_copy(MSVC_DAYS_STR)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_getmonths() -> *mut u8 {
     alloc_narrow_copy(MSVC_MONTHS_STR)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_gettnames() -> *mut c_void {
     win64_crt_calloc(1, 64) as *mut c_void
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_w_getdays() -> *mut u16 {
     alloc_wide_copy(MSVC_DAYS_STR)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_w_getmonths() -> *mut u16 {
     alloc_wide_copy(MSVC_MONTHS_STR)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_w_gettnames() -> *mut c_void {
     win64_crt_calloc(1, 64) as *mut c_void
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_c_strftime(
     str_dest: *mut u8,
     maxsize: usize,
@@ -426,7 +453,9 @@ unsafe extern "win64" fn win64_c_strftime(
     // SAFETY: delegates to `strftime`.
     unsafe { win64_strftime(str_dest, maxsize, format, timeptr) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_c_wcsftime(
     str_dest: *mut u16,
     maxsize: usize,
@@ -481,6 +510,7 @@ unsafe extern "win64" fn win64_c_wcsftime(
         *str_dest.add(utf16.len()) = 0;
     }
     utf16.len()
+}
 }
 
 /// Register all 17 `api-ms-win-crt-time-*` exports on `ucrtbase`.

@@ -134,6 +134,7 @@ fn copy_ascii_z(dst: &mut [u8], src: &[u8]) {
     dst[..n].copy_from_slice(&src[..n]);
 }
 
+nyxia_guest_fn! {
 /// `WSAStartup(wVersionRequested, lpWSAData)` — ordinal `#115`.
 pub unsafe extern "win64" fn win64_wsa_startup(
     w_version_requested: u16,
@@ -174,7 +175,9 @@ pub unsafe extern "win64" fn win64_wsa_startup(
     }
     0
 }
+}
 
+nyxia_guest_fn! {
 /// `WSACleanup()` — ordinal `#116`.
 pub unsafe extern "win64" fn win64_wsa_cleanup() -> i32 {
     let mut cur = WSA_INIT_COUNT.load(Ordering::Relaxed);
@@ -197,37 +200,51 @@ pub unsafe extern "win64" fn win64_wsa_cleanup() -> i32 {
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `WSAGetLastError()` — ordinal `#111`.
 pub unsafe extern "win64" fn win64_wsa_get_last_error() -> i32 {
     get_wsa_last_error()
 }
+}
 
+nyxia_guest_fn! {
 /// `WSASetLastError(iError)` — ordinal `#112`.
 pub unsafe extern "win64" fn win64_wsa_set_last_error(i_error: i32) {
     set_wsa_last_error(i_error);
 }
+}
 
+nyxia_guest_fn! {
 /// `htons(hostshort)` — ordinal `#9`.
 pub unsafe extern "win64" fn win64_htons(hostshort: u16) -> u16 {
     hostshort.to_be()
 }
+}
 
+nyxia_guest_fn! {
 /// `ntohs(netshort)` — ordinal `#15`.
 pub unsafe extern "win64" fn win64_ntohs(netshort: u16) -> u16 {
     u16::from_be(netshort)
 }
+}
 
+nyxia_guest_fn! {
 /// `htonl(hostlong)` — ordinal `#8`.
 pub unsafe extern "win64" fn win64_htonl(hostlong: u32) -> u32 {
     hostlong.to_be()
 }
+}
 
+nyxia_guest_fn! {
 /// `ntohl(netlong)` — ordinal `#14`.
 pub unsafe extern "win64" fn win64_ntohl(netlong: u32) -> u32 {
     u32::from_be(netlong)
 }
+}
 
+nyxia_guest_fn! {
 /// `inet_addr(cp)` — ordinal `#11`.
 pub unsafe extern "win64" fn win64_inet_addr(cp: *const u8) -> u32 {
     let Some(s) = (unsafe { read_c_str_bounded(cp, 64) }) else {
@@ -238,7 +255,9 @@ pub unsafe extern "win64" fn win64_inet_addr(cp: *const u8) -> u32 {
         Err(_) => INADDR_NONE,
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `gethostname(name, namelen)` — ordinal `#57`.
 pub unsafe extern "win64" fn win64_gethostname(name: *mut u8, namelen: i32) -> i32 {
     if name.is_null() || namelen <= 0 || (namelen as usize) < SYNTHETIC_HOSTNAME.len() {
@@ -252,7 +271,9 @@ pub unsafe extern "win64" fn win64_gethostname(name: *mut u8, namelen: i32) -> i
     set_wsa_last_error(0);
     0
 }
+}
 
+nyxia_guest_fn! {
 /// `__WSAFDIsSet(fd, set)` — ordinal `#151`.
 pub unsafe extern "win64" fn win64_wsa_fd_is_set(fd: usize, set: *const FdSet) -> i32 {
     if set.is_null() {
@@ -269,15 +290,19 @@ pub unsafe extern "win64" fn win64_wsa_fd_is_set(fd: usize, set: *const FdSet) -
     }
     0
 }
+}
 
 // --- Offline-safe socket / network stubs (honest failure codes) --------------
 
+nyxia_guest_fn! {
 /// `socket(af, type, protocol)` — ordinal `#23`.
 pub unsafe extern "win64" fn win64_socket(_af: i32, _ty: i32, _protocol: i32) -> usize {
     set_wsa_last_error(WSAENETUNREACH);
     INVALID_SOCKET
 }
+}
 
+nyxia_guest_fn! {
 /// `accept(s, addr, addrlen)` — ordinal `#1`.
 pub unsafe extern "win64" fn win64_accept(
     _s: usize,
@@ -287,25 +312,33 @@ pub unsafe extern "win64" fn win64_accept(
     set_wsa_last_error(WSAENOTSOCK);
     INVALID_SOCKET
 }
+}
 
+nyxia_guest_fn! {
 /// `bind(s, name, namelen)` — ordinal `#2`.
 pub unsafe extern "win64" fn win64_bind(_s: usize, _name: *const c_void, _namelen: i32) -> i32 {
     set_wsa_last_error(WSAENOTSOCK);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `closesocket(s)` — ordinal `#3`.
 pub unsafe extern "win64" fn win64_closesocket(_s: usize) -> i32 {
     set_wsa_last_error(WSAENOTSOCK);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `connect(s, name, namelen)` — ordinal `#4`.
 pub unsafe extern "win64" fn win64_connect(_s: usize, _name: *const c_void, _namelen: i32) -> i32 {
     set_wsa_last_error(WSAENETUNREACH);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `getsockname(s, name, namelen)` — ordinal `#6`.
 pub unsafe extern "win64" fn win64_getsockname(
     _s: usize,
@@ -315,7 +348,9 @@ pub unsafe extern "win64" fn win64_getsockname(
     set_wsa_last_error(WSAENOTSOCK);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `getsockopt(s, level, optname, optval, optlen)` — ordinal `#7`.
 pub unsafe extern "win64" fn win64_getsockopt(
     _s: usize,
@@ -327,25 +362,33 @@ pub unsafe extern "win64" fn win64_getsockopt(
     set_wsa_last_error(WSAENOTSOCK);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `ioctlsocket(s, cmd, argp)` — ordinal `#10`.
 pub unsafe extern "win64" fn win64_ioctlsocket(_s: usize, _cmd: i32, _argp: *mut u32) -> i32 {
     set_wsa_last_error(WSAENOTSOCK);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `listen(s, backlog)` — ordinal `#13`.
 pub unsafe extern "win64" fn win64_listen(_s: usize, _backlog: i32) -> i32 {
     set_wsa_last_error(WSAENOTSOCK);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `recv(s, buf, len, flags)` — ordinal `#16`.
 pub unsafe extern "win64" fn win64_recv(_s: usize, _buf: *mut u8, _len: i32, _flags: i32) -> i32 {
     set_wsa_last_error(WSAENOTSOCK);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `recvfrom(s, buf, len, flags, from, fromlen)` — ordinal `#17`.
 pub unsafe extern "win64" fn win64_recvfrom(
     _s: usize,
@@ -358,7 +401,9 @@ pub unsafe extern "win64" fn win64_recvfrom(
     set_wsa_last_error(WSAENOTSOCK);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `select(nfds, readfds, writefds, exceptfds, timeout)` — ordinal `#18`.
 pub unsafe extern "win64" fn win64_select(
     _nfds: i32,
@@ -370,13 +415,17 @@ pub unsafe extern "win64" fn win64_select(
     set_wsa_last_error(WSAENETUNREACH);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `send(s, buf, len, flags)` — ordinal `#19`.
 pub unsafe extern "win64" fn win64_send(_s: usize, _buf: *const u8, _len: i32, _flags: i32) -> i32 {
     set_wsa_last_error(WSAENOTSOCK);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `sendto(s, buf, len, flags, to, tolen)` — ordinal `#20`.
 pub unsafe extern "win64" fn win64_sendto(
     _s: usize,
@@ -389,7 +438,9 @@ pub unsafe extern "win64" fn win64_sendto(
     set_wsa_last_error(WSAENOTSOCK);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `setsockopt(s, level, optname, optval, optlen)` — ordinal `#21`.
 pub unsafe extern "win64" fn win64_setsockopt(
     _s: usize,
@@ -401,19 +452,25 @@ pub unsafe extern "win64" fn win64_setsockopt(
     set_wsa_last_error(WSAENOTSOCK);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `shutdown(s, how)` — ordinal `#22`.
 pub unsafe extern "win64" fn win64_shutdown(_s: usize, _how: i32) -> i32 {
     set_wsa_last_error(WSAENOTSOCK);
     SOCKET_ERROR
 }
+}
 
+nyxia_guest_fn! {
 /// `gethostbyname(name)` — ordinal `#52`.
 pub unsafe extern "win64" fn win64_gethostbyname(_name: *const u8) -> *mut c_void {
     set_wsa_last_error(WSAHOST_NOT_FOUND);
     ptr::null_mut()
 }
+}
 
+nyxia_guest_fn! {
 /// `getaddrinfo(pNodeName, pServiceName, pHints, ppResult)`.
 pub unsafe extern "win64" fn win64_getaddrinfo(
     _node: *const u8,
@@ -428,9 +485,12 @@ pub unsafe extern "win64" fn win64_getaddrinfo(
     set_wsa_last_error(WSAHOST_NOT_FOUND);
     WSAHOST_NOT_FOUND
 }
+}
 
+nyxia_guest_fn! {
 /// `freeaddrinfo(pAddrInfo)`.
 pub unsafe extern "win64" fn win64_freeaddrinfo(_p_addr_info: *mut c_void) {}
+}
 
 /// Register all `ws2_32.dll` named and ordinal exports.
 pub fn register_winsock_exports(registry: &mut ExportRegistry) {

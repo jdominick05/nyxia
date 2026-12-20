@@ -273,21 +273,24 @@ pub fn is_active_queue(this: *const c_void) -> bool {
 }
 
 /// Win64 ABI signature for `ID3D12CommandQueue::GetTimestampFrequency`.
-pub type QueueGetTimestampFrequencyFn = unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT;
+pub type QueueGetTimestampFrequencyFn =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT);
 
 /// Win64 ABI signature for `ID3D12CommandQueue::GetClockCalibration`.
 pub type QueueGetClockCalibrationFn =
-    unsafe extern "win64" fn(*mut c_void, *mut u64, *mut u64) -> HRESULT;
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u64, *mut u64) -> HRESULT);
 
 /// Win64 ABI signature for dual-convention `ID3D12CommandQueue::GetDesc`.
-pub type QueueGetDescFn =
-    unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_COMMAND_QUEUE_DESC;
+pub type QueueGetDescFn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(*mut c_void, *mut c_void) -> *mut D3D12_COMMAND_QUEUE_DESC
+);
 
 /// Win64 ABI signature shared by every Xbox queue discovery slot stub.
 ///
 /// Only the raw argument register values `this`, `arg1`, `arg2`, and `arg3` are observed;
 /// they are never dereferenced.
-pub type XboxQueueExtensionFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+pub type XboxQueueExtensionFn =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32);
 
 /// One 8-byte vtable slot at offset `0x80` (slot `16`) in [`ID3D12CommandQueueVtbl`].
 #[repr(C)]
@@ -296,7 +299,8 @@ pub union QueueSlot16 {
     /// Windows-origin `ID3D12CommandQueue::GetTimestampFrequency`.
     pub get_timestamp_frequency: QueueGetTimestampFrequencyFn,
     /// Xbox-origin `ID3D12CommandQueue::Signal`.
-    pub signal: unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT,
+    pub signal:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT),
     /// Generic 4-word `i32`-returning extension slot.
     pub ext: XboxQueueExtensionFn,
 }
@@ -317,7 +321,8 @@ pub union QueueSlot17 {
     /// Windows-origin `ID3D12CommandQueue::GetClockCalibration`.
     pub get_clock_calibration: QueueGetClockCalibrationFn,
     /// Xbox-origin `ID3D12CommandQueue::Wait`.
-    pub wait: unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT,
+    pub wait:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT),
     /// Generic 4-word `i32`-returning extension slot.
     pub ext: XboxQueueExtensionFn,
 }
@@ -361,8 +366,9 @@ pub union XboxQueueDiscoverySlot {
     /// Xbox-origin slot `20` (`+0xA0`): dual-convention `ID3D12CommandQueue::GetDesc`.
     pub get_desc: QueueGetDescFn,
     /// Xbox-origin slot `35` (`+0x118`): `ID3D12CommandQueue::ExecuteCommandListsX`.
-    pub execute_command_lists_x:
-        unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, u64, u32) -> HRESULT,
+    pub execute_command_lists_x: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, u64, u32) -> HRESULT
+    ),
 }
 
 impl XboxQueueDiscoverySlot {
@@ -403,54 +409,68 @@ pub struct ID3D12CommandQueueVtbl {
     /// `IUnknown` base (slots 0..=2).
     pub unknown: IUnknownVtbl,
     /// `ID3D12Object::GetPrivateData` (slot 3).
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateData` (slot 4).
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetPrivateDataInterface` (slot 5).
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `ID3D12Object::SetName` (slot 6).
-    pub set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT,
+    pub set_name: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT),
     /// `ID3D12DeviceChild::GetDevice` (slot 7).
-    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_device: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `ID3D12CommandQueue::UpdateTileMappings` (slot 8, void no-op).
-    pub update_tile_mappings: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        *const c_void,
-        *const c_void,
-        *mut c_void,
-        u32,
-        *const c_void,
-        *const c_void,
-        *const c_void,
-        u32,
+    pub update_tile_mappings: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            *const c_void,
+            *const c_void,
+            *mut c_void,
+            u32,
+            *const c_void,
+            *const c_void,
+            *const c_void,
+            u32,
+        )
     ),
     /// `ID3D12CommandQueue::CopyTileMappings` (slot 9, void no-op).
-    pub copy_tile_mappings: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *const c_void,
-        *mut c_void,
-        *const c_void,
-        *const c_void,
-        u32,
+    pub copy_tile_mappings: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            *mut c_void,
+            *const c_void,
+            *const c_void,
+            u32,
+        )
     ),
     /// `ID3D12CommandQueue::ExecuteCommandLists` (slot 10).
-    pub execute_command_lists: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void),
+    pub execute_command_lists:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void)),
     /// `ID3D12CommandQueue::SetMarker` (slot 11, void no-op).
-    pub set_marker: unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32),
+    pub set_marker:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32)),
     /// `ID3D12CommandQueue::BeginEvent` (slot 12, void no-op).
-    pub begin_event: unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32),
+    pub begin_event:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32)),
     /// `ID3D12CommandQueue::EndEvent` (slot 13, void no-op).
-    pub end_event: unsafe extern "win64" fn(*mut c_void),
+    pub end_event: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void)),
     /// `ID3D12CommandQueue::Signal` (slot 14).
-    pub signal: unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT,
+    pub signal:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT),
     /// `ID3D12CommandQueue::Wait` (slot 15).
-    pub wait: unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT,
+    pub wait:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> HRESULT),
     /// Slot 16 (`+0x80`): Windows `GetTimestampFrequency` / Xbox `Signal`.
     pub get_timestamp_frequency: QueueSlot16,
     /// Slot 17 (`+0x88`): Windows `GetClockCalibration` / Xbox `Wait`.
@@ -786,6 +806,7 @@ pub fn new_command_queue(
 
 macro_rules! queue_xbox_discovery_stub {
     ($name:ident, $index:expr) => {
+        nyxia_guest_fn! {
         /// Traced `E_NOTIMPL` discovery stub that never dereferences its arguments.
         unsafe extern "win64" fn $name(
             this: *mut c_void,
@@ -795,6 +816,7 @@ macro_rules! queue_xbox_discovery_stub {
         ) -> i32 {
             trace_queue_ext_slot($index, this, arg1, arg2, arg3);
             E_NOTIMPL
+        }
         }
     };
 }
@@ -831,6 +853,7 @@ queue_xbox_discovery_stub!(queue_xbox_ext_slot_29, 29);
 queue_xbox_discovery_stub!(queue_xbox_ext_slot_30, 30);
 queue_xbox_discovery_stub!(queue_xbox_ext_slot_31, 31);
 
+nyxia_guest_fn! {
 /// Xbox `ID3D12CommandQueue::PresentX` handler (vtable slot `32`, discovery index `13`,
 /// byte offset `0x100`).
 ///
@@ -874,7 +897,9 @@ unsafe extern "win64" fn xbox_queue_present_x(
     trace_present_x(planes, plane0.token, plane0.resource_count, hr);
     hr
 }
+}
 
+nyxia_guest_fn! {
 /// Xbox `ID3D12CommandQueue::SuspendX` handler (vtable slot `23`, discovery index `4`,
 /// byte offset `0xB8`).
 ///
@@ -894,7 +919,9 @@ unsafe extern "win64" fn xbox_queue_suspend_x(
     trace_suspend_x(flag_bits, S_OK);
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// Xbox `ID3D12CommandQueue::ResumeX` handler (vtable slot `24`, discovery index `5`,
 /// byte offset `0xC0`).
 ///
@@ -913,7 +940,9 @@ unsafe extern "win64" fn xbox_queue_resume_x(
     trace_resume_x(S_OK);
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// Xbox `ID3D12CommandQueue::ExecuteCommandListsX` handler (vtable slot `35`, discovery index
 /// `16`, byte offset `0x118`).
 ///
@@ -942,6 +971,7 @@ unsafe extern "win64" fn xbox_queue_execute_command_lists_x(
     }
     trace_execute_command_lists_x(num_command_lists, frame_pipeline_token, flags, S_OK);
     S_OK
+}
 }
 
 /// Build the nyxia-owned Windows-origin discovery vtable for slots `19..=50`.
@@ -1078,6 +1108,7 @@ pub const fn discovery_vtbl_xbox() -> ID3D12CommandQueueXboxDiscoveryVtbl {
     vtbl
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_execute_command_lists(
     this: *mut c_void,
     num_command_lists: u32,
@@ -1206,7 +1237,9 @@ unsafe extern "win64" fn queue_execute_command_lists(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_signal(
     this: *mut c_void,
     fence_ptr: *mut c_void,
@@ -1286,7 +1319,9 @@ unsafe extern "win64" fn queue_signal(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_wait(
     this: *mut c_void,
     fence_ptr: *mut c_void,
@@ -1355,6 +1390,7 @@ unsafe extern "win64" fn queue_wait(
         }
     }
 }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct ResolvedQueueSret {
@@ -1407,6 +1443,7 @@ fn resolve_queue_sret(arg1: *mut c_void, arg2: *mut c_void) -> ResolvedQueueSret
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_get_desc(
     arg1: *mut c_void,
     arg2: *mut c_void,
@@ -1429,7 +1466,9 @@ unsafe extern "win64" fn queue_get_desc(
     unsafe { std::ptr::write(result, obj.state.desc) };
     result
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_get_timestamp_frequency(
     _this: *mut c_void,
     p_frequency: *mut u64,
@@ -1441,7 +1480,9 @@ unsafe extern "win64" fn queue_get_timestamp_frequency(
     unsafe { *p_frequency = QUEUE_TIMESTAMP_FREQUENCY_HZ };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_get_clock_calibration(
     _this: *mut c_void,
     p_gpu_timestamp: *mut u64,
@@ -1458,6 +1499,7 @@ unsafe extern "win64" fn queue_get_clock_calibration(
     }
     S_OK
 }
+}
 
 fn is_aligned_u64_out(ptr: *mut u64) -> bool {
     !ptr.is_null() && (ptr as usize) % align_of::<u64>() == 0
@@ -1469,6 +1511,7 @@ fn virtual_clock_tick_nanos() -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_update_tile_mappings(
     _this: *mut c_void,
     _resource: *mut c_void,
@@ -1483,7 +1526,9 @@ unsafe extern "win64" fn stub_update_tile_mappings(
     _flags: u32,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_copy_tile_mappings(
     _this: *mut c_void,
     _dst_resource: *mut c_void,
@@ -1494,7 +1539,9 @@ unsafe extern "win64" fn stub_copy_tile_mappings(
     _flags: u32,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_marker(
     _this: *mut c_void,
     _metadata: u32,
@@ -1502,7 +1549,9 @@ unsafe extern "win64" fn stub_set_marker(
     _size: u32,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_begin_event(
     _this: *mut c_void,
     _metadata: u32,
@@ -1510,9 +1559,13 @@ unsafe extern "win64" fn stub_begin_event(
     _size: u32,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_end_event(_this: *mut c_void) {}
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -1521,7 +1574,9 @@ unsafe extern "win64" fn stub_get_private_data(
 ) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -1530,7 +1585,9 @@ unsafe extern "win64" fn stub_set_private_data(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_private_data_interface(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -1538,11 +1595,15 @@ unsafe extern "win64" fn stub_set_private_data_interface(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_set_name(_this: *mut c_void, _name: *const u16) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn stub_get_device(
     _this: *mut c_void,
     _riid: *const GUID,
@@ -1557,6 +1618,7 @@ unsafe extern "win64" fn stub_get_device(
     // SAFETY: Checked non-null and pointer-aligned.
     unsafe { *ppv = std::ptr::null_mut() };
     E_NOTIMPL
+}
 }
 
 fn ext_slot_index(slot: u32) -> Option<usize> {

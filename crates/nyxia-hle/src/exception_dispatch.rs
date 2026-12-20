@@ -474,8 +474,10 @@ impl Drop for GuestDispatchGuard {
     }
 }
 
-type VectoredExceptionHandlerFn = unsafe extern "win64" fn(*mut ExceptionPointers) -> i32;
-type UnhandledExceptionFilterFn = unsafe extern "win64" fn(*mut ExceptionPointers) -> i32;
+type VectoredExceptionHandlerFn =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut ExceptionPointers) -> i32);
+type UnhandledExceptionFilterFn =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut ExceptionPointers) -> i32);
 
 struct ExceptionView {
     code: u32,
@@ -531,7 +533,7 @@ unsafe fn invoke_guest_veh_chain(exception_info: *mut ExceptionPointers) -> i32 
     };
     let snapshot = entries.get(..count).unwrap_or(&[]);
     for entry in snapshot {
-        if entry.handler == 0 {
+        if entry.handler == 0 || !crate::error::may_invoke_guest_callback(entry.handler) {
             continue;
         }
         // SAFETY: Registered guest VEH handlers follow `LONG (*)(PEXCEPTION_POINTERS)`.
@@ -641,7 +643,11 @@ pub unsafe fn dispatch_unhandled_exception_filter(
     let can_recover = (view.flags & EXCEPTION_NONCONTINUABLE) == 0;
     let state = crate::kernel::active_unhandled_exception_filter_state();
     match state {
-        Some(state) if state.configured && state.filter != 0 => {
+        Some(state)
+            if state.configured
+                && state.filter != 0
+                && crate::error::may_invoke_guest_callback(state.filter) =>
+        {
             let Some(_reentrancy) = GuestDispatchGuard::try_enter() else {
                 return EXCEPTION_CONTINUE_SEARCH;
             };
@@ -1263,23 +1269,31 @@ mod tests {
             }
         }
 
+        nyxia_guest_fn! {
         unsafe extern "win64" fn guest_filter_continue(_ptrs: *mut ExceptionPointers) -> i32 {
-            EXCEPTION_CONTINUE_EXECUTION
+                    EXCEPTION_CONTINUE_EXECUTION
+                }
         }
 
+        nyxia_guest_fn! {
         unsafe extern "win64" fn guest_filter_search(_ptrs: *mut ExceptionPointers) -> i32 {
-            EXCEPTION_CONTINUE_SEARCH
+                    EXCEPTION_CONTINUE_SEARCH
+                }
         }
 
+        nyxia_guest_fn! {
         unsafe extern "win64" fn guest_filter_execute(_ptrs: *mut ExceptionPointers) -> i32 {
-            EXCEPTION_EXECUTE_HANDLER
+                    EXCEPTION_EXECUTE_HANDLER
+                }
         }
 
         static PREV_FILTER_CALLS: AtomicU32 = AtomicU32::new(0);
 
+        nyxia_guest_fn! {
         unsafe extern "win64" fn prev_filter_exec(_ptrs: *mut ExceptionPointers) -> i32 {
-            PREV_FILTER_CALLS.fetch_add(1, Ordering::AcqRel);
-            EXCEPTION_EXECUTE_HANDLER
+                    PREV_FILTER_CALLS.fetch_add(1, Ordering::AcqRel);
+                    EXCEPTION_EXECUTE_HANDLER
+                }
         }
 
         fn make_test_ctx() -> std::sync::Arc<crate::kernel::KernelContext> {

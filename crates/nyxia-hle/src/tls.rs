@@ -303,12 +303,15 @@ pub unsafe fn collect_tls_callbacks(pe: &PeImage, base: usize) -> HleResult<Vec<
 pub unsafe fn run_tls_callbacks(pe: &PeImage, base: usize, reason: u32) -> HleResult<usize> {
     // SAFETY: caller guarantees mapped image memory is valid and callbacks are executable Win64 code.
     let callbacks = unsafe { collect_tls_callbacks(pe, base)? };
+    if !callbacks.is_empty() {
+        crate::error::require_x86_64_guest_execution()?;
+    }
     let count = callbacks.len();
     if count > 0 {
         let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         for cb_addr in callbacks {
             // SAFETY: `cb_addr` is a validated in-image Win64 TLS callback pointer.
-            let func: unsafe extern "win64" fn(usize, u32, usize) =
+            let func: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, u32, usize)) =
                 unsafe { std::mem::transmute(cb_addr) };
             unsafe { func(base, reason, 0) };
         }

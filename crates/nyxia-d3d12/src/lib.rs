@@ -9,6 +9,9 @@
 
 #![allow(non_camel_case_types)]
 
+#[macro_use]
+mod guest_abi;
+
 pub mod allocator;
 pub mod blob;
 pub mod cmdlist;

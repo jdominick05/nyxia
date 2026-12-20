@@ -2,6 +2,7 @@
 //!
 //! All descriptors, buffers, GUIDs, and handles are synthetic. No live title data is used.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::{align_of, transmute};
@@ -1023,10 +1024,12 @@ fn create_sampler2(
     desc: &D3D12_SAMPLER_DESC2,
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
-    type Sampler2Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_SAMPLER_DESC2,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
+    type Sampler2Fn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_SAMPLER_DESC2,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+        )
     );
     let vtbl = unsafe { *(dev.as_void_ptr() as *const *const usize) };
     // SAFETY: Slot 79 is the public Windows-origin CreateSampler2 ABI used by the device vtbl.
@@ -3951,12 +3954,14 @@ fn slot_lock_poison_recovery_and_concurrent_heap_lifecycle() {
     let mut handles = Vec::new();
     for _ in 0..8 {
         handles.push(std::thread::spawn(move || {
-            type CreateDescriptorHeapFn = unsafe extern "win64" fn(
-                *mut c_void,
-                *const D3D12_DESCRIPTOR_HEAP_DESC,
-                *const GUID,
-                *mut *mut c_void,
-            ) -> HRESULT;
+            type CreateDescriptorHeapFn = nyxia_guest_fn_ptr!(
+                unsafe extern "win64" fn(
+                    *mut c_void,
+                    *const D3D12_DESCRIPTOR_HEAP_DESC,
+                    *const GUID,
+                    *mut *mut c_void,
+                ) -> HRESULT
+            );
             // SAFETY: The device vtbl slot has the public CreateDescriptorHeap ABI.
             let create: CreateDescriptorHeapFn = unsafe { transmute(create_fn) };
             let device = unsafe { &*(dev_ptr as *const ID3D12Device) };
@@ -7630,16 +7635,18 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
     );
 
     // (4) CreateShaderResourceViewX (slot 70): translates GUEST_VA + 16 -> HOST_BDA + 16 and clamps.
-    type Slot70Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *const c_void,
-        u64,
-        *const c_void,
-        usize,
-        *const c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT;
+    type Slot70Fn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const c_void,
+            u64,
+            *const c_void,
+            usize,
+            *const c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    );
     let slot70: Slot70Fn = unsafe { transmute::<usize, Slot70Fn>(*dev_vtbl_raw.add(70)) };
     let srv_x = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
         format: DXGI_FORMAT_UNKNOWN,
@@ -7696,11 +7703,13 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
     );
 
     // (5) CreateUnorderedAccessViewX (slot 71): translates GUEST_VA + 32 -> HOST_BDA + 32.
-    type Slot71Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *const c_void,
-        *const c_void,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
+    type Slot71Fn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const c_void,
+            *const c_void,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+        )
     );
     let slot71: Slot71Fn = unsafe { transmute::<usize, Slot71Fn>(*dev_vtbl_raw.add(71)) };
     let uav_x = D3D12_UNORDERED_ACCESS_VIEW_DESC_X {
@@ -8076,22 +8085,26 @@ fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
         obj.state.entry.slots.read().expect("slots lock")[slot]
     };
 
-    type Slot70Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *const c_void,
-        u64,
-        *const c_void,
-        usize,
-        *const c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT;
+    type Slot70Fn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const c_void,
+            u64,
+            *const c_void,
+            usize,
+            *const c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    );
     let slot70: Slot70Fn = unsafe { transmute::<usize, Slot70Fn>(*dev_vtbl_raw.add(70)) };
-    type Slot71Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *const c_void,
-        *const c_void,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
+    type Slot71Fn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const c_void,
+            *const c_void,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+        )
     );
     let slot71: Slot71Fn = unsafe { transmute::<usize, Slot71Fn>(*dev_vtbl_raw.add(71)) };
 

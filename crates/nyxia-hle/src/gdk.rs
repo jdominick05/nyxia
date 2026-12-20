@@ -102,8 +102,9 @@ pub struct GdkGuid {
 }
 
 /// `XErrorCallback` signature (`extern "win64"`).
-pub type XErrorCallback =
-    unsafe extern "win64" fn(hr: i32, msg: *const u8, context: *mut c_void) -> bool;
+pub type XErrorCallback = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(hr: i32, msg: *const u8, context: *mut c_void) -> bool
+);
 
 /// Opaque handle to an `XTaskQueue`.
 pub type XTaskQueueHandle = *mut c_void;
@@ -111,10 +112,12 @@ pub type XTaskQueueHandle = *mut c_void;
 pub type XUserHandle = *mut c_void;
 
 /// `XTaskQueueCallback` signature (`extern "win64"`).
-pub type XTaskQueueCallback = unsafe extern "win64" fn(context: *mut c_void, canceled: bool);
+pub type XTaskQueueCallback =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(context: *mut c_void, canceled: bool));
 
 /// `XAsyncCompletionRoutine` signature (`extern "win64"`).
-pub type XAsyncCompletionRoutine = unsafe extern "win64" fn(async_block: *mut XAsyncBlock);
+pub type XAsyncCompletionRoutine =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(async_block: *mut XAsyncBlock));
 
 /// `XTaskQueueDispatchMode` values from public GDK documentation.
 #[repr(u32)]
@@ -442,6 +445,7 @@ unsafe fn lookup_async_block(block: *const XAsyncBlock) -> Option<Arc<AsyncOpSta
         .cloned()
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn async_completion_trampoline(context: *mut c_void, _canceled: bool) {
     let block = context as *mut XAsyncBlock;
     if block.is_null() {
@@ -455,6 +459,7 @@ unsafe extern "win64" fn async_completion_trampoline(context: *mut c_void, _canc
             cb(block);
         }
     }
+}
 }
 
 /// Complete an `XAsyncBlock` operation with `result` and optional result `payload`,
@@ -564,6 +569,7 @@ unsafe fn write_utf8_z_field(src: &[u8], dst_size: usize, dst: *mut u8, used: *m
 // Guest-callable `extern "win64"` GDK thunks
 // ============================================================================
 
+nyxia_guest_fn! {
 /// `XGameRuntimeInitialize() -> HRESULT`.
 pub extern "win64" fn win64_xgame_runtime_initialize() -> i32 {
     let prev = RUNTIME_INIT_REFS.fetch_add(1, Ordering::AcqRel);
@@ -573,7 +579,9 @@ pub extern "win64" fn win64_xgame_runtime_initialize() -> i32 {
     ));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XGameRuntimeInitializeWithOptions(options) -> HRESULT`.
 ///
 /// # Safety
@@ -595,7 +603,9 @@ pub unsafe extern "win64" fn win64_xgame_runtime_initialize_with_options(
     ));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XGameRuntimeInitializeInternal(version, options) -> HRESULT`.
 ///
 /// # Safety
@@ -612,6 +622,7 @@ pub unsafe extern "win64" fn win64_xgame_runtime_initialize_internal(
         prev + 1
     ));
     S_OK
+}
 }
 
 fn decrement_runtime_init_refs() -> usize {
@@ -647,12 +658,15 @@ fn format_mixed_endian_guid(bytes: &[u8; 16]) -> String {
     )
 }
 
+nyxia_guest_fn! {
 /// `XGameRuntimeUninitialize()`.
 pub extern "win64" fn win64_xgame_runtime_uninitialize() {
     let next_val = decrement_runtime_init_refs();
     crate::trace::record_hle_call(format!("XGameRuntimeUninitialize() (refs={next_val})"));
 }
+}
 
+nyxia_guest_fn! {
 /// `InitializeApiImpl(version, build) -> HRESULT`.
 ///
 /// # Safety
@@ -665,7 +679,9 @@ pub unsafe extern "win64" fn win64_initialize_api_impl(version: u64, build: u64)
     ));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `InitializeApiImplEx(version, build, flags) -> HRESULT`.
 ///
 /// # Safety
@@ -682,7 +698,9 @@ pub unsafe extern "win64" fn win64_initialize_api_impl_ex(
     ));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `InitializeApiImplEx2(version, build, options) -> HRESULT`.
 ///
 /// # Safety
@@ -700,7 +718,9 @@ pub unsafe extern "win64" fn win64_initialize_api_impl_ex2(
     ));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `UninitializeApiImpl()`.
 ///
 /// # Safety
@@ -709,6 +729,7 @@ pub unsafe extern "win64" fn win64_initialize_api_impl_ex2(
 pub unsafe extern "win64" fn win64_uninitialize_api_impl() {
     let next_val = decrement_runtime_init_refs();
     crate::trace::record_hle_call(format!("UninitializeApiImpl() (refs={next_val})"));
+}
 }
 
 /// Mixed-endian Win32 GUID for the `XSystem` `QueryApiImpl` provider
@@ -775,146 +796,178 @@ pub struct XNetworkingConnectivityHint {
 #[repr(C)]
 pub struct IXSystemProviderVtbl {
     /// `IUnknown::QueryInterface` (slot 0, `+0x00`).
-    pub query_interface:
-        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
     /// `IUnknown::AddRef` (slot 1, `+0x08`).
-    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IUnknown::Release` (slot 2, `+0x10`).
-    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `GetConsoleId` (slot 3, `+0x18`).
-    pub get_console_id: unsafe extern "win64" fn(
-        this: *mut c_void,
-        console_id_size: usize,
-        console_id: *mut u8,
-        console_id_used: *mut usize,
-    ) -> i32,
+    pub get_console_id: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            console_id_size: usize,
+            console_id: *mut u8,
+            console_id_used: *mut usize,
+        ) -> i32
+    ),
     /// `GetXboxLiveSandboxId` (slot 4, `+0x20`).
-    pub get_xbox_live_sandbox_id: unsafe extern "win64" fn(
-        this: *mut c_void,
-        sandbox_id_size: usize,
-        sandbox_id: *mut u8,
-        sandbox_id_used: *mut usize,
-    ) -> i32,
+    pub get_xbox_live_sandbox_id: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            sandbox_id_size: usize,
+            sandbox_id: *mut u8,
+            sandbox_id_used: *mut usize,
+        ) -> i32
+    ),
     /// `GetAppSpecificDeviceId` (slot 5, `+0x28`).
-    pub get_app_specific_device_id: unsafe extern "win64" fn(
-        this: *mut c_void,
-        app_specific_device_id_size: usize,
-        app_specific_device_id: *mut u8,
-        app_specific_device_id_used: *mut usize,
-    ) -> i32,
+    pub get_app_specific_device_id: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            app_specific_device_id_size: usize,
+            app_specific_device_id: *mut u8,
+            app_specific_device_id_used: *mut usize,
+        ) -> i32
+    ),
 }
 
 /// COM vtable for the `XGame` `QueryApiImpl` provider (5 slots).
 #[repr(C)]
 pub struct IXGameProviderVtbl {
     /// `IUnknown::QueryInterface` (slot 0, `+0x00`).
-    pub query_interface:
-        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
     /// `IUnknown::AddRef` (slot 1, `+0x08`).
-    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IUnknown::Release` (slot 2, `+0x10`).
-    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `GetXboxTitleId` (slot 3, `+0x18`).
-    pub get_xbox_title_id: unsafe extern "win64" fn(this: *mut c_void, title_id: *mut u32) -> i32,
+    pub get_xbox_title_id:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, title_id: *mut u32) -> i32),
     /// `LaunchTitle` (slot 4, `+0x20`).
-    pub launch_title:
-        unsafe extern "win64" fn(this: *mut c_void, a1: usize, a2: usize, a3: usize) -> i32,
+    pub launch_title: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, a1: usize, a2: usize, a3: usize) -> i32
+    ),
 }
 
 /// COM vtable for the `XNetworking` `QueryApiImpl` provider (18 slots).
 #[repr(C)]
 pub struct IXNetworkingProviderVtbl {
     /// `IUnknown::QueryInterface` (slot 0, `+0x00`).
-    pub query_interface:
-        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
     /// `IUnknown::AddRef` (slot 1, `+0x08`).
-    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IUnknown::Release` (slot 2, `+0x10`).
-    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `GetPreferredLocalUdpMultiplayerPort` (slot 3, `+0x18`).
     pub get_preferred_local_udp_multiplayer_port:
-        unsafe extern "win64" fn(this: *mut c_void, port: *mut u16) -> i32,
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, port: *mut u16) -> i32),
     /// `QueryPreferredLocalUdpMultiplayerPortAsync` (slot 4, `+0x20`).
-    pub query_preferred_local_udp_multiplayer_port_async:
-        unsafe extern "win64" fn(this: *mut c_void, async_block: *mut c_void) -> i32,
+    pub query_preferred_local_udp_multiplayer_port_async: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, async_block: *mut c_void) -> i32
+    ),
     /// `QueryPreferredLocalUdpMultiplayerPortAsyncResult` (slot 5, `+0x28`).
-    pub query_preferred_local_udp_multiplayer_port_async_result: unsafe extern "win64" fn(
-        this: *mut c_void,
-        async_block: *mut c_void,
-        port: *mut u16,
-    )
-        -> i32,
+    pub query_preferred_local_udp_multiplayer_port_async_result: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            async_block: *mut c_void,
+            port: *mut u16,
+        ) -> i32
+    ),
     /// `RegisterPreferredLocalUdpMultiplayerPortChanged` (slot 6, `+0x30`).
-    pub register_preferred_local_udp_multiplayer_port_changed: unsafe extern "win64" fn(
-        this: *mut c_void,
-        queue: *mut c_void,
-        context: *mut c_void,
-        callback: *const c_void,
-        token: *mut u64,
-    ) -> i32,
+    pub register_preferred_local_udp_multiplayer_port_changed: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            queue: *mut c_void,
+            context: *mut c_void,
+            callback: *const c_void,
+            token: *mut u64,
+        ) -> i32
+    ),
     /// `UnregisterPreferredLocalUdpMultiplayerPortChanged` (slot 7, `+0x38`).
-    pub unregister_preferred_local_udp_multiplayer_port_changed:
-        unsafe extern "win64" fn(this: *mut c_void, token: u64, wait: u8) -> u8,
+    pub unregister_preferred_local_udp_multiplayer_port_changed: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, token: u64, wait: u8) -> u8
+    ),
     /// `QuerySecurityInformationForUrlAsync` (slot 8, `+0x40`).
-    pub query_security_information_for_url_async: unsafe extern "win64" fn(
-        this: *mut c_void,
-        url: *const u8,
-        async_block: *mut c_void,
-    ) -> i32,
+    pub query_security_information_for_url_async: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            url: *const u8,
+            async_block: *mut c_void,
+        ) -> i32
+    ),
     /// `QuerySecurityInformationForUrlAsyncResultSize` (slot 9, `+0x48`).
-    pub query_security_information_for_url_async_result_size: unsafe extern "win64" fn(
-        this: *mut c_void,
-        async_block: *mut c_void,
-        result_size: *mut usize,
-    ) -> i32,
+    pub query_security_information_for_url_async_result_size: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            async_block: *mut c_void,
+            result_size: *mut usize,
+        ) -> i32
+    ),
     /// `QuerySecurityInformationForUrlAsyncResult` (slot 10, `+0x50`).
-    pub query_security_information_for_url_async_result: unsafe extern "win64" fn(
-        this: *mut c_void,
-        async_block: *mut c_void,
-        result_size: usize,
-        result_used: *mut usize,
-        result: *mut u8,
-        info: *mut *mut c_void,
-    ) -> i32,
+    pub query_security_information_for_url_async_result: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            async_block: *mut c_void,
+            result_size: usize,
+            result_used: *mut usize,
+            result: *mut u8,
+            info: *mut *mut c_void,
+        ) -> i32
+    ),
     /// `QuerySecurityInformationForUrlUtf16Async` (slot 11, `+0x58`).
-    pub query_security_information_for_url_utf16_async: unsafe extern "win64" fn(
-        this: *mut c_void,
-        url: *const u16,
-        async_block: *mut c_void,
-    ) -> i32,
+    pub query_security_information_for_url_utf16_async: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            url: *const u16,
+            async_block: *mut c_void,
+        ) -> i32
+    ),
     /// `QuerySecurityInformationForUrlUtf16AsyncResultSize` (slot 12, `+0x60`).
-    pub query_security_information_for_url_utf16_async_result_size: unsafe extern "win64" fn(
-        this: *mut c_void,
-        async_block: *mut c_void,
-        result_size: *mut usize,
-    )
-        -> i32,
+    pub query_security_information_for_url_utf16_async_result_size: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            async_block: *mut c_void,
+            result_size: *mut usize,
+        ) -> i32
+    ),
     /// `QuerySecurityInformationForUrlUtf16AsyncResult` (slot 13, `+0x68`).
-    pub query_security_information_for_url_utf16_async_result: unsafe extern "win64" fn(
-        this: *mut c_void,
-        async_block: *mut c_void,
-        result_size: usize,
-        result_used: *mut usize,
-        result: *mut u8,
-        info: *mut *mut c_void,
-    ) -> i32,
+    pub query_security_information_for_url_utf16_async_result: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            async_block: *mut c_void,
+            result_size: usize,
+            result_used: *mut usize,
+            result: *mut u8,
+            info: *mut *mut c_void,
+        ) -> i32
+    ),
     /// `QueryStatistics` (slot 14, `+0x70`).
-    pub query_statistics:
-        unsafe extern "win64" fn(this: *mut c_void, stat_type: u32, result: *mut c_void) -> i32,
+    pub query_statistics: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, stat_type: u32, result: *mut c_void) -> i32
+    ),
     /// `GetConnectivityHint` (slot 15, `+0x78`).
-    pub get_connectivity_hint:
-        unsafe extern "win64" fn(this: *mut c_void, hint: *mut XNetworkingConnectivityHint) -> i32,
+    pub get_connectivity_hint: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, hint: *mut XNetworkingConnectivityHint) -> i32
+    ),
     /// `RegisterConnectivityHintChanged` (slot 16, `+0x80`).
-    pub register_connectivity_hint_changed: unsafe extern "win64" fn(
-        this: *mut c_void,
-        queue: *mut c_void,
-        context: *mut c_void,
-        callback: *const c_void,
-        token_out: *mut u64,
-    ) -> i32,
+    pub register_connectivity_hint_changed: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            queue: *mut c_void,
+            context: *mut c_void,
+            callback: *const c_void,
+            token_out: *mut u64,
+        ) -> i32
+    ),
     /// `UnregisterConnectivityHintChanged` (slot 17, `+0x88`).
-    pub unregister_connectivity_hint_changed:
-        unsafe extern "win64" fn(this: *mut c_void, token: u64, wait: u8) -> u8,
+    pub unregister_connectivity_hint_changed: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, token: u64, wait: u8) -> u8
+    ),
 }
 
 #[repr(C)]
@@ -1017,6 +1070,7 @@ unsafe fn com_query_interface_single(
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xsystem_provider_query_interface(
     this: *mut c_void,
     riid: *const u8,
@@ -1037,7 +1091,9 @@ unsafe extern "win64" fn xsystem_provider_query_interface(
     // SAFETY: `ppv` is validated and `riid` is checked inside `com_query_interface_single`.
     unsafe { com_query_interface_single(this, &obj.refcount, IID_XSYSTEM_PROVIDER, riid, ppv) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xsystem_provider_add_ref(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -1046,7 +1102,9 @@ unsafe extern "win64" fn xsystem_provider_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const XSystemProviderObject) };
     com_add_ref_count(&obj.refcount)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xsystem_provider_release(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -1057,7 +1115,9 @@ unsafe extern "win64" fn xsystem_provider_release(this: *mut c_void) -> u32 {
     // SAFETY: `obj` was allocated as `Box<XSystemProviderObject>`.
     unsafe { com_release_obj(obj, refcount_ptr) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xsystem_provider_get_console_id(
     this: *mut c_void,
     console_id_size: usize,
@@ -1070,7 +1130,9 @@ unsafe extern "win64" fn xsystem_provider_get_console_id(
     // SAFETY: delegates to `win64_xsystem_get_console_id` with caller-validated buffers.
     unsafe { win64_xsystem_get_console_id(console_id_size, console_id, console_id_used) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xsystem_provider_get_xbox_live_sandbox_id(
     this: *mut c_void,
     sandbox_id_size: usize,
@@ -1083,7 +1145,9 @@ unsafe extern "win64" fn xsystem_provider_get_xbox_live_sandbox_id(
     // SAFETY: delegates to `win64_xsystem_get_xbox_live_sandbox_id` with caller-validated buffers.
     unsafe { win64_xsystem_get_xbox_live_sandbox_id(sandbox_id_size, sandbox_id, sandbox_id_used) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xsystem_provider_get_app_specific_device_id(
     this: *mut c_void,
     app_specific_device_id_size: usize,
@@ -1102,7 +1166,9 @@ unsafe extern "win64" fn xsystem_provider_get_app_specific_device_id(
         )
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xgame_provider_query_interface(
     this: *mut c_void,
     riid: *const u8,
@@ -1123,7 +1189,9 @@ unsafe extern "win64" fn xgame_provider_query_interface(
     // SAFETY: `ppv` is validated and `riid` is checked inside `com_query_interface_single`.
     unsafe { com_query_interface_single(this, &obj.refcount, IID_XGAME_PROVIDER, riid, ppv) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xgame_provider_add_ref(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -1132,7 +1200,9 @@ unsafe extern "win64" fn xgame_provider_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const XGameProviderObject) };
     com_add_ref_count(&obj.refcount)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xgame_provider_release(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -1143,7 +1213,9 @@ unsafe extern "win64" fn xgame_provider_release(this: *mut c_void) -> u32 {
     // SAFETY: `obj` was allocated as `Box<XGameProviderObject>`.
     unsafe { com_release_obj(obj, refcount_ptr) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xgame_provider_get_xbox_title_id(
     this: *mut c_void,
     title_id: *mut u32,
@@ -1154,7 +1226,9 @@ unsafe extern "win64" fn xgame_provider_get_xbox_title_id(
     // SAFETY: delegates to `win64_xgame_get_xbox_title_id` with caller-validated pointer.
     unsafe { win64_xgame_get_xbox_title_id(title_id) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xgame_provider_launch_title(
     _this: *mut c_void,
     a1: usize,
@@ -1166,7 +1240,9 @@ unsafe extern "win64" fn xgame_provider_launch_title(
     ));
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_query_interface(
     this: *mut c_void,
     riid: *const u8,
@@ -1187,7 +1263,9 @@ unsafe extern "win64" fn xnetworking_provider_query_interface(
     // SAFETY: `ppv` is validated and `riid` is checked inside `com_query_interface_single`.
     unsafe { com_query_interface_single(this, &obj.refcount, IID_XNETWORKING_PROVIDER, riid, ppv) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_add_ref(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -1196,7 +1274,9 @@ unsafe extern "win64" fn xnetworking_provider_add_ref(this: *mut c_void) -> u32 
     let obj = unsafe { &*(this as *const XNetworkingProviderObject) };
     com_add_ref_count(&obj.refcount)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_release(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -1207,7 +1287,9 @@ unsafe extern "win64" fn xnetworking_provider_release(this: *mut c_void) -> u32 
     // SAFETY: `obj` was allocated as `Box<XNetworkingProviderObject>`.
     unsafe { com_release_obj(obj, refcount_ptr) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_get_preferred_local_udp_multiplayer_port(
     this: *mut c_void,
     port: *mut u16,
@@ -1229,7 +1311,9 @@ unsafe extern "win64" fn xnetworking_provider_get_preferred_local_udp_multiplaye
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_query_preferred_local_udp_multiplayer_port_async(
     _this: *mut c_void,
     _async_block: *mut c_void,
@@ -1239,7 +1323,9 @@ unsafe extern "win64" fn xnetworking_provider_query_preferred_local_udp_multipla
     );
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_query_preferred_local_udp_multiplayer_port_async_result(
     _this: *mut c_void,
     _async_block: *mut c_void,
@@ -1250,7 +1336,9 @@ unsafe extern "win64" fn xnetworking_provider_query_preferred_local_udp_multipla
     );
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_register_preferred_local_udp_multiplayer_port_changed(
     _this: *mut c_void,
     _queue: *mut c_void,
@@ -1263,7 +1351,9 @@ unsafe extern "win64" fn xnetworking_provider_register_preferred_local_udp_multi
     );
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_unregister_preferred_local_udp_multiplayer_port_changed(
     _this: *mut c_void,
     token: u64,
@@ -1274,7 +1364,9 @@ unsafe extern "win64" fn xnetworking_provider_unregister_preferred_local_udp_mul
     ));
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url_async(
     _this: *mut c_void,
     _url: *const u8,
@@ -1285,7 +1377,9 @@ unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url
     );
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url_async_result_size(
     _this: *mut c_void,
     _async_block: *mut c_void,
@@ -1296,7 +1390,9 @@ unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url
     );
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url_async_result(
     _this: *mut c_void,
     _async_block: *mut c_void,
@@ -1310,7 +1406,9 @@ unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url
     );
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url_utf16_async(
     _this: *mut c_void,
     _url: *const u16,
@@ -1321,7 +1419,9 @@ unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url
     );
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url_utf16_async_result_size(
     _this: *mut c_void,
     _async_block: *mut c_void,
@@ -1332,7 +1432,9 @@ unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url
     );
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url_utf16_async_result(
     _this: *mut c_void,
     _async_block: *mut c_void,
@@ -1346,7 +1448,9 @@ unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url
     );
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_query_statistics(
     _this: *mut c_void,
     stat_type: u32,
@@ -1357,7 +1461,9 @@ unsafe extern "win64" fn xnetworking_provider_query_statistics(
     ));
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_get_connectivity_hint(
     this: *mut c_void,
     hint: *mut XNetworkingConnectivityHint,
@@ -1391,7 +1497,9 @@ unsafe extern "win64" fn xnetworking_provider_get_connectivity_hint(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_register_connectivity_hint_changed(
     this: *mut c_void,
     _queue: *mut c_void,
@@ -1431,7 +1539,9 @@ unsafe extern "win64" fn xnetworking_provider_register_connectivity_hint_changed
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xnetworking_provider_unregister_connectivity_hint_changed(
     this: *mut c_void,
     token: u64,
@@ -1451,6 +1561,7 @@ unsafe extern "win64" fn xnetworking_provider_unregister_connectivity_hint_chang
         ));
     }
     u8::from(removed)
+}
 }
 
 fn xsystem_provider_vtbl() -> &'static IXSystemProviderVtbl {
@@ -1528,6 +1639,7 @@ fn xnetworking_provider_vtbl() -> &'static IXNetworkingProviderVtbl {
     &VTBL
 }
 
+nyxia_guest_fn! {
 /// `QueryApiImpl(provider_id, interface_id, ppv_object) -> HRESULT`.
 ///
 /// # Safety
@@ -1596,7 +1708,9 @@ pub unsafe extern "win64" fn win64_query_api_impl(
     ));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XTaskQueueCreate(work_mode, completion_mode, queue) -> HRESULT`.
 ///
 /// # Safety
@@ -1635,7 +1749,9 @@ pub unsafe extern "win64" fn win64_xtask_queue_create(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XTaskQueueCloseHandle(queue)`.
 pub extern "win64" fn win64_xtask_queue_close_handle(queue: XTaskQueueHandle) {
     if queue.is_null() {
@@ -1660,7 +1776,9 @@ pub extern "win64" fn win64_xtask_queue_close_handle(queue: XTaskQueueHandle) {
         state.completion.shutdown();
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `XTaskQueueDuplicateHandle(queue, duplicated_queue) -> HRESULT`.
 ///
 /// # Safety
@@ -1688,7 +1806,9 @@ pub unsafe extern "win64" fn win64_xtask_queue_duplicate_handle(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XTaskQueueGetCurrentProcessTaskQueue(queue) -> bool`.
 ///
 /// # Safety
@@ -1731,7 +1851,9 @@ pub unsafe extern "win64" fn win64_xtask_queue_get_current_process_task_queue(
     let hr = unsafe { win64_xtask_queue_duplicate_handle(handle, queue) };
     hr == S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XTaskQueueSetCurrentProcessTaskQueue(queue)`.
 pub extern "win64" fn win64_xtask_queue_set_current_process_task_queue(queue: XTaskQueueHandle) {
     let old_handle = {
@@ -1757,7 +1879,9 @@ pub extern "win64" fn win64_xtask_queue_set_current_process_task_queue(queue: XT
         win64_xtask_queue_close_handle(old);
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `XTaskQueueSubmitCallback(queue, port, context, callback) -> HRESULT`.
 ///
 /// # Safety
@@ -1780,7 +1904,9 @@ pub unsafe extern "win64" fn win64_xtask_queue_submit_callback(
     // SAFETY: delegates to delayed submission with `delay_ms = 0`.
     unsafe { win64_xtask_queue_submit_delayed_callback(queue, port, 0, context, callback) }
 }
+}
 
+nyxia_guest_fn! {
 /// `XTaskQueueSubmitDelayedCallback(queue, port, delay_ms, context, callback) -> HRESULT`.
 ///
 /// # Safety
@@ -1839,7 +1965,9 @@ pub unsafe extern "win64" fn win64_xtask_queue_submit_delayed_callback(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XTaskQueueDispatch(queue, port, timeout_ms) -> bool`.
 pub extern "win64" fn win64_xtask_queue_dispatch(
     queue: XTaskQueueHandle,
@@ -1864,7 +1992,9 @@ pub extern "win64" fn win64_xtask_queue_dispatch(
         false
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `XAsyncGetStatus(async_block, wait) -> HRESULT`.
 ///
 /// # Safety
@@ -1892,7 +2022,9 @@ pub unsafe extern "win64" fn win64_xasync_get_status(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `XAsyncWait(async_block, timeout_ms) -> HRESULT`.
 ///
 /// Waits up to `timeout_ms` milliseconds (`0xFFFF_FFFF` for infinite) for the
@@ -1941,7 +2073,9 @@ pub unsafe extern "win64" fn win64_xasync_wait(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `XAsyncGetResultSize(async_block, buffer_size) -> HRESULT`.
 ///
 /// # Safety
@@ -1971,7 +2105,9 @@ pub unsafe extern "win64" fn win64_xasync_get_result_size(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `XAsyncCancel(async_block)`.
 ///
 /// # Safety
@@ -2017,7 +2153,9 @@ pub unsafe extern "win64" fn win64_xasync_cancel(async_block: *mut XAsyncBlock) 
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `XUserAddAsync(options, async_block) -> HRESULT`.
 ///
 /// # Safety
@@ -2044,7 +2182,9 @@ pub unsafe extern "win64" fn win64_xuser_add_async(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XUserAddResult(async_block, new_user) -> HRESULT`.
 ///
 /// # Safety
@@ -2081,7 +2221,9 @@ pub unsafe extern "win64" fn win64_xuser_add_result(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `XUserCloseHandle(user)`.
 pub extern "win64" fn win64_xuser_close_handle(user: XUserHandle) {
     if user.is_null() {
@@ -2096,7 +2238,9 @@ pub extern "win64" fn win64_xuser_close_handle(user: XUserHandle) {
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `XUserDuplicateHandle(user, duplicated_user) -> HRESULT`.
 ///
 /// # Safety
@@ -2124,7 +2268,9 @@ pub unsafe extern "win64" fn win64_xuser_duplicate_handle(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XUserGetId(user, user_id) -> HRESULT`.
 ///
 /// # Safety
@@ -2143,7 +2289,9 @@ pub unsafe extern "win64" fn win64_xuser_get_id(user: XUserHandle, user_id: *mut
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XUserGetGamertag(user, component, gamertag_size, gamertag, gamertag_used) -> HRESULT`.
 ///
 /// # Safety
@@ -2163,7 +2311,9 @@ pub unsafe extern "win64" fn win64_xuser_get_gamertag(
     // SAFETY: caller guarantees `gamertag` and `gamertag_used` validity per contract.
     unsafe { write_utf8_z_field(SYNTHETIC_GAMERTAG, gamertag_size, gamertag, gamertag_used) }
 }
+}
 
+nyxia_guest_fn! {
 /// `XUserGetState(user, state) -> HRESULT`.
 ///
 /// # Safety
@@ -2182,7 +2332,9 @@ pub unsafe extern "win64" fn win64_xuser_get_state(user: XUserHandle, state: *mu
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XSystemGetDeviceType() -> u32`.
 pub extern "win64" fn win64_xsystem_get_device_type() -> u32 {
     if crate::trace::hle_trace_stderr_enabled() {
@@ -2192,7 +2344,9 @@ pub extern "win64" fn win64_xsystem_get_device_type() -> u32 {
     }
     XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X
 }
+}
 
+nyxia_guest_fn! {
 /// `XSystemGetConsoleId(console_id_size, console_id, console_id_used) -> HRESULT`.
 ///
 /// # Safety
@@ -2214,7 +2368,9 @@ pub unsafe extern "win64" fn win64_xsystem_get_console_id(
         )
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `XSystemGetAppSpecificDeviceId(size, id, used) -> HRESULT`.
 ///
 /// # Safety
@@ -2236,7 +2392,9 @@ pub unsafe extern "win64" fn win64_xsystem_get_app_specific_device_id(
         )
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `XGameGetXboxTitleId(title_id) -> HRESULT`.
 ///
 /// # Safety
@@ -2252,7 +2410,9 @@ pub unsafe extern "win64" fn win64_xgame_get_xbox_title_id(title_id: *mut u32) -
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XSystemGetXboxLiveSandboxId(sandbox_id_size, sandbox_id, sandbox_id_used) -> HRESULT`.
 ///
 /// # Safety
@@ -2278,6 +2438,7 @@ pub unsafe extern "win64" fn win64_xsystem_get_xbox_live_sandbox_id(
     }
     hr
 }
+}
 
 fn copy_fixed_cstr<const N: usize>(src: &[u8]) -> [u8; N] {
     let mut buf = [0u8; N];
@@ -2286,6 +2447,7 @@ fn copy_fixed_cstr<const N: usize>(src: &[u8]) -> [u8; N] {
     buf
 }
 
+nyxia_guest_fn! {
 /// `XSystemGetAnalyticsInfo() -> XSystemAnalyticsInfo`.
 pub extern "win64" fn win64_xsystem_get_analytics_info() -> XSystemAnalyticsInfo {
     if crate::trace::hle_trace_stderr_enabled() {
@@ -2304,7 +2466,9 @@ pub extern "win64" fn win64_xsystem_get_analytics_info() -> XSystemAnalyticsInfo
         form: copy_fixed_cstr(b"Xbox Series X"),
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `XSystemGetInstallationId(installation_id) -> HRESULT`.
 ///
 /// # Safety
@@ -2327,7 +2491,9 @@ pub unsafe extern "win64" fn win64_xsystem_get_installation_id(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XErrorSetCallback(callback, context)`.
 pub extern "win64" fn win64_xerror_set_callback(
     callback: Option<XErrorCallback>,
@@ -2337,7 +2503,9 @@ pub extern "win64" fn win64_xerror_set_callback(
     guard.callback = callback.map(|cb| cb as usize);
     guard.context = context as usize;
 }
+}
 
+nyxia_guest_fn! {
 /// `XErrorSetOptions(options_debugger_present, options_debugger_not_present)`.
 pub extern "win64" fn win64_xerror_set_options(
     options_debugger_present: u32,
@@ -2347,7 +2515,9 @@ pub extern "win64" fn win64_xerror_set_options(
     guard.options_debugger_present = options_debugger_present;
     guard.options_debugger_not_present = options_debugger_not_present;
 }
+}
 
+nyxia_guest_fn! {
 /// `XErrorReport(hr, msg) -> bool`.
 ///
 /// # Safety
@@ -2374,18 +2544,24 @@ pub unsafe extern "win64" fn win64_xerror_report(hr: i32, msg: *const u8) -> u8 
     ));
     0
 }
+}
 
+nyxia_guest_fn! {
 /// `XThreadIsTimeSensitive() -> bool`.
 pub extern "win64" fn win64_xthread_is_time_sensitive() -> bool {
     THREAD_TIME_SENSITIVE.with(std::cell::Cell::get)
 }
+}
 
+nyxia_guest_fn! {
 /// `XThreadSetTimeSensitive(is_time_sensitive) -> HRESULT`.
 pub extern "win64" fn win64_xthread_set_time_sensitive(is_time_sensitive: bool) -> i32 {
     THREAD_TIME_SENSITIVE.with(|flag| flag.set(is_time_sensitive));
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `XThreadAssertNotTimeSensitive()`.
 pub extern "win64" fn win64_xthread_assert_not_time_sensitive() {
     if THREAD_TIME_SENSITIVE.with(std::cell::Cell::get) {
@@ -2393,6 +2569,7 @@ pub extern "win64" fn win64_xthread_assert_not_time_sensitive() {
             "XThreadAssertNotTimeSensitive() called on time-sensitive thread".to_string(),
         );
     }
+}
 }
 
 /// Register all Xbox GDK, XAudio2, and DirectStorage HLE exports in `registry`.

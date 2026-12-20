@@ -1,6 +1,7 @@
 //! Clean-room synthetic tests for M8I: `D3D12XboxCreateDevice`, the `ID3D12Device`..`ID3D12Device11`
 //! IIDs, the canonical 80-slot public device vtable, and the bounded Xbox discovery region.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
@@ -73,31 +74,38 @@ macro_rules! slot_fn {
     };
 }
 
-type Slot25Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    *mut c_void,
-    u32,
-    u32,
-    *const D3D12_RESOURCE_DESC,
-) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
-type Slot26Fn =
-    unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32) -> *mut D3D12_HEAP_PROPERTIES;
-type Slot56Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    *mut c_void,
-    u32,
-    u32,
-    *const D3D12_RESOURCE_DESC,
-    *mut c_void,
-) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
-type Slot68Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    *mut c_void,
-    u32,
-    u32,
-    *const c_void,
-    *mut c_void,
-) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+type Slot25Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        *const D3D12_RESOURCE_DESC,
+    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO
+);
+type Slot26Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32) -> *mut D3D12_HEAP_PROPERTIES
+);
+type Slot56Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        *const D3D12_RESOURCE_DESC,
+        *mut c_void,
+    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO
+);
+type Slot68Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        u32,
+        *const c_void,
+        *mut c_void,
+    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO
+);
 
 fn mut_ptr<T>(value: &mut T) -> *mut c_void {
     std::ptr::from_mut(value).cast()
@@ -705,16 +713,18 @@ fn device_vtable_raw_slot_dispatch() {
     let vtbl = unsafe { *(dp as *const *const usize) };
 
     // Slot 27: CreateCommittedResource with an upload-heap buffer.
-    type CreateCommittedResourceFn = unsafe extern "win64" fn(
-        *mut c_void,
-        *const D3D12_HEAP_PROPERTIES,
-        D3D12_HEAP_FLAGS,
-        *const D3D12_RESOURCE_DESC,
-        D3D12_RESOURCE_STATES,
-        *const c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT;
+    type CreateCommittedResourceFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_HEAP_PROPERTIES,
+            D3D12_HEAP_FLAGS,
+            *const D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_STATES,
+            *const c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    );
     let create_committed_resource = slot_fn!(vtbl, 27usize, CreateCommittedResourceFn);
     let heap_props = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
     let desc = D3D12_RESOURCE_DESC::buffer(256, D3D12_RESOURCE_FLAG_NONE);
@@ -766,13 +776,15 @@ fn device_vtable_raw_slot_dispatch() {
     assert!(info.alignment >= 1);
 
     // Slot 36: CreateFence.
-    type CreateFenceFn = unsafe extern "win64" fn(
-        *mut c_void,
-        u64,
-        D3D12_FENCE_FLAGS,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT;
+    type CreateFenceFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u64,
+            D3D12_FENCE_FLAGS,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    );
     let create_fence = slot_fn!(vtbl, 36usize, CreateFenceFn);
     let mut fence_ptr: *mut c_void = std::ptr::null_mut();
     assert_eq!(
@@ -793,7 +805,8 @@ fn device_vtable_raw_slot_dispatch() {
     }
 
     // Slot 24: CopyDescriptorsSimple void no-op with null/sentinel args.
-    type CopyDescriptorsSimpleFn = unsafe extern "win64" fn(*mut c_void, u32, usize, usize, u32);
+    type CopyDescriptorsSimpleFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, usize, usize, u32));
     let copy_simple = slot_fn!(vtbl, 24usize, CopyDescriptorsSimpleFn);
     unsafe {
         copy_simple(dp, 0xFFFF_FFFF, usize::MAX, usize::MAX, 0xFFFF_FFFF);
@@ -802,7 +815,8 @@ fn device_vtable_raw_slot_dispatch() {
 
     // Slot 79: CreateSampler2 invalid-argument safe void call (the invalid destination
     // handle is rejected before the sentinel descriptor pointer is read).
-    type CreateSampler2Fn = unsafe extern "win64" fn(*mut c_void, *const c_void, usize);
+    type CreateSampler2Fn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const c_void, usize));
     let create_sampler2 = slot_fn!(vtbl, 79usize, CreateSampler2Fn);
     unsafe {
         create_sampler2(dp, 0xDEAD_BEEFusize as *const c_void, usize::MAX);
@@ -810,7 +824,8 @@ fn device_vtable_raw_slot_dispatch() {
     }
 
     // All HRESULT E_NOTIMPL slots return E_NOTIMPL with sentinel and null args.
-    type HrSlotFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
+    type HrSlotFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT);
     let notimpl_slots = [
         30usize, 31, 32, 33, 40, 44, 45, 46, 49, 50, 51, 52, 53, 55, 57, 59, 60, 61, 62, 65, 66,
         67, 74, 75,
@@ -887,13 +902,15 @@ fn new_public_stubs_dispatch_and_values() {
     assert!(unsafe { get_props(std::ptr::null_mut(), dp, 0x5A, D3D12_HEAP_TYPE_UPLOAD) }.is_null());
 
     // Slot 37: GetDeviceRemovedReason -> S_OK.
-    type GetDeviceRemovedReasonFn = unsafe extern "win64" fn(*mut c_void) -> HRESULT;
+    type GetDeviceRemovedReasonFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> HRESULT);
     let removed_reason = slot_fn!(vtbl, 37usize, GetDeviceRemovedReasonFn);
     assert_eq!(unsafe { removed_reason(dp) }, S_OK);
     assert_eq!(unsafe { removed_reason(std::ptr::null_mut()) }, S_OK);
 
     // Slot 43: GetAdapterLuid writes zero LUID and returns RetVal, or null for null RetVal.
-    type GetAdapterLuidFn = unsafe extern "win64" fn(*mut c_void, *mut LUID) -> *mut LUID;
+    type GetAdapterLuidFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut LUID) -> *mut LUID);
     let get_luid = slot_fn!(vtbl, 43usize, GetAdapterLuidFn);
     let mut luid = LUID {
         low_part: 0x1234_5678,
@@ -1033,7 +1050,7 @@ fn new_public_stubs_dispatch_and_values() {
 
     // Slot 64: CheckDriverMatchingIdentifier -> unsupported type (1).
     type CheckDriverMatchingIdentifierFn =
-        unsafe extern "win64" fn(*mut c_void, u32, *const c_void) -> i32;
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const c_void) -> i32);
     let check_identifier = slot_fn!(vtbl, 64usize, CheckDriverMatchingIdentifierFn);
     assert_eq!(unsafe { check_identifier(dp, 0, std::ptr::null()) }, 1);
     assert_eq!(
@@ -1048,15 +1065,17 @@ fn new_public_stubs_dispatch_and_values() {
     );
 
     // Slot 23: CopyDescriptors void no-op with sentinel args.
-    type CopyDescriptorsFn = unsafe extern "win64" fn(
-        *mut c_void,
-        u32,
-        *const c_void,
-        *const u32,
-        u32,
-        *const c_void,
-        *const u32,
-        u32,
+    type CopyDescriptorsFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            *const c_void,
+            *const u32,
+            u32,
+            *const c_void,
+            *const u32,
+            u32,
+        )
     );
     let copy_descriptors = slot_fn!(vtbl, 23usize, CopyDescriptorsFn);
     unsafe {
@@ -1083,15 +1102,17 @@ fn new_public_stubs_dispatch_and_values() {
     }
 
     // Slot 42: GetResourceTiling void no-op, sentinel out-buffers unchanged.
-    type GetResourceTilingFn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *mut u32,
-        *mut c_void,
-        *mut c_void,
-        *mut u32,
-        u32,
-        *mut c_void,
+    type GetResourceTilingFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut u32,
+            *mut c_void,
+            *mut c_void,
+            *mut u32,
+            u32,
+            *mut c_void,
+        )
     );
     let get_resource_tiling = slot_fn!(vtbl, 42usize, GetResourceTilingFn);
     let mut u32_out = [0x1111_2222u32; 4];
@@ -1113,7 +1134,7 @@ fn new_public_stubs_dispatch_and_values() {
     assert_eq!(buf_out, buf_before);
 
     // Slot 58: RemoveDevice void no-op.
-    type RemoveDeviceFn = unsafe extern "win64" fn(*mut c_void);
+    type RemoveDeviceFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void));
     let remove_device = slot_fn!(vtbl, 58usize, RemoveDeviceFn);
     unsafe {
         remove_device(dp);
@@ -1121,7 +1142,8 @@ fn new_public_stubs_dispatch_and_values() {
     }
 
     // Slot 63: GetRaytracingAccelerationStructurePrebuildInfo void no-op, output untouched.
-    type PrebuildInfoFn = unsafe extern "win64" fn(*mut c_void, *const c_void, *mut c_void);
+    type PrebuildInfoFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const c_void, *mut c_void));
     let prebuild_info = slot_fn!(vtbl, 63usize, PrebuildInfoFn);
     let mut info_out = [0xA5u8; 48];
     let info_before = info_out;
@@ -1136,7 +1158,8 @@ fn new_public_stubs_dispatch_and_values() {
     assert_eq!(info_out, info_before);
 
     // Slot 71: CreateSamplerFeedbackUnorderedAccessView void no-op.
-    type SamplerFeedbackFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, usize);
+    type SamplerFeedbackFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, usize));
     let sampler_feedback = slot_fn!(vtbl, 71usize, SamplerFeedbackFn);
     unsafe {
         sampler_feedback(
@@ -1154,16 +1177,18 @@ fn new_public_stubs_dispatch_and_values() {
     }
 
     // Slot 72: GetCopyableFootprints1 void no-op, sentinel outputs untouched.
-    type GetCopyableFootprints1Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *const c_void,
-        u32,
-        u32,
-        u64,
-        *mut c_void,
-        *mut u32,
-        *mut u64,
-        *mut u64,
+    type GetCopyableFootprints1Fn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const c_void,
+            u32,
+            u32,
+            u64,
+            *mut c_void,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        )
     );
     let footprints1 = slot_fn!(vtbl, 72usize, GetCopyableFootprints1Fn);
     let mut layouts = [0xA5u8; 48];
@@ -1211,19 +1236,21 @@ fn xbox_discovery_region_is_safe_e_notimpl() {
     let dev = create_device(host);
     let dvt = unsafe { &*dev.vtbl };
     let vtbl = unsafe { *(dev.as_void_ptr() as *const *const usize) };
-    type XboxSlotFn = unsafe extern "win64" fn(
-        *mut c_void,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-    ) -> i32;
+    type XboxSlotFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+        ) -> i32
+    );
     let mut seen = HashSet::new();
     for i in 0..XBOX_DEVICE_EXT_SLOT_COUNT {
         let slot = XBOX_DEVICE_EXT_BASE_SLOT as usize + i;

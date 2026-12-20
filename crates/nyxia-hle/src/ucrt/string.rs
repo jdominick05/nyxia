@@ -35,6 +35,7 @@ unsafe fn wcstr_len(s: *const u16) -> usize {
     i
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strcmp(s1: *const u8, s2: *const u8) -> i32 {
     if s1.is_null() || s2.is_null() {
         return if s1 == s2 {
@@ -56,7 +57,9 @@ unsafe extern "win64" fn win64_strcmp(s1: *const u8, s2: *const u8) -> i32 {
         i += 1;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strncmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
     if n == 0 {
         return 0;
@@ -80,7 +83,9 @@ unsafe extern "win64" fn win64_strncmp(s1: *const u8, s2: *const u8, n: usize) -
     }
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_stricmp(s1: *const u8, s2: *const u8) -> i32 {
     if s1.is_null() || s2.is_null() {
         return if s1 == s2 {
@@ -102,7 +107,9 @@ unsafe extern "win64" fn win64_stricmp(s1: *const u8, s2: *const u8) -> i32 {
         i += 1;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strnicmp(s1: *const u8, s2: *const u8, n: usize) -> i32 {
     if n == 0 {
         return 0;
@@ -126,7 +133,9 @@ unsafe extern "win64" fn win64_strnicmp(s1: *const u8, s2: *const u8, n: usize) 
     }
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strcpy(dst: *mut u8, src: *const u8) -> *mut u8 {
     if dst.is_null() || src.is_null() {
         return dst;
@@ -137,7 +146,9 @@ unsafe extern "win64" fn win64_strcpy(dst: *mut u8, src: *const u8) -> *mut u8 {
     unsafe { std::ptr::copy_nonoverlapping(src, dst, len + 1) };
     dst
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strcpy_s(dst: *mut u8, dst_size: usize, src: *const u8) -> i32 {
     if dst.is_null() || dst_size == 0 {
         set_errno_val(EINVAL);
@@ -161,7 +172,9 @@ unsafe extern "win64" fn win64_strcpy_s(dst: *mut u8, dst_size: usize, src: *con
     unsafe { std::ptr::copy_nonoverlapping(src, dst, len + 1) };
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strcat(dst: *mut u8, src: *const u8) -> *mut u8 {
     if dst.is_null() || src.is_null() {
         return dst;
@@ -174,7 +187,9 @@ unsafe extern "win64" fn win64_strcat(dst: *mut u8, src: *const u8) -> *mut u8 {
     unsafe { std::ptr::copy_nonoverlapping(src, dst.add(dlen), slen + 1) };
     dst
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strcat_s(dst: *mut u8, dst_size: usize, src: *const u8) -> i32 {
     if dst.is_null() || dst_size == 0 {
         set_errno_val(EINVAL);
@@ -209,7 +224,9 @@ unsafe extern "win64" fn win64_strcat_s(dst: *mut u8, dst_size: usize, src: *con
     unsafe { std::ptr::copy_nonoverlapping(src, dst.add(dlen), slen + 1) };
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strncpy(dst: *mut u8, src: *const u8, count: usize) -> *mut u8 {
     if dst.is_null() || src.is_null() || count == 0 {
         return dst;
@@ -232,7 +249,9 @@ unsafe extern "win64" fn win64_strncpy(dst: *mut u8, src: *const u8, count: usiz
     }
     dst
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strncpy_s(
     dst: *mut u8,
     dst_size: usize,
@@ -270,7 +289,9 @@ unsafe extern "win64" fn win64_strncpy_s(
     }
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strncat(dst: *mut u8, src: *const u8, count: usize) -> *mut u8 {
     if dst.is_null() || src.is_null() {
         return dst;
@@ -292,7 +313,9 @@ unsafe extern "win64" fn win64_strncat(dst: *mut u8, src: *const u8, count: usiz
     unsafe { *dst.add(dlen + i) = 0 };
     dst
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strcspn(s: *const u8, reject: *const u8) -> usize {
     if s.is_null() {
         return 0;
@@ -323,7 +346,9 @@ unsafe extern "win64" fn win64_strcspn(s: *const u8, reject: *const u8) -> usize
         i += 1;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strpbrk(s: *const u8, accept: *const u8) -> *mut u8 {
     if s.is_null() || accept.is_null() {
         return std::ptr::null_mut();
@@ -351,6 +376,7 @@ unsafe extern "win64" fn win64_strpbrk(s: *const u8, accept: *const u8) -> *mut 
         i += 1;
     }
 }
+}
 
 unsafe fn is_delim(ch: u8, delim: *const u8) -> bool {
     let mut j = 0usize;
@@ -367,6 +393,7 @@ unsafe fn is_delim(ch: u8, delim: *const u8) -> bool {
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strtok_s(
     str_ptr: *mut u8,
     delim: *const u8,
@@ -416,7 +443,9 @@ unsafe extern "win64" fn win64_strtok_s(
     }
     token
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strtok(str_ptr: *mut u8, delim: *const u8) -> *mut u8 {
     STRTOK_STATE.with(|cell| {
         let mut ctx = cell.get();
@@ -426,12 +455,16 @@ unsafe extern "win64" fn win64_strtok(str_ptr: *mut u8, delim: *const u8) -> *mu
         tok
     })
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcslen(s: *const u16) -> usize {
     // SAFETY: caller guarantees NUL-terminated wide string.
     unsafe { wcstr_len(s) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcscmp(s1: *const u16, s2: *const u16) -> i32 {
     if s1.is_null() || s2.is_null() {
         return if s1 == s2 {
@@ -453,6 +486,7 @@ unsafe extern "win64" fn win64_wcscmp(s1: *const u16, s2: *const u16) -> i32 {
         i += 1;
     }
 }
+}
 
 fn ascii_lower_u16(c: u16) -> u16 {
     if (b'A' as u16..=b'Z' as u16).contains(&c) {
@@ -462,6 +496,7 @@ fn ascii_lower_u16(c: u16) -> u16 {
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcsicoll(s1: *const u16, s2: *const u16) -> i32 {
     if s1.is_null() || s2.is_null() {
         return if s1 == s2 {
@@ -483,7 +518,9 @@ unsafe extern "win64" fn win64_wcsicoll(s1: *const u16, s2: *const u16) -> i32 {
         i += 1;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcsnicmp(s1: *const u16, s2: *const u16, n: usize) -> i32 {
     if n == 0 {
         return 0;
@@ -507,7 +544,9 @@ unsafe extern "win64" fn win64_wcsnicmp(s1: *const u16, s2: *const u16, n: usize
     }
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcscat_s(dst: *mut u16, dst_elems: usize, src: *const u16) -> i32 {
     if dst.is_null() || dst_elems == 0 {
         set_errno_val(EINVAL);
@@ -541,7 +580,9 @@ unsafe extern "win64" fn win64_wcscat_s(dst: *mut u16, dst_elems: usize, src: *c
     unsafe { std::ptr::copy_nonoverlapping(src, dst.add(dlen), slen + 1) };
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcsncpy(dst: *mut u16, src: *const u16, count: usize) -> *mut u16 {
     if dst.is_null() || src.is_null() || count == 0 {
         return dst;
@@ -564,33 +605,47 @@ unsafe extern "win64" fn win64_wcsncpy(dst: *mut u16, src: *const u16, count: us
     }
     dst
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_isalnum(c: i32) -> i32 {
     i32::from(u8::try_from(c).is_ok_and(|b| b.is_ascii_alphanumeric()))
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_isalpha(c: i32) -> i32 {
     i32::from(u8::try_from(c).is_ok_and(|b| b.is_ascii_alphabetic()))
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_isdigit(c: i32) -> i32 {
     i32::from(u8::try_from(c).is_ok_and(|b| b.is_ascii_digit()))
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_islower(c: i32) -> i32 {
     i32::from(u8::try_from(c).is_ok_and(|b| b.is_ascii_lowercase()))
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_isspace(c: i32) -> i32 {
     i32::from(
         u8::try_from(c).is_ok_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)),
     )
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_isxdigit(c: i32) -> i32 {
     i32::from(u8::try_from(c).is_ok_and(|b| b.is_ascii_hexdigit()))
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_tolower(c: i32) -> i32 {
     if let Ok(b) = u8::try_from(c) {
         b.to_ascii_lowercase() as i32
@@ -598,7 +653,9 @@ unsafe extern "win64" fn win64_tolower(c: i32) -> i32 {
         c
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_toupper(c: i32) -> i32 {
     if let Ok(b) = u8::try_from(c) {
         b.to_ascii_uppercase() as i32
@@ -606,27 +663,39 @@ unsafe extern "win64" fn win64_toupper(c: i32) -> i32 {
         c
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_isupper(c: i32) -> i32 {
     i32::from(u8::try_from(c).is_ok_and(|b| b.is_ascii_uppercase()))
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_iswalnum(c: u16) -> i32 {
     i32::from(c <= 0x7F && (c as u8).is_ascii_alphanumeric())
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_iswdigit(c: u16) -> i32 {
     i32::from(c <= 0x7F && (c as u8).is_ascii_digit())
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_iswspace(c: u16) -> i32 {
     i32::from(matches!(c, 0x20 | 0x09..=0x0D))
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_iswxdigit(c: u16) -> i32 {
     i32::from(c <= 0x7F && (c as u8).is_ascii_hexdigit())
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strncnt(str_ptr: *const u8, count: usize) -> usize {
     if str_ptr.is_null() {
         return 0;
@@ -637,7 +706,9 @@ unsafe extern "win64" fn win64_strncnt(str_ptr: *const u8, count: usize) -> usiz
     }
     len
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strspn(str_ptr: *const u8, control: *const u8) -> usize {
     if str_ptr.is_null() || control.is_null() {
         return 0;
@@ -663,7 +734,9 @@ unsafe extern "win64" fn win64_strspn(str_ptr: *const u8, control: *const u8) ->
         len += 1;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcsnlen(s: *const u16, maxlen: usize) -> usize {
     if s.is_null() {
         return 0;
@@ -674,7 +747,9 @@ unsafe extern "win64" fn win64_wcsnlen(s: *const u16, maxlen: usize) -> usize {
     }
     len
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcsdup(str_source: *const u16) -> *mut u16 {
     if str_source.is_null() {
         set_errno_val(EINVAL);
@@ -692,7 +767,9 @@ unsafe extern "win64" fn win64_wcsdup(str_source: *const u16) -> *mut u16 {
     unsafe { std::ptr::copy_nonoverlapping(str_source, dst, len + 1) };
     dst
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcsncmp(s1: *const u16, s2: *const u16, count: usize) -> i32 {
     if count == 0 {
         return 0;
@@ -717,7 +794,9 @@ unsafe extern "win64" fn win64_wcsncmp(s1: *const u16, s2: *const u16, count: us
     }
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcscpy_s(dest: *mut u16, dest_sz: usize, src: *const u16) -> i32 {
     if dest.is_null() || dest_sz == 0 {
         set_errno_val(EINVAL);
@@ -741,7 +820,9 @@ unsafe extern "win64" fn win64_wcscpy_s(dest: *mut u16, dest_sz: usize, src: *co
     unsafe { std::ptr::copy_nonoverlapping(src, dest, src_len + 1) };
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcsncpy_s(
     dest: *mut u16,
     dest_sz: usize,
@@ -802,7 +883,9 @@ unsafe extern "win64" fn win64_wcsncpy_s(
         0
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcsncat_s(
     dest: *mut u16,
     dest_sz: usize,
@@ -861,6 +944,7 @@ unsafe extern "win64" fn win64_wcsncat_s(
         0
     }
 }
+}
 
 unsafe fn is_w_delim(ch: u16, delimit: *const u16) -> bool {
     let mut i = 0usize;
@@ -877,6 +961,7 @@ unsafe fn is_w_delim(ch: u16, delimit: *const u16) -> bool {
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wcstok_s(
     str_ptr: *mut u16,
     delimit: *const u16,
@@ -925,6 +1010,7 @@ unsafe extern "win64" fn win64_wcstok_s(
         unsafe { *context = cur };
     }
     token
+}
 }
 
 /// Register all 44 `api-ms-win-crt-string-*` exports on `ucrtbase`.

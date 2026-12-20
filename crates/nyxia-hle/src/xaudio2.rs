@@ -140,65 +140,77 @@ pub struct XAudio2PerformanceData {
 #[repr(C)]
 pub struct IXAudio2Vtbl {
     /// `IUnknown::QueryInterface`.
-    pub query_interface:
-        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
     /// `IUnknown::AddRef`.
-    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IUnknown::Release`.
-    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IXAudio2::RegisterForCallbacks`.
-    pub register_for_callbacks:
-        unsafe extern "win64" fn(this: *mut c_void, p_callback: *mut c_void) -> i32,
+    pub register_for_callbacks: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, p_callback: *mut c_void) -> i32
+    ),
     /// `IXAudio2::UnregisterForCallbacks`.
     pub unregister_for_callbacks:
-        unsafe extern "win64" fn(this: *mut c_void, p_callback: *mut c_void),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, p_callback: *mut c_void)),
     /// `IXAudio2::CreateSourceVoice`.
-    pub create_source_voice: unsafe extern "win64" fn(
-        this: *mut c_void,
-        pp_source_voice: *mut *mut c_void,
-        p_source_format: *const WaveFormatEx,
-        flags: u32,
-        max_frequency_ratio: f32,
-        p_callback: *mut c_void,
-        p_send_list: *const c_void,
-        p_effect_chain: *const c_void,
-    ) -> i32,
+    pub create_source_voice: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            pp_source_voice: *mut *mut c_void,
+            p_source_format: *const WaveFormatEx,
+            flags: u32,
+            max_frequency_ratio: f32,
+            p_callback: *mut c_void,
+            p_send_list: *const c_void,
+            p_effect_chain: *const c_void,
+        ) -> i32
+    ),
     /// `IXAudio2::CreateSubmixVoice`.
-    pub create_submix_voice: unsafe extern "win64" fn(
-        this: *mut c_void,
-        pp_submix_voice: *mut *mut c_void,
-        input_channels: u32,
-        input_sample_rate: u32,
-        flags: u32,
-        processing_stage: u32,
-        p_send_list: *const c_void,
-        p_effect_chain: *const c_void,
-    ) -> i32,
+    pub create_submix_voice: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            pp_submix_voice: *mut *mut c_void,
+            input_channels: u32,
+            input_sample_rate: u32,
+            flags: u32,
+            processing_stage: u32,
+            p_send_list: *const c_void,
+            p_effect_chain: *const c_void,
+        ) -> i32
+    ),
     /// `IXAudio2::CreateMasteringVoice`.
-    pub create_mastering_voice: unsafe extern "win64" fn(
-        this: *mut c_void,
-        pp_mastering_voice: *mut *mut c_void,
-        input_channels: u32,
-        input_sample_rate: u32,
-        flags: u32,
-        sz_device_id: *const u16,
-        p_effect_chain: *const c_void,
-        stream_category: u32,
-    ) -> i32,
+    pub create_mastering_voice: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            pp_mastering_voice: *mut *mut c_void,
+            input_channels: u32,
+            input_sample_rate: u32,
+            flags: u32,
+            sz_device_id: *const u16,
+            p_effect_chain: *const c_void,
+            stream_category: u32,
+        ) -> i32
+    ),
     /// `IXAudio2::StartEngine`.
-    pub start_engine: unsafe extern "win64" fn(this: *mut c_void) -> i32,
+    pub start_engine: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> i32),
     /// `IXAudio2::StopEngine`.
-    pub stop_engine: unsafe extern "win64" fn(this: *mut c_void),
+    pub stop_engine: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void)),
     /// `IXAudio2::CommitChanges`.
-    pub commit_changes: unsafe extern "win64" fn(this: *mut c_void, operation_set: u32) -> i32,
+    pub commit_changes:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, operation_set: u32) -> i32),
     /// `IXAudio2::GetPerformanceData`.
-    pub get_performance_data:
-        unsafe extern "win64" fn(this: *mut c_void, p_perf_data: *mut XAudio2PerformanceData),
+    pub get_performance_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, p_perf_data: *mut XAudio2PerformanceData)
+    ),
     /// `IXAudio2::SetDebugConfiguration`.
-    pub set_debug_configuration: unsafe extern "win64" fn(
-        this: *mut c_void,
-        p_debug_configuration: *const c_void,
-        p_reserved: *mut c_void,
+    pub set_debug_configuration: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            p_debug_configuration: *const c_void,
+            p_reserved: *mut c_void,
+        )
     ),
 }
 
@@ -206,94 +218,119 @@ pub struct IXAudio2Vtbl {
 #[repr(C)]
 pub struct IXAudio2VoiceVtbl {
     /// `IXAudio2Voice::GetVoiceDetails`.
-    pub get_voice_details:
-        unsafe extern "win64" fn(this: *mut c_void, p_voice_details: *mut XAudio2VoiceDetails),
+    pub get_voice_details: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, p_voice_details: *mut XAudio2VoiceDetails)
+    ),
     /// `IXAudio2Voice::SetOutputVoices`.
-    pub set_output_voices:
-        unsafe extern "win64" fn(this: *mut c_void, p_send_list: *const c_void) -> i32,
+    pub set_output_voices: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, p_send_list: *const c_void) -> i32
+    ),
     /// `IXAudio2Voice::SetEffectChain`.
-    pub set_effect_chain:
-        unsafe extern "win64" fn(this: *mut c_void, p_effect_chain: *const c_void) -> i32,
+    pub set_effect_chain: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, p_effect_chain: *const c_void) -> i32
+    ),
     /// `IXAudio2Voice::EnableEffect`.
-    pub enable_effect:
-        unsafe extern "win64" fn(this: *mut c_void, effect_index: u32, operation_set: u32) -> i32,
+    pub enable_effect: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, effect_index: u32, operation_set: u32) -> i32
+    ),
     /// `IXAudio2Voice::DisableEffect`.
-    pub disable_effect:
-        unsafe extern "win64" fn(this: *mut c_void, effect_index: u32, operation_set: u32) -> i32,
+    pub disable_effect: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, effect_index: u32, operation_set: u32) -> i32
+    ),
     /// `IXAudio2Voice::GetEffectState`.
-    pub get_effect_state:
-        unsafe extern "win64" fn(this: *mut c_void, effect_index: u32, p_enabled: *mut u32),
+    pub get_effect_state: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, effect_index: u32, p_enabled: *mut u32)
+    ),
     /// `IXAudio2Voice::SetEffectParameters`.
-    pub set_effect_parameters: unsafe extern "win64" fn(
-        this: *mut c_void,
-        effect_index: u32,
-        p_parameters: *const c_void,
-        parameters_byte_size: u32,
-        operation_set: u32,
-    ) -> i32,
+    pub set_effect_parameters: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            effect_index: u32,
+            p_parameters: *const c_void,
+            parameters_byte_size: u32,
+            operation_set: u32,
+        ) -> i32
+    ),
     /// `IXAudio2Voice::GetEffectParameters`.
-    pub get_effect_parameters: unsafe extern "win64" fn(
-        this: *mut c_void,
-        effect_index: u32,
-        p_parameters: *mut c_void,
-        parameters_byte_size: u32,
-    ) -> i32,
+    pub get_effect_parameters: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            effect_index: u32,
+            p_parameters: *mut c_void,
+            parameters_byte_size: u32,
+        ) -> i32
+    ),
     /// `IXAudio2Voice::SetFilterParameters`.
-    pub set_filter_parameters: unsafe extern "win64" fn(
-        this: *mut c_void,
-        p_parameters: *const c_void,
-        operation_set: u32,
-    ) -> i32,
+    pub set_filter_parameters: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            p_parameters: *const c_void,
+            operation_set: u32,
+        ) -> i32
+    ),
     /// `IXAudio2Voice::GetFilterParameters`.
     pub get_filter_parameters:
-        unsafe extern "win64" fn(this: *mut c_void, p_parameters: *mut c_void),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, p_parameters: *mut c_void)),
     /// `IXAudio2Voice::SetOutputFilterParameters`.
-    pub set_output_filter_parameters: unsafe extern "win64" fn(
-        this: *mut c_void,
-        p_destination_voice: *mut c_void,
-        p_parameters: *const c_void,
-        operation_set: u32,
-    ) -> i32,
+    pub set_output_filter_parameters: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            p_destination_voice: *mut c_void,
+            p_parameters: *const c_void,
+            operation_set: u32,
+        ) -> i32
+    ),
     /// `IXAudio2Voice::GetOutputFilterParameters`.
-    pub get_output_filter_parameters: unsafe extern "win64" fn(
-        this: *mut c_void,
-        p_destination_voice: *mut c_void,
-        p_parameters: *mut c_void,
+    pub get_output_filter_parameters: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            p_destination_voice: *mut c_void,
+            p_parameters: *mut c_void,
+        )
     ),
     /// `IXAudio2Voice::SetVolume`.
-    pub set_volume:
-        unsafe extern "win64" fn(this: *mut c_void, volume: f32, operation_set: u32) -> i32,
+    pub set_volume: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, volume: f32, operation_set: u32) -> i32
+    ),
     /// `IXAudio2Voice::GetVolume`.
-    pub get_volume: unsafe extern "win64" fn(this: *mut c_void, p_volume: *mut f32),
+    pub get_volume:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, p_volume: *mut f32)),
     /// `IXAudio2Voice::SetChannelVolumes`.
-    pub set_channel_volumes: unsafe extern "win64" fn(
-        this: *mut c_void,
-        channels: u32,
-        p_volumes: *const f32,
-        operation_set: u32,
-    ) -> i32,
+    pub set_channel_volumes: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            channels: u32,
+            p_volumes: *const f32,
+            operation_set: u32,
+        ) -> i32
+    ),
     /// `IXAudio2Voice::GetChannelVolumes`.
-    pub get_channel_volumes:
-        unsafe extern "win64" fn(this: *mut c_void, channels: u32, p_volumes: *mut f32),
+    pub get_channel_volumes: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, channels: u32, p_volumes: *mut f32)
+    ),
     /// `IXAudio2Voice::SetOutputMatrix`.
-    pub set_output_matrix: unsafe extern "win64" fn(
-        this: *mut c_void,
-        p_destination_voice: *mut c_void,
-        source_channels: u32,
-        destination_channels: u32,
-        p_level_matrix: *const f32,
-        operation_set: u32,
-    ) -> i32,
+    pub set_output_matrix: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            p_destination_voice: *mut c_void,
+            source_channels: u32,
+            destination_channels: u32,
+            p_level_matrix: *const f32,
+            operation_set: u32,
+        ) -> i32
+    ),
     /// `IXAudio2Voice::GetOutputMatrix`.
-    pub get_output_matrix: unsafe extern "win64" fn(
-        this: *mut c_void,
-        p_destination_voice: *mut c_void,
-        source_channels: u32,
-        destination_channels: u32,
-        p_level_matrix: *mut f32,
+    pub get_output_matrix: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            p_destination_voice: *mut c_void,
+            source_channels: u32,
+            destination_channels: u32,
+            p_level_matrix: *mut f32,
+        )
     ),
     /// `IXAudio2Voice::DestroyVoice`.
-    pub destroy_voice: unsafe extern "win64" fn(this: *mut c_void),
+    pub destroy_voice: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void)),
 }
 
 /// COM vtable for `IXAudio2MasteringVoice`.
@@ -302,8 +339,9 @@ pub struct IXAudio2MasteringVoiceVtbl {
     /// Inherited `IXAudio2Voice` methods.
     pub base: IXAudio2VoiceVtbl,
     /// `IXAudio2MasteringVoice::GetChannelMask`.
-    pub get_channel_mask:
-        unsafe extern "win64" fn(this: *mut c_void, p_channel_mask: *mut u32) -> i32,
+    pub get_channel_mask: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, p_channel_mask: *mut u32) -> i32
+    ),
 }
 
 /// COM vtable for `IXAudio2SourceVoice`.
@@ -312,35 +350,48 @@ pub struct IXAudio2SourceVoiceVtbl {
     /// Inherited `IXAudio2Voice` methods.
     pub base: IXAudio2VoiceVtbl,
     /// `IXAudio2SourceVoice::Start`.
-    pub start: unsafe extern "win64" fn(this: *mut c_void, flags: u32, operation_set: u32) -> i32,
+    pub start: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, flags: u32, operation_set: u32) -> i32
+    ),
     /// `IXAudio2SourceVoice::Stop`.
-    pub stop: unsafe extern "win64" fn(this: *mut c_void, flags: u32, operation_set: u32) -> i32,
+    pub stop: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, flags: u32, operation_set: u32) -> i32
+    ),
     /// `IXAudio2SourceVoice::SubmitSourceBuffer`.
-    pub submit_source_buffer: unsafe extern "win64" fn(
-        this: *mut c_void,
-        p_buffer: *const XAudio2Buffer,
-        p_buffer_wma: *const c_void,
-    ) -> i32,
+    pub submit_source_buffer: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            p_buffer: *const XAudio2Buffer,
+            p_buffer_wma: *const c_void,
+        ) -> i32
+    ),
     /// `IXAudio2SourceVoice::FlushSourceBuffers`.
-    pub flush_source_buffers: unsafe extern "win64" fn(this: *mut c_void) -> i32,
+    pub flush_source_buffers:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> i32),
     /// `IXAudio2SourceVoice::Discontinuity`.
-    pub discontinuity: unsafe extern "win64" fn(this: *mut c_void) -> i32,
+    pub discontinuity: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> i32),
     /// `IXAudio2SourceVoice::ExitLoop`.
-    pub exit_loop: unsafe extern "win64" fn(this: *mut c_void, operation_set: u32) -> i32,
+    pub exit_loop:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, operation_set: u32) -> i32),
     /// `IXAudio2SourceVoice::GetState`.
-    pub get_state: unsafe extern "win64" fn(
-        this: *mut c_void,
-        p_voice_state: *mut XAudio2VoiceState,
-        flags: u32,
+    pub get_state: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            p_voice_state: *mut XAudio2VoiceState,
+            flags: u32,
+        )
     ),
     /// `IXAudio2SourceVoice::SetFrequencyRatio`.
-    pub set_frequency_ratio:
-        unsafe extern "win64" fn(this: *mut c_void, ratio: f32, operation_set: u32) -> i32,
+    pub set_frequency_ratio: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, ratio: f32, operation_set: u32) -> i32
+    ),
     /// `IXAudio2SourceVoice::GetFrequencyRatio`.
-    pub get_frequency_ratio: unsafe extern "win64" fn(this: *mut c_void, p_ratio: *mut f32),
+    pub get_frequency_ratio:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, p_ratio: *mut f32)),
     /// `IXAudio2SourceVoice::SetSourceSampleRate`.
-    pub set_source_sample_rate:
-        unsafe extern "win64" fn(this: *mut c_void, new_source_sample_rate: u32) -> i32,
+    pub set_source_sample_rate: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, new_source_sample_rate: u32) -> i32
+    ),
 }
 
 struct XAudio2EngineState {
@@ -478,6 +529,7 @@ fn drain_source_queue(voice: &SourceVoiceObject) {
 // IXAudio2 methods
 // ============================================================================
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_query_interface(
     this: *mut c_void,
     _riid: *const u8,
@@ -496,7 +548,9 @@ unsafe extern "win64" fn xa2_query_interface(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_add_ref(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -505,7 +559,9 @@ unsafe extern "win64" fn xa2_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const XAudio2Object) };
     obj.refcount.fetch_add(1, Ordering::AcqRel) + 1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_release(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -523,20 +579,26 @@ unsafe extern "win64" fn xa2_release(this: *mut c_void) -> u32 {
         prev - 1
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_register_for_callbacks(
     _this: *mut c_void,
     _p_callback: *mut c_void,
 ) -> i32 {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_unregister_for_callbacks(
     _this: *mut c_void,
     _p_callback: *mut c_void,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_create_source_voice(
     this: *mut c_void,
     pp_source_voice: *mut *mut c_void,
@@ -583,7 +645,9 @@ unsafe extern "win64" fn xa2_create_source_voice(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_create_submix_voice(
     this: *mut c_void,
     pp_submix_voice: *mut *mut c_void,
@@ -620,7 +684,9 @@ unsafe extern "win64" fn xa2_create_submix_voice(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_create_mastering_voice(
     this: *mut c_void,
     pp_mastering_voice: *mut *mut c_void,
@@ -661,7 +727,9 @@ unsafe extern "win64" fn xa2_create_mastering_voice(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_start_engine(this: *mut c_void) -> i32 {
     if this.is_null() {
         return E_POINTER;
@@ -671,7 +739,9 @@ unsafe extern "win64" fn xa2_start_engine(this: *mut c_void) -> i32 {
     obj.engine.running.store(true, Ordering::Release);
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_stop_engine(this: *mut c_void) {
     if this.is_null() {
         return;
@@ -680,11 +750,15 @@ unsafe extern "win64" fn xa2_stop_engine(this: *mut c_void) {
     let obj = unsafe { &*(this as *const XAudio2Object) };
     obj.engine.running.store(false, Ordering::Release);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_commit_changes(_this: *mut c_void, _operation_set: u32) -> i32 {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_get_performance_data(
     this: *mut c_void,
     p_perf_data: *mut XAudio2PerformanceData,
@@ -707,12 +781,15 @@ unsafe extern "win64" fn xa2_get_performance_data(
         *p_perf_data = perf;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xa2_set_debug_configuration(
     _this: *mut c_void,
     _p_debug_configuration: *const c_void,
     _p_reserved: *mut c_void,
 ) {
+}
 }
 
 fn xaudio2_vtbl() -> &'static IXAudio2Vtbl {
@@ -743,18 +820,23 @@ fn xaudio2_vtbl() -> &'static IXAudio2Vtbl {
 // Common IXAudio2Voice stubs + Mastering/Source methods
 // ============================================================================
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_set_output_voices(
     _this: *mut c_void,
     _p_send_list: *const c_void,
 ) -> i32 {
     S_OK
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_set_effect_chain(
     _this: *mut c_void,
     _p_effect_chain: *const c_void,
 ) -> i32 {
     S_OK
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_enable_effect(
     _this: *mut c_void,
     _effect_index: u32,
@@ -762,6 +844,8 @@ unsafe extern "win64" fn voice_enable_effect(
 ) -> i32 {
     S_OK
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_disable_effect(
     _this: *mut c_void,
     _effect_index: u32,
@@ -769,6 +853,8 @@ unsafe extern "win64" fn voice_disable_effect(
 ) -> i32 {
     S_OK
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_get_effect_state(
     _this: *mut c_void,
     _effect_index: u32,
@@ -781,6 +867,8 @@ unsafe extern "win64" fn voice_get_effect_state(
         }
     }
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_set_effect_parameters(
     _this: *mut c_void,
     _effect_index: u32,
@@ -790,6 +878,8 @@ unsafe extern "win64" fn voice_set_effect_parameters(
 ) -> i32 {
     S_OK
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_get_effect_parameters(
     _this: *mut c_void,
     _effect_index: u32,
@@ -798,6 +888,8 @@ unsafe extern "win64" fn voice_get_effect_parameters(
 ) -> i32 {
     S_OK
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_set_filter_parameters(
     _this: *mut c_void,
     _p_parameters: *const c_void,
@@ -805,11 +897,15 @@ unsafe extern "win64" fn voice_set_filter_parameters(
 ) -> i32 {
     S_OK
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_get_filter_parameters(
     _this: *mut c_void,
     _p_parameters: *mut c_void,
 ) {
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_set_output_filter_parameters(
     _this: *mut c_void,
     _p_destination_voice: *mut c_void,
@@ -818,12 +914,16 @@ unsafe extern "win64" fn voice_set_output_filter_parameters(
 ) -> i32 {
     S_OK
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_get_output_filter_parameters(
     _this: *mut c_void,
     _p_destination_voice: *mut c_void,
     _p_parameters: *mut c_void,
 ) {
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_set_channel_volumes(
     _this: *mut c_void,
     _channels: u32,
@@ -832,6 +932,8 @@ unsafe extern "win64" fn voice_set_channel_volumes(
 ) -> i32 {
     S_OK
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_get_channel_volumes(
     _this: *mut c_void,
     channels: u32,
@@ -846,6 +948,8 @@ unsafe extern "win64" fn voice_get_channel_volumes(
         }
     }
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_set_output_matrix(
     _this: *mut c_void,
     _p_destination_voice: *mut c_void,
@@ -856,6 +960,8 @@ unsafe extern "win64" fn voice_set_output_matrix(
 ) -> i32 {
     S_OK
 }
+}
+nyxia_guest_fn! {
 unsafe extern "win64" fn voice_get_output_matrix(
     _this: *mut c_void,
     _p_destination_voice: *mut c_void,
@@ -864,8 +970,10 @@ unsafe extern "win64" fn voice_get_output_matrix(
     _p_level_matrix: *mut f32,
 ) {
 }
+}
 
 // MasteringVoice specifics
+nyxia_guest_fn! {
 unsafe extern "win64" fn master_get_voice_details(
     this: *mut c_void,
     p_voice_details: *mut XAudio2VoiceDetails,
@@ -879,7 +987,9 @@ unsafe extern "win64" fn master_get_voice_details(
         *p_voice_details = v.details;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn master_set_volume(
     this: *mut c_void,
     volume: f32,
@@ -897,7 +1007,9 @@ unsafe extern "win64" fn master_set_volume(
         .unwrap_or_else(|e| e.into_inner()) = volume;
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn master_get_volume(this: *mut c_void, p_volume: *mut f32) {
     if this.is_null() || p_volume.is_null() {
         return;
@@ -909,7 +1021,9 @@ unsafe extern "win64" fn master_get_volume(this: *mut c_void, p_volume: *mut f32
         *p_volume = vol;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn master_destroy_voice(this: *mut c_void) {
     if !this.is_null() {
         // SAFETY: `this` was allocated via `Box::into_raw` in `create_mastering_voice`.
@@ -918,7 +1032,9 @@ unsafe extern "win64" fn master_destroy_voice(this: *mut c_void) {
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn master_get_channel_mask(
     _this: *mut c_void,
     p_channel_mask: *mut u32,
@@ -931,6 +1047,7 @@ unsafe extern "win64" fn master_get_channel_mask(
         *p_channel_mask = 0x3;
     }
     S_OK
+}
 }
 
 fn mastering_voice_vtbl() -> &'static IXAudio2MasteringVoiceVtbl {
@@ -967,6 +1084,7 @@ fn mastering_voice_vtbl() -> &'static IXAudio2MasteringVoiceVtbl {
 }
 
 // SourceVoice specifics
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_get_voice_details(
     this: *mut c_void,
     p_voice_details: *mut XAudio2VoiceDetails,
@@ -980,7 +1098,9 @@ unsafe extern "win64" fn source_get_voice_details(
         *p_voice_details = v.details;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_set_volume(
     this: *mut c_void,
     volume: f32,
@@ -994,7 +1114,9 @@ unsafe extern "win64" fn source_set_volume(
     *v.volume.lock().unwrap_or_else(|e| e.into_inner()) = volume;
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_get_volume(this: *mut c_void, p_volume: *mut f32) {
     if this.is_null() || p_volume.is_null() {
         return;
@@ -1006,7 +1128,9 @@ unsafe extern "win64" fn source_get_volume(this: *mut c_void, p_volume: *mut f32
         *p_volume = vol;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_destroy_voice(this: *mut c_void) {
     if !this.is_null() {
         // SAFETY: `this` was allocated via `Box::into_raw` in `create_source_voice`.
@@ -1019,7 +1143,9 @@ unsafe extern "win64" fn source_destroy_voice(this: *mut c_void) {
         v.engine.total_source_voices.fetch_sub(1, Ordering::Relaxed);
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_start(this: *mut c_void, _flags: u32, _operation_set: u32) -> i32 {
     if this.is_null() {
         return E_POINTER;
@@ -1034,7 +1160,9 @@ unsafe extern "win64" fn source_start(this: *mut c_void, _flags: u32, _operation
     drain_source_queue(v);
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_stop(_this: *mut c_void, _flags: u32, _operation_set: u32) -> i32 {
     if _this.is_null() {
         return E_POINTER;
@@ -1048,7 +1176,9 @@ unsafe extern "win64" fn source_stop(_this: *mut c_void, _flags: u32, _operation
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_submit_source_buffer(
     this: *mut c_void,
     p_buffer: *const XAudio2Buffer,
@@ -1100,7 +1230,9 @@ unsafe extern "win64" fn source_submit_source_buffer(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_flush_source_buffers(this: *mut c_void) -> i32 {
     if this.is_null() {
         return E_POINTER;
@@ -1110,15 +1242,21 @@ unsafe extern "win64" fn source_flush_source_buffers(this: *mut c_void) -> i32 {
     v.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_discontinuity(_this: *mut c_void) -> i32 {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_exit_loop(_this: *mut c_void, _operation_set: u32) -> i32 {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_get_state(
     this: *mut c_void,
     p_voice_state: *mut XAudio2VoiceState,
@@ -1141,7 +1279,9 @@ unsafe extern "win64" fn source_get_state(
         *p_voice_state = state;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_set_frequency_ratio(
     this: *mut c_void,
     ratio: f32,
@@ -1155,7 +1295,9 @@ unsafe extern "win64" fn source_set_frequency_ratio(
     *v.freq_ratio.lock().unwrap_or_else(|e| e.into_inner()) = ratio;
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_get_frequency_ratio(this: *mut c_void, p_ratio: *mut f32) {
     if this.is_null() || p_ratio.is_null() {
         return;
@@ -1167,7 +1309,9 @@ unsafe extern "win64" fn source_get_frequency_ratio(this: *mut c_void, p_ratio: 
         *p_ratio = r;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn source_set_source_sample_rate(
     this: *mut c_void,
     _new_source_sample_rate: u32,
@@ -1176,6 +1320,7 @@ unsafe extern "win64" fn source_set_source_sample_rate(
         return E_POINTER;
     }
     S_OK
+}
 }
 
 fn source_voice_vtbl() -> &'static IXAudio2SourceVoiceVtbl {
@@ -1220,6 +1365,7 @@ fn source_voice_vtbl() -> &'static IXAudio2SourceVoiceVtbl {
     })
 }
 
+nyxia_guest_fn! {
 /// `XAudio2Create(ppXAudio2, Flags, XAudio2Processor) -> HRESULT`.
 ///
 /// # Safety
@@ -1271,6 +1417,7 @@ pub unsafe extern "win64" fn win64_xaudio2_create(
         pp_xaudio2 as usize, ptr as usize
     ));
     S_OK
+}
 }
 
 /// Register `xaudio2_9.dll` and `xaudio2_9redist.dll` exports.

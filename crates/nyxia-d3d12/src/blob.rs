@@ -10,9 +10,10 @@ pub struct ID3DBlobVtbl {
     /// `IUnknown` base.
     pub unknown: IUnknownVtbl,
     /// `ID3DBlob::GetBufferPointer`.
-    pub get_buffer_pointer: unsafe extern "win64" fn(*mut c_void) -> *mut c_void,
+    pub get_buffer_pointer:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> *mut c_void),
     /// `ID3DBlob::GetBufferSize`.
-    pub get_buffer_size: unsafe extern "win64" fn(*mut c_void) -> usize,
+    pub get_buffer_size: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> usize),
 }
 
 /// Inner state of `ID3DBlob`.
@@ -43,6 +44,7 @@ pub fn create_blob(bytes: Vec<u8>) -> ComPtr<ID3DBlob> {
     )
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn blob_get_buffer_pointer(this: *mut c_void) -> *mut c_void {
     // SAFETY: Caller passes a valid `ID3DBlob`.
     let Some(blob) = (unsafe { ID3DBlob::from_raw(this) }) else {
@@ -54,11 +56,14 @@ unsafe extern "win64" fn blob_get_buffer_pointer(this: *mut c_void) -> *mut c_vo
         blob.state.data.as_ptr() as *mut c_void
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn blob_get_buffer_size(this: *mut c_void) -> usize {
     // SAFETY: Caller passes a valid `ID3DBlob`.
     let Some(blob) = (unsafe { ID3DBlob::from_raw(this) }) else {
         return 0;
     };
     blob.state.data.len()
+}
 }

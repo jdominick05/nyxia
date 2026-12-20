@@ -181,6 +181,7 @@ fn open_vfs_stream(guest_path: &str, mode: &str) -> *mut CrtFile {
     boxed
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fopen(filename: *const u8, mode: *const u8) -> *mut CrtFile {
     if filename.is_null() || mode.is_null() {
         set_errno_val(EINVAL);
@@ -192,7 +193,9 @@ unsafe extern "win64" fn win64_fopen(filename: *const u8, mode: *const u8) -> *m
     let mode_str = unsafe { read_cstr(mode) };
     open_vfs_stream(&path, &mode_str)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wfopen(filename: *const u16, mode: *const u16) -> *mut CrtFile {
     if filename.is_null() || mode.is_null() {
         set_errno_val(EINVAL);
@@ -204,7 +207,9 @@ unsafe extern "win64" fn win64_wfopen(filename: *const u16, mode: *const u16) ->
     let mode_str = unsafe { read_wstr(mode) };
     open_vfs_stream(&path, &mode_str)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fclose(stream: *mut CrtFile) -> i32 {
     if stream.is_null() {
         set_errno_val(EINVAL);
@@ -230,7 +235,9 @@ unsafe extern "win64" fn win64_fclose(stream: *mut CrtFile) -> i32 {
     }
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fread(
     buffer: *mut u8,
     size: usize,
@@ -286,7 +293,9 @@ unsafe extern "win64" fn win64_fread(
     }
     read_total / size
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fwrite(
     buffer: *const u8,
     size: usize,
@@ -305,7 +314,9 @@ unsafe extern "win64" fn win64_fwrite(
     }
     count
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fseeki64(stream: *mut CrtFile, offset: i64, origin: i32) -> i32 {
     if stream.is_null() {
         set_errno_val(EINVAL);
@@ -341,12 +352,16 @@ unsafe extern "win64" fn win64_fseeki64(stream: *mut CrtFile, offset: i64, origi
     s.ungot_w = None;
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fseek(stream: *mut CrtFile, offset: i32, origin: i32) -> i32 {
     // SAFETY: delegates to `_fseeki64`.
     unsafe { win64_fseeki64(stream, offset as i64, origin) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_ftell(stream: *mut CrtFile) -> i32 {
     if stream.is_null() {
         set_errno_val(EINVAL);
@@ -364,7 +379,9 @@ unsafe extern "win64" fn win64_ftell(stream: *mut CrtFile) -> i32 {
         .saturating_sub(u64::from(s.ungot.is_some()) + u64::from(s.ungot_w.is_some()));
     i32::try_from(pos).unwrap_or(-1)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fgetpos(stream: *mut CrtFile, pos_out: *mut i64) -> i32 {
     if stream.is_null() || pos_out.is_null() {
         set_errno_val(EINVAL);
@@ -382,7 +399,9 @@ unsafe extern "win64" fn win64_fgetpos(stream: *mut CrtFile, pos_out: *mut i64) 
     unsafe { *pos_out = pos };
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fsetpos(stream: *mut CrtFile, pos_in: *const i64) -> i32 {
     if stream.is_null() || pos_in.is_null() {
         set_errno_val(EINVAL);
@@ -393,25 +412,33 @@ unsafe extern "win64" fn win64_fsetpos(stream: *mut CrtFile, pos_in: *const i64)
     // SAFETY: delegates to `_fseeki64`.
     unsafe { win64_fseeki64(stream, pos, SEEK_SET) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fflush(_stream: *mut CrtFile) -> i32 {
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fgetc(stream: *mut CrtFile) -> i32 {
     let mut byte = 0u8;
     // SAFETY: `byte` is 1 writable byte.
     let n = unsafe { win64_fread(&mut byte, 1, 1, stream) };
     if n == 1 { byte as i32 } else { -1 }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fputc(c: i32, stream: *mut CrtFile) -> i32 {
     let byte = c as u8;
     // SAFETY: `byte` is 1 readable byte.
     let n = unsafe { win64_fwrite(&byte, 1, 1, stream) };
     if n == 1 { byte as i32 } else { -1 }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_ungetc(c: i32, stream: *mut CrtFile) -> i32 {
     if c == -1 || stream.is_null() {
         return -1;
@@ -427,12 +454,16 @@ unsafe extern "win64" fn win64_ungetc(c: i32, stream: *mut CrtFile) -> i32 {
     s.eof = false;
     byte as i32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_rewind(stream: *mut CrtFile) {
     // SAFETY: delegates to `_fseeki64`.
     let _ = unsafe { win64_fseeki64(stream, 0, SEEK_SET) };
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_setvbuf(
     stream: *mut CrtFile,
     _buffer: *mut u8,
@@ -445,7 +476,9 @@ unsafe extern "win64" fn win64_setvbuf(
     }
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_acrt_iob_func(index: u32) -> *mut CrtFile {
     match index {
         0 => (&raw const STDIN_FILE).cast_mut(),
@@ -454,12 +487,16 @@ unsafe extern "win64" fn win64_acrt_iob_func(index: u32) -> *mut CrtFile {
         _ => std::ptr::null_mut(),
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_p_commode() -> *mut i32 {
     // SAFETY: atomic has identical layout to `i32` on x86_64.
     COMMODE.as_ptr()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_stream_buffer_pointers(
     _stream: *mut CrtFile,
     base: *mut *mut *mut u8,
@@ -479,6 +516,7 @@ unsafe extern "win64" fn win64_get_stream_buffer_pointers(
         unsafe { *cnt = std::ptr::null_mut() };
     }
     0
+}
 }
 
 // --- Clean-room Win64 `va_list` printf / wprintf / sscanf / swscanf ---
@@ -933,6 +971,7 @@ unsafe fn format_printf_args(fmt: &str, mut args: *const usize) -> String {
     out
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_stdio_common_vsprintf(
     _options: u64,
     buffer: *mut u8,
@@ -960,7 +999,9 @@ unsafe extern "win64" fn win64_stdio_common_vsprintf(
     }
     bytes.len() as i32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_stdio_common_vsprintf_s(
     options: u64,
     buffer: *mut u8,
@@ -985,7 +1026,9 @@ unsafe extern "win64" fn win64_stdio_common_vsprintf_s(
     }
     needed
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_stdio_common_vswprintf(
     _options: u64,
     buffer: *mut u16,
@@ -1013,7 +1056,9 @@ unsafe extern "win64" fn win64_stdio_common_vswprintf(
     }
     utf16.len() as i32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_stdio_common_vswprintf_s(
     options: u64,
     buffer: *mut u16,
@@ -1038,7 +1083,9 @@ unsafe extern "win64" fn win64_stdio_common_vswprintf_s(
     }
     needed
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_stdio_common_vsnwprintf_s(
     options: u64,
     buffer: *mut u16,
@@ -1056,7 +1103,9 @@ unsafe extern "win64" fn win64_stdio_common_vsnwprintf_s(
     // SAFETY: delegates to `vswprintf`.
     unsafe { win64_stdio_common_vswprintf(options, buffer, limit, format, locale, arglist) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_stdio_common_vfprintf(
     _options: u64,
     stream: *mut CrtFile,
@@ -1077,7 +1126,9 @@ unsafe extern "win64" fn win64_stdio_common_vfprintf(
     let _ = unsafe { win64_fwrite(bytes.as_ptr(), 1, bytes.len(), stream) };
     bytes.len() as i32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_stdio_common_vfwprintf(
     _options: u64,
     stream: *mut CrtFile,
@@ -1095,6 +1146,7 @@ unsafe extern "win64" fn win64_stdio_common_vfwprintf(
     let rendered = unsafe { format_printf_args(&fmt, arglist) };
     let utf16: Vec<u16> = rendered.encode_utf16().collect();
     utf16.len() as i32
+}
 }
 
 unsafe fn scan_inputs(input: &str, fmt: &str, mut args: *const usize, default_wide: bool) -> i32 {
@@ -1518,6 +1570,7 @@ unsafe fn scan_inputs(input: &str, fmt: &str, mut args: *const usize, default_wi
     assigned
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_stdio_common_vsscanf(
     _options: u64,
     buffer: *const u8,
@@ -1546,7 +1599,9 @@ unsafe extern "win64" fn win64_stdio_common_vsscanf(
     // SAFETY: `arglist` is a Win64 `va_list`.
     unsafe { scan_inputs(&input, &fmt, arglist, false) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_stdio_common_vswscanf(
     _options: u64,
     buffer: *const u16,
@@ -1575,9 +1630,11 @@ unsafe extern "win64" fn win64_stdio_common_vswscanf(
     // SAFETY: `arglist` is a Win64 `va_list`.
     unsafe { scan_inputs(&input, &fmt, arglist, true) }
 }
+}
 
 // --- Filesystem (`crt-filesystem`) ---
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wstat64(path: *const u16, buffer: *mut CrtStat64) -> i32 {
     if path.is_null() || buffer.is_null() {
         set_errno_val(EINVAL);
@@ -1613,17 +1670,25 @@ unsafe extern "win64" fn win64_wstat64(path: *const u16, buffer: *mut CrtStat64)
     }
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_remove(_path: *const u8) -> i32 {
     // VFS is read-only; report ENOENT cleanly.
     set_errno_val(ENOENT);
     -1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_lock_file(_stream: *mut c_void) {}
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_unlock_file(_stream: *mut c_void) {}
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fsopen(
     filename: *const u8,
     mode: *const u8,
@@ -1632,7 +1697,9 @@ unsafe extern "win64" fn win64_fsopen(
     // SAFETY: delegates to `fopen`.
     unsafe { win64_fopen(filename, mode) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wfsopen(
     filename: *const u16,
     mode: *const u16,
@@ -1641,7 +1708,9 @@ unsafe extern "win64" fn win64_wfsopen(
     // SAFETY: delegates to `_wfopen`.
     unsafe { win64_wfopen(filename, mode) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_ftelli64(stream: *mut CrtFile) -> i64 {
     if stream.is_null() {
         set_errno_val(EINVAL);
@@ -1657,7 +1726,9 @@ unsafe extern "win64" fn win64_ftelli64(stream: *mut CrtFile) -> i64 {
     s.pos
         .saturating_sub(u64::from(s.ungot.is_some()) + u64::from(s.ungot_w.is_some())) as i64
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_ferror(stream: *mut CrtFile) -> i32 {
     if stream.is_null() {
         set_errno_val(EINVAL);
@@ -1668,7 +1739,9 @@ unsafe extern "win64" fn win64_ferror(stream: *mut CrtFile) -> i32 {
     let guard = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
     guard.get(&id).map_or(0, |s| i32::from(s.err))
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fputs(s: *const u8, stream: *mut CrtFile) -> i32 {
     if s.is_null() || stream.is_null() {
         set_errno_val(EINVAL);
@@ -1686,7 +1759,9 @@ unsafe extern "win64" fn win64_fputs(s: *const u8, stream: *mut CrtFile) -> i32 
     let written = unsafe { win64_fwrite(s, 1, len, stream) };
     if written == len { 0 } else { -1 }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fgetwc(stream: *mut CrtFile) -> u16 {
     if stream.is_null() {
         set_errno_val(EINVAL);
@@ -1707,7 +1782,9 @@ unsafe extern "win64" fn win64_fgetwc(stream: *mut CrtFile) -> u16 {
     let n = unsafe { win64_fread(&mut byte, 1, 1, stream) };
     if n == 1 { byte as u16 } else { 0xFFFF }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_fputwc(c: u16, stream: *mut CrtFile) -> u16 {
     if stream.is_null() {
         set_errno_val(EINVAL);
@@ -1722,7 +1799,9 @@ unsafe extern "win64" fn win64_fputwc(c: u16, stream: *mut CrtFile) -> u16 {
     let n = unsafe { win64_fwrite(&byte, 1, 1, stream) };
     if n == 1 { c } else { 0xFFFF }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_ungetwc(c: u16, stream: *mut CrtFile) -> u16 {
     if c == 0xFFFF || stream.is_null() {
         return 0xFFFF;
@@ -1737,7 +1816,9 @@ unsafe extern "win64" fn win64_ungetwc(c: u16, stream: *mut CrtFile) -> u16 {
     s.eof = false;
     c
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_stdio_common_vsnprintf_s(
     _options: u64,
     buffer: *mut u8,
@@ -1799,6 +1880,7 @@ unsafe extern "win64" fn win64_stdio_common_vsnprintf_s(
     unsafe { *buffer.add(bytes.len()) = 0 };
     bytes.len() as i32
 }
+}
 
 fn open_vfs_fd(guest_path: &str, oflag: i32) -> i32 {
     const O_WRONLY: i32 = 0x0001;
@@ -1837,6 +1919,7 @@ fn open_vfs_fd(guest_path: &str, oflag: i32) -> i32 {
     fd
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_open(filename: *const u8, oflag: i32, _pmode: i32) -> i32 {
     if filename.is_null() {
         set_errno_val(EINVAL);
@@ -1850,7 +1933,9 @@ unsafe extern "win64" fn win64_open(filename: *const u8, oflag: i32, _pmode: i32
     }
     open_vfs_fd(&path, oflag)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wopen(filename: *const u16, oflag: i32, _pmode: i32) -> i32 {
     if filename.is_null() {
         set_errno_val(EINVAL);
@@ -1864,7 +1949,9 @@ unsafe extern "win64" fn win64_wopen(filename: *const u16, oflag: i32, _pmode: i
     }
     open_vfs_fd(&path, oflag)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_close(fd: i32) -> i32 {
     if fd < 0 {
         set_errno_val(EBADF);
@@ -1881,7 +1968,9 @@ unsafe extern "win64" fn win64_close(fd: i32) -> i32 {
         -1
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_read(fd: i32, buffer: *mut u8, buffer_size: u32) -> i32 {
     if buffer.is_null() {
         set_errno_val(EINVAL);
@@ -1929,7 +2018,9 @@ unsafe extern "win64" fn win64_read(fd: i32, buffer: *mut u8, buffer_size: u32) 
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_write(fd: i32, buffer: *const u8, count: u32) -> i32 {
     if buffer.is_null() {
         set_errno_val(EINVAL);
@@ -1941,7 +2032,9 @@ unsafe extern "win64" fn win64_write(fd: i32, buffer: *const u8, count: u32) -> 
     set_errno_val(EBADF);
     -1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_lseeki64(fd: i32, offset: i64, origin: i32) -> i64 {
     if fd <= 2 {
         set_errno_val(EBADF);
@@ -1971,6 +2064,7 @@ unsafe extern "win64" fn win64_lseeki64(fd: i32, offset: i64, origin: i32) -> i6
     }
     entry.pos = new_pos as u64;
     new_pos
+}
 }
 
 /// Register `crt-filesystem` and `crt-stdio` exports on `ucrtbase`.

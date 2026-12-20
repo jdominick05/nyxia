@@ -251,6 +251,7 @@ fn fill_random_bytes(dst: &mut [u8]) {
 
 // --- Process / Thread / Library ---
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_process_priority_boost(
     _h_process: usize,
     _b_disable_priority_boost: i32,
@@ -258,15 +259,21 @@ unsafe extern "win64" fn win64_set_process_priority_boost(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_process_id(_process: usize) -> u32 {
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_thread_priority(_h_thread: usize) -> i32 {
     0 // THREAD_PRIORITY_NORMAL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_open_thread(
     _desired_access: u32,
     _inherit_handle: i32,
@@ -275,17 +282,23 @@ unsafe extern "win64" fn win64_open_thread(
     set_last_error(ERROR_SUCCESS);
     (thread_id as usize) | 0x7000_0000
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_thread_priority(_h_thread: usize, _n_priority: i32) -> i32 {
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_suspend_thread(_h_thread: usize) -> u32 {
     set_last_error(ERROR_SUCCESS);
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_load_library_ex_a(
     lp_lib_file_name: *const u8,
     _h_file: usize,
@@ -296,7 +309,9 @@ unsafe extern "win64" fn win64_load_library_ex_a(
     crate::trace::record_hle_call(format!("LoadLibraryExA(flags={dw_flags:#x}) -> {res:#x}"));
     res
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_load_library_ex_w(
     lp_lib_file_name: *const u16,
     _h_file: usize,
@@ -306,6 +321,7 @@ unsafe extern "win64" fn win64_load_library_ex_w(
     let res = unsafe { abi::win64_load_library_w(lp_lib_file_name) };
     crate::trace::record_hle_call(format!("LoadLibraryExW(flags={dw_flags:#x}) -> {res:#x}"));
     res
+}
 }
 
 unsafe fn write_static_utf16_dir(path: &str, lp_buffer: *mut u16, u_size: u32) -> u32 {
@@ -322,16 +338,21 @@ unsafe fn write_static_utf16_dir(path: &str, lp_buffer: *mut u16, u_size: u32) -
     units.len() as u32
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_system_directory_w(lp_buffer: *mut u16, u_size: u32) -> u32 {
     // SAFETY: caller guarantees `lp_buffer` validity per Win32 `GetSystemDirectoryW` contract.
     unsafe { write_static_utf16_dir("C:\\Windows\\System32", lp_buffer, u_size) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_windows_directory_w(lp_buffer: *mut u16, u_size: u32) -> u32 {
     // SAFETY: caller guarantees `lp_buffer` validity per Win32 `GetWindowsDirectoryW` contract.
     unsafe { write_static_utf16_dir("C:\\Windows", lp_buffer, u_size) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_current_thread_stack_limits(
     low_limit: *mut usize,
     high_limit: *mut usize,
@@ -346,7 +367,9 @@ unsafe extern "win64" fn win64_get_current_thread_stack_limits(
         unsafe { *high_limit = sp.saturating_add(0x1000) };
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_thread_group_affinity(
     _h_thread: usize,
     group_affinity: *mut GROUP_AFFINITY,
@@ -365,7 +388,9 @@ unsafe extern "win64" fn win64_get_thread_group_affinity(
     }
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_thread_group_affinity(
     _h_thread: usize,
     group_affinity: *const GROUP_AFFINITY,
@@ -387,9 +412,11 @@ unsafe extern "win64" fn win64_set_thread_group_affinity(
     }
     1
 }
+}
 
 // --- Filesystem & FindFirst/FindNext ---
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_create_directory_w(
     _lp_path_name: *const u16,
     _lp_security_attributes: *const c_void,
@@ -397,17 +424,23 @@ unsafe extern "win64" fn win64_create_directory_w(
     set_last_error(ERROR_ACCESS_DENIED);
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_delete_file_w(_lp_file_name: *const u16) -> i32 {
     set_last_error(ERROR_ACCESS_DENIED);
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_remove_directory_w(_lp_path_name: *const u16) -> i32 {
     set_last_error(ERROR_ACCESS_DENIED);
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_move_file_ex_w(
     _lp_existing_file_name: *const u16,
     _lp_new_file_name: *const u16,
@@ -416,22 +449,30 @@ unsafe extern "win64" fn win64_move_file_ex_w(
     set_last_error(ERROR_ACCESS_DENIED);
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_file_attributes_w(
     _lp_file_name: *const u16,
     _dw_file_attributes: u32,
 ) -> i32 {
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_flush_file_buffers(_h_file: usize) -> i32 {
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_end_of_file(_h_file: usize) -> i32 {
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_file_time(
     _h_file: usize,
     _lp_creation_time: *const FILETIME,
@@ -440,7 +481,9 @@ unsafe extern "win64" fn win64_set_file_time(
 ) -> i32 {
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_file_time(
     _h_file: usize,
     lp_creation_time: *mut FILETIME,
@@ -462,6 +505,7 @@ unsafe extern "win64" fn win64_get_file_time(
     }
     1
 }
+}
 
 fn vfs_attributes(path: &str) -> Option<(u32, u64)> {
     let ctx = KernelContext::current()?;
@@ -474,6 +518,7 @@ fn vfs_attributes(path: &str) -> Option<(u32, u64)> {
     Some((attrs, meta.size))
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_file_attributes_a(lp_file_name: *const u8) -> u32 {
     if lp_file_name.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -497,7 +542,9 @@ unsafe extern "win64" fn win64_get_file_attributes_a(lp_file_name: *const u8) ->
         INVALID_FILE_ATTRIBUTES
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_file_attributes_w(lp_file_name: *const u16) -> u32 {
     if lp_file_name.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -521,7 +568,9 @@ unsafe extern "win64" fn win64_get_file_attributes_w(lp_file_name: *const u16) -
         INVALID_FILE_ATTRIBUTES
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_file_attributes_ex_w(
     lp_file_name: *const u16,
     _f_info_level_id: i32,
@@ -562,6 +611,7 @@ unsafe extern "win64" fn win64_get_file_attributes_ex_w(
     }
     1
 }
+}
 
 fn wildcard_match(pattern: &str, name: &str) -> bool {
     let p = pattern.to_ascii_lowercase();
@@ -595,6 +645,7 @@ fn write_find_data(out: &mut WIN32_FIND_DATAW, name: &str, meta: &VfsMetadata) {
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_find_first_file_w(
     lp_file_name: *const u16,
     lp_find_file_data: *mut WIN32_FIND_DATAW,
@@ -663,7 +714,9 @@ unsafe extern "win64" fn win64_find_first_file_w(
     }
     handle
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_find_next_file_w(
     h_find_file: isize,
     lp_find_file_data: *mut WIN32_FIND_DATAW,
@@ -688,7 +741,9 @@ unsafe extern "win64" fn win64_find_next_file_w(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_find_close(h_find_file: isize) -> i32 {
     let removed = FIND_HANDLES
         .lock()
@@ -696,7 +751,9 @@ unsafe extern "win64" fn win64_find_close(h_find_file: isize) -> i32 {
         .remove(&h_find_file);
     i32::from(removed.is_some())
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_disk_free_space_ex_w(
     _lp_directory_name: *const u16,
     lp_free_bytes_available_to_caller: *mut u64,
@@ -719,9 +776,11 @@ unsafe extern "win64" fn win64_get_disk_free_space_ex_w(
     }
     1
 }
+}
 
 // --- Time ---
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_file_time_to_local_file_time(
     lp_file_time: *const FILETIME,
     lp_local_file_time: *mut FILETIME,
@@ -734,7 +793,9 @@ unsafe extern "win64" fn win64_file_time_to_local_file_time(
     unsafe { *lp_local_file_time = *lp_file_time };
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_file_time_to_system_time(
     lp_file_time: *const FILETIME,
     lp_system_time: *mut SYSTEMTIME,
@@ -747,7 +808,9 @@ unsafe extern "win64" fn win64_file_time_to_system_time(
     unsafe { *lp_system_time = filetime_to_systemtime(*lp_file_time) };
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_system_time_to_file_time(
     lp_system_time: *const SYSTEMTIME,
     lp_file_time: *mut FILETIME,
@@ -791,7 +854,9 @@ unsafe extern "win64" fn win64_system_time_to_file_time(
     unsafe { *lp_file_time = u64_to_filetime(ticks) };
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_system_time(lp_system_time: *mut SYSTEMTIME) {
     if lp_system_time.is_null() {
         return;
@@ -800,7 +865,9 @@ unsafe extern "win64" fn win64_get_system_time(lp_system_time: *mut SYSTEMTIME) 
     // SAFETY: `lp_system_time` is non-null.
     unsafe { *lp_system_time = filetime_to_systemtime(ft) };
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_system_time_precise_as_file_time(
     lp_system_time_as_file_time: *mut FILETIME,
 ) {
@@ -810,9 +877,11 @@ unsafe extern "win64" fn win64_get_system_time_precise_as_file_time(
     // SAFETY: non-null pointer.
     unsafe { *lp_system_time_as_file_time = u64_to_filetime(current_filetime_u64()) };
 }
+}
 
 // --- Memory / SysInfo ---
 
+nyxia_guest_fn! {
 /// Clean-room `VirtualQueryEx` returning `MEMORY_BASIC_INFORMATION` (48 bytes on Win64).
 unsafe extern "win64" fn win64_virtual_query_ex(
     _h_process: usize,
@@ -837,7 +906,9 @@ unsafe extern "win64" fn win64_virtual_query_ex(
     }
     MBI_SIZE
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_global_memory_status_ex(lp_buffer: *mut MEMORYSTATUSEX) -> i32 {
     if lp_buffer.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -862,6 +933,7 @@ unsafe extern "win64" fn win64_global_memory_status_ex(lp_buffer: *mut MEMORYSTA
     }
     1
 }
+}
 
 /// Win64 `SYSTEM_LOGICAL_PROCESSOR_INFORMATION` (`#[repr(C)]`, 32 bytes).
 #[repr(C)]
@@ -873,6 +945,7 @@ struct SystemLogicalProcessorInformation {
     data: [u64; 2],
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_logical_processor_information(
     buffer: *mut u8,
     returned_length: *mut u32,
@@ -903,9 +976,11 @@ unsafe extern "win64" fn win64_get_logical_processor_information(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
 // --- Sync ---
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_create_event_w(
     _lp_event_attributes: *const c_void,
     b_manual_reset: i32,
@@ -917,7 +992,9 @@ unsafe extern "win64" fn win64_create_event_w(
     };
     ctx.create_event(b_manual_reset != 0, b_initial_state != 0) as usize
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_create_semaphore_ex_w(
     _lp_semaphore_attributes: *const c_void,
     l_initial_count: i32,
@@ -931,7 +1008,9 @@ unsafe extern "win64" fn win64_create_semaphore_ex_w(
     };
     ctx.create_semaphore(l_initial_count, l_maximum_count) as usize
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wait_for_single_object_ex(
     h_handle: usize,
     dw_milliseconds: u32,
@@ -942,9 +1021,11 @@ unsafe extern "win64" fn win64_wait_for_single_object_ex(
     };
     ctx.wait_for_single_object(h_handle as u64, dw_milliseconds)
 }
+}
 
 // --- Locale / Geo / Format / String ---
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_user_default_locale_name(
     lp_locale_name: *mut u16,
     cch_locale_name: i32,
@@ -968,7 +1049,9 @@ unsafe extern "win64" fn win64_get_user_default_locale_name(
     unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), lp_locale_name, name.len()) };
     name.len() as i32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_user_default_geo_name(
     geo_name: *mut u16,
     geo_name_count: i32,
@@ -985,11 +1068,15 @@ unsafe extern "win64" fn win64_get_user_default_geo_name(
     unsafe { std::ptr::copy_nonoverlapping(us.as_ptr(), geo_name, us.len()) };
     us.len() as i32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_locale_name_to_lcid(_lp_name: *const u16, _dw_flags: u32) -> u32 {
     0x0409 // en-US
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_lstrcmp_w(s1: *const u16, s2: *const u16) -> i32 {
     if s1.is_null() || s2.is_null() {
         return if s1 == s2 {
@@ -1011,7 +1098,9 @@ unsafe extern "win64" fn win64_lstrcmp_w(s1: *const u16, s2: *const u16) -> i32 
         i += 1;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_format_message_a(
     _dw_flags: u32,
     _lp_source: *const c_void,
@@ -1034,7 +1123,9 @@ unsafe extern "win64" fn win64_format_message_a(
     }
     copy_len as u32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_date_format_ex(
     _lp_locale_name: *const u16,
     _dw_flags: u32,
@@ -1063,7 +1154,9 @@ unsafe extern "win64" fn win64_get_date_format_ex(
     unsafe { std::ptr::copy_nonoverlapping(utf16.as_ptr(), lp_date_str, utf16.len()) };
     utf16.len() as i32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_time_format_ex(
     _lp_locale_name: *const u16,
     _dw_flags: u32,
@@ -1091,9 +1184,11 @@ unsafe extern "win64" fn win64_get_time_format_ex(
     unsafe { std::ptr::copy_nonoverlapping(utf16.as_ptr(), lp_time_str, utf16.len()) };
     utf16.len() as i32
 }
+}
 
 // --- PSM / WER / Named Pipes ---
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_register_app_notification(
     _routine: usize,
     _context: *mut c_void,
@@ -1106,11 +1201,15 @@ unsafe extern "win64" fn win64_register_app_notification(
     unsafe { *registration = NEXT_PSM_REG.fetch_add(1, Ordering::Relaxed) };
     ERROR_SUCCESS
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_unregister_app_notification(_registration: isize) -> u32 {
     ERROR_SUCCESS
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wer_register_file(
     _pwz_file: *const u16,
     _reg_file_type: i32,
@@ -1118,7 +1217,9 @@ unsafe extern "win64" fn win64_wer_register_file(
 ) -> i32 {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_named_pipe_handle_state(
     _h_named_pipe: usize,
     _lp_mode: *const u32,
@@ -1127,7 +1228,9 @@ unsafe extern "win64" fn win64_set_named_pipe_handle_state(
 ) -> i32 {
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wait_named_pipe_w(
     _lp_named_pipe_name: *const u16,
     _n_time_out: u32,
@@ -1135,24 +1238,32 @@ unsafe extern "win64" fn win64_wait_named_pipe_w(
     set_last_error(ERROR_FILE_NOT_FOUND);
     0
 }
+}
 
 // --- COM (`ole32` / `combase` / `api-ms-win-core-com-*`) ---
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_co_initialize_ex(
     _pv_reserved: *mut c_void,
     _dw_co_init: u32,
 ) -> i32 {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_co_uninitialize() {}
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_co_task_mem_free(pv: *mut c_void) {
     if !pv.is_null() {
         abi::win64_heap_free(abi::win64_get_process_heap(), 0, pv as usize);
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_co_create_guid(pguid: *mut GUID) -> i32 {
     if pguid.is_null() {
         return E_POINTER;
@@ -1175,7 +1286,9 @@ unsafe extern "win64" fn win64_co_create_guid(pguid: *mut GUID) -> i32 {
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_co_create_instance(
     _rclsid: *const GUID,
     _p_unk_outer: *mut c_void,
@@ -1189,7 +1302,9 @@ unsafe extern "win64" fn win64_co_create_instance(
     }
     REGDB_E_CLASSNOTREG
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_prop_variant_clear(pvar: *mut u8) -> i32 {
     if pvar.is_null() {
         return E_INVALIDARG;
@@ -1198,7 +1313,9 @@ unsafe extern "win64" fn win64_prop_variant_clear(pvar: *mut u8) -> i32 {
     unsafe { std::ptr::write_bytes(pvar, 0, 24) };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_string_from_guid2(
     rguid: *const GUID,
     lpsz: *mut u16,
@@ -1228,9 +1345,11 @@ unsafe extern "win64" fn win64_string_from_guid2(
     unsafe { std::ptr::copy_nonoverlapping(utf16.as_ptr(), lpsz, utf16.len()) };
     utf16.len() as i32
 }
+}
 
 // --- advapi32.dll Registry Stubs ---
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_reg_open_key_w(
     _h_key: usize,
     _lp_sub_key: *const u16,
@@ -1242,7 +1361,9 @@ unsafe extern "win64" fn win64_reg_open_key_w(
     }
     ERROR_FILE_NOT_FOUND as i32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_reg_query_value_ex_w(
     _h_key: usize,
     _lp_value_name: *const u16,
@@ -1253,11 +1374,15 @@ unsafe extern "win64" fn win64_reg_query_value_ex_w(
 ) -> i32 {
     ERROR_FILE_NOT_FOUND as i32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_reg_close_key(_h_key: usize) -> i32 {
     ERROR_SUCCESS as i32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_reg_open_key_ex_w(
     _h_key: usize,
     _lp_sub_key: *const u16,
@@ -1270,6 +1395,7 @@ unsafe extern "win64" fn win64_reg_open_key_ex_w(
         unsafe { *phk_result = 0 };
     }
     ERROR_FILE_NOT_FOUND as i32
+}
 }
 
 // ============================================================================
@@ -1316,6 +1442,7 @@ pub struct CONSOLE_SCREEN_BUFFER_INFO {
     pub dw_maximum_window_size: COORD,
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_console_screen_buffer_info(
     _h_console_output: usize,
     lp_console_screen_buffer_info: *mut CONSOLE_SCREEN_BUFFER_INFO,
@@ -1342,15 +1469,21 @@ unsafe extern "win64" fn win64_get_console_screen_buffer_info(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_console_window() -> usize {
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_debug_break() {
     set_last_error(ERROR_SUCCESS);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_add_vectored_exception_handler(first: u32, handler: usize) -> usize {
     if handler == 0 {
         return 0;
@@ -1364,7 +1497,9 @@ unsafe extern "win64" fn win64_add_vectored_exception_handler(first: u32, handle
     }
     handle
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_remove_vectored_exception_handler(handle: usize) -> u32 {
     if handle == 0 {
         return 0;
@@ -1378,7 +1513,9 @@ unsafe extern "win64" fn win64_remove_vectored_exception_handler(handle: usize) 
     }
     result
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_raise_exception(
     dw_exception_code: u32,
     dw_exception_flags: u32,
@@ -1401,7 +1538,9 @@ unsafe extern "win64" fn win64_raise_exception(
         )
     };
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_raise_fail_fast_exception(
     _p_exception_record: *const c_void,
     _p_context_record: *const c_void,
@@ -1412,7 +1551,9 @@ unsafe extern "win64" fn win64_raise_fail_fast_exception(
     }
     // Offline/test-safe: never abort the host process.
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_rtl_capture_stack_back_trace(
     _frames_to_skip: u32,
     _frames_to_capture: u32,
@@ -1425,7 +1566,9 @@ unsafe extern "win64" fn win64_rtl_capture_stack_back_trace(
     }
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_rtl_pc_to_file_header(
     pc_value: usize,
     base_of_image: *mut usize,
@@ -1437,7 +1580,9 @@ unsafe extern "win64" fn win64_rtl_pc_to_file_header(
     }
     base
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_rtl_unwind(
     _target_frame: *mut c_void,
     _target_ip: *mut c_void,
@@ -1445,7 +1590,9 @@ unsafe extern "win64" fn win64_rtl_unwind(
     _return_value: *mut c_void,
 ) {
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_rtl_unwind_ex(
     _target_frame: *mut c_void,
     _target_ip: *mut c_void,
@@ -1454,6 +1601,7 @@ unsafe extern "win64" fn win64_rtl_unwind_ex(
     _context_record: *mut c_void,
     _history_table: *mut c_void,
 ) {
+}
 }
 
 // ============================================================================
@@ -1486,6 +1634,7 @@ pub struct BY_HANDLE_FILE_INFORMATION {
     pub n_file_index_low: u32,
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_find_first_file_ex_w(
     lp_file_name: *const u16,
     _f_info_level_id: u32,
@@ -1496,7 +1645,9 @@ unsafe extern "win64" fn win64_find_first_file_ex_w(
 ) -> isize {
     unsafe { win64_find_first_file_w(lp_file_name, lp_find_file_data) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_file_information_by_handle(
     h_file: u64,
     lp_file_information: *mut BY_HANDLE_FILE_INFORMATION,
@@ -1549,7 +1700,9 @@ unsafe extern "win64" fn win64_get_file_information_by_handle(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_create_file2(
     lp_file_name: *const u16,
     dw_desired_access: u32,
@@ -1573,7 +1726,9 @@ unsafe extern "win64" fn win64_create_file2(
     ));
     handle
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_temp_path_w(n_buffer_length: u32, lp_buffer: *mut u16) -> u32 {
     const TEMP_PATH: &str = "T:\\Temp\\";
     let units: Vec<u16> = TEMP_PATH.encode_utf16().collect();
@@ -1590,7 +1745,9 @@ unsafe extern "win64" fn win64_get_temp_path_w(n_buffer_length: u32, lp_buffer: 
     set_last_error(ERROR_SUCCESS);
     units.len() as u32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_copy_file2(
     _pwsz_existing_file_name: *const u16,
     _pwsz_new_file_name: *const u16,
@@ -1599,7 +1756,9 @@ unsafe extern "win64" fn win64_copy_file2(
     // Read-only VFS sandbox: never touch host disk.
     0x8007_0005u32 as i32 // HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_create_hard_link_w(
     _lp_file_name: *const u16,
     _lp_existing_file_name: *const u16,
@@ -1608,7 +1767,9 @@ unsafe extern "win64" fn win64_create_hard_link_w(
     set_last_error(ERROR_ACCESS_DENIED);
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_create_symbolic_link_w(
     _lp_symlink_file_name: *const u16,
     _lp_target_file_name: *const u16,
@@ -1617,7 +1778,9 @@ unsafe extern "win64" fn win64_create_symbolic_link_w(
     set_last_error(ERROR_ACCESS_DENIED);
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_file_pointer(
     h_file: u64,
     l_distance_to_move: i32,
@@ -1659,7 +1822,9 @@ unsafe extern "win64" fn win64_set_file_pointer(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_duplicate_handle(
     _h_source_process_handle: u64,
     h_source_handle: u64,
@@ -1717,7 +1882,9 @@ unsafe extern "win64" fn win64_duplicate_handle(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_local_alloc(u_flags: u32, u_bytes: usize) -> usize {
     const LMEM_ZEROINIT: u32 = 0x0040;
     let heap_flags = if (u_flags & LMEM_ZEROINIT) != 0 {
@@ -1727,13 +1894,16 @@ unsafe extern "win64" fn win64_local_alloc(u_flags: u32, u_bytes: usize) -> usiz
     };
     abi::win64_heap_alloc(abi::win64_get_process_heap(), heap_flags, u_bytes.max(1))
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_global_free(h_mem: usize) -> usize {
     if h_mem == 0 {
         return 0;
     }
     let ok = abi::win64_heap_free(abi::win64_get_process_heap(), 0, h_mem);
     if ok != 0 { 0 } else { h_mem }
+}
 }
 
 // ============================================================================
@@ -1762,6 +1932,7 @@ pub struct SListHeader {
 
 static SLIST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_interlocked_push_entry_slist(
     list_head: *mut SListHeader,
     list_entry: *mut SListEntry,
@@ -1780,7 +1951,9 @@ unsafe extern "win64" fn win64_interlocked_push_entry_slist(
         old_head
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_interlocked_pop_entry_slist(
     list_head: *mut SListHeader,
 ) -> *mut SListEntry {
@@ -1800,7 +1973,9 @@ unsafe extern "win64" fn win64_interlocked_pop_entry_slist(
         first
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_interlocked_flush_slist(
     list_head: *mut SListHeader,
 ) -> *mut SListEntry {
@@ -1817,7 +1992,9 @@ unsafe extern "win64" fn win64_interlocked_flush_slist(
         first
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_query_depth_slist(list_head: *const SListHeader) -> u16 {
     if list_head.is_null() {
         return 0;
@@ -1826,15 +2003,19 @@ unsafe extern "win64" fn win64_query_depth_slist(list_head: *const SListHeader) 
     // SAFETY: Protected by `SLIST_LOCK`; caller guarantees valid pointer.
     unsafe { (*list_head).depth }
 }
+}
 
 // ============================================================================
 // Milestone 6J: Loader / Resources / Locale / Strings (12)
 // ============================================================================
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_disable_thread_library_calls(_h_lib_module: usize) -> i32 {
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_find_resource_ex_w(
     _h_module: usize,
     _lp_type: *const u16,
@@ -1845,12 +2026,16 @@ unsafe extern "win64" fn win64_find_resource_ex_w(
     set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_load_resource(_h_module: usize, _h_res_info: usize) -> usize {
     set_last_error(ERROR_INVALID_HANDLE);
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_format_message_w(
     dw_flags: u32,
     lp_source: *const c_void,
@@ -1902,11 +2087,15 @@ unsafe extern "win64" fn win64_format_message_w(
     set_last_error(ERROR_SUCCESS);
     copy_len as u32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_user_default_ui_language() -> u16 {
     0x0409 // en-US
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_locale_info_ex(
     lp_locale_name: *const u16,
     lc_type: u32,
@@ -1985,6 +2174,7 @@ unsafe extern "win64" fn win64_get_locale_info_ex(
     set_last_error(ERROR_SUCCESS);
     needed
 }
+}
 
 unsafe fn read_utf16_slice(ptr: *const u16, count: i32) -> (Vec<u16>, bool) {
     if count < 0 {
@@ -2007,6 +2197,7 @@ unsafe fn read_utf16_slice(ptr: *const u16, count: i32) -> (Vec<u16>, bool) {
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_lc_map_string_ex(
     _lp_locale_name: *const u16,
     dw_map_flags: u32,
@@ -2052,7 +2243,9 @@ unsafe extern "win64" fn win64_lc_map_string_ex(
     set_last_error(ERROR_SUCCESS);
     needed
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_compare_string_ex(
     _lp_locale_name: *const u16,
     dw_cmp_flags: u32,
@@ -2091,7 +2284,9 @@ unsafe extern "win64" fn win64_compare_string_ex(
         std::cmp::Ordering::Greater => CSTR_GREATER_THAN,
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_string_type_w(
     dw_info_type: u32,
     lp_src_str: *const u16,
@@ -2157,7 +2352,9 @@ unsafe extern "win64" fn win64_get_string_type_w(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_string_type_ex_w(
     _locale: u32,
     dw_info_type: u32,
@@ -2167,7 +2364,9 @@ unsafe extern "win64" fn win64_get_string_type_ex_w(
 ) -> i32 {
     unsafe { win64_get_string_type_w(dw_info_type, lp_src_str, cch_src, lp_char_type) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_lstrcmpi_w(lp_string1: *const u16, lp_string2: *const u16) -> i32 {
     let s1 = unsafe { read_wstr(lp_string1) }.to_lowercase();
     let s2 = unsafe { read_wstr(lp_string2) }.to_lowercase();
@@ -2177,7 +2376,9 @@ unsafe extern "win64" fn win64_lstrcmpi_w(lp_string1: *const u16, lp_string2: *c
         std::cmp::Ordering::Greater => 1,
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_lstrlen_w(lp_string: *const u16) -> i32 {
     if lp_string.is_null() {
         return 0;
@@ -2191,6 +2392,7 @@ unsafe extern "win64" fn win64_lstrlen_w(lp_string: *const u16) -> i32 {
         len = len.saturating_add(1);
     }
     len
+}
 }
 
 // ============================================================================
@@ -2210,6 +2412,7 @@ fn lookup_virtual_env(name: &str) -> Option<String> {
         .map(|(_, v)| v.clone())
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_environment_variable_a(
     lp_name: *const u8,
     lp_buffer: *mut u8,
@@ -2239,7 +2442,9 @@ unsafe extern "win64" fn win64_get_environment_variable_a(
     set_last_error(ERROR_SUCCESS);
     bytes.len() as u32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_environment_variable_w(
     lp_name: *const u16,
     lp_buffer: *mut u16,
@@ -2269,7 +2474,9 @@ unsafe extern "win64" fn win64_get_environment_variable_w(
     set_last_error(ERROR_SUCCESS);
     units.len() as u32
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_environment_variable_a(
     lp_name: *const u8,
     lp_value: *const u8,
@@ -2300,7 +2507,9 @@ unsafe extern "win64" fn win64_set_environment_variable_a(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_create_remote_thread_ex(
     _h_process: u64,
     _lp_thread_attributes: *mut c_void,
@@ -2345,7 +2554,9 @@ unsafe extern "win64" fn win64_create_remote_thread_ex(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_initialize_proc_thread_attribute_list(
     lp_attribute_list: *mut c_void,
     dw_attribute_count: u32,
@@ -2370,7 +2581,9 @@ unsafe extern "win64" fn win64_initialize_proc_thread_attribute_list(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_update_proc_thread_attribute(
     _lp_attribute_list: *mut c_void,
     _dw_flags: u32,
@@ -2383,15 +2596,22 @@ unsafe extern "win64" fn win64_update_proc_thread_attribute(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_delete_proc_thread_attribute_list(_lp_attribute_list: *mut c_void) {}
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_flush_process_write_buffers() {
     std::sync::atomic::fence(Ordering::SeqCst);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_current_thread() -> usize {
     !0usize - 1 // 0xFFFF_FFFF_FFFF_FFFE
+}
 }
 
 /// Win32 `PROCESSOR_NUMBER` (`#[repr(C)]`, 4 bytes).
@@ -2406,6 +2626,7 @@ pub struct PROCESSOR_NUMBER {
     pub reserved: u8,
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_thread_ideal_processor_ex(
     _h_thread: usize,
     _lp_ideal_processor: *const PROCESSOR_NUMBER,
@@ -2418,7 +2639,9 @@ unsafe extern "win64" fn win64_set_thread_ideal_processor_ex(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_thread_affinity_mask(
     _h_thread: usize,
     dw_thread_affinity_mask: usize,
@@ -2430,7 +2653,9 @@ unsafe extern "win64" fn win64_set_thread_affinity_mask(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_create_event_ex_w(
     _lp_event_attributes: *mut c_void,
     _lp_name: *const u16,
@@ -2450,7 +2675,9 @@ unsafe extern "win64" fn win64_create_event_ex_w(
     set_last_error(ERROR_SUCCESS);
     h
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wait_for_multiple_objects_ex(
     n_count: u32,
     lp_handles: *const u64,
@@ -2462,7 +2689,9 @@ unsafe extern "win64" fn win64_wait_for_multiple_objects_ex(
         abi::win64_wait_for_multiple_objects(n_count, lp_handles, b_wait_all, dw_milliseconds)
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_init_once_execute_once(
     init_once: *mut usize,
     init_fn: usize,
@@ -2492,14 +2721,18 @@ unsafe extern "win64" fn win64_init_once_execute_once(
             {
                 let mut out_ctx: *mut c_void = std::ptr::null_mut();
                 let ok = if init_fn != 0 {
+                    if !crate::error::may_invoke_guest_callback(init_fn) {
+                        0
+                    } else {
                     // SAFETY: Guest callback conforms to `BOOL (WINAPI *PINIT_ONCE_FN)(PINIT_ONCE, PVOID, PVOID*)`.
-                    let f: unsafe extern "win64" fn(
+                    let f: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(
                         *mut usize,
                         *mut c_void,
                         *mut *mut c_void,
-                    ) -> i32 = unsafe { std::mem::transmute(init_fn) };
+                    ) -> i32)= unsafe { std::mem::transmute(init_fn) };
                     let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
                     unsafe { f(init_once, parameter, &mut out_ctx) }
+                    }
                 } else {
                     1
                 };
@@ -2522,6 +2755,7 @@ unsafe extern "win64" fn win64_init_once_execute_once(
         }
     }
 }
+}
 
 #[repr(C)]
 struct SystemLogicalProcessorInformationExCore {
@@ -2534,6 +2768,7 @@ struct SystemLogicalProcessorInformationExCore {
     group_mask: GROUP_AFFINITY,
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_logical_processor_information_ex(
     relationship_type: u32,
     buffer: *mut c_void,
@@ -2586,7 +2821,9 @@ unsafe extern "win64" fn win64_get_logical_processor_information_ex(
     }
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_system_time_adjustment(
     lp_time_adjustment: *mut u32,
     lp_time_increment: *mut u32,
@@ -2607,9 +2844,12 @@ unsafe extern "win64" fn win64_get_system_time_adjustment(
     set_last_error(ERROR_SUCCESS);
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_tick_count() -> u32 {
     abi::win64_get_tick_count64() as u32
+}
 }
 
 /// Win64 `SYSTEM_INFO` (`#[repr(C)]`, 48 bytes).
@@ -2640,6 +2880,7 @@ pub struct SYSTEM_INFO {
     pub w_processor_revision: u16,
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_native_system_info(lp_system_info: *mut SYSTEM_INFO) {
     if lp_system_info.is_null() {
         return;
@@ -2667,9 +2908,11 @@ unsafe extern "win64" fn win64_get_native_system_info(lp_system_info: *mut SYSTE
         crate::trace::record_hle_call(format!("GetNativeSystemInfo(cpus={cpus})"));
     }
 }
+}
 
 // --- bcrypt.dll CSPRNG ---
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_bcrypt_open_algorithm_provider(
     ph_algorithm: *mut isize,
     _psz_alg_id: *const u16,
@@ -2683,7 +2926,9 @@ unsafe extern "win64" fn win64_bcrypt_open_algorithm_provider(
     unsafe { *ph_algorithm = NEXT_BCRYPT_ALG.fetch_add(1, Ordering::Relaxed) };
     0 // STATUS_SUCCESS
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_bcrypt_gen_random(
     _h_algorithm: isize,
     pb_buffer: *mut u8,
@@ -2700,12 +2945,15 @@ unsafe extern "win64" fn win64_bcrypt_gen_random(
     }
     0 // STATUS_SUCCESS
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_bcrypt_close_algorithm_provider(
     _h_algorithm: isize,
     _dw_flags: u32,
 ) -> i32 {
     0 // STATUS_SUCCESS
+}
 }
 
 /// Register additional `kernelbase`/`kernel32`, `ole32`, `advapi32`, and `bcrypt` exports.

@@ -60,70 +60,93 @@ pub struct GameInputGamepadState {
 
 #[repr(C)]
 struct IGameInputVtbl {
-    query_interface: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
-    add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
-    release: unsafe extern "win64" fn(*mut c_void) -> u32,
-    get_current_timestamp: unsafe extern "win64" fn(*mut c_void) -> u64,
-    get_current_reading:
-        unsafe extern "win64" fn(*mut c_void, u32, *mut c_void, *mut *mut c_void) -> i32,
-    get_next_reading: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        *mut c_void,
-        *mut *mut c_void,
-    ) -> i32,
-    get_previous_reading: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        *mut c_void,
-        *mut *mut c_void,
-    ) -> i32,
-    get_temporal_reading:
-        unsafe extern "win64" fn(*mut c_void, u64, *mut c_void, *mut *mut c_void) -> i32,
-    register_reading_callback: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        f32,
-        *mut c_void,
-        usize,
-        *mut u64,
-    ) -> i32,
-    register_device_callback: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        u32,
-        u32,
-        *mut c_void,
-        usize,
-        *mut u64,
-    ) -> i32,
-    register_system_button_callback: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        *mut c_void,
-        usize,
-        *mut u64,
-    ) -> i32,
-    register_keyboard_layout_callback:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, usize, *mut u64) -> i32,
-    stop_callback: unsafe extern "win64" fn(*mut c_void, u64),
-    unregister_callback: unsafe extern "win64" fn(*mut c_void, u64, u64) -> bool,
-    create_dispatcher: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32,
-    create_aggregate_device: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32,
-    find_device_from_id: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
-    find_device_from_object:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32,
+    query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32
+    ),
+    add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    get_current_timestamp: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64),
+    get_current_reading: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *mut c_void, *mut *mut c_void) -> i32
+    ),
+    get_next_reading: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> i32
+    ),
+    get_previous_reading: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> i32
+    ),
+    get_temporal_reading: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u64, *mut c_void, *mut *mut c_void) -> i32
+    ),
+    register_reading_callback: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            f32,
+            *mut c_void,
+            usize,
+            *mut u64,
+        ) -> i32
+    ),
+    register_device_callback: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            *mut c_void,
+            usize,
+            *mut u64,
+        ) -> i32
+    ),
+    register_system_button_callback: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            *mut c_void,
+            usize,
+            *mut u64,
+        ) -> i32
+    ),
+    register_keyboard_layout_callback: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, usize, *mut u64) -> i32
+    ),
+    stop_callback: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u64)),
+    unregister_callback:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u64, u64) -> bool),
+    create_dispatcher:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32),
+    create_aggregate_device:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32),
+    find_device_from_id: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32
+    ),
+    find_device_from_object: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32
+    ),
     find_device_from_platform_handle:
-        unsafe extern "win64" fn(*mut c_void, usize, *mut *mut c_void) -> i32,
-    find_device_from_platform_string:
-        unsafe extern "win64" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32,
-    enable_oem_device_support: unsafe extern "win64" fn(*mut c_void, u16, u16, u16, u16) -> i32,
-    set_focus_policy: unsafe extern "win64" fn(*mut c_void, u32),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, *mut *mut c_void) -> i32),
+    find_device_from_platform_string: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32
+    ),
+    enable_oem_device_support:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u16, u16, u16, u16) -> i32),
+    set_focus_policy: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32)),
 }
 
 #[repr(C)]
@@ -189,31 +212,44 @@ fn format_gi_callback_hr(hr: i32) -> String {
 
 #[repr(C)]
 struct IGameInputReadingVtbl {
-    query_interface: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
-    add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
-    release: unsafe extern "win64" fn(*mut c_void) -> u32,
-    get_input_kind: unsafe extern "win64" fn(*mut c_void) -> u32,
-    get_sequence_number: unsafe extern "win64" fn(*mut c_void, u32) -> u64,
-    get_timestamp: unsafe extern "win64" fn(*mut c_void) -> u64,
-    get_device: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void),
-    get_raw_report: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> bool,
-    get_controller_axis_count: unsafe extern "win64" fn(*mut c_void) -> u32,
-    get_controller_axis_state: unsafe extern "win64" fn(*mut c_void, u32, *mut f32) -> u32,
-    get_controller_button_count: unsafe extern "win64" fn(*mut c_void) -> u32,
-    get_controller_button_state: unsafe extern "win64" fn(*mut c_void, u32, *mut bool) -> u32,
-    get_controller_switch_count: unsafe extern "win64" fn(*mut c_void) -> u32,
-    get_controller_switch_state: unsafe extern "win64" fn(*mut c_void, u32, *mut u32) -> u32,
-    get_key_count: unsafe extern "win64" fn(*mut c_void) -> u32,
-    get_key_state: unsafe extern "win64" fn(*mut c_void, u32, *mut u8) -> u32,
-    get_mouse_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
-    get_touch_count: unsafe extern "win64" fn(*mut c_void) -> u32,
-    get_touch_state: unsafe extern "win64" fn(*mut c_void, u32, *mut u8) -> u32,
-    get_motion_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
-    get_arcade_stick_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
-    get_flight_stick_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
-    get_gamepad_state: unsafe extern "win64" fn(*mut c_void, *mut GameInputGamepadState) -> bool,
-    get_racing_wheel_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
-    get_ui_navigation_state: unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool,
+    query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32
+    ),
+    add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    get_input_kind: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    get_sequence_number: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32) -> u64),
+    get_timestamp: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64),
+    get_device: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut *mut c_void)),
+    get_raw_report:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> bool),
+    get_controller_axis_count: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    get_controller_axis_state:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *mut f32) -> u32),
+    get_controller_button_count: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    get_controller_button_state:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *mut bool) -> u32),
+    get_controller_switch_count: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    get_controller_switch_state:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *mut u32) -> u32),
+    get_key_count: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    get_key_state: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *mut u8) -> u32),
+    get_mouse_state: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool),
+    get_touch_count: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    get_touch_state:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *mut u8) -> u32),
+    get_motion_state: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool),
+    get_arcade_stick_state:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool),
+    get_flight_stick_state:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool),
+    get_gamepad_state: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut GameInputGamepadState) -> bool
+    ),
+    get_racing_wheel_state:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool),
+    get_ui_navigation_state:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u8) -> bool),
 }
 
 #[repr(C)]
@@ -272,6 +308,7 @@ fn translate_xinput_to_gameinput_buttons(buttons: u32) -> u32 {
     out
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_query_interface(
     this: *mut c_void,
     riid: *const u8,
@@ -300,12 +337,16 @@ unsafe extern "win64" fn gi_query_interface(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const GameInputObject) };
     obj.refcount.fetch_add(1, Ordering::Relaxed) + 1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const GameInputObject) };
     let prev = obj.refcount.fetch_sub(1, Ordering::Release);
@@ -317,11 +358,15 @@ unsafe extern "win64" fn gi_release(this: *mut c_void) -> u32 {
     }
     prev - 1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_get_current_timestamp(_this: *mut c_void) -> u64 {
     PROCESS_START.elapsed().as_micros() as u64
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_get_current_reading(
     _this: *mut c_void,
     input_kind: u32,
@@ -356,7 +401,9 @@ unsafe extern "win64" fn gi_get_current_reading(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_reading_not_found_4(
     _this: *mut c_void,
     _a: *mut c_void,
@@ -370,7 +417,9 @@ unsafe extern "win64" fn gi_reading_not_found_4(
     }
     GAMEINPUT_E_READING_NOT_FOUND
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_get_temporal_reading(
     _this: *mut c_void,
     _ts: u64,
@@ -383,7 +432,9 @@ unsafe extern "win64" fn gi_get_temporal_reading(
     }
     GAMEINPUT_E_READING_NOT_FOUND
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_register_reading_cb(
     this: *mut c_void,
     _dev: *mut c_void,
@@ -403,7 +454,9 @@ unsafe extern "win64" fn gi_register_reading_cb(
     }
     hr
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_register_device_cb(
     this: *mut c_void,
     _dev: *mut c_void,
@@ -424,7 +477,9 @@ unsafe extern "win64" fn gi_register_device_cb(
     }
     hr
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_register_sysbtn_cb(
     this: *mut c_void,
     _dev: *mut c_void,
@@ -443,7 +498,9 @@ unsafe extern "win64" fn gi_register_sysbtn_cb(
     }
     hr
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_register_kbd_cb(
     this: *mut c_void,
     _dev: *mut c_void,
@@ -461,9 +518,13 @@ unsafe extern "win64" fn gi_register_kbd_cb(
     }
     hr
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_stop_callback(_this: *mut c_void, _token: u64) {}
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_unregister_callback(
     this: *mut c_void,
     token: u64,
@@ -478,7 +539,9 @@ unsafe extern "win64" fn gi_unregister_callback(
         .unwrap_or_else(|e| e.into_inner())
         .remove(&token)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_create_dispatcher(_this: *mut c_void, out: *mut *mut c_void) -> i32 {
     if !out.is_null() {
         // SAFETY: non-null.
@@ -492,7 +555,9 @@ unsafe extern "win64" fn gi_create_dispatcher(_this: *mut c_void, out: *mut *mut
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_create_aggregate_device(
     _this: *mut c_void,
     _kind: u32,
@@ -504,7 +569,9 @@ unsafe extern "win64" fn gi_create_aggregate_device(
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_find_device(
     _this: *mut c_void,
     _arg: *const u8,
@@ -516,7 +583,9 @@ unsafe extern "win64" fn gi_find_device(
     }
     GAMEINPUT_E_DEVICE_NOT_FOUND
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_find_device_handle(
     _this: *mut c_void,
     _arg: usize,
@@ -528,7 +597,9 @@ unsafe extern "win64" fn gi_find_device_handle(
     }
     GAMEINPUT_E_DEVICE_NOT_FOUND
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_find_device_wstr(
     _this: *mut c_void,
     _arg: *const u16,
@@ -540,7 +611,9 @@ unsafe extern "win64" fn gi_find_device_wstr(
     }
     GAMEINPUT_E_DEVICE_NOT_FOUND
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_enable_oem_device_support(
     _this: *mut c_void,
     _vendor_id: u16,
@@ -550,13 +623,16 @@ unsafe extern "win64" fn gi_enable_oem_device_support(
 ) -> i32 {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_set_focus_policy(this: *mut c_void, policy: u32) {
     let obj = unsafe { &*(this as *const GameInputObject) };
     obj.focus_policy.store(policy, Ordering::Relaxed);
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call(format!("IGameInput::SetFocusPolicy(policy={policy:#x})"));
     }
+}
 }
 
 fn game_input_vtbl() -> &'static IGameInputVtbl {
@@ -592,6 +668,7 @@ fn game_input_vtbl() -> &'static IGameInputVtbl {
     })
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gi_find_device_handle_wrap(
     this: *mut c_void,
     arg: *mut c_void,
@@ -600,7 +677,9 @@ unsafe extern "win64" fn gi_find_device_handle_wrap(
     // SAFETY: delegates to `gi_find_device_handle`.
     unsafe { gi_find_device_handle(this, arg as usize, out) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_query_interface(
     this: *mut c_void,
     _riid: *const u8,
@@ -616,12 +695,16 @@ unsafe extern "win64" fn gir_query_interface(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const GameInputReadingObject) };
     obj.refcount.fetch_add(1, Ordering::Relaxed) + 1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const GameInputReadingObject) };
     let prev = obj.refcount.fetch_sub(1, Ordering::Release);
@@ -633,27 +716,37 @@ unsafe extern "win64" fn gir_release(this: *mut c_void) -> u32 {
     }
     prev - 1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_get_input_kind(_this: *mut c_void) -> u32 {
     0x0008_0000 // GameInputKindGamepad
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_get_sequence_number(_this: *mut c_void, _kind: u32) -> u64 {
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_get_timestamp(this: *mut c_void) -> u64 {
     let obj = unsafe { &*(this as *const GameInputReadingObject) };
     obj.timestamp_us
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_get_device(_this: *mut c_void, device: *mut *mut c_void) {
     if !device.is_null() {
         // SAFETY: non-null.
         unsafe { *device = std::ptr::null_mut() };
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_get_raw_report(_this: *mut c_void, report: *mut *mut c_void) -> bool {
     if !report.is_null() {
         // SAFETY: non-null.
@@ -661,31 +754,45 @@ unsafe extern "win64" fn gir_get_raw_report(_this: *mut c_void, report: *mut *mu
     }
     false
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_ret_zero_u32(_this: *mut c_void) -> u32 {
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_ret_zero_state(_this: *mut c_void, _c: u32, _p: *mut f32) -> u32 {
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_ret_zero_btn(_this: *mut c_void, _c: u32, _p: *mut bool) -> u32 {
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_ret_zero_sw(_this: *mut c_void, _c: u32, _p: *mut u32) -> u32 {
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_ret_zero_u8(_this: *mut c_void, _c: u32, _p: *mut u8) -> u32 {
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_ret_false(_this: *mut c_void, _p: *mut u8) -> bool {
     false
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn gir_get_gamepad_state(
     this: *mut c_void,
     state: *mut GameInputGamepadState,
@@ -708,6 +815,7 @@ unsafe extern "win64" fn gir_get_gamepad_state(
         };
     }
     true
+}
 }
 
 fn game_input_reading_vtbl() -> &'static IGameInputReadingVtbl {
@@ -746,6 +854,7 @@ fn game_input_reading_vtbl() -> &'static IGameInputReadingVtbl {
     })
 }
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `gameinput.dll!GameInputCreate` (also exported as `Ordinal(#1)`).
 ///
 /// # Safety
@@ -770,6 +879,7 @@ pub unsafe extern "win64" fn win64_game_input_create(game_input: *mut *mut c_voi
         game_input as usize, ptr as usize
     ));
     S_OK
+}
 }
 
 // ============================================================================
@@ -909,8 +1019,10 @@ pub enum XMemTitleHookAllocOutcome {
     Failed,
 }
 
-type XMemAllocHook = unsafe extern "win64" fn(size: usize, attributes: u64) -> *mut c_void;
-type XMemFreeHook = unsafe extern "win64" fn(address: *mut c_void, attributes: u64);
+type XMemAllocHook =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(size: usize, attributes: u64) -> *mut c_void);
+type XMemFreeHook =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(address: *mut c_void, attributes: u64));
 
 thread_local! {
     static XMEM_HOOK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -1089,7 +1201,9 @@ fn xmem_free_default(address: *mut c_void, _attributes: u64) -> bool {
 /// Allocate guest memory through the current title's `XMemAlloc` hook pair when resolved
 /// and the calling thread is not already inside a hook; otherwise use the default allocator.
 pub fn xmem_alloc_guest(kernel: &KernelContext, size: usize, attributes: u64) -> *mut c_void {
-    if let Some((alloc_raw, _)) = xmem_resolve_hooks(kernel) {
+    if let Some((alloc_raw, _)) = xmem_resolve_hooks(kernel)
+        && crate::error::may_invoke_guest_callback(alloc_raw)
+    {
         if let Some(depth_guard) = XMemHookDepthGuard::try_enter() {
             let ptr = {
                 let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
@@ -1132,7 +1246,9 @@ pub fn xmem_free_guest(kernel: &KernelContext, address: *mut c_void, attributes:
         xmem_trace_free(attributes, "null", "ignored");
         return;
     }
-    if let Some((_, free_raw)) = xmem_resolve_hooks(kernel) {
+    if let Some((_, free_raw)) = xmem_resolve_hooks(kernel)
+        && crate::error::may_invoke_guest_callback(free_raw)
+    {
         if let Some(depth_guard) = XMemHookDepthGuard::try_enter() {
             {
                 let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
@@ -1171,6 +1287,10 @@ pub fn xmem_alloc_through_title_hooks(
         xmem_trace_alloc(size, attributes, "absent", "skipped");
         return XMemTitleHookAllocOutcome::Absent;
     };
+    if !crate::error::may_invoke_guest_callback(alloc_raw) {
+        xmem_trace_alloc(size, attributes, "absent", "skipped");
+        return XMemTitleHookAllocOutcome::Absent;
+    }
     let ptr = if let Some(depth_guard) = XMemHookDepthGuard::try_enter() {
         let ptr = {
             let _exec = crate::tls_bridge::GuestTlsExecScope::enter();
@@ -1203,6 +1323,7 @@ pub fn xmem_alloc_through_title_hooks(
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xmem_alloc(size: usize, attributes: u64) -> *mut c_void {
     match KernelContext::current() {
         Some(kernel) => xmem_alloc_guest(&kernel, size, attributes),
@@ -1218,7 +1339,9 @@ unsafe extern "win64" fn win64_xmem_alloc(size: usize, attributes: u64) -> *mut 
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xmem_alloc_default(size: usize, attributes: u64) -> *mut c_void {
     let kernel = KernelContext::current();
     let ptr = xmem_alloc_default(size, attributes, kernel.as_deref());
@@ -1230,7 +1353,9 @@ unsafe extern "win64" fn win64_xmem_alloc_default(size: usize, attributes: u64) 
     );
     ptr
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xmem_free(address: *mut c_void, attributes: u64) {
     if let Some(kernel) = KernelContext::current() {
         xmem_free_guest(&kernel, address, attributes);
@@ -1247,7 +1372,9 @@ unsafe extern "win64" fn win64_xmem_free(address: *mut c_void, attributes: u64) 
         if freed { "ok" } else { "ignored" },
     );
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xmem_free_default(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         xmem_trace_free(attributes, "default", "ignored");
@@ -1256,7 +1383,9 @@ unsafe extern "win64" fn win64_xmem_free_default(address: *mut c_void, attribute
     let freed = xmem_free_default(address, attributes);
     xmem_trace_free(attributes, "default", if freed { "ok" } else { "ignored" });
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xmem_allocate_physical_pages(
     flags: u32,
     num_pages: *mut u64,
@@ -1330,7 +1459,9 @@ unsafe extern "win64" fn win64_xmem_allocate_physical_pages(
     });
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xmem_free_physical_pages(
     num_pages: usize,
     page_numbers: *const u64,
@@ -1376,7 +1507,9 @@ unsafe extern "win64" fn win64_xmem_free_physical_pages(
     });
     ok
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xmem_map_physical_pages(
     virtual_address: *mut c_void,
     num_pages: usize,
@@ -1439,7 +1572,9 @@ unsafe extern "win64" fn win64_xmem_map_physical_pages(
     trace_result(mapped);
     mapped as *mut c_void
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
     virtual_addresses: *const *mut c_void,
     num_pages: usize,
@@ -1527,6 +1662,7 @@ unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
         1
     }
 }
+}
 
 fn normalize_xmem_protect(alloc_bits: u32, fl_protect: u32) -> u32 {
     if (alloc_bits & MEM_COMMIT) == 0 {
@@ -1565,6 +1701,7 @@ fn trace_xmem_virtual_alloc(
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xmem_virtual_alloc(
     lp_address: *mut c_void,
     dw_size: usize,
@@ -1724,6 +1861,7 @@ unsafe extern "win64" fn win64_xmem_virtual_alloc(
     );
     ptr
 }
+}
 
 /// Win64 `MEMORY_BASIC_INFORMATION` (`#[repr(C)]`, 48 bytes).
 #[repr(C)]
@@ -1740,6 +1878,7 @@ struct XMemBasicInformation {
     memory_type: u32,
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xmem_virtual_query(
     lp_address: *const c_void,
     lp_buffer: *mut XMemBasicInformation,
@@ -1808,12 +1947,16 @@ unsafe extern "win64" fn win64_xmem_virtual_query(
     set_last_error(ERROR_SUCCESS);
     needed
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xmem_transfer_memory(flags: u32, size: usize) -> i32 {
     xmem_trace(|| format!("XMemTransferMemory(flags={flags:#x}, size={size}) -> 1"));
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xmem_get_working_set_statistics(
     flags: u32,
     stats: *mut XMemWorkingSetStatistics,
@@ -1855,10 +1998,13 @@ unsafe extern "win64" fn win64_xmem_get_working_set_statistics(
     });
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xmem_is_tools_mem_available() -> i32 {
     xmem_trace(|| "XMemIsToolsMemAvailable() -> 1".to_string());
     1
+}
 }
 
 // ============================================================================
@@ -1867,11 +2013,13 @@ unsafe extern "win64" fn win64_xmem_is_tools_mem_available() -> i32 {
 
 #[repr(C)]
 struct ID3DBlobVtbl {
-    query_interface: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
-    add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
-    release: unsafe extern "win64" fn(*mut c_void) -> u32,
-    get_buffer_pointer: unsafe extern "win64" fn(*mut c_void) -> *mut c_void,
-    get_buffer_size: unsafe extern "win64" fn(*mut c_void) -> usize,
+    query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32
+    ),
+    add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    get_buffer_pointer: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> *mut c_void),
+    get_buffer_size: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> usize),
 }
 
 #[repr(C)]
@@ -1881,6 +2029,7 @@ struct D3DBlobObject {
     data: Vec<u8>,
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn blob_query_interface(
     this: *mut c_void,
     _riid: *const u8,
@@ -1896,12 +2045,16 @@ unsafe extern "win64" fn blob_query_interface(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn blob_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const D3DBlobObject) };
     obj.refcount.fetch_add(1, Ordering::Relaxed) + 1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn blob_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const D3DBlobObject) };
     let prev = obj.refcount.fetch_sub(1, Ordering::Release);
@@ -1913,15 +2066,20 @@ unsafe extern "win64" fn blob_release(this: *mut c_void) -> u32 {
     }
     prev - 1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn blob_get_buffer_pointer(this: *mut c_void) -> *mut c_void {
     let obj = unsafe { &mut *(this as *mut D3DBlobObject) };
     obj.data.as_mut_ptr() as *mut c_void
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn blob_get_buffer_size(this: *mut c_void) -> usize {
     let obj = unsafe { &*(this as *const D3DBlobObject) };
     obj.data.len()
+}
 }
 
 fn d3d_blob_vtbl() -> &'static ID3DBlobVtbl {
@@ -1940,6 +2098,7 @@ fn d3d_blob_vtbl() -> &'static ID3DBlobVtbl {
     })
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_d3d12_xbox_create_device(
     _adapter: *mut c_void,
     _params: *const c_void,
@@ -1955,14 +2114,18 @@ unsafe extern "win64" fn win64_d3d12_xbox_create_device(
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_d3d12_configure_virtual_memory_x(_config: *const c_void) -> i32 {
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call("D3D12ConfigureVirtualMemoryX(...) -> S_OK".to_string());
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_d3d12_serialize_versioned_root_signature(
     root_signature: *const c_void,
     blob: *mut *mut c_void,
@@ -1987,6 +2150,7 @@ unsafe extern "win64" fn win64_d3d12_serialize_versioned_root_signature(
     // SAFETY: `blob` is non-null.
     unsafe { *blob = Box::into_raw(obj) as *mut c_void };
     S_OK
+}
 }
 
 // ============================================================================
@@ -2057,43 +2221,55 @@ pub struct XGResourceLayout {
 
 #[repr(C)]
 struct IXGTextureAddressComputerVtbl {
-    query_interface: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
-    add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
-    release: unsafe extern "win64" fn(*mut c_void) -> u32,
-    get_resource_layout: unsafe extern "win64" fn(*mut c_void, *mut XGResourceLayout) -> i32,
-    get_resource_size_bytes: unsafe extern "win64" fn(*mut c_void) -> u64,
-    get_resource_base_alignment_bytes: unsafe extern "win64" fn(*mut c_void) -> u64,
-    get_mip_level_offset_bytes: unsafe extern "win64" fn(*mut c_void, u32, u32) -> u64,
-    get_texel_element_offset_bytes:
-        unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u64, u32, u32) -> u64,
-    get_texel_coordinate: unsafe extern "win64" fn(
-        *mut c_void,
-        u64,
-        *mut u32,
-        *mut u32,
-        *mut u64,
-        *mut u64,
-        *mut u32,
-        *mut u32,
-    ) -> i32,
-    copy_into_subresource: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        u32,
-        *const c_void,
-        u32,
-        u32,
-    ) -> i32,
-    copy_from_subresource: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        u32,
-        *const c_void,
-        u32,
-        u32,
-    ) -> i32,
+    query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32
+    ),
+    add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+    get_resource_layout:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut XGResourceLayout) -> i32),
+    get_resource_size_bytes: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64),
+    get_resource_base_alignment_bytes:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64),
+    get_mip_level_offset_bytes:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32) -> u64),
+    get_texel_element_offset_bytes: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u64, u32, u32) -> u64
+    ),
+    get_texel_coordinate: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u64,
+            *mut u32,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+            *mut u32,
+            *mut u32,
+        ) -> i32
+    ),
+    copy_into_subresource: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            *const c_void,
+            u32,
+            u32,
+        ) -> i32
+    ),
+    copy_from_subresource: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            *const c_void,
+            u32,
+            u32,
+        ) -> i32
+    ),
 }
 
 #[repr(C)]
@@ -2103,6 +2279,7 @@ struct XGTextureComputerObject {
     desc: XGResourceDesc,
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xg_query_interface(
     this: *mut c_void,
     _riid: *const u8,
@@ -2118,12 +2295,16 @@ unsafe extern "win64" fn xg_query_interface(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xg_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const XGTextureComputerObject) };
     obj.refcount.fetch_add(1, Ordering::Relaxed) + 1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xg_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const XGTextureComputerObject) };
     let prev = obj.refcount.fetch_sub(1, Ordering::Release);
@@ -2134,6 +2315,7 @@ unsafe extern "win64" fn xg_release(this: *mut c_void) -> u32 {
         return 0;
     }
     prev - 1
+}
 }
 
 fn align_up_u64(val: u64, align: u64) -> u64 {
@@ -2193,23 +2375,30 @@ fn compute_xg_total_and_mips(d: &XGResourceDesc) -> (u64, [u64; 15]) {
     (align_up_u64(offset, align), mip_offsets)
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xg_get_resource_layout(
     _this: *mut c_void,
     _layout_out: *mut XGResourceLayout,
 ) -> i32 {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xg_get_resource_size_bytes(this: *mut c_void) -> u64 {
     let obj = unsafe { &*(this as *const XGTextureComputerObject) };
     compute_xg_total_and_mips(&obj.desc).0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xg_get_resource_base_alignment_bytes(this: *mut c_void) -> u64 {
     let obj = unsafe { &*(this as *const XGTextureComputerObject) };
     obj.desc.alignment.max(65_536)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xg_get_mip_level_offset_bytes(
     this: *mut c_void,
     _plane: u32,
@@ -2219,7 +2408,9 @@ unsafe extern "win64" fn xg_get_mip_level_offset_bytes(
     let (_, mip_offsets) = compute_xg_total_and_mips(&obj.desc);
     mip_offsets.get(mip as usize).copied().unwrap_or(0)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xg_get_texel_element_offset_bytes(
     this: *mut c_void,
     _plane: u32,
@@ -2262,7 +2453,9 @@ unsafe extern "win64" fn xg_get_texel_element_offset_bytes(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xg_get_texel_coordinate(
     _this: *mut c_void,
     _offset: u64,
@@ -2275,7 +2468,9 @@ unsafe extern "win64" fn xg_get_texel_coordinate(
 ) -> i32 {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn xg_copy_subresource(
     _this: *mut c_void,
     _dst: *mut c_void,
@@ -2286,6 +2481,7 @@ unsafe extern "win64" fn xg_copy_subresource(
     _src_slice_pitch: u32,
 ) -> i32 {
     E_NOTIMPL
+}
 }
 
 fn xg_computer_vtbl() -> &'static IXGTextureAddressComputerVtbl {
@@ -2310,6 +2506,7 @@ fn xg_computer_vtbl() -> &'static IXGTextureAddressComputerVtbl {
     })
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xg_create_texture_computer(
     desc: *const XGResourceDesc,
     computer: *mut *mut c_void,
@@ -2328,7 +2525,9 @@ unsafe extern "win64" fn win64_xg_create_texture_computer(
     unsafe { *computer = Box::into_raw(obj) as *mut c_void };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_xg_suggest_swizzle_mode(
     width: u32,
     height: u32,
@@ -2340,6 +2539,7 @@ unsafe extern "win64" fn win64_xg_suggest_swizzle_mode(
     } else {
         1 // Micro-tile
     }
+}
 }
 
 /// Register all Xbox GameCore HLE exports (`xcrdapi`, `gameinput`, `xmem`, `d3d12_xs`, `xg_xs`).
@@ -2443,8 +2643,10 @@ pub fn register_gamecore_exports(registry: &mut ExportRegistry) {
 mod tests {
     use super::*;
 
+    nyxia_guest_fn! {
     extern "win64" fn never_invoked_cb() {
-        panic!("headless IGameInput callback registration must never invoke guest callbacks");
+            panic!("headless IGameInput callback registration must never invoke guest callbacks");
+        }
     }
 
     unsafe fn create_gi() -> (*mut c_void, &'static IGameInputVtbl) {

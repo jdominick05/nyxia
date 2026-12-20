@@ -2,6 +2,7 @@
 
 #![cfg(all(windows, target_arch = "x86_64"))]
 
+use nyxia_hle::nyxia_guest_fn;
 use std::fs;
 use std::path::PathBuf;
 use std::ptr;
@@ -294,24 +295,26 @@ fn worker_thread_guest_uef_continue_execution_runs_first_without_recovery() {
     UEF_CALLS.store(0, Ordering::SeqCst);
     UEF_SEEN_CODE.store(0, Ordering::SeqCst);
 
+    nyxia_guest_fn! {
     extern "win64" fn continue_execution_uef(ptrs: *mut ExceptionPointers) -> i32 {
-        UEF_CALLS.fetch_add(1, Ordering::SeqCst);
-        if ptrs.is_null() {
-            return EXCEPTION_CONTINUE_SEARCH;
+            UEF_CALLS.fetch_add(1, Ordering::SeqCst);
+            if ptrs.is_null() {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            // SAFETY: OS/dispatcher passes a valid `EXCEPTION_POINTERS*`.
+            let (rec, ctx_ptr) = unsafe { ((*ptrs).exception_record, (*ptrs).context_record) };
+            if rec.is_null() || ctx_ptr.is_null() {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let code = unsafe { (*rec).exception_code };
+            UEF_SEEN_CODE.store(code, Ordering::SeqCst);
+            if code == EXCEPTION_BREAKPOINT {
+                // Skip the 1-byte INT 3 (0xCC) instruction.
+                unsafe { (*ctx_ptr.cast::<Win64ContextPrefix>()).rip += 1 };
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            EXCEPTION_CONTINUE_SEARCH
         }
-        // SAFETY: OS/dispatcher passes a valid `EXCEPTION_POINTERS*`.
-        let (rec, ctx_ptr) = unsafe { ((*ptrs).exception_record, (*ptrs).context_record) };
-        if rec.is_null() || ctx_ptr.is_null() {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let code = unsafe { (*rec).exception_code };
-        UEF_SEEN_CODE.store(code, Ordering::SeqCst);
-        if code == EXCEPTION_BREAKPOINT {
-            // Skip the 1-byte INT 3 (0xCC) instruction.
-            unsafe { (*ctx_ptr.cast::<Win64ContextPrefix>()).rip += 1 };
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        EXCEPTION_CONTINUE_SEARCH
     }
 
     let _lock = worker_fault_lock();
@@ -411,15 +414,17 @@ fn worker_thread_guest_uef_continue_search_falls_through_to_recovery() {
     UEF_CALLS.store(0, Ordering::SeqCst);
     UEF_SEEN_CODE.store(0, Ordering::SeqCst);
 
+    nyxia_guest_fn! {
     extern "win64" fn continue_search_uef(ptrs: *mut ExceptionPointers) -> i32 {
-        UEF_CALLS.fetch_add(1, Ordering::SeqCst);
-        if !ptrs.is_null() {
-            let rec = unsafe { (*ptrs).exception_record };
-            if !rec.is_null() {
-                UEF_SEEN_CODE.store(unsafe { (*rec).exception_code }, Ordering::SeqCst);
+            UEF_CALLS.fetch_add(1, Ordering::SeqCst);
+            if !ptrs.is_null() {
+                let rec = unsafe { (*ptrs).exception_record };
+                if !rec.is_null() {
+                    UEF_SEEN_CODE.store(unsafe { (*rec).exception_code }, Ordering::SeqCst);
+                }
             }
+            EXCEPTION_CONTINUE_SEARCH
         }
-        EXCEPTION_CONTINUE_SEARCH
     }
 
     let _lock = worker_fault_lock();

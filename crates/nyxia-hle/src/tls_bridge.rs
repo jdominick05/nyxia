@@ -721,8 +721,10 @@ pub(crate) mod win64 {
 mod tests {
     use super::*;
 
+    nyxia_guest_fn! {
     extern "win64" fn sample_host_fn(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
-        a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6
+            a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6
+        }
     }
 
     const ELEVEN_SENTINELS: [u64; 11] = [
@@ -742,33 +744,35 @@ mod tests {
     static EXPECTED_HOST_TLS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
+    nyxia_guest_fn! {
     #[allow(clippy::too_many_arguments)]
     extern "win64" fn eleven_word_host_fn(
-        a1: u64,
-        a2: u64,
-        a3: u64,
-        a4: u64,
-        a5: u64,
-        a6: u64,
-        a7: u64,
-        a8: u64,
-        a9: u64,
-        a10: u64,
-        a11: u64,
-    ) -> u64 {
-        let args = [a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11];
-        let mut mismatch = 0u64;
-        for (i, (arg, expected)) in args.iter().zip(ELEVEN_SENTINELS.iter()).enumerate() {
-            if arg != expected {
-                mismatch |= 1u64 << i;
+            a1: u64,
+            a2: u64,
+            a3: u64,
+            a4: u64,
+            a5: u64,
+            a6: u64,
+            a7: u64,
+            a8: u64,
+            a9: u64,
+            a10: u64,
+            a11: u64,
+        ) -> u64 {
+            let args = [a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11];
+            let mut mismatch = 0u64;
+            for (i, (arg, expected)) in args.iter().zip(ELEVEN_SENTINELS.iter()).enumerate() {
+                if arg != expected {
+                    mismatch |= 1u64 << i;
+                }
             }
+            let expected_host_tls = EXPECTED_HOST_TLS.load(std::sync::atomic::Ordering::SeqCst);
+            let active_tls = unsafe { crate::tls::read_gs_tls_pointer() } as usize;
+            if active_tls != expected_host_tls {
+                mismatch |= 1u64 << 63;
+            }
+            mismatch
         }
-        let expected_host_tls = EXPECTED_HOST_TLS.load(std::sync::atomic::Ordering::SeqCst);
-        let active_tls = unsafe { crate::tls::read_gs_tls_pointer() } as usize;
-        if active_tls != expected_host_tls {
-            mismatch |= 1u64 << 63;
-        }
-        mismatch
     }
 
     #[test]
@@ -786,8 +790,9 @@ mod tests {
         let stub = wrap_host_thunk(real_addr);
         assert_ne!(stub, 0);
         assert_ne!(stub, real_addr);
-        let f: extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
-            unsafe { std::mem::transmute(stub) };
+        let f: nyxia_guest_fn_ptr!(
+            extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64
+        ) = unsafe { std::mem::transmute(stub) };
 
         assert_eq!(unsafe { crate::tls::read_gs_tls_pointer() }, host_ptr);
         let fast_result = f(
@@ -852,7 +857,7 @@ mod tests {
         let stub = wrap_host_thunk(sample_host_fn as *const () as usize);
         assert_ne!(stub, 0);
         assert_ne!(stub, sample_host_fn as *const () as usize);
-        let f: extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64 =
+        let f: nyxia_guest_fn_ptr!(extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64) =
             unsafe { std::mem::transmute(stub) };
         assert_eq!(f(1, 2, 3, 4, 5, 6), 1 + 4 + 9 + 16 + 25 + 36);
     }
@@ -873,7 +878,7 @@ mod tests {
         ));
         win64::set_thread_swap_frame(&mut *frame);
         let stub = wrap_host_thunk(sample_host_fn as *const () as usize);
-        let f: extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64 =
+        let f: nyxia_guest_fn_ptr!(extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64) =
             unsafe { std::mem::transmute(stub) };
         {
             let _exec = GuestTlsExecScope::enter();

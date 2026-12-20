@@ -3,6 +3,7 @@
 //!
 //! All descriptors, addresses, handles, and host resources are synthetic.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::transmute;
@@ -71,37 +72,43 @@ const D3D12_UAV_DIMENSION_TEXTURE2D: u32 = 4;
 const D3D12_UAV_DIMENSION_TEXTURE2DARRAY: u32 = 5;
 const D3D12_UAV_DIMENSION_TEXTURE3D: u32 = 8;
 
-type Slot70Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    *const c_void,
-    u64,
-    *const c_void,
-    u32,
-    *const c_void,
-    *const c_void,
-    *mut c_void,
-) -> i32;
-
-type Slot71Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    *const c_void,
-    *const c_void,
-    D3D12_CPU_DESCRIPTOR_HANDLE,
+type Slot70Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        u64,
+        *const c_void,
+        u32,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+    ) -> i32
 );
 
-type Slot133Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-) -> i32;
+type Slot71Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    )
+);
+
+type Slot133Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) -> i32
+);
 
 struct TrackingHost {
     inner: MockHost,

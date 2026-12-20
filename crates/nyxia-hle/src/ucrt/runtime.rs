@@ -14,7 +14,7 @@ use super::{
     errno_ptr, set_errno_val,
 };
 
-type ComparFn = unsafe extern "win64" fn(*const u8, *const u8) -> i32;
+type ComparFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const u8, *const u8) -> i32);
 
 static RAND_SEED: AtomicU32 = AtomicU32::new(1);
 static THREAD_LOCALE_MODE: AtomicI32 = AtomicI32::new(2); // _DISABLE_PER_THREAD_LOCALE
@@ -41,6 +41,7 @@ unsafe fn swap_bytes(a: *mut u8, b: *mut u8, size: usize) {
     }
 }
 
+nyxia_guest_fn! {
 /// Clean-room in-place heapsort (`qsort`).
 unsafe extern "win64" fn win64_qsort(
     base: *mut u8,
@@ -51,6 +52,9 @@ unsafe extern "win64" fn win64_qsort(
     let Some(cmp) = compar else {
         return;
     };
+    if !crate::error::may_invoke_guest_callback(cmp as usize) {
+        return;
+    }
     if base.is_null() || num <= 1 || size == 0 {
         return;
     }
@@ -73,6 +77,7 @@ unsafe extern "win64" fn win64_qsort(
         // SAFETY: `0 < end`.
         unsafe { sift_down(base, 0, end, size, cmp) };
     }
+}
 }
 
 unsafe fn sift_down(base: *mut u8, mut root: usize, end: usize, size: usize, cmp: ComparFn) {
@@ -100,6 +105,7 @@ unsafe fn sift_down(base: *mut u8, mut root: usize, end: usize, size: usize, cmp
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_bsearch(
     key: *const u8,
     base: *const u8,
@@ -110,6 +116,9 @@ unsafe extern "win64" fn win64_bsearch(
     let Some(cmp) = compar else {
         return std::ptr::null();
     };
+    if !crate::error::may_invoke_guest_callback(cmp as usize) {
+        return std::ptr::null();
+    }
     if key.is_null() || base.is_null() || num == 0 || size == 0 {
         return std::ptr::null();
     }
@@ -132,12 +141,16 @@ unsafe extern "win64" fn win64_bsearch(
     }
     std::ptr::null()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_srand(seed: u32) {
     RAND_SEED.store(seed, Ordering::Relaxed);
     LOCAL_RAND_SEED.with(|c| c.set(seed));
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_rand() -> i32 {
     LOCAL_RAND_SEED.with(|c| {
         let next = c.get().wrapping_mul(214_013).wrapping_add(2_531_011);
@@ -145,7 +158,9 @@ unsafe extern "win64" fn win64_rand() -> i32 {
         ((next >> 16) & 0x7FFF) as i32
     })
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_configthreadlocale(per_thread_locale_type: i32) -> i32 {
     if per_thread_locale_type == 0 {
         return THREAD_LOCALE_MODE.load(Ordering::Relaxed);
@@ -155,6 +170,7 @@ unsafe extern "win64" fn win64_configthreadlocale(per_thread_locale_type: i32) -
     }
     set_errno_val(EINVAL);
     -1
+}
 }
 
 /// MSVC `struct lconv` (`#[repr(C)]`) for C locale.
@@ -225,10 +241,13 @@ static C_LCONV: CrtLconv = CrtLconv {
     _w_negative_sign: W_EMPTY_STR.as_ptr(),
 };
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_localeconv() -> *mut c_void {
     (&raw const C_LCONV) as *mut c_void
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_new_mode(new_mode: i32) -> i32 {
     if new_mode != 0 && new_mode != 1 {
         set_errno_val(EINVAL);
@@ -236,11 +255,15 @@ unsafe extern "win64" fn win64_set_new_mode(new_mode: i32) -> i32 {
     }
     NEW_MODE.swap(new_mode, Ordering::Relaxed)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_errno() -> *mut i32 {
     errno_ptr()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_errno(p_value: *mut i32) -> i32 {
     if p_value.is_null() {
         set_errno_val(EINVAL);
@@ -250,32 +273,47 @@ unsafe extern "win64" fn win64_get_errno(p_value: *mut i32) -> i32 {
     unsafe { *p_value = *errno_ptr() };
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_errno(value: i32) -> i32 {
     set_errno_val(value);
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_c_exit() {
     // Clean-room quick/cleanup exit stub (no-op on host).
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_get_narrow_winmain_command_line() -> *mut u8 {
     EMPTY_NARROW_CMDLINE.as_ptr().cast_mut()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_invalid_parameter_noinfo() {}
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_invalid_parameter_noinfo_noreturn() {
     // Avoid aborting host test runners; return cleanly if reached.
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_register_thread_local_exe_atexit_callback(callback: usize) {
     THREAD_ATEXIT_CALLBACK.store(callback, Ordering::Relaxed);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_invalid_parameter_handler(handler: usize) -> usize {
     INVALID_PARAM_HANDLER.swap(handler, Ordering::Relaxed)
+}
 }
 
 static NEW_HANDLER: AtomicUsize = AtomicUsize::new(0);
@@ -286,8 +324,10 @@ pub(crate) fn get_new_handler() -> usize {
     NEW_HANDLER.load(Ordering::SeqCst)
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_set_new_handler(handler: usize) -> usize {
     NEW_HANDLER.swap(handler, Ordering::SeqCst)
+}
 }
 
 /// MSVC `_onexit_table_t` (`#[repr(C)]`).
@@ -301,6 +341,7 @@ pub struct CrtOnexitTable {
     pub end: *mut usize,
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_execute_onexit_table(table: *mut CrtOnexitTable) -> i32 {
     if table.is_null() {
         set_errno_val(EINVAL);
@@ -316,9 +357,12 @@ unsafe extern "win64" fn win64_execute_onexit_table(table: *mut CrtOnexitTable) 
         for i in (0..count).rev() {
             // SAFETY: `i < count` lies within `[first, last)`.
             let fn_ptr = unsafe { *first.add(i) };
-            if fn_ptr != 0 && fn_ptr != usize::MAX {
+            if fn_ptr != 0
+                && fn_ptr != usize::MAX
+                && crate::error::may_invoke_guest_callback(fn_ptr)
+            {
                 // SAFETY: caller populated `_onexit_table_t` with valid Win64 `_PVFV` pointers.
-                let func: unsafe extern "win64" fn() -> i32 =
+                let func: nyxia_guest_fn_ptr!(unsafe extern "win64" fn() -> i32)=
                     unsafe { std::mem::transmute(fn_ptr) };
                 // SAFETY: invoking registered onexit function in LIFO order.
                 let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
@@ -334,7 +378,9 @@ unsafe extern "win64" fn win64_execute_onexit_table(table: *mut CrtOnexitTable) 
     }
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_crt_at_quick_exit(func: usize) -> i32 {
     if func == 0 {
         set_errno_val(EINVAL);
@@ -346,7 +392,9 @@ unsafe extern "win64" fn win64_crt_at_quick_exit(func: usize) -> i32 {
     guard.push(func);
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_rand_s(random_value: *mut u32) -> i32 {
     if random_value.is_null() {
         set_errno_val(EINVAL);
@@ -364,7 +412,9 @@ unsafe extern "win64" fn win64_rand_s(random_value: *mut u32) -> i32 {
     unsafe { *random_value = (x >> 16) as u32 };
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_strerror(errnum: i32) -> *mut u8 {
     let msg: &'static [u8] = match errnum {
         0 => b"No error\0",
@@ -383,7 +433,9 @@ unsafe extern "win64" fn win64_strerror(errnum: i32) -> *mut u8 {
     };
     msg.as_ptr().cast_mut()
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_invoke_watson(
     _expression: *const u16,
     _function_name: *const u16,
@@ -393,11 +445,15 @@ unsafe extern "win64" fn win64_invoke_watson(
 ) {
     // Clean-room no-op to avoid terminating host test runners.
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_wassert(_message: *const u16, _file: *const u16, _line: u32) {
     // Clean-room no-op to avoid terminating host test runners.
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_beginthreadex(
     _security: usize,
     stack_size: u32,
@@ -439,9 +495,12 @@ unsafe extern "win64" fn win64_beginthreadex(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn win64_endthreadex(_retval: u32) {
     // Clean-room return without aborting host test process.
+}
 }
 
 /// Register `crt-utility`, `crt-locale`, `crt-heap`, and `crt-runtime` exports.

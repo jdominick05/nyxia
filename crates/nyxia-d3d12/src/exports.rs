@@ -250,6 +250,7 @@ fn create_runtime_device(
     )
 }
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `d3d12.dll!D3D12CreateDevice`.
 ///
 /// # Safety
@@ -294,7 +295,9 @@ pub unsafe extern "win64" fn win64_d3d12_create_device(
     unsafe { *pp_device = dev.into_raw() as *mut c_void };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `d3d12_xs!D3D12XboxCreateDevice`.
 ///
 /// `adapter` and `params` are opaque and never dereferenced (`params` may be null or any pointer).
@@ -321,6 +324,7 @@ pub unsafe extern "win64" fn win64_d3d12_xbox_create_device(
     let hr = unsafe { xbox_create_device_inner(riid_bytes, ppv_device) };
     crate::trace::trace_xbox_create_device(adapter, params, riid_bytes, ppv_device, hr);
     hr
+}
 }
 
 unsafe fn xbox_create_device_inner(
@@ -353,6 +357,7 @@ unsafe fn xbox_create_device_inner(
     hr
 }
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `dxgi.dll!CreateDXGIFactory1`.
 ///
 /// # Safety
@@ -376,7 +381,9 @@ pub unsafe extern "win64" fn win64_create_dxgi_factory1(
     }
     unsafe { win64_create_dxgi_factory2(0, riid, pp_factory) }
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `dxgi.dll!CreateDXGIFactory2`.
 ///
 /// # Safety
@@ -421,7 +428,9 @@ pub unsafe extern "win64" fn win64_create_dxgi_factory2(
     unsafe { *pp_factory = factory.into_raw() as *mut c_void };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `d3d12.dll!D3D12SerializeRootSignature`.
 ///
 /// # Safety
@@ -470,6 +479,7 @@ pub unsafe extern "win64" fn win64_d3d12_serialize_root_signature(
             hr
         }
     }
+}
 }
 
 const ROOT_SIG_TRACE_CAP: u32 = 64;
@@ -552,6 +562,7 @@ fn trace_serialize_versioned_root_signature(
     );
 }
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `d3d12.dll!D3D12SerializeVersionedRootSignature`.
 ///
 /// # Safety
@@ -618,7 +629,9 @@ pub unsafe extern "win64" fn win64_d3d12_serialize_versioned_root_signature(
         }
     }
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `d3d12.dll!D3D12GetDebugInterface`.
 ///
 /// # Safety
@@ -633,7 +646,9 @@ pub unsafe extern "win64" fn win64_d3d12_get_debug_interface(
     }
     E_NOINTERFACE
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `d3d12.dll!D3D12CreateRootSignatureDeserializer`.
 ///
 /// # Safety
@@ -687,7 +702,9 @@ pub unsafe extern "win64" fn win64_d3d12_create_root_signature_deserializer(
     unsafe { *pp_root_signature_deserializer = deser.into_raw() as *mut c_void };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// Win64 ABI thunk for `d3d12.dll!D3D12CreateVersionedRootSignatureDeserializer`.
 ///
 /// # Safety
@@ -740,6 +757,7 @@ pub unsafe extern "win64" fn win64_d3d12_create_versioned_root_signature_deseria
     // SAFETY: Checked non-null.
     unsafe { *pp_root_signature_deserializer = deser.into_raw() as *mut c_void };
     S_OK
+}
 }
 
 /// Export table of `(module_name, symbol_name, fn_addr)` entries for `nyxia-hle::ExportRegistry`.

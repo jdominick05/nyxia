@@ -24,6 +24,7 @@ use crate::types::{
 
 macro_rules! hresult_notimpl_stub {
     ($name:ident, $slot:expr, $method:literal) => {
+        nyxia_guest_fn! {
         /// Traced `E_NOTIMPL` COM stub that never dereferences its arguments.
         pub(crate) unsafe extern "win64" fn $name(
             this: *mut c_void,
@@ -34,9 +35,11 @@ macro_rules! hresult_notimpl_stub {
             trace_device_slot($slot, $method, this);
             E_NOTIMPL
         }
+        }
     };
 }
 
+nyxia_guest_fn! {
 /// `ID3D12Device::GetCustomHeapProperties` (slot 26): map UPLOAD/READBACK through, default others.
 ///
 /// Dual-convention sret: `arg1` is either the registered device `this` with `result` in `arg2`
@@ -75,6 +78,7 @@ pub(crate) unsafe extern "win64" fn dev_get_custom_heap_properties(
         };
     }
     result
+}
 }
 
 hresult_notimpl_stub!(dev_create_reserved_resource, 30, "CreateReservedResource");
@@ -131,6 +135,7 @@ unsafe fn validate_residency_batch(
     S_OK
 }
 
+nyxia_guest_fn! {
 /// `ID3D12Device::MakeResident` (slot 34): validate the object batch and return `S_OK`.
 pub(crate) unsafe extern "win64" fn dev_make_resident(
     this: *mut c_void,
@@ -141,7 +146,9 @@ pub(crate) unsafe extern "win64" fn dev_make_resident(
     // `this` and `pp_objects` layout and never dereferences any element.
     unsafe { validate_residency_batch(34, "MakeResident", this, num_objects, pp_objects) }
 }
+}
 
+nyxia_guest_fn! {
 /// `ID3D12Device::Evict` (slot 35): validate the object batch and return `S_OK`.
 pub(crate) unsafe extern "win64" fn dev_evict(
     this: *mut c_void,
@@ -152,15 +159,19 @@ pub(crate) unsafe extern "win64" fn dev_evict(
     // `this` and `pp_objects` layout and never dereferences any element.
     unsafe { validate_residency_batch(35, "Evict", this, num_objects, pp_objects) }
 }
+}
 
+nyxia_guest_fn! {
 /// `ID3D12Device::GetDeviceRemovedReason` (slot 37): the synthetic device is never removed.
 pub(crate) unsafe extern "win64" fn dev_get_device_removed_reason(this: *mut c_void) -> HRESULT {
     trace_device_slot(37, "GetDeviceRemovedReason", this);
     S_OK
 }
+}
 
 hresult_notimpl_stub!(dev_set_stable_power_state, 40, "SetStablePowerState");
 
+nyxia_guest_fn! {
 pub(crate) unsafe extern "win64" fn dev_get_resource_tiling(
     this: *mut c_void,
     _resource: *mut c_void,
@@ -173,7 +184,9 @@ pub(crate) unsafe extern "win64" fn dev_get_resource_tiling(
 ) {
     trace_device_slot(42, "GetResourceTiling", this);
 }
+}
 
+nyxia_guest_fn! {
 /// `ID3D12Device::GetAdapterLuid` (slot 43): Windows branch writes a zero `LUID` when non-null.
 pub(crate) unsafe extern "win64" fn dev_get_adapter_luid(
     this: *mut c_void,
@@ -186,6 +199,7 @@ pub(crate) unsafe extern "win64" fn dev_get_adapter_luid(
     // SAFETY: `ret_val` was checked non-null and is caller-provided writable memory.
     unsafe { *ret_val = LUID::default() };
     ret_val
+}
 }
 
 hresult_notimpl_stub!(dev_create_pipeline_library, 44, "CreatePipelineLibrary");
@@ -214,6 +228,7 @@ hresult_notimpl_stub!(
 );
 hresult_notimpl_stub!(dev_create_reserved_resource1, 55, "CreateReservedResource1");
 
+nyxia_guest_fn! {
 /// `ID3D12Device4::GetResourceAllocationInfo1` (slot 56): invalid-desc sentinel, no out writes.
 ///
 /// Dual-convention sret: `arg1` is either the registered device `this` with `result` in `arg2`
@@ -248,11 +263,14 @@ pub(crate) unsafe extern "win64" fn dev_get_resource_allocation_info1(
     }
     result
 }
+}
 
 hresult_notimpl_stub!(dev_create_lifetime_tracker, 57, "CreateLifetimeTracker");
 
+nyxia_guest_fn! {
 pub(crate) unsafe extern "win64" fn dev_remove_device(this: *mut c_void) {
     trace_device_slot(58, "RemoveDevice", this);
+}
 }
 
 hresult_notimpl_stub!(dev_enumerate_meta_commands, 59, "EnumerateMetaCommands");
@@ -263,6 +281,7 @@ hresult_notimpl_stub!(
 );
 hresult_notimpl_stub!(dev_create_meta_command, 61, "CreateMetaCommand");
 
+nyxia_guest_fn! {
 /// `ID3D12Device5::CreateStateObject` (slot 62, Windows origin): traced `E_NOTIMPL` stub.
 ///
 /// ABI-widened to the 6-word slot signature so Windows and Xbox origins share one vtable field
@@ -278,7 +297,9 @@ pub(crate) unsafe extern "win64" fn dev_create_state_object(
     trace_device_slot(62, "CreateStateObject", this);
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 pub(crate) unsafe extern "win64" fn dev_get_raytracing_acceleration_structure_prebuild_info(
     this: *mut c_void,
     _desc: *const c_void,
@@ -286,7 +307,9 @@ pub(crate) unsafe extern "win64" fn dev_get_raytracing_acceleration_structure_pr
 ) {
     trace_device_slot(63, "GetRaytracingAccelerationStructurePrebuildInfo", this);
 }
+}
 
+nyxia_guest_fn! {
 /// `ID3D12Device5::CheckDriverMatchingIdentifier` (slot 64): unsupported type status (`1`).
 pub(crate) unsafe extern "win64" fn dev_check_driver_matching_identifier(
     this: *mut c_void,
@@ -295,6 +318,7 @@ pub(crate) unsafe extern "win64" fn dev_check_driver_matching_identifier(
 ) -> i32 {
     trace_device_slot(64, "CheckDriverMatchingIdentifier", this);
     1
+}
 }
 
 hresult_notimpl_stub!(
@@ -309,6 +333,7 @@ hresult_notimpl_stub!(
     "CreateProtectedResourceSession1"
 );
 
+nyxia_guest_fn! {
 /// `ID3D12Device8::GetResourceAllocationInfo2` (slot 68): invalid-desc sentinel, no out writes.
 ///
 /// Dual-convention sret: `arg1` is either the registered device `this` with `result` in `arg2`
@@ -343,7 +368,9 @@ pub(crate) unsafe extern "win64" fn dev_get_resource_allocation_info2(
     }
     result
 }
+}
 
+nyxia_guest_fn! {
 pub(crate) unsafe extern "win64" fn dev_create_sampler_feedback_unordered_access_view(
     this: *mut c_void,
     _targeted_resource: *mut c_void,
@@ -352,7 +379,9 @@ pub(crate) unsafe extern "win64" fn dev_create_sampler_feedback_unordered_access
 ) {
     trace_device_slot(71, "CreateSamplerFeedbackUnorderedAccessView", this);
 }
+}
 
+nyxia_guest_fn! {
 pub(crate) unsafe extern "win64" fn dev_get_copyable_footprints1(
     this: *mut c_void,
     _resource_desc: *const c_void,
@@ -365,6 +394,7 @@ pub(crate) unsafe extern "win64" fn dev_get_copyable_footprints1(
     _total_bytes: *mut u64,
 ) {
     trace_device_slot(72, "GetCopyableFootprints1", this);
+}
 }
 
 hresult_notimpl_stub!(dev_shader_cache_control, 74, "ShaderCacheControl");

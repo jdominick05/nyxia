@@ -1,3 +1,6 @@
+use nyxia_hle::nyxia_guest_fn;
+#[cfg(target_arch = "x86_64")]
+use nyxia_hle::nyxia_guest_fn_ptr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -768,18 +771,21 @@ fn sync_hle_cs_srw_condvar_semaphore_mutex_and_wait_on_address() {
     t2.join().unwrap();
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn threading_hle_create_suspended_resume_exit_code_and_wait_multiple() {
     use nyxia_hle::kernel::{CREATE_SUSPENDED, STILL_ACTIVE, abi};
 
+    nyxia_guest_fn! {
     extern "win64" fn worker_entry(param: usize) -> u32 {
-        // Verify KernelContext was propagated automatically into this thread!
-        assert!(KernelContext::current().is_some());
-        assert_ne!(abi::win64_get_current_thread_id(), 0);
-        assert_eq!(abi::win64_get_current_process_id(), std::process::id());
-        let ev = param as u64;
-        assert_eq!(abi::win64_set_event(ev), 1);
-        0x1337
+            // Verify KernelContext was propagated automatically into this thread!
+            assert!(KernelContext::current().is_some());
+            assert_ne!(abi::win64_get_current_thread_id(), 0);
+            assert_eq!(abi::win64_get_current_process_id(), std::process::id());
+            let ev = param as u64;
+            assert_eq!(abi::win64_set_event(ev), 1);
+            0x1337
+        }
     }
 
     let tmp = TempDir::new("threads");
@@ -1144,7 +1150,7 @@ fn crt_kernel32_and_virtual_user32_hle_work_end_to_end() {
         }
         mem.protect(&region, 0, 4096, MemoryProtection::ExecuteRead)
             .expect("protect RX");
-        let guest_entry: unsafe extern "win64" fn() -> u64 =
+        let guest_entry: nyxia_guest_fn_ptr!(unsafe extern "win64" fn() -> u64) =
             unsafe { std::mem::transmute(region.base()) };
         let exit_rc = nyxia_hle::kernel::run_guest_entry(|| unsafe { guest_entry() });
         assert_eq!(exit_rc, 77);
@@ -1156,23 +1162,25 @@ fn crt_kernel32_and_virtual_user32_hle_work_end_to_end() {
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     static WM_CREATE_COUNT: AtomicUsize = AtomicUsize::new(0);
     static WM_DESTROY_COUNT: AtomicUsize = AtomicUsize::new(0);
+    nyxia_guest_fn! {
     unsafe extern "win64" fn test_wnd_proc(
-        hwnd: isize,
-        msg: u32,
-        wparam: usize,
-        lparam: isize,
-    ) -> isize {
-        match msg {
-            nyxia_hle::user32::WM_CREATE => {
-                WM_CREATE_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
-                0
+            hwnd: isize,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize {
+            match msg {
+                nyxia_hle::user32::WM_CREATE => {
+                    WM_CREATE_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+                    0
+                }
+                nyxia_hle::user32::WM_DESTROY => {
+                    WM_DESTROY_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+                    win64_post_quit_message(99);
+                    0
+                }
+                _ => win64_def_window_proc_w(hwnd, msg, wparam, lparam),
             }
-            nyxia_hle::user32::WM_DESTROY => {
-                WM_DESTROY_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
-                win64_post_quit_message(99);
-                0
-            }
-            _ => win64_def_window_proc_w(hwnd, msg, wparam, lparam),
         }
     }
 

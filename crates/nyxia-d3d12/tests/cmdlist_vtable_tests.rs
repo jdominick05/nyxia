@@ -2,6 +2,7 @@
 //! `ID3D12GraphicsCommandList` vtable prefix plus bounded nyxia-owned Xbox discovery tail
 //! (slots 60..=255).
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
@@ -226,7 +227,8 @@ fn vtable_layout_matches_public_graphics_command_list_prefix() {
 
 #[test]
 fn get_type_returns_recorded_command_list_type() {
-    type GetTypeFn = unsafe extern "win64" fn(*mut c_void) -> D3D12_COMMAND_LIST_TYPE;
+    type GetTypeFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> D3D12_COMMAND_LIST_TYPE);
 
     for ty in [
         D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -252,15 +254,20 @@ fn get_type_returns_recorded_command_list_type() {
 
 #[test]
 fn base_object_and_device_child_slots_have_expected_safe_results() {
-    type GetPrivateDataFn =
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT;
-    type SetPrivateDataFn =
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT;
-    type SetPrivateDataInterfaceFn =
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT;
-    type SetNameFn = unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT;
-    type GetDeviceFn =
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+    type GetPrivateDataFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    );
+    type SetPrivateDataFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    );
+    type SetPrivateDataInterfaceFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    );
+    type SetNameFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const u16) -> HRESULT);
+    type GetDeviceFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    );
 
     let cl = new_direct_list();
     let dvt = unsafe { &*cl.vtbl };
@@ -346,14 +353,16 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
     let cptr_sentinel = 0xFFFF_FFFFusize as *const c_void;
 
     // Slot 18: CopyTiles.
-    type CopyTilesFn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *const c_void,
-        *const c_void,
-        *mut c_void,
-        u64,
-        u32,
+    type CopyTilesFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            *const c_void,
+            *mut c_void,
+            u64,
+            u32,
+        )
     );
     let copy_tiles = slot_fn!(vtbl, 18usize, CopyTilesFn);
     for f in [dvt.copy_tiles, copy_tiles] {
@@ -398,7 +407,7 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
     }
 
     // Slot 27: ExecuteBundle.
-    type ExecuteBundleFn = unsafe extern "win64" fn(*mut c_void, *mut c_void);
+    type ExecuteBundleFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void));
     let execute_bundle = slot_fn!(vtbl, 27usize, ExecuteBundleFn);
     for f in [dvt.execute_bundle, execute_bundle] {
         unsafe {
@@ -410,7 +419,8 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
     }
 
     // Slot 45: SOSetTargets.
-    type SoSetTargetsFn = unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void);
+    type SoSetTargetsFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void));
     let so_set_targets = slot_fn!(vtbl, 45usize, SoSetTargetsFn);
     for f in [dvt.so_set_targets, so_set_targets] {
         unsafe {
@@ -422,7 +432,8 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
     }
 
     // Slot 51: DiscardResource.
-    type DiscardResourceFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, *const c_void);
+    type DiscardResourceFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, *const c_void));
     let discard_resource = slot_fn!(vtbl, 51usize, DiscardResourceFn);
     for f in [dvt.discard_resource, discard_resource] {
         unsafe {
@@ -434,7 +445,8 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
     }
 
     // Slots 52 and 53: BeginQuery and EndQuery.
-    type QueryFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32);
+    type QueryFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32));
     let begin_query = slot_fn!(vtbl, 52usize, QueryFn);
     let end_query = slot_fn!(vtbl, 53usize, QueryFn);
     for f in [dvt.begin_query, begin_query] {
@@ -455,8 +467,9 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
     }
 
     // Slot 54: ResolveQueryData.
-    type ResolveQueryDataFn =
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64);
+    type ResolveQueryDataFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64)
+    );
     let resolve_query_data = slot_fn!(vtbl, 54usize, ResolveQueryDataFn);
     for f in [dvt.resolve_query_data, resolve_query_data] {
         unsafe {
@@ -492,7 +505,8 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
     }
 
     // Slot 55: SetPredication.
-    type SetPredicationFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, u64, u32);
+    type SetPredicationFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u64, u32));
     let set_predication = slot_fn!(vtbl, 55usize, SetPredicationFn);
     for f in [dvt.set_predication, set_predication] {
         unsafe {
@@ -504,7 +518,8 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
     }
 
     // Slots 56 and 57: SetMarker and BeginEvent.
-    type MarkerFn = unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32);
+    type MarkerFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const c_void, u32));
     let set_marker = slot_fn!(vtbl, 56usize, MarkerFn);
     let begin_event = slot_fn!(vtbl, 57usize, MarkerFn);
     for f in [dvt.set_marker, set_marker] {
@@ -525,7 +540,7 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
     }
 
     // Slot 58: EndEvent.
-    type EndEventFn = unsafe extern "win64" fn(*mut c_void);
+    type EndEventFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void));
     let end_event = slot_fn!(vtbl, 58usize, EndEventFn);
     for f in [dvt.end_event, end_event] {
         unsafe {
@@ -536,8 +551,9 @@ fn new_public_void_stubs_do_not_dereference_arguments() {
     }
 
     // Slot 59: ExecuteIndirect.
-    type ExecuteIndirectFn =
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64);
+    type ExecuteIndirectFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64)
+    );
     let execute_indirect = slot_fn!(vtbl, 59usize, ExecuteIndirectFn);
     for f in [dvt.execute_indirect, execute_indirect] {
         unsafe {
@@ -596,8 +612,10 @@ fn representative_existing_handlers_on_null_and_minimal_args() {
     let vtbl = unsafe { *(cl.as_void_ptr() as *const *const usize) };
     let list = cl.as_void_ptr();
 
-    type CloseFn = unsafe extern "win64" fn(*mut c_void) -> HRESULT;
-    type ResetFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT;
+    type CloseFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> HRESULT);
+    type ResetFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT
+    );
     let close_raw = slot_fn!(vtbl, 9usize, CloseFn);
     let reset_raw = slot_fn!(vtbl, 10usize, ResetFn);
 
@@ -631,7 +649,7 @@ fn representative_existing_handlers_on_null_and_minimal_args() {
     );
     assert_eq!(unsafe { close_raw(list) }, S_OK);
 
-    type IaSetPrimitiveTopologyFn = unsafe extern "win64" fn(*mut c_void, u32);
+    type IaSetPrimitiveTopologyFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32));
     let ia_topology_raw = slot_fn!(vtbl, 20usize, IaSetPrimitiveTopologyFn);
     unsafe {
         ia_topology_raw(std::ptr::null_mut(), 0);
@@ -718,8 +736,9 @@ fn representative_existing_handlers_on_null_and_minimal_args() {
     let vtbl2 = unsafe { *(cl2.as_void_ptr() as *const *const usize) };
     let list2 = cl2.as_void_ptr();
 
-    type ResolveSubresourceFn =
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, u32);
+    type ResolveSubresourceFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, u32)
+    );
     let resolve_raw = slot_fn!(vtbl2, 19usize, ResolveSubresourceFn);
     for f in [dvt2.resolve_subresource, resolve_raw] {
         unsafe {
@@ -751,14 +770,16 @@ fn representative_existing_handlers_on_null_and_minimal_args() {
         }
     }
 
-    type ClearUavUintFn = unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_GPU_DESCRIPTOR_HANDLE,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        *mut c_void,
-        *const [u32; 4],
-        u32,
-        *const D3D12_RECT,
+    type ClearUavUintFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            D3D12_GPU_DESCRIPTOR_HANDLE,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            *mut c_void,
+            *const [u32; 4],
+            u32,
+            *const D3D12_RECT,
+        )
     );
     let clear_uav_uint_raw = slot_fn!(vtbl2, 49usize, ClearUavUintFn);
     for f in [dvt2.clear_unordered_access_view_uint, clear_uav_uint_raw] {
@@ -802,14 +823,16 @@ fn representative_existing_handlers_on_null_and_minimal_args() {
         }
     }
 
-    type ClearUavFloatFn = unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_GPU_DESCRIPTOR_HANDLE,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        *mut c_void,
-        *const [f32; 4],
-        u32,
-        *const D3D12_RECT,
+    type ClearUavFloatFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            D3D12_GPU_DESCRIPTOR_HANDLE,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            *mut c_void,
+            *const [f32; 4],
+            u32,
+            *const D3D12_RECT,
+        )
     );
     let clear_uav_float_raw = slot_fn!(vtbl2, 50usize, ClearUavFloatFn);
     for f in [dvt2.clear_unordered_access_view_float, clear_uav_float_raw] {
@@ -930,7 +953,8 @@ fn xbox_discovery_region_is_safe_bounded_e_notimpl() {
     // public addresses. Every public slot is still checked non-null and field-mapped above.
     let public: HashSet<usize> = (0..60).map(|slot| unsafe { *vtbl.add(slot) }).collect();
 
-    type XboxSlotFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+    type XboxSlotFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32);
     let mut seen = HashSet::new();
     for i in 0..XBOX_CMDLIST_EXT_SLOT_COUNT {
         let slot = XBOX_CMDLIST_EXT_BASE_SLOT as usize + i;
@@ -1095,7 +1119,8 @@ fn inline_header_scratchpad_layout_and_initial_zero_state() {
 
 #[test]
 fn inline_header_scratch_writes_are_isolated_and_rezeroed_on_reset_and_clear_state() {
-    type ResetXFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
+    type ResetXFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT);
 
     let cl = new_direct_list();
     let dvt = unsafe { &*cl.vtbl };
@@ -2660,7 +2685,8 @@ fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
     }
 
     // Slots 27..=31 and 60 are distinct non-dereferencing E_NOTIMPL discovery stubs.
-    type XboxStubFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+    type XboxStubFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32);
     let mut discovery_ptrs = HashSet::new();
     for slot in [27usize, 28, 29, 30, 31, 60] {
         let raw = unsafe { *x_vtbl.add(slot) };
@@ -2708,40 +2734,52 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
         D3D12RuntimeContext, FrameSink, win64_d3d12_create_device, win64_d3d12_xbox_create_device,
     };
 
-    type ReleaseFn = unsafe extern "win64" fn(*mut c_void) -> u32;
-    type CreateCmdListXFn = unsafe extern "win64" fn(
-        *mut c_void,
-        *const c_void,
-        *const c_void,
-        *mut c_void,
-        *const GUID,
-        *mut *mut c_void,
-    ) -> HRESULT;
-    type CloseFn = unsafe extern "win64" fn(*mut c_void) -> HRESULT;
-    type ResetXFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT;
-    type DrawInstancedFn = unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32);
-    type SetDescriptorHeapsFn = unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void);
-    type SetRootSigFn = unsafe extern "win64" fn(*mut c_void, *mut c_void);
-    type IaSetIbFn = unsafe extern "win64" fn(*mut c_void, *const D3D12_INDEX_BUFFER_VIEW);
-    type IaSetVbFn =
-        unsafe extern "win64" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW);
-    type OmSetRtFn = unsafe extern "win64" fn(
-        *mut c_void,
-        u32,
-        *const D3D12_CPU_DESCRIPTOR_HANDLE,
-        i32,
-        *const D3D12_CPU_DESCRIPTOR_HANDLE,
+    type ReleaseFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32);
+    type CreateCmdListXFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *const c_void,
+            *const c_void,
+            *mut c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
     );
-    type ClearRtvFn = unsafe extern "win64" fn(
-        *mut c_void,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-        *const [f32; 4],
-        u32,
-        *const D3D12_RECT,
+    type CloseFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> HRESULT);
+    type ResetXFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT);
+    type DrawInstancedFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32));
+    type SetDescriptorHeapsFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void));
+    type SetRootSigFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void));
+    type IaSetIbFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const D3D12_INDEX_BUFFER_VIEW));
+    type IaSetVbFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)
     );
-    type ExecuteIndirectFn =
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64);
-    type GetGpuVaFn = unsafe extern "win64" fn(*mut c_void) -> u64;
+    type OmSetRtFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            *const D3D12_CPU_DESCRIPTOR_HANDLE,
+            i32,
+            *const D3D12_CPU_DESCRIPTOR_HANDLE,
+        )
+    );
+    type ClearRtvFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            D3D12_CPU_DESCRIPTOR_HANDLE,
+            *const [f32; 4],
+            u32,
+            *const D3D12_RECT,
+        )
+    );
+    type ExecuteIndirectFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64)
+    );
+    type GetGpuVaFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64);
 
     let _telemetry_guard = TELEMETRY_LOCK.write().unwrap_or_else(|p| p.into_inner());
 
@@ -3885,7 +3923,7 @@ fn lazy_root_flush_switches_graphics_root_signatures_before_pso_without_mismatch
         );
         assert_eq!((v.close)(cl_ptr), S_OK);
     }
-    type ReleaseFn = unsafe extern "win64" fn(*mut c_void) -> u32;
+    type ReleaseFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32);
     let cl_vtbl = unsafe { *(cl_ptr as *const *const usize) };
     let release_cl = slot_fn!(cl_vtbl, 2usize, ReleaseFn);
     unsafe { release_cl(cl_ptr) };

@@ -4,6 +4,7 @@
 //! All pointers, descriptors, GUIDs, heap properties, and host values are synthetic; no live
 //! title data is used.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of, transmute};
 use std::process::Command;
@@ -1021,13 +1022,15 @@ fn slot108_expands_full_mip_chain_for_host_and_takes_max_size() {
 
 #[test]
 fn slot25_expands_full_mip_chain_for_host_and_takes_max_size() {
-    type Slot25Fn = unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        u32,
-        u32,
-        *const D3D12_RESOURCE_DESC,
-    ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+    type Slot25Fn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            *const D3D12_RESOURCE_DESC,
+        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO
+    );
 
     // Deliberately return base-mip-only size (64 KiB) with 4 KiB alignment to verify
     // both expanded mip_levels passed to the host AND max(req.size, est_size).

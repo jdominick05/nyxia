@@ -27,6 +27,7 @@ static CERT_STORES: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(|| Mutex::ne
 // ETW (`advapi32`)
 // ============================================================================
 
+nyxia_guest_fn! {
 /// `EventRegister(ProviderId, EnableCallback, CallbackContext, RegHandle)`.
 ///
 /// # Safety
@@ -49,7 +50,9 @@ pub unsafe extern "win64" fn win64_event_register(
     unsafe { *reg_handle = handle };
     ERROR_SUCCESS
 }
+}
 
+nyxia_guest_fn! {
 /// `EventSetInformation(RegHandle, InformationClass, EventInformation, InformationLength)`.
 pub extern "win64" fn win64_event_set_information(
     _reg_handle: u64,
@@ -59,7 +62,9 @@ pub extern "win64" fn win64_event_set_information(
 ) -> u32 {
     ERROR_SUCCESS
 }
+}
 
+nyxia_guest_fn! {
 /// `EventUnregister(RegHandle)`.
 pub extern "win64" fn win64_event_unregister(reg_handle: u64) -> u32 {
     ETW_HANDLES
@@ -68,7 +73,9 @@ pub extern "win64" fn win64_event_unregister(reg_handle: u64) -> u32 {
         .remove(&reg_handle);
     ERROR_SUCCESS
 }
+}
 
+nyxia_guest_fn! {
 /// `EventWriteTransfer(RegHandle, EventDescriptor, ActivityId, RelatedActivityId, UserDataCount, UserData)`.
 pub extern "win64" fn win64_event_write_transfer(
     _reg_handle: u64,
@@ -80,7 +87,9 @@ pub extern "win64" fn win64_event_write_transfer(
 ) -> u32 {
     ERROR_SUCCESS
 }
+}
 
+nyxia_guest_fn! {
 /// `RegisterTraceGuidsW(...)`.
 ///
 /// # Safety
@@ -106,7 +115,9 @@ pub unsafe extern "win64" fn win64_register_trace_guids_w(
     }
     ERROR_SUCCESS
 }
+}
 
+nyxia_guest_fn! {
 /// `UnregisterTraceGuids(RegistrationHandle)`.
 pub extern "win64" fn win64_unregister_trace_guids(registration_handle: u64) -> u32 {
     ETW_HANDLES
@@ -115,22 +126,30 @@ pub extern "win64" fn win64_unregister_trace_guids(registration_handle: u64) -> 
         .remove(&registration_handle);
     ERROR_SUCCESS
 }
+}
 
+nyxia_guest_fn! {
 /// `GetTraceLoggerHandle(Buffer)`.
 pub extern "win64" fn win64_get_trace_logger_handle(_buffer: *const c_void) -> u64 {
     0
 }
+}
 
+nyxia_guest_fn! {
 /// `GetTraceEnableLevel(TraceHandle)`.
 pub extern "win64" fn win64_get_trace_enable_level(_trace_handle: u64) -> u8 {
     0
 }
+}
 
+nyxia_guest_fn! {
 /// `GetTraceEnableFlags(TraceHandle)`.
 pub extern "win64" fn win64_get_trace_enable_flags(_trace_handle: u64) -> u32 {
     0
 }
+}
 
+nyxia_guest_fn! {
 /// `TraceMessage(LoggerHandle, MessageFlags, MessageGuid, MessageNumber, ...)`.
 pub extern "win64" fn win64_trace_message(
     _logger_handle: u64,
@@ -140,11 +159,13 @@ pub extern "win64" fn win64_trace_message(
 ) -> u32 {
     ERROR_SUCCESS
 }
+}
 
 // ============================================================================
 // Offline-safe `crypt32`
 // ============================================================================
 
+nyxia_guest_fn! {
 /// `CertOpenStore(lpszStoreProvider, dwEncodingType, hCryptProv, dwFlags, pvPara)`.
 pub extern "win64" fn win64_cert_open_store(
     _lpsz_store_provider: usize,
@@ -161,7 +182,9 @@ pub extern "win64" fn win64_cert_open_store(
     set_last_error(ERROR_SUCCESS);
     handle
 }
+}
 
+nyxia_guest_fn! {
 /// `CertOpenSystemStoreW(hProv, szSubsystemProtocol)`.
 pub extern "win64" fn win64_cert_open_system_store_w(
     _h_prov: usize,
@@ -175,7 +198,9 @@ pub extern "win64" fn win64_cert_open_system_store_w(
     set_last_error(ERROR_SUCCESS);
     handle
 }
+}
 
+nyxia_guest_fn! {
 /// `CertCloseStore(hCertStore, dwFlags)`.
 pub extern "win64" fn win64_cert_close_store(h_cert_store: usize, _dw_flags: u32) -> i32 {
     if h_cert_store == 0 {
@@ -194,7 +219,9 @@ pub extern "win64" fn win64_cert_close_store(h_cert_store: usize, _dw_flags: u32
         0
     }
 }
+}
 
+nyxia_guest_fn! {
 /// `CertFindCertificateInStore(...)`.
 pub extern "win64" fn win64_cert_find_certificate_in_store(
     _h_cert_store: usize,
@@ -207,7 +234,9 @@ pub extern "win64" fn win64_cert_find_certificate_in_store(
     set_last_error(CRYPT_E_NOT_FOUND);
     std::ptr::null_mut()
 }
+}
 
+nyxia_guest_fn! {
 /// `CertFindChainInStore(...)`.
 pub extern "win64" fn win64_cert_find_chain_in_store(
     _h_cert_store: usize,
@@ -220,14 +249,19 @@ pub extern "win64" fn win64_cert_find_chain_in_store(
     set_last_error(CRYPT_E_NOT_FOUND);
     std::ptr::null_mut()
 }
+}
 
+nyxia_guest_fn! {
 /// `CertFreeCertificateContext(pCertContext)`.
 pub extern "win64" fn win64_cert_free_certificate_context(_p_cert_context: *const c_void) -> i32 {
     1
 }
+}
 
+nyxia_guest_fn! {
 /// `CertFreeCertificateChain(pChainContext)`.
 pub extern "win64" fn win64_cert_free_certificate_chain(_p_chain_context: *const c_void) {}
+}
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
     fn val(b: u8) -> Option<u8> {
@@ -315,6 +349,7 @@ fn decode_hex(input: &str, allow_ws: bool) -> Option<Vec<u8>> {
     Some(out)
 }
 
+nyxia_guest_fn! {
 /// `CryptStringToBinaryW(pszString, cchString, dwFlags, pbBinary, pcbBinary, pdwSkip, pdwFlags)`.
 ///
 /// # Safety
@@ -411,6 +446,7 @@ pub unsafe extern "win64" fn win64_crypt_string_to_binary_w(
     }
     set_last_error(ERROR_SUCCESS);
     1
+}
 }
 
 /// Register ETW (`advapi32`) and `crypt32` exports.

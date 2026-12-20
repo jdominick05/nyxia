@@ -250,6 +250,7 @@ impl LoadedImage {
     /// - Any HLE kernel context expected by imported functions is entered on
     ///   the calling thread (e.g. via `KernelContext::enter`).
     pub unsafe fn call_entry_u64(&self, arg: u64) -> HleResult<u64> {
+        crate::error::require_x86_64_guest_execution()?;
         if self.entry_point_rva() == 0 {
             return Err(HleError::InvalidPe(
                 "image has no entry point (RVA 0)".into(),
@@ -258,7 +259,8 @@ impl LoadedImage {
         let ptr = self.entry_point_ptr();
         let _tls_guard = self.enter_entry_tls_guard()?;
         // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 code.
-        let entry: unsafe extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(ptr) };
+        let entry: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u64) -> u64) =
+            unsafe { std::mem::transmute(ptr) };
         Ok(crate::kernel::run_guest_entry(|| unsafe { entry(arg) }))
     }
 
@@ -276,6 +278,7 @@ impl LoadedImage {
         &self,
         arg: u64,
     ) -> HleResult<crate::kernel::GuestEntryOutcome> {
+        crate::error::require_x86_64_guest_execution()?;
         if self.entry_point_rva() == 0 {
             return Err(HleError::InvalidPe(
                 "image has no entry point (RVA 0)".into(),
@@ -284,7 +287,8 @@ impl LoadedImage {
         let ptr = self.entry_point_ptr();
         let _tls_guard = self.enter_entry_tls_guard()?;
         // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 code.
-        let entry: unsafe extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(ptr) };
+        let entry: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u64) -> u64) =
+            unsafe { std::mem::transmute(ptr) };
         Ok(crate::kernel::run_guest_entry_catching_faults(|| unsafe {
             entry(arg)
         }))
@@ -303,9 +307,10 @@ impl LoadedImage {
         if self.entry_point_rva() == 0 {
             return Ok(true);
         }
+        crate::error::require_x86_64_guest_execution()?;
         let ptr = self.entry_point_ptr();
         // SAFETY: caller guarantees `entry_point_ptr()` points to valid executable Win64 DllMain code.
-        let dll_main: unsafe extern "win64" fn(usize, u32, usize) -> i32 =
+        let dll_main: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, u32, usize) -> i32) =
             unsafe { std::mem::transmute(ptr) };
         let rc = crate::kernel::run_guest_entry(|| {
             u64::from(unsafe { dll_main(self.base(), reason, reserved) } != 0)

@@ -3,6 +3,7 @@
 //! All pointers, descriptors, GUIDs, shaders, and host recordings are synthetic; no live data is
 //! used.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of, transmute};
 use std::process::Command;
@@ -185,20 +186,24 @@ impl StreamBuilder {
     }
 }
 
-type Slot47Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    *const D3D12_PIPELINE_STATE_STREAM_DESC,
-    *const GUID,
-    *mut *mut c_void,
-) -> HRESULT;
-type Slot16Fn = unsafe extern "win64" fn(
-    *mut c_void,
-    u32,
-    *const c_void,
-    usize,
-    *const GUID,
-    *mut *mut c_void,
-) -> HRESULT;
+type Slot47Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *const D3D12_PIPELINE_STATE_STREAM_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT
+);
+type Slot16Fn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        u32,
+        *const c_void,
+        usize,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT
+);
 
 macro_rules! slot_fn {
     ($dev:expr, $slot:expr, $ty:ty) => {{

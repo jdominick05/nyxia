@@ -408,25 +408,36 @@ pub struct IDXGIAdapter1Vtbl {
     /// `IUnknown` base.
     pub unknown: IUnknownVtbl,
     /// `IDXGIObject::SetPrivateData`.
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `IDXGIObject::SetPrivateDataInterface`.
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `IDXGIObject::GetPrivateData`.
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `IDXGIObject::GetParent`.
-    pub get_parent: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_parent: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `IDXGIAdapter::EnumOutputs`.
-    pub enum_outputs: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
+    pub enum_outputs: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT
+    ),
     /// `IDXGIAdapter::GetDesc`.
-    pub get_desc: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT,
+    pub get_desc:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT),
     /// `IDXGIAdapter::CheckInterfaceSupport`.
-    pub check_interface_support:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut i64) -> HRESULT,
+    pub check_interface_support: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut i64) -> HRESULT
+    ),
     /// `IDXGIAdapter1::GetDesc1`.
-    pub get_desc1: unsafe extern "win64" fn(*mut c_void, *mut DXGI_ADAPTER_DESC1) -> HRESULT,
+    pub get_desc1: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut DXGI_ADAPTER_DESC1) -> HRESULT
+    ),
 }
 
 /// Inner state of `IDXGIAdapter1`.
@@ -481,6 +492,7 @@ fn new_adapter(host: &dyn HostGpu) -> ComPtr<IDXGIAdapter1> {
     ComObject::new(&ADAPTER_VTBL, AdapterState { desc })
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn adapter_enum_outputs(
     _this: *mut c_void,
     _output: u32,
@@ -492,7 +504,9 @@ unsafe extern "win64" fn adapter_enum_outputs(
     }
     DXGI_ERROR_NOT_FOUND
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn adapter_get_desc(this: *mut c_void, p_desc: *mut c_void) -> HRESULT {
     if p_desc.is_null() {
         return E_POINTER;
@@ -513,7 +527,9 @@ unsafe extern "win64" fn adapter_get_desc(this: *mut c_void, p_desc: *mut c_void
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn adapter_check_interface_support(
     _this: *mut c_void,
     _interface_name: *const GUID,
@@ -525,7 +541,9 @@ unsafe extern "win64" fn adapter_check_interface_support(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn adapter_get_desc1(
     this: *mut c_void,
     p_desc: *mut DXGI_ADAPTER_DESC1,
@@ -541,6 +559,7 @@ unsafe extern "win64" fn adapter_get_desc1(
     unsafe { *p_desc = obj.state.desc };
     S_OK
 }
+}
 
 // ============================================================================
 // IDXGIFactory4
@@ -552,92 +571,121 @@ pub struct IDXGIFactory4Vtbl {
     /// `IUnknown` base.
     pub unknown: IUnknownVtbl,
     /// `IDXGIObject::SetPrivateData`.
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `IDXGIObject::SetPrivateDataInterface`.
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `IDXGIObject::GetPrivateData`.
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `IDXGIObject::GetParent`.
-    pub get_parent: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_parent: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `IDXGIFactory::EnumAdapters`.
-    pub enum_adapters: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
+    pub enum_adapters: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT
+    ),
     /// `IDXGIFactory::MakeWindowAssociation`.
-    pub make_window_association: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) -> HRESULT,
+    pub make_window_association:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) -> HRESULT),
     /// `IDXGIFactory::GetWindowAssociation`.
-    pub get_window_association: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    pub get_window_association:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT),
     /// `IDXGIFactory::CreateSwapChain`.
-    pub create_swap_chain: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *const DXGI_SWAP_CHAIN_DESC,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_swap_chain: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *const DXGI_SWAP_CHAIN_DESC,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `IDXGIFactory::CreateSoftwareAdapter`.
-    pub create_software_adapter:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
+    pub create_software_adapter: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT
+    ),
     /// `IDXGIFactory1::EnumAdapters1`.
-    pub enum_adapters1: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
+    pub enum_adapters1: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT
+    ),
     /// `IDXGIFactory1::IsCurrent`.
-    pub is_current: unsafe extern "win64" fn(*mut c_void) -> i32,
+    pub is_current: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> i32),
     /// `IDXGIFactory2::IsWindowedStereoEnabled`.
-    pub is_windowed_stereo_enabled: unsafe extern "win64" fn(*mut c_void) -> i32,
+    pub is_windowed_stereo_enabled:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> i32),
     /// `IDXGIFactory2::CreateSwapChainForHwnd`.
-    pub create_swap_chain_for_hwnd: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *mut c_void,
-        *const DXGI_SWAP_CHAIN_DESC1,
-        *const c_void,
-        *mut c_void,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_swap_chain_for_hwnd: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *const DXGI_SWAP_CHAIN_DESC1,
+            *const c_void,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `IDXGIFactory2::CreateSwapChainForCoreWindow`.
-    pub create_swap_chain_for_core_window: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *mut c_void,
-        *const DXGI_SWAP_CHAIN_DESC1,
-        *mut c_void,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_swap_chain_for_core_window: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *const DXGI_SWAP_CHAIN_DESC1,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `IDXGIFactory2::GetSharedResourceAdapterLuid`.
-    pub get_shared_resource_adapter_luid:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut LUID) -> HRESULT,
+    pub get_shared_resource_adapter_luid: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut LUID) -> HRESULT
+    ),
     /// `IDXGIFactory2::RegisterStereoStatusWindow`.
-    pub register_stereo_status_window:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut u32) -> HRESULT,
+    pub register_stereo_status_window: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut u32) -> HRESULT
+    ),
     /// `IDXGIFactory2::RegisterStereoStatusEvent`.
-    pub register_stereo_status_event:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut u32) -> HRESULT,
+    pub register_stereo_status_event: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut u32) -> HRESULT
+    ),
     /// `IDXGIFactory2::UnregisterStereoStatus`.
-    pub unregister_stereo_status: unsafe extern "win64" fn(*mut c_void, u32),
+    pub unregister_stereo_status: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32)),
     /// `IDXGIFactory2::RegisterOcclusionStatusWindow`.
-    pub register_occlusion_status_window:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut u32) -> HRESULT,
+    pub register_occlusion_status_window: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut u32) -> HRESULT
+    ),
     /// `IDXGIFactory2::RegisterOcclusionStatusEvent`.
-    pub register_occlusion_status_event:
-        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut u32) -> HRESULT,
+    pub register_occlusion_status_event: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut u32) -> HRESULT
+    ),
     /// `IDXGIFactory2::UnregisterOcclusionStatus`.
-    pub unregister_occlusion_status: unsafe extern "win64" fn(*mut c_void, u32),
+    pub unregister_occlusion_status:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32)),
     /// `IDXGIFactory2::CreateSwapChainForComposition`.
-    pub create_swap_chain_for_composition: unsafe extern "win64" fn(
-        *mut c_void,
-        *mut c_void,
-        *const DXGI_SWAP_CHAIN_DESC1,
-        *mut c_void,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    pub create_swap_chain_for_composition: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *const DXGI_SWAP_CHAIN_DESC1,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> HRESULT
+    ),
     /// `IDXGIFactory3::GetCreationFlags`.
-    pub get_creation_flags: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub get_creation_flags: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
     /// `IDXGIFactory4::EnumAdapterByLuid`.
-    pub enum_adapter_by_luid:
-        unsafe extern "win64" fn(*mut c_void, LUID, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub enum_adapter_by_luid: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, LUID, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `IDXGIFactory4::EnumWarpAdapter`.
-    pub enum_warp_adapter:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub enum_warp_adapter: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
 }
 
 /// Inner state of `IDXGIFactory4`.
@@ -710,6 +758,7 @@ pub fn create_dxgi_factory4(
     )
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_enum_adapters1(
     this: *mut c_void,
     adapter_idx: u32,
@@ -732,7 +781,9 @@ unsafe extern "win64" fn factory_enum_adapters1(
     unsafe { *pp_adapter = adapter.into_raw() as *mut c_void };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_make_window_association(
     _this: *mut c_void,
     _hwnd: *mut c_void,
@@ -740,7 +791,9 @@ unsafe extern "win64" fn factory_make_window_association(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_get_window_association(
     _this: *mut c_void,
     p_hwnd: *mut *mut c_void,
@@ -751,7 +804,9 @@ unsafe extern "win64" fn factory_get_window_association(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_create_swap_chain(
     this: *mut c_void,
     p_device: *mut c_void,
@@ -788,7 +843,9 @@ unsafe extern "win64" fn factory_create_swap_chain(
         )
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_create_software_adapter(
     _this: *mut c_void,
     _module: *mut c_void,
@@ -800,15 +857,21 @@ unsafe extern "win64" fn factory_create_software_adapter(
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_is_current(_this: *mut c_void) -> i32 {
     1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_is_windowed_stereo_enabled(_this: *mut c_void) -> i32 {
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_create_swap_chain_for_hwnd(
     this: *mut c_void,
     p_device: *mut c_void,
@@ -856,7 +919,9 @@ unsafe extern "win64" fn factory_create_swap_chain_for_hwnd(
     unsafe { *pp_swap_chain = sc.into_raw() as *mut c_void };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_create_swap_chain_for_core_window(
     this: *mut c_void,
     p_device: *mut c_void,
@@ -877,7 +942,9 @@ unsafe extern "win64" fn factory_create_swap_chain_for_core_window(
         )
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_create_swap_chain_for_composition(
     this: *mut c_void,
     p_device: *mut c_void,
@@ -897,7 +964,9 @@ unsafe extern "win64" fn factory_create_swap_chain_for_composition(
         )
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_get_shared_resource_adapter_luid(
     _this: *mut c_void,
     _h_resource: *mut c_void,
@@ -915,7 +984,9 @@ unsafe extern "win64" fn factory_get_shared_resource_adapter_luid(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_register_stub(
     _this: *mut c_void,
     _hwnd: *mut c_void,
@@ -928,7 +999,9 @@ unsafe extern "win64" fn factory_register_stub(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_register_event_stub(
     _this: *mut c_void,
     _event: *mut c_void,
@@ -940,16 +1013,22 @@ unsafe extern "win64" fn factory_register_event_stub(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_unregister_stub(_this: *mut c_void, _cookie: u32) {}
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_get_creation_flags(this: *mut c_void) -> u32 {
     // SAFETY: Valid `IDXGIFactory4`.
     unsafe { IDXGIFactory4::from_raw(this) }
         .map(|f| f.state.creation_flags)
         .unwrap_or(0)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_enum_adapter_by_luid(
     this: *mut c_void,
     _luid: LUID,
@@ -978,13 +1057,16 @@ unsafe extern "win64" fn factory_enum_adapter_by_luid(
     unsafe { *pp_adapter = adapter.into_raw() as *mut c_void };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_enum_warp_adapter(
     this: *mut c_void,
     riid: *const GUID,
     pp_adapter: *mut *mut c_void,
 ) -> HRESULT {
     unsafe { factory_enum_adapter_by_luid(this, LUID::default(), riid, pp_adapter) }
+}
 }
 
 // ============================================================================
@@ -997,95 +1079,136 @@ pub struct IDXGISwapChain3Vtbl {
     /// `IUnknown` base.
     pub unknown: IUnknownVtbl,
     /// `IDXGIObject::SetPrivateData`.
-    pub set_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT,
+    pub set_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, u32, *const c_void) -> HRESULT
+    ),
     /// `IDXGIObject::SetPrivateDataInterface`.
-    pub set_private_data_interface:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT,
+    pub set_private_data_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *const c_void) -> HRESULT
+    ),
     /// `IDXGIObject::GetPrivateData`.
-    pub get_private_data:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT,
+    pub get_private_data: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut u32, *mut c_void) -> HRESULT
+    ),
     /// `IDXGIObject::GetParent`.
-    pub get_parent: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_parent: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `IDXGIDeviceSubObject::GetDevice`.
-    pub get_device: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_device: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `IDXGISwapChain::Present`.
-    pub present: unsafe extern "win64" fn(*mut c_void, u32, u32) -> HRESULT,
+    pub present: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32) -> HRESULT),
     /// `IDXGISwapChain::GetBuffer`.
-    pub get_buffer:
-        unsafe extern "win64" fn(*mut c_void, u32, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_buffer: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `IDXGISwapChain::SetFullscreenState`.
-    pub set_fullscreen_state: unsafe extern "win64" fn(*mut c_void, i32, *mut c_void) -> HRESULT,
+    pub set_fullscreen_state:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, i32, *mut c_void) -> HRESULT),
     /// `IDXGISwapChain::GetFullscreenState`.
-    pub get_fullscreen_state:
-        unsafe extern "win64" fn(*mut c_void, *mut i32, *mut *mut c_void) -> HRESULT,
+    pub get_fullscreen_state: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut i32, *mut *mut c_void) -> HRESULT
+    ),
     /// `IDXGISwapChain::GetDesc`.
-    pub get_desc: unsafe extern "win64" fn(*mut c_void, *mut DXGI_SWAP_CHAIN_DESC) -> HRESULT,
+    pub get_desc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut DXGI_SWAP_CHAIN_DESC) -> HRESULT
+    ),
     /// `IDXGISwapChain::ResizeBuffers`.
-    pub resize_buffers:
-        unsafe extern "win64" fn(*mut c_void, u32, u32, u32, DXGI_FORMAT, u32) -> HRESULT,
+    pub resize_buffers: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, u32, u32, DXGI_FORMAT, u32) -> HRESULT
+    ),
     /// `IDXGISwapChain::ResizeTarget`.
-    pub resize_target: unsafe extern "win64" fn(*mut c_void, *const c_void) -> HRESULT,
+    pub resize_target:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const c_void) -> HRESULT),
     /// `IDXGISwapChain::GetContainingOutput`.
-    pub get_containing_output: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    pub get_containing_output:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT),
     /// `IDXGISwapChain::GetFrameStatistics`.
-    pub get_frame_statistics: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT,
+    pub get_frame_statistics:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT),
     /// `IDXGISwapChain::GetLastPresentCount`.
-    pub get_last_present_count: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT,
+    pub get_last_present_count:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT),
     /// `IDXGISwapChain1::GetDesc1`.
-    pub get_desc1: unsafe extern "win64" fn(*mut c_void, *mut DXGI_SWAP_CHAIN_DESC1) -> HRESULT,
+    pub get_desc1: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *mut DXGI_SWAP_CHAIN_DESC1) -> HRESULT
+    ),
     /// `IDXGISwapChain1::GetFullscreenDesc`.
-    pub get_fullscreen_desc: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT,
+    pub get_fullscreen_desc:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT),
     /// `IDXGISwapChain1::GetHwnd`.
-    pub get_hwnd: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    pub get_hwnd:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT),
     /// `IDXGISwapChain1::GetCoreWindow`.
-    pub get_core_window:
-        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    pub get_core_window: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT
+    ),
     /// `IDXGISwapChain1::Present1`.
-    pub present1: unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void) -> HRESULT,
+    pub present1: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, u32, *const c_void) -> HRESULT
+    ),
     /// `IDXGISwapChain1::IsTemporaryMonoSupported`.
-    pub is_temporary_mono_supported: unsafe extern "win64" fn(*mut c_void) -> i32,
+    pub is_temporary_mono_supported:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> i32),
     /// `IDXGISwapChain1::GetRestrictToOutput`.
-    pub get_restrict_to_output: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    pub get_restrict_to_output:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT),
     /// `IDXGISwapChain1::SetBackgroundColor`.
-    pub set_background_color: unsafe extern "win64" fn(*mut c_void, *const f32) -> HRESULT,
+    pub set_background_color:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const f32) -> HRESULT),
     /// `IDXGISwapChain1::GetBackgroundColor`.
-    pub get_background_color: unsafe extern "win64" fn(*mut c_void, *mut f32) -> HRESULT,
+    pub get_background_color:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut f32) -> HRESULT),
     /// `IDXGISwapChain1::SetRotation`.
-    pub set_rotation: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT,
+    pub set_rotation: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT),
     /// `IDXGISwapChain1::GetRotation`.
-    pub get_rotation: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT,
+    pub get_rotation:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT),
     /// `IDXGISwapChain2::SetSourceSize`.
-    pub set_source_size: unsafe extern "win64" fn(*mut c_void, u32, u32) -> HRESULT,
+    pub set_source_size:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32) -> HRESULT),
     /// `IDXGISwapChain2::GetSourceSize`.
-    pub get_source_size: unsafe extern "win64" fn(*mut c_void, *mut u32, *mut u32) -> HRESULT,
+    pub get_source_size:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u32, *mut u32) -> HRESULT),
     /// `IDXGISwapChain2::SetMaximumFrameLatency`.
-    pub set_maximum_frame_latency: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT,
+    pub set_maximum_frame_latency:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT),
     /// `IDXGISwapChain2::GetMaximumFrameLatency`.
-    pub get_maximum_frame_latency: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT,
+    pub get_maximum_frame_latency:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT),
     /// `IDXGISwapChain2::GetFrameLatencyWaitableObject`.
-    pub get_frame_latency_waitable_object: unsafe extern "win64" fn(*mut c_void) -> *mut c_void,
+    pub get_frame_latency_waitable_object:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> *mut c_void),
     /// `IDXGISwapChain2::SetMatrixTransform`.
-    pub set_matrix_transform: unsafe extern "win64" fn(*mut c_void, *const c_void) -> HRESULT,
+    pub set_matrix_transform:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *const c_void) -> HRESULT),
     /// `IDXGISwapChain2::GetMatrixTransform`.
-    pub get_matrix_transform: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT,
+    pub get_matrix_transform:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT),
     /// `IDXGISwapChain3::GetCurrentBackBufferIndex`.
-    pub get_current_back_buffer_index: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub get_current_back_buffer_index:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
     /// `IDXGISwapChain3::CheckColorSpaceSupport`.
-    pub check_color_space_support: unsafe extern "win64" fn(*mut c_void, u32, *mut u32) -> HRESULT,
+    pub check_color_space_support:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *mut u32) -> HRESULT),
     /// `IDXGISwapChain3::SetColorSpace1`.
-    pub set_color_space1: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT,
+    pub set_color_space1:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT),
     /// `IDXGISwapChain3::ResizeBuffers1`.
-    pub resize_buffers1: unsafe extern "win64" fn(
-        *mut c_void,
-        u32,
-        u32,
-        u32,
-        DXGI_FORMAT,
-        u32,
-        *const u32,
-        *const *mut c_void,
-    ) -> HRESULT,
+    pub resize_buffers1: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            DXGI_FORMAT,
+            u32,
+            *const u32,
+            *const *mut c_void,
+        ) -> HRESULT
+    ),
 }
 
 /// Reusable staging buffer, command list, and timeline fence for 2D texture readback.
@@ -1506,6 +1629,7 @@ fn new_swap_chain(
     ))
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_present(
     this: *mut c_void,
     _sync_interval: u32,
@@ -1569,7 +1693,9 @@ unsafe extern "win64" fn swap_chain_present(
         .store((idx + 1) % count, Ordering::Release);
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_present1(
     this: *mut c_void,
     sync_interval: u32,
@@ -1578,7 +1704,9 @@ unsafe extern "win64" fn swap_chain_present1(
 ) -> HRESULT {
     unsafe { swap_chain_present(this, sync_interval, present_flags) }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_get_buffer(
     this: *mut c_void,
     buffer: u32,
@@ -1615,7 +1743,9 @@ unsafe extern "win64" fn swap_chain_get_buffer(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_get_current_back_buffer_index(this: *mut c_void) -> u32 {
     // SAFETY: Valid `IDXGISwapChain3`.
     let Some(sc) = (unsafe { IDXGISwapChain3::from_raw(this) }) else {
@@ -1631,7 +1761,9 @@ unsafe extern "win64" fn swap_chain_get_current_back_buffer_index(this: *mut c_v
         .max(1) as u32;
     sc.state.current_index.load(Ordering::Acquire) % count
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_resize_buffers(
     this: *mut c_void,
     buffer_count: u32,
@@ -1670,7 +1802,9 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
     sc.state.current_index.store(0, Ordering::Release);
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_resize_buffers1(
     this: *mut c_void,
     buffer_count: u32,
@@ -1685,7 +1819,9 @@ unsafe extern "win64" fn swap_chain_resize_buffers1(
         swap_chain_resize_buffers(this, buffer_count, width, height, format, swap_chain_flags)
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_get_desc1(
     this: *mut c_void,
     p_desc: *mut DXGI_SWAP_CHAIN_DESC1,
@@ -1702,7 +1838,9 @@ unsafe extern "win64" fn swap_chain_get_desc1(
     unsafe { *p_desc = guard.desc };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_get_desc(
     this: *mut c_void,
     p_desc: *mut DXGI_SWAP_CHAIN_DESC,
@@ -1741,7 +1879,9 @@ unsafe extern "win64" fn swap_chain_get_desc(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_get_device(
     _this: *mut c_void,
     _riid: *const GUID,
@@ -1753,7 +1893,9 @@ unsafe extern "win64" fn swap_chain_get_device(
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_set_fullscreen_state(
     _this: *mut c_void,
     _fullscreen: i32,
@@ -1761,7 +1903,9 @@ unsafe extern "win64" fn swap_chain_set_fullscreen_state(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_get_fullscreen_state(
     _this: *mut c_void,
     p_fullscreen: *mut i32,
@@ -1777,7 +1921,9 @@ unsafe extern "win64" fn swap_chain_get_fullscreen_state(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_get_last_present_count(
     this: *mut c_void,
     p_count: *mut u32,
@@ -1794,7 +1940,9 @@ unsafe extern "win64" fn swap_chain_get_last_present_count(
     unsafe { *p_count = count };
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_get_core_window(
     _this: *mut c_void,
     _riid: *const GUID,
@@ -1806,7 +1954,9 @@ unsafe extern "win64" fn swap_chain_get_core_window(
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_get_rotation(
     _this: *mut c_void,
     p_rotation: *mut u32,
@@ -1817,7 +1967,9 @@ unsafe extern "win64" fn swap_chain_get_rotation(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_get_source_size(
     this: *mut c_void,
     p_width: *mut u32,
@@ -1837,7 +1989,9 @@ unsafe extern "win64" fn swap_chain_get_source_size(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_get_maximum_frame_latency(
     _this: *mut c_void,
     p_max: *mut u32,
@@ -1848,7 +2002,9 @@ unsafe extern "win64" fn swap_chain_get_maximum_frame_latency(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_check_color_space_support(
     _this: *mut c_void,
     _color_space: u32,
@@ -1860,7 +2016,9 @@ unsafe extern "win64" fn swap_chain_check_color_space_support(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dxgi_stub_set_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -1869,7 +2027,9 @@ unsafe extern "win64" fn dxgi_stub_set_private_data(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dxgi_stub_set_private_data_interface(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -1877,7 +2037,9 @@ unsafe extern "win64" fn dxgi_stub_set_private_data_interface(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dxgi_stub_get_private_data(
     _this: *mut c_void,
     _guid: *const GUID,
@@ -1886,7 +2048,9 @@ unsafe extern "win64" fn dxgi_stub_get_private_data(
 ) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn dxgi_stub_get_parent(
     _this: *mut c_void,
     _riid: *const GUID,
@@ -1898,25 +2062,33 @@ unsafe extern "win64" fn dxgi_stub_get_parent(
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_ok_ptr_stub(
     _this: *mut c_void,
     _ptr: *const c_void,
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_ok_ptr_stub_f32(
     _this: *mut c_void,
     _ptr: *const f32,
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_ok_u32_stub(_this: *mut c_void, _val: u32) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_ok_u32_u32_stub(
     _this: *mut c_void,
     _a: u32,
@@ -1924,15 +2096,21 @@ unsafe extern "win64" fn swap_chain_ok_u32_u32_stub(
 ) -> HRESULT {
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_notimpl_ptr(_this: *mut c_void, _ptr: *mut c_void) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_notimpl_f32(_this: *mut c_void, _ptr: *mut f32) -> HRESULT {
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_notimpl_out(
     _this: *mut c_void,
     pp: *mut *mut c_void,
@@ -1943,13 +2121,18 @@ unsafe extern "win64" fn swap_chain_notimpl_out(
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_false_stub(_this: *mut c_void) -> i32 {
     0
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn swap_chain_null_stub(_this: *mut c_void) -> *mut c_void {
     std::ptr::null_mut()
+}
 }
 
 #[cfg(test)]

@@ -1,3 +1,6 @@
+use nyxia_hle::nyxia_guest_fn;
+#[cfg(target_arch = "x86_64")]
+use nyxia_hle::nyxia_guest_fn_ptr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -367,8 +370,10 @@ fn resume_thread_trace_reports_previous_suspend_count_and_is_gated() {
     use nyxia_hle::kernel::CREATE_SUSPENDED;
     use nyxia_hle::kernel::abi::{win64_create_thread, win64_resume_thread};
 
+    nyxia_guest_fn! {
     extern "win64" fn worker(_param: usize) -> u32 {
-        0
+            0
+        }
     }
 
     let _trace_lock = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -472,12 +477,11 @@ fn exit_terminate_raise_trace_gated_and_capped() {
         )
         .unwrap_or_else(|| panic!("missing kernelbase!{name}"))
     };
-    let raise_exception: unsafe extern "win64" fn(u32, u32, u32, *const usize) =
-        unsafe { std::mem::transmute(resolve_kernel("RaiseException")) };
-    let raise_fail_fast: unsafe extern "win64" fn(
-        *const std::ffi::c_void,
-        *const std::ffi::c_void,
-        u32,
+    let raise_exception: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, u32, u32, *const usize)
+    ) = unsafe { std::mem::transmute(resolve_kernel("RaiseException")) };
+    let raise_fail_fast: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const std::ffi::c_void, *const std::ffi::c_void, u32)
     ) = unsafe { std::mem::transmute(resolve_kernel("RaiseFailFastException")) };
 
     {
@@ -603,14 +607,15 @@ fn exception_registration_and_filter_trace_gated_shared_capped_and_reset() {
         )
         .unwrap_or_else(|| panic!("missing kernelbase!{name}"))
     };
-    let add_veh: extern "win64" fn(u32, usize) -> usize =
+    let add_veh: nyxia_guest_fn_ptr!(extern "win64" fn(u32, usize) -> usize) =
         unsafe { std::mem::transmute(resolve_kernel("AddVectoredExceptionHandler")) };
-    let remove_veh: extern "win64" fn(usize) -> u32 =
+    let remove_veh: nyxia_guest_fn_ptr!(extern "win64" fn(usize) -> u32) =
         unsafe { std::mem::transmute(resolve_kernel("RemoveVectoredExceptionHandler")) };
-    let set_uef: extern "win64" fn(usize) -> usize =
+    let set_uef: nyxia_guest_fn_ptr!(extern "win64" fn(usize) -> usize) =
         unsafe { std::mem::transmute(resolve_kernel("SetUnhandledExceptionFilter")) };
-    let raise_exception: unsafe extern "win64" fn(u32, u32, u32, *const usize) =
-        unsafe { std::mem::transmute(resolve_kernel("RaiseException")) };
+    let raise_exception: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, u32, u32, *const usize)
+    ) = unsafe { std::mem::transmute(resolve_kernel("RaiseException")) };
 
     {
         let _trace = TraceGuard::new(false);
@@ -767,21 +772,26 @@ fn xmem_traces_are_gated_single_line_and_capped() {
         .unwrap_or_else(|| panic!("missing xmem!{name}"))
     };
 
-    let xmem_valloc: unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void =
-        unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
-    let xmem_alloc_phys: unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32 =
-        unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
-    let xmem_free_phys: unsafe extern "win64" fn(usize, *const u64) -> i32 =
+    let xmem_valloc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
+    let xmem_alloc_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
+    let xmem_free_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *const u64) -> i32) =
         unsafe { std::mem::transmute(resolve("XMemFreePhysicalPages")) };
-    let xmem_map_phys: unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void =
-        unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
-    let xmem_map_scatter: unsafe extern "win64" fn(*const *mut c_void, usize, *const u64) -> i32 =
-        unsafe { std::mem::transmute(resolve("XMemMapPhysicalPagesScatter")) };
-    let xmem_transfer: unsafe extern "win64" fn(u32, usize) -> i32 =
+    let xmem_map_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
+    let xmem_map_scatter: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const *mut c_void, usize, *const u64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemMapPhysicalPagesScatter")) };
+    let xmem_transfer: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u32, usize) -> i32) =
         unsafe { std::mem::transmute(resolve("XMemTransferMemory")) };
-    let xmem_stats: unsafe extern "win64" fn(u32, *mut XMemWorkingSetStatistics) -> i32 =
-        unsafe { std::mem::transmute(resolve("XMemGetWorkingSetStatistics")) };
-    let xmem_tools: unsafe extern "win64" fn() -> i32 =
+    let xmem_stats: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut XMemWorkingSetStatistics) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemGetWorkingSetStatistics")) };
+    let xmem_tools: nyxia_guest_fn_ptr!(unsafe extern "win64" fn() -> i32) =
         unsafe { std::mem::transmute(resolve("XMemIsToolsMemAvailable")) };
 
     {
@@ -1061,12 +1071,14 @@ struct ThreadTestGate {
     release: nyxia_os::HostEvent,
 }
 
+nyxia_guest_fn! {
 #[cfg(target_arch = "x86_64")]
 extern "win64" fn thread_summary_gated_worker(param: usize) -> u32 {
     // SAFETY: the test keeps the boxed gate alive until the worker has been waited on.
     let gate = unsafe { &*(param as *const ThreadTestGate) };
     let _ = gate.release.wait();
     0
+}
 }
 
 #[cfg(target_arch = "x86_64")]

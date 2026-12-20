@@ -583,192 +583,240 @@ pub struct DStorageErrorRecord {
 #[repr(C)]
 pub struct IDStorageFactoryVtbl {
     /// `IUnknown::QueryInterface`.
-    pub query_interface:
-        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
     /// `IUnknown::AddRef`.
-    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IUnknown::Release`.
-    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IDStorageFactory::CreateQueue`.
-    pub create_queue: unsafe extern "win64" fn(
-        this: *mut c_void,
-        desc: *const DStorageQueueDesc,
-        riid: *const u8,
-        ppv: *mut *mut c_void,
-    ) -> i32,
+    pub create_queue: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            desc: *const DStorageQueueDesc,
+            riid: *const u8,
+            ppv: *mut *mut c_void,
+        ) -> i32
+    ),
     /// `IDStorageFactory::OpenFile`.
-    pub open_file: unsafe extern "win64" fn(
-        this: *mut c_void,
-        path: *const u16,
-        riid: *const u8,
-        ppv: *mut *mut c_void,
-    ) -> i32,
+    pub open_file: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            path: *const u16,
+            riid: *const u8,
+            ppv: *mut *mut c_void,
+        ) -> i32
+    ),
     /// `IDStorageFactory::CreateStatusArray`.
-    pub create_status_array: unsafe extern "win64" fn(
-        this: *mut c_void,
-        capacity: u32,
-        name: *const u8,
-        riid: *const u8,
-        ppv: *mut *mut c_void,
-    ) -> i32,
+    pub create_status_array: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            capacity: u32,
+            name: *const u8,
+            riid: *const u8,
+            ppv: *mut *mut c_void,
+        ) -> i32
+    ),
     /// `IDStorageFactory::SetDebugFlags`.
-    pub set_debug_flags: unsafe extern "win64" fn(this: *mut c_void, flags: u32),
+    pub set_debug_flags:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, flags: u32)),
     /// `IDStorageFactory::SetStagingBufferSize`.
-    pub set_staging_buffer_size: unsafe extern "win64" fn(this: *mut c_void, size: u32) -> i32,
+    pub set_staging_buffer_size:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, size: u32) -> i32),
 }
 
 /// COM vtable for Xbox GDK `IDStorageFactoryX` / `X1` / `X2` (`dstorage_xs.h`, 11 slots).
 #[repr(C)]
 pub struct IDStorageFactoryX2Vtbl {
     /// `IUnknown::QueryInterface` (slot 0).
-    pub query_interface:
-        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
     /// `IUnknown::AddRef` (slot 1).
-    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IUnknown::Release` (slot 2).
-    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IDStorageFactoryX::CreateQueue` (slot 3).
-    pub create_queue: unsafe extern "win64" fn(
-        this: *mut c_void,
-        desc: *const DStorageQueueDescXbox,
-        riid: *const u8,
-        ppv: *mut *mut c_void,
-    ) -> i32,
+    pub create_queue: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            desc: *const DStorageQueueDescXbox,
+            riid: *const u8,
+            ppv: *mut *mut c_void,
+        ) -> i32
+    ),
     /// `IDStorageFactoryX::OpenFile` (slot 4).
-    pub open_file: unsafe extern "win64" fn(
-        this: *mut c_void,
-        path: *const u16,
-        riid: *const u8,
-        ppv: *mut *mut c_void,
-    ) -> i32,
+    pub open_file: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            path: *const u16,
+            riid: *const u8,
+            ppv: *mut *mut c_void,
+        ) -> i32
+    ),
     /// `IDStorageFactoryX::CreateStatusArray` (slot 5).
-    pub create_status_array: unsafe extern "win64" fn(
-        this: *mut c_void,
-        capacity: u32,
-        name: *const u8,
-        riid: *const u8,
-        ppv: *mut *mut c_void,
-    ) -> i32,
+    pub create_status_array: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            capacity: u32,
+            name: *const u8,
+            riid: *const u8,
+            ppv: *mut *mut c_void,
+        ) -> i32
+    ),
     /// `IDStorageFactoryX::SetCpuAffinity` (slot 6).
-    pub set_cpu_affinity: unsafe extern "win64" fn(this: *mut c_void, affinity: u64),
+    pub set_cpu_affinity:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, affinity: u64)),
     /// `IDStorageFactoryX::SetDebugFlags` (slot 7).
-    pub set_debug_flags: unsafe extern "win64" fn(this: *mut c_void, flags: u32),
+    pub set_debug_flags:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, flags: u32)),
     /// `IDStorageFactoryX::SetStagingBufferSize` (slot 8).
-    pub set_staging_buffer_size: unsafe extern "win64" fn(this: *mut c_void, size: u32) -> i32,
+    pub set_staging_buffer_size:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, size: u32) -> i32),
     /// `IDStorageFactoryX1::GetStats` (slot 9).
-    pub get_stats: unsafe extern "win64" fn(this: *mut c_void, stats: *mut DStorageStats),
+    pub get_stats:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, stats: *mut DStorageStats)),
     /// `IDStorageFactoryX2::CreateQueue1` (slot 10).
-    pub create_queue1: unsafe extern "win64" fn(
-        this: *mut c_void,
-        desc: *const DStorageQueueDesc1,
-        riid: *const u8,
-        ppv: *mut *mut c_void,
-    ) -> i32,
+    pub create_queue1: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            desc: *const DStorageQueueDesc1,
+            riid: *const u8,
+            ppv: *mut *mut c_void,
+        ) -> i32
+    ),
 }
 
 /// COM vtable for `IDStorageFile`.
 #[repr(C)]
 pub struct IDStorageFileVtbl {
     /// `IUnknown::QueryInterface`.
-    pub query_interface:
-        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
     /// `IUnknown::AddRef`.
-    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IUnknown::Release`.
-    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IDStorageFile::Close`.
-    pub close: unsafe extern "win64" fn(this: *mut c_void),
+    pub close: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void)),
     /// `IDStorageFile::GetFileInformation`.
-    pub get_file_information:
-        unsafe extern "win64" fn(this: *mut c_void, info: *mut ByHandleFileInformation) -> i32,
+    pub get_file_information: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, info: *mut ByHandleFileInformation) -> i32
+    ),
 }
 
 /// COM vtable for `IDStorageQueue`.
 #[repr(C)]
 pub struct IDStorageQueueVtbl {
     /// `IUnknown::QueryInterface`.
-    pub query_interface:
-        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
     /// `IUnknown::AddRef`.
-    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IUnknown::Release`.
-    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IDStorageQueue::EnqueueRequest`.
-    pub enqueue_request:
-        unsafe extern "win64" fn(this: *mut c_void, request: *const DStorageRequest),
+    pub enqueue_request: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, request: *const DStorageRequest)
+    ),
     /// `IDStorageQueue::EnqueueStatus`.
-    pub enqueue_status:
-        unsafe extern "win64" fn(this: *mut c_void, status_array: *mut c_void, index: u32),
+    pub enqueue_status: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, status_array: *mut c_void, index: u32)
+    ),
     /// `IDStorageQueue::EnqueueSignal`.
-    pub enqueue_signal: unsafe extern "win64" fn(this: *mut c_void, fence: *mut c_void, value: u64),
+    pub enqueue_signal: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, fence: *mut c_void, value: u64)
+    ),
     /// `IDStorageQueue::EnqueueSetEvent`.
-    pub enqueue_set_event: unsafe extern "win64" fn(this: *mut c_void, handle: *mut c_void),
+    pub enqueue_set_event:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, handle: *mut c_void)),
     /// `IDStorageQueue::Submit`.
-    pub submit: unsafe extern "win64" fn(this: *mut c_void),
+    pub submit: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void)),
     /// `IDStorageQueue::CancelRequestsWithTag`.
     pub cancel_requests_with_tag:
-        unsafe extern "win64" fn(this: *mut c_void, mask: u64, value: u64),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, mask: u64, value: u64)),
     /// `IDStorageQueue::Close`.
-    pub close: unsafe extern "win64" fn(this: *mut c_void),
+    pub close: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void)),
     /// `IDStorageQueue::RetrieveErrorRecord`.
-    pub retrieve_error_record:
-        unsafe extern "win64" fn(this: *mut c_void, record: *mut DStorageErrorRecord),
+    pub retrieve_error_record: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, record: *mut DStorageErrorRecord)
+    ),
     /// `IDStorageQueue::Query`.
-    pub query: unsafe extern "win64" fn(this: *mut c_void, info: *mut DStorageQueueInfo),
+    pub query: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, info: *mut DStorageQueueInfo)
+    ),
 }
 
 /// COM vtable for Xbox GDK `IDStorageQueueX` / `X1` / `X2` (`dstorage_xs.h`, 14 slots).
 #[repr(C)]
 pub struct IDStorageQueueX2Vtbl {
     /// `IUnknown::QueryInterface` (slot 0).
-    pub query_interface:
-        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
     /// `IUnknown::AddRef` (slot 1).
-    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IUnknown::Release` (slot 2).
-    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IDStorageQueueX::EnqueueRequest` (slot 3).
-    pub enqueue_request:
-        unsafe extern "win64" fn(this: *mut c_void, request: *const DStorageRequestXbox),
+    pub enqueue_request: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, request: *const DStorageRequestXbox)
+    ),
     /// `IDStorageQueueX::EnqueueStatus` (slot 4).
-    pub enqueue_status:
-        unsafe extern "win64" fn(this: *mut c_void, status_array: *mut c_void, index: u32),
+    pub enqueue_status: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, status_array: *mut c_void, index: u32)
+    ),
     /// `IDStorageQueueX::EnqueueSignal` (slot 5).
-    pub enqueue_signal: unsafe extern "win64" fn(this: *mut c_void, fence: *mut c_void, value: u64),
+    pub enqueue_signal: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, fence: *mut c_void, value: u64)
+    ),
     /// `IDStorageQueueX::Submit` (slot 6).
-    pub submit: unsafe extern "win64" fn(this: *mut c_void),
+    pub submit: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void)),
     /// `IDStorageQueueX::CancelRequestsWithTag` (slot 7).
     pub cancel_requests_with_tag:
-        unsafe extern "win64" fn(this: *mut c_void, mask: u64, value: u64),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, mask: u64, value: u64)),
     /// `IDStorageQueueX::Close` (slot 8).
-    pub close: unsafe extern "win64" fn(this: *mut c_void),
+    pub close: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void)),
     /// `IDStorageQueueX::GetErrorEvent` (slot 9).
-    pub get_error_event: unsafe extern "win64" fn(this: *mut c_void) -> *mut c_void,
+    pub get_error_event:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> *mut c_void),
     /// `IDStorageQueueX::RetrieveErrorRecord` (slot 10).
-    pub retrieve_error_record:
-        unsafe extern "win64" fn(this: *mut c_void, record: *mut DStorageErrorRecord),
+    pub retrieve_error_record: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, record: *mut DStorageErrorRecord)
+    ),
     /// `IDStorageQueueX::Query` (slot 11).
-    pub query: unsafe extern "win64" fn(this: *mut c_void, info: *mut DStorageQueueInfoXbox),
+    pub query: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, info: *mut DStorageQueueInfoXbox)
+    ),
     /// `IDStorageQueueX1::EnqueueSetEvent` (slot 12).
-    pub enqueue_set_event: unsafe extern "win64" fn(this: *mut c_void, handle: *mut c_void),
+    pub enqueue_set_event:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, handle: *mut c_void)),
     /// `IDStorageQueueX2::Query1` (slot 13).
-    pub query1: unsafe extern "win64" fn(this: *mut c_void, info: *mut DStorageQueueInfo1),
+    pub query1: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, info: *mut DStorageQueueInfo1)
+    ),
 }
 
 /// COM vtable for `IDStorageStatusArray`.
 #[repr(C)]
 pub struct IDStorageStatusArrayVtbl {
     /// `IUnknown::QueryInterface`.
-    pub query_interface:
-        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
     /// `IUnknown::AddRef`.
-    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IUnknown::Release`.
-    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
     /// `IDStorageStatusArray::IsComplete`.
-    pub is_complete: unsafe extern "win64" fn(this: *mut c_void, index: u32) -> bool,
+    pub is_complete:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, index: u32) -> bool),
     /// `IDStorageStatusArray::GetHResult`.
-    pub get_hresult: unsafe extern "win64" fn(this: *mut c_void, index: u32) -> i32,
+    pub get_hresult:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, index: u32) -> i32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -866,6 +914,7 @@ unsafe fn read_utf16_z(ptr: *const u16) -> Option<String> {
 // IDStorageFactory
 // ============================================================================
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_query_interface(
     this: *mut c_void,
     riid: *const u8,
@@ -932,7 +981,9 @@ unsafe extern "win64" fn factory_query_interface(
     }
     hr
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_add_ref(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -940,7 +991,9 @@ unsafe extern "win64" fn factory_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const DStorageFactoryObject) };
     obj.refcount.fetch_add(1, Ordering::AcqRel) + 1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_release(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -955,6 +1008,7 @@ unsafe extern "win64" fn factory_release(this: *mut c_void) -> u32 {
     } else {
         prev - 1
     }
+}
 }
 
 unsafe fn create_queue_impl(
@@ -987,6 +1041,7 @@ unsafe fn create_queue_impl(
     ptr
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_create_queue(
     this: *mut c_void,
     desc: *const DStorageQueueDesc,
@@ -1013,7 +1068,9 @@ unsafe extern "win64" fn factory_create_queue(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_create_queue_xbox(
     this: *mut c_void,
     desc: *const DStorageQueueDescXbox,
@@ -1047,7 +1104,9 @@ unsafe extern "win64" fn factory_create_queue_xbox(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_open_file(
     this: *mut c_void,
     path: *const u16,
@@ -1116,7 +1175,9 @@ unsafe extern "win64" fn factory_open_file(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_create_status_array(
     _this: *mut c_void,
     capacity: u32,
@@ -1165,13 +1226,17 @@ unsafe extern "win64" fn factory_create_status_array(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_set_debug_flags(_this: *mut c_void, flags: u32) {
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call(format!("IDStorageFactory::SetDebugFlags(flags={flags:#x})"));
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_set_staging_buffer_size(_this: *mut c_void, size: u32) -> i32 {
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call(format!(
@@ -1180,7 +1245,9 @@ unsafe extern "win64" fn factory_set_staging_buffer_size(_this: *mut c_void, siz
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_set_cpu_affinity(_this: *mut c_void, affinity: u64) {
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call(format!(
@@ -1188,7 +1255,9 @@ unsafe extern "win64" fn factory_set_cpu_affinity(_this: *mut c_void, affinity: 
         ));
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_get_stats(this: *mut c_void, stats: *mut DStorageStats) {
     if this.is_null() || stats.is_null() {
         if crate::trace::hle_trace_stderr_enabled() {
@@ -1210,7 +1279,9 @@ unsafe extern "win64" fn factory_get_stats(this: *mut c_void, stats: *mut DStora
         ));
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn factory_create_queue1(
     this: *mut c_void,
     desc: *const DStorageQueueDesc1,
@@ -1243,6 +1314,7 @@ unsafe extern "win64" fn factory_create_queue1(
         ));
     }
     S_OK
+}
 }
 
 fn dstorage_factory_vtbl() -> &'static IDStorageFactoryVtbl {
@@ -1290,6 +1362,7 @@ fn dstorage_factory_x2_vtbl() -> &'static IDStorageFactoryX2Vtbl {
 // IDStorageFile
 // ============================================================================
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn file_query_interface(
     this: *mut c_void,
     _riid: *const u8,
@@ -1307,7 +1380,9 @@ unsafe extern "win64" fn file_query_interface(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn file_add_ref(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -1315,7 +1390,9 @@ unsafe extern "win64" fn file_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const DStorageFileObject) };
     obj.refcount.fetch_add(1, Ordering::AcqRel) + 1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn file_release(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -1331,7 +1408,9 @@ unsafe extern "win64" fn file_release(this: *mut c_void) -> u32 {
         prev - 1
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn file_close(this: *mut c_void) {
     if this.is_null() {
         return;
@@ -1342,7 +1421,9 @@ unsafe extern "win64" fn file_close(this: *mut c_void) {
     let obj = unsafe { &*(this as *const DStorageFileObject) };
     obj.closed.store(true, Ordering::Release);
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn file_get_file_information(
     this: *mut c_void,
     info: *mut ByHandleFileInformation,
@@ -1385,6 +1466,7 @@ unsafe extern "win64" fn file_get_file_information(
     }
     S_OK
 }
+}
 
 fn dstorage_file_vtbl() -> &'static IDStorageFileVtbl {
     static VTBL: std::sync::OnceLock<IDStorageFileVtbl> = std::sync::OnceLock::new();
@@ -1406,6 +1488,7 @@ fn dstorage_file_vtbl() -> &'static IDStorageFileVtbl {
 // IDStorageStatusArray
 // ============================================================================
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn status_query_interface(
     this: *mut c_void,
     _riid: *const u8,
@@ -1423,7 +1506,9 @@ unsafe extern "win64" fn status_query_interface(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn status_add_ref(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -1431,7 +1516,9 @@ unsafe extern "win64" fn status_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const DStorageStatusArrayObject) };
     obj.refcount.fetch_add(1, Ordering::AcqRel) + 1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn status_release(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -1447,7 +1534,9 @@ unsafe extern "win64" fn status_release(this: *mut c_void) -> u32 {
         prev - 1
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn status_is_complete(this: *mut c_void, index: u32) -> bool {
     if this.is_null() {
         return false;
@@ -1456,7 +1545,9 @@ unsafe extern "win64" fn status_is_complete(this: *mut c_void, index: u32) -> bo
     let guard = obj.entries.lock().unwrap_or_else(|e| e.into_inner());
     guard.get(index as usize).is_some_and(|e| e.complete)
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn status_get_hresult(this: *mut c_void, index: u32) -> i32 {
     if this.is_null() {
         return E_POINTER;
@@ -1466,6 +1557,7 @@ unsafe extern "win64" fn status_get_hresult(this: *mut c_void, index: u32) -> i3
     guard
         .get(index as usize)
         .map_or(E_INVALIDARG, |e| e.hresult)
+}
 }
 
 fn dstorage_status_array_vtbl() -> &'static IDStorageStatusArrayVtbl {
@@ -1488,6 +1580,7 @@ fn dstorage_status_array_vtbl() -> &'static IDStorageStatusArrayVtbl {
 // IDStorageQueue
 // ============================================================================
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_query_interface(
     this: *mut c_void,
     _riid: *const u8,
@@ -1505,7 +1598,9 @@ unsafe extern "win64" fn queue_query_interface(
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_add_ref(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -1513,7 +1608,9 @@ unsafe extern "win64" fn queue_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
     obj.refcount.fetch_add(1, Ordering::AcqRel) + 1
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_release(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
@@ -1529,7 +1626,9 @@ unsafe extern "win64" fn queue_release(this: *mut c_void) -> u32 {
         prev - 1
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_enqueue_request(this: *mut c_void, request: *const DStorageRequest) {
     if this.is_null() || request.is_null() {
         return;
@@ -1555,7 +1654,9 @@ unsafe extern "win64" fn queue_enqueue_request(this: *mut c_void, request: *cons
         .unwrap_or_else(|e| e.into_inner())
         .push(QueuedOp::Request(req));
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_enqueue_request_xbox(
     this: *mut c_void,
     request: *const DStorageRequestXbox,
@@ -1602,7 +1703,9 @@ unsafe extern "win64" fn queue_enqueue_request_xbox(
         .unwrap_or_else(|e| e.into_inner())
         .push(QueuedOp::RequestXbox(req));
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_enqueue_status(
     this: *mut c_void,
     status_array: *mut c_void,
@@ -1629,7 +1732,9 @@ unsafe extern "win64" fn queue_enqueue_status(
             index,
         });
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_enqueue_signal(this: *mut c_void, fence: *mut c_void, value: u64) {
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call(format!(
@@ -1638,7 +1743,9 @@ unsafe extern "win64" fn queue_enqueue_signal(this: *mut c_void, fence: *mut c_v
         ));
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_enqueue_set_event(this: *mut c_void, handle: *mut c_void) {
     if this.is_null() || handle.is_null() {
         return;
@@ -1657,6 +1764,7 @@ unsafe extern "win64" fn queue_enqueue_set_event(this: *mut c_void, handle: *mut
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(QueuedOp::SetEvent(handle as usize));
+}
 }
 
 fn execute_request(req: &DStorageRequest) -> i32 {
@@ -1857,6 +1965,7 @@ fn record_request_failure(obj: &DStorageQueueObject, hr: i32, cancellation_tag: 
     }
 }
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_submit(this: *mut c_void) {
     if this.is_null() {
         return;
@@ -1932,7 +2041,9 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
         ));
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_cancel_requests_with_tag(this: *mut c_void, mask: u64, value: u64) {
     if this.is_null() {
         return;
@@ -1945,7 +2056,9 @@ unsafe extern "win64" fn queue_cancel_requests_with_tag(this: *mut c_void, mask:
         _ => true,
     });
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_close(this: *mut c_void) {
     if this.is_null() {
         return;
@@ -1960,7 +2073,9 @@ unsafe extern "win64" fn queue_close(this: *mut c_void) {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_retrieve_error_record(
     this: *mut c_void,
     record: *mut DStorageErrorRecord,
@@ -1985,7 +2100,9 @@ unsafe extern "win64" fn queue_retrieve_error_record(
         state.error_events.retain(|&h| ctx.reset_event(h).is_ok());
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_get_error_event(this: *mut c_void) -> *mut c_void {
     if this.is_null() {
         return std::ptr::null_mut();
@@ -2008,7 +2125,9 @@ unsafe extern "win64" fn queue_get_error_event(this: *mut c_void) -> *mut c_void
     }
     handle as *mut c_void
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_query(this: *mut c_void, info: *mut DStorageQueueInfo) {
     if this.is_null() || info.is_null() {
         return;
@@ -2032,7 +2151,9 @@ unsafe extern "win64" fn queue_query(this: *mut c_void, info: *mut DStorageQueue
         *info = out;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_query_xbox(this: *mut c_void, info: *mut DStorageQueueInfoXbox) {
     if this.is_null() || info.is_null() {
         return;
@@ -2061,7 +2182,9 @@ unsafe extern "win64" fn queue_query_xbox(this: *mut c_void, info: *mut DStorage
         *info = out;
     }
 }
+}
 
+nyxia_guest_fn! {
 unsafe extern "win64" fn queue_query1(this: *mut c_void, info: *mut DStorageQueueInfo1) {
     if this.is_null() || info.is_null() {
         return;
@@ -2090,6 +2213,7 @@ unsafe extern "win64" fn queue_query1(this: *mut c_void, info: *mut DStorageQueu
     unsafe {
         *info = out;
     }
+}
 }
 
 fn dstorage_queue_vtbl() -> &'static IDStorageQueueVtbl {
@@ -2144,11 +2268,13 @@ fn dstorage_queue_x2_vtbl() -> &'static IDStorageQueueX2Vtbl {
 // DLL Exports
 // ============================================================================
 
+nyxia_guest_fn! {
 /// `DStorageSetConfiguration(configuration) -> HRESULT`.
 pub extern "win64" fn win64_dstorage_set_configuration(
     _configuration: *const DStorageConfiguration,
 ) -> i32 {
     S_OK
+}
 }
 
 unsafe fn dstorage_get_factory_impl(
@@ -2221,6 +2347,7 @@ unsafe fn dstorage_get_factory_impl(
     S_OK
 }
 
+nyxia_guest_fn! {
 /// `dstorage.dll!DStorageGetFactory(riid, ppv) -> HRESULT`.
 ///
 /// # Safety
@@ -2232,7 +2359,9 @@ pub unsafe extern "win64" fn win64_dstorage_get_factory(
 ) -> i32 {
     unsafe { dstorage_get_factory_impl("DStorageGetFactory", FactoryFlavor::Windows, riid, ppv) }
 }
+}
 
+nyxia_guest_fn! {
 /// `xcrdapi.dll!DStorageGetFactory(riid, ppv) -> HRESULT`.
 ///
 /// # Safety
@@ -2245,6 +2374,7 @@ pub unsafe extern "win64" fn win64_xcrdapi_dstorage_get_factory(
     unsafe {
         dstorage_get_factory_impl("xcrdapi!DStorageGetFactory", FactoryFlavor::Xbox, riid, ppv)
     }
+}
 }
 
 /// Register `dstorage.dll` exports.

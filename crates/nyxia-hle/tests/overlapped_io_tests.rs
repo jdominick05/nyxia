@@ -1,3 +1,4 @@
+use nyxia_hle::nyxia_guest_fn_ptr;
 use std::fs;
 use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
@@ -265,7 +266,7 @@ fn file_io_trace_is_zero_overhead_when_disabled_and_records_when_enabled() {
         )
         .unwrap()
     };
-    let get_info: unsafe extern "win64" fn(u64, *mut [u8; 52]) -> i32 =
+    let get_info: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u64, *mut [u8; 52]) -> i32) =
         unsafe { std::mem::transmute(get_info_addr) };
 
     // Disabled: no trace entries recorded.

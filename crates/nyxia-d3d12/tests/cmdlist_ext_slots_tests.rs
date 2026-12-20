@@ -4,6 +4,7 @@
 //! Uses only `MockHost`, synthetic scalar/pointer sentinels, and public vtable/slot layouts.
 //! No test mutates process environment variables, touches guest memory, or requires a GPU.
 
+use nyxia_d3d12::nyxia_guest_fn_ptr;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,11 +46,13 @@ use nyxia_d3d12::types::{
     D3D12_COMMAND_LIST_TYPE_DIRECT,
 };
 
-type CloseFn = unsafe extern "win64" fn(*mut c_void) -> HRESULT;
-type ResetFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT;
-type ClearStateFn = unsafe extern "win64" fn(*mut c_void, *mut c_void);
-type DispatchFn = unsafe extern "win64" fn(*mut c_void, u32, u32, u32);
-type GetTypeFn = unsafe extern "win64" fn(*mut c_void) -> D3D12_COMMAND_LIST_TYPE;
+type CloseFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> HRESULT);
+type ResetFn =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT);
+type ClearStateFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void));
+type DispatchFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32));
+type GetTypeFn =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> D3D12_COMMAND_LIST_TYPE);
 
 #[derive(Default)]
 struct RecordingHost {
@@ -1000,7 +1003,7 @@ fn slot_139_resets_closed_list_clears_state_and_reopens_for_recording() {
     let slot132 = slot_fn!(vtbl, 132usize, XboxGraphicsCommandListExtensionFn);
     let slot139 = slot_fn!(vtbl, 139usize, XboxGraphicsCommandListExtensionFn);
 
-    type SetPsoFn = unsafe extern "win64" fn(*mut c_void, *mut c_void);
+    type SetPsoFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut c_void));
     let set_pso = slot_fn!(vtbl, 25usize, SetPsoFn);
     unsafe { set_pso(list, pso.as_void_ptr()) };
     unsafe { dispatch(list, 1, 1, 1) };

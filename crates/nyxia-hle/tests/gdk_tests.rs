@@ -1,3 +1,4 @@
+use nyxia_hle::{nyxia_guest_fn, nyxia_guest_fn_ptr};
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -138,10 +139,12 @@ fn gdk_runtime_task_queue_async_user_and_system_info() {
     assert!(!queue.is_null());
 
     static CALLBACK_RAN: AtomicBool = AtomicBool::new(false);
+    nyxia_guest_fn! {
     unsafe extern "win64" fn on_user_added(block: *mut XAsyncBlock) {
-        unsafe {
-            let flag = &*((*block).context as *const AtomicBool);
-            flag.store(true, Ordering::Release);
+            unsafe {
+                let flag = &*((*block).context as *const AtomicBool);
+                flag.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -253,10 +256,12 @@ fn gdk_runtime_task_queue_async_user_and_system_info() {
 
     let mut tp_queue: XTaskQueueHandle = std::ptr::null_mut();
     static TP_COUNT: AtomicUsize = AtomicUsize::new(0);
+    nyxia_guest_fn! {
     unsafe extern "win64" fn on_tp_work(ctx: *mut c_void, _canceled: bool) {
-        unsafe {
-            let counter = &*(ctx as *const AtomicUsize);
-            counter.fetch_add(1, Ordering::AcqRel);
+            unsafe {
+                let counter = &*(ctx as *const AtomicUsize);
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
         }
     }
     unsafe {
@@ -313,8 +318,9 @@ fn xaudio2_pcm16_stereo_and_f32_mono_mix_into_ring_buffer() {
             },
         )
         .expect("XAudio2Create export");
-    let xaudio2_create: unsafe extern "win64" fn(*mut *mut c_void, u32, u32) -> i32 =
-        unsafe { std::mem::transmute(create_addr) };
+    let xaudio2_create: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut *mut c_void, u32, u32) -> i32
+    ) = unsafe { std::mem::transmute(create_addr) };
 
     let mut xa2_ptr: *mut c_void = std::ptr::null_mut();
     unsafe {
@@ -515,10 +521,12 @@ fn dstorage_szvd_archive_read_status_and_error_record() {
         )
         .expect("DStorageGetFactory export");
 
-    let dstorage_set_cfg: unsafe extern "win64" fn(*const DStorageConfiguration) -> i32 =
-        unsafe { std::mem::transmute(set_cfg_addr) };
-    let dstorage_get_factory: unsafe extern "win64" fn(*const u8, *mut *mut c_void) -> i32 =
-        unsafe { std::mem::transmute(get_factory_addr) };
+    let dstorage_set_cfg: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const DStorageConfiguration) -> i32
+    ) = unsafe { std::mem::transmute(set_cfg_addr) };
+    let dstorage_get_factory: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const u8, *mut *mut c_void) -> i32
+    ) = unsafe { std::mem::transmute(get_factory_addr) };
 
     let cfg = DStorageConfiguration::default();
     let mut factory_ptr: *mut c_void = std::ptr::null_mut();
@@ -855,8 +863,10 @@ fn gdk_xgameruntime_expansion_system_process_queue_thread_and_error() {
     win64_xthread_assert_not_time_sensitive();
 
     // XErrorSetOptions & XErrorSetCallback
+    nyxia_guest_fn! {
     unsafe extern "win64" fn err_cb(_hr: i32, _msg: *const u8, _ctx: *mut c_void) -> bool {
-        true
+            true
+        }
     }
     win64_xerror_set_options(1, 2);
     win64_xerror_set_callback(Some(err_cb), std::ptr::null_mut());

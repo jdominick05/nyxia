@@ -20,9 +20,11 @@ use gantry_host_api::HostGpu;
 use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, PresentedFrame, SessionHostGpu, d3d12_export_table,
 };
+#[cfg(target_arch = "x86_64")]
+use nyxia_hle::GuestEntryOutcome;
 use nyxia_hle::{
-    BootOptions, ExportRegistry, GuestEntryOutcome, KernelContext, LaunchPlan, LoadOptions,
-    ModuleManager, lookup_module_base_for_pc,
+    BootOptions, ExportRegistry, KernelContext, LaunchPlan, LoadOptions, ModuleManager,
+    lookup_module_base_for_pc,
 };
 use nyxia_os::{HostClock, HostMemory, default_clock, default_memory};
 use nyxia_vfs::{SzvdReader, TitleVfs, VfsNodeKind, normalize_path};
@@ -834,6 +836,17 @@ fn run_boot_probe_with_facts_and_dump_inner(
     if timeout_ms == 0 {
         bail!("--timeout-ms must be greater than 0");
     }
+    // Refuse before opening the archive, starting GPU, or mapping guest images.
+    #[cfg(not(target_arch = "x86_64"))]
+    match stage {
+        BootStage::Init => {
+            bail!("native x86-64 guest execution (--stage init) requires an x86-64 host");
+        }
+        BootStage::Entry => {
+            bail!("native x86-64 guest execution (--stage entry) requires an x86-64 host");
+        }
+        BootStage::Map => {}
+    }
     if trace_hle {
         nyxia_hle::clear_hle_trace();
     }
@@ -1071,81 +1084,94 @@ fn run_boot_probe_with_facts_and_dump_inner(
             status = BootProbeStatus::MapOk;
         }
         BootStage::Init => {
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            let _veh = DiagnosticVehGuard::install();
-            // Tail VEH registration after the diagnostic First VEH; drops before `_veh`.
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            let _guest_exception_dispatch = HostExceptionDispatchGuard::install();
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            ctx.set_worker_fault_recovery(true);
-
-            let load_opts = LoadOptions {
-                resolve_delay_imports: true,
-                ..LoadOptions::default()
-            };
-            // SAFETY: Guest PE32+ modules in Init stage are invoked under the active KernelContext and diagnostic VEH.
-            let entry_image =
-                unsafe { ctx.load_module(&entry_path, Some(load_opts)) }.map_err(|e| {
-                    anyhow::anyhow!(
-                        "boot-probe init '{}' (entry '{entry_path}'): {e}",
-                        path.display()
-                    )
-                })?;
-
-            let _ = writeln!(out, "Boot Probe (Stage: init):");
-            out.push_str(&gpu_note);
-            let _ = writeln!(out, "Entry Executable: {entry_path}");
-            if entry_image.entry_point_rva() != 0 {
-                let _ = writeln!(
-                    out,
-                    "Entry Point VA: 0x{:016X}",
-                    entry_image.entry_point_ptr()
-                );
-            } else {
-                let _ = writeln!(out, "Entry Point VA: (none)");
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = (timeout_ms, path, &entry_path, &gpu_note);
+                bail!("native x86-64 guest execution (--stage init) requires an x86-64 host");
             }
-            let _ = writeln!(
-                out,
-                "Registered .pdata Entries: {}",
-                manager.total_runtime_functions()
-            );
-            out.push_str("Attached Modules:\n");
-            for name in manager.load_order() {
-                if let Some(meta) = manager.module_metadata(&name) {
-                    let kind = if meta.is_dll { "dll" } else { "exe" };
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let _veh = DiagnosticVehGuard::install();
+                // Tail VEH registration after the diagnostic First VEH; drops before `_veh`.
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let _guest_exception_dispatch = HostExceptionDispatchGuard::install();
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                ctx.set_worker_fault_recovery(true);
+
+                let load_opts = LoadOptions {
+                    resolve_delay_imports: true,
+                    ..LoadOptions::default()
+                };
+                // SAFETY: Guest PE32+ modules in Init stage are invoked under the active KernelContext and diagnostic VEH.
+                let entry_image = unsafe { ctx.load_module(&entry_path, Some(load_opts)) }
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "boot-probe init '{}' (entry '{entry_path}'): {e}",
+                            path.display()
+                        )
+                    })?;
+
+                let _ = writeln!(out, "Boot Probe (Stage: init):");
+                out.push_str(&gpu_note);
+                let _ = writeln!(out, "Entry Executable: {entry_path}");
+                if entry_image.entry_point_rva() != 0 {
                     let _ = writeln!(
                         out,
-                        "  {} [{kind}] base=0x{:016X} attached={} pdata={}",
-                        meta.canonical_name, meta.base, meta.attached, meta.runtime_function_count
+                        "Entry Point VA: 0x{:016X}",
+                        entry_image.entry_point_ptr()
                     );
-                }
-            }
-            let worker_fault_count = ctx.worker_fault_count();
-            if worker_fault_count > 0 {
-                if let Some(wf) = ctx.first_worker_fault() {
-                    let _ = writeln!(out, "{}", format_worker_fault_line(worker_fault_count, wf));
-                }
-                let thread_summary = ctx.handles().try_thread_summary();
-                append_thread_summary(&mut out, &thread_summary);
-                append_recent_hle_calls(&mut out);
-                recent_calls_appended = true;
-                let _ = writeln!(out, "Status: INIT_OK (worker fault recovered)");
-                status = BootProbeStatus::InitOk;
-                if thread_summary_has_live_threads(&thread_summary) {
-                    session_host_guard.shutdown_now(false);
-                    std::mem::forget(_d3d_guard);
-                    drop(_kernel_guard);
-                    std::mem::forget(ctx);
-                    dump_guard.finalize();
                 } else {
-                    // Never invoke `DllMain(DLL_PROCESS_DETACH)` after a recovered worker fault.
-                    ctx.unload_without_detach();
+                    let _ = writeln!(out, "Entry Point VA: (none)");
                 }
-            } else {
-                // SAFETY: Guest modules were loaded on `ctx` above and no guest entry thread is running.
-                unsafe { ctx.unload_modules() };
-                let _ = writeln!(out, "Status: INIT_OK (clean detach)");
-                status = BootProbeStatus::InitOk;
+                let _ = writeln!(
+                    out,
+                    "Registered .pdata Entries: {}",
+                    manager.total_runtime_functions()
+                );
+                out.push_str("Attached Modules:\n");
+                for name in manager.load_order() {
+                    if let Some(meta) = manager.module_metadata(&name) {
+                        let kind = if meta.is_dll { "dll" } else { "exe" };
+                        let _ = writeln!(
+                            out,
+                            "  {} [{kind}] base=0x{:016X} attached={} pdata={}",
+                            meta.canonical_name,
+                            meta.base,
+                            meta.attached,
+                            meta.runtime_function_count
+                        );
+                    }
+                }
+                let worker_fault_count = ctx.worker_fault_count();
+                if worker_fault_count > 0 {
+                    if let Some(wf) = ctx.first_worker_fault() {
+                        let _ =
+                            writeln!(out, "{}", format_worker_fault_line(worker_fault_count, wf));
+                    }
+                    let thread_summary = ctx.handles().try_thread_summary();
+                    append_thread_summary(&mut out, &thread_summary);
+                    append_recent_hle_calls(&mut out);
+                    recent_calls_appended = true;
+                    let _ = writeln!(out, "Status: INIT_OK (worker fault recovered)");
+                    status = BootProbeStatus::InitOk;
+                    if thread_summary_has_live_threads(&thread_summary) {
+                        session_host_guard.shutdown_now(false);
+                        std::mem::forget(_d3d_guard);
+                        drop(_kernel_guard);
+                        std::mem::forget(ctx);
+                        dump_guard.finalize();
+                    } else {
+                        // Never invoke `DllMain(DLL_PROCESS_DETACH)` after a recovered worker fault.
+                        ctx.unload_without_detach();
+                    }
+                } else {
+                    // SAFETY: Guest modules were loaded on `ctx` above and no guest entry thread is running.
+                    unsafe { ctx.unload_modules() };
+                    let _ = writeln!(out, "Status: INIT_OK (clean detach)");
+                    status = BootProbeStatus::InitOk;
+                }
             }
         }
         BootStage::Entry => {
@@ -3379,6 +3405,24 @@ mod tests {
         assert!(!err.to_string().is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    #[test]
+    fn boot_probe_init_and_entry_require_x86_64_host() {
+        let missing = Path::new("missing-arm-guest-refuse.szvd");
+        for stage in [BootStage::Init, BootStage::Entry] {
+            let err = run_boot_probe(missing, None, stage, 5000, None, false, false).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("requires an x86-64 host"),
+                "stage {stage:?} refused with unexpected error: {text}"
+            );
+            assert!(
+                !text.contains("open .szvd"),
+                "architecture refusal must happen before archive open: {text}"
+            );
+        }
     }
 
     #[test]

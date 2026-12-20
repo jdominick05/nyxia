@@ -18,12 +18,15 @@ use crate::gdk::S_OK;
 static MF_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 static MF_REFCOUNT: AtomicU32 = AtomicU32::new(0);
 
+nyxia_guest_fn! {
 /// `MFStartup(Version, dwFlags)`.
 pub unsafe extern "win64" fn win64_mf_startup(_version: u32, _dw_flags: u32) -> i32 {
     MF_REFCOUNT.fetch_add(1, Ordering::Relaxed);
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `MFShutdown()`.
 pub unsafe extern "win64" fn win64_mf_shutdown() -> i32 {
     let mut cur = MF_REFCOUNT.load(Ordering::Relaxed);
@@ -36,12 +39,16 @@ pub unsafe extern "win64" fn win64_mf_shutdown() -> i32 {
     }
     S_OK
 }
+}
 
+nyxia_guest_fn! {
 /// `MFGetSystemTime()` — monotonic 100-nanosecond units since process start.
 pub unsafe extern "win64" fn win64_mf_get_system_time() -> i64 {
     (MF_START.elapsed().as_nanos() / 100) as i64
 }
+}
 
+nyxia_guest_fn! {
 /// `MFCreateAttributes(ppMFAttributes, cInitialSize)` — honest `E_NOTIMPL`.
 pub unsafe extern "win64" fn win64_mf_create_attributes(
     pp_mf_attributes: *mut *mut c_void,
@@ -53,7 +60,9 @@ pub unsafe extern "win64" fn win64_mf_create_attributes(
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 /// `MFCreateMediaType(ppMFType)` — honest `E_NOTIMPL`.
 pub unsafe extern "win64" fn win64_mf_create_media_type(pp_mf_type: *mut *mut c_void) -> i32 {
     if !pp_mf_type.is_null() {
@@ -62,7 +71,9 @@ pub unsafe extern "win64" fn win64_mf_create_media_type(pp_mf_type: *mut *mut c_
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 /// `MFCreateSourceResolver(ppISourceResolver)` — honest `E_NOTIMPL`.
 pub unsafe extern "win64" fn win64_mf_create_source_resolver(
     pp_source_resolver: *mut *mut c_void,
@@ -73,7 +84,9 @@ pub unsafe extern "win64" fn win64_mf_create_source_resolver(
     }
     E_NOTIMPL
 }
+}
 
+nyxia_guest_fn! {
 /// `MFCreateSourceReaderFromMediaSource(pMediaSource, pAttributes, ppSourceReader)` — honest `E_NOTIMPL`.
 pub unsafe extern "win64" fn win64_mf_create_source_reader_from_media_source(
     _p_media_source: *mut c_void,
@@ -85,6 +98,7 @@ pub unsafe extern "win64" fn win64_mf_create_source_reader_from_media_source(
         unsafe { *pp_source_reader = ptr::null_mut() };
     }
     E_NOTIMPL
+}
 }
 
 /// Register all `mfplat.dll` and `mfreadwrite.dll` exports.
