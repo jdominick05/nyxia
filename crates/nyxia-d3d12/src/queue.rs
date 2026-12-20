@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use gantry_host_api::command::SubmitDesc;
 use gantry_host_api::resource::Format;
-use gantry_host_api::{GpuError, HostGpu, TextureId};
+use gantry_host_api::{CommandListId, GpuError, HostGpu, TextureId};
 
 use crate::cmdlist::ID3D12GraphicsCommandList;
 use crate::com::{
@@ -115,6 +115,10 @@ const QUEUE_RESUME_X_TRACE_CAP: u32 = 64;
 
 /// Synthetic GPU/CPU timestamp clock frequency in ticks per second (1 GHz virtual clock).
 pub const QUEUE_TIMESTAMP_FREQUENCY_HZ: u64 = 1_000_000_000;
+
+/// Maximum number of idle `CommandListKind::Copy` handles pooled per queue for fence
+/// `Signal` and `Wait` submissions.
+const MAX_POOLED_SYNC_CMDLISTS: usize = 4;
 
 /// Win64 ABI `D3D12XBOX_PRESENT_PLANE_PARAMETERS` (72 bytes, `0x48` stride, align 8).
 #[repr(C)]
@@ -499,6 +503,8 @@ pub struct CommandQueueState {
     presented_frames: AtomicU64,
     /// Creation timestamp used for `PresentedFrame::elapsed_ms`.
     created_at: Instant,
+    /// Bounded pool of idle `CommandListKind::Copy` handles reused across `Signal`/`Wait`.
+    sync_cmd_pool: Mutex<Vec<CommandListId>>,
     /// Registered COM object pointer cleared from `ACTIVE_QUEUES` on drop.
     com_this: AtomicUsize,
 }
@@ -509,10 +515,43 @@ impl Drop for CommandQueueState {
         if this != 0 {
             unregister_queue(this as *mut c_void);
         }
+        let pooled: Vec<CommandListId> = self
+            .sync_cmd_pool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+            .collect();
+        for cmd in pooled {
+            self.host.destroy_command_list(cmd);
+        }
     }
 }
 
 impl CommandQueueState {
+    fn acquire_sync_cmdlist(&self) -> gantry_host_api::GpuResult<CommandListId> {
+        let cached = self
+            .sync_cmd_pool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop();
+        if let Some(cmd) = cached {
+            return Ok(cmd);
+        }
+        self.host
+            .create_command_list(gantry_host_api::command::CommandListKind::Copy)
+    }
+
+    fn release_sync_cmdlist(&self, cmd: CommandListId, reusable: bool) {
+        if reusable {
+            let mut pool = self.sync_cmd_pool.lock().unwrap_or_else(|p| p.into_inner());
+            if pool.len() < MAX_POOLED_SYNC_CMDLISTS {
+                pool.push(cmd);
+                return;
+            }
+        }
+        self.host.destroy_command_list(cmd);
+    }
+
     /// Attach or clear a per-queue [`FrameSink`].
     ///
     /// When `None`, direct presentation falls back to `D3D12RuntimeContext::current()`.
@@ -786,6 +825,7 @@ pub fn new_command_queue_for_origin(
             readback: Mutex::new(None),
             presented_frames: AtomicU64::new(0),
             created_at: Instant::now(),
+            sync_cmd_pool: Mutex::new(Vec::new()),
             com_this: AtomicUsize::new(0),
         },
     );
@@ -1203,14 +1243,17 @@ unsafe extern "win64" fn queue_execute_command_lists(
         }
     }
     if !ids.is_empty() {
-        for (cl, replay_ids) in pending_replays {
-            cl.state.retain_replay_segments(replay_ids);
-        }
         for cl in validated_lists {
             cl.state.mark_submitted();
         }
         crate::trace::record_command_list_submission();
-        match obj.state.host.submit(&SubmitDesc::new(&ids)) {
+        let submit_res = obj.state.host.submit(&SubmitDesc::new(&ids));
+        // Destroy one-shot replay handles immediately after `submit` returns (Ok or Err);
+        // `HostGpu::destroy_command_list` defers Vulkan pool destruction until the GPU
+        // timeline passes the submission, preventing unbounded command-pool retention when
+        // a closed command list is resubmitted without `Reset`.
+        destroy_pending_replays(pending_replays);
+        match submit_res {
             Ok(()) => {
                 // `HostGpu::submit` is asynchronous: this records a host-accepted submission,
                 // not yet confirmed retired on the GPU via a timeline fence wait (`wait_fence`
@@ -1235,6 +1278,8 @@ unsafe extern "win64" fn queue_execute_command_lists(
                 &error,
             ),
         }
+    } else {
+        destroy_pending_replays(pending_replays);
     }
 }
 }
@@ -1253,13 +1298,9 @@ unsafe extern "win64" fn queue_signal(
     let Some(fence) = (unsafe { ID3D12Fence::from_raw(fence_ptr) }) else {
         return E_INVALIDARG;
     };
-    // Create an empty command list to signal the timeline fence on the GPU queue,
+    // Acquire a pooled copy command list to signal the timeline fence on the GPU queue,
     // ensuring all prior submissions have completed before the fence advances.
-    let cmd = match obj
-        .state
-        .host
-        .create_command_list(gantry_host_api::command::CommandListKind::Copy)
-    {
+    let cmd = match obj.state.acquire_sync_cmdlist() {
         Ok(cmd) => cmd,
         Err(error) => {
             report_queue_diag_failure(
@@ -1289,7 +1330,7 @@ unsafe extern "win64" fn queue_signal(
             .submit(&SubmitDesc::new(&[cmd]).signalling(fence.state.id, value))
             .map_err(|error| (QueueDiagStage::Submit, error))
     })();
-    obj.state.host.destroy_command_list(cmd);
+    obj.state.release_sync_cmdlist(cmd, res.is_ok());
     match res {
         Ok(()) => {
             fence.state.notify_gpu_signal(value);
@@ -1335,11 +1376,7 @@ unsafe extern "win64" fn queue_wait(
     let Some(fence) = (unsafe { ID3D12Fence::from_raw(fence_ptr) }) else {
         return E_INVALIDARG;
     };
-    let cmd = match obj
-        .state
-        .host
-        .create_command_list(gantry_host_api::command::CommandListKind::Copy)
-    {
+    let cmd = match obj.state.acquire_sync_cmdlist() {
         Ok(cmd) => cmd,
         Err(error) => {
             report_queue_diag_failure(
@@ -1369,7 +1406,7 @@ unsafe extern "win64" fn queue_wait(
             .submit(&SubmitDesc::new(&[cmd]).waiting_on(fence.state.id, value))
             .map_err(|error| (QueueDiagStage::Submit, error))
     })();
-    obj.state.host.destroy_command_list(cmd);
+    obj.state.release_sync_cmdlist(cmd, res.is_ok());
     match res {
         Ok(()) => {
             trace_queue_submit_ok(QueueDiagOperation::Wait, obj.state.desc, 1, 1, Some(value));
@@ -2486,6 +2523,8 @@ mod tests {
         >,
         created_count: AtomicUsize,
         wait_idle_calls: AtomicUsize,
+        fail_next_begin: std::sync::atomic::AtomicBool,
+        fail_next_submit: std::sync::atomic::AtomicBool,
     }
 
     impl StrictOneShotHost {
@@ -2498,6 +2537,8 @@ mod tests {
                 ops: std::sync::Mutex::new(std::collections::HashMap::new()),
                 created_count: AtomicUsize::new(0),
                 wait_idle_calls: AtomicUsize::new(0),
+                fail_next_begin: std::sync::atomic::AtomicBool::new(false),
+                fail_next_submit: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -2686,6 +2727,9 @@ mod tests {
             &self,
             list: gantry_host_api::CommandListId,
         ) -> gantry_host_api::GpuResult<()> {
+            if self.fail_next_begin.swap(false, Ordering::AcqRel) {
+                return Err(GpuError::InvalidArgument("injected begin failure"));
+            }
             self.ops
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -2924,6 +2968,9 @@ mod tests {
             &self,
             desc: &gantry_host_api::command::SubmitDesc<'_>,
         ) -> gantry_host_api::GpuResult<()> {
+            if self.fail_next_submit.swap(false, Ordering::AcqRel) {
+                return Err(GpuError::InvalidArgument("injected submit failure"));
+            }
             // Enforce VkHost's one-time-submit rule: submitting any already-submitted handle
             // fails the entire submission with `InvalidArgument("command list is not closed")`.
             let mut submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
@@ -3205,16 +3252,18 @@ mod tests {
         assert_eq!(host.batches().len(), 1);
         assert_eq!(host.batches()[0], vec![orig]);
 
-        // Resubmit creates a fresh one-shot replay list with identical ops.
+        // Resubmit creates a fresh one-shot replay list with identical ops and destroys it
+        // immediately after `submit` returns so live count stays bounded at 1.
         unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
         assert_eq!(host.created_count.load(Ordering::Relaxed), 2);
         assert_eq!(host.batches().len(), 2);
         let replay1 = host.batches()[1][0];
         assert_ne!(replay1, orig);
         assert_eq!(host.ops_for(replay1), orig_ops);
-        assert_eq!(host.live_count(), 2);
+        assert_eq!(host.live_count(), 1);
 
-        // Reset waits idle, destroys `replay1`, clears `replay_ops`, and restores direct path.
+        // Reset clears `replay_ops` without forcing `wait_idle` when no scratch buffers exist,
+        // and restores the direct path.
         let wait_before = host.wait_idle_calls.load(Ordering::Relaxed);
         let cl_vtbl = unsafe { &*cl.vtbl };
         assert_eq!(
@@ -3223,7 +3272,7 @@ mod tests {
             },
             crate::com::S_OK
         );
-        assert!(host.wait_idle_calls.load(Ordering::Relaxed) > wait_before);
+        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), wait_before);
         assert_eq!(host.live_count(), 1);
         assert_eq!(
             unsafe { (cl_vtbl.close)(cl.as_void_ptr()) },
@@ -3270,12 +3319,13 @@ mod tests {
         let replay = host.batches()[0][1];
         assert_ne!(replay, orig);
         assert_eq!(host.ops_for(replay), orig_ops);
-        assert_eq!(host.live_count(), 2);
+        assert_eq!(host.live_count(), 1);
 
-        // Drop without Reset waits idle and destroys both `orig` and `replay`.
+        // Drop without Reset destroys `orig` without forcing `wait_idle` when no scratch
+        // buffers are retained.
         let wait_before = host.wait_idle_calls.load(Ordering::Relaxed);
         drop(cl);
-        assert!(host.wait_idle_calls.load(Ordering::Relaxed) > wait_before);
+        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), wait_before);
         assert_eq!(host.live_count(), 0);
     }
 
@@ -3328,6 +3378,185 @@ mod tests {
 
         drop(cl);
         drop(unclosed);
+        assert_eq!(host.live_count(), 0);
+    }
+
+    #[test]
+    fn resubmit_empty_closed_command_list_1000_times_does_not_leak() {
+        let host = std::sync::Arc::new(StrictOneShotHost::new());
+        let host_dyn: std::sync::Arc<dyn gantry_host_api::HostGpu> = host.clone();
+        let queue = super::new_command_queue(
+            std::sync::Arc::clone(&host_dyn),
+            std::sync::Arc::new(crate::resource::UploadTracker::default()),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+        );
+        let cl = crate::cmdlist::new_command_list(
+            host_dyn,
+            std::sync::Arc::new(crate::heap::DescriptorRegistry::new()),
+            std::sync::Arc::new(crate::cmdlist::BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("create cl");
+        let cl_vtbl = unsafe { &*cl.vtbl };
+        assert_eq!(
+            unsafe { (cl_vtbl.close)(cl.as_void_ptr()) },
+            crate::com::S_OK
+        );
+
+        let lists = [cl.as_void_ptr()];
+        unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+        for _ in 0..1000 {
+            unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+            assert_eq!(host.live_count(), 1);
+        }
+        assert_eq!(host.batches().len(), 1001);
+        assert_eq!(host.created_count.load(Ordering::Relaxed), 1001);
+        drop(cl);
+        assert_eq!(host.live_count(), 0);
+    }
+
+    #[test]
+    fn resubmit_non_empty_command_list_1000_times_and_failed_submit_do_not_leak() {
+        let host = std::sync::Arc::new(StrictOneShotHost::new());
+        let host_dyn: std::sync::Arc<dyn gantry_host_api::HostGpu> = host.clone();
+        let descriptors = std::sync::Arc::new(crate::heap::DescriptorRegistry::new());
+        let upload_tracker = std::sync::Arc::new(crate::resource::UploadTracker::default());
+        let queue = super::new_command_queue(
+            std::sync::Arc::clone(&host_dyn),
+            std::sync::Arc::clone(&upload_tracker),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+        );
+        let cl = crate::cmdlist::new_command_list(
+            host_dyn,
+            std::sync::Arc::clone(&descriptors),
+            std::sync::Arc::new(crate::cmdlist::BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("create cl");
+        let _res = record_sample_graphics_commands(&host, &descriptors, &upload_tracker, &cl);
+        let orig = cl.state.collect_closed_segments().expect("closed")[0];
+        let orig_ops = host.ops_for(orig);
+
+        let lists = [cl.as_void_ptr()];
+        unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+        for _ in 0..1000 {
+            unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+            assert_eq!(host.live_count(), 1);
+        }
+        let batches = host.batches();
+        assert_eq!(batches.len(), 1001);
+        assert_eq!(batches[0], vec![orig]);
+        for batch in &batches[1..] {
+            assert_eq!(batch.len(), 1);
+            assert_ne!(batch[0], orig);
+            assert_eq!(host.ops_for(batch[0]), orig_ops);
+        }
+
+        // Submit failure on a resubmitted batch still destroys the replay handle immediately.
+        host.fail_next_submit.store(true, Ordering::Release);
+        unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+        assert_eq!(host.live_count(), 1);
+        assert_eq!(host.batches().len(), 1001);
+
+        drop(cl);
+        assert_eq!(host.live_count(), 0);
+    }
+
+    #[test]
+    fn queue_sync_cmd_pool_reuses_bounds_discards_failed_and_drops_cleanly() {
+        use gantry_host_api::HostGpu as _;
+
+        let host = std::sync::Arc::new(StrictOneShotHost::new());
+        let host_dyn: std::sync::Arc<dyn gantry_host_api::HostGpu> = host.clone();
+        let queue = super::new_command_queue(
+            std::sync::Arc::clone(&host_dyn),
+            std::sync::Arc::new(crate::resource::UploadTracker::default()),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+        );
+        let fence_id = host.create_fence(0).expect("fence");
+        let fence = crate::fence::new_fence(std::sync::Arc::clone(&host_dyn), fence_id, 0, None);
+
+        // 100 sequential Signal/Wait calls reuse a single pooled Copy command list.
+        for i in 1..=50u64 {
+            assert_eq!(
+                unsafe { super::queue_signal(queue.as_void_ptr(), fence.as_void_ptr(), i) },
+                crate::com::S_OK
+            );
+            assert_eq!(
+                unsafe { super::queue_wait(queue.as_void_ptr(), fence.as_void_ptr(), i) },
+                crate::com::S_OK
+            );
+        }
+        assert_eq!(host.created_count.load(Ordering::Relaxed), 1);
+        assert_eq!(host.live_count(), 1);
+        let first_cmd = host.batches()[0][0];
+
+        // Failure on submit destroys the handle instead of returning it to the pool.
+        host.fail_next_submit.store(true, Ordering::Release);
+        assert_eq!(
+            unsafe { super::queue_signal(queue.as_void_ptr(), fence.as_void_ptr(), 51) },
+            crate::com::E_FAIL
+        );
+        assert_eq!(host.live_count(), 0);
+        assert_eq!(
+            unsafe { super::queue_signal(queue.as_void_ptr(), fence.as_void_ptr(), 52) },
+            crate::com::S_OK
+        );
+        assert_eq!(host.created_count.load(Ordering::Relaxed), 2);
+        assert_eq!(host.live_count(), 1);
+        let second_cmd = host.batches().last().expect("batch")[0];
+        assert_ne!(second_cmd, first_cmd);
+
+        // Failure on begin destroys the handle instead of returning it to the pool.
+        host.fail_next_begin.store(true, Ordering::Release);
+        assert_eq!(
+            unsafe { super::queue_wait(queue.as_void_ptr(), fence.as_void_ptr(), 52) },
+            crate::com::E_FAIL
+        );
+        assert_eq!(host.live_count(), 0);
+        assert_eq!(
+            unsafe { super::queue_wait(queue.as_void_ptr(), fence.as_void_ptr(), 52) },
+            crate::com::S_OK
+        );
+        assert_eq!(host.created_count.load(Ordering::Relaxed), 3);
+        assert_eq!(host.live_count(), 1);
+        let third_cmd = host.batches().last().expect("batch")[0];
+        assert_ne!(third_cmd, second_cmd);
+
+        // Concurrent/nested acquisitions keep at most MAX_POOLED_SYNC_CMDLISTS idle handles.
+        let mut held = Vec::new();
+        for _ in 0..(super::MAX_POOLED_SYNC_CMDLISTS + 2) {
+            held.push(queue.state.acquire_sync_cmdlist().expect("acquire"));
+        }
+        assert_eq!(host.live_count(), super::MAX_POOLED_SYNC_CMDLISTS + 2);
+        for cmd in held {
+            queue.state.release_sync_cmdlist(cmd, true);
+        }
+        assert_eq!(host.live_count(), super::MAX_POOLED_SYNC_CMDLISTS);
+
+        // Concurrent Signal/Wait calls across threads never exceed the pool bound.
+        let queue_addr = queue.as_void_ptr() as usize;
+        let fence_addr = fence.as_void_ptr() as usize;
+        std::thread::scope(|scope| {
+            for t in 0..4usize {
+                scope.spawn(move || {
+                    let q = queue_addr as *mut c_void;
+                    let f = fence_addr as *mut c_void;
+                    for i in 0..25u64 {
+                        let v = 100 + (t as u64) * 100 + i;
+                        assert_eq!(unsafe { super::queue_signal(q, f, v) }, crate::com::S_OK);
+                        assert_eq!(unsafe { super::queue_wait(q, f, v) }, crate::com::S_OK);
+                    }
+                });
+            }
+        });
+        assert!(host.live_count() <= super::MAX_POOLED_SYNC_CMDLISTS);
+
+        // Dropping the queue destroys all remaining pooled handles.
+        drop(fence);
+        drop(queue);
         assert_eq!(host.live_count(), 0);
     }
 }

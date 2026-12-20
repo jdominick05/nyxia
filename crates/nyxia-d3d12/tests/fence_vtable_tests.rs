@@ -328,6 +328,9 @@ impl HostGpu for AsyncFenceHost {
             return Err(GpuError::DeviceLost);
         }
         if let Some(sig) = desc.signal {
+            if !desc.command_lists.is_empty() {
+                self.inner.submit(&SubmitDesc::new(desc.command_lists))?;
+            }
             if self.stall_submit.load(Ordering::Acquire) {
                 return Ok(());
             }
