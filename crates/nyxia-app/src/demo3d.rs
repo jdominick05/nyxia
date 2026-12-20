@@ -703,6 +703,7 @@ pub fn run_homebrew_3d_demo_cli(
     let started = Instant::now();
     let baseline = validation_errors();
     let frame_sink = Arc::new(FrameSink::new());
+    let _readback_guard = frame_sink.acquire_continuous_readback();
     let input_target = Arc::new(Mutex::new(None));
     let logs = Arc::new(Mutex::new(Vec::new()));
     let state = Arc::new(Mutex::new(RuntimeState::Starting));

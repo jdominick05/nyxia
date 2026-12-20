@@ -676,6 +676,7 @@ pub fn run_homebrew_demo_cli(
     let started = Instant::now();
     let baseline = validation_errors();
     let frame_sink = Arc::new(FrameSink::new());
+    frame_sink.enable_first_frame_capture();
     let input_target = Arc::new(Mutex::new(None));
     let logs = Arc::new(Mutex::new(Vec::new()));
     let state = Arc::new(Mutex::new(RuntimeState::Starting));
@@ -2527,6 +2528,7 @@ mod tests {
 
         let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
         let sink = Arc::new(FrameSink::new());
+        sink.enable_first_frame_capture();
         let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
         let clock: Arc<dyn HostClock> = Arc::from(default_clock());
         let kernel = KernelContext::new(Arc::clone(&vfs) as Arc<dyn TitleVfs>, mem, clock);
@@ -3826,6 +3828,7 @@ mod tests {
     fn homebrew_runs_via_run_session_with_host_and_quiesces() {
         let (mock_host, wait_idle_calls, dropped) = CountingMockHost::create();
         let frame_sink = Arc::new(FrameSink::new());
+        frame_sink.enable_first_frame_capture();
         let input_target = Arc::new(Mutex::new(None));
         let logs = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(Mutex::new(RuntimeState::Starting));

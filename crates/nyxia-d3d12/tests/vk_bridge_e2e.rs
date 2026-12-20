@@ -1365,6 +1365,7 @@ fn d3d12_hello_const_buffers_e2e() {
         );
 
         let sink = Arc::new(FrameSink::new());
+        sink.enable_first_frame_capture();
         let mut factory_ptr: *mut c_void = std::ptr::null_mut();
         let factory = create_dxgi_factory4(Arc::clone(&host), Arc::clone(&sink), 0);
         assert_eq!(
@@ -1934,6 +1935,7 @@ fn d3d12_hello_texture_e2e() {
         );
 
         let sink = Arc::new(FrameSink::new());
+        sink.enable_first_frame_capture();
         let mut factory_ptr: *mut c_void = std::ptr::null_mut();
         let factory = create_dxgi_factory4(Arc::clone(&host), Arc::clone(&sink), 0);
         assert_eq!(
@@ -2980,6 +2982,7 @@ fn dxil_sm6_triangle_cbv_e2e() {
         );
 
         let sink = Arc::new(FrameSink::new());
+        sink.enable_first_frame_capture();
         let mut factory_ptr: *mut c_void = std::ptr::null_mut();
         let factory = create_dxgi_factory4(Arc::clone(&host), Arc::clone(&sink), 0);
         assert_eq!(
@@ -3664,6 +3667,7 @@ fn real_dxc_sm6_triangle_cbv_e2e() {
         );
 
         let sink = Arc::new(FrameSink::new());
+        sink.enable_first_frame_capture();
         let mut factory_ptr: *mut c_void = std::ptr::null_mut();
         let factory = create_dxgi_factory4(Arc::clone(&host), Arc::clone(&sink), 0);
         assert_eq!(
@@ -4507,6 +4511,7 @@ fn real_dxc_sm6_branch_ps_e2e() {
         );
 
         let sink = Arc::new(FrameSink::new());
+        sink.enable_first_frame_capture();
         let mut factory_ptr: *mut c_void = std::ptr::null_mut();
         let factory = create_dxgi_factory4(Arc::clone(&host), Arc::clone(&sink), 0);
         assert_eq!(
@@ -5124,6 +5129,7 @@ fn real_dxc_sm6_tex_sample_ps_e2e() {
         (tup_vt.unmap)(tex_up, 0, std::ptr::null());
 
         let sink = Arc::new(FrameSink::new());
+        sink.enable_first_frame_capture();
         let factory = create_dxgi_factory4(Arc::clone(&host), Arc::clone(&sink), 0);
         let mut fac_ptr: *mut c_void = std::ptr::null_mut();
         assert_eq!(
