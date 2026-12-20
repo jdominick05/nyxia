@@ -166,6 +166,24 @@ const FSSM_HDR_NZ_WINDOW_START: usize = 0x10;
 /// Exclusive end offset of the compute non-zero `FSSM` header register window (`0x10..0xC0`).
 const FSSM_HDR_NZ_WINDOW_END: usize = 0xC0;
 
+/// Start offset of the compute `FSSM` header dword window (`0x04..0x10`).
+const FSSM_HDR_04_10_START: usize = 0x04;
+
+/// Exclusive end offset of the compute `FSSM` header dword window (`0x04..0x10`).
+const FSSM_HDR_04_10_END: usize = 0x10;
+
+/// Start offset of the compute extended `FSSM` header dword window (`0x130..0x140`).
+const FSSM_HDR_130_140_START: usize = 0x130;
+
+/// Exclusive end offset of the compute extended `FSSM` header dword window (`0x130..0x140`).
+const FSSM_HDR_130_140_END: usize = 0x140;
+
+/// Maximum number of LE `u32` dwords formatted in `tail_after_ud=[...]`.
+const FSSM_TAIL_AFTER_UD_MAX_DWORDS: usize = 24;
+
+/// Maximum length of a sanitized `gfx10-spv` error string in `cs_io={...}`.
+const MAX_FSSM_DIAG_ERR_CHARS: usize = 64;
+
 /// Maximum number of non-zero header dword entries formatted in `hdr_nz=[...]`.
 const MAX_FSSM_HDR_NZ_ENTRIES: usize = 32;
 
@@ -280,6 +298,7 @@ type HdrDiagKey = (
     usize,
     Option<u32>,
     u32,
+    String,
     String,
     String,
     String,
@@ -797,25 +816,89 @@ fn format_fssm_hdr_nz_window(raw: &[u8], code_off: usize) -> String {
     out
 }
 
-fn format_fssm_compute_io_summary(
-    isa: &[u8],
-    user_data: &[FssmUserDataEntry],
-    table1: &[FssmTable1Entry],
+fn format_fssm_hdr_130_140_window(raw: &[u8], code_off: usize) -> String {
+    let limit = raw.len().min(code_off).min(FSSM_HDR_130_140_END);
+    format_bounded_dword_window(raw, FSSM_HDR_130_140_START, limit)
+}
+
+fn format_fssm_tail_after_ud(hdr: FssmDiagHeader, raw: &[u8]) -> String {
+    if !is_code_range_consistent(hdr, raw) {
+        return String::new();
+    }
+    let Some(ud_off) = hdr.user_data_off else {
+        return String::new();
+    };
+    if ud_off == FSSM_NO_USER_DATA_OFFSET {
+        return String::new();
+    }
+    let Some(ud_bytes) = (hdr.user_data_count as usize).checked_mul(FSSM_USER_DATA_ENTRY_BYTES)
+    else {
+        return String::new();
+    };
+    let Some(ud_end) = (ud_off as usize).checked_add(ud_bytes) else {
+        return String::new();
+    };
+    if ud_end < hdr.code_end || ud_end > raw.len() {
+        return String::new();
+    }
+    let total_dwords = (raw.len() - ud_end) / 4;
+    let emit_count = total_dwords.min(FSSM_TAIL_AFTER_UD_MAX_DWORDS);
+    let mut out = String::new();
+    for i in 0..emit_count {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "0x{:08x}", read_u32_le(raw, ud_end + i * 4));
+    }
+    if total_dwords > emit_count {
+        let _ = write!(out, ",+{}", total_dwords - emit_count);
+    }
+    out
+}
+
+fn sanitize_diag_error(err: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in err.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if out.len() >= MAX_FSSM_DIAG_ERR_CHARS {
+                break;
+            }
+            out.push(' ');
+            pending_space = false;
+        }
+        if out.len() >= MAX_FSSM_DIAG_ERR_CHARS {
+            break;
+        }
+        let mapped = match ch {
+            '/' | '\\' => '_',
+            c if c.is_ascii() => c,
+            _ => '?',
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn format_fssm_program_io_summary(
+    program: &ir::Program,
+    decoded: &[gfx10::Instruction],
+    isa_len: usize,
+    covered_sgprs: &[bool; FIRST_SPECIAL_SGPR as usize],
 ) -> String {
-    let Ok(decoded) = gfx10::decode(isa) else {
-        return "decode_err".to_string();
-    };
-    let Ok(program) = ir::build(isa, false, 256) else {
-        return "ir_err".to_string();
-    };
-    let covered_sgprs = compute_covered_sgprs(user_data, table1);
     let (real_vgprs, real_sgprs, _, _, _) = collect_real_source_reads(
-        &program,
-        &decoded,
-        isa.len(),
+        program,
+        decoded,
+        isa_len,
         ShaderStage::Compute,
         &[],
-        &covered_sgprs,
+        covered_sgprs,
     );
     let has_lds = program
         .blocks
@@ -827,6 +910,53 @@ fn format_fssm_compute_io_summary(
         "vgprs=[{}],sgprs=[{}],lds={has_lds}",
         format_vgpr_list(&real_vgprs),
         format_sgpr_list(&sgprs_vec),
+    )
+}
+
+fn format_fssm_io_from_builders<E32: std::fmt::Display, E64: std::fmt::Display>(
+    isa_len: usize,
+    decoded: &[gfx10::Instruction],
+    covered_sgprs: &[bool; FIRST_SPECIAL_SGPR as usize],
+    w32: Result<ir::Program, E32>,
+    w64: impl FnOnce() -> Result<ir::Program, E64>,
+) -> String {
+    match w32 {
+        Ok(program) => format!(
+            "w32=ok({})",
+            format_fssm_program_io_summary(&program, decoded, isa_len, covered_sgprs),
+        ),
+        Err(e32) => {
+            let prefix = format!("w32=err({})", sanitize_diag_error(&e32.to_string()));
+            match w64() {
+                Ok(program64) => format!(
+                    "{prefix},w64=ok({})",
+                    format_fssm_program_io_summary(&program64, decoded, isa_len, covered_sgprs),
+                ),
+                Err(e64) => format!(
+                    "{prefix},w64=err({})",
+                    sanitize_diag_error(&e64.to_string())
+                ),
+            }
+        }
+    }
+}
+
+fn format_fssm_compute_io_summary(
+    isa: &[u8],
+    user_data: &[FssmUserDataEntry],
+    table1: &[FssmTable1Entry],
+) -> String {
+    let decoded = match gfx10::decode(isa) {
+        Ok(d) => d,
+        Err(e) => return format!("decode_err({})", sanitize_diag_error(&e.to_string())),
+    };
+    let covered_sgprs = compute_covered_sgprs(user_data, table1);
+    format_fssm_io_from_builders(
+        isa.len(),
+        &decoded,
+        &covered_sgprs,
+        ir::build(isa, false, 256),
+        || ir::build(isa, true, 256),
     )
 }
 
@@ -1089,8 +1219,10 @@ pub fn format_fssm_hdr_diag(
 
 /// Format a single-line, privacy-safe `fssm_hdr_diag` trace record for a compute
 /// shader, appending bounded non-zero header register dwords (`hdr_nz=[...]`),
-/// optional decoded Table 1 summary (`t1=[...]`), and lightweight entry IO/LDS
-/// usage (`cs_io={...}`).
+/// fixed header windows (`hdr_04_10=[...]`, `hdr_130_140=[...]`), container length
+/// (`raw_len=0x...`), bounded post-user-data tail dwords (`tail_after_ud=[...]`),
+/// optional decoded Table 1 summary (`t1=[...]`), and lightweight Wave32/Wave64
+/// entry IO/LDS usage (`cs_io={...}`).
 ///
 /// Non-compute [`format_fssm_hdr_diag`] formatting is intentionally left unchanged.
 #[must_use]
@@ -1104,6 +1236,7 @@ pub fn format_fssm_compute_hdr_diag(
     root_sig: Option<&NyrsRootSignature>,
 ) -> String {
     let hdr_nz = format_fssm_hdr_nz_window(raw, hdr.code_off);
+    let hdr_130_140 = format_fssm_hdr_130_140_window(raw, hdr.code_off);
     let t1_summary = if table1.is_empty() {
         String::new()
     } else {
@@ -1114,6 +1247,7 @@ pub fn format_fssm_compute_hdr_diag(
         hdr,
         raw,
         &hdr_nz,
+        &hdr_130_140,
         &t1_summary,
         isa,
         user_data,
@@ -1128,6 +1262,7 @@ fn format_fssm_compute_hdr_diag_with_parts(
     hdr: FssmDiagHeader,
     raw: &[u8],
     hdr_nz: &str,
+    hdr_130_140: &str,
     t1_summary: &str,
     isa: &[u8],
     user_data: &[FssmUserDataEntry],
@@ -1135,7 +1270,14 @@ fn format_fssm_compute_hdr_diag_with_parts(
     root_sig: Option<&NyrsRootSignature>,
 ) -> String {
     let mut line = format_fssm_hdr_diag(Some(ShaderStage::Compute), reason, hdr, raw, root_sig);
-    let _ = write!(line, " hdr_nz=[{hdr_nz}]");
+    let hdr_04_10_limit = raw.len().min(hdr.code_off).min(FSSM_HDR_04_10_END);
+    let hdr_04_10 = format_bounded_dword_window(raw, FSSM_HDR_04_10_START, hdr_04_10_limit);
+    let tail_after_ud = format_fssm_tail_after_ud(hdr, raw);
+    let _ = write!(
+        line,
+        " hdr_nz=[{hdr_nz}] hdr_04_10=[{hdr_04_10}] hdr_130_140=[{hdr_130_140}] raw_len=0x{:x} tail_after_ud=[{tail_after_ud}]",
+        raw.len(),
+    );
     if !t1_summary.is_empty() {
         let _ = write!(line, " t1=[{t1_summary}]");
     }
@@ -1256,6 +1398,7 @@ fn maybe_emit_fssm_hdr_diag(
         root_sig_summary,
         String::new(),
         String::new(),
+        String::new(),
     );
     if !HDR_DIAG_DEDUPER.try_acquire(key) {
         return;
@@ -1282,6 +1425,7 @@ fn maybe_emit_fssm_compute_hdr_diag(
     );
     let root_sig_summary = format_root_sig_summary(root_sig);
     let hdr_nz = format_fssm_hdr_nz_window(&unpacked.raw, hdr.code_off);
+    let hdr_130_140 = format_fssm_hdr_130_140_window(&unpacked.raw, hdr.code_off);
     let t1_summary = if unpacked.table1.is_empty() {
         String::new()
     } else {
@@ -1296,6 +1440,7 @@ fn maybe_emit_fssm_compute_hdr_diag(
         hdr.user_data_count,
         root_sig_summary,
         hdr_nz.clone(),
+        hdr_130_140.clone(),
         t1_summary.clone(),
     );
     if !HDR_DIAG_DEDUPER.try_acquire(key) {
@@ -1308,6 +1453,7 @@ fn maybe_emit_fssm_compute_hdr_diag(
             hdr,
             &unpacked.raw,
             &hdr_nz,
+            &hdr_130_140,
             &t1_summary,
             &unpacked.isa,
             &unpacked.user_data,
@@ -4766,5 +4912,49 @@ mod tests {
             reads_loop.prim_skips.get(&9).map(String::as_str),
             Some("phi_cycle")
         );
+    }
+
+    #[test]
+    fn sanitize_diag_error_collapses_scrubs_and_caps() {
+        assert_eq!(
+            sanitize_diag_error("  bad\top\r\n   at  a/b\\c  "),
+            "bad op at a_b_c"
+        );
+        let long = format!("prefix {} suffix", "x".repeat(96));
+        let sanitized = sanitize_diag_error(&long);
+        assert_eq!(sanitized.len(), MAX_FSSM_DIAG_ERR_CHARS);
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('/'));
+        assert!(!sanitized.contains('\\'));
+        assert_eq!(sanitize_diag_error("e\u{00e9}f"), "e?f");
+        assert_eq!(sanitize_diag_error("   \n\t  "), "");
+    }
+
+    #[test]
+    fn format_fssm_io_from_builders_reports_w32_err_and_w64_ok() {
+        // v_add_nc_u32 v3, v2, v1 ; s_endpgm
+        let isa: Vec<u8> = [0x4A06_0302u32, S_ENDPGM]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let decoded = gfx10::decode(&isa).expect("decode");
+        let covered = [false; FIRST_SPECIAL_SGPR as usize];
+        let summary = format_fssm_io_from_builders(
+            isa.len(),
+            &decoded,
+            &covered,
+            Err("line1\n  line2"),
+            || ir::build(&isa, true, 256),
+        );
+        assert_eq!(
+            summary,
+            "w32=err(line1 line2),w64=ok(vgprs=[v1,v2],sgprs=[],lds=false)"
+        );
+
+        let both_err =
+            format_fssm_io_from_builders(isa.len(), &decoded, &covered, Err("w32\tfail"), || {
+                Err::<ir::Program, _>("w64\nfail")
+            });
+        assert_eq!(both_err, "w32=err(w32 fail),w64=err(w64 fail)");
     }
 }
