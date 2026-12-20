@@ -143,6 +143,11 @@ pub struct DxbcSignatureElement {
     pub register: u32,
     /// Component mask (`0x1..=0xF`).
     pub mask: u8,
+    /// Read/write component mask (`0x0..=0xF`).
+    ///
+    /// For `ISGN`/`ISG1`, this indicates components actually read by the shader.
+    /// For `OSGN`/`OSG1`, this indicates components never written by the shader.
+    pub read_write_mask: u8,
 }
 
 /// Parsed DXBC container chunks.
@@ -286,6 +291,7 @@ fn parse_signature_chunk(
         let component_type = read_u32(off + 12);
         let register = read_u32(off + 16);
         let mask = payload[off + 20] & 0xF;
+        let read_write_mask = payload[off + 21] & 0xF;
 
         let name = if name_offset < payload.len() {
             let tail = &payload[name_offset..];
@@ -302,6 +308,7 @@ fn parse_signature_chunk(
             component_type,
             register,
             mask,
+            read_write_mask,
         });
     }
     Ok(out)

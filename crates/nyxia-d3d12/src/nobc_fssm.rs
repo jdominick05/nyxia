@@ -347,12 +347,13 @@ fn format_isg_summary(inputs: &[DxbcSignatureElement]) -> String {
         }
         let _ = write!(
             out,
-            "{}{}:sv={}:r{}:m0x{:x}",
+            "{}{}:sv={}:r{}:m0x{:x}:rw0x{:x}",
             sanitize_semantic_name(&el.semantic_name),
             el.semantic_index,
             el.system_value_type,
             el.register,
             el.mask,
+            el.read_write_mask,
         );
     }
     if inputs.len() > MAX_FSSM_VGPR_DIAG_ISG_ELEMENTS {
@@ -2917,33 +2918,106 @@ fn derive_stage_inputs(
             // Stage 1 assumption: without decoded `SPI_PS_INPUT_ADDR` metadata from
             // `FSSM`, a single observed `(i, j)` barycentric register pair is assumed
             // to be `PerspectiveCenter`. Multi-pair shaders fail closed above.
-            let mut mapped_bary = BTreeSet::new();
+            let mut mapped_vgprs: HashMap<u8, Input> = HashMap::new();
             if let Some(&i_reg) = bary_i.iter().next() {
-                if let Some(val) = find_input(Reg::V(i_reg)) {
-                    io_inputs.push((
-                        val,
-                        Input::Barycentric {
-                            kind: Barycentric::PerspectiveCenter,
-                            index: 0,
-                        },
-                    ));
-                    mapped_bary.insert(i_reg);
-                }
+                mapped_vgprs.insert(
+                    i_reg,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveCenter,
+                        index: 0,
+                    },
+                );
             }
             if let Some(&j_reg) = bary_j.iter().next() {
-                if let Some(val) = find_input(Reg::V(j_reg)) {
-                    io_inputs.push((
-                        val,
-                        Input::Barycentric {
-                            kind: Barycentric::PerspectiveCenter,
-                            index: 1,
-                        },
-                    ));
-                    mapped_bary.insert(j_reg);
+                mapped_vgprs.insert(
+                    j_reg,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveCenter,
+                        index: 1,
+                    },
+                );
+            }
+
+            let has_unmapped = real_vgpr_reads
+                .iter()
+                .any(|r| !mapped_vgprs.contains_key(r));
+            if has_unmapped {
+                let mut sv_position: Option<&DxbcSignatureElement> = None;
+                for el in &container.inputs {
+                    let is_sv_prefix = el
+                        .semantic_name
+                        .get(..3)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("SV_"));
+                    let is_sv = el.system_value_type != 0 || is_sv_prefix;
+                    if !is_sv {
+                        continue;
+                    }
+                    let is_pos = el.system_value_type == 1
+                        || el.semantic_name.eq_ignore_ascii_case("SV_POSITION");
+                    if !is_pos {
+                        maybe_emit_fssm_vgpr_diag(
+                            stage,
+                            "fragment_sv_unsupported",
+                            real_vgpr_reads,
+                            &container.inputs,
+                            unpacked,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM fragment system value input unsupported",
+                        ));
+                    }
+                    if sv_position.is_some() {
+                        maybe_emit_fssm_vgpr_diag(
+                            stage,
+                            "fragment_sv_duplicate",
+                            real_vgpr_reads,
+                            &container.inputs,
+                            unpacked,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM fragment duplicate SV_Position input",
+                        ));
+                    }
+                    sv_position = Some(el);
+                }
+
+                if let Some(el) = sv_position {
+                    // Prefer `read_write_mask` (components actually read in ISG1/ISGN)
+                    // when non-zero; fall back to `mask` only when `read_write_mask == 0`
+                    // so minimal synthetic signatures still work.
+                    let pos_mask = if el.read_write_mask != 0 {
+                        el.read_write_mask & 0xF
+                    } else {
+                        el.mask & 0xF
+                    };
+                    let bary_ok = bary_i.iter().all(|&r| r == 0) && bary_j.iter().all(|&r| r == 1);
+                    if !bary_ok {
+                        maybe_emit_fssm_vgpr_diag(
+                            stage,
+                            "fragment_bary_unexpected",
+                            real_vgpr_reads,
+                            &container.inputs,
+                            unpacked,
+                        );
+                        return Err(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM fragment barycentric VGPR layout unexpected",
+                        ));
+                    }
+                    // RDNA2 SPI_PS_INPUT_ADDR places Position(0..=3) immediately after
+                    // the 2-VGPR PerspectiveCenter barycentric pair (v0, v1), or at v0
+                    // when no barycentrics are enabled.
+                    let mut next_vgpr = if mapped_vgprs.is_empty() { 0u8 } else { 2u8 };
+                    for ch in 0u8..4 {
+                        if (pos_mask & (1 << ch)) != 0 {
+                            mapped_vgprs.insert(next_vgpr, Input::Position(ch));
+                            next_vgpr += 1;
+                        }
+                    }
                 }
             }
+
             for &reg in real_vgpr_reads {
-                if !mapped_bary.contains(&reg) {
+                let Some(&input) = mapped_vgprs.get(&reg) else {
                     maybe_emit_fssm_vgpr_diag(
                         stage,
                         "fragment_vgpr_unmapped",
@@ -2954,6 +3028,9 @@ fn derive_stage_inputs(
                     return Err(ShaderBridgeError::Unsupported(
                         "NOBC FSSM fragment VGPR input mapping unavailable",
                     ));
+                };
+                if let Some(val) = find_input(Reg::V(reg)) {
+                    io_inputs.push((val, input));
                 }
             }
         }
@@ -3189,6 +3266,24 @@ fn collect_elidable_vs_prolog_swappcs(
     (elided, None)
 }
 
+fn is_wave32_lane_mask_b64_op(name: &str) -> bool {
+    matches!(
+        name,
+        "s_mov_b64"
+            | "s_not_b64"
+            | "s_wqm_b64"
+            | "s_and_b64"
+            | "s_or_b64"
+            | "s_xor_b64"
+            | "s_andn2_b64"
+            | "s_orn2_b64"
+            | "s_nand_b64"
+            | "s_nor_b64"
+            | "s_xnor_b64"
+            | "s_cselect_b64"
+    )
+}
+
 /// Identify entry input VGPRs and user SGPRs (`s0..s105`) that are actually read
 /// as source operands before being overwritten. This avoids rejecting registers
 /// that appear in `program.inputs` solely as inactive-lane old values of a
@@ -3199,6 +3294,12 @@ fn collect_real_source_reads(
     elided_swappcs: &[usize],
 ) -> (BTreeSet<u8>, BTreeSet<u8>, Vec<usize>, Option<&'static str>) {
     use std::collections::HashMap;
+
+    const MAX_PRIM_MASK_COPY_HOPS: usize = 4;
+    struct CopyDef {
+        offset: usize,
+        src_val: Value,
+    }
 
     // In GFX10.3 fragment shaders, the hardware passes `PRIM_MASK` in an entry
     // SGPR and the prolog copies it into `m0` solely for `v_interp_*`.
@@ -3238,6 +3339,114 @@ fn collect_real_source_reads(
         }
     }
 
+    let mut prim_mask_m0_inits = Vec::new();
+    let mut prim_mask_m0_inits_set: HashSet<usize> = HashSet::new();
+    if m0_only_for_vintrp {
+        let mut use_counts: HashMap<Value, usize> = HashMap::new();
+        let mut s_mov_b32_defs: HashMap<Value, CopyDef> = HashMap::new();
+        for block in &program.blocks {
+            for phi in &block.phis {
+                for &arg in &phi.args {
+                    *use_counts.entry(arg).or_insert(0) += 1;
+                }
+            }
+            for inst in &block.insts {
+                for &(_, val) in &inst.reads {
+                    *use_counts.entry(val).or_insert(0) += 1;
+                }
+                if inst.name() == "s_mov_b32"
+                    && inst.machine.words.len() == 1
+                    && inst.reads.len() == 1
+                    && inst.writes.len() == 1
+                    && let Fields::Sop {
+                        dst: Some(Operand::Scalar { code: d, dwords: 1 }),
+                        src,
+                        imm: None,
+                    } = &inst.fields
+                    && *d < FIRST_SPECIAL_SGPR
+                    && let [Operand::Scalar { code: s, dwords: 1 }] = src.as_slice()
+                    && *s < FIRST_SPECIAL_SGPR
+                    && let (Some(dst_val), Some(src_val)) =
+                        (inst.write(Reg::S(*d)), inst.read(Reg::S(*s)))
+                {
+                    s_mov_b32_defs.insert(
+                        dst_val,
+                        CopyDef {
+                            offset: inst.machine.offset,
+                            src_val,
+                        },
+                    );
+                }
+            }
+        }
+
+        for block in &program.blocks {
+            for inst in &block.insts {
+                if inst.name() != "s_mov_b32" || inst.machine.words.len() != 1 {
+                    continue;
+                }
+                let Fields::Sop {
+                    dst:
+                        Some(Operand::Scalar {
+                            code: M0_SGPR,
+                            dwords: 1,
+                        }),
+                    src,
+                    imm: None,
+                } = &inst.fields
+                else {
+                    continue;
+                };
+                let [Operand::Scalar { code, dwords: 1 }] = src.as_slice() else {
+                    continue;
+                };
+                if *code >= FIRST_SPECIAL_SGPR {
+                    continue;
+                }
+                let Some(src_val) = inst.read(Reg::S(*code)) else {
+                    continue;
+                };
+                if entry_sgprs.contains_key(&src_val) {
+                    if prim_mask_m0_inits_set.insert(inst.machine.offset) {
+                        prim_mask_m0_inits.push(inst.machine.offset);
+                    }
+                    continue;
+                }
+                // Indirect copy chain: trace up to MAX_PRIM_MASK_COPY_HOPS
+                // single-use 4-byte `s_mov_b32 s_tmp, s_prev` copies back to an
+                // entry SGPR. Any extra use (instruction or phi) fails closed.
+                let mut chain = vec![inst.machine.offset];
+                let mut cur_val = src_val;
+                let mut visited_vals = HashSet::new();
+                let mut reached_entry = false;
+                for _ in 0..MAX_PRIM_MASK_COPY_HOPS {
+                    if !visited_vals.insert(cur_val) {
+                        break;
+                    }
+                    if use_counts.get(&cur_val).copied().unwrap_or(0) != 1 {
+                        break;
+                    }
+                    let Some(def) = s_mov_b32_defs.get(&cur_val) else {
+                        break;
+                    };
+                    chain.push(def.offset);
+                    if entry_sgprs.contains_key(&def.src_val) {
+                        reached_entry = true;
+                        break;
+                    }
+                    cur_val = def.src_val;
+                }
+                if reached_entry {
+                    for off in chain {
+                        if prim_mask_m0_inits_set.insert(off) {
+                            prim_mask_m0_inits.push(off);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut phi_args: HashMap<Value, Vec<Value>> = HashMap::new();
     for block in &program.blocks {
         for phi in &block.phis {
@@ -3247,7 +3456,6 @@ fn collect_real_source_reads(
 
     let mut read_vgprs = BTreeSet::new();
     let mut read_sgprs = BTreeSet::new();
-    let mut prim_mask_m0_inits = Vec::new();
     let mut visited: HashSet<Value> = HashSet::new();
     let mut worklist: Vec<Value> = Vec::new();
     let mark_operand = |inst: &ir::Inst, op: Operand, wl: &mut Vec<Value>| match op {
@@ -3291,25 +3499,31 @@ fn collect_real_source_reads(
                     if name == "s_swappc_b64" && elided_swappcs.contains(&inst.machine.offset) {
                         continue;
                     }
-                    let is_prim_mask_m0_init = m0_only_for_vintrp
-                        && name == "s_mov_b32"
-                        && inst.machine.words.len() == 1
-                        && matches!(
-                            (dst, src.as_slice()),
-                            (
-                                Some(Operand::Scalar {
-                                    code: M0_SGPR,
-                                    dwords: 1
-                                }),
-                                [Operand::Scalar { code, dwords: 1 }]
-                            ) if *code < FIRST_SPECIAL_SGPR
-                        );
-                    if is_prim_mask_m0_init {
-                        prim_mask_m0_inits.push(inst.machine.offset);
+                    if name == "s_mov_b32" && prim_mask_m0_inits_set.contains(&inst.machine.offset)
+                    {
                         continue;
                     }
+                    // In Wave32, `*_b64` lane-mask ops targeting `vcc` or `exec`
+                    // only consume the low 32-bit half (lanes 0..31); skip the
+                    // dead upper half when the low half is defined locally.
+                    let is_wave32_mask_dst = !program.wave64
+                        && is_wave32_lane_mask_b64_op(name)
+                        && matches!(
+                            dst,
+                            Some(Operand::Scalar { code: d, dwords: 2 })
+                                if *d == 106 || *d == 126
+                        );
                     for &op in src {
-                        mark_operand(inst, op, &mut worklist);
+                        if is_wave32_mask_dst
+                            && let Operand::Scalar { code, dwords: 2 } = op
+                            && code < FIRST_SPECIAL_SGPR
+                            && let Some(lo_val) = inst.read(Reg::S(code))
+                            && !entry_sgprs.contains_key(&lo_val)
+                        {
+                            worklist.push(lo_val);
+                        } else {
+                            mark_operand(inst, op, &mut worklist);
+                        }
                     }
                     // Mirror `gfx10_spv::ir::effects()` RMW scalar ops that read `dst`.
                     if let Some(d) = *dst

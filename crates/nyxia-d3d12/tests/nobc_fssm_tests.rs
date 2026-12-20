@@ -4014,6 +4014,7 @@ fn format_fssm_vgpr_diag_sanitizes_isg_and_formats_t1_skip_and_sample() {
             component_type: 3,
             register: 0,
             mask: 0xF,
+            read_write_mask: 0xF,
         },
         DxbcSignatureElement {
             semantic_name: "TEX/COORD-bad\\name!".to_string(),
@@ -4022,6 +4023,7 @@ fn format_fssm_vgpr_diag_sanitizes_isg_and_formats_t1_skip_and_sample() {
             component_type: 3,
             register: 1,
             mask: 0x3,
+            read_write_mask: 0x1,
         },
         DxbcSignatureElement {
             semantic_name: "///---".to_string(),
@@ -4030,6 +4032,7 @@ fn format_fssm_vgpr_diag_sanitizes_isg_and_formats_t1_skip_and_sample() {
             component_type: 1,
             register: 2,
             mask: 0x1,
+            read_write_mask: 0x1,
         },
         DxbcSignatureElement {
             semantic_name: long_name.to_string(),
@@ -4038,6 +4041,7 @@ fn format_fssm_vgpr_diag_sanitizes_isg_and_formats_t1_skip_and_sample() {
             component_type: 3,
             register: 3,
             mask: 0x7,
+            read_write_mask: 0x3,
         },
     ];
 
@@ -4077,7 +4081,7 @@ fn format_fssm_vgpr_diag_sanitizes_isg_and_formats_t1_skip_and_sample() {
     assert_eq!(
         line,
         format!(
-            "[nyxia-d3d12] fssm_vgpr_diag stage=vertex reason=vertex_vgpr_unmapped read_vgprs=[v0,v2,v5] isg=[POSITION0:sv=0:r0:m0xf,TEXCOORDbadname2:sv=0:r1:m0x3,?0:sv=6:r2:m0x1,ABCDEFGHIJKLMNOPQRSTUVWXYZ_012341:sv=0:r3:m0x7] hdr={{sec=4,code_off=0x110,ud_off=0x{ud_off:x},ud_cnt=1}} t1_cnt=1 t1_skip=3 t1_sample=[0x00006100,0x00006101,0x00006102,0x00006103,0x00006104]"
+            "[nyxia-d3d12] fssm_vgpr_diag stage=vertex reason=vertex_vgpr_unmapped read_vgprs=[v0,v2,v5] isg=[POSITION0:sv=0:r0:m0xf:rw0xf,TEXCOORDbadname2:sv=0:r1:m0x3:rw0x1,?0:sv=6:r2:m0x1:rw0x1,ABCDEFGHIJKLMNOPQRSTUVWXYZ_012341:sv=0:r3:m0x7:rw0x3] hdr={{sec=4,code_off=0x110,ud_off=0x{ud_off:x},ud_cnt=1}} t1_cnt=1 t1_skip=3 t1_sample=[0x00006100,0x00006101,0x00006102,0x00006103,0x00006104]"
         )
     );
 
@@ -4090,6 +4094,7 @@ fn format_fssm_vgpr_diag_sanitizes_isg_and_formats_t1_skip_and_sample() {
             component_type: 3,
             register: i,
             mask: 0xF,
+            read_write_mask: 0xF,
         })
         .collect();
     let capped_line = format_fssm_vgpr_diag(
@@ -4101,7 +4106,7 @@ fn format_fssm_vgpr_diag_sanitizes_isg_and_formats_t1_skip_and_sample() {
         &raw,
     );
     assert_diag_privacy_invariants(&capped_line, "[nyxia-d3d12] fssm_vgpr_diag ");
-    assert!(capped_line.contains("ATTR15:sv=0:r15:m0xf,+3] "));
+    assert!(capped_line.contains("ATTR15:sv=0:r15:m0xf:rw0xf,+3] "));
     assert!(!capped_line.contains("ATTR16:"));
 }
 
@@ -4165,7 +4170,7 @@ fn fssm_vgpr_diag_trace_enabled_dedups_and_caps_and_disabled_emits_nothing() {
     }
     assert!(
         vgpr_lines[0].contains(
-            "stage=vertex reason=vertex_vgpr_unmapped read_vgprs=[v1] isg=[POSITION0:sv=0:r0:m0xf] "
+            "stage=vertex reason=vertex_vgpr_unmapped read_vgprs=[v1] isg=[POSITION0:sv=0:r0:m0xf:rw0xf] "
         ),
         "unexpected first vgpr diag line:\n{}",
         vgpr_lines[0]
@@ -4180,7 +4185,7 @@ fn fssm_vgpr_diag_trace_enabled_dedups_and_caps_and_disabled_emits_nothing() {
     );
     assert!(
         vgpr_lines.iter().any(|l| l.contains(
-            "stage=fragment reason=fragment_vgpr_unmapped read_vgprs=[v2] isg=[TEXCOORD0:sv=0:r0:m0x3] "
+            "stage=fragment reason=fragment_vgpr_unmapped read_vgprs=[v2] isg=[TEXCOORD0:sv=0:r0:m0x3:rw0x3] "
         )),
         "missing fragment vgpr diag line:\n{}",
         vgpr_lines.join("\n")
@@ -5141,4 +5146,449 @@ fn fragment_m0_other_and_sop_dst_diag_reports_m0_owner_and_target() {
         line.ends_with(" m0_other=v_movrels_b32"),
         "missing m0_other=v_movrels_b32 in diag line:\n{line}"
     );
+}
+
+// --- Issue #338: Fragment SV_Position, indirect PRIM_MASK copies, Wave32 lane-mask b64 ---
+
+fn build_sig1_chunk_rw(elements: &[(&str, u32, u32, u32, u32, u8, u8)]) -> Vec<u8> {
+    let stride = 32usize;
+    let mut payload = vec![0u8; 8 + elements.len() * stride];
+    payload[0..4].copy_from_slice(&(elements.len() as u32).to_le_bytes());
+    payload[4..8].copy_from_slice(&8u32.to_le_bytes());
+    for (i, &(name, sem_idx, sys_val, comp_ty, reg, mask, rw_mask)) in elements.iter().enumerate() {
+        let name_off = payload.len() as u32;
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+        let base = 8 + i * stride;
+        payload[base + 4..base + 8].copy_from_slice(&name_off.to_le_bytes());
+        payload[base + 8..base + 12].copy_from_slice(&sem_idx.to_le_bytes());
+        payload[base + 12..base + 16].copy_from_slice(&sys_val.to_le_bytes());
+        payload[base + 16..base + 20].copy_from_slice(&comp_ty.to_le_bytes());
+        payload[base + 20..base + 24].copy_from_slice(&reg.to_le_bytes());
+        payload[base + 24] = mask & 0xF;
+        payload[base + 25] = rw_mask & 0xF;
+    }
+    payload
+}
+
+fn has_builtin_decoration(words: &[u32], builtin: u32) -> bool {
+    const OP_DECORATE: u16 = 71;
+    const DEC_BUILTIN: u32 = 11;
+    let mut i = 5usize;
+    while i < words.len() {
+        let op = (words[i] & 0xFFFF) as u16;
+        let count = (words[i] >> 16) as usize;
+        if count == 0 || i + count > words.len() {
+            break;
+        }
+        if op == OP_DECORATE && count >= 4 && words[i + 2] == DEC_BUILTIN && words[i + 3] == builtin
+        {
+            return true;
+        }
+        i += count;
+    }
+    false
+}
+
+fn frag_coord_extract_indices(words: &[u32]) -> Vec<u32> {
+    const OP_LOAD: u16 = 61;
+    const OP_DECORATE: u16 = 71;
+    const OP_COMPOSITE_EXTRACT: u16 = 81;
+    const DEC_BUILTIN: u32 = 11;
+    const BUILTIN_FRAG_COORD: u32 = 15;
+    let mut frag_vars = std::collections::HashSet::new();
+    let mut frag_loads = std::collections::HashSet::new();
+    let mut indices = Vec::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let op = (words[i] & 0xFFFF) as u16;
+        let count = (words[i] >> 16) as usize;
+        if count == 0 || i + count > words.len() {
+            break;
+        }
+        if op == OP_DECORATE
+            && count >= 4
+            && words[i + 2] == DEC_BUILTIN
+            && words[i + 3] == BUILTIN_FRAG_COORD
+        {
+            frag_vars.insert(words[i + 1]);
+        } else if op == OP_LOAD && count >= 4 && frag_vars.contains(&words[i + 3]) {
+            frag_loads.insert(words[i + 2]);
+        } else if op == OP_COMPOSITE_EXTRACT && count >= 5 && frag_loads.contains(&words[i + 3]) {
+            indices.push(words[i + 4]);
+        }
+        i += count;
+    }
+    indices
+}
+
+fn compile_ps_with_isg(isg: &[u8], isa: &[u32]) -> Result<Vec<u32>, ShaderBridgeError> {
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let dxil = build_dxil_with_fssm(0, isa, &[]);
+    let dxbc = build_dxbc_container(&[(b"ISG1", isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+    let c = parse_dxbc_container(&dxbc).expect("parse PS DXBC");
+    compile_nobc_fssm_to_spirv(&c, &dxil, ShaderStage::Fragment, None)
+}
+
+#[test]
+fn dxbc_signature_parses_read_write_mask_distinct_from_mask() {
+    let isg1 = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x4)]);
+    // Also construct a v0 ISGN chunk (24-byte stride).
+    let mut isgn = vec![0u8; 8 + 24];
+    isgn[0..4].copy_from_slice(&1u32.to_le_bytes());
+    isgn[4..8].copy_from_slice(&8u32.to_le_bytes());
+    let name_off = isgn.len() as u32;
+    isgn.extend_from_slice(b"SV_Position\0");
+    isgn[8..12].copy_from_slice(&name_off.to_le_bytes());
+    isgn[16..20].copy_from_slice(&1u32.to_le_bytes()); // system_value_type
+    isgn[20..24].copy_from_slice(&3u32.to_le_bytes()); // component_type
+    isgn[28] = 0xF; // mask
+    isgn[29] = 0x3; // read_write_mask
+
+    let dxbc1 = build_dxbc_container(&[(b"ISG1", &isg1)]);
+    let c1 = parse_dxbc_container(&dxbc1).expect("parse ISG1");
+    assert_eq!(c1.inputs.len(), 1);
+    assert_eq!(c1.inputs[0].mask, 0xF);
+    assert_eq!(c1.inputs[0].read_write_mask, 0x4);
+
+    let dxbc0 = build_dxbc_container(&[(b"ISGN", &isgn)]);
+    let c0 = parse_dxbc_container(&dxbc0).expect("parse ISGN");
+    assert_eq!(c0.inputs.len(), 1);
+    assert_eq!(c0.inputs[0].mask, 0xF);
+    assert_eq!(c0.inputs[0].read_write_mask, 0x3);
+}
+
+#[test]
+fn fragment_sv_position_with_and_without_barycentrics_compiles_with_fragcoord() {
+    const BUILTIN_FRAG_COORD: u32 = 15;
+
+    // 1. Barycentrics (v0, v1) + SV_Position.xy (v2, v3) via rw_mask=0x3 and mask=0xF.
+    for rw in [0x3u8, 0xFu8] {
+        let isg = build_sig1_chunk_rw(&[
+            ("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3),
+            ("SV_Position", 0, 1, 3, 1, 0xF, rw),
+        ]);
+        let mut isa = vec![
+            vintrp(0, 4, 0, 0, 0), // v4 = attr0.x using v0 (i)
+            vintrp(1, 4, 0, 0, 1), // v4 = attr0.x using v1 (j)
+            vop1(1, 5, 0x100 + 2), // v5 = v2 (FragCoord.x)
+            vop1(1, 6, 0x100 + 3), // v6 = v3 (FragCoord.y)
+        ];
+        isa.extend_from_slice(&exp_inst(0, 0x7, 4, 5, 6, 0, false, true, false));
+        isa.push(S_ENDPGM);
+        let spv = compile_ps_with_isg(&isg, &isa).expect("compile PS with bary + SV_Position.xy");
+        assert_eq!(spv[0], SPIRV_MAGIC);
+        assert!(
+            has_builtin_decoration(&spv, BUILTIN_FRAG_COORD),
+            "missing FragCoord builtin for rw=0x{rw:x}"
+        );
+        assert_eq!(
+            validate_with_spirv_val(&spv),
+            None,
+            "bary + SV_Position.xy (rw=0x{rw:x}) spirv-val"
+        );
+    }
+
+    // 2. Barycentrics (v0, v1) + SV_Position.xyz (v2, v3, v4) via rw_mask=0x7.
+    let isg_xyz = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x7)]);
+    let mut isa_xyz = vec![
+        vintrp(0, 5, 0, 0, 0),
+        vintrp(1, 5, 0, 0, 1),
+        vop1(1, 6, 0x100 + 2),
+        vop1(1, 7, 0x100 + 3),
+        vop1(1, 8, 0x100 + 4),
+    ];
+    isa_xyz.extend_from_slice(&exp_inst(0, 0xF, 5, 6, 7, 8, false, true, false));
+    isa_xyz.push(S_ENDPGM);
+    let spv_xyz = compile_ps_with_isg(&isg_xyz, &isa_xyz).expect("compile SV_Position.xyz");
+    assert!(has_builtin_decoration(&spv_xyz, BUILTIN_FRAG_COORD));
+    let xyz_idx = frag_coord_extract_indices(&spv_xyz);
+    assert!(xyz_idx.contains(&0), "expected FragCoord.x: {xyz_idx:?}");
+    assert!(xyz_idx.contains(&1), "expected FragCoord.y: {xyz_idx:?}");
+    assert!(xyz_idx.contains(&2), "expected FragCoord.z: {xyz_idx:?}");
+    assert_eq!(
+        validate_with_spirv_val(&spv_xyz),
+        None,
+        "SV_Position.xyz spirv-val"
+    );
+
+    // 3. SV_Position.z only (rw_mask=0x4, mask=0xF) maps v2 -> Position(2), not Position(0).
+    let isg_z = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x4)]);
+    let mut isa_z = vec![
+        vintrp(0, 4, 0, 0, 0),
+        vintrp(1, 4, 0, 0, 1),
+        vop1(1, 5, 0x100 + 2),
+    ];
+    isa_z.extend_from_slice(&exp_inst(0, 0x3, 4, 5, 0, 0, false, true, false));
+    isa_z.push(S_ENDPGM);
+    let spv_z = compile_ps_with_isg(&isg_z, &isa_z).expect("compile SV_Position.z only");
+    assert!(has_builtin_decoration(&spv_z, BUILTIN_FRAG_COORD));
+    let z_idx = frag_coord_extract_indices(&spv_z);
+    assert!(
+        z_idx.contains(&2),
+        "expected FragCoord.z extract (index 2): {z_idx:?}"
+    );
+    assert!(
+        !z_idx.contains(&0),
+        "must not map SV_Position.z to FragCoord.x (index 0): {z_idx:?}"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&spv_z),
+        None,
+        "SV_Position.z spirv-val"
+    );
+
+    // 4. No barycentrics: SV_Position.xy occupies v0, v1.
+    let isg_no_bary = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x3)]);
+    let mut isa_no_bary = vec![vop1(1, 4, 0x100), vop1(1, 5, 0x100 + 1)];
+    isa_no_bary.extend_from_slice(&exp_inst(0, 0x3, 4, 5, 0, 0, false, true, false));
+    isa_no_bary.push(S_ENDPGM);
+    let spv_nb =
+        compile_ps_with_isg(&isg_no_bary, &isa_no_bary).expect("compile no-bary SV_Position.xy");
+    assert!(has_builtin_decoration(&spv_nb, BUILTIN_FRAG_COORD));
+    assert_eq!(
+        validate_with_spirv_val(&spv_nb),
+        None,
+        "no-bary SV_Position.xy spirv-val"
+    );
+}
+
+#[test]
+fn fragment_sv_position_fails_closed_for_missing_unsupported_or_unmapped() {
+    // 1. Reading v2, v3 without SV_Position in ISG1.
+    let isg_none = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let mut isa_v2_v3 = vec![
+        vintrp(0, 4, 0, 0, 0),
+        vintrp(1, 4, 0, 0, 1),
+        vop1(1, 5, 0x100 + 2),
+        vop1(1, 6, 0x100 + 3),
+    ];
+    isa_v2_v3.extend_from_slice(&exp_inst(0, 0x7, 4, 5, 6, 0, false, true, false));
+    isa_v2_v3.push(S_ENDPGM);
+    assert!(matches!(
+        compile_ps_with_isg(&isg_none, &isa_v2_v3),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM fragment VGPR input mapping unavailable"
+        ))
+    ));
+
+    // 2. Unsupported SV_IsFrontFace / SV_SampleIndex in ISG1.
+    for (name, sv) in [("SV_IsFrontFace", 9u32), ("SV_SampleIndex", 10u32)] {
+        let isg_sv = build_sig1_chunk_rw(&[(name, 0, sv, 1, 0, 0x1, 0x1)]);
+        let mut isa_sv = vec![vop1(1, 4, 0x100 + 2)];
+        isa_sv.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+        isa_sv.push(S_ENDPGM);
+        assert!(
+            matches!(
+                compile_ps_with_isg(&isg_sv, &isa_sv),
+                Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM fragment system value input unsupported"
+                ))
+            ),
+            "expected fail-closed for {name}"
+        );
+    }
+
+    // 3. Reading v4 when SV_Position only enables .xy (rw_mask=0x3).
+    let isg_xy = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x3)]);
+    let mut isa_v4 = vec![
+        vintrp(0, 5, 0, 0, 0),
+        vintrp(1, 5, 0, 0, 1),
+        vop1(1, 6, 0x100 + 4),
+    ];
+    isa_v4.extend_from_slice(&exp_inst(0, 0x3, 5, 6, 0, 0, false, true, false));
+    isa_v4.push(S_ENDPGM);
+    assert!(matches!(
+        compile_ps_with_isg(&isg_xy, &isa_v4),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM fragment VGPR input mapping unavailable"
+        ))
+    ));
+
+    // 4. Duplicate SV_Position entries fail closed.
+    let isg_dup = build_sig1_chunk_rw(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF, 0x3),
+        ("SV_Position", 1, 1, 3, 1, 0xF, 0x3),
+    ]);
+    assert!(matches!(
+        compile_ps_with_isg(&isg_dup, &isa_v2_v3),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM fragment duplicate SV_Position input"
+        ))
+    ));
+}
+
+#[test]
+fn fragment_indirect_prim_mask_copy_compiles_and_reused_copy_fails_closed() {
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+
+    // 1-hop: s_mov_b32 s2, s11 ; s_mov_b32 m0, s2 ; v_interp_p1/p2
+    let mut isa_1hop = vec![
+        s_mov_b32(2, 11),
+        s_mov_b32(124, 2),
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+    ];
+    isa_1hop.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    isa_1hop.push(S_ENDPGM);
+    let spv_1hop = compile_ps_with_isg(&ps_isg, &isa_1hop).expect("compile 1-hop PRIM_MASK copy");
+    assert_eq!(spv_1hop[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_1hop),
+        None,
+        "1-hop PRIM_MASK copy spirv-val"
+    );
+
+    // 2-hop: s_mov_b32 s2, s11 ; s_mov_b32 s3, s2 ; s_mov_b32 m0, s3 ; v_interp_p1/p2
+    let mut isa_2hop = vec![
+        s_mov_b32(2, 11),
+        s_mov_b32(3, 2),
+        s_mov_b32(124, 3),
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+    ];
+    isa_2hop.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    isa_2hop.push(S_ENDPGM);
+    let spv_2hop = compile_ps_with_isg(&ps_isg, &isa_2hop).expect("compile 2-hop PRIM_MASK copy");
+    assert_eq!(spv_2hop[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_2hop),
+        None,
+        "2-hop PRIM_MASK copy spirv-val"
+    );
+
+    // Negative: s_mov_b32 s2, s11 where s2 is ALSO read by s_add_u32 s4, s2, 1.
+    let mut isa_reused = vec![
+        s_mov_b32(2, 11),
+        sop2(0, 4, 2, 0x81), // s_add_u32 s4, s2, 1
+        s_mov_b32(124, 2),
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+        vop1(1, 3, 4),
+    ];
+    isa_reused.extend_from_slice(&exp_inst(0, 0x3, 2, 3, 0, 0, false, true, false));
+    isa_reused.push(S_ENDPGM);
+    let t1_records = [[0, 0, 1, 0, 0]]; // covers s0 only, leaving s11 uncovered
+    let dxil_reused = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_table1(&isa_reused, 3, &t1_records, None, None, None),
+    );
+    let dxbc_reused = build_dxbc_container(&[
+        (b"ISG1", &ps_isg),
+        (b"OSG1", &ps_osg),
+        (b"DXIL", &dxil_reused),
+    ]);
+    let c_reused = parse_dxbc_container(&dxbc_reused).unwrap();
+    let err = compile_nobc_fssm_to_spirv(&c_reused, &dxil_reused, ShaderStage::Fragment, None)
+        .expect_err("reused indirect PRIM_MASK temp must fail closed");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported(
+                "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read"
+            )
+        ),
+        "unexpected error for reused indirect copy: {err:?}"
+    );
+
+    // Negative: s2 copied once from s11 but loaded into m0 twice (use_counts[s2] == 2).
+    let mut isa_dup_m0 = vec![
+        s_mov_b32(2, 11),
+        s_mov_b32(124, 2),
+        s_mov_b32(124, 2),
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+    ];
+    isa_dup_m0.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    isa_dup_m0.push(S_ENDPGM);
+    let dxil_dup = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_table1(&isa_dup_m0, 3, &t1_records, None, None, None),
+    );
+    let dxbc_dup =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil_dup)]);
+    let c_dup = parse_dxbc_container(&dxbc_dup).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_dup, &dxil_dup, ShaderStage::Fragment, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read"
+        ))
+    ));
+}
+
+#[test]
+fn wave32_lane_mask_b64_ignores_dead_high_half_and_fails_closed_otherwise() {
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let v_cndmask = |vdst: u32, src0: u32, vsrc1: u32| -> u32 {
+        0x0200_0000 | (vdst << 17) | (vsrc1 << 9) | src0
+    };
+
+    // Positive: s0 written locally as a Wave32 lane mask, s1 never written,
+    // s_and_b64 vcc, s[0:1], exec.
+    let mut isa_ok = vec![
+        0xBE80_3C7E, // s_and_saveexec_b32 s0, exec_lo (local Bool write; s1 unwritten)
+        sop2(0x0F, 106, 0, 126), // s_and_b64 vcc, s[0:1], exec
+        vop1(1, 2, 0x80), // v_mov_b32 v2, 0.0
+        vop1(1, 3, 0xF2), // v_mov_b32 v3, 1.0
+        v_cndmask(4, 0x100 + 2, 3), // v_cndmask_b32 v4, v2, v3, vcc
+    ];
+    isa_ok.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    isa_ok.push(S_ENDPGM);
+    let spv_ok = compile_ps_with_isg(&ps_isg, &isa_ok)
+        .expect("compile Wave32 s_and_b64 vcc, s[0:1], exec with local s0");
+    assert_eq!(spv_ok[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_ok),
+        None,
+        "Wave32 s_and_b64 vcc spirv-val"
+    );
+
+    // Negative 1: non-vcc/exec destination s_and_b64 s[4:5], s[0:1], s[2:3].
+    let mut isa_non_mask_dst = vec![
+        s_mov_b32(0, 0xC1),
+        s_mov_b32(2, 0xC1),
+        sop2(0x0F, 4, 0, 2), // s_and_b64 s[4:5], s[0:1], s[2:3]
+        vop1(1, 2, 4),
+    ];
+    isa_non_mask_dst.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    isa_non_mask_dst.push(S_ENDPGM);
+    let t1_records = [[0, 0, 1, 0, 8]]; // covers s8 only
+    let dxil_nm = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_table1(&isa_non_mask_dst, 3, &t1_records, None, None, None),
+    );
+    let dxbc_nm =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil_nm)]);
+    let c_nm = parse_dxbc_container(&dxbc_nm).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_nm, &dxil_nm, ShaderStage::Fragment, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read"
+        ))
+    ));
+
+    // Negative 2: s_and_b64 vcc, s[0:1], exec where s0 IS an uncovered entry SGPR.
+    let mut isa_entry_s0 = vec![
+        sop2(0x0F, 106, 0, 126),
+        vop1(1, 2, 0x80),
+        vop1(1, 3, 0xF2),
+        v_cndmask(4, 0x100 + 2, 3),
+    ];
+    isa_entry_s0.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    isa_entry_s0.push(S_ENDPGM);
+    let dxil_es0 = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_table1(&isa_entry_s0, 3, &t1_records, None, None, None),
+    );
+    let dxbc_es0 =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil_es0)]);
+    let c_es0 = parse_dxbc_container(&dxbc_es0).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_es0, &dxil_es0, ShaderStage::Fragment, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read"
+        ))
+    ));
 }
