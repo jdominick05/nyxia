@@ -505,12 +505,37 @@ pub(crate) struct GuestVaSync {
     addr: usize,
     size: usize,
     query: VirtualAllocationQueryCallback,
+    last_flushed: Mutex<Option<Vec<u8>>>,
 }
 
 impl GuestVaSync {
     /// Create a new guest-VA sync source covering `[addr .. addr + size)`.
     pub(crate) fn new(addr: usize, size: usize, query: VirtualAllocationQueryCallback) -> Self {
-        Self { addr, size, query }
+        Self {
+            addr,
+            size,
+            query,
+            last_flushed: Mutex::new(None),
+        }
+    }
+
+    /// Create a new guest-VA sync source pre-seeded with the exact bytes already uploaded to the
+    /// host buffer at creation time.
+    ///
+    /// Falls back to an unseeded snapshot (`None`) when `initial.len() != size`.
+    pub(crate) fn with_initial(
+        addr: usize,
+        size: usize,
+        query: VirtualAllocationQueryCallback,
+        initial: Vec<u8>,
+    ) -> Self {
+        let last_flushed = (initial.len() == size).then_some(initial);
+        Self {
+            addr,
+            size,
+            query,
+            last_flushed: Mutex::new(last_flushed),
+        }
     }
 }
 
@@ -568,18 +593,26 @@ impl ResourceInner {
                 .is_some_and(|allocation| allocation.imported)
     }
 
-    fn flush_span(&self, buf_id: BufferId, data: &[u8], span: Range<usize>) -> GpuResult<u64> {
-        let len = span.end.saturating_sub(span.start);
+    fn flush_slice(&self, buf_id: BufferId, dst_offset: usize, data: &[u8]) -> GpuResult<u64> {
+        let len = data.len();
         if len == 0 {
             return Ok(0);
         }
         let mut mapped = self
             .host
-            .map_buffer(buf_id, span.start as u64, len as u64)?;
-        let write_res = mapped.write(0, &data[span]);
+            .map_buffer(buf_id, dst_offset as u64, len as u64)?;
+        let write_res = mapped.write(0, data);
         self.host.unmap_buffer(mapped);
         write_res?;
         Ok(len as u64)
+    }
+
+    fn flush_span(&self, buf_id: BufferId, data: &[u8], span: Range<usize>) -> GpuResult<u64> {
+        let len = span.end.saturating_sub(span.start);
+        if len == 0 {
+            return Ok(0);
+        }
+        self.flush_slice(buf_id, span.start, &data[span])
     }
 
     /// Flush shadow buffer or guest-VA UMA contents to the host Upload buffer if active.
@@ -602,28 +635,70 @@ impl ResourceInner {
         if let Some(sync) = self.guest_va_sync.as_ref() {
             // Console UMA writes directly to `resource_location` without `Map()`.
             // Re-verify before every copy so an unmapped/freed range is skipped cleanly.
-            if sync.size > 0
-                && is_committed_readable_guest_range(
+            if sync.size == 0
+                || !is_committed_readable_guest_range(
                     &sync.query,
                     sync.addr as u64,
                     sync.size as u64,
                 )
             {
-                let mut mapped = self.host.map_buffer(buf_id, 0, sync.size as u64)?;
-                // SAFETY: `is_committed_readable_guest_range` verified that
-                // `[sync.addr .. sync.addr + sync.size)` is committed and CPU-readable.
-                let src = unsafe { std::slice::from_raw_parts(sync.addr as *const u8, sync.size) };
-                let write_res = mapped.write(0, src);
-                self.host.unmap_buffer(mapped);
-                write_res?;
+                return Ok(UploadFlushOutcome::default());
+            }
+            let force_full = self.force_full_flush.load(Ordering::Relaxed);
+            // SAFETY: `is_committed_readable_guest_range` verified that
+            // `[sync.addr .. sync.addr + sync.size)` is committed and CPU-readable.
+            let src = unsafe { std::slice::from_raw_parts(sync.addr as *const u8, sync.size) };
+            let mut guard = sync.last_flushed.lock().unwrap_or_else(|p| p.into_inner());
+            if !force_full
+                && let Some(prev) = guard.as_mut()
+                && prev.len() == sync.size
+            {
+                const CHUNK: usize = 4096;
+                let mut spans: Vec<Range<usize>> = Vec::new();
+                let mut offset = 0usize;
+                while offset < sync.size {
+                    let end = offset.saturating_add(CHUNK).min(sync.size);
+                    if src[offset..end] != prev[offset..end] {
+                        if let Some(last) = spans.last_mut()
+                            && last.end == offset
+                        {
+                            last.end = end;
+                        } else {
+                            spans.push(offset..end);
+                        }
+                    }
+                    offset = end;
+                }
+                if spans.is_empty() {
+                    return Ok(UploadFlushOutcome::skipped_clean());
+                }
+                let mut total_written = 0u64;
+                let mut staging = Vec::new();
+                for span in spans {
+                    staging.clear();
+                    staging.extend_from_slice(&src[span.clone()]);
+                    let bytes = self.flush_slice(buf_id, span.start, &staging)?;
+                    // Update snapshot from the exact bytes written to the host (TOCTOU-safe
+                    // against concurrent guest CPU writes and never hides failed flushes).
+                    prev[span].copy_from_slice(&staging);
+                    total_written = total_written.saturating_add(bytes);
+                }
                 return Ok(UploadFlushOutcome {
                     buffers: 1,
                     shadow_bytes: 0,
-                    guest_va_sync_bytes: sync.size as u64,
+                    guest_va_sync_bytes: total_written,
                     skipped_clean: 0,
                 });
             }
-            return Ok(UploadFlushOutcome::default());
+            let staging = src.to_vec();
+            let bytes = self.flush_slice(buf_id, 0, &staging)?;
+            *guard = Some(staging);
+            return Ok(UploadFlushOutcome {
+                buffers: 1,
+                shadow_bytes: 0,
+                guest_va_sync_bytes: bytes,
+                skipped_clean: 0,
+            });
         }
         let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
         let Some(shadow) = guard.as_mut() else {
@@ -2565,5 +2640,357 @@ mod tests {
             read_host_bytes(&host, buf_id, 2 * 4096, 4096),
             vec![0x99; 4096]
         );
+    }
+
+    fn make_guest_va_sync_query(
+        base: usize,
+        size: usize,
+        readable: Arc<AtomicBool>,
+    ) -> VirtualAllocationQueryCallback {
+        Arc::new(move |addr: usize| {
+            if !readable.load(Ordering::Acquire) {
+                return None;
+            }
+            let end = base.checked_add(size)?;
+            if addr < base || addr >= end {
+                return None;
+            }
+            Some(crate::exports::GuestVirtualAllocation {
+                allocation_base: base,
+                allocation_size: size,
+                region_base: base,
+                region_size: size,
+                committed: true,
+                protection: 0x04, // PAGE_READWRITE
+            })
+        })
+    }
+
+    fn make_guest_va_sync_buffer(
+        host: Arc<dyn HostGpu>,
+        tracker: &UploadTracker,
+        gpu_addr: u64,
+        size: usize,
+        sync: GuestVaSync,
+    ) -> (ComPtr<ID3D12Resource>, BufferId) {
+        let buf_desc = BufferDesc::new(
+            size as u64,
+            BufferUsage {
+                constant: true,
+                ..BufferUsage::default()
+            },
+        )
+        .in_memory(MemoryClass::Upload)
+        .starting_in(GpuResourceState::Common);
+        let buf_id = host.create_buffer(&buf_desc).unwrap();
+        let rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width: size as u64,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: 0,
+        };
+        let res = new_resource_with_guest_va_sync(
+            host,
+            ResourceHandle::Buffer(buf_id),
+            rd,
+            D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Upload,
+            gpu_addr,
+            tracker,
+            sync,
+        );
+        (res, buf_id)
+    }
+
+    #[test]
+    fn guest_va_sync_seeded_clean_buffer_skips_map_buffer() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let mut guest_mem = vec![0xA5u8; 64 * 1024];
+        let readable = Arc::new(AtomicBool::new(true));
+        let query =
+            make_guest_va_sync_query(guest_mem.as_ptr() as usize, guest_mem.len(), readable);
+        let sync = GuestVaSync::with_initial(
+            guest_mem.as_ptr() as usize,
+            guest_mem.len(),
+            query,
+            guest_mem.clone(),
+        );
+        let (res, _buf_id) = make_guest_va_sync_buffer(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            &tracker,
+            guest_mem.as_ptr() as u64,
+            guest_mem.len(),
+            sync,
+        );
+
+        let outcome = res.state.inner.flush_upload_detailed().unwrap();
+        assert_eq!(
+            outcome,
+            UploadFlushOutcome {
+                buffers: 0,
+                shadow_bytes: 0,
+                guest_va_sync_bytes: 0,
+                skipped_clean: 1,
+            }
+        );
+        assert!(state.lock().unwrap().map_calls.is_empty());
+
+        // Touch `guest_mem` so the allocation definitely stays live until here.
+        assert_eq!(guest_mem[0], 0xA5);
+        guest_mem[0] = 0xA5;
+    }
+
+    #[test]
+    fn guest_va_sync_single_dirty_chunk_flushes_only_4k_then_skips_clean() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let size = 64 * 1024usize;
+        let mut guest_mem = vec![0x11u8; size];
+        let readable = Arc::new(AtomicBool::new(true));
+        let query = make_guest_va_sync_query(guest_mem.as_ptr() as usize, size, readable);
+        let sync =
+            GuestVaSync::with_initial(guest_mem.as_ptr() as usize, size, query, guest_mem.clone());
+        let (res, buf_id) = make_guest_va_sync_buffer(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            &tracker,
+            guest_mem.as_ptr() as u64,
+            size,
+            sync,
+        );
+
+        // Mutate a single byte inside chunk 5 ([20480..24576]).
+        guest_mem[5 * 4096 + 137] = 0xFE;
+
+        let outcome = res.state.inner.flush_upload_detailed().unwrap();
+        assert_eq!(
+            outcome,
+            UploadFlushOutcome {
+                buffers: 1,
+                shadow_bytes: 0,
+                guest_va_sync_bytes: 4096,
+                skipped_clean: 0,
+            }
+        );
+        assert_eq!(
+            state.lock().unwrap().map_calls,
+            vec![(buf_id, 5 * 4096, 4096)]
+        );
+        let mut expected = vec![0x11u8; 4096];
+        expected[137] = 0xFE;
+        assert_eq!(read_host_bytes(&host, buf_id, 5 * 4096, 4096), expected);
+
+        // Next flush without mutations skips cleanly without mapping host memory.
+        state.lock().unwrap().map_calls.clear();
+        let second = res.state.inner.flush_upload_detailed().unwrap();
+        assert_eq!(
+            second,
+            UploadFlushOutcome {
+                buffers: 0,
+                shadow_bytes: 0,
+                guest_va_sync_bytes: 0,
+                skipped_clean: 1,
+            }
+        );
+        assert!(state.lock().unwrap().map_calls.is_empty());
+    }
+
+    #[test]
+    fn guest_va_sync_multiple_non_contiguous_dirty_chunks_and_coalescing() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let size = 64 * 1024usize;
+        let mut guest_mem = vec![0x22u8; size];
+        let readable = Arc::new(AtomicBool::new(true));
+        let query = make_guest_va_sync_query(guest_mem.as_ptr() as usize, size, readable);
+        let sync =
+            GuestVaSync::with_initial(guest_mem.as_ptr() as usize, size, query, guest_mem.clone());
+        let (res, buf_id) = make_guest_va_sync_buffer(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            &tracker,
+            guest_mem.as_ptr() as u64,
+            size,
+            sync,
+        );
+
+        // Seed host middle bytes with a sentinel so we can verify untouched regions are never mapped.
+        {
+            let mut mapped = host.inner.map_buffer(buf_id, 0, size as u64).unwrap();
+            mapped.write(0, &vec![0x77u8; size]).unwrap();
+            host.inner.unmap_buffer(mapped);
+        }
+
+        // Mutate chunk 1 and chunk 10 (non-contiguous).
+        guest_mem[4096 + 4] = 0xAA;
+        guest_mem[10 * 4096 + 4095] = 0xBB;
+
+        let outcome = res.state.inner.flush_upload_detailed().unwrap();
+        assert_eq!(
+            outcome,
+            UploadFlushOutcome {
+                buffers: 1,
+                shadow_bytes: 0,
+                guest_va_sync_bytes: 8192,
+                skipped_clean: 0,
+            }
+        );
+        assert_eq!(
+            state.lock().unwrap().map_calls,
+            vec![(buf_id, 4096, 4096), (buf_id, 10 * 4096, 4096)]
+        );
+        assert_eq!(read_host_bytes(&host, buf_id, 4096 + 4, 1), vec![0xAA]);
+        assert_eq!(
+            read_host_bytes(&host, buf_id, 10 * 4096 + 4095, 1),
+            vec![0xBB]
+        );
+        // Untouched middle chunk stays at the sentinel value.
+        assert_eq!(read_host_bytes(&host, buf_id, 5 * 4096, 16), vec![0x77; 16]);
+
+        // Mutate two contiguous chunks (2 and 3) -> single coalesced 8 KiB map call.
+        state.lock().unwrap().map_calls.clear();
+        guest_mem[2 * 4096] = 0xCC;
+        guest_mem[3 * 4096 + 10] = 0xDD;
+        let coalesced = res.state.inner.flush_upload_detailed().unwrap();
+        assert_eq!(coalesced.guest_va_sync_bytes, 8192);
+        assert_eq!(
+            state.lock().unwrap().map_calls,
+            vec![(buf_id, 2 * 4096, 8192)]
+        );
+        assert_eq!(read_host_bytes(&host, buf_id, 2 * 4096, 1), vec![0xCC]);
+        assert_eq!(read_host_bytes(&host, buf_id, 3 * 4096 + 10, 1), vec![0xDD]);
+    }
+
+    #[test]
+    fn guest_va_sync_failed_write_retains_dirty_state_for_retry() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let size = 16 * 1024usize;
+        let mut guest_mem = vec![0x33u8; size];
+        let readable = Arc::new(AtomicBool::new(true));
+        let query = make_guest_va_sync_query(guest_mem.as_ptr() as usize, size, readable);
+        let sync =
+            GuestVaSync::with_initial(guest_mem.as_ptr() as usize, size, query, guest_mem.clone());
+        let (res, buf_id) = make_guest_va_sync_buffer(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            &tracker,
+            guest_mem.as_ptr() as u64,
+            size,
+            sync,
+        );
+
+        guest_mem[4096..4096 + 8].fill(0xEE);
+        state.lock().unwrap().fail_buffers.insert(buf_id);
+        let err = res.state.inner.flush_upload_detailed().unwrap_err();
+        assert!(matches!(err, GpuError::DeviceLost));
+
+        // Clear failure and retry: dirty chunk must still be detected and written.
+        state.lock().unwrap().fail_buffers.clear();
+        state.lock().unwrap().map_calls.clear();
+        let outcome = res.state.inner.flush_upload_detailed().unwrap();
+        assert_eq!(outcome.buffers, 1);
+        assert_eq!(outcome.guest_va_sync_bytes, 4096);
+        assert_eq!(outcome.skipped_clean, 0);
+        assert_eq!(state.lock().unwrap().map_calls, vec![(buf_id, 4096, 4096)]);
+        assert_eq!(read_host_bytes(&host, buf_id, 4096, 8), vec![0xEE; 8]);
+    }
+
+    #[test]
+    fn guest_va_sync_force_full_flush_and_lazy_init() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let size = 16 * 1024usize;
+        let guest_mem = vec![0x44u8; size];
+        let readable = Arc::new(AtomicBool::new(true));
+        let query = make_guest_va_sync_query(guest_mem.as_ptr() as usize, size, readable);
+        // Mismatched initial snapshot falls back to unseeded (lazy full flush on first submit).
+        let sync =
+            GuestVaSync::with_initial(guest_mem.as_ptr() as usize, size, query, vec![0u8; 4]);
+        let (res, buf_id) = make_guest_va_sync_buffer(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            &tracker,
+            guest_mem.as_ptr() as u64,
+            size,
+            sync,
+        );
+
+        let first = res.state.inner.flush_upload_detailed().unwrap();
+        assert_eq!(first.guest_va_sync_bytes, size as u64);
+        assert_eq!(
+            state.lock().unwrap().map_calls,
+            vec![(buf_id, 0, size as u64)]
+        );
+
+        // Now clean.
+        state.lock().unwrap().map_calls.clear();
+        assert_eq!(
+            res.state.inner.flush_upload_detailed().unwrap(),
+            UploadFlushOutcome::skipped_clean()
+        );
+
+        // Enable force_full_flush kill-switch -> flushes full buffer even when clean.
+        tracker.set_force_full_flush(true);
+        state.lock().unwrap().map_calls.clear();
+        let forced = res.state.inner.flush_upload_detailed().unwrap();
+        assert_eq!(
+            forced,
+            UploadFlushOutcome {
+                buffers: 1,
+                shadow_bytes: 0,
+                guest_va_sync_bytes: size as u64,
+                skipped_clean: 0,
+            }
+        );
+        assert_eq!(
+            state.lock().unwrap().map_calls,
+            vec![(buf_id, 0, size as u64)]
+        );
+    }
+
+    #[test]
+    fn guest_va_sync_unmapped_range_skips_without_corrupting_snapshot() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let size = 16 * 1024usize;
+        let guest_mem = vec![0x55u8; size];
+        let readable = Arc::new(AtomicBool::new(true));
+        let query =
+            make_guest_va_sync_query(guest_mem.as_ptr() as usize, size, Arc::clone(&readable));
+        let sync =
+            GuestVaSync::with_initial(guest_mem.as_ptr() as usize, size, query, guest_mem.clone());
+        let (res, _buf_id) = make_guest_va_sync_buffer(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            &tracker,
+            guest_mem.as_ptr() as u64,
+            size,
+            sync,
+        );
+
+        // Mark guest range unmapped / unreadable.
+        readable.store(false, Ordering::Release);
+        let unmapped = res.state.inner.flush_upload_detailed().unwrap();
+        assert_eq!(unmapped, UploadFlushOutcome::default());
+        assert!(state.lock().unwrap().map_calls.is_empty());
+
+        // Restore readability with unchanged contents: snapshot must still be intact -> clean skip.
+        readable.store(true, Ordering::Release);
+        let restored = res.state.inner.flush_upload_detailed().unwrap();
+        assert_eq!(restored, UploadFlushOutcome::skipped_clean());
+        assert!(state.lock().unwrap().map_calls.is_empty());
     }
 }

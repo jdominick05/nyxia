@@ -9730,6 +9730,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                             );
                         }
                     };
+                    let mut initial_snapshot = None;
                     if is_committed_readable_guest_range(&query, resource_location, rd.width) {
                         let mut mapped = match dev.state.host.map_buffer(buf_id, 0, rd.width) {
                             Ok(m) => m,
@@ -9753,7 +9754,10 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                 rd.width as usize,
                             )
                         };
-                        let write_res = mapped.write(0, src);
+                        // Snapshot once so `last_flushed` matches the exact bytes uploaded to host
+                        // even if the guest mutates `resource_location` concurrently.
+                        let initial = src.to_vec();
+                        let write_res = mapped.write(0, &initial);
                         dev.state.host.unmap_buffer(mapped);
                         if let Err(error) = write_res {
                             dev.state.host.destroy_buffer(buf_id);
@@ -9765,11 +9769,23 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                 map_resource_host_error(error),
                             );
                         }
+                        initial_snapshot = Some(initial);
                     }
                     dev.state
                         .buffer_addrs
                         .insert(resource_location, rd.width, buf_id);
                     trace.backing = "buffer-upload-sync";
+                    let guest_va_sync = match initial_snapshot {
+                        Some(initial) => GuestVaSync::with_initial(
+                            resource_location as usize,
+                            rd.width as usize,
+                            query,
+                            initial,
+                        ),
+                        None => {
+                            GuestVaSync::new(resource_location as usize, rd.width as usize, query)
+                        }
+                    };
                     new_resource_with_guest_va_sync(
                         Arc::clone(&dev.state.host),
                         ResourceHandle::Buffer(buf_id),
@@ -9779,7 +9795,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         MemoryClass::Upload,
                         resource_location,
                         &dev.state.upload_tracker,
-                        GuestVaSync::new(resource_location as usize, rd.width as usize, query),
+                        guest_va_sync,
                     )
                 }
             } else {
