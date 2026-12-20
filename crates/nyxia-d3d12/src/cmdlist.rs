@@ -37,7 +37,11 @@ use crate::heap::{
 use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState, PipelineKind};
 use crate::resource::{ID3D12Resource, ResourceHandle};
 use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
-use crate::trace::{d3d12_trace_enabled, trace_va_translate_miss};
+use crate::trace::{
+    DepthUavSyncDiag, classify_depth_uav_sync_dir, d3d12_trace_enabled,
+    is_depth_or_typeless_texture, is_depth_uav_sync_target, resource_state_name,
+    should_trace_depth_uav_transition, trace_depth_uav_sync_op, trace_va_translate_miss,
+};
 use crate::types::{
     D3D_PRIMITIVE_TOPOLOGY, D3D12_BOX, D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL,
     D3D12_CLEAR_FLAGS, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
@@ -2449,6 +2453,31 @@ unsafe extern "win64" fn cmd_copy_texture_region(
         Offset3::new(b.left, b.top, b.front)
     };
 
+    let emit_copy_trace = |rd: &crate::types::D3D12_RESOURCE_DESC,
+                           loc: &D3D12_TEXTURE_COPY_LOCATION,
+                           state: &'static str,
+                           sync_dir: &'static str| {
+        if is_depth_or_typeless_texture(rd.format, rd.flags) {
+            let subresource = if loc.ty == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
+                // SAFETY: `loc.ty == SUBRESOURCE_INDEX`.
+                unsafe { loc.u.subresource_index }
+            } else {
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+            };
+            trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                op: "CopyTextureRegion",
+                res_dxgi_fmt: rd.format,
+                res_flags: rd.flags,
+                subresource,
+                before: state,
+                after: state,
+                before_raw: 0,
+                after_raw: 0,
+                sync_dir,
+            });
+        }
+    };
+
     match (
         dst.ty,
         dst_res.state.inner.handle,
@@ -2462,6 +2491,8 @@ unsafe extern "win64" fn cmd_copy_texture_region(
             D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             ResourceHandle::Texture { id: tex_id, format },
         ) => {
+            emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
+            emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
             // SAFETY: `dst.ty == PLACED_FOOTPRINT`.
             let fp = unsafe { dst.u.placed_footprint };
             let extent = box_extent.unwrap_or_else(|| {
@@ -2486,6 +2517,8 @@ unsafe extern "win64" fn cmd_copy_texture_region(
             D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             ResourceHandle::Buffer(buf_id),
         ) => {
+            emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
+            emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
             // SAFETY: `src.ty == PLACED_FOOTPRINT`.
             let fp = unsafe { src.u.placed_footprint };
             let extent = box_extent.unwrap_or_else(|| {
@@ -2517,6 +2550,8 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                 format: src_fmt,
             },
         ) => {
+            emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
+            emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
             let extent = box_extent.unwrap_or_else(|| {
                 Extent3::new(
                     src_res.state.inner.desc.width as u32,
@@ -2581,6 +2616,34 @@ unsafe extern "win64" fn cmd_copy_resource(
                 format: src_fmt,
             },
         ) => {
+            if is_depth_or_typeless_texture(dst.state.inner.desc.format, dst.state.inner.desc.flags)
+            {
+                trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                    op: "CopyResource",
+                    res_dxgi_fmt: dst.state.inner.desc.format,
+                    res_flags: dst.state.inner.desc.flags,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    before: "CopyDest",
+                    after: "CopyDest",
+                    before_raw: 0,
+                    after_raw: 0,
+                    sync_dir: "copy_dst",
+                });
+            }
+            if is_depth_or_typeless_texture(src.state.inner.desc.format, src.state.inner.desc.flags)
+            {
+                trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                    op: "CopyResource",
+                    res_dxgi_fmt: src.state.inner.desc.format,
+                    res_flags: src.state.inner.desc.flags,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    before: "CopySource",
+                    after: "CopySource",
+                    before_raw: 0,
+                    after_raw: 0,
+                    sync_dir: "copy_src",
+                });
+            }
             let extent = Extent3::new(
                 src.state.inner.desc.width as u32,
                 src.state.inner.desc.height,
@@ -2842,6 +2905,24 @@ unsafe extern "win64" fn cmd_resource_barrier(
                 };
                 let before = d3d12_state_to_gantry(t.state_before);
                 let after = d3d12_state_to_gantry(t.state_after);
+                if should_trace_depth_uav_transition(
+                    res.state.inner.desc.format,
+                    res.state.inner.desc.flags,
+                    before,
+                    after,
+                ) {
+                    trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                        op: "ResourceBarrierTransition",
+                        res_dxgi_fmt: res.state.inner.desc.format,
+                        res_flags: res.state.inner.desc.flags,
+                        subresource: t.subresource,
+                        before: resource_state_name(before),
+                        after: resource_state_name(after),
+                        before_raw: t.state_before,
+                        after_raw: t.state_after,
+                        sync_dir: classify_depth_uav_sync_dir(before, after),
+                    });
+                }
                 if before == after {
                     continue;
                 }
@@ -2874,6 +2955,22 @@ unsafe extern "win64" fn cmd_resource_barrier(
                 // SAFETY: `b.ty == UAV`.
                 let u = unsafe { b.u.uav };
                 if let Some(res) = unsafe { ID3D12Resource::from_raw(u.resource) } {
+                    if is_depth_uav_sync_target(
+                        res.state.inner.desc.format,
+                        res.state.inner.desc.flags,
+                    ) {
+                        trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                            op: "ResourceBarrierUav",
+                            res_dxgi_fmt: res.state.inner.desc.format,
+                            res_flags: res.state.inner.desc.flags,
+                            subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            before: "UnorderedAccess",
+                            after: "UnorderedAccess",
+                            before_raw: 0,
+                            after_raw: 0,
+                            sync_dir: "uav_barrier",
+                        });
+                    }
                     match res.state.inner.handle {
                         ResourceHandle::Buffer(buf_id) => {
                             translated.push(Barrier::buffer(
@@ -4022,14 +4119,20 @@ unsafe extern "win64" fn cmd_clear_depth_stencil_view(
         );
         return;
     }
-    let view = {
+    let (view, dsv_mip, dsv_res_dxgi_fmt, dsv_res_flags) = {
         let slots = resolved
             .entry
             .slots
             .read()
             .unwrap_or_else(|p| p.into_inner());
         match slots.get(resolved.slot as usize) {
-            Some(CpuDescriptorSlot::Dsv { view, .. }) => *view,
+            Some(CpuDescriptorSlot::Dsv {
+                view,
+                mip,
+                res_dxgi_fmt,
+                res_flags,
+                ..
+            }) => (*view, *mip, *res_dxgi_fmt, *res_flags),
             _ => {
                 crate::trace::trace_cmdlist_rt_rejected(
                     "ClearDepthStencilView",
@@ -4042,6 +4145,19 @@ unsafe extern "win64" fn cmd_clear_depth_stencil_view(
             }
         }
     };
+    if is_depth_or_typeless_texture(dsv_res_dxgi_fmt, dsv_res_flags) {
+        trace_depth_uav_sync_op(&DepthUavSyncDiag {
+            op: "ClearDepthStencilView",
+            res_dxgi_fmt: dsv_res_dxgi_fmt,
+            res_flags: dsv_res_flags,
+            subresource: dsv_mip,
+            before: "DepthStencilWrite",
+            after: "DepthStencilWrite",
+            before_raw: clear_flags,
+            after_raw: 0,
+            sync_dir: "clear_dsv",
+        });
+    }
     let mut rec = obj
         .state
         .recording
@@ -4706,7 +4822,9 @@ enum UavSlot {
 /// Validates `this`, CPU/GPU descriptor handles, `p_resource` alignment, `values` non-null, and
 /// `p_rects` layout before reading `values`, `p_rects`, or `p_resource`.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn record_clear_uav(
+    op: &'static str,
     this: *mut c_void,
     view_gpu_handle: D3D12_GPU_DESCRIPTOR_HANDLE,
     view_cpu_handle: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -4996,6 +5114,19 @@ unsafe fn record_clear_uav(
             let Some(bpp) = format.bytes_per_pixel() else {
                 return;
             };
+            if is_depth_uav_sync_target(res.state.inner.desc.format, res.state.inner.desc.flags) {
+                trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                    op,
+                    res_dxgi_fmt: res.state.inner.desc.format,
+                    res_flags: res.state.inner.desc.flags,
+                    subresource: sub.base_mip,
+                    before: "UnorderedAccess",
+                    after: "UnorderedAccess",
+                    before_raw: 0,
+                    after_raw: 0,
+                    sync_dir: "clear_uav",
+                });
+            }
             let range = SubresourceRange {
                 aspect: format.aspect(),
                 base_mip: sub.base_mip,
@@ -5281,6 +5412,7 @@ unsafe extern "win64" fn cmd_clear_unordered_access_view_uint(
     // and `p_rects` layout before invoking the closure to read `values`.
     unsafe {
         record_clear_uav(
+            "ClearUnorderedAccessViewUint",
             this,
             view_gpu_handle,
             view_cpu_handle,
@@ -5309,6 +5441,7 @@ unsafe extern "win64" fn cmd_clear_unordered_access_view_float(
     // and `p_rects` layout before invoking the closure to read `values`.
     unsafe {
         record_clear_uav(
+            "ClearUnorderedAccessViewFloat",
             this,
             view_gpu_handle,
             view_cpu_handle,

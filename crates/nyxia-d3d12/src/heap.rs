@@ -215,6 +215,10 @@ pub enum CpuDescriptorSlot {
         format: Format,
         /// Base mip slice used to create the view.
         mip: u32,
+        /// Backing resource `DXGI_FORMAT` (for diagnostics).
+        res_dxgi_fmt: u32,
+        /// Backing resource `D3D12_RESOURCE_FLAGS` (for diagnostics).
+        res_flags: u32,
     },
     /// Shader-visible or staging CBV/SRV/UAV/Sampler descriptor.
     Shader(Descriptor),
