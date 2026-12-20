@@ -2,20 +2,20 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use nyxia_hle::dstorage::{
-    ByHandleFileInformation, DSTORAGE_REQUEST_DESTINATION_MEMORY, DSTORAGE_REQUEST_SOURCE_MEMORY,
-    DStorageDestination, DStorageDestinationMemory, DStorageErrorRecord, DStoragePriorityStats,
-    DStorageQueueDesc, DStorageQueueDesc1, DStorageQueueDescXbox, DStorageQueueInfo1,
-    DStorageQueueInfoXbox, DStorageRequest, DStorageRequestOptions, DStorageSource,
-    DStorageSourceMemory, DStorageStats, IDStorageFactoryVtbl, IDStorageFactoryX2Vtbl,
+    ByHandleFileInformation, DSTORAGE_REQUEST_SOURCE_MEMORY, DStorageErrorRecord,
+    DStoragePriorityStats, DStorageQueueDesc, DStorageQueueDesc1, DStorageQueueDescXbox,
+    DStorageQueueInfo1, DStorageQueueInfoXbox, DStorageRequestDestinationXbox,
+    DStorageRequestOptionsXbox, DStorageRequestSourceFileXbox, DStorageRequestSourceXbox,
+    DStorageRequestXbox, DStorageStats, E_NOTIMPL, IDStorageFactoryVtbl, IDStorageFactoryX2Vtbl,
     IDStorageFileVtbl, IDStorageQueueX2Vtbl, IDStorageStatusArrayVtbl, IID_IDSTORAGE_FACTORY,
     IID_IDSTORAGE_FACTORY_X, IID_IDSTORAGE_FACTORY_X1, IID_IDSTORAGE_FACTORY_X2, IID_IUNKNOWN,
     win64_dstorage_get_factory, win64_xcrdapi_dstorage_get_factory,
 };
 use nyxia_hle::gamecore::win64_game_input_create;
-use nyxia_hle::gdk::{E_NOINTERFACE, S_OK};
+use nyxia_hle::gdk::{E_FAIL, E_NOINTERFACE, E_POINTER, S_OK};
 use nyxia_hle::kernel::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use nyxia_hle::{
     KernelContext, clear_hle_trace, hle_trace_stderr_enabled, recent_hle_calls,
@@ -24,7 +24,7 @@ use nyxia_hle::{
 use nyxia_os::{default_clock, default_memory};
 use nyxia_vfs::{LooseDirVfs, TitleVfs};
 
-static TRACE_LOCK: Mutex<()> = Mutex::new(());
+static TRACE_LOCK: RwLock<()> = RwLock::new(());
 
 struct TraceGuard {
     prev: bool,
@@ -249,6 +249,29 @@ fn dstorage_x_struct_layouts_and_vtbl_slots_match_headers() {
         10 * ptr_sz
     );
 
+    // Xbox DSTORAGE_REQUEST_OPTIONS (dstorage_xs.h, 8 bytes)
+    assert_eq!(std::mem::size_of::<DStorageRequestOptionsXbox>(), 8);
+
+    // Xbox DSTORAGE_REQUEST (dstorage_xs.h, 72 / 0x48 bytes)
+    assert_eq!(std::mem::size_of::<DStorageRequestXbox>(), 0x48);
+    assert_eq!(std::mem::offset_of!(DStorageRequestXbox, options), 0x00);
+    assert_eq!(std::mem::offset_of!(DStorageRequestXbox, destination), 0x08);
+    assert_eq!(
+        std::mem::offset_of!(DStorageRequestXbox, destination_size),
+        0x18
+    );
+    assert_eq!(std::mem::offset_of!(DStorageRequestXbox, source), 0x20);
+    assert_eq!(std::mem::offset_of!(DStorageRequestXbox, source_size), 0x30);
+    assert_eq!(
+        std::mem::offset_of!(DStorageRequestXbox, intermediate_size),
+        0x34
+    );
+    assert_eq!(
+        std::mem::offset_of!(DStorageRequestXbox, cancellation_tag),
+        0x38
+    );
+    assert_eq!(std::mem::offset_of!(DStorageRequestXbox, name), 0x40);
+
     // Xbox IDStorageQueueX2Vtbl: 14 slots (112 bytes)
     assert_eq!(std::mem::size_of::<IDStorageQueueX2Vtbl>(), 14 * ptr_sz);
     assert_eq!(
@@ -275,6 +298,7 @@ fn dstorage_x_struct_layouts_and_vtbl_slots_match_headers() {
 
 #[test]
 fn dstorage_factory_windows_vs_xbox_dispatch_and_methods() {
+    let _trace_r = TRACE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new("factory-x");
     let (_ctx, _guard) = enter_temp_kernel(&temp);
 
@@ -521,25 +545,17 @@ fn dstorage_factory_windows_vs_xbox_dispatch_and_methods() {
 
         let src_buf = [0x5Au8; 16];
         let mut dst_buf = [0u8; 16];
-        let req = DStorageRequest {
-            options: DStorageRequestOptions::new(
-                DSTORAGE_REQUEST_SOURCE_MEMORY,
-                DSTORAGE_REQUEST_DESTINATION_MEMORY,
-                0,
-            ),
-            source: DStorageSource {
-                memory: DStorageSourceMemory {
-                    source: src_buf.as_ptr() as *const c_void,
-                    size: src_buf.len() as u32,
-                },
+        let req = DStorageRequestXbox {
+            options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+            destination: DStorageRequestDestinationXbox {
+                destination: dst_buf.as_mut_ptr() as *mut c_void,
             },
-            destination: DStorageDestination {
-                memory: DStorageDestinationMemory {
-                    buffer: dst_buf.as_mut_ptr() as *mut c_void,
-                    size: dst_buf.len() as u32,
-                },
+            destination_size: dst_buf.len() as u32,
+            source: DStorageRequestSourceXbox {
+                source: src_buf.as_ptr() as *const c_void,
             },
-            uncompressed_size: dst_buf.len() as u32,
+            source_size: src_buf.len() as u32,
+            intermediate_size: 0,
             cancellation_tag: 0x1234,
             name: std::ptr::null(),
         };
@@ -557,7 +573,7 @@ fn dstorage_factory_windows_vs_xbox_dispatch_and_methods() {
 
 #[test]
 fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
-    let _lock = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = TRACE_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new("trace");
     fs::write(temp.path().join("sample.bin"), b"hello-dstorage").unwrap();
     let (_ctx, _guard) = enter_temp_kernel(&temp);
@@ -700,25 +716,17 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
             let q = &*(queue_ptr as *const ComObject<IDStorageQueueX2Vtbl>);
             let src_buf = [1u8; 4];
             let mut dst_buf = [0u8; 4];
-            let req = DStorageRequest {
-                options: DStorageRequestOptions::new(
-                    DSTORAGE_REQUEST_SOURCE_MEMORY,
-                    DSTORAGE_REQUEST_DESTINATION_MEMORY,
-                    0,
-                ),
-                source: DStorageSource {
-                    memory: DStorageSourceMemory {
-                        source: src_buf.as_ptr() as *const c_void,
-                        size: 4,
-                    },
+            let req = DStorageRequestXbox {
+                options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+                destination: DStorageRequestDestinationXbox {
+                    destination: dst_buf.as_mut_ptr() as *mut c_void,
                 },
-                destination: DStorageDestination {
-                    memory: DStorageDestinationMemory {
-                        buffer: dst_buf.as_mut_ptr() as *mut c_void,
-                        size: 4,
-                    },
+                destination_size: 4,
+                source: DStorageRequestSourceXbox {
+                    source: src_buf.as_ptr() as *const c_void,
                 },
-                uncompressed_size: 4,
+                source_size: 4,
+                intermediate_size: 0,
                 cancellation_tag: 0,
                 name: std::ptr::null(),
             };
@@ -823,7 +831,7 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
             "IDStorageFactoryX1::GetStats(",
             "IDStorageFile::GetFileInformation(",
             "IDStorageFile::Close(",
-            "IDStorageQueue::EnqueueRequest(",
+            "IDStorageQueueX::EnqueueRequest(",
             "IDStorageQueue::EnqueueStatus(",
             "IDStorageQueue::EnqueueSignal(",
             "IDStorageQueue::EnqueueSetEvent(",
@@ -851,6 +859,7 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
 
 #[test]
 fn dstorage_xbox_get_error_event_signals_on_failure_and_resets_on_retrieve() {
+    let _trace_r = TRACE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new("error-event-1");
     let (ctx, _guard) = enter_temp_kernel(&temp);
 
@@ -880,27 +889,19 @@ fn dstorage_xbox_get_error_event_signals_on_failure_and_resets_on_retrieve() {
     assert!(!ev.is_null());
     assert_eq!(ctx.wait_for_single_object(ev as u64, 0), WAIT_TIMEOUT);
 
-    // Submit a failing request (unsupported compression format -> E_NOTIMPL).
+    // Submit a failing request (unsupported bcpack mode -> E_NOTIMPL).
     let mut dst_buf = [0u8; 16];
-    let bad_req = DStorageRequest {
-        options: DStorageRequestOptions::new(
-            DSTORAGE_REQUEST_SOURCE_MEMORY,
-            DSTORAGE_REQUEST_DESTINATION_MEMORY,
-            1,
-        ),
-        source: DStorageSource {
-            memory: DStorageSourceMemory {
-                source: std::ptr::null(),
-                size: 16,
-            },
+    let bad_req = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 1, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_buf.as_mut_ptr() as *mut c_void,
         },
-        destination: DStorageDestination {
-            memory: DStorageDestinationMemory {
-                buffer: dst_buf.as_mut_ptr() as *mut c_void,
-                size: 16,
-            },
+        destination_size: 16,
+        source: DStorageRequestSourceXbox {
+            source: std::ptr::null(),
         },
-        uncompressed_size: 16,
+        source_size: 16,
+        intermediate_size: 0,
         cancellation_tag: 0xBAD1,
         name: std::ptr::null(),
     };
@@ -931,6 +932,7 @@ fn dstorage_xbox_get_error_event_signals_on_failure_and_resets_on_retrieve() {
 
 #[test]
 fn dstorage_xbox_get_error_event_presignals_pending_error_and_handles_close() {
+    let _trace_r = TRACE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new("error-event-2");
     let (ctx, _guard) = enter_temp_kernel(&temp);
 
@@ -957,25 +959,17 @@ fn dstorage_xbox_get_error_event_presignals_pending_error_and_handles_close() {
 
     // Submit a failing request BEFORE calling GetErrorEvent().
     let mut dst_buf = [0u8; 8];
-    let bad_req = DStorageRequest {
-        options: DStorageRequestOptions::new(
-            DSTORAGE_REQUEST_SOURCE_MEMORY,
-            DSTORAGE_REQUEST_DESTINATION_MEMORY,
-            1,
-        ),
-        source: DStorageSource {
-            memory: DStorageSourceMemory {
-                source: std::ptr::null(),
-                size: 8,
-            },
+    let bad_req = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 1, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_buf.as_mut_ptr() as *mut c_void,
         },
-        destination: DStorageDestination {
-            memory: DStorageDestinationMemory {
-                buffer: dst_buf.as_mut_ptr() as *mut c_void,
-                size: 8,
-            },
+        destination_size: 8,
+        source: DStorageRequestSourceXbox {
+            source: std::ptr::null(),
         },
-        uncompressed_size: 8,
+        source_size: 8,
+        intermediate_size: 0,
         cancellation_tag: 0xBAD2,
         name: std::ptr::null(),
     };
@@ -1010,6 +1004,466 @@ fn dstorage_xbox_get_error_event_presignals_pending_error_and_handles_close() {
 
     assert!(ctx.close_handle(ev2 as u64).is_ok());
     unsafe {
+        (q_vtbl.close)(queue_ptr);
+        (q_vtbl.release)(queue_ptr);
+        (f_vtbl.release)(factory_ptr);
+    }
+}
+
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+#[test]
+fn dstorage_request_options_xbox_bitfield_roundtrip() {
+    let default_opts = DStorageRequestOptionsXbox::default();
+    assert_eq!(default_opts.as_u64, 0);
+    assert!(!default_opts.zlib_decompress());
+    assert_eq!(default_opts.bcpack_mode(), 0);
+    assert_eq!(default_opts.swizzle_mode(), 0);
+    assert!(!default_opts.destination_is_physical_pages());
+    assert_eq!(default_opts.source_type(), 0);
+    assert!(!default_opts.source_is_physical_pages());
+
+    let opts = DStorageRequestOptionsXbox::new(1, true, 0xA, 0xBEEF, true, true);
+    assert!(opts.zlib_decompress());
+    assert_eq!(opts.bcpack_mode(), 0xA);
+    assert_eq!(opts.swizzle_mode(), 0xBEEF);
+    assert!(opts.destination_is_physical_pages());
+    assert_eq!(opts.source_type(), 1);
+    assert!(opts.source_is_physical_pages());
+
+    let expected =
+        1u64 | (0xAu64 << 1) | (0xBEEFu64 << 5) | (1u64 << 21) | (1u64 << 22) | (1u64 << 23);
+    assert_eq!(opts.as_u64, expected);
+
+    // Individual bit masks
+    assert!(DStorageRequestOptionsXbox { as_u64: 1 << 0 }.zlib_decompress());
+    assert_eq!(
+        DStorageRequestOptionsXbox { as_u64: 0xF << 1 }.bcpack_mode(),
+        0xF
+    );
+    assert_eq!(
+        DStorageRequestOptionsXbox {
+            as_u64: 0xFFFF << 5
+        }
+        .swizzle_mode(),
+        0xFFFF
+    );
+    assert!(DStorageRequestOptionsXbox { as_u64: 1 << 21 }.destination_is_physical_pages());
+    assert_eq!(
+        DStorageRequestOptionsXbox { as_u64: 1 << 22 }.source_type(),
+        1
+    );
+    assert!(DStorageRequestOptionsXbox { as_u64: 1 << 23 }.source_is_physical_pages());
+}
+
+#[test]
+fn dstorage_xbox_file_and_memory_raw_and_zlib_end_to_end() {
+    let _trace_r = TRACE_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let payload: Vec<u8> = (0..1024u32).map(|i| ((i * 37) ^ (i >> 2)) as u8).collect();
+    let compressed = zlib_compress(&payload);
+
+    let temp = TempDir::new("xs-e2e");
+    fs::write(temp.path().join("raw.bin"), &payload).unwrap();
+    fs::write(temp.path().join("packed.zlib"), &compressed).unwrap();
+    let (_ctx, _guard) = enter_temp_kernel(&temp);
+
+    let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            win64_xcrdapi_dstorage_get_factory(std::ptr::null(), &mut factory_ptr),
+            S_OK
+        );
+    }
+    let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryX2Vtbl>) };
+    let f_vtbl = unsafe { &*factory.lp_vtbl };
+
+    let mut raw_file: *mut c_void = std::ptr::null_mut();
+    let mut zlib_file: *mut c_void = std::ptr::null_mut();
+    let mut status_ptr: *mut c_void = std::ptr::null_mut();
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    let raw_w: Vec<u16> = "D:\\raw.bin\0".encode_utf16().collect();
+    let zlib_w: Vec<u16> = "D:\\packed.zlib\0".encode_utf16().collect();
+    let desc_x = DStorageQueueDescXbox::default();
+    unsafe {
+        assert_eq!(
+            (f_vtbl.open_file)(factory_ptr, raw_w.as_ptr(), std::ptr::null(), &mut raw_file),
+            S_OK
+        );
+        assert_eq!(
+            (f_vtbl.open_file)(
+                factory_ptr,
+                zlib_w.as_ptr(),
+                std::ptr::null(),
+                &mut zlib_file
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (f_vtbl.create_status_array)(
+                factory_ptr,
+                8,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut status_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (f_vtbl.create_queue)(factory_ptr, &desc_x, std::ptr::null(), &mut queue_ptr),
+            S_OK
+        );
+    }
+
+    let q = unsafe { &*(queue_ptr as *const ComObject<IDStorageQueueX2Vtbl>) };
+    let q_vtbl = unsafe { &*q.lp_vtbl };
+    let st = unsafe { &*(status_ptr as *const ComObject<IDStorageStatusArrayVtbl>) };
+    let st_vtbl = unsafe { &*st.lp_vtbl };
+
+    let mut dst_file_raw = vec![0u8; payload.len()];
+    let mut dst_mem_raw = vec![0u8; payload.len()];
+    let mut dst_file_zlib = vec![0u8; payload.len()];
+    let mut dst_mem_zlib = vec![0u8; payload.len()];
+
+    // 0: File -> Memory uncompressed
+    let req0 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_file_raw.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: dst_file_raw.len() as u32,
+        source: DStorageRequestSourceXbox {
+            file: DStorageRequestSourceFileXbox {
+                file: raw_file,
+                file_offset: 0,
+            },
+        },
+        source_size: payload.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0x1001,
+        name: std::ptr::null(),
+    };
+    // 1: Memory -> Memory uncompressed
+    let req1 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_mem_raw.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: dst_mem_raw.len() as u32,
+        source: DStorageRequestSourceXbox {
+            source: payload.as_ptr() as *const c_void,
+        },
+        source_size: payload.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0x1002,
+        name: std::ptr::null(),
+    };
+    // 2: File -> Memory RFC 1950 zlib
+    let req2 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(0, true, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_file_zlib.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: dst_file_zlib.len() as u32,
+        source: DStorageRequestSourceXbox {
+            file: DStorageRequestSourceFileXbox {
+                file: zlib_file,
+                file_offset: 0,
+            },
+        },
+        source_size: compressed.len() as u32,
+        intermediate_size: compressed.len() as u32,
+        cancellation_tag: 0x1003,
+        name: std::ptr::null(),
+    };
+    // 3: Memory -> Memory RFC 1950 zlib
+    let req3 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, true, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_mem_zlib.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: dst_mem_zlib.len() as u32,
+        source: DStorageRequestSourceXbox {
+            source: compressed.as_ptr() as *const c_void,
+        },
+        source_size: compressed.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0x1004,
+        name: std::ptr::null(),
+    };
+    // 4: Zero-size no-op with null pointers -> S_OK
+    let req4 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: std::ptr::null_mut(),
+        },
+        destination_size: 0,
+        source: DStorageRequestSourceXbox {
+            source: std::ptr::null(),
+        },
+        source_size: 0,
+        intermediate_size: 0,
+        cancellation_tag: 0x1005,
+        name: std::ptr::null(),
+    };
+    // 5: Non-zero destination size with null destination -> E_POINTER
+    let req5 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: std::ptr::null_mut(),
+        },
+        destination_size: 16,
+        source: DStorageRequestSourceXbox {
+            source: payload.as_ptr() as *const c_void,
+        },
+        source_size: 16,
+        intermediate_size: 0,
+        cancellation_tag: 0x1006,
+        name: std::ptr::null(),
+    };
+
+    unsafe {
+        (q_vtbl.enqueue_request)(queue_ptr, &req0);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 0);
+        (q_vtbl.enqueue_request)(queue_ptr, &req1);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 1);
+        (q_vtbl.enqueue_request)(queue_ptr, &req2);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 2);
+        (q_vtbl.enqueue_request)(queue_ptr, &req3);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 3);
+        (q_vtbl.enqueue_request)(queue_ptr, &req4);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 4);
+        (q_vtbl.enqueue_request)(queue_ptr, &req5);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 5);
+        (q_vtbl.submit)(queue_ptr);
+    }
+
+    assert_eq!(dst_file_raw, payload);
+    assert_eq!(dst_mem_raw, payload);
+    assert_eq!(dst_file_zlib, payload);
+    assert_eq!(dst_mem_zlib, payload);
+
+    for idx in 0..5 {
+        unsafe {
+            assert!((st_vtbl.is_complete)(status_ptr, idx));
+            assert_eq!((st_vtbl.get_hresult)(status_ptr, idx), S_OK);
+        }
+    }
+    unsafe {
+        assert!((st_vtbl.is_complete)(status_ptr, 5));
+        assert_eq!((st_vtbl.get_hresult)(status_ptr, 5), E_POINTER);
+    }
+
+    unsafe {
+        let mut err_rec = DStorageErrorRecord::default();
+        (q_vtbl.retrieve_error_record)(queue_ptr, &mut err_rec);
+        assert_eq!(err_rec.failure_count, 1);
+        assert_eq!(err_rec.first_failure_hresult, E_POINTER);
+        assert_eq!(err_rec.failed_request_tag, 0x1006);
+
+        let f1 = &*(raw_file as *const ComObject<IDStorageFileVtbl>);
+        let f2 = &*(zlib_file as *const ComObject<IDStorageFileVtbl>);
+        ((*f1.lp_vtbl).release)(raw_file);
+        ((*f2.lp_vtbl).release)(zlib_file);
+        (st_vtbl.release)(status_ptr);
+        (q_vtbl.close)(queue_ptr);
+        (q_vtbl.release)(queue_ptr);
+        (f_vtbl.release)(factory_ptr);
+    }
+}
+
+#[test]
+fn dstorage_xbox_corrupt_zlib_and_unsupported_flags_and_cancel() {
+    let _trace_r = TRACE_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let payload = b"directstorage-xbox-zlib-failure-check-payload-0123456789";
+    let valid_zlib = zlib_compress(payload);
+    let mut bad_checksum = valid_zlib.clone();
+    if let Some(last) = bad_checksum.last_mut() {
+        *last ^= 0xFF;
+    }
+    let truncated = &valid_zlib[..valid_zlib.len() / 2];
+
+    let temp = TempDir::new("xs-errors-cancel");
+    let (_ctx, _guard) = enter_temp_kernel(&temp);
+
+    let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            win64_xcrdapi_dstorage_get_factory(std::ptr::null(), &mut factory_ptr),
+            S_OK
+        );
+    }
+    let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryX2Vtbl>) };
+    let f_vtbl = unsafe { &*factory.lp_vtbl };
+
+    let mut status_ptr: *mut c_void = std::ptr::null_mut();
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    let desc_x = DStorageQueueDescXbox::default();
+    unsafe {
+        assert_eq!(
+            (f_vtbl.create_status_array)(
+                factory_ptr,
+                16,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut status_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (f_vtbl.create_queue)(factory_ptr, &desc_x, std::ptr::null(), &mut queue_ptr),
+            S_OK
+        );
+    }
+    let q = unsafe { &*(queue_ptr as *const ComObject<IDStorageQueueX2Vtbl>) };
+    let q_vtbl = unsafe { &*q.lp_vtbl };
+    let st = unsafe { &*(status_ptr as *const ComObject<IDStorageStatusArrayVtbl>) };
+    let st_vtbl = unsafe { &*st.lp_vtbl };
+
+    let mut dst = vec![0u8; payload.len()];
+    let mut short_dst = vec![0u8; 4];
+
+    // Corrupt zlib cases: garbage, bad Adler-32 checksum, truncated, overflow destination.
+    let cases: [(&[u8], *mut u8, usize, u64, i32); 4] = [
+        (
+            b"not-zlib-at-all!",
+            dst.as_mut_ptr(),
+            dst.len(),
+            0x2001,
+            E_FAIL,
+        ),
+        (&bad_checksum, dst.as_mut_ptr(), dst.len(), 0x2002, E_FAIL),
+        (truncated, dst.as_mut_ptr(), dst.len(), 0x2003, E_FAIL),
+        (
+            &valid_zlib,
+            short_dst.as_mut_ptr(),
+            short_dst.len(),
+            0x2004,
+            E_FAIL,
+        ),
+    ];
+    for (i, (src, dst_ptr, dst_len, tag, _)) in cases.iter().enumerate() {
+        let req = DStorageRequestXbox {
+            options: DStorageRequestOptionsXbox::new(1, true, 0, 0, false, false),
+            destination: DStorageRequestDestinationXbox {
+                destination: *dst_ptr as *mut c_void,
+            },
+            destination_size: *dst_len as u32,
+            source: DStorageRequestSourceXbox {
+                source: src.as_ptr() as *const c_void,
+            },
+            source_size: src.len() as u32,
+            intermediate_size: 0,
+            cancellation_tag: *tag,
+            name: std::ptr::null(),
+        };
+        unsafe {
+            (q_vtbl.enqueue_request)(queue_ptr, &req);
+            (q_vtbl.enqueue_status)(queue_ptr, status_ptr, i as u32);
+        }
+    }
+
+    // Unsupported flags: bcpack, swizzle, dst physical pages, src physical pages -> E_NOTIMPL.
+    let unsupported_opts = [
+        DStorageRequestOptionsXbox::new(1, false, 1, 0, false, false),
+        DStorageRequestOptionsXbox::new(1, false, 0, 1, false, false),
+        DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
+        DStorageRequestOptionsXbox::new(1, false, 0, 0, false, true),
+    ];
+    for (j, opts) in unsupported_opts.iter().enumerate() {
+        let req = DStorageRequestXbox {
+            options: *opts,
+            destination: DStorageRequestDestinationXbox {
+                destination: dst.as_mut_ptr() as *mut c_void,
+            },
+            destination_size: dst.len() as u32,
+            source: DStorageRequestSourceXbox {
+                source: payload.as_ptr() as *const c_void,
+            },
+            source_size: payload.len() as u32,
+            intermediate_size: 0,
+            cancellation_tag: 0x3000 + j as u64,
+            name: std::ptr::null(),
+        };
+        unsafe {
+            (q_vtbl.enqueue_request)(queue_ptr, &req);
+            (q_vtbl.enqueue_status)(queue_ptr, status_ptr, (4 + j) as u32);
+        }
+    }
+
+    unsafe {
+        (q_vtbl.submit)(queue_ptr);
+    }
+
+    for (i, (_, _, _, _, expected_hr)) in cases.iter().enumerate() {
+        unsafe {
+            assert!((st_vtbl.is_complete)(status_ptr, i as u32));
+            assert_eq!((st_vtbl.get_hresult)(status_ptr, i as u32), *expected_hr);
+        }
+    }
+    for j in 0..unsupported_opts.len() {
+        unsafe {
+            assert!((st_vtbl.is_complete)(status_ptr, (4 + j) as u32));
+            assert_eq!((st_vtbl.get_hresult)(status_ptr, (4 + j) as u32), E_NOTIMPL);
+        }
+    }
+
+    let mut err_rec = DStorageErrorRecord::default();
+    unsafe {
+        (q_vtbl.retrieve_error_record)(queue_ptr, &mut err_rec);
+    }
+    assert_eq!(err_rec.failure_count, 8);
+    assert_eq!(err_rec.first_failure_hresult, E_FAIL);
+    assert_eq!(err_rec.failed_request_tag, 0x2001);
+
+    // CancelRequestsWithTag cancels matching RequestXbox entries and keeps others.
+    let mut keep_dst = [0u8; 4];
+    let mut drop_dst = [0u8; 4];
+    let keep_src = [0x11u8, 0x22, 0x33, 0x44];
+    let drop_src = [0xAAu8, 0xBB, 0xCC, 0xDD];
+    let keep_req = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: keep_dst.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: 4,
+        source: DStorageRequestSourceXbox {
+            source: keep_src.as_ptr() as *const c_void,
+        },
+        source_size: 4,
+        intermediate_size: 0,
+        cancellation_tag: 0xABCD_0001,
+        name: std::ptr::null(),
+    };
+    let drop_req = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: drop_dst.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: 4,
+        source: DStorageRequestSourceXbox {
+            source: drop_src.as_ptr() as *const c_void,
+        },
+        source_size: 4,
+        intermediate_size: 0,
+        cancellation_tag: 0xDEAD_0002,
+        name: std::ptr::null(),
+    };
+    unsafe {
+        (q_vtbl.enqueue_request)(queue_ptr, &keep_req);
+        (q_vtbl.enqueue_request)(queue_ptr, &drop_req);
+        (q_vtbl.cancel_requests_with_tag)(queue_ptr, 0xFFFF_0000, 0xDEAD_0000);
+        (q_vtbl.submit)(queue_ptr);
+    }
+    assert_eq!(keep_dst, keep_src);
+    assert_eq!(drop_dst, [0u8; 4]);
+
+    unsafe {
+        (st_vtbl.release)(status_ptr);
         (q_vtbl.close)(queue_ptr);
         (q_vtbl.release)(queue_ptr);
         (f_vtbl.release)(factory_ptr);

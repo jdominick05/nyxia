@@ -9,6 +9,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+flate2.workspace = true
 nyxia-os = { path = "../nyxia-os" }
 nyxia-vfs = { path = "../nyxia-vfs" }
 thiserror.workspace = true

@@ -334,6 +334,9 @@ pub union DStorageDestination {
     pub raw: [u8; 40],
 }
 
+/// Maximum single DirectStorage Xbox request transfer size (512 MiB).
+const MAX_DSTORAGE_REQUEST_BYTES: usize = 512 * 1024 * 1024;
+
 /// Public `DSTORAGE_REQUEST` (`#[repr(C)]`).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -349,6 +352,154 @@ pub struct DStorageRequest {
     /// User-defined cancellation tag.
     pub cancellation_tag: u64,
     /// Optional ANSI request name.
+    pub name: *const u8,
+}
+
+/// Public Xbox GDK `DSTORAGE_REQUEST_OPTIONS` (`dstorage_xs.h`, `#[repr(C)]`, 8 bytes).
+///
+/// Bit layout of `as_u64`:
+/// - bit `0`: `ZlibDecompress` (`bool`)
+/// - bits `1..=4`: `BcpackMode` (`0` = None)
+/// - bits `5..=20`: `SwizzleMode` (`0` = None)
+/// - bit `21`: `DestinationIsPhysicalPages` (`bool`)
+/// - bit `22`: `SourceType` (`0` = File, `1` = Memory)
+/// - bit `23`: `SourceIsPhysicalPages` (`bool`)
+/// - bits `24..=63`: reserved
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DStorageRequestOptionsXbox {
+    /// Raw 64-bit options bitfield (`AsUINT64`).
+    pub as_u64: u64,
+}
+
+impl DStorageRequestOptionsXbox {
+    /// Construct Xbox request options from individual bitfield components.
+    #[must_use]
+    pub const fn new(
+        source_type: u32,
+        zlib_decompress: bool,
+        bcpack_mode: u32,
+        swizzle_mode: u16,
+        destination_is_physical_pages: bool,
+        source_is_physical_pages: bool,
+    ) -> Self {
+        let as_u64 = (zlib_decompress as u64)
+            | (((bcpack_mode as u64) & 0xF) << 1)
+            | ((swizzle_mode as u64) << 5)
+            | ((destination_is_physical_pages as u64) << 21)
+            | (((source_type as u64) & 0x1) << 22)
+            | ((source_is_physical_pages as u64) << 23);
+        Self { as_u64 }
+    }
+
+    /// Return `true` when RFC 1950 zlib decompression is requested (bit 0).
+    #[must_use]
+    pub const fn zlib_decompress(self) -> bool {
+        (self.as_u64 & 0x1) != 0
+    }
+
+    /// Return `BcpackMode` (bits `1..=4`, `0` = None).
+    #[must_use]
+    pub const fn bcpack_mode(self) -> u32 {
+        ((self.as_u64 >> 1) & 0xF) as u32
+    }
+
+    /// Return `SwizzleMode` (bits `5..=20`, `0` = None).
+    #[must_use]
+    pub const fn swizzle_mode(self) -> u16 {
+        ((self.as_u64 >> 5) & 0xFFFF) as u16
+    }
+
+    /// Return `true` when the destination uses physical pages (bit 21).
+    #[must_use]
+    pub const fn destination_is_physical_pages(self) -> bool {
+        ((self.as_u64 >> 21) & 0x1) != 0
+    }
+
+    /// Return `SourceType` (bit 22: `0` = File, `1` = Memory).
+    #[must_use]
+    pub const fn source_type(self) -> u32 {
+        ((self.as_u64 >> 22) & 0x1) as u32
+    }
+
+    /// Return `true` when the source uses physical pages (bit 23).
+    #[must_use]
+    pub const fn source_is_physical_pages(self) -> bool {
+        ((self.as_u64 >> 23) & 0x1) != 0
+    }
+}
+
+/// Physical-page destination variant of Xbox GDK `DSTORAGE_REQUEST`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DStorageRequestDestinationPagesXbox {
+    /// Array of destination physical page numbers.
+    pub destination_page_array: *const usize,
+    /// Byte offset within the first destination page.
+    pub destination_page_offset: u16,
+}
+
+/// Destination union of Xbox GDK `DSTORAGE_REQUEST` (`#[repr(C)]`, 16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union DStorageRequestDestinationXbox {
+    /// Virtual destination memory pointer.
+    pub destination: *mut c_void,
+    /// Physical-page destination descriptor.
+    pub pages: DStorageRequestDestinationPagesXbox,
+}
+
+/// File source variant of Xbox GDK `DSTORAGE_REQUEST` (`#[repr(C)]`, 16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DStorageRequestSourceFileXbox {
+    /// `IDStorageFile*` pointer.
+    pub file: *mut c_void,
+    /// Byte offset within the file.
+    pub file_offset: u64,
+}
+
+/// Physical-page source variant of Xbox GDK `DSTORAGE_REQUEST` (`#[repr(C)]`, 16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DStorageRequestSourcePagesXbox {
+    /// Array of source physical page numbers.
+    pub source_page_array: *const usize,
+    /// Byte offset within the first source page.
+    pub source_page_offset: u16,
+}
+
+/// Source union of Xbox GDK `DSTORAGE_REQUEST` (`#[repr(C)]`, 16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union DStorageRequestSourceXbox {
+    /// File source descriptor.
+    pub file: DStorageRequestSourceFileXbox,
+    /// Virtual source memory pointer.
+    pub source: *const c_void,
+    /// Physical-page source descriptor.
+    pub pages: DStorageRequestSourcePagesXbox,
+}
+
+/// Public Xbox GDK `DSTORAGE_REQUEST` (`dstorage_xs.h`, `#[repr(C)]`, 72 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DStorageRequestXbox {
+    /// Request options bitfield (`+0x00`, 8 bytes).
+    pub options: DStorageRequestOptionsXbox,
+    /// Destination descriptor (`+0x08`, 16 bytes).
+    pub destination: DStorageRequestDestinationXbox,
+    /// Destination buffer size in bytes (`+0x18`, 4 bytes + 4 pad).
+    pub destination_size: u32,
+    /// Source descriptor (`+0x20`, 16 bytes).
+    pub source: DStorageRequestSourceXbox,
+    /// Source read/copy size in bytes (`+0x30`, 4 bytes).
+    pub source_size: u32,
+    /// Intermediate decompression/transform buffer size in bytes (`+0x34`, 4 bytes).
+    pub intermediate_size: u32,
+    /// User-defined cancellation tag (`+0x38`, 8 bytes).
+    pub cancellation_tag: u64,
+    /// Optional ANSI request name (`+0x40`, 8 bytes).
     pub name: *const u8,
 }
 
@@ -578,7 +729,7 @@ pub struct IDStorageQueueX2Vtbl {
     pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
     /// `IDStorageQueueX::EnqueueRequest` (slot 3).
     pub enqueue_request:
-        unsafe extern "win64" fn(this: *mut c_void, request: *const DStorageRequest),
+        unsafe extern "win64" fn(this: *mut c_void, request: *const DStorageRequestXbox),
     /// `IDStorageQueueX::EnqueueStatus` (slot 4).
     pub enqueue_status:
         unsafe extern "win64" fn(this: *mut c_void, status_array: *mut c_void, index: u32),
@@ -660,6 +811,7 @@ struct DStorageStatusArrayObject {
 #[derive(Clone, Copy)]
 enum QueuedOp {
     Request(DStorageRequest),
+    RequestXbox(DStorageRequestXbox),
     Status { array: usize, index: u32 },
     SetEvent(usize),
 }
@@ -1404,6 +1556,53 @@ unsafe extern "win64" fn queue_enqueue_request(this: *mut c_void, request: *cons
         .push(QueuedOp::Request(req));
 }
 
+unsafe extern "win64" fn queue_enqueue_request_xbox(
+    this: *mut c_void,
+    request: *const DStorageRequestXbox,
+) {
+    if this.is_null() || request.is_null() {
+        return;
+    }
+    let obj = unsafe { &*(this as *const DStorageQueueObject) };
+    if obj.closed.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: `request` is non-null and readable.
+    let req = unsafe { *request };
+    if crate::trace::hle_trace_stderr_enabled() {
+        let opts = req.options;
+        let src_off = if opts.source_is_physical_pages() {
+            // SAFETY: `source.pages` is active when `source_is_physical_pages()` is set.
+            unsafe { u64::from(req.source.pages.source_page_offset) }
+        } else if opts.source_type() == 0 {
+            // SAFETY: `source.file` is active when `source_type == 0` and
+            // `!opts.source_is_physical_pages()`.
+            unsafe { req.source.file.file_offset }
+        } else {
+            // SAFETY: `source.source` is active when `source_type == 1` and
+            // `!opts.source_is_physical_pages()`.
+            unsafe { req.source.source as u64 }
+        };
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueueX::EnqueueRequest(this={:#x}, opts={:#x}, src_type={}, zlib={}, bcpack={}, swizzle={}, dst_size={}, src_off={:#x}, src_size={}, tag={:#x})",
+            this as usize,
+            opts.as_u64,
+            opts.source_type(),
+            opts.zlib_decompress(),
+            opts.bcpack_mode(),
+            opts.swizzle_mode(),
+            req.destination_size,
+            src_off,
+            req.source_size,
+            req.cancellation_tag
+        ));
+    }
+    obj.pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(QueuedOp::RequestXbox(req));
+}
+
 unsafe extern "win64" fn queue_enqueue_status(
     this: *mut c_void,
     status_array: *mut c_void,
@@ -1524,6 +1723,140 @@ fn execute_request(req: &DStorageRequest) -> i32 {
     }
 }
 
+fn decompress_zlib_into(compressed: &[u8], dst: &mut [u8]) -> i32 {
+    use std::io::Read;
+
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed);
+    let mut written = 0usize;
+    while written < dst.len() {
+        match decoder.read(&mut dst[written..]) {
+            Ok(0) => return S_OK,
+            Ok(n) => written += n,
+            Err(_) => return E_FAIL,
+        }
+    }
+    // Probe one extra byte so `ZlibDecoder` completes EOF + Adler-32 validation
+    // and rejects streams whose decompressed length exceeds `dst.len()`.
+    let mut extra = [0u8; 1];
+    match decoder.read(&mut extra) {
+        Ok(0) => S_OK,
+        Ok(_) | Err(_) => E_FAIL,
+    }
+}
+
+fn execute_request_xbox(req: &DStorageRequestXbox) -> i32 {
+    let opts = req.options;
+    if opts.bcpack_mode() != 0
+        || opts.swizzle_mode() != 0
+        || opts.destination_is_physical_pages()
+        || opts.source_is_physical_pages()
+    {
+        return E_NOTIMPL;
+    }
+    let dst_len = req.destination_size as usize;
+    let src_len = req.source_size as usize;
+    if dst_len > MAX_DSTORAGE_REQUEST_BYTES || src_len > MAX_DSTORAGE_REQUEST_BYTES {
+        return E_INVALIDARG;
+    }
+    if dst_len == 0 {
+        return if src_len == 0 { S_OK } else { E_INVALIDARG };
+    }
+    // SAFETY: `destination.destination` is active when `!opts.destination_is_physical_pages()`.
+    let dst_ptr = unsafe { req.destination.destination };
+    if dst_ptr.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `dst_ptr` is non-null and writable for `dst_len` bytes.
+    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
+
+    match opts.source_type() {
+        0 => {
+            // SAFETY: `source.file` is active when `source_type == 0` and
+            // `!opts.source_is_physical_pages()`.
+            let src = unsafe { req.source.file };
+            if src.file.is_null() {
+                return E_POINTER;
+            }
+            // SAFETY: `src.file` is an `IDStorageFile*` (`DStorageFileObject`).
+            let file = unsafe { &*(src.file as *const DStorageFileObject) };
+            if file.closed.load(Ordering::Acquire) {
+                return E_INVALIDARG;
+            }
+            let Some(end) = src.file_offset.checked_add(u64::from(req.source_size)) else {
+                return E_HANDLE_EOF;
+            };
+            if end > file.file_size {
+                return E_HANDLE_EOF;
+            }
+            if !opts.zlib_decompress() {
+                if src_len > dst_len {
+                    return E_INVALIDARG;
+                }
+                match file
+                    .vfs
+                    .read_at(&file.handle, src.file_offset, &mut dst_slice[..src_len])
+                {
+                    Ok(n) if n == src_len => S_OK,
+                    Ok(_) => E_HANDLE_EOF,
+                    Err(_) => E_FAIL,
+                }
+            } else {
+                let mut compressed = vec![0u8; src_len];
+                match file
+                    .vfs
+                    .read_at(&file.handle, src.file_offset, &mut compressed)
+                {
+                    Ok(n) if n == src_len => decompress_zlib_into(&compressed, dst_slice),
+                    Ok(_) => E_HANDLE_EOF,
+                    Err(_) => E_FAIL,
+                }
+            }
+        }
+        1 => {
+            // SAFETY: `source.source` is active when `source_type == 1` and
+            // `!opts.source_is_physical_pages()`.
+            let src_ptr = unsafe { req.source.source };
+            if src_len > 0 && src_ptr.is_null() {
+                return E_POINTER;
+            }
+            if !opts.zlib_decompress() {
+                if src_len > dst_len {
+                    return E_INVALIDARG;
+                }
+                if src_len > 0 {
+                    // SAFETY: `src_ptr` is non-null and readable for `src_len` bytes.
+                    let src_slice =
+                        unsafe { std::slice::from_raw_parts(src_ptr as *const u8, src_len) };
+                    dst_slice[..src_len].copy_from_slice(src_slice);
+                }
+                S_OK
+            } else {
+                let src_slice = if src_len == 0 {
+                    &[]
+                } else {
+                    // SAFETY: `src_ptr` is non-null and readable for `src_len` bytes.
+                    unsafe { std::slice::from_raw_parts(src_ptr as *const u8, src_len) }
+                };
+                decompress_zlib_into(src_slice, dst_slice)
+            }
+        }
+        _ => E_INVALIDARG,
+    }
+}
+
+fn record_request_failure(obj: &DStorageQueueObject, hr: i32, cancellation_tag: u64) {
+    let mut state = obj.error_state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.record.failure_count == 0 {
+        state.record.first_failure_hresult = hr;
+        state.record.first_failure_command_type = 0;
+        state.record.failed_request_tag = cancellation_tag;
+    }
+    state.record.failure_count = state.record.failure_count.saturating_add(1);
+    if let Some(ctx) = KernelContext::current() {
+        state.error_events.retain(|&h| ctx.set_event(h).is_ok());
+    }
+}
+
 unsafe extern "win64" fn queue_submit(this: *mut c_void) {
     if this.is_null() {
         return;
@@ -1536,33 +1869,41 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
         let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
     };
-    if crate::trace::hle_trace_stderr_enabled() {
-        crate::trace::record_hle_call(format!(
-            "IDStorageQueue::Submit(this={:#x}, ops={})",
-            this as usize,
-            ops.len()
-        ));
-    }
-
+    let op_count = ops.len();
+    let mut ok_count = 0usize;
+    let mut fail_count = 0usize;
+    let mut first_hr = S_OK;
     let mut batch_hr = S_OK;
     for op in ops {
         match op {
             QueuedOp::Request(req) => {
                 let hr = execute_request(&req);
-                if hr != S_OK {
+                if hr == S_OK {
+                    ok_count += 1;
+                } else {
+                    fail_count += 1;
+                    if first_hr == S_OK {
+                        first_hr = hr;
+                    }
                     if batch_hr == S_OK {
                         batch_hr = hr;
                     }
-                    let mut state = obj.error_state.lock().unwrap_or_else(|e| e.into_inner());
-                    if state.record.failure_count == 0 {
-                        state.record.first_failure_hresult = hr;
-                        state.record.first_failure_command_type = 0;
-                        state.record.failed_request_tag = req.cancellation_tag;
+                    record_request_failure(obj, hr, req.cancellation_tag);
+                }
+            }
+            QueuedOp::RequestXbox(req) => {
+                let hr = execute_request_xbox(&req);
+                if hr == S_OK {
+                    ok_count += 1;
+                } else {
+                    fail_count += 1;
+                    if first_hr == S_OK {
+                        first_hr = hr;
                     }
-                    state.record.failure_count = state.record.failure_count.saturating_add(1);
-                    if let Some(ctx) = KernelContext::current() {
-                        state.error_events.retain(|&h| ctx.set_event(h).is_ok());
+                    if batch_hr == S_OK {
+                        batch_hr = hr;
                     }
+                    record_request_failure(obj, hr, req.cancellation_tag);
                 }
             }
             QueuedOp::Status { array, index } => {
@@ -1584,6 +1925,12 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
             }
         }
     }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IDStorageQueue::Submit(this={:#x}, ops={op_count}, ok={ok_count}, fail={fail_count}, first_hr={first_hr:#x})",
+            this as usize
+        ));
+    }
 }
 
 unsafe extern "win64" fn queue_cancel_requests_with_tag(this: *mut c_void, mask: u64, value: u64) {
@@ -1594,6 +1941,7 @@ unsafe extern "win64" fn queue_cancel_requests_with_tag(this: *mut c_void, mask:
     let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|op| match op {
         QueuedOp::Request(req) => (req.cancellation_tag & mask) != value,
+        QueuedOp::RequestXbox(req) => (req.cancellation_tag & mask) != value,
         _ => true,
     });
 }
@@ -1774,7 +2122,7 @@ fn dstorage_queue_x2_vtbl() -> &'static IDStorageQueueX2Vtbl {
             query_interface: queue_query_interface,
             add_ref: queue_add_ref,
             release: queue_release,
-            enqueue_request: queue_enqueue_request,
+            enqueue_request: queue_enqueue_request_xbox,
             enqueue_status: queue_enqueue_status,
             enqueue_signal: queue_enqueue_signal,
             submit: queue_submit,
