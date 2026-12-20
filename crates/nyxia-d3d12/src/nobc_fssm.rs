@@ -47,8 +47,9 @@ use gfx10_spv::gfx10::{self, Fields, Operand};
 use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
 use gfx10_spv::spirv::{
-    EmitOptions, HeapBinding, HeapKind, ParamWidths, RootBlock, RootShape, SgprBinding,
-    VertexOptions, emit_compute_root_with, emit_fragment_root_with, emit_vertex_root_with,
+    EmitOptions, HeapBinding, HeapKind, HelperLanePolicy, ParamWidths, RootBlock, RootShape,
+    SgprBinding, VertexOptions, emit_compute_root_with, emit_fragment_root_with_options,
+    emit_vertex_root_with,
 };
 
 use crate::dxbc::{DxbcContainer, DxbcSignatureElement};
@@ -3036,7 +3037,7 @@ fn fields_has_exec_hi_mask(fields: &Fields) -> bool {
     }
 }
 
-/// Detect whether a decoded compute shader executes in Wave64 mode.
+/// Detect whether a decoded compute or fragment shader executes in Wave64 mode.
 ///
 /// Scans all instruction encodings for explicit `exec_hi` (`127`) mask operands
 /// and classifies SALU mask ops:
@@ -3059,7 +3060,7 @@ fn fields_has_exec_hi_mask(fields: &Fields) -> bool {
 /// Wave32 and Wave64) and are intentionally not treated as Wave64-only evidence.
 /// Fails closed when explicit `exec_hi` contradicts Wave32-only ops or when
 /// 32-bit and 64-bit mask ops mix without an unambiguous wave-width indicator.
-pub fn detect_compute_wave64(decoded: &[gfx10::Instruction]) -> Result<bool, ShaderBridgeError> {
+pub fn detect_wave64(decoded: &[gfx10::Instruction]) -> Result<bool, ShaderBridgeError> {
     let mut has_exec_hi = false;
     let mut has_b64_saveexec_wqm = false;
     let mut has_strong_w32 = false;
@@ -3091,7 +3092,7 @@ pub fn detect_compute_wave64(decoded: &[gfx10::Instruction]) -> Result<bool, Sha
     }
     if has_exec_hi && has_strong_w32 {
         return Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM compute shader mixes hi-half Wave64 mask registers with Wave32-only mask operations",
+            "NOBC FSSM shader mixes hi-half Wave64 mask registers with Wave32-only mask operations",
         ));
     }
     if has_exec_hi {
@@ -3105,7 +3106,7 @@ pub fn detect_compute_wave64(decoded: &[gfx10::Instruction]) -> Result<bool, Sha
     }
     if has_pair_w64 && has_lo_b32 {
         return Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM compute shader mixes 32-bit and 64-bit mask operations without unambiguous wave width",
+            "NOBC FSSM shader mixes 32-bit and 64-bit mask operations without unambiguous wave width",
         ));
     }
     Ok(has_pair_w64)
@@ -3176,7 +3177,7 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
         None
     };
 
-    // Validate raw decoding upfront and detect Wave64 lane-mask usage for compute.
+    // Validate raw decoding upfront and detect Wave64 lane-mask usage for compute and fragment.
     let decoded = gfx10::decode(&unpacked.isa).map_err(|e| {
         maybe_emit_fssm_spv_err_diag(
             expected_stage,
@@ -3189,8 +3190,8 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
         );
         ShaderBridgeError::Gfx10Spv(e)
     })?;
-    let wave64 = if expected_stage == ShaderStage::Compute {
-        detect_compute_wave64(&decoded)?
+    let wave64 = if matches!(expected_stage, ShaderStage::Compute | ShaderStage::Fragment) {
+        detect_wave64(&decoded)?
     } else {
         false
     };
@@ -3324,7 +3325,28 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
         )
         .map_err(|e| spv_err("emit_vertex", e))?,
         ShaderStage::Fragment => {
-            emit_fragment_root_with(&program, &io, &root_block, &bindings, &widths)
+            let has_movrel = program.blocks.iter().any(|b| {
+                b.insts.iter().any(|inst| {
+                    matches!(
+                        inst.name(),
+                        "v_movrels_b32"
+                            | "v_movreld_b32"
+                            | "v_movrelsd_b32"
+                            | "v_movrelsd_2_b32"
+                            | "v_swaprel_b32"
+                    )
+                })
+            });
+            let opts = if has_movrel {
+                // `gfx10-spv` refuses `v_movrel*` in Fragment under `Strict`
+                // because preserved window registers aren't tracked as
+                // explicit operand reads; `Approximate` lowers them cleanly
+                // through a function-scope register array.
+                EmitOptions::default().with_helper_lane_policy(HelperLanePolicy::Approximate)
+            } else {
+                EmitOptions::default()
+            };
+            emit_fragment_root_with_options(&program, &io, &root_block, &bindings, &widths, opts)
                 .map_err(|e| spv_err("emit_fragment", e))?
         }
         ShaderStage::Compute => {
@@ -4235,9 +4257,22 @@ fn derive_stage_inputs(
                         ));
                     }
                     // RDNA2 SPI_PS_INPUT_ADDR places Position(0..=3) immediately after
-                    // the 2-VGPR PerspectiveCenter barycentric pair (v0, v1), or at v0
-                    // when no barycentrics are enabled.
-                    let mut next_vgpr = if mapped_vgprs.is_empty() { 0u8 } else { 2u8 };
+                    // the 2-VGPR PerspectiveCenter barycentric pair (v0, v1). Even when
+                    // no `v_interp_p1`/`p2` barycentrics are present, `SPI_PS_INPUT_ENA`
+                    // still reserves `(v0, v1)` for `PERSP_CENTER`, placing `SV_Position`
+                    // at `v2..` when `(v0, v1)` are unread and `v2` is read.
+                    let mut next_vgpr = if mapped_vgprs.is_empty() {
+                        if !real_vgpr_reads.contains(&0)
+                            && !real_vgpr_reads.contains(&1)
+                            && real_vgpr_reads.contains(&2)
+                        {
+                            2u8
+                        } else {
+                            0u8
+                        }
+                    } else {
+                        2u8
+                    };
                     for ch in 0u8..4 {
                         if (pos_mask & (1 << ch)) != 0 {
                             mapped_vgprs.insert(next_vgpr, Input::Position(ch));
@@ -4247,22 +4282,190 @@ fn derive_stage_inputs(
                 }
             }
 
-            for &reg in real_vgpr_reads {
-                let Some(&input) = mapped_vgprs.get(&reg) else {
-                    maybe_emit_fssm_vgpr_diag(
-                        stage,
-                        "fragment_vgpr_unmapped",
-                        real_vgpr_reads,
-                        &container.inputs,
-                        unpacked,
-                    );
-                    return Err(ShaderBridgeError::Unsupported(
-                        "NOBC FSSM fragment VGPR input mapping unavailable",
-                    ));
-                };
-                if let Some(val) = find_input(Reg::V(reg)) {
-                    io_inputs.push((val, input));
+            let mut entry_vgprs: HashMap<Value, u8> = HashMap::new();
+            for &(reg, val) in &program.inputs {
+                if let Reg::V(r) = reg {
+                    entry_vgprs.insert(val, r);
                 }
+            }
+
+            let mut local_written_vgprs: HashSet<u8> = HashSet::new();
+            let mut movrel_write_bases: Vec<u8> = Vec::new();
+            let mut saw_valid_use: HashSet<Value> = HashSet::new();
+            let mut has_disallowed_use: HashSet<Value> = HashSet::new();
+            if has_unmapped {
+                for block in &program.blocks {
+                    for inst in &block.insts {
+                        let name = inst.name();
+                        if matches!(
+                            name,
+                            "v_movreld_b32"
+                                | "v_movrelsd_b32"
+                                | "v_movrelsd_2_b32"
+                                | "v_swaprel_b32"
+                        ) && let Fields::Valu(v) = &inst.fields
+                            && let Some(Operand::Vector { reg: base_d, .. }) = v.dst
+                        {
+                            movrel_write_bases.push(base_d);
+                        }
+                        if name != "v_swap_b32" {
+                            for &(wreg, _) in &inst.writes {
+                                if let Reg::V(r) = wreg {
+                                    local_written_vgprs.insert(r);
+                                }
+                            }
+                        }
+                    }
+                }
+                let window_has_write = |base: u8, reg: u8| -> bool {
+                    local_written_vgprs.contains(&base)
+                        || movrel_write_bases.iter().any(|&d| d <= reg)
+                };
+
+                for block in &program.blocks {
+                    for phi in &block.phis {
+                        for &arg in &phi.args {
+                            let Some(&entry_r) = entry_vgprs.get(&arg) else {
+                                continue;
+                            };
+                            let has_local_sibling = phi
+                                .args
+                                .iter()
+                                .any(|&a| a != arg && !entry_vgprs.contains_key(&a));
+                            if phi.reg == Reg::V(entry_r) && has_local_sibling {
+                                saw_valid_use.insert(arg);
+                            } else {
+                                has_disallowed_use.insert(arg);
+                            }
+                        }
+                    }
+                    for inst in &block.insts {
+                        let name = inst.name();
+                        let movrel_info = match (&inst.fields, name) {
+                            (
+                                Fields::Valu(v),
+                                "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32"
+                                | "v_movrelsd_2_b32" | "v_swaprel_b32",
+                            ) => {
+                                let src_base = match v.src.first() {
+                                    Some(Operand::Vector { reg, .. }) => Some(*reg),
+                                    _ => None,
+                                };
+                                let dst_base = match v.dst {
+                                    Some(Operand::Vector { reg, .. }) => Some(reg),
+                                    _ => None,
+                                };
+                                let src_is_direct = name == "v_movreld_b32";
+                                let (src_idx_base, dst_idx_base) = match name {
+                                    "v_movrels_b32" => (src_base, None),
+                                    "v_movreld_b32" => (None, dst_base),
+                                    _ => (src_base, dst_base),
+                                };
+                                let direct_src_range = if src_is_direct {
+                                    match v.src.first() {
+                                        Some(Operand::Vector { reg, dwords }) => {
+                                            Some((*reg, reg.saturating_add(*dwords)))
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                Some((src_idx_base, dst_idx_base, direct_src_range))
+                            }
+                            _ => None,
+                        };
+                        for &(rreg, val) in &inst.reads {
+                            let Some(&entry_r) = entry_vgprs.get(&val) else {
+                                continue;
+                            };
+                            // Ignore inactive-lane preserved destination old values on
+                            // non-swap, non-indexed VALU writes when the register is not
+                            // also read as a source operand (matching `collect_real_source_reads`).
+                            let is_inactive_lane_dst_old_val = !matches!(
+                                name,
+                                "v_swap_b32"
+                                    | "v_movreld_b32"
+                                    | "v_movrelsd_b32"
+                                    | "v_movrelsd_2_b32"
+                                    | "v_swaprel_b32"
+                            ) && match &inst.fields {
+                                Fields::Valu(v) => {
+                                    let in_dst = matches!(
+                                        v.dst,
+                                        Some(Operand::Vector { reg: d, dwords })
+                                            if rreg == Reg::V(entry_r)
+                                                && entry_r >= d
+                                                && entry_r < d.saturating_add(dwords)
+                                    );
+                                    let in_src = v.src.iter().any(|op| {
+                                        matches!(
+                                            *op,
+                                            Operand::Vector { reg: s, dwords }
+                                                if entry_r >= s && entry_r < s.saturating_add(dwords)
+                                        )
+                                    });
+                                    in_dst && !in_src
+                                }
+                                _ => false,
+                            };
+                            if is_inactive_lane_dst_old_val {
+                                continue;
+                            }
+                            let allowed = if let Some((src_idx, dst_idx, direct_src_range)) =
+                                movrel_info
+                            {
+                                let hits_direct_src = direct_src_range
+                                    .is_some_and(|(lo, hi)| entry_r >= lo && entry_r < hi);
+                                let in_src_win = src_idx
+                                    .is_some_and(|b| entry_r >= b && window_has_write(b, entry_r));
+                                let in_dst_win = dst_idx
+                                    .is_some_and(|b| entry_r >= b && window_has_write(b, entry_r));
+                                !hits_direct_src
+                                    && rreg == Reg::V(entry_r)
+                                    && (in_src_win || in_dst_win)
+                            } else {
+                                false
+                            };
+                            if allowed {
+                                saw_valid_use.insert(val);
+                            } else {
+                                has_disallowed_use.insert(val);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Allow an unmapped fragment VGPR only when every use of its entry
+            // SSA value is either:
+            // 1. a phi arm on the same VGPR with at least one non-entry sibling arm, or
+            // 2. an indexed `v_movrel*`/`v_swaprel_b32` window element (`reg >= base`,
+            //    never the implicit `v0` lane index or a direct source operand) whose
+            //    window has at least one local write in `program`.
+            for &reg in real_vgpr_reads {
+                if let Some(&input) = mapped_vgprs.get(&reg) {
+                    if let Some(val) = find_input(Reg::V(reg)) {
+                        io_inputs.push((val, input));
+                    }
+                    continue;
+                }
+                let is_proven_scratch = find_input(Reg::V(reg)).is_some_and(|val| {
+                    saw_valid_use.contains(&val) && !has_disallowed_use.contains(&val)
+                });
+                if is_proven_scratch {
+                    continue;
+                }
+                maybe_emit_fssm_vgpr_diag(
+                    stage,
+                    "fragment_vgpr_unmapped",
+                    real_vgpr_reads,
+                    &container.inputs,
+                    unpacked,
+                );
+                return Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM fragment VGPR input mapping unavailable",
+                ));
             }
         }
         ShaderStage::Compute => {
@@ -4696,28 +4899,83 @@ fn collect_real_source_reads_inner(
     }
 
     // In GFX10.3 fragment shaders, the hardware passes `PRIM_MASK` in an entry
-    // SGPR and the prolog copies it into `m0` solely for `v_interp_*`.
-    let m0_other = if stage == ShaderStage::Fragment {
-        program
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .find(|inst| {
-                inst.read(Reg::S(M0_SGPR)).is_some()
-                    && !matches!(inst.fields, Fields::Vintrp { .. })
-                    && !matches!(
-                        (&inst.fields, inst.name()),
-                        (
-                            Fields::Valu(_),
-                            "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16"
-                        )
-                    )
-            })
-            .map(|inst| inst.name())
-    } else {
+    // SGPR and the prolog copies it into `m0` solely for `v_interp_*`. Track
+    // consumers per SSA value of `m0` so a later overwrite of `m0` for
+    // `v_movreld_b32`/`v_movrels_b32` does not block eliding a distinct entry
+    // `s_mov_b32 m0, s<N>` whose value feeds only `v_interp_*`.
+    #[derive(Clone, Copy)]
+    enum M0Consumer {
+        Vintrp,
+        Phi(Value),
+        Other(&'static str),
+    }
+
+    let is_vintrp_m0_user = |inst: &ir::Inst| -> bool {
+        matches!(inst.fields, Fields::Vintrp { .. })
+            || matches!(
+                (&inst.fields, inst.name()),
+                (
+                    Fields::Valu(_),
+                    "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16"
+                )
+            )
+    };
+
+    let mut m0_consumers: HashMap<Value, Vec<M0Consumer>> = HashMap::new();
+    if stage == ShaderStage::Fragment {
+        for block in &program.blocks {
+            for phi in &block.phis {
+                if phi.reg == Reg::S(M0_SGPR) {
+                    for &arg in &phi.args {
+                        m0_consumers
+                            .entry(arg)
+                            .or_default()
+                            .push(M0Consumer::Phi(phi.value));
+                    }
+                } else {
+                    for &arg in &phi.args {
+                        m0_consumers
+                            .entry(arg)
+                            .or_default()
+                            .push(M0Consumer::Other("phi_non_m0"));
+                    }
+                }
+            }
+            for inst in &block.insts {
+                if let Some(val) = inst.read(Reg::S(M0_SGPR)) {
+                    let consumer = if is_vintrp_m0_user(inst) {
+                        M0Consumer::Vintrp
+                    } else {
+                        M0Consumer::Other(inst.name())
+                    };
+                    m0_consumers.entry(val).or_default().push(consumer);
+                }
+            }
+        }
+    }
+
+    let m0_val_other = |start: Value| -> Option<&'static str> {
+        let mut visited = HashSet::new();
+        let mut stack = vec![start];
+        while let Some(val) = stack.pop() {
+            if !visited.insert(val) {
+                continue;
+            }
+            let Some(cons) = m0_consumers.get(&val) else {
+                continue;
+            };
+            for &c in cons {
+                match c {
+                    M0Consumer::Vintrp => {}
+                    M0Consumer::Phi(phi_val) => stack.push(phi_val),
+                    M0Consumer::Other(name) => return Some(name),
+                }
+            }
+        }
         None
     };
-    let m0_only_for_vintrp = stage == ShaderStage::Fragment && m0_other.is_none();
+
+    let mut m0_other: Option<&'static str> = None;
 
     let mut entry_vgprs: HashMap<Value, u8> = HashMap::new();
     let mut entry_sgprs: HashMap<Value, u8> = HashMap::new();
@@ -4743,7 +5001,7 @@ fn collect_real_source_reads_inner(
         let mut m0_inits: Vec<PrimM0Init> = Vec::new();
         let mut unverified_entry_s_movs: Vec<(u8, usize)> = Vec::new();
         let mut entry_copy_candidates: Vec<(u8, usize, Value)> = Vec::new();
-        let mut entry_m0_candidates: Vec<(u8, usize, Value)> = Vec::new();
+        let mut entry_m0_candidates: Vec<(u8, usize, Option<&'static str>)> = Vec::new();
 
         for block in &program.blocks {
             for phi in &block.phis {
@@ -4783,6 +5041,23 @@ fn collect_real_source_reads_inner(
                         && let Some(src_val) = inst.read(Reg::S(*s))
                     {
                         if *d == M0_SGPR {
+                            if let Some(dst_val) = inst.write(Reg::S(M0_SGPR))
+                                && let Some(other_name) = m0_val_other(dst_val)
+                            {
+                                m0_other.get_or_insert(other_name);
+                                consumers
+                                    .entry(src_val)
+                                    .or_default()
+                                    .push(PrimConsumer::Other("m0_not_vintrp_only"));
+                                if let Some(&entry_sgpr) = entry_sgprs.get(&src_val) {
+                                    entry_m0_candidates.push((
+                                        entry_sgpr,
+                                        inst.machine.offset,
+                                        Some(other_name),
+                                    ));
+                                }
+                                continue;
+                            }
                             m0_inits.push(PrimM0Init {
                                 offset: inst.machine.offset,
                                 src_val,
@@ -4792,11 +5067,7 @@ fn collect_real_source_reads_inner(
                                 .or_default()
                                 .push(PrimConsumer::M0Init(src_val));
                             if let Some(&entry_sgpr) = entry_sgprs.get(&src_val) {
-                                entry_m0_candidates.push((
-                                    entry_sgpr,
-                                    inst.machine.offset,
-                                    src_val,
-                                ));
+                                entry_m0_candidates.push((entry_sgpr, inst.machine.offset, None));
                             }
                             continue;
                         }
@@ -4879,58 +5150,52 @@ fn collect_real_source_reads_inner(
         // another copy/phi already proved `m0_only`. Requiring membership before
         // insertion ensures cycles can never falsely qualify.
         let mut m0_only_values: HashSet<Value> = HashSet::new();
-        if m0_only_for_vintrp {
-            for _ in 0..MAX_PRIM_MASK_FIXPOINT_ITERS {
-                let mut changed = false;
-                let candidate_iter = copy_defs.keys().chain(gp_sgpr_phis.keys()).copied();
-                for val in candidate_iter {
-                    if m0_only_values.contains(&val) {
-                        continue;
-                    }
-                    let Some(cons) = consumers.get(&val) else {
-                        continue;
-                    };
-                    if cons.is_empty() {
-                        continue;
-                    }
-                    let all_m0_only = cons.iter().all(|c| match *c {
-                        PrimConsumer::M0Init(src_val) => from_entry_sgpr.contains(&src_val),
-                        PrimConsumer::Copy(dst_val) | PrimConsumer::Phi(dst_val) => {
-                            m0_only_values.contains(&dst_val)
-                        }
-                        PrimConsumer::Other(_) => false,
-                    });
-                    if all_m0_only {
-                        changed |= m0_only_values.insert(val);
-                    }
+        for _ in 0..MAX_PRIM_MASK_FIXPOINT_ITERS {
+            let mut changed = false;
+            let candidate_iter = copy_defs.keys().chain(gp_sgpr_phis.keys()).copied();
+            for val in candidate_iter {
+                if m0_only_values.contains(&val) {
+                    continue;
                 }
-                if !changed {
-                    break;
+                let Some(cons) = consumers.get(&val) else {
+                    continue;
+                };
+                if cons.is_empty() {
+                    continue;
+                }
+                let all_m0_only = cons.iter().all(|c| match *c {
+                    PrimConsumer::M0Init(src_val) => from_entry_sgpr.contains(&src_val),
+                    PrimConsumer::Copy(dst_val) | PrimConsumer::Phi(dst_val) => {
+                        m0_only_values.contains(&dst_val)
+                    }
+                    PrimConsumer::Other(_) => false,
+                });
+                if all_m0_only {
+                    changed |= m0_only_values.insert(val);
                 }
             }
+            if !changed {
+                break;
+            }
+        }
 
-            for init in &m0_inits {
-                if (entry_sgprs.contains_key(&init.src_val)
-                    || m0_only_values.contains(&init.src_val))
-                    && prim_mask_m0_inits_set.insert(init.offset)
-                {
-                    prim_mask_m0_inits.push(init.offset);
-                }
+        for init in &m0_inits {
+            if (entry_sgprs.contains_key(&init.src_val) || m0_only_values.contains(&init.src_val))
+                && prim_mask_m0_inits_set.insert(init.offset)
+            {
+                prim_mask_m0_inits.push(init.offset);
             }
-            for (&dst_val, def) in &copy_defs {
-                if m0_only_values.contains(&dst_val)
-                    && from_entry_sgpr.contains(&dst_val)
-                    && prim_mask_m0_inits_set.insert(def.offset)
-                {
-                    prim_mask_m0_inits.push(def.offset);
-                }
+        }
+        for (&dst_val, def) in &copy_defs {
+            if m0_only_values.contains(&dst_val)
+                && from_entry_sgpr.contains(&dst_val)
+                && prim_mask_m0_inits_set.insert(def.offset)
+            {
+                prim_mask_m0_inits.push(def.offset);
             }
         }
 
         let classify_copy_skip = |start_val: Value| -> String {
-            if !m0_only_for_vintrp {
-                return "m0_not_vintrp_only".to_string();
-            }
             let Some(start_cons) = consumers.get(&start_val) else {
                 return "no_m0_consumer".to_string();
             };
@@ -4966,6 +5231,9 @@ fn collect_real_source_reads_inner(
                         PrimConsumer::Other("unverified_word") => {
                             return "unverified_word".to_string();
                         }
+                        PrimConsumer::Other("m0_not_vintrp_only") => {
+                            return "m0_not_vintrp_only".to_string();
+                        }
                         PrimConsumer::Other(name) => {
                             return format!("non_m0_consumer({name})");
                         }
@@ -4990,9 +5258,9 @@ fn collect_real_source_reads_inner(
                     .or_insert_with(|| "unverified_word".to_string());
             }
         }
-        for (sgpr, off, _src_val) in entry_m0_candidates {
+        for (sgpr, off, blocked_by) in entry_m0_candidates {
             if !prim_mask_m0_inits_set.contains(&off) {
-                let reason = if !m0_only_for_vintrp {
+                let reason = if blocked_by.is_some() {
                     "m0_not_vintrp_only"
                 } else {
                     "non_entry_src"
@@ -5874,7 +6142,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_compute_wave64_classifies_mask_ops() {
+    fn detect_wave64_classifies_mask_ops() {
         let decode_words = |words: &[u32]| {
             let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
             gfx10::decode(&bytes).expect("decode")
@@ -5888,42 +6156,42 @@ mod tests {
 
         // Pure Wave64 mask ops -> Ok(true).
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x24, 0, 0x6A), // s_and_saveexec_b64 s[0:1], vcc
                 S_ENDPGM,
             ])),
             Ok(true)
         ));
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x04, 0x7E, 0x6A), // s_mov_b64 exec, vcc
                 S_ENDPGM,
             ])),
             Ok(true)
         ));
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop2(0x15, 0x6A, 0x7E, 0), // s_andn2_b64 vcc, exec, s[0:1]
                 S_ENDPGM,
             ])),
             Ok(true)
         ));
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x10, 0, 0x6A), // s_bcnt1_i32_b64 s0, vcc
                 S_ENDPGM,
             ])),
             Ok(true)
         ));
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x0A, 0, 0), // s_wqm_b64 s[0:1], s[0:1]
                 S_ENDPGM,
             ])),
             Ok(true)
         ));
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x3A, 0, 0), // s_andn2_wrexec_b64 s[0:1], s[0:1]
                 S_ENDPGM,
             ])),
@@ -5932,7 +6200,7 @@ mod tests {
 
         // Split Wave64 exec (exec_lo + exec_hi) -> Ok(true).
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x03, 0x7E, 0), // s_mov_b32 exec_lo, s0
                 sop1(0x03, 0x7F, 1), // s_mov_b32 exec_hi, s1
                 S_ENDPGM,
@@ -5942,7 +6210,7 @@ mod tests {
 
         // Strong Wave64 + 32-bit low-half op -> Ok(true).
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x24, 0, 0x6A),    // s_and_saveexec_b64 s[0:1], vcc
                 sop1(0x1D, 0x7E, 0x80), // s_bitset1_b32 exec_lo, 0
                 S_ENDPGM,
@@ -5952,14 +6220,14 @@ mod tests {
 
         // Non-_b64 2-dword SALU ops (_u64 / _i64) on vcc/exec -> Ok(true).
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sopc(0x12, 0x6A, 0), // s_cmp_eq_u64 vcc, s[0:1]
                 S_ENDPGM,
             ])),
             Ok(true)
         ));
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop2(0x23, 0x6A, 0, 2), // s_ashr_i64 vcc, s[0:1], s2
                 S_ENDPGM,
             ])),
@@ -5969,14 +6237,14 @@ mod tests {
         // `vcc_hi` (107) is an ordinary scratch SGPR in Wave32 (gfx10-spv Ty::U32),
         // so it must NOT trigger Wave64 or conflict with Wave32-only saveexec_b32.
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x03, 0x6B, 0), // s_mov_b32 vcc_hi, s0
                 S_ENDPGM,
             ])),
             Ok(false)
         ));
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x3C, 4, 0x7E), // s_and_saveexec_b32 s4, exec_lo
                 sop1(0x03, 0x6B, 0), // s_mov_b32 vcc_hi, s0
                 S_ENDPGM,
@@ -5986,7 +6254,7 @@ mod tests {
 
         // VALU v_readlane_b32 / v_writelane_b32 referencing exec_hi (127) -> Ok(true).
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 0xD760_007F, // v_readlane_b32 exec_hi, v0, s0 (w0)
                 0x0000_0100, // (w1)
                 S_ENDPGM,
@@ -5994,7 +6262,7 @@ mod tests {
             Ok(true)
         ));
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 0xD761_0000, // v_writelane_b32 v0, exec_hi, s0 (w0)
                 0x0000_007F, // (w1)
                 S_ENDPGM,
@@ -6004,28 +6272,28 @@ mod tests {
 
         // Pure Wave32 mask ops -> Ok(false).
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x3C, 0, 0x7E), // s_and_saveexec_b32 s0, exec_lo
                 S_ENDPGM,
             ])),
             Ok(false)
         ));
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x03, 0x7E, 0x6A), // s_mov_b32 exec_lo, vcc_lo
                 S_ENDPGM,
             ])),
             Ok(false)
         ));
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop2(0x0E, 0x6A, 0x7E, 0), // s_and_b32 vcc_lo, exec_lo, s0
                 S_ENDPGM,
             ])),
             Ok(false)
         ));
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x09, 0, 0), // s_wqm_b32 s0, s0
                 S_ENDPGM,
             ])),
@@ -6034,7 +6302,7 @@ mod tests {
 
         // Wave32 strong + *_b64 lane-mask op (gfx10-spv Wave32 form) -> Ok(false).
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x3C, 0, 0x7E),    // s_and_saveexec_b32 s0, exec_lo
                 sop2(0x0F, 0x6A, 0, 2), // s_and_b64 vcc, s[0:1], s[2:3]
                 S_ENDPGM,
@@ -6044,7 +6312,7 @@ mod tests {
 
         // Wave32-only saveexec_b32 resolves name-only saveexec_b64 mix to Wave32 (matching gfx10-spv).
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x24, 0, 0x6A), // s_and_saveexec_b64 s[0:1], vcc
                 sop1(0x3C, 4, 0x7E), // s_and_saveexec_b32 s4, exec_lo
                 S_ENDPGM,
@@ -6054,31 +6322,31 @@ mod tests {
 
         // Explicit hi-half register (exec_hi) contradicting Wave32-only saveexec_b32 -> Err(Unsupported).
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop1(0x3C, 4, 0x7E), // s_and_saveexec_b32 s4, exec_lo
                 sop1(0x03, 0x7F, 0), // s_mov_b32 exec_hi, s0
                 S_ENDPGM,
             ])),
             Err(ShaderBridgeError::Unsupported(
-                "NOBC FSSM compute shader mixes hi-half Wave64 mask registers with Wave32-only mask operations"
+                "NOBC FSSM shader mixes hi-half Wave64 mask registers with Wave32-only mask operations"
             ))
         ));
 
         // Ambiguous pair _b64 + low-half _b32 without strong indicator -> Err(Unsupported).
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 sop2(0x0F, 0x6A, 0, 2), // s_and_b64 vcc, s[0:1], s[2:3]
                 sop1(0x03, 0x7E, 0),    // s_mov_b32 exec_lo, s0
                 S_ENDPGM,
             ])),
             Err(ShaderBridgeError::Unsupported(
-                "NOBC FSSM compute shader mixes 32-bit and 64-bit mask operations without unambiguous wave width"
+                "NOBC FSSM shader mixes 32-bit and 64-bit mask operations without unambiguous wave width"
             ))
         ));
 
         // SOPP s_cbranch_execz alone is wave-width-neutral -> Ok(false).
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 0xBF88_0001, // s_cbranch_execz +1 -> S_ENDPGM
                 S_NOP_0,
                 S_ENDPGM,
@@ -6088,7 +6356,7 @@ mod tests {
 
         // Straight-line / non-mask _b64 or _b32 ops -> Ok(false).
         assert!(matches!(
-            detect_compute_wave64(&decode_words(&[
+            detect_wave64(&decode_words(&[
                 0x4A06_0302u32,   // v_add_nc_u32 v3, v2, v1
                 sop1(0x04, 0, 2), // s_mov_b64 s[0:1], s[2:3]
                 sop1(0x03, 4, 5), // s_mov_b32 s4, s5
