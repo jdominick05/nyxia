@@ -83,7 +83,7 @@ impl LayeredVfs {
         from_layer: usize,
         blake3: &[u8; 32],
         raw_len: u32,
-    ) -> VfsResult<Vec<u8>> {
+    ) -> VfsResult<Arc<[u8]>> {
         for layer in self.layers[..from_layer].iter().rev() {
             if let Some(szvd) = layer.as_szvd()
                 && let Some(bytes) = szvd.read_chunk_by_hash(blake3, raw_len)?
