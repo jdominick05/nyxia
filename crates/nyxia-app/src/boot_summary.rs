@@ -8,7 +8,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use gantry_host::vkhost::PipelineCacheInitStatus;
+
 use crate::boot_cli::BootStage;
+use crate::pipeline_cache::{
+    PipelineCacheLoadOutcome, pipeline_cache_init_status_str, pipeline_cache_reject_reason_str,
+};
 
 /// Environment variable that enables bounded `nyxia-d3d12` stderr trace lines (presence-only).
 pub(crate) const D3D12_TRACE_ENV: &str = "NYXIA_TRACE_D3D12";
@@ -225,6 +230,70 @@ pub(crate) struct FssmShaderCompilationSummary {
     pub(crate) approx_and_bvh_stub_ok: u64,
 }
 
+/// Privacy-safe summary of `VkPipelineCache` loading and initialization.
+///
+/// Intentionally contains no host file paths, driver strings, or UUID bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PipelineCacheSummary {
+    /// Stable `snake_case` initialization status token from `VkHost::pipeline_cache_init_status`.
+    pub(crate) status: String,
+    /// Outcome of loading the requested cache file (`"loaded"`, `"missing"`, or `"read_failed"`).
+    pub(crate) load_outcome: String,
+    /// Byte length of the cache blob supplied to `VkHost::with_pipeline_cache`.
+    pub(crate) supplied_bytes: u64,
+    /// Post-init cache byte size from a zero-allocation `vkGetPipelineCacheData` probe, if available.
+    pub(crate) post_init_bytes: Option<u64>,
+    /// Empty-cache baseline byte size measured on the `accepted` path, if available.
+    pub(crate) empty_baseline_bytes: Option<u64>,
+    /// Whether the post-init size exceeded the empty-cache baseline on the `accepted` path.
+    pub(crate) driver_retained_data: Option<bool>,
+    /// Whether supplied bytes were rejected and replaced with an empty fallback cache.
+    pub(crate) replaced_with_empty: bool,
+    /// Specific header validation rejection reason token, when `status == "header_rejected_fallback"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reject_reason: Option<String>,
+    /// Raw `VkResult` error code returned by `vkCreatePipelineCache`, when `status == "driver_rejected_fallback"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) vk_result: Option<i32>,
+}
+
+impl PipelineCacheSummary {
+    /// Construct a privacy-safe summary from `VkHost::pipeline_cache_init_status()` and the
+    /// local cache file load outcome.
+    pub(crate) fn from_init_status(
+        status: PipelineCacheInitStatus,
+        load_outcome: PipelineCacheLoadOutcome,
+    ) -> Self {
+        let (reject_reason, vk_result) = match status {
+            PipelineCacheInitStatus::HeaderRejectedFallback { reason, .. } => (
+                Some(pipeline_cache_reject_reason_str(reason).to_string()),
+                None,
+            ),
+            PipelineCacheInitStatus::DriverRejectedFallback { vk_result, .. } => {
+                (None, Some(vk_result))
+            }
+            PipelineCacheInitStatus::NotSupplied
+            | PipelineCacheInitStatus::EmptySupplied
+            | PipelineCacheInitStatus::Accepted { .. } => (None, None),
+        };
+        Self {
+            status: pipeline_cache_init_status_str(status).to_string(),
+            load_outcome: load_outcome.as_str().to_string(),
+            supplied_bytes: u64::try_from(status.supplied_bytes()).unwrap_or(u64::MAX),
+            post_init_bytes: status
+                .post_init_bytes()
+                .map(|n| u64::try_from(n).unwrap_or(u64::MAX)),
+            empty_baseline_bytes: status
+                .empty_baseline_bytes()
+                .map(|n| u64::try_from(n).unwrap_or(u64::MAX)),
+            driver_retained_data: status.driver_retained_data(),
+            replaced_with_empty: status.was_replaced_with_empty(),
+            reject_reason,
+            vk_result,
+        }
+    }
+}
+
 /// Deterministic, privacy-safe summary written by `--probe-summary-json <PATH>` (schema v1).
 ///
 /// Field declaration order is the JSON serialization order. The summary intentionally contains
@@ -281,6 +350,9 @@ pub(crate) struct BootProbeSummary {
     /// `NOBC+FSSM` shader compilation counters by strict vs fallback policy during the probe.
     #[serde(default)]
     pub(crate) fssm_shader_compilation: FssmShaderCompilationSummary,
+    /// Privacy-safe `VkPipelineCache` initialization diagnostics (omitted when `--pipeline-cache` was not supplied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pipeline_cache: Option<PipelineCacheSummary>,
 }
 
 impl BootProbeSummary {
@@ -318,6 +390,7 @@ impl BootProbeSummary {
             gpu_milestones: BootGpuMilestonesSummary::default(),
             host_resources: None,
             fssm_shader_compilation: FssmShaderCompilationSummary::default(),
+            pipeline_cache: None,
         }
     }
 }
@@ -617,6 +690,7 @@ mod tests {
             gpu_milestones: BootGpuMilestonesSummary::default(),
             host_resources: None,
             fssm_shader_compilation: FssmShaderCompilationSummary::default(),
+            pipeline_cache: None,
         }
     }
 
@@ -1382,5 +1456,111 @@ mod tests {
         let before = std::env::var_os(D3D12_TRACE_ENV).is_some();
         assert_eq!(apply_d3d12_trace_env(false), before);
         assert_eq!(std::env::var_os(D3D12_TRACE_ENV).is_some(), before);
+    }
+
+    #[test]
+    fn pipeline_cache_summary_json_is_backward_compatible_and_privacy_safe() {
+        use gantry_host::vkhost::PipelineCacheRejectReason;
+
+        // Omitted when `None` (backward compatibility).
+        let without_cache = sample_summary(
+            BootStage::Entry,
+            BootProbeStatus::Exited,
+            Some(0),
+            Some("app.exe"),
+        );
+        let without_json = render_boot_summary_json(&without_cache).unwrap();
+        let without_value: serde_json::Value = serde_json::from_str(&without_json).unwrap();
+        assert!(without_value.get("pipeline_cache").is_none());
+        let decoded_without: BootProbeSummary = serde_json::from_str(&without_json).unwrap();
+        assert_eq!(decoded_without.pipeline_cache, None);
+
+        // Present with warm accepted status; omits optional reject_reason / vk_result.
+        let mut with_warm = without_cache.clone();
+        with_warm.pipeline_cache = Some(PipelineCacheSummary::from_init_status(
+            PipelineCacheInitStatus::Accepted {
+                supplied_bytes: 4096,
+                post_init_bytes: Some(4096),
+                empty_baseline_bytes: Some(52),
+            },
+            PipelineCacheLoadOutcome::Loaded,
+        ));
+        let warm_json = render_boot_summary_json(&with_warm).unwrap();
+        let warm_value: serde_json::Value = serde_json::from_str(&warm_json).unwrap();
+        let pc = &warm_value["pipeline_cache"];
+        assert_eq!(pc["status"], "accepted");
+        assert_eq!(pc["load_outcome"], "loaded");
+        assert_eq!(pc["supplied_bytes"], 4096);
+        assert_eq!(pc["post_init_bytes"], 4096);
+        assert_eq!(pc["empty_baseline_bytes"], 52);
+        assert_eq!(pc["driver_retained_data"], true);
+        assert_eq!(pc["replaced_with_empty"], false);
+        assert!(pc.get("reject_reason").is_none());
+        assert!(pc.get("vk_result").is_none());
+        let decoded_warm: BootProbeSummary = serde_json::from_str(&warm_json).unwrap();
+        assert_eq!(decoded_warm.pipeline_cache, with_warm.pipeline_cache);
+
+        // Header rejection round-trips `reject_reason`.
+        let mut with_header_reject = without_cache.clone();
+        with_header_reject.pipeline_cache = Some(PipelineCacheSummary::from_init_status(
+            PipelineCacheInitStatus::HeaderRejectedFallback {
+                supplied_bytes: 16,
+                reason: PipelineCacheRejectReason::UuidMismatch,
+                post_init_bytes: Some(52),
+            },
+            PipelineCacheLoadOutcome::Loaded,
+        ));
+        let header_json = render_boot_summary_json(&with_header_reject).unwrap();
+        let header_value: serde_json::Value = serde_json::from_str(&header_json).unwrap();
+        assert_eq!(
+            header_value["pipeline_cache"]["status"],
+            "header_rejected_fallback"
+        );
+        assert_eq!(
+            header_value["pipeline_cache"]["reject_reason"],
+            "uuid_mismatch"
+        );
+        assert!(header_value["pipeline_cache"].get("vk_result").is_none());
+        assert_eq!(header_value["pipeline_cache"]["replaced_with_empty"], true);
+        let decoded_header: BootProbeSummary = serde_json::from_str(&header_json).unwrap();
+        assert_eq!(
+            decoded_header.pipeline_cache,
+            with_header_reject.pipeline_cache
+        );
+
+        // Driver rejection round-trips `vk_result`.
+        let mut with_driver_reject = without_cache;
+        with_driver_reject.pipeline_cache = Some(PipelineCacheSummary::from_init_status(
+            PipelineCacheInitStatus::DriverRejectedFallback {
+                supplied_bytes: 2048,
+                vk_result: -1,
+                post_init_bytes: Some(52),
+            },
+            PipelineCacheLoadOutcome::Loaded,
+        ));
+        let driver_json = render_boot_summary_json(&with_driver_reject).unwrap();
+        let driver_value: serde_json::Value = serde_json::from_str(&driver_json).unwrap();
+        assert_eq!(
+            driver_value["pipeline_cache"]["status"],
+            "driver_rejected_fallback"
+        );
+        assert_eq!(driver_value["pipeline_cache"]["vk_result"], -1);
+        assert!(
+            driver_value["pipeline_cache"]
+                .get("reject_reason")
+                .is_none()
+        );
+        let decoded_driver: BootProbeSummary = serde_json::from_str(&driver_json).unwrap();
+        assert_eq!(
+            decoded_driver.pipeline_cache,
+            with_driver_reject.pipeline_cache
+        );
+
+        // Verify no host path leakage in serialized JSON.
+        let host_temp_dir = std::env::temp_dir().to_string_lossy().to_string();
+        for json in [&warm_json, &header_json, &driver_json] {
+            assert!(!json.contains(&host_temp_dir));
+            assert!(!json.contains("vk_pipeline_cache.bin"));
+        }
     }
 }

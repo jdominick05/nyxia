@@ -10,10 +10,13 @@ use std::time::Duration;
 use crate::boot_summary::{
     BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootGpuMilestonesSummary,
     BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, FssmShaderCompilationSummary,
-    GpuRuntimeKind, HostResourcesSummary, ResourceCounterSummary, render_boot_probe_stdout,
-    write_bytes_atomic, write_summary_json,
+    GpuRuntimeKind, HostResourcesSummary, PipelineCacheSummary, ResourceCounterSummary,
+    render_boot_probe_stdout, write_bytes_atomic, write_summary_json,
 };
-use crate::pipeline_cache::{PipelineCacheSaver, load_pipeline_cache_bytes};
+use crate::pipeline_cache::{
+    PipelineCacheLoadOutcome, PipelineCacheSaver, format_pipeline_cache_init_diagnostic,
+    load_pipeline_cache_bytes_with_outcome,
+};
 use anyhow::{Result, bail};
 use gantry_host::context::Context as GantryContext;
 use gantry_host::vkhost::VkHost;
@@ -660,6 +663,7 @@ pub(crate) struct BootProbeFacts {
     gpu_milestones: BootGpuMilestonesSummary,
     host_resources: Option<HostResourcesSummary>,
     fssm_shader_compilation: FssmShaderCompilationSummary,
+    pipeline_cache: Option<PipelineCacheSummary>,
 }
 
 fn counter_summary_from_snapshot(
@@ -904,6 +908,7 @@ fn run_boot_probe_with_facts_and_dump(
     host_resources_outcome: &mut Option<HostResourcesSummary>,
     fssm_outcome: &mut FssmShaderCompilationSummary,
 ) -> Result<(String, BootProbeFacts)> {
+    let mut pipeline_cache_outcome = None;
     run_boot_probe_with_facts_and_dump_inner(
         path,
         entry_override,
@@ -920,6 +925,7 @@ fn run_boot_probe_with_facts_and_dump(
         milestones_outcome,
         host_resources_outcome,
         fssm_outcome,
+        &mut pipeline_cache_outcome,
         #[cfg(test)]
         None,
         #[cfg(test)]
@@ -944,6 +950,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     milestones_outcome: &mut BootGpuMilestonesSummary,
     host_resources_outcome: &mut Option<HostResourcesSummary>,
     fssm_outcome: &mut FssmShaderCompilationSummary,
+    pipeline_cache_outcome: &mut Option<PipelineCacheSummary>,
     #[cfg(test)] injected_host: Option<Arc<dyn HostGpu>>,
     #[cfg(test)] injected_frame_sink: Option<Arc<FrameSink>>,
 ) -> Result<(String, BootProbeFacts)> {
@@ -1017,6 +1024,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                 Ok(init) => {
                     gpu_note = format!("GPU Runtime: Vulkan 1.3 ({})\n", init.adapter_name);
                     gpu_runtime = GpuRuntimeKind::Vulkan13;
+                    *pipeline_cache_outcome = init.pipeline_cache;
                     (
                         Some(init.context),
                         Some(init.session_host),
@@ -1039,6 +1047,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                 Ok(init) => {
                     gpu_note = format!("GPU Runtime: Vulkan 1.3 ({})\n", init.adapter_name);
                     gpu_runtime = GpuRuntimeKind::Vulkan13;
+                    *pipeline_cache_outcome = init.pipeline_cache;
                     (
                         Some(init.context),
                         Some(init.session_host),
@@ -1672,6 +1681,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         gpu_milestones,
         host_resources,
         fssm_shader_compilation,
+        pipeline_cache: pipeline_cache_outcome.clone(),
     };
     Ok((out, facts))
 }
@@ -1703,6 +1713,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
     let mut milestones_outcome = BootGpuMilestonesSummary::default();
     let mut host_resources_outcome = None;
     let mut fssm_outcome = FssmShaderCompilationSummary::default();
+    let mut pipeline_cache_outcome = None;
     match run_boot_probe_with_facts_and_dump_inner(
         opts.path,
         opts.entry,
@@ -1719,6 +1730,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
         &mut milestones_outcome,
         &mut host_resources_outcome,
         &mut fssm_outcome,
+        &mut pipeline_cache_outcome,
         #[cfg(test)]
         injected_host,
         #[cfg(test)]
@@ -1753,6 +1765,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
                 gpu_milestones: facts.gpu_milestones,
                 host_resources: facts.host_resources,
                 fssm_shader_compilation: facts.fssm_shader_compilation,
+                pipeline_cache: facts.pipeline_cache,
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
@@ -1794,6 +1807,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.gpu_milestones = milestones_outcome;
             summary.host_resources = host_resources_outcome;
             summary.fssm_shader_compilation = fssm_outcome;
+            summary.pipeline_cache = pipeline_cache_outcome;
             let mut err = err;
             if let Some(dump_err) = &dump_outcome.error {
                 err = err.context(format!("non-fatal --dump-first-frame error: {dump_err}"));
@@ -1858,6 +1872,7 @@ struct InitializedD3d12Runtime {
     session_host: Arc<SessionHostGpu>,
     adapter_name: String,
     pipeline_cache_saver: Option<PipelineCacheSaver>,
+    pipeline_cache: Option<PipelineCacheSummary>,
 }
 
 fn init_d3d12_runtime(
@@ -1868,29 +1883,44 @@ fn init_d3d12_runtime(
 ) -> Result<InitializedD3d12Runtime> {
     let vk_ctx = GantryContext::new(validation, device, None)
         .map_err(|e| anyhow::anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
-    let (host, pipeline_cache_saver): (Arc<dyn HostGpu>, Option<PipelineCacheSaver>) =
-        if let Some(cache_path) = pipeline_cache {
-            let initial_bytes = match load_pipeline_cache_bytes(cache_path) {
-                Ok(bytes) => bytes,
-                Err(warn) => {
-                    eprintln!("[nyxia-pipeline-cache] warning: {warn}");
-                    Vec::new()
-                }
-            };
-            let vk_host = Arc::new(
-                VkHost::with_pipeline_cache(vk_ctx, &initial_bytes)
-                    .map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
+    let (host, pipeline_cache_saver, pipeline_cache_summary): (
+        Arc<dyn HostGpu>,
+        Option<PipelineCacheSaver>,
+        Option<PipelineCacheSummary>,
+    ) = if let Some(cache_path) = pipeline_cache {
+        let (initial_bytes, load_outcome, load_warn) =
+            load_pipeline_cache_bytes_with_outcome(cache_path);
+        if let Some(warn) = load_warn {
+            eprintln!("[nyxia-pipeline-cache] warning: {warn}");
+        }
+        let vk_host = Arc::new(
+            VkHost::with_pipeline_cache(vk_ctx, &initial_bytes)
+                .map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
+        );
+        let cache_init_status = vk_host.pipeline_cache_init_status();
+        let cache_summary = PipelineCacheSummary::from_init_status(cache_init_status, load_outcome);
+        eprintln!("{}", format_pipeline_cache_init_diagnostic(&cache_summary));
+        let saver = PipelineCacheSaver::for_vk_host(cache_path.to_path_buf(), Arc::clone(&vk_host));
+        (
+            vk_host as Arc<dyn HostGpu>,
+            Some(saver),
+            Some(cache_summary),
+        )
+    } else {
+        let vk_host = Arc::new(
+            VkHost::new(vk_ctx)
+                .map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
+        );
+        let cache_init_status = vk_host.pipeline_cache_init_status();
+        if cache_init_status.was_replaced_with_empty() {
+            let cache_summary = PipelineCacheSummary::from_init_status(
+                cache_init_status,
+                PipelineCacheLoadOutcome::Missing,
             );
-            let saver =
-                PipelineCacheSaver::for_vk_host(cache_path.to_path_buf(), Arc::clone(&vk_host));
-            (vk_host as Arc<dyn HostGpu>, Some(saver))
-        } else {
-            let host: Arc<dyn HostGpu> = Arc::new(
-                VkHost::new(vk_ctx)
-                    .map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
-            );
-            (host, None)
-        };
+            eprintln!("{}", format_pipeline_cache_init_diagnostic(&cache_summary));
+        }
+        (vk_host as Arc<dyn HostGpu>, None, None)
+    };
     let (context, session_host, adapter_name) =
         build_runtime_with_session_host(kernel, host, Arc::new(FrameSink::new()));
     Ok(InitializedD3d12Runtime {
@@ -1898,6 +1928,7 @@ fn init_d3d12_runtime(
         session_host,
         adapter_name,
         pipeline_cache_saver,
+        pipeline_cache: pipeline_cache_summary,
     })
 }
 
@@ -3828,6 +3859,7 @@ mod tests {
             gpu_milestones: BootGpuMilestonesSummary::default(),
             host_resources: None,
             fssm_shader_compilation: FssmShaderCompilationSummary::default(),
+            pipeline_cache: None,
         };
 
         let init = build(

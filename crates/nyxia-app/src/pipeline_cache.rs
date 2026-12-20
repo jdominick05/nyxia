@@ -7,10 +7,89 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
-use gantry_host::vkhost::VkHost;
+use gantry_host::vkhost::{PipelineCacheInitStatus, PipelineCacheRejectReason, VkHost};
 use gantry_host_api::GpuResult;
 
-use crate::boot_summary::{ends_with_path_separator, write_bytes_atomic};
+use crate::boot_summary::{PipelineCacheSummary, ends_with_path_separator, write_bytes_atomic};
+
+/// Privacy-safe outcome of attempting to load a persistent `VkPipelineCache` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipelineCacheLoadOutcome {
+    /// The cache file existed and was read into memory.
+    Loaded,
+    /// No cache file existed at the requested path (for example, on first run).
+    Missing,
+    /// Reading or validating the cache file failed; starting from an empty cache.
+    ReadFailed,
+}
+
+impl PipelineCacheLoadOutcome {
+    /// Return the stable `snake_case` token used in diagnostics and summary JSON.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Loaded => "loaded",
+            Self::Missing => "missing",
+            Self::ReadFailed => "read_failed",
+        }
+    }
+}
+
+/// Map a [`PipelineCacheRejectReason`] to its stable `snake_case` diagnostic token.
+pub(crate) const fn pipeline_cache_reject_reason_str(
+    reason: PipelineCacheRejectReason,
+) -> &'static str {
+    match reason {
+        PipelineCacheRejectReason::TooShort => "too_short",
+        PipelineCacheRejectReason::InvalidHeaderSize => "invalid_header_size",
+        PipelineCacheRejectReason::InvalidHeaderVersion => "invalid_header_version",
+        PipelineCacheRejectReason::VendorMismatch => "vendor_mismatch",
+        PipelineCacheRejectReason::DeviceMismatch => "device_mismatch",
+        PipelineCacheRejectReason::UuidMismatch => "uuid_mismatch",
+    }
+}
+
+/// Map a [`PipelineCacheInitStatus`] to its stable `snake_case` diagnostic token.
+pub(crate) const fn pipeline_cache_init_status_str(
+    status: PipelineCacheInitStatus,
+) -> &'static str {
+    match status {
+        PipelineCacheInitStatus::NotSupplied => "not_supplied",
+        PipelineCacheInitStatus::EmptySupplied => "empty_supplied",
+        PipelineCacheInitStatus::Accepted { .. } => "accepted",
+        PipelineCacheInitStatus::HeaderRejectedFallback { .. } => "header_rejected_fallback",
+        PipelineCacheInitStatus::DriverRejectedFallback { .. } => "driver_rejected_fallback",
+    }
+}
+
+fn format_opt_display<T: std::fmt::Display>(value: Option<T>) -> String {
+    match value {
+        Some(v) => v.to_string(),
+        None => "none".to_string(),
+    }
+}
+
+/// Format a concise, privacy-safe stderr diagnostic line for a [`PipelineCacheSummary`].
+///
+/// Never includes host file paths, driver strings, or UUID bytes.
+pub(crate) fn format_pipeline_cache_init_diagnostic(summary: &PipelineCacheSummary) -> String {
+    let mut line = format!(
+        "[nyxia-app] pipeline_cache init status={} supplied_bytes={} post_init_bytes={} empty_baseline_bytes={} driver_retained_data={} replaced_with_empty={}",
+        summary.status,
+        summary.supplied_bytes,
+        format_opt_display(summary.post_init_bytes),
+        format_opt_display(summary.empty_baseline_bytes),
+        format_opt_display(summary.driver_retained_data),
+        summary.replaced_with_empty,
+    );
+    if let Some(reason) = &summary.reject_reason {
+        line.push_str(&format!(" reject_reason={reason}"));
+    }
+    if let Some(vk_result) = summary.vk_result {
+        line.push_str(&format!(" vk_result={vk_result}"));
+    }
+    line.push_str(&format!(" load_outcome={}", summary.load_outcome));
+    line
+}
 
 /// Target maximum serialized `VkPipelineCache` size in bytes (4 GiB).
 const MAX_PIPELINE_CACHE_BYTES_U64: u64 = 4 * 1024 * 1024 * 1024;
@@ -43,61 +122,137 @@ const CACHE_FILE_NAME: &str = "vk_pipeline_cache.bin";
 type PipelineCacheFetchFn = Box<dyn FnOnce() -> GpuResult<Vec<u8>> + Send>;
 type PipelineCacheWarnFn = Box<dyn FnMut(&str) + Send>;
 
+/// Load serialized `VkPipelineCache` bytes from `path`, capped at [`MAX_PIPELINE_CACHE_BYTES`],
+/// and report whether the file was loaded, missing, or failed to read.
+///
+/// - If `path` does not exist, returns `(Vec::new(), Missing, None)` silently.
+/// - On I/O, directory, allocation, or oversize errors, returns `(Vec::new(), ReadFailed, Some(warn))`
+///   with a privacy-safe warning string containing no host paths.
+pub(crate) fn load_pipeline_cache_bytes_with_outcome(
+    path: &Path,
+) -> (Vec<u8>, PipelineCacheLoadOutcome, Option<String>) {
+    load_pipeline_cache_bytes_with_cap_and_outcome(path, MAX_PIPELINE_CACHE_BYTES)
+}
+
 /// Load serialized `VkPipelineCache` bytes from `path`, capped at [`MAX_PIPELINE_CACHE_BYTES`].
 ///
 /// - If `path` does not exist, returns `Ok(Vec::new())` silently.
 /// - On I/O, directory, allocation, or oversize errors, returns a privacy-safe warning string
 ///   without raw host paths so callers can warn and fall back cleanly to an empty cache.
+#[cfg(test)]
 pub(crate) fn load_pipeline_cache_bytes(path: &Path) -> std::result::Result<Vec<u8>, String> {
     load_pipeline_cache_bytes_with_cap(path, MAX_PIPELINE_CACHE_BYTES)
 }
 
+#[cfg(test)]
 fn load_pipeline_cache_bytes_with_cap(
     path: &Path,
     max_bytes: usize,
 ) -> std::result::Result<Vec<u8>, String> {
+    let (bytes, _outcome, warn) = load_pipeline_cache_bytes_with_cap_and_outcome(path, max_bytes);
+    match warn {
+        Some(msg) => Err(msg),
+        None => Ok(bytes),
+    }
+}
+
+fn load_pipeline_cache_bytes_with_cap_and_outcome(
+    path: &Path,
+    max_bytes: usize,
+) -> (Vec<u8>, PipelineCacheLoadOutcome, Option<String>) {
     if path.as_os_str().is_empty() || ends_with_path_separator(path) {
-        return Err("pipeline cache path is invalid; starting empty".to_string());
+        return (
+            Vec::new(),
+            PipelineCacheLoadOutcome::ReadFailed,
+            Some("pipeline cache path is invalid; starting empty".to_string()),
+        );
     }
     let pre_meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err("failed to open pipeline cache; starting empty".to_string()),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return (Vec::new(), PipelineCacheLoadOutcome::Missing, None);
+        }
+        Err(_) => {
+            return (
+                Vec::new(),
+                PipelineCacheLoadOutcome::ReadFailed,
+                Some("failed to open pipeline cache; starting empty".to_string()),
+            );
+        }
     };
     if pre_meta.is_dir() {
-        return Err("pipeline cache path is a directory; starting empty".to_string());
+        return (
+            Vec::new(),
+            PipelineCacheLoadOutcome::ReadFailed,
+            Some("pipeline cache path is a directory; starting empty".to_string()),
+        );
     }
     let max_u64 = max_bytes as u64;
     if pre_meta.len() > max_u64 {
-        return Err(oversize_warning(max_bytes));
+        return (
+            Vec::new(),
+            PipelineCacheLoadOutcome::ReadFailed,
+            Some(oversize_warning(max_bytes)),
+        );
     }
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err("failed to open pipeline cache; starting empty".to_string()),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return (Vec::new(), PipelineCacheLoadOutcome::Missing, None);
+        }
+        Err(_) => {
+            return (
+                Vec::new(),
+                PipelineCacheLoadOutcome::ReadFailed,
+                Some("failed to open pipeline cache; starting empty".to_string()),
+            );
+        }
     };
     let meta = match file.metadata() {
         Ok(meta) => meta,
-        Err(_) => return Err("failed to stat pipeline cache; starting empty".to_string()),
+        Err(_) => {
+            return (
+                Vec::new(),
+                PipelineCacheLoadOutcome::ReadFailed,
+                Some("failed to stat pipeline cache; starting empty".to_string()),
+            );
+        }
     };
     if meta.is_dir() {
-        return Err("pipeline cache path is a directory; starting empty".to_string());
+        return (
+            Vec::new(),
+            PipelineCacheLoadOutcome::ReadFailed,
+            Some("pipeline cache path is a directory; starting empty".to_string()),
+        );
     }
     if meta.len() > max_u64 {
-        return Err(oversize_warning(max_bytes));
+        return (
+            Vec::new(),
+            PipelineCacheLoadOutcome::ReadFailed,
+            Some(oversize_warning(max_bytes)),
+        );
     }
-    let initial_cap = usize::try_from(meta.len()).map_err(|_| oversize_warning(max_bytes))?;
-    if initial_cap > max_bytes {
-        return Err(oversize_warning(max_bytes));
-    }
-    read_pipeline_cache_bounded(
+    let initial_cap = match usize::try_from(meta.len()) {
+        Ok(cap) if cap <= max_bytes => cap,
+        _ => {
+            return (
+                Vec::new(),
+                PipelineCacheLoadOutcome::ReadFailed,
+                Some(oversize_warning(max_bytes)),
+            );
+        }
+    };
+    match read_pipeline_cache_bounded(
         &mut file,
         initial_cap,
         max_bytes,
         READ_CHUNK_BYTES,
         |buf, additional| buf.try_reserve_exact(additional).is_ok(),
         |buf, additional| buf.try_reserve_exact(additional).is_ok(),
-    )
+    ) {
+        Ok(bytes) => (bytes, PipelineCacheLoadOutcome::Loaded, None),
+        Err(warn) => (Vec::new(), PipelineCacheLoadOutcome::ReadFailed, Some(warn)),
+    }
 }
 
 fn read_pipeline_cache_bounded<R, ReserveExact, Reserve>(
@@ -1016,5 +1171,220 @@ mod tests {
             );
             assert_eq!(default_platform_cache_path(None, None, None), None);
         }
+    }
+
+    #[test]
+    fn load_outcome_distinguishes_missing_loaded_empty_and_read_failed() {
+        let dir = unique_temp_dir("load-outcome");
+        let missing = dir.join("never_created_cache.bin");
+        let (bytes, outcome, warn) = load_pipeline_cache_bytes_with_outcome(&missing);
+        assert!(bytes.is_empty());
+        assert_eq!(outcome, PipelineCacheLoadOutcome::Missing);
+        assert_eq!(outcome.as_str(), "missing");
+        assert!(warn.is_none());
+
+        // Existing 0-byte file reports Loaded (not Missing).
+        let empty = dir.join("empty_cache.bin");
+        fs::write(&empty, b"").unwrap();
+        let (bytes, outcome, warn) = load_pipeline_cache_bytes_with_outcome(&empty);
+        assert!(bytes.is_empty());
+        assert_eq!(outcome, PipelineCacheLoadOutcome::Loaded);
+        assert_eq!(outcome.as_str(), "loaded");
+        assert!(warn.is_none());
+
+        // Existing non-empty file reports Loaded with bytes.
+        let populated = dir.join("warm_cache.bin");
+        fs::write(&populated, b"cached-blob").unwrap();
+        let (bytes, outcome, warn) = load_pipeline_cache_bytes_with_outcome(&populated);
+        assert_eq!(bytes, b"cached-blob");
+        assert_eq!(outcome, PipelineCacheLoadOutcome::Loaded);
+        assert!(warn.is_none());
+
+        // Directory path reports ReadFailed with a privacy-safe warning (no path leaked).
+        let (bytes, outcome, warn) = load_pipeline_cache_bytes_with_outcome(&dir);
+        assert!(bytes.is_empty());
+        assert_eq!(outcome, PipelineCacheLoadOutcome::ReadFailed);
+        assert_eq!(outcome.as_str(), "read_failed");
+        let warn = warn.expect("warning for directory path");
+        assert!(!warn.contains(&dir.to_string_lossy().to_string()), "{warn}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maps_every_init_status_and_reject_reason_and_formats_privacy_safe_line() {
+        let dir = unique_temp_dir("diag-privacy");
+        let secret_marker = "private_cache_filename_marker_must_not_appear";
+        let secret_path = dir.join(format!("{secret_marker}.bin"));
+        fs::write(&secret_path, b"synthetic-bytes").unwrap();
+        let (_bytes, loaded_outcome, _warn) = load_pipeline_cache_bytes_with_outcome(&secret_path);
+        assert_eq!(loaded_outcome, PipelineCacheLoadOutcome::Loaded);
+
+        // NotSupplied
+        let not_supplied = PipelineCacheSummary::from_init_status(
+            PipelineCacheInitStatus::NotSupplied,
+            PipelineCacheLoadOutcome::Missing,
+        );
+        assert_eq!(not_supplied.status, "not_supplied");
+        assert_eq!(not_supplied.load_outcome, "missing");
+        assert_eq!(not_supplied.supplied_bytes, 0);
+        assert_eq!(not_supplied.post_init_bytes, None);
+        assert_eq!(not_supplied.empty_baseline_bytes, None);
+        assert_eq!(not_supplied.driver_retained_data, None);
+        assert!(!not_supplied.replaced_with_empty);
+        assert_eq!(not_supplied.reject_reason, None);
+        assert_eq!(not_supplied.vk_result, None);
+        let line = format_pipeline_cache_init_diagnostic(&not_supplied);
+        assert_eq!(
+            line,
+            "[nyxia-app] pipeline_cache init status=not_supplied supplied_bytes=0 post_init_bytes=none empty_baseline_bytes=none driver_retained_data=none replaced_with_empty=false load_outcome=missing"
+        );
+
+        // EmptySupplied (with ReadFailed vs Missing vs Loaded distinction)
+        for (load_outcome, load_str) in [
+            (PipelineCacheLoadOutcome::Missing, "missing"),
+            (PipelineCacheLoadOutcome::Loaded, "loaded"),
+            (PipelineCacheLoadOutcome::ReadFailed, "read_failed"),
+        ] {
+            let empty_supplied = PipelineCacheSummary::from_init_status(
+                PipelineCacheInitStatus::EmptySupplied,
+                load_outcome,
+            );
+            assert_eq!(empty_supplied.status, "empty_supplied");
+            assert_eq!(empty_supplied.load_outcome, load_str);
+            assert_eq!(empty_supplied.supplied_bytes, 0);
+            assert!(!empty_supplied.replaced_with_empty);
+            assert_eq!(empty_supplied.driver_retained_data, None);
+            assert_eq!(
+                format_pipeline_cache_init_diagnostic(&empty_supplied),
+                format!(
+                    "[nyxia-app] pipeline_cache init status=empty_supplied supplied_bytes=0 post_init_bytes=none empty_baseline_bytes=none driver_retained_data=none replaced_with_empty=false load_outcome={load_str}"
+                )
+            );
+        }
+
+        // Accepted warm cache (post_init_bytes > empty_baseline_bytes)
+        let warm = PipelineCacheSummary::from_init_status(
+            PipelineCacheInitStatus::Accepted {
+                supplied_bytes: 4096,
+                post_init_bytes: Some(4096),
+                empty_baseline_bytes: Some(52),
+            },
+            loaded_outcome,
+        );
+        assert_eq!(warm.status, "accepted");
+        assert_eq!(warm.supplied_bytes, 4096);
+        assert_eq!(warm.post_init_bytes, Some(4096));
+        assert_eq!(warm.empty_baseline_bytes, Some(52));
+        assert_eq!(warm.driver_retained_data, Some(true));
+        assert!(!warm.replaced_with_empty);
+        assert_eq!(warm.reject_reason, None);
+        assert_eq!(warm.vk_result, None);
+        let warm_diag = format_pipeline_cache_init_diagnostic(&warm);
+        assert_eq!(
+            warm_diag,
+            "[nyxia-app] pipeline_cache init status=accepted supplied_bytes=4096 post_init_bytes=4096 empty_baseline_bytes=52 driver_retained_data=true replaced_with_empty=false load_outcome=loaded"
+        );
+        assert!(!warm_diag.contains(secret_marker));
+        assert!(!warm_diag.contains(&dir.to_string_lossy().to_string()));
+
+        // Accepted but silently emptied to driver's 52-byte baseline (trailing metadata beyond 32B header)
+        let silently_emptied = PipelineCacheSummary::from_init_status(
+            PipelineCacheInitStatus::Accepted {
+                supplied_bytes: 8192,
+                post_init_bytes: Some(52),
+                empty_baseline_bytes: Some(52),
+            },
+            loaded_outcome,
+        );
+        assert_eq!(silently_emptied.status, "accepted");
+        assert_eq!(silently_emptied.post_init_bytes, Some(52));
+        assert_eq!(silently_emptied.empty_baseline_bytes, Some(52));
+        assert_eq!(silently_emptied.driver_retained_data, Some(false));
+        assert!(!silently_emptied.replaced_with_empty);
+        assert_eq!(
+            format_pipeline_cache_init_diagnostic(&silently_emptied),
+            "[nyxia-app] pipeline_cache init status=accepted supplied_bytes=8192 post_init_bytes=52 empty_baseline_bytes=52 driver_retained_data=false replaced_with_empty=false load_outcome=loaded"
+        );
+
+        // Accepted when size probe failed
+        let probe_failed = PipelineCacheSummary::from_init_status(
+            PipelineCacheInitStatus::Accepted {
+                supplied_bytes: 1024,
+                post_init_bytes: None,
+                empty_baseline_bytes: None,
+            },
+            loaded_outcome,
+        );
+        assert_eq!(probe_failed.driver_retained_data, None);
+        assert_eq!(
+            format_pipeline_cache_init_diagnostic(&probe_failed),
+            "[nyxia-app] pipeline_cache init status=accepted supplied_bytes=1024 post_init_bytes=none empty_baseline_bytes=none driver_retained_data=none replaced_with_empty=false load_outcome=loaded"
+        );
+
+        // HeaderRejectedFallback for every PipelineCacheRejectReason variant
+        for (reason, expected_token) in [
+            (PipelineCacheRejectReason::TooShort, "too_short"),
+            (
+                PipelineCacheRejectReason::InvalidHeaderSize,
+                "invalid_header_size",
+            ),
+            (
+                PipelineCacheRejectReason::InvalidHeaderVersion,
+                "invalid_header_version",
+            ),
+            (PipelineCacheRejectReason::VendorMismatch, "vendor_mismatch"),
+            (PipelineCacheRejectReason::DeviceMismatch, "device_mismatch"),
+            (PipelineCacheRejectReason::UuidMismatch, "uuid_mismatch"),
+        ] {
+            let rejected = PipelineCacheSummary::from_init_status(
+                PipelineCacheInitStatus::HeaderRejectedFallback {
+                    supplied_bytes: 128,
+                    reason,
+                    post_init_bytes: Some(52),
+                },
+                loaded_outcome,
+            );
+            assert_eq!(rejected.status, "header_rejected_fallback");
+            assert_eq!(rejected.supplied_bytes, 128);
+            assert_eq!(rejected.post_init_bytes, Some(52));
+            assert_eq!(rejected.empty_baseline_bytes, None);
+            assert_eq!(rejected.driver_retained_data, None);
+            assert!(rejected.replaced_with_empty);
+            assert_eq!(rejected.reject_reason.as_deref(), Some(expected_token));
+            assert_eq!(rejected.vk_result, None);
+            let diag = format_pipeline_cache_init_diagnostic(&rejected);
+            assert_eq!(
+                diag,
+                format!(
+                    "[nyxia-app] pipeline_cache init status=header_rejected_fallback supplied_bytes=128 post_init_bytes=52 empty_baseline_bytes=none driver_retained_data=none replaced_with_empty=true reject_reason={expected_token} load_outcome=loaded"
+                )
+            );
+            assert!(!diag.contains(secret_marker));
+        }
+
+        // DriverRejectedFallback
+        let driver_rejected = PipelineCacheSummary::from_init_status(
+            PipelineCacheInitStatus::DriverRejectedFallback {
+                supplied_bytes: 2048,
+                vk_result: -3,
+                post_init_bytes: Some(52),
+            },
+            loaded_outcome,
+        );
+        assert_eq!(driver_rejected.status, "driver_rejected_fallback");
+        assert_eq!(driver_rejected.supplied_bytes, 2048);
+        assert_eq!(driver_rejected.post_init_bytes, Some(52));
+        assert_eq!(driver_rejected.empty_baseline_bytes, None);
+        assert_eq!(driver_rejected.driver_retained_data, None);
+        assert!(driver_rejected.replaced_with_empty);
+        assert_eq!(driver_rejected.reject_reason, None);
+        assert_eq!(driver_rejected.vk_result, Some(-3));
+        assert_eq!(
+            format_pipeline_cache_init_diagnostic(&driver_rejected),
+            "[nyxia-app] pipeline_cache init status=driver_rejected_fallback supplied_bytes=2048 post_init_bytes=52 empty_baseline_bytes=none driver_retained_data=none replaced_with_empty=true vk_result=-3 load_outcome=loaded"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

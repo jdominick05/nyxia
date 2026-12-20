@@ -12,8 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::boot_summary::PipelineCacheSummary;
 use crate::pipeline_cache::{
-    PipelineCacheSaver, default_gui_pipeline_cache_path, load_pipeline_cache_bytes,
+    PipelineCacheLoadOutcome, PipelineCacheSaver, default_gui_pipeline_cache_path,
+    format_pipeline_cache_init_diagnostic, load_pipeline_cache_bytes_with_outcome,
 };
 use anyhow::{Context as AnyhowContext, Result, anyhow, ensure};
 use gantry_host::context::{Context as GantryContext, validation_errors};
@@ -785,17 +787,23 @@ fn run_session_thread(
             let vk_ctx = GantryContext::new(validation, device, None)
                 .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
             if let Some(cache_path) = pipeline_cache_path {
-                let initial_bytes = match load_pipeline_cache_bytes(&cache_path) {
-                    Ok(bytes) => bytes,
-                    Err(warn) => {
-                        push_log(&logs_for_cache, format!("Pipeline cache warning: {warn}"));
-                        Vec::new()
-                    }
-                };
+                let (initial_bytes, load_outcome, load_warn) =
+                    load_pipeline_cache_bytes_with_outcome(&cache_path);
+                if let Some(warn) = load_warn {
+                    push_log(&logs_for_cache, format!("Pipeline cache warning: {warn}"));
+                }
                 let vk_host = Arc::new(
                     VkHost::with_pipeline_cache(vk_ctx, &initial_bytes)
                         .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
                 );
+                let cache_init_status = vk_host.pipeline_cache_init_status();
+                let cache_summary =
+                    PipelineCacheSummary::from_init_status(cache_init_status, load_outcome);
+                let diag = format_pipeline_cache_init_diagnostic(&cache_summary);
+                if std::env::var_os("NYXIA_TRACE").is_none() {
+                    eprintln!("{diag}");
+                }
+                push_log(&logs_for_cache, diag);
                 let logs_for_saver = Arc::clone(&logs_for_cache);
                 let saver = PipelineCacheSaver::for_vk_host_with_warn(
                     cache_path,
@@ -806,11 +814,23 @@ fn run_session_thread(
                 );
                 Ok((vk_host as Arc<dyn HostGpu>, Some(saver)))
             } else {
-                let host: Arc<dyn HostGpu> = Arc::new(
+                let vk_host = Arc::new(
                     VkHost::new(vk_ctx)
                         .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
                 );
-                Ok((host, None))
+                let cache_init_status = vk_host.pipeline_cache_init_status();
+                if cache_init_status.was_replaced_with_empty() {
+                    let cache_summary = PipelineCacheSummary::from_init_status(
+                        cache_init_status,
+                        PipelineCacheLoadOutcome::Missing,
+                    );
+                    let diag = format_pipeline_cache_init_diagnostic(&cache_summary);
+                    if std::env::var_os("NYXIA_TRACE").is_none() {
+                        eprintln!("{diag}");
+                    }
+                    push_log(&logs_for_cache, diag);
+                }
+                Ok((vk_host as Arc<dyn HostGpu>, None))
             }
         },
         frame_sink,
