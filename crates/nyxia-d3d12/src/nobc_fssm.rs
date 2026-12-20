@@ -160,6 +160,15 @@ const FSSM_HDR_EXT_WINDOW_START: usize = 0x100;
 /// Exclusive end offset of the extended `FSSM` header dword window (`0x100..0x130`).
 const FSSM_HDR_EXT_WINDOW_END: usize = 0x130;
 
+/// Start offset of the compute non-zero `FSSM` header register window (`0x10..0xC0`).
+const FSSM_HDR_NZ_WINDOW_START: usize = 0x10;
+
+/// Exclusive end offset of the compute non-zero `FSSM` header register window (`0x10..0xC0`).
+const FSSM_HDR_NZ_WINDOW_END: usize = 0xC0;
+
+/// Maximum number of non-zero header dword entries formatted in `hdr_nz=[...]`.
+const MAX_FSSM_HDR_NZ_ENTRIES: usize = 32;
+
 /// Offset of the `FSSM` Table 1 entry count field (`u32` LE).
 const FSSM_T1_COUNT_OFFSET: usize = 0xF8;
 
@@ -271,6 +280,8 @@ type HdrDiagKey = (
     usize,
     Option<u32>,
     u32,
+    String,
+    String,
     String,
 );
 type VgprDiagKey = (&'static str, &'static str, Vec<u8>, String, u32, usize);
@@ -756,6 +767,69 @@ fn format_bounded_dword_window(raw: &[u8], start: usize, end_limit: usize) -> St
     out
 }
 
+fn format_fssm_hdr_nz_window(raw: &[u8], code_off: usize) -> String {
+    let limit = FSSM_HDR_NZ_WINDOW_END.min(code_off).min(raw.len());
+    let mut out = String::new();
+    let mut emitted = 0usize;
+    let mut omitted = 0usize;
+    let mut off = FSSM_HDR_NZ_WINDOW_START;
+    while let Some(next) = off.checked_add(4) {
+        if next > limit {
+            break;
+        }
+        let val = read_u32_le(raw, off);
+        if val != 0 {
+            if emitted < MAX_FSSM_HDR_NZ_ENTRIES {
+                if !out.is_empty() {
+                    out.push(',');
+                }
+                let _ = write!(out, "0x{off:02x}:0x{val:08x}");
+                emitted += 1;
+            } else {
+                omitted += 1;
+            }
+        }
+        off = next;
+    }
+    if omitted > 0 {
+        let _ = write!(out, ",+{omitted}");
+    }
+    out
+}
+
+fn format_fssm_compute_io_summary(
+    isa: &[u8],
+    user_data: &[FssmUserDataEntry],
+    table1: &[FssmTable1Entry],
+) -> String {
+    let Ok(decoded) = gfx10::decode(isa) else {
+        return "decode_err".to_string();
+    };
+    let Ok(program) = ir::build(isa, false, 256) else {
+        return "ir_err".to_string();
+    };
+    let covered_sgprs = compute_covered_sgprs(user_data, table1);
+    let (real_vgprs, real_sgprs, _, _, _) = collect_real_source_reads(
+        &program,
+        &decoded,
+        isa.len(),
+        ShaderStage::Compute,
+        &[],
+        &covered_sgprs,
+    );
+    let has_lds = program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|inst| matches!(inst.fields, Fields::Ds { .. }));
+    let sgprs_vec: Vec<u8> = real_sgprs.into_iter().collect();
+    format!(
+        "vgprs=[{}],sgprs=[{}],lds={has_lds}",
+        format_vgpr_list(&real_vgprs),
+        format_sgpr_list(&sgprs_vec),
+    )
+}
+
 /// Returns `true` only when `[hdr.code_off, hdr.code_end)` is strictly in bounds
 /// of `raw`, non-empty, starts at or after the `0xF0` minimum header, and matches
 /// the raw header's `code_off` (`+0xC0`), `code_size` (`+0xC8`), and `code_end` (`+0xE8`).
@@ -1013,6 +1087,63 @@ pub fn format_fssm_hdr_diag(
     )
 }
 
+/// Format a single-line, privacy-safe `fssm_hdr_diag` trace record for a compute
+/// shader, appending bounded non-zero header register dwords (`hdr_nz=[...]`),
+/// optional decoded Table 1 summary (`t1=[...]`), and lightweight entry IO/LDS
+/// usage (`cs_io={...}`).
+///
+/// Non-compute [`format_fssm_hdr_diag`] formatting is intentionally left unchanged.
+#[must_use]
+pub fn format_fssm_compute_hdr_diag(
+    reason: &str,
+    hdr: FssmDiagHeader,
+    raw: &[u8],
+    table1: &[FssmTable1Entry],
+    isa: &[u8],
+    user_data: &[FssmUserDataEntry],
+    root_sig: Option<&NyrsRootSignature>,
+) -> String {
+    let hdr_nz = format_fssm_hdr_nz_window(raw, hdr.code_off);
+    let t1_summary = if table1.is_empty() {
+        String::new()
+    } else {
+        format_table1_summary(table1)
+    };
+    format_fssm_compute_hdr_diag_with_parts(
+        reason,
+        hdr,
+        raw,
+        &hdr_nz,
+        &t1_summary,
+        isa,
+        user_data,
+        table1,
+        root_sig,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_fssm_compute_hdr_diag_with_parts(
+    reason: &str,
+    hdr: FssmDiagHeader,
+    raw: &[u8],
+    hdr_nz: &str,
+    t1_summary: &str,
+    isa: &[u8],
+    user_data: &[FssmUserDataEntry],
+    table1: &[FssmTable1Entry],
+    root_sig: Option<&NyrsRootSignature>,
+) -> String {
+    let mut line = format_fssm_hdr_diag(Some(ShaderStage::Compute), reason, hdr, raw, root_sig);
+    let _ = write!(line, " hdr_nz=[{hdr_nz}]");
+    if !t1_summary.is_empty() {
+        let _ = write!(line, " t1=[{t1_summary}]");
+    }
+    let cs_io = format_fssm_compute_io_summary(isa, user_data, table1);
+    let _ = write!(line, " cs_io={{{cs_io}}}");
+    line
+}
+
 /// Format a single-line, privacy-safe `fssm_vgpr_diag` trace record.
 #[must_use]
 pub fn format_fssm_vgpr_diag(
@@ -1123,6 +1254,8 @@ fn maybe_emit_fssm_hdr_diag(
         hdr.user_data_off,
         hdr.user_data_count,
         root_sig_summary,
+        String::new(),
+        String::new(),
     );
     if !HDR_DIAG_DEDUPER.try_acquire(key) {
         return;
@@ -1130,6 +1263,57 @@ fn maybe_emit_fssm_hdr_diag(
     eprintln!(
         "{}",
         format_fssm_hdr_diag(stage, reason, hdr, raw, root_sig)
+    );
+}
+
+fn maybe_emit_fssm_compute_hdr_diag(
+    reason: &'static str,
+    unpacked: &UnpackedFssm,
+    root_sig: Option<&NyrsRootSignature>,
+) {
+    if !crate::trace::d3d12_trace_enabled() || HDR_DIAG_DEDUPER.is_full() {
+        return;
+    }
+    let hdr = FssmDiagHeader::from_raw(
+        &unpacked.raw,
+        unpacked.section_count,
+        unpacked.code_off,
+        unpacked.code_end,
+    );
+    let root_sig_summary = format_root_sig_summary(root_sig);
+    let hdr_nz = format_fssm_hdr_nz_window(&unpacked.raw, hdr.code_off);
+    let t1_summary = if unpacked.table1.is_empty() {
+        String::new()
+    } else {
+        format_table1_summary(&unpacked.table1)
+    };
+    let key = (
+        stage_label(Some(ShaderStage::Compute)),
+        reason,
+        hdr.section_count,
+        hdr.code_off,
+        hdr.user_data_off,
+        hdr.user_data_count,
+        root_sig_summary,
+        hdr_nz.clone(),
+        t1_summary.clone(),
+    );
+    if !HDR_DIAG_DEDUPER.try_acquire(key) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_fssm_compute_hdr_diag_with_parts(
+            reason,
+            hdr,
+            &unpacked.raw,
+            &hdr_nz,
+            &t1_summary,
+            &unpacked.isa,
+            &unpacked.user_data,
+            &unpacked.table1,
+            root_sig,
+        )
     );
 }
 
@@ -2064,15 +2248,23 @@ pub fn compile_nobc_fssm_to_spirv(
         }
     }
     if !matches!(expected_stage, ShaderStage::Vertex | ShaderStage::Fragment) {
-        maybe_emit_fssm_hdr_diag(
-            Some(expected_stage),
-            "NOBC FSSM stage requires unavailable metadata",
-            &unpacked.raw,
-            unpacked.section_count,
-            unpacked.code_off,
-            unpacked.code_end,
-            root_sig,
-        );
+        if expected_stage == ShaderStage::Compute {
+            maybe_emit_fssm_compute_hdr_diag(
+                "NOBC FSSM stage requires unavailable metadata",
+                &unpacked,
+                root_sig,
+            );
+        } else {
+            maybe_emit_fssm_hdr_diag(
+                Some(expected_stage),
+                "NOBC FSSM stage requires unavailable metadata",
+                &unpacked.raw,
+                unpacked.section_count,
+                unpacked.code_off,
+                unpacked.code_end,
+                root_sig,
+            );
+        }
         return Err(ShaderBridgeError::Unsupported(
             "NOBC FSSM stage requires unavailable metadata",
         ));
