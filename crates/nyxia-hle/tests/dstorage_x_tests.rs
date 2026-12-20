@@ -843,9 +843,9 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
             "IDStorageQueue::Close(",
             "IGameInput::QueryInterface(riid={00000000-0000-0000-C000-000000000046}",
             "IGameInput::GetCurrentReading(",
-            "IGameInput::RegisterDeviceCallback(",
-            "IGameInput::RegisterReadingCallback(",
-            "IGameInput::RegisterSystemButtonCallback(",
+            "IGameInput::RegisterDeviceCallback(kind=0x0, status=0x0, token=0) -> E_INVALIDARG (0x80070057)",
+            "IGameInput::RegisterReadingCallback(kind=0x0, token=0) -> E_INVALIDARG (0x80070057)",
+            "IGameInput::RegisterSystemButtonCallback(mask=0x0, token=0) -> E_INVALIDARG (0x80070057)",
             "IGameInput::CreateDispatcher(",
             "IGameInput::SetFocusPolicy(",
         ] {

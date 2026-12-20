@@ -5,7 +5,7 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
@@ -131,7 +131,60 @@ struct GameInputObject {
     lp_vtbl: *const IGameInputVtbl,
     refcount: AtomicU32,
     focus_policy: AtomicU32,
+    next_callback_token: AtomicU64,
     registered_tokens: Mutex<HashSet<u64>>,
+}
+
+impl GameInputObject {
+    /// Allocate a unique non-zero callback token, skipping `0` on wraparound
+    /// and any token still present in `registered_tokens`.
+    fn register_callback_token(&self) -> u64 {
+        let mut tokens = self
+            .registered_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        loop {
+            let candidate = self.next_callback_token.fetch_add(1, Ordering::Relaxed);
+            if candidate != 0 && tokens.insert(candidate) {
+                return candidate;
+            }
+        }
+    }
+}
+
+/// Validates and records a headless `IGameInput` callback registration.
+///
+/// Always zeroes `*token` first when non-null. Returns `E_INVALIDARG` if `this`
+/// is null or `cb` is zero; otherwise records a unique non-zero token without
+/// ever invoking the guest callback pointer.
+unsafe fn register_game_input_callback(
+    this: *mut c_void,
+    cb: usize,
+    token: *mut u64,
+) -> (i32, u64) {
+    if !token.is_null() {
+        // SAFETY: caller guarantees `token` is either null or writable for `u64`.
+        unsafe { *token = 0 };
+    }
+    if this.is_null() || cb == 0 {
+        return (E_INVALIDARG, 0);
+    }
+    // SAFETY: caller guarantees non-null `this` points to a valid `GameInputObject`.
+    let obj = unsafe { &*(this as *const GameInputObject) };
+    let tok = obj.register_callback_token();
+    if !token.is_null() {
+        // SAFETY: caller guarantees `token` is writable for `u64`.
+        unsafe { *token = tok };
+    }
+    (S_OK, tok)
+}
+
+fn format_gi_callback_hr(hr: i32) -> String {
+    match hr {
+        S_OK => "S_OK".to_owned(),
+        E_INVALIDARG => format!("E_INVALIDARG ({E_INVALIDARG:#x})"),
+        _ => format!("{hr:#x}"),
+    }
 }
 
 #[repr(C)]
@@ -332,80 +385,81 @@ unsafe extern "win64" fn gi_get_temporal_reading(
 }
 
 unsafe extern "win64" fn gi_register_reading_cb(
-    _this: *mut c_void,
+    this: *mut c_void,
     _dev: *mut c_void,
     kind: u32,
     _threshold: f32,
     _ctx: *mut c_void,
-    _cb: usize,
+    cb: usize,
     token: *mut u64,
 ) -> i32 {
-    if !token.is_null() {
-        // SAFETY: non-null.
-        unsafe { *token = 0 };
-    }
+    // SAFETY: forwards caller-provided pointers to `register_game_input_callback`.
+    let (hr, tok) = unsafe { register_game_input_callback(this, cb, token) };
     if crate::trace::hle_trace_stderr_enabled() {
+        let hr_str = format_gi_callback_hr(hr);
         crate::trace::record_hle_call(format!(
-            "IGameInput::RegisterReadingCallback(kind={kind:#x}) -> E_NOTIMPL"
+            "IGameInput::RegisterReadingCallback(kind={kind:#x}, token={tok}) -> {hr_str}"
         ));
     }
-    E_NOTIMPL
+    hr
 }
 
 unsafe extern "win64" fn gi_register_device_cb(
-    _this: *mut c_void,
+    this: *mut c_void,
     _dev: *mut c_void,
     kind: u32,
     status: u32,
     _enum_kind: u32,
     _ctx: *mut c_void,
-    _cb: usize,
+    cb: usize,
     token: *mut u64,
 ) -> i32 {
-    if !token.is_null() {
-        // SAFETY: non-null.
-        unsafe { *token = 0 };
-    }
+    // SAFETY: forwards caller-provided pointers to `register_game_input_callback`.
+    let (hr, tok) = unsafe { register_game_input_callback(this, cb, token) };
     if crate::trace::hle_trace_stderr_enabled() {
+        let hr_str = format_gi_callback_hr(hr);
         crate::trace::record_hle_call(format!(
-            "IGameInput::RegisterDeviceCallback(kind={kind:#x}, status={status:#x}) -> E_NOTIMPL"
+            "IGameInput::RegisterDeviceCallback(kind={kind:#x}, status={status:#x}, token={tok}) -> {hr_str}"
         ));
     }
-    E_NOTIMPL
+    hr
 }
 
 unsafe extern "win64" fn gi_register_sysbtn_cb(
-    _this: *mut c_void,
+    this: *mut c_void,
     _dev: *mut c_void,
     mask: u32,
     _ctx: *mut c_void,
-    _cb: usize,
+    cb: usize,
     token: *mut u64,
 ) -> i32 {
-    if !token.is_null() {
-        // SAFETY: non-null.
-        unsafe { *token = 0 };
-    }
+    // SAFETY: forwards caller-provided pointers to `register_game_input_callback`.
+    let (hr, tok) = unsafe { register_game_input_callback(this, cb, token) };
     if crate::trace::hle_trace_stderr_enabled() {
+        let hr_str = format_gi_callback_hr(hr);
         crate::trace::record_hle_call(format!(
-            "IGameInput::RegisterSystemButtonCallback(mask={mask:#x}) -> E_NOTIMPL"
+            "IGameInput::RegisterSystemButtonCallback(mask={mask:#x}, token={tok}) -> {hr_str}"
         ));
     }
-    E_NOTIMPL
+    hr
 }
 
 unsafe extern "win64" fn gi_register_kbd_cb(
-    _this: *mut c_void,
+    this: *mut c_void,
     _dev: *mut c_void,
     _ctx: *mut c_void,
-    _cb: usize,
+    cb: usize,
     token: *mut u64,
 ) -> i32 {
-    if !token.is_null() {
-        // SAFETY: non-null.
-        unsafe { *token = 0 };
+    // SAFETY: forwards caller-provided pointers to `register_game_input_callback`.
+    let (hr, tok) = unsafe { register_game_input_callback(this, cb, token) };
+    if crate::trace::hle_trace_stderr_enabled() {
+        let hr_str = format_gi_callback_hr(hr);
+        crate::trace::record_hle_call(format!(
+            "IGameInput::RegisterKeyboardLayoutCallback(token={tok}) -> {hr_str}"
+        ));
     }
-    E_NOTIMPL
+    hr
 }
 
 unsafe extern "win64" fn gi_stop_callback(_this: *mut c_void, _token: u64) {}
@@ -705,6 +759,7 @@ pub unsafe extern "win64" fn win64_game_input_create(game_input: *mut *mut c_voi
         lp_vtbl: game_input_vtbl(),
         refcount: AtomicU32::new(1),
         focus_policy: AtomicU32::new(0),
+        next_callback_token: AtomicU64::new(1),
         registered_tokens: Mutex::new(HashSet::new()),
     });
     let ptr = Box::into_raw(obj) as *mut c_void;
@@ -2382,4 +2437,325 @@ pub fn register_gamecore_exports(registry: &mut ExportRegistry) {
         "XGSuggestSwizzleMode",
         win64_xg_suggest_swizzle_mode as *const () as usize,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "win64" fn never_invoked_cb() {
+        panic!("headless IGameInput callback registration must never invoke guest callbacks");
+    }
+
+    unsafe fn create_gi() -> (*mut c_void, &'static IGameInputVtbl) {
+        let mut gi_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(unsafe { win64_game_input_create(&mut gi_ptr) }, S_OK);
+        assert!(!gi_ptr.is_null());
+        let vtbl = unsafe { &**(gi_ptr as *const *const IGameInputVtbl) };
+        (gi_ptr, vtbl)
+    }
+
+    #[test]
+    fn game_input_registers_all_four_callbacks_with_monotonic_nonzero_tokens() {
+        let cb = never_invoked_cb as *const () as usize;
+        unsafe {
+            let (gi, vtbl) = create_gi();
+
+            let mut t_reading = 0u64;
+            let mut t_device = 0u64;
+            let mut t_sysbtn = 0u64;
+            let mut t_kbd = 0u64;
+
+            assert_eq!(
+                (vtbl.register_reading_callback)(
+                    gi,
+                    std::ptr::null_mut(),
+                    0x0008_0000,
+                    0.0,
+                    std::ptr::null_mut(),
+                    cb,
+                    &mut t_reading,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (vtbl.register_device_callback)(
+                    gi,
+                    std::ptr::null_mut(),
+                    0x0008_0000,
+                    1,
+                    0,
+                    std::ptr::null_mut(),
+                    cb,
+                    &mut t_device,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (vtbl.register_system_button_callback)(
+                    gi,
+                    std::ptr::null_mut(),
+                    1,
+                    std::ptr::null_mut(),
+                    cb,
+                    &mut t_sysbtn,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (vtbl.register_keyboard_layout_callback)(
+                    gi,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    cb,
+                    &mut t_kbd,
+                ),
+                S_OK
+            );
+
+            assert!(t_reading > 0);
+            assert!(t_device > t_reading);
+            assert!(t_sysbtn > t_device);
+            assert!(t_kbd > t_sysbtn);
+
+            assert_eq!((vtbl.release)(gi), 0);
+        }
+    }
+
+    #[test]
+    fn game_input_allows_null_callback_token_out_pointer() {
+        let cb = never_invoked_cb as *const () as usize;
+        unsafe {
+            let (gi, vtbl) = create_gi();
+
+            assert_eq!(
+                (vtbl.register_reading_callback)(
+                    gi,
+                    std::ptr::null_mut(),
+                    0,
+                    0.0,
+                    std::ptr::null_mut(),
+                    cb,
+                    std::ptr::null_mut(),
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (vtbl.register_device_callback)(
+                    gi,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    cb,
+                    std::ptr::null_mut(),
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (vtbl.register_system_button_callback)(
+                    gi,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    cb,
+                    std::ptr::null_mut(),
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (vtbl.register_keyboard_layout_callback)(
+                    gi,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    cb,
+                    std::ptr::null_mut(),
+                ),
+                S_OK
+            );
+
+            // Subsequent registration with an out-pointer must continue monotonically.
+            let mut next_tok = 0u64;
+            assert_eq!(
+                (vtbl.register_reading_callback)(
+                    gi,
+                    std::ptr::null_mut(),
+                    0,
+                    0.0,
+                    std::ptr::null_mut(),
+                    cb,
+                    &mut next_tok,
+                ),
+                S_OK
+            );
+            assert_eq!(next_tok, 5);
+
+            assert_eq!((vtbl.release)(gi), 0);
+        }
+    }
+
+    #[test]
+    fn game_input_rejects_null_this_or_callback_and_zeroes_token() {
+        let cb = never_invoked_cb as *const () as usize;
+        let sentinel = 0x1234_5678u64;
+
+        unsafe {
+            let (gi, vtbl) = create_gi();
+
+            for (this, func) in [
+                (std::ptr::null_mut(), cb),
+                (gi, 0),
+                (std::ptr::null_mut(), 0),
+            ] {
+                let mut tok = sentinel;
+                assert_eq!(
+                    (vtbl.register_reading_callback)(
+                        this,
+                        std::ptr::null_mut(),
+                        0,
+                        0.0,
+                        std::ptr::null_mut(),
+                        func,
+                        &mut tok,
+                    ),
+                    E_INVALIDARG
+                );
+                assert_eq!(tok, 0);
+
+                let mut tok = sentinel;
+                assert_eq!(
+                    (vtbl.register_device_callback)(
+                        this,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        std::ptr::null_mut(),
+                        func,
+                        &mut tok,
+                    ),
+                    E_INVALIDARG
+                );
+                assert_eq!(tok, 0);
+
+                let mut tok = sentinel;
+                assert_eq!(
+                    (vtbl.register_system_button_callback)(
+                        this,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        func,
+                        &mut tok,
+                    ),
+                    E_INVALIDARG
+                );
+                assert_eq!(tok, 0);
+
+                let mut tok = sentinel;
+                assert_eq!(
+                    (vtbl.register_keyboard_layout_callback)(
+                        this,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        func,
+                        &mut tok,
+                    ),
+                    E_INVALIDARG
+                );
+                assert_eq!(tok, 0);
+            }
+
+            // Null out-pointer with invalid args still returns E_INVALIDARG safely.
+            assert_eq!(
+                (vtbl.register_reading_callback)(
+                    gi,
+                    std::ptr::null_mut(),
+                    0,
+                    0.0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                ),
+                E_INVALIDARG
+            );
+
+            assert_eq!((vtbl.release)(gi), 0);
+        }
+    }
+
+    #[test]
+    fn game_input_stop_and_single_shot_unregister_lifecycle() {
+        let cb = never_invoked_cb as *const () as usize;
+        unsafe {
+            let (gi, vtbl) = create_gi();
+
+            let mut tok1 = 0u64;
+            let mut tok2 = 0u64;
+            assert_eq!(
+                (vtbl.register_reading_callback)(
+                    gi,
+                    std::ptr::null_mut(),
+                    0,
+                    0.0,
+                    std::ptr::null_mut(),
+                    cb,
+                    &mut tok1,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (vtbl.register_device_callback)(
+                    gi,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    cb,
+                    &mut tok2,
+                ),
+                S_OK
+            );
+
+            // StopCallback is safe for null this, 0, unknown token, and registered tokens.
+            (vtbl.stop_callback)(std::ptr::null_mut(), tok1);
+            (vtbl.stop_callback)(gi, 0);
+            (vtbl.stop_callback)(gi, 999);
+            (vtbl.stop_callback)(gi, tok1);
+
+            // UnregisterCallback rejects 0, null this, and unknown tokens.
+            assert!(!(vtbl.unregister_callback)(gi, 0, 0));
+            assert!(!(vtbl.unregister_callback)(std::ptr::null_mut(), tok1, 0));
+            assert!(!(vtbl.unregister_callback)(gi, 999, 0));
+
+            // Registered token unregisters exactly once.
+            assert!((vtbl.unregister_callback)(gi, tok1, 0));
+            assert!(!(vtbl.unregister_callback)(gi, tok1, 0));
+
+            // Independent token remains registered until unregistered once.
+            (vtbl.stop_callback)(gi, tok2);
+            assert!((vtbl.unregister_callback)(gi, tok2, 0));
+            assert!(!(vtbl.unregister_callback)(gi, tok2, 0));
+
+            assert_eq!((vtbl.release)(gi), 0);
+        }
+    }
+
+    #[test]
+    fn game_input_callback_token_skips_zero_and_active_tokens_on_wrap() {
+        let obj = GameInputObject {
+            lp_vtbl: game_input_vtbl(),
+            refcount: AtomicU32::new(1),
+            focus_policy: AtomicU32::new(0),
+            next_callback_token: AtomicU64::new(u64::MAX),
+            registered_tokens: Mutex::new(HashSet::from([1])),
+        };
+
+        assert_eq!(obj.register_callback_token(), u64::MAX);
+        // Wraparound hits 0 (skipped) and 1 (already active, skipped), returning 2.
+        assert_eq!(obj.register_callback_token(), 2);
+        assert_eq!(obj.register_callback_token(), 3);
+    }
 }
