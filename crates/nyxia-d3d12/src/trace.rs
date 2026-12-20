@@ -25,8 +25,11 @@ use crate::com::{
     IID_IDXGI_OBJECT, IID_IDXGI_SWAP_CHAIN, IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN2,
     IID_IDXGI_SWAP_CHAIN3, IID_IUNKNOWN, S_FALSE, S_OK,
 };
+use gantry_host_api::descriptor::DescriptorKind;
+
 use crate::dxgi::DXGI_ERROR_NOT_FOUND;
 use crate::exports::GuestVirtualAllocation;
+use crate::root_sig::{NyrsRootSignature, RootParamMeta};
 use crate::types::{
     D3D12_BARRIER_LAYOUT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
     D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -1855,6 +1858,244 @@ pub fn trace_pso_slow_compile(
     eprintln!(
         "{}",
         format_pso_slow_compile_trace(ordinal, stage, compile_us, spirv_words, subgroup, cache_hit)
+    );
+}
+
+/// Process-wide cap for `pso_spirv_budget_exceeded` trace lines.
+pub const PSO_SPIRV_BUDGET_EXCEEDED_TRACE_CAP: u32 = 64;
+
+/// Pure single-line formatter for host SPIR-V word-budget rejection diagnostics.
+///
+/// Contains only scalar counters and stage label; zero host paths, raw pointers, or ISA dwords.
+#[must_use]
+pub fn format_pso_spirv_budget_exceeded_trace(
+    ordinal: u64,
+    stage: PsoTraceStage,
+    words: usize,
+    limit: usize,
+) -> String {
+    format!(
+        "[nyxia-d3d12] pso_spirv_budget_exceeded ordinal={ordinal} stage={} words={words} limit={limit}",
+        stage.as_str(),
+    )
+}
+
+/// Emit one rate-limited `pso_spirv_budget_exceeded` line when `NYXIA_TRACE_D3D12` is enabled.
+///
+/// The disabled path returns immediately before formatting, touching atomics, or allocating.
+pub fn trace_pso_spirv_budget_exceeded(
+    ordinal: u64,
+    stage: PsoTraceStage,
+    words: usize,
+    limit: usize,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, PSO_SPIRV_BUDGET_EXCEEDED_TRACE_CAP) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_pso_spirv_budget_exceeded_trace(ordinal, stage, words, limit)
+    );
+}
+
+/// Process-wide cap for `create_root_signature_error` trace lines (separate from `trace_device_slot`).
+pub const CREATE_ROOT_SIGNATURE_ERROR_TRACE_CAP: u32 = 64;
+
+/// Maximum sanitized byte length emitted for `create_root_signature_error` detail text.
+const MAX_ROOT_SIG_ERROR_DETAIL_LEN: usize = 160;
+
+/// Maximum number of parameter tags emitted in `create_root_signature_error` `layout=[...]`.
+const MAX_ROOT_SIG_LAYOUT_TAGS: usize = 16;
+
+/// Maximum number of range entries emitted per descriptor table tag in `layout=[...]`.
+const MAX_ROOT_SIG_TABLE_RANGE_TAGS: usize = 8;
+
+/// Sanitize diagnostic error detail to bounded ASCII printable text with no newlines.
+fn sanitize_root_sig_error_detail(detail: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in detail.chars() {
+        if out.len() >= MAX_ROOT_SIG_ERROR_DETAIL_LEN {
+            break;
+        }
+        if ch.is_ascii_graphic() {
+            if pending_space && !out.is_empty() {
+                if out.len() + 1 >= MAX_ROOT_SIG_ERROR_DETAIL_LEN {
+                    break;
+                }
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(ch);
+        } else {
+            pending_space = true;
+        }
+    }
+    if out.is_empty() {
+        "none".to_string()
+    } else {
+        out
+    }
+}
+
+/// Pure single-line formatter for `ID3D12Device::CreateRootSignature` (slot 16) failures.
+///
+/// Contains only failure stage, formatted `HRESULT`, bounded ASCII printable error detail, and
+/// when decoded a compact pointer-free root-signature layout summary. Zero raw pointers,
+/// addresses, or guest strings are emitted.
+#[must_use]
+pub fn format_create_root_signature_failure(
+    stage: &str,
+    hr: HRESULT,
+    detail: &str,
+    nyrs: Option<&NyrsRootSignature>,
+) -> String {
+    let sanitized_detail = sanitize_root_sig_error_detail(detail);
+    let mut out = format!(
+        "[nyxia-d3d12] create_root_signature_error stage={stage} hr={} err={sanitized_detail}",
+        format_hr(hr),
+    );
+    let Some(rs) = nyrs else {
+        return out;
+    };
+    let mut const_dwords: u64 = 0;
+    let mut root_descs: usize = 0;
+    let mut tables: usize = 0;
+    let mut ranges: usize = 0;
+    let mut heaps: usize = 0;
+    for param in &rs.parameters {
+        match param {
+            RootParamMeta::Constants { dword_count, .. } => {
+                const_dwords = const_dwords.saturating_add(u64::from(*dword_count));
+            }
+            RootParamMeta::Cbv { .. } | RootParamMeta::Srv { .. } | RootParamMeta::Uav { .. } => {
+                root_descs += 1;
+            }
+            RootParamMeta::Table {
+                ranges: tbl_ranges, ..
+            } => {
+                tables += 1;
+                ranges = ranges.saturating_add(tbl_ranges.len());
+            }
+            RootParamMeta::ResourceHeap | RootParamMeta::SamplerHeap => {
+                heaps += 1;
+            }
+        }
+    }
+    let _ = write!(
+        &mut out,
+        " params={} const_dwords={const_dwords} root_descs={root_descs} tables={tables} ranges={ranges} heaps={heaps} static_samplers={} layout=[",
+        rs.parameters.len(),
+        rs.static_samplers.len(),
+    );
+    for (idx, param) in rs
+        .parameters
+        .iter()
+        .take(MAX_ROOT_SIG_LAYOUT_TAGS)
+        .enumerate()
+    {
+        if idx > 0 {
+            out.push(',');
+        }
+        match param {
+            RootParamMeta::Constants {
+                shader_register,
+                register_space,
+                dword_count,
+            } => {
+                let _ = write!(
+                    &mut out,
+                    "const(b{shader_register},s{register_space},{dword_count})"
+                );
+            }
+            RootParamMeta::Cbv {
+                shader_register,
+                register_space,
+            } => {
+                let _ = write!(&mut out, "cbv(b{shader_register},s{register_space})");
+            }
+            RootParamMeta::Srv {
+                shader_register,
+                register_space,
+            } => {
+                let _ = write!(&mut out, "srv(t{shader_register},s{register_space})");
+            }
+            RootParamMeta::Uav {
+                shader_register,
+                register_space,
+            } => {
+                let _ = write!(&mut out, "uav(u{shader_register},s{register_space})");
+            }
+            RootParamMeta::Table {
+                shader_register,
+                register_space,
+                ranges: tbl_ranges,
+            } => {
+                let _ = write!(&mut out, "tbl(r{shader_register},s{register_space},[");
+                for (ri, range) in tbl_ranges
+                    .iter()
+                    .take(MAX_ROOT_SIG_TABLE_RANGE_TAGS)
+                    .enumerate()
+                {
+                    if ri > 0 {
+                        out.push(',');
+                    }
+                    let kind = match range.kind {
+                        DescriptorKind::ConstantBufferView => "cbv",
+                        DescriptorKind::ShaderResourceView => "srv",
+                        DescriptorKind::UnorderedAccessView => "uav",
+                        DescriptorKind::Sampler => "smp",
+                        _ => "other",
+                    };
+                    let _ = write!(&mut out, "{kind}:{}", range.count);
+                }
+                if tbl_ranges.len() > MAX_ROOT_SIG_TABLE_RANGE_TAGS {
+                    let _ = write!(
+                        &mut out,
+                        ",+{}",
+                        tbl_ranges.len() - MAX_ROOT_SIG_TABLE_RANGE_TAGS
+                    );
+                }
+                out.push_str("])");
+            }
+            RootParamMeta::ResourceHeap => out.push_str("res_heap"),
+            RootParamMeta::SamplerHeap => out.push_str("smp_heap"),
+        }
+    }
+    if rs.parameters.len() > MAX_ROOT_SIG_LAYOUT_TAGS {
+        let _ = write!(
+            &mut out,
+            ",+{}",
+            rs.parameters.len() - MAX_ROOT_SIG_LAYOUT_TAGS
+        );
+    }
+    out.push(']');
+    out
+}
+
+/// Emit one rate-limited `create_root_signature_error` line when `NYXIA_TRACE_D3D12` is enabled.
+///
+/// The disabled path returns immediately before formatting, touching atomics, or allocating.
+pub fn trace_create_root_signature_failure(
+    stage: &str,
+    hr: HRESULT,
+    detail: &str,
+    nyrs: Option<&NyrsRootSignature>,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, CREATE_ROOT_SIGNATURE_ERROR_TRACE_CAP) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_create_root_signature_failure(stage, hr, detail, nyrs)
     );
 }
 
@@ -4411,5 +4652,194 @@ mod tests {
 
         // Disabled emitter must be a safe zero-work no-op.
         trace_pso_slow_compile(1, PsoTraceStage::Compute, 999_999, 99_999, Some(64), false);
+    }
+
+    #[test]
+    fn format_pso_spirv_budget_exceeded_trace_and_cap() {
+        let compute = format_pso_spirv_budget_exceeded_trace(
+            12,
+            PsoTraceStage::Compute,
+            1_000_005,
+            1_000_000,
+        );
+        assert_eq!(
+            compute,
+            "[nyxia-d3d12] pso_spirv_budget_exceeded ordinal=12 stage=compute words=1000005 limit=1000000"
+        );
+        let vertex = format_pso_spirv_budget_exceeded_trace(13, PsoTraceStage::Vertex, 9, 8);
+        assert_eq!(
+            vertex,
+            "[nyxia-d3d12] pso_spirv_budget_exceeded ordinal=13 stage=vertex words=9 limit=8"
+        );
+        let pixel = format_pso_spirv_budget_exceeded_trace(14, PsoTraceStage::Pixel, 10, 8);
+        assert_eq!(
+            pixel,
+            "[nyxia-d3d12] pso_spirv_budget_exceeded ordinal=14 stage=pixel words=10 limit=8"
+        );
+        for line in [&compute, &vertex, &pixel] {
+            assert!(!line.contains('\n') && !line.contains('\r'));
+            assert!(!line.contains("0x"));
+        }
+
+        let cap = AtomicU32::new(0);
+        for _ in 0..PSO_SPIRV_BUDGET_EXCEEDED_TRACE_CAP {
+            assert!(take_saturating_trace_budget(
+                &cap,
+                PSO_SPIRV_BUDGET_EXCEEDED_TRACE_CAP
+            ));
+        }
+        assert!(!take_saturating_trace_budget(
+            &cap,
+            PSO_SPIRV_BUDGET_EXCEEDED_TRACE_CAP
+        ));
+        assert_eq!(
+            cap.load(Ordering::Relaxed),
+            PSO_SPIRV_BUDGET_EXCEEDED_TRACE_CAP
+        );
+
+        // Disabled emitter must be a safe zero-work no-op.
+        trace_pso_spirv_budget_exceeded(1, PsoTraceStage::Compute, 999, 100);
+    }
+
+    #[test]
+    fn format_create_root_signature_failure_formats_sanitized_summary_and_truncates() {
+        use gantry_host_api::descriptor::SamplerDesc;
+        use gantry_host_api::pipeline::{StaticSampler, TableRange};
+
+        // Without decoded root signature: detail is sanitized to bounded ASCII printable.
+        let decode_line = format_create_root_signature_failure(
+            "decode",
+            E_INVALIDARG,
+            "  bad\nline\r\twith\u{2026}non_ascii  ",
+            None,
+        );
+        assert_eq!(
+            decode_line,
+            "[nyxia-d3d12] create_root_signature_error stage=decode hr=0x80070057 (E_INVALIDARG) err=bad line with non_ascii"
+        );
+        assert!(!decode_line.contains('\n') && !decode_line.contains('\r'));
+        assert!(decode_line.is_ascii());
+
+        // Overlong detail is bounded.
+        let huge = "x".repeat(MAX_ROOT_SIG_ERROR_DETAIL_LEN + 50);
+        let bounded = format_create_root_signature_failure("arg", E_INVALIDARG, &huge, None);
+        let err_part = bounded.split(" err=").nth(1).expect("err token present");
+        assert_eq!(err_part.len(), MAX_ROOT_SIG_ERROR_DETAIL_LEN);
+
+        // Empty/whitespace detail collapses to "none".
+        let empty = format_create_root_signature_failure("arg", E_INVALIDARG, " \n\t ", None);
+        assert!(empty.ends_with(" err=none"), "unexpected line: {empty}");
+
+        // With decoded root signature covering all parameter kinds and truncation (> 16 params).
+        let mut params = vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 4,
+            },
+            RootParamMeta::Cbv {
+                shader_register: 1,
+                register_space: 0,
+            },
+            RootParamMeta::Srv {
+                shader_register: 0,
+                register_space: 1,
+            },
+            RootParamMeta::Uav {
+                shader_register: 2,
+                register_space: 0,
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![
+                    TableRange::new(DescriptorKind::ConstantBufferView, 2),
+                    TableRange::new(DescriptorKind::ShaderResourceView, 4),
+                    TableRange::new(DescriptorKind::UnorderedAccessView, 1),
+                    TableRange::new(DescriptorKind::Sampler, 3),
+                ],
+            },
+            RootParamMeta::ResourceHeap,
+            RootParamMeta::SamplerHeap,
+        ];
+        // Add 11 more params so total is 18 (16 shown + ",+2").
+        for i in 0..11u32 {
+            params.push(RootParamMeta::Srv {
+                shader_register: 10 + i,
+                register_space: 0,
+            });
+        }
+        let nyrs = NyrsRootSignature {
+            parameters: params,
+            static_samplers: vec![StaticSampler {
+                shader_register: 0,
+                register_space: 0,
+                desc: SamplerDesc::default(),
+            }],
+        };
+        let host_line = format_create_root_signature_failure(
+            "host",
+            E_FAIL,
+            "overlapping root parameter",
+            Some(&nyrs),
+        );
+        assert!(
+            host_line.starts_with(
+                "[nyxia-d3d12] create_root_signature_error stage=host hr=0x80004005 (E_FAIL) err=overlapping root parameter params=18 const_dwords=4 root_descs=14 tables=1 ranges=4 heaps=2 static_samplers=1 layout=[const(b0,s0,4),cbv(b1,s0),srv(t0,s1),uav(u2,s0),tbl(r0,s0,[cbv:2,srv:4,uav:1,smp:3]),res_heap,smp_heap,"
+            ),
+            "unexpected host line: {host_line}"
+        );
+        assert!(
+            host_line.ends_with(",+2]"),
+            "unexpected truncation: {host_line}"
+        );
+        assert!(!host_line.contains('\n') && !host_line.contains('\r'));
+        assert!(host_line.is_ascii());
+        // Only the formatted HRESULT should carry a hex prefix (zero raw pointers).
+        assert_eq!(
+            host_line.matches("0x").count(),
+            1,
+            "unexpected hex token: {host_line}"
+        );
+
+        // Table range truncation (> 8 ranges).
+        let many_ranges: Vec<TableRange> = (0..10u32)
+            .map(|_| TableRange::new(DescriptorKind::ShaderResourceView, 1))
+            .collect();
+        let table_nyrs = NyrsRootSignature {
+            parameters: vec![RootParamMeta::Table {
+                shader_register: 3,
+                register_space: 2,
+                ranges: many_ranges,
+            }],
+            static_samplers: Vec::new(),
+        };
+        let table_line =
+            format_create_root_signature_failure("com", E_FAIL, "com_err", Some(&table_nyrs));
+        assert!(
+            table_line.ends_with(
+                "layout=[tbl(r3,s2,[srv:1,srv:1,srv:1,srv:1,srv:1,srv:1,srv:1,srv:1,+2])]"
+            ),
+            "unexpected table truncation: {table_line}"
+        );
+
+        let cap = AtomicU32::new(0);
+        for _ in 0..CREATE_ROOT_SIGNATURE_ERROR_TRACE_CAP {
+            assert!(take_saturating_trace_budget(
+                &cap,
+                CREATE_ROOT_SIGNATURE_ERROR_TRACE_CAP
+            ));
+        }
+        assert!(!take_saturating_trace_budget(
+            &cap,
+            CREATE_ROOT_SIGNATURE_ERROR_TRACE_CAP
+        ));
+        assert_eq!(
+            cap.load(Ordering::Relaxed),
+            CREATE_ROOT_SIGNATURE_ERROR_TRACE_CAP
+        );
+
+        // Disabled emitter must be a safe zero-work no-op.
+        trace_create_root_signature_failure("host", E_FAIL, "ignored", Some(&nyrs));
     }
 }

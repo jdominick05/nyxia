@@ -92,9 +92,10 @@ use crate::trace::{
     record_successful_compute_pso, record_successful_graphics_pso,
     snapshot_gpu_execution_milestones, trace_create_command_signature,
     trace_create_descriptor_heap, trace_create_pipeline_state, trace_create_pipeline_state_slot,
-    trace_create_query_heap, trace_create_reserved_resource2, trace_create_sampler2,
-    trace_create_shader_cache_session, trace_device_slot, trace_open_existing_heap_from_address,
-    trace_pso_diag, trace_pso_slow_compile, trace_rtv_dsv_create, trace_va_translate_miss,
+    trace_create_query_heap, trace_create_reserved_resource2, trace_create_root_signature_failure,
+    trace_create_sampler2, trace_create_shader_cache_session, trace_device_slot,
+    trace_open_existing_heap_from_address, trace_pso_diag, trace_pso_slow_compile,
+    trace_pso_spirv_budget_exceeded, trace_rtv_dsv_create, trace_va_translate_miss,
     trace_xbox_create_command_list, trace_xbox_create_command_queue,
     trace_xbox_create_committed_resource3, trace_xbox_create_compute_pipeline_state_x,
     trace_xbox_create_placed_resource_x, trace_xbox_create_sampler_x,
@@ -1910,15 +1911,18 @@ unsafe extern "win64" fn dev_create_root_signature(
 ) -> HRESULT {
     trace_device_slot(16, "CreateRootSignature", this);
     if pp_root_signature.is_null() {
+        trace_create_root_signature_failure("arg", E_POINTER, "null_pp_root_signature", None);
         return E_POINTER;
     }
     // SAFETY: Checked non-null.
     unsafe { *pp_root_signature = std::ptr::null_mut() };
     // SAFETY: Valid `ID3D12Device`.
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        trace_create_root_signature_failure("arg", E_INVALIDARG, "invalid_device", None);
         return E_INVALIDARG;
     };
     if blob_with_root_signature.is_null() || blob_length_in_bytes == 0 {
+        trace_create_root_signature_failure("arg", E_INVALIDARG, "null_or_empty_blob", None);
         return E_INVALIDARG;
     }
     // SAFETY: Caller passes valid blob pointer of `blob_length_in_bytes`.
@@ -1926,18 +1930,33 @@ unsafe extern "win64" fn dev_create_root_signature(
         std::slice::from_raw_parts(blob_with_root_signature as *const u8, blob_length_in_bytes)
     };
     let Some(nyrs) = NyrsRootSignature::decode(bytes) else {
+        trace_create_root_signature_failure("decode", E_INVALIDARG, "nyrs_decode_failed", None);
         return E_INVALIDARG;
     };
-    let Ok(id) = nyrs.create_on_host(&*dev.state.host) else {
-        return E_FAIL;
+    let id = match nyrs.create_on_host(&*dev.state.host) {
+        Ok(id) => id,
+        Err(err) => {
+            trace_create_root_signature_failure("host", E_FAIL, &err.to_string(), Some(&nyrs));
+            return E_FAIL;
+        }
     };
+    let rs_for_trace = d3d12_trace_enabled().then(|| nyrs.clone());
     let rs = new_root_signature(
         Arc::clone(&dev.state.host),
         id,
         nyrs.parameters,
         nyrs.static_samplers,
     );
-    return_com_interface(rs, riid, pp_root_signature)
+    let hr = return_com_interface(rs, riid, pp_root_signature);
+    if hr < 0 {
+        trace_create_root_signature_failure(
+            "com",
+            hr,
+            "return_com_interface_failed",
+            rs_for_trace.as_ref(),
+        );
+    }
+    hr
 }
 
 /// Validate the shared compute-PSO descriptor fields for slots 11 and Xbox slot 62.
@@ -2035,11 +2054,15 @@ unsafe fn create_compute_pipeline_state_object_with_budget(
     let trace_on = d3d12_trace_enabled();
     let ordinal = trace_on.then(next_pso_ordinal);
     let started = trace_on.then(std::time::Instant::now);
-    let compiled = match dev.state.shader_cache.get_or_compile_with_root_info(
-        cs_bytes,
-        ShaderStage::Compute,
-        Some(rs_meta),
-    ) {
+    let compiled = match dev
+        .state
+        .shader_cache
+        .get_or_compile_with_root_info_and_budget(
+            cs_bytes,
+            ShaderStage::Compute,
+            Some(rs_meta),
+            max_spirv_words,
+        ) {
         Ok(res) => res,
         Err(err) => {
             if let (Some(ord), Some(t0)) = (ordinal, started) {
@@ -2085,6 +2108,12 @@ unsafe fn create_compute_pipeline_state_object_with_budget(
         if let (Some(ord), Some(t0)) = (ordinal, started) {
             let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
             let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            trace_pso_spirv_budget_exceeded(
+                ord,
+                PsoTraceStage::Compute,
+                compiled.words.len(),
+                max_spirv_words,
+            );
             trace_pso_diag(PsoDiagEvent {
                 ordinal: ord,
                 stage: PsoTraceStage::Compute,
@@ -2285,11 +2314,15 @@ unsafe fn create_graphics_pipeline_state_object_with_budget(
     let trace_on = d3d12_trace_enabled();
     let ordinal = trace_on.then(next_pso_ordinal);
     let vs_started = trace_on.then(std::time::Instant::now);
-    let vs_compiled = match dev.state.shader_cache.get_or_compile_with_root_info(
-        vs_bytes,
-        ShaderStage::Vertex,
-        Some(&rs_meta),
-    ) {
+    let vs_compiled = match dev
+        .state
+        .shader_cache
+        .get_or_compile_with_root_info_and_budget(
+            vs_bytes,
+            ShaderStage::Vertex,
+            Some(&rs_meta),
+            max_spirv_words,
+        ) {
         Ok(res) => res,
         Err(err) => {
             if let (Some(ord), Some(t0)) = (ordinal, vs_started) {
@@ -2315,6 +2348,12 @@ unsafe fn create_graphics_pipeline_state_object_with_budget(
     if exceeds_host_spirv_word_budget(vs_compiled.words.len(), max_spirv_words) {
         if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
             let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+            trace_pso_spirv_budget_exceeded(
+                ord,
+                PsoTraceStage::Vertex,
+                vs_compiled.words.len(),
+                max_spirv_words,
+            );
             trace_pso_diag(PsoDiagEvent {
                 ordinal: ord,
                 stage: PsoTraceStage::Vertex,
@@ -2329,11 +2368,15 @@ unsafe fn create_graphics_pipeline_state_object_with_budget(
     }
 
     let ps_started = trace_on.then(std::time::Instant::now);
-    let ps_compiled = match dev.state.shader_cache.get_or_compile_with_root_info(
-        ps_bytes,
-        ShaderStage::Fragment,
-        Some(&rs_meta),
-    ) {
+    let ps_compiled = match dev
+        .state
+        .shader_cache
+        .get_or_compile_with_root_info_and_budget(
+            ps_bytes,
+            ShaderStage::Fragment,
+            Some(&rs_meta),
+            max_spirv_words,
+        ) {
         Ok(res) => res,
         Err(err) => {
             if let (Some(ord), Some(vs_us), Some(t0)) = (ordinal, vs_duration_us, ps_started) {
@@ -2368,6 +2411,12 @@ unsafe fn create_graphics_pipeline_state_object_with_budget(
     if exceeds_host_spirv_word_budget(ps_compiled.words.len(), max_spirv_words) {
         if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us) {
             let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+            trace_pso_spirv_budget_exceeded(
+                ord,
+                PsoTraceStage::Pixel,
+                ps_compiled.words.len(),
+                max_spirv_words,
+            );
             trace_pso_diag(PsoDiagEvent {
                 ordinal: ord,
                 stage: PsoTraceStage::Vertex,
@@ -9187,13 +9236,6 @@ mod tests {
                 self.inner.texture_desc(texture)
             }
 
-            fn create_root_signature(
-                &self,
-                desc: &RootSignatureDesc<'_>,
-            ) -> GpuResult<RootSignatureId> {
-                self.inner.create_root_signature(desc)
-            }
-
             fn destroy_root_signature(&self, signature: RootSignatureId) {
                 self.inner.destroy_root_signature(signature);
             }
@@ -9398,6 +9440,7 @@ mod tests {
         created_heaps: Mutex<Vec<DescriptorHeapDesc>>,
         destroyed_heaps: Mutex<Vec<DescriptorHeapId>>,
         fail_create_heap: Mutex<Option<GpuError>>,
+        fail_create_root_signature: Mutex<Option<GpuError>>,
     }
 
     impl ProxyHost {
@@ -9411,11 +9454,16 @@ mod tests {
                 created_heaps: Mutex::new(Vec::new()),
                 destroyed_heaps: Mutex::new(Vec::new()),
                 fail_create_heap: Mutex::new(None),
+                fail_create_root_signature: Mutex::new(None),
             }
         }
 
         fn set_fail_create_heap(&self, error: Option<GpuError>) {
             *self.fail_create_heap.lock().unwrap() = error;
+        }
+
+        fn set_fail_create_root_signature(&self, error: Option<GpuError>) {
+            *self.fail_create_root_signature.lock().unwrap() = error;
         }
 
         fn created_heaps(&self) -> Vec<DescriptorHeapDesc> {
@@ -9432,6 +9480,16 @@ mod tests {
 
         fn features(&self) -> &Features {
             &self.features
+        }
+
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            if let Some(error) = *self.fail_create_root_signature.lock().unwrap() {
+                return Err(error);
+            }
+            self.inner.create_root_signature(desc)
         }
 
         fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
@@ -11300,6 +11358,12 @@ mod tests {
         }
         impl HostGpu for AlignHost {
             forward_hostgpu_rest!();
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
             fn features(&self) -> &Features {
                 self.inner.features()
             }
@@ -12447,6 +12511,7 @@ mod tests {
             Err(E_FAIL)
         ));
         assert_eq!(host.compute_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(dev_ref.state.shader_cache.len(), 0);
 
         assert!(
             unsafe {
@@ -12457,6 +12522,7 @@ mod tests {
             .is_ok()
         );
         assert_eq!(host.compute_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(dev_ref.state.shader_cache.len(), 1);
 
         assert!(
             unsafe {
@@ -12467,6 +12533,7 @@ mod tests {
             .is_ok()
         );
         assert_eq!(host.compute_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(dev_ref.state.shader_cache.len(), 1);
 
         // Graphics PSO: oversized VS and oversized PS each fail closed with 0 host calls.
         let mut gfx_base: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
@@ -12493,6 +12560,8 @@ mod tests {
             Err(E_FAIL)
         ));
         assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 0);
+        // Oversized VS must not be retained in the shader cache.
+        assert_eq!(dev_ref.state.shader_cache.len(), 1);
 
         let mut gfx_big_ps = gfx_base;
         gfx_big_ps.vs = D3D12_SHADER_BYTECODE {
@@ -12508,18 +12577,22 @@ mod tests {
             Err(E_FAIL)
         ));
         assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 0);
+        // In-budget VS may be cached (+1), oversized PS must not be retained.
+        assert_eq!(dev_ref.state.shader_cache.len(), 2);
 
         assert!(
             unsafe { create_graphics_pipeline_state_object_with_budget(dev_ref, &gfx_big_ps, 8) }
                 .is_ok()
         );
         assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(dev_ref.state.shader_cache.len(), 3);
 
         assert!(
             unsafe { create_graphics_pipeline_state_object_with_budget(dev_ref, &gfx_big_ps, 0) }
                 .is_ok()
         );
         assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(dev_ref.state.shader_cache.len(), 3);
     }
 
     #[test]
@@ -13128,5 +13201,109 @@ mod tests {
         assert_eq!(lazy_calls[0].topology, PrimitiveTopology::TriangleStrip);
         assert_eq!(lazy_calls[0].vertex_subgroup_size, Some(64));
         assert_eq!(lazy_calls[0].fragment_subgroup_size, Some(64));
+    }
+
+    #[test]
+    fn create_root_signature_failure_branches_return_expected_hresults() {
+        use crate::com::{E_NOINTERFACE, IID_ID3D12ROOT_SIGNATURE, IID_ID3DBLOB};
+        use crate::root_sig::RootParamMeta;
+
+        let proxy = Arc::new(ProxyHost::new());
+        let host: Arc<dyn HostGpu> = proxy.clone();
+        let dev = create_device(host);
+        let create_rs = unsafe { (*dev.vtbl).create_root_signature };
+
+        // 1. Null out-pointer -> E_POINTER.
+        let hr_ptr = unsafe {
+            create_rs(
+                dev.as_ptr() as *mut c_void,
+                0,
+                std::ptr::null(),
+                0,
+                &IID_ID3D12ROOT_SIGNATURE,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(hr_ptr, E_POINTER);
+
+        // 2. Null/empty blob -> E_INVALIDARG (stage="arg").
+        let mut out: *mut c_void = std::ptr::dangling_mut();
+        let hr_empty = unsafe {
+            create_rs(
+                dev.as_ptr() as *mut c_void,
+                0,
+                std::ptr::null(),
+                0,
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut out,
+            )
+        };
+        assert_eq!(hr_empty, E_INVALIDARG);
+        assert!(out.is_null());
+
+        // 3. Invalid NYRS blob -> E_INVALIDARG (stage="decode").
+        let bad = *b"BAD!";
+        let mut out: *mut c_void = std::ptr::dangling_mut();
+        let hr_decode = unsafe {
+            create_rs(
+                dev.as_ptr() as *mut c_void,
+                0,
+                bad.as_ptr() as *const c_void,
+                bad.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut out,
+            )
+        };
+        assert_eq!(hr_decode, E_INVALIDARG);
+        assert!(out.is_null());
+
+        // 4. Overlapping root CBV registers -> host rejection -> E_FAIL (stage="host").
+        proxy.set_fail_create_root_signature(Some(GpuError::InvalidArgument(
+            "overlapping root parameter registers",
+        )));
+        let overlapping = NyrsRootSignature {
+            parameters: vec![
+                RootParamMeta::Cbv {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+                RootParamMeta::Cbv {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            ],
+            static_samplers: Vec::new(),
+        }
+        .encode();
+        let mut out: *mut c_void = std::ptr::dangling_mut();
+        let hr_host = unsafe {
+            create_rs(
+                dev.as_ptr() as *mut c_void,
+                0,
+                overlapping.as_ptr() as *const c_void,
+                overlapping.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut out,
+            )
+        };
+        assert_eq!(hr_host, E_FAIL);
+        assert!(out.is_null());
+        proxy.set_fail_create_root_signature(None);
+
+        // 5. Unsupported RIID on valid NYRS -> E_NOINTERFACE (stage="com").
+        let valid = NyrsRootSignature::default().encode();
+        let mut out: *mut c_void = std::ptr::dangling_mut();
+        let hr_com = unsafe {
+            create_rs(
+                dev.as_ptr() as *mut c_void,
+                0,
+                valid.as_ptr() as *const c_void,
+                valid.len(),
+                &IID_ID3DBLOB,
+                &mut out,
+            )
+        };
+        assert_eq!(hr_com, E_NOINTERFACE);
+        assert!(out.is_null());
     }
 }

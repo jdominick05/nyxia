@@ -773,6 +773,19 @@ impl ShaderCache {
         expected_stage: ShaderStage,
         root_sig: Option<&crate::root_sig::NyrsRootSignature>,
     ) -> Result<ShaderCompileResult, ShaderBridgeError> {
+        self.get_or_compile_with_root_info_and_budget(bytes, expected_stage, root_sig, 0)
+    }
+
+    /// Resolve a shader blob into SPIR-V words using an optional [`crate::root_sig::NyrsRootSignature`]
+    /// for DXBC `RootBlock` layout, skipping cache retention when `max_words > 0` and the freshly
+    /// compiled SPIR-V module exceeds `max_words`.
+    pub fn get_or_compile_with_root_info_and_budget(
+        &self,
+        bytes: &[u8],
+        expected_stage: ShaderStage,
+        root_sig: Option<&crate::root_sig::NyrsRootSignature>,
+        max_words: usize,
+    ) -> Result<ShaderCompileResult, ShaderBridgeError> {
         if bytes.len() < 4 {
             return Err(ShaderBridgeError::Malformed(
                 "shader blob shorter than 4 bytes",
@@ -800,10 +813,20 @@ impl ShaderCache {
         }
 
         let compiled = compile_shader_blob_with_root_meta(bytes, expected_stage, root_sig)?;
+        let exceeds_budget =
+            crate::device::exceeds_host_spirv_word_budget(compiled.words.len(), max_words);
         let cached = CachedSpirv {
             words: Arc::new(compiled.words),
             required_subgroup_size: compiled.required_subgroup_size,
         };
+        if exceeds_budget {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(ShaderCompileResult {
+                words: cached.words,
+                required_subgroup_size: cached.required_subgroup_size,
+                cache_hit: false,
+            });
+        }
         let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
         let entry = guard.entry(key).or_insert_with(|| cached.clone());
         self.misses.fetch_add(1, Ordering::Relaxed);
@@ -940,5 +963,36 @@ mod tests {
         assert!(matches!(err_bad, Err(ShaderBridgeError::Unsupported(_))));
         assert_eq!(cache.misses(), 1);
         assert_eq!(cache.hits(), 2);
+    }
+
+    #[test]
+    fn shader_cache_does_not_retain_budget_exceeded_module() {
+        let cache = ShaderCache::new();
+        let blob = synthetic_spirv_bytes(); // 5 words
+
+        let over = cache
+            .get_or_compile_with_root_info_and_budget(&blob, ShaderStage::Compute, None, 4)
+            .expect("returns compiled words for caller budget check");
+        assert!(!over.cache_hit);
+        assert_eq!(over.words.len(), 5);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 0);
+
+        let exact = cache
+            .get_or_compile_with_root_info_and_budget(&blob, ShaderStage::Compute, None, 5)
+            .expect("exact limit caches module");
+        assert!(!exact.cache_hit);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.hits(), 0);
+
+        let hit = cache
+            .get_or_compile_with_root_info_and_budget(&blob, ShaderStage::Compute, None, 5)
+            .expect("subsequent call hits cache");
+        assert!(hit.cache_hit);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.hits(), 1);
     }
 }
