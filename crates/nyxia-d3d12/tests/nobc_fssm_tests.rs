@@ -5875,15 +5875,31 @@ fn format_fssm_compute_hdr_diag_includes_hdr_nz_table1_and_cs_io() {
         "unexpected hdr_nz: {line}"
     );
     assert!(
-        !line.contains("0xabcdef01"),
-        "word before 0x10 leaked: {line}"
+        line.contains("hdr_04_10=[0x00000101,0x00000000,0xabcdef01]"),
+        "unexpected hdr_04_10: {line}"
+    );
+    assert!(
+        line.contains("hdr_130_140=[]"),
+        "unexpected hdr_130_140: {line}"
+    );
+    assert!(
+        line.contains(&format!("raw_len=0x{:x}", raw.len())),
+        "unexpected raw_len: {line}"
+    );
+    assert!(
+        line.contains("tail_after_ud=[]"),
+        "unexpected tail_after_ud: {line}"
+    );
+    assert!(
+        !line.contains("0xabcdef01,"),
+        "word before 0x10 leaked into hdr_nz: {line}"
     );
     assert!(
         line.contains("t1=[c(p=0,dw=4,off=0,s=0),d(p=1,dw=2,s=4)]"),
         "unexpected t1: {line}"
     );
     assert!(
-        line.contains("cs_io={vgprs=[v0,v1,v2],sgprs=[s0,s1],lds=true}"),
+        line.contains("cs_io={w32=ok(vgprs=[v0,v1,v2],sgprs=[s0,s1],lds=true)}"),
         "unexpected cs_io: {line}"
     );
 
@@ -5904,11 +5920,11 @@ fn format_fssm_compute_hdr_diag_includes_hdr_nz_table1_and_cs_io() {
         "empty t1 should be omitted: {simple_line}"
     );
     assert!(
-        simple_line.contains("cs_io={vgprs=[v0,v1],sgprs=[],lds=false}"),
+        simple_line.contains("cs_io={w32=ok(vgprs=[v0,v1],sgprs=[],lds=false)}"),
         "unexpected simple cs_io: {simple_line}"
     );
 
-    // Truncated/invalid ISA reports a static tag without panicking or leaking raw words.
+    // Truncated/invalid ISA reports a sanitized decode_err without panicking or leaking raw words.
     let bad_isa_line = format_fssm_compute_hdr_diag(
         "NOBC FSSM stage requires unavailable metadata",
         hdr,
@@ -5919,13 +5935,41 @@ fn format_fssm_compute_hdr_diag_includes_hdr_nz_table1_and_cs_io() {
         None,
     );
     assert_diag_privacy_invariants(&bad_isa_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    let dec_start = bad_isa_line
+        .find("cs_io={decode_err(")
+        .expect("decode_err prefix");
+    let dec_err_start = dec_start + "cs_io={decode_err(".len();
+    let dec_err_end = bad_isa_line[dec_err_start..]
+        .find(")}")
+        .expect("decode_err close")
+        + dec_err_start;
+    let dec_err = &bad_isa_line[dec_err_start..dec_err_end];
     assert!(
-        bad_isa_line.contains("cs_io={decode_err}"),
-        "unexpected bad isa cs_io: {bad_isa_line}"
+        !dec_err.is_empty() && dec_err.len() <= 64,
+        "unexpected decode_err length: {dec_err:?}"
     );
     assert!(
         !bad_isa_line.contains("ba551a"),
         "raw ISA bytes leaked: {bad_isa_line}"
+    );
+
+    // Validly decoded ISA using an IR-unsupported instruction fails both Wave32 and Wave64.
+    let bad_ir_isa = words_to_bytes(&[0xBE80_2E01, S_ENDPGM]); // s_movrels_b32 s0, s1 ; s_endpgm
+    let ir_err_line = format_fssm_compute_hdr_diag(
+        "NOBC FSSM stage requires unavailable metadata",
+        hdr,
+        &raw,
+        &[],
+        &bad_ir_isa,
+        &[],
+        None,
+    );
+    assert_diag_privacy_invariants(&ir_err_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(
+        ir_err_line.contains(
+            "cs_io={w32=err(GFX10 code at 0x0: s_movrels_b32 is not supported),w64=err(GFX10 code at 0x0: s_movrels_b32 is not supported)}"
+        ),
+        "expected w32 and w64 ir errors: {ir_err_line}"
     );
 }
 
@@ -6005,6 +6049,138 @@ fn format_fssm_compute_hdr_diag_excludes_isa_and_caps_hdr_nz() {
         short_line.contains("hdr_nz=[] "),
         "expected empty hdr_nz: {short_line}"
     );
+    assert!(
+        short_line.contains("hdr_130_140=[] "),
+        "expected empty hdr_130_140: {short_line}"
+    );
+    assert!(
+        short_line.contains("tail_after_ud=[] "),
+        "expected empty tail_after_ud: {short_line}"
+    );
+}
+
+#[test]
+fn format_fssm_compute_hdr_diag_logs_hdr_windows_and_tail_after_ud() {
+    let code_off = 0x150usize;
+    let isa_bytes = words_to_bytes(&[vop2(0x25, 3, 1, 0x100), S_ENDPGM]);
+    let code_end = code_off + isa_bytes.len();
+    let ud_off = code_end + 8; // leave 8-byte gap after ISA
+    let ud_cnt = 1u32;
+    let ud_end = ud_off + (ud_cnt as usize) * 20;
+
+    // Build image with 3 full tail dwords + 2 trailing bytes after ud_end.
+    let mut raw = vec![0u8; ud_end + 14];
+    raw[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    raw[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    raw[0x08..0x0C].copy_from_slice(&0x0000_0123u32.to_le_bytes());
+    raw[0x0C..0x10].copy_from_slice(&0x0000_0456u32.to_le_bytes());
+    raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    raw[0xC8..0xCC].copy_from_slice(&(isa_bytes.len() as u32).to_le_bytes());
+    raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    raw[0xF0..0xF4].copy_from_slice(&(ud_off as u32).to_le_bytes());
+    raw[0xFC..0x100].copy_from_slice(&ud_cnt.to_le_bytes());
+    for (i, word) in [0x1111_0001u32, 0x1111_0002, 0x1111_0003, 0x1111_0004]
+        .into_iter()
+        .enumerate()
+    {
+        let off = 0x130 + i * 4;
+        raw[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    raw[0x140..0x144].copy_from_slice(&0x9999_9999u32.to_le_bytes());
+    raw[code_off..code_end].copy_from_slice(&isa_bytes);
+    for (i, word) in [0xAAAA_0001u32, 0xBBBB_0002, 0xCCCC_0003]
+        .into_iter()
+        .enumerate()
+    {
+        let off = ud_end + i * 4;
+        raw[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    raw[ud_end + 12] = 0xEE;
+    raw[ud_end + 13] = 0xFF;
+
+    let hdr = FssmDiagHeader::from_raw(&raw, 4, code_off, code_end);
+    let line = format_fssm_compute_hdr_diag("tail-check", hdr, &raw, &[], &isa_bytes, &[], None);
+    assert_diag_privacy_invariants(&line, "[nyxia-d3d12] fssm_hdr_diag ");
+    assert!(
+        line.contains("hdr_04_10=[0x00000101,0x00000123,0x00000456]"),
+        "unexpected hdr_04_10: {line}"
+    );
+    assert!(
+        line.contains("hdr_130_140=[0x11110001,0x11110002,0x11110003,0x11110004]"),
+        "unexpected hdr_130_140: {line}"
+    );
+    assert!(!line.contains("0x99999999"), "word at 0x140 leaked: {line}");
+    assert!(
+        line.contains(&format!("raw_len=0x{:x}", raw.len())),
+        "unexpected raw_len: {line}"
+    );
+    assert!(
+        line.contains("tail_after_ud=[0xaaaa0001,0xbbbb0002,0xcccc0003]"),
+        "unexpected tail_after_ud: {line}"
+    );
+
+    // Tail cap: 28 dwords -> emits 24 dwords followed by ,+4.
+    let mut big_raw = raw.clone();
+    big_raw.truncate(ud_end);
+    for i in 0..28u32 {
+        big_raw.extend_from_slice(&(0x2000_0000 + i).to_le_bytes());
+    }
+    let big_line =
+        format_fssm_compute_hdr_diag("tail-cap", hdr, &big_raw, &[], &isa_bytes, &[], None);
+    assert_diag_privacy_invariants(&big_line, "[nyxia-d3d12] fssm_hdr_diag ");
+    let t_start =
+        big_line.find("tail_after_ud=[").expect("tail_after_ud") + "tail_after_ud=[".len();
+    let t_end = big_line[t_start..].find(']').expect("tail close") + t_start;
+    let t_items: Vec<&str> = big_line[t_start..t_end].split(',').collect();
+    assert_eq!(t_items.len(), 25, "expected 24 dwords + +4: {t_items:?}");
+    assert_eq!(t_items[0], "0x20000000");
+    assert_eq!(t_items[23], "0x20000017");
+    assert_eq!(t_items[24], "+4");
+
+    // ISA-overlap guard: ud_end inside ISA must emit empty tail_after_ud=[].
+    let mut overlap_hdr = hdr;
+    overlap_hdr.user_data_off = Some(code_off as u32);
+    overlap_hdr.user_data_count = 0;
+    let overlap_line = format_fssm_compute_hdr_diag(
+        "tail-overlap",
+        overlap_hdr,
+        &raw,
+        &[],
+        &isa_bytes,
+        &[],
+        None,
+    );
+    assert!(
+        overlap_line.contains("tail_after_ud=[] "),
+        "ISA-overlapping ud_end must yield empty tail_after_ud: {overlap_line}"
+    );
+
+    // Inconsistent raw header code_size must suppress tail_after_ud=[].
+    let mut bad_raw = raw.clone();
+    bad_raw[0xC8..0xCC].copy_from_slice(&0x1234u32.to_le_bytes());
+    let bad_line =
+        format_fssm_compute_hdr_diag("tail-bad-code", hdr, &bad_raw, &[], &isa_bytes, &[], None);
+    assert!(
+        bad_line.contains("tail_after_ud=[] "),
+        "inconsistent code range must yield empty tail_after_ud: {bad_line}"
+    );
+
+    // hdr_130_140 bounded by code_off=0x138 must stop before ISA bytes at 0x138.
+    let mut mid_raw = vec![0u8; 0x140];
+    mid_raw[0x130..0x134].copy_from_slice(&0x1234_0001u32.to_le_bytes());
+    mid_raw[0x134..0x138].copy_from_slice(&0x1234_0002u32.to_le_bytes());
+    mid_raw[0x138..0x13C].copy_from_slice(&0xBADC_0DE7u32.to_le_bytes());
+    let mid_hdr = FssmDiagHeader::from_raw(&mid_raw, 1, 0x138, 0x13C);
+    let mid_line =
+        format_fssm_compute_hdr_diag("mid-hdr", mid_hdr, &mid_raw, &[], &isa_bytes, &[], None);
+    assert!(
+        mid_line.contains("hdr_130_140=[0x12340001,0x12340002] "),
+        "hdr_130_140 must stop at code_off: {mid_line}"
+    );
+    assert!(
+        !mid_line.contains("0xbadc0de7"),
+        "ISA bytes leaked into hdr_130_140: {mid_line}"
+    );
 }
 
 const FSSM_CS_HDR_CHILD_ENV: &str = "NYXIA_FSSM_CS_HDR_CHILD";
@@ -6066,7 +6242,7 @@ fn fssm_compute_hdr_diag_trace_emits_distinct_headers_and_fails_closed() {
     );
     for line in &hdr_lines {
         assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_hdr_diag ");
-        assert!(line.contains("cs_io={vgprs=[v0,v1],sgprs=[],lds=true}"));
+        assert!(line.contains("cs_io={w32=ok(vgprs=[v0,v1],sgprs=[],lds=true)}"));
     }
     assert!(hdr_lines[0].contains("0x2c:0x00000040"));
     assert!(hdr_lines[1].contains("0x2c:0x00000080"));
