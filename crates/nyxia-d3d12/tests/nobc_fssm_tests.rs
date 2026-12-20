@@ -12,14 +12,14 @@ use nyxia_d3d12::dxbc::{DxbcSignatureElement, parse_dxbc_container};
 use nyxia_d3d12::dxil_scan::{DxilScanOptions, DxilScanner};
 use nyxia_d3d12::nobc_fssm::{
     FSSM_MAGIC, FSSM_MIN_HEADER_BYTES, FSSM_VERSION, FssmDiagHeader, FssmTable1Entry,
-    FssmUserDataEntry, MAX_FSSM_HDR_DIAG_LINES, MAX_FSSM_SGPR_DIAG_LINES,
-    MAX_FSSM_SPV_ERR_DIAG_LINES, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG, MAX_FSSM_UNCOMPRESSED_BYTES,
-    MAX_FSSM_VGPR_DIAG_LINES, NOBC_MAGIC, S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC,
-    XBCH_VERSION, collect_uncovered_sgpr_insts_from_isa, compile_nobc_fssm_to_spirv,
-    compile_nobc_fssm_to_spirv_with_meta, format_fssm_compute_hdr_diag,
+    FssmUserDataEntry, MAX_FSSM_FALLBACK_DIAG_LINES, MAX_FSSM_HDR_DIAG_LINES,
+    MAX_FSSM_SGPR_DIAG_LINES, MAX_FSSM_SPV_ERR_DIAG_LINES, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG,
+    MAX_FSSM_UNCOMPRESSED_BYTES, MAX_FSSM_VGPR_DIAG_LINES, NOBC_MAGIC, S_CODE_END, S_ENDPGM,
+    XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION, collect_uncovered_sgpr_insts_from_isa,
+    compile_nobc_fssm_to_spirv, compile_nobc_fssm_to_spirv_with_meta, format_fssm_compute_hdr_diag,
     format_fssm_compute_spv_err_diag, format_fssm_hdr_diag, format_fssm_sgpr_diag,
-    format_fssm_spv_err_diag, format_fssm_vgpr_diag, has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm,
-    unpack_nobc_fssm_with_limit,
+    format_fssm_spv_err_diag, format_fssm_vgpr_diag, fssm_emit_counters, has_xbch_tail,
+    is_nobc_dxil, unpack_nobc_fssm, unpack_nobc_fssm_with_limit,
 };
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::shader::{SPIRV_MAGIC, ShaderBridgeError, ShaderCache};
@@ -7838,4 +7838,172 @@ fn strict_passing_compute_and_fragment_stay_minimal_and_unsupported_fails_closed
         compile_nobc_fssm_to_spirv(&bad_container, &bad_dxil, ShaderStage::Compute, None),
         Err(ShaderBridgeError::Gfx10Spv(_))
     ));
+}
+
+const FSSM_FALLBACK_DIAG_CHILD_ENV: &str = "NYXIA_FSSM_FALLBACK_DIAG_CHILD";
+
+#[test]
+fn fssm_fallback_diag_and_counters_child_runner() {
+    if std::env::var_os(FSSM_FALLBACK_DIAG_CHILD_ENV).is_none() {
+        return;
+    }
+    assert_eq!(MAX_FSSM_FALLBACK_DIAG_LINES, 64);
+    let before = fssm_emit_counters();
+    assert_eq!(
+        (
+            before.strict_ok,
+            before.approx_fallback_ok,
+            before.bvh_stub_fallback_ok,
+            before.approx_and_bvh_stub_ok
+        ),
+        (0, 0, 0, 0)
+    );
+
+    // 1. Strict-passing Fragment (must NOT emit fssm_fallback_diag).
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let mut ps_isa = vec![vintrp(0, 2, 0, 0, 0), vintrp(1, 2, 0, 0, 1)];
+    ps_isa.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    ps_isa.push(S_ENDPGM);
+    compile_ps_with_isg(&ps_isg, &ps_isa).expect("strict PS");
+
+    // 2. Fragment DPP helper lane (run twice -> must dedupe to 1 diag line, count 2).
+    let dpp_isg = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x1)]);
+    let dpp16_row_shl1_fi0 = (0xFu32 << 28) | (0xFu32 << 24) | (0x101u32 << 8);
+    let mut dpp_isa = vec![
+        sop1(0x0A, 126, 126),
+        vop1(0x01, 1, 0x80),
+        0x7E02_02FA,
+        dpp16_row_shl1_fi0,
+    ];
+    dpp_isa.extend_from_slice(&exp_inst(0, 0xF, 1, 1, 1, 1, false, true, true));
+    dpp_isa.push(S_ENDPGM);
+    for _ in 0..2 {
+        compile_ps_with_isg(&dpp_isg, &dpp_isa).expect("dpp PS approx");
+    }
+
+    // 3. Compute BVH64 only -> bvh_stub.
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+        }],
+        static_samplers: Vec::new(),
+    };
+    let t1_records = [[3, 0x00, 1, 0, 4]];
+    let mut bvh_isa = vec![s_mov_b32(8, 4), s_mov_b32(9, 0x80)];
+    bvh_isa.extend_from_slice(&s_load_dwordx4(12, 8, 0));
+    for reg in 1..=9u32 {
+        bvh_isa.push(vop1(0x01, reg, 0x80));
+    }
+    bvh_isa.push(0xF19C_9F01);
+    bvh_isa.push(0x4003_1001);
+    bvh_isa.push(S_ENDPGM);
+    bvh_isa.push(S_CODE_END);
+    let bvh_fssm = build_compute_fssm_image(0x008A, 32, &bvh_isa, &t1_records);
+    let bvh_dxil = wrap_fssm_in_nobc_dxil(5, &bvh_fssm);
+    let bvh_dxbc = build_dxbc_container(&[(b"DXIL", &bvh_dxil)]);
+    let bvh_container = parse_dxbc_container(&bvh_dxbc).unwrap();
+    compile_nobc_fssm_to_spirv(&bvh_container, &bvh_dxil, ShaderStage::Compute, Some(&rs))
+        .expect("bvh CS");
+
+    // 4. Compute permlane only -> approx.
+    let perm_isa = [
+        0x7E00_0280u32,
+        0x7E02_0285,
+        0xBE8E_25C1,
+        0xD778_0802,
+        (128 << 18) | (128 << 9) | 257,
+        S_ENDPGM,
+        S_CODE_END,
+    ];
+    let perm_fssm = build_compute_fssm_image(0x0000, 16, &perm_isa, &[]);
+    let perm_dxil = wrap_fssm_in_nobc_dxil(5, &perm_fssm);
+    let perm_dxbc = build_dxbc_container(&[(b"DXIL", &perm_dxil)]);
+    let perm_container = parse_dxbc_container(&perm_dxbc).unwrap();
+    compile_nobc_fssm_to_spirv(&perm_container, &perm_dxil, ShaderStage::Compute, None)
+        .expect("perm CS");
+
+    // 5. Compute BVH64 + permlane -> approx+bvh_stub.
+    let mut both_isa = vec![s_mov_b32(8, 4), s_mov_b32(9, 0x80)];
+    both_isa.extend_from_slice(&s_load_dwordx4(12, 8, 0));
+    for reg in 0..=9u32 {
+        both_isa.push(vop1(0x01, reg, 0x80));
+    }
+    both_isa.push(0xF19C_9F01);
+    both_isa.push(0x4003_1001);
+    both_isa.push(0xBE8E_25C1);
+    both_isa.push(0xD778_0802);
+    both_isa.push((128 << 18) | (128 << 9) | 257);
+    both_isa.push(S_ENDPGM);
+    both_isa.push(S_CODE_END);
+    let both_fssm = build_compute_fssm_image(0x008A, 16, &both_isa, &t1_records);
+    let both_dxil = wrap_fssm_in_nobc_dxil(5, &both_fssm);
+    let both_dxbc = build_dxbc_container(&[(b"DXIL", &both_dxil)]);
+    let both_container = parse_dxbc_container(&both_dxbc).unwrap();
+    compile_nobc_fssm_to_spirv(&both_container, &both_dxil, ShaderStage::Compute, Some(&rs))
+        .expect("bvh+perm CS");
+
+    let after = fssm_emit_counters();
+    assert_eq!(after.strict_ok, 1, "strict_ok count");
+    assert_eq!(after.approx_fallback_ok, 3, "approx_fallback_ok count");
+    assert_eq!(after.bvh_stub_fallback_ok, 1, "bvh_stub_fallback_ok count");
+    assert_eq!(
+        after.approx_and_bvh_stub_ok, 1,
+        "approx_and_bvh_stub_ok count"
+    );
+}
+
+#[test]
+fn fssm_fallback_diag_and_counters_track_strict_vs_fallback() {
+    let exe = std::env::current_exe().expect("current test executable");
+    let out = Command::new(exe)
+        .args([
+            "--exact",
+            "fssm_fallback_diag_and_counters_child_runner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FSSM_FALLBACK_DIAG_CHILD_ENV, "1")
+        .env("NYXIA_TRACE_D3D12", "1")
+        .output()
+        .expect("spawn child test");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "child failed:\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&out.stdout),
+    );
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_fallback_diag "))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected exactly 4 deduplicated fssm_fallback_diag lines:\n{stderr}"
+    );
+    for line in &lines {
+        assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_fallback_diag ");
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("stage=fragment mode=approx strict_err="))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("stage=compute mode=bvh_stub strict_err="))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("stage=compute mode=approx strict_err="))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("stage=compute mode=approx+bvh_stub strict_err="))
+    );
 }
