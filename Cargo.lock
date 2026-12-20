@@ -2092,6 +2092,7 @@ dependencies = [
 name = "nyxia-hle"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "flate2",
  "nyxia-os",
  "nyxia-vfs",
  "thiserror 2.0.21",
