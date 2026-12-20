@@ -11,7 +11,7 @@ use crate::boot_summary::{
     BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootGpuMilestonesSummary,
     BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, FssmShaderCompilationSummary,
     GpuRuntimeKind, HostResourcesSummary, PipelineCacheSummary, ResourceCounterSummary,
-    render_boot_probe_stdout, write_bytes_atomic, write_summary_json,
+    UploadFlushSummary, render_boot_probe_stdout, write_bytes_atomic, write_summary_json,
 };
 use crate::pipeline_cache::{
     PipelineCacheLoadOutcome, PipelineCacheSaver, format_pipeline_cache_init_diagnostic,
@@ -663,6 +663,7 @@ pub(crate) struct BootProbeFacts {
     gpu_milestones: BootGpuMilestonesSummary,
     host_resources: Option<HostResourcesSummary>,
     fssm_shader_compilation: FssmShaderCompilationSummary,
+    upload_flush: UploadFlushSummary,
     pipeline_cache: Option<PipelineCacheSummary>,
 }
 
@@ -815,6 +816,51 @@ impl Drop for MilestoneDeltaGuard<'_> {
     }
 }
 
+fn upload_flush_summary_from_snapshot(
+    snapshot: nyxia_d3d12::trace::UploadFlushSnapshot,
+) -> UploadFlushSummary {
+    UploadFlushSummary {
+        upload_flush_calls: snapshot.upload_flush_calls,
+        submit_flush_calls: snapshot.submit_flush_calls,
+        unmap_flush_calls: snapshot.unmap_flush_calls,
+        upload_flush_buffers: snapshot.upload_flush_buffers,
+        upload_flush_bytes: snapshot.upload_flush_bytes,
+        shadow_bytes: snapshot.shadow_bytes,
+        guest_va_sync_bytes: snapshot.guest_va_sync_bytes,
+        upload_flush_us: snapshot.upload_flush_us,
+        max_submission_flush_bytes: snapshot.max_submission_flush_bytes,
+        max_submission_flush_buffers: snapshot.max_submission_flush_buffers,
+        max_submission_flush_us: snapshot.max_submission_flush_us,
+        upload_flush_skipped_clean: snapshot.upload_flush_skipped_clean,
+    }
+}
+
+struct UploadFlushDeltaGuard<'a> {
+    before: Option<nyxia_d3d12::trace::UploadFlushSnapshot>,
+    out: &'a mut UploadFlushSummary,
+    finalized: bool,
+}
+
+impl UploadFlushDeltaGuard<'_> {
+    fn finalize(&mut self) -> UploadFlushSummary {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(before) = self.before {
+                let delta =
+                    nyxia_d3d12::trace::snapshot_upload_flush_stats().saturating_sub(before);
+                *self.out = upload_flush_summary_from_snapshot(delta);
+            }
+        }
+        *self.out
+    }
+}
+
+impl Drop for UploadFlushDeltaGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
 /// CLI options for [`run_boot_probe_cli`].
 pub(crate) struct BootProbeCliOptions<'a> {
     pub(crate) path: &'a Path,
@@ -873,6 +919,7 @@ pub(crate) fn run_boot_probe_with_facts(
     let mut milestones_outcome = BootGpuMilestonesSummary::default();
     let mut host_resources_outcome = None;
     let mut fssm_outcome = FssmShaderCompilationSummary::default();
+    let mut upload_flush_outcome = UploadFlushSummary::default();
     run_boot_probe_with_facts_and_dump(
         path,
         entry_override,
@@ -888,6 +935,7 @@ pub(crate) fn run_boot_probe_with_facts(
         &mut milestones_outcome,
         &mut host_resources_outcome,
         &mut fssm_outcome,
+        &mut upload_flush_outcome,
     )
 }
 
@@ -907,6 +955,7 @@ fn run_boot_probe_with_facts_and_dump(
     milestones_outcome: &mut BootGpuMilestonesSummary,
     host_resources_outcome: &mut Option<HostResourcesSummary>,
     fssm_outcome: &mut FssmShaderCompilationSummary,
+    upload_flush_outcome: &mut UploadFlushSummary,
 ) -> Result<(String, BootProbeFacts)> {
     let mut pipeline_cache_outcome = None;
     run_boot_probe_with_facts_and_dump_inner(
@@ -925,6 +974,7 @@ fn run_boot_probe_with_facts_and_dump(
         milestones_outcome,
         host_resources_outcome,
         fssm_outcome,
+        upload_flush_outcome,
         &mut pipeline_cache_outcome,
         #[cfg(test)]
         None,
@@ -950,6 +1000,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     milestones_outcome: &mut BootGpuMilestonesSummary,
     host_resources_outcome: &mut Option<HostResourcesSummary>,
     fssm_outcome: &mut FssmShaderCompilationSummary,
+    upload_flush_outcome: &mut UploadFlushSummary,
     pipeline_cache_outcome: &mut Option<PipelineCacheSummary>,
     #[cfg(test)] injected_host: Option<Arc<dyn HostGpu>>,
     #[cfg(test)] injected_frame_sink: Option<Arc<FrameSink>>,
@@ -1122,6 +1173,12 @@ fn run_boot_probe_with_facts_and_dump_inner(
         before: matches!(stage, BootStage::Init | BootStage::Entry)
             .then(nyxia_d3d12::fssm_emit_counters),
         out: fssm_outcome,
+        finalized: false,
+    };
+    let mut upload_flush_guard = UploadFlushDeltaGuard {
+        before: matches!(stage, BootStage::Init | BootStage::Entry)
+            .then(nyxia_d3d12::trace::snapshot_upload_flush_stats),
+        out: upload_flush_outcome,
         finalized: false,
     };
 
@@ -1670,6 +1727,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let gpu_milestones = milestones_guard.finalize();
     let host_resources = host_resources_guard.finalize();
     let fssm_shader_compilation = fssm_guard.finalize();
+    let upload_flush = upload_flush_guard.finalize();
     let facts = BootProbeFacts {
         status,
         exit_code,
@@ -1681,6 +1739,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         gpu_milestones,
         host_resources,
         fssm_shader_compilation,
+        upload_flush,
         pipeline_cache: pipeline_cache_outcome.clone(),
     };
     Ok((out, facts))
@@ -1713,6 +1772,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
     let mut milestones_outcome = BootGpuMilestonesSummary::default();
     let mut host_resources_outcome = None;
     let mut fssm_outcome = FssmShaderCompilationSummary::default();
+    let mut upload_flush_outcome = UploadFlushSummary::default();
     let mut pipeline_cache_outcome = None;
     match run_boot_probe_with_facts_and_dump_inner(
         opts.path,
@@ -1730,6 +1790,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
         &mut milestones_outcome,
         &mut host_resources_outcome,
         &mut fssm_outcome,
+        &mut upload_flush_outcome,
         &mut pipeline_cache_outcome,
         #[cfg(test)]
         injected_host,
@@ -1765,6 +1826,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
                 gpu_milestones: facts.gpu_milestones,
                 host_resources: facts.host_resources,
                 fssm_shader_compilation: facts.fssm_shader_compilation,
+                upload_flush: facts.upload_flush,
                 pipeline_cache: facts.pipeline_cache,
             };
             if let Some(path) = opts.summary_json {
@@ -1807,6 +1869,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.gpu_milestones = milestones_outcome;
             summary.host_resources = host_resources_outcome;
             summary.fssm_shader_compilation = fssm_outcome;
+            summary.upload_flush = upload_flush_outcome;
             summary.pipeline_cache = pipeline_cache_outcome;
             let mut err = err;
             if let Some(dump_err) = &dump_outcome.error {
@@ -1838,6 +1901,118 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
     }
 }
 
+struct OsWatchedBufferMemory {
+    memory: Arc<dyn nyxia_os::HostMemory>,
+    page_watch: Arc<dyn nyxia_os::PageWatch>,
+    region: Option<nyxia_os::VirtualRegion>,
+    handle: Option<nyxia_os::WatchHandle>,
+}
+
+impl nyxia_d3d12::exports::WatchedBufferMemory for OsWatchedBufferMemory {
+    fn base_addr(&self) -> usize {
+        self.region
+            .as_ref()
+            .map_or(0, nyxia_os::VirtualRegion::base)
+    }
+
+    fn capacity(&self) -> usize {
+        self.region
+            .as_ref()
+            .map_or(0, nyxia_os::VirtualRegion::size)
+    }
+
+    fn page_size(&self) -> usize {
+        self.memory.page_size()
+    }
+
+    fn poll_dirty_pages(&self, reset: bool) -> nyxia_d3d12::exports::DirtyPagePoll {
+        let Some(handle) = self.handle.as_ref() else {
+            return nyxia_d3d12::exports::DirtyPagePoll::Overflow;
+        };
+        match self.page_watch.poll_dirty_pages(handle, reset) {
+            Ok(pages) => nyxia_d3d12::exports::DirtyPagePoll::Pages(pages),
+            Err(_) => nyxia_d3d12::exports::DirtyPagePoll::Overflow,
+        }
+    }
+
+    fn reset_dirty_pages(&self) {
+        if let Some(handle) = self.handle.as_ref() {
+            let _ = self.page_watch.reset_dirty_pages(handle);
+        }
+    }
+}
+
+impl Drop for OsWatchedBufferMemory {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = self.page_watch.unregister_watch(handle);
+        }
+        if let Some(region) = self.region.take() {
+            let _ = self.memory.free(region);
+        }
+    }
+}
+
+struct OsDirtyPageTracker {
+    memory: Arc<dyn nyxia_os::HostMemory>,
+    page_watch: Arc<dyn nyxia_os::PageWatch>,
+}
+
+impl OsDirtyPageTracker {
+    fn default_platform() -> Arc<Self> {
+        Arc::new(Self {
+            memory: Arc::from(nyxia_os::default_memory()),
+            page_watch: Arc::from(nyxia_os::default_page_watch()),
+        })
+    }
+}
+
+impl nyxia_d3d12::exports::DirtyPageTracker for OsDirtyPageTracker {
+    fn allocate_watched(
+        &self,
+        min_size: usize,
+    ) -> Option<Box<dyn nyxia_d3d12::exports::WatchedBufferMemory>> {
+        if min_size == 0 {
+            return None;
+        }
+        let gran = self
+            .memory
+            .allocation_granularity()
+            .max(nyxia_os::ALLOCATION_GRANULARITY);
+        let rem = min_size % gran;
+        let alloc_size = if rem == 0 {
+            min_size
+        } else {
+            min_size.checked_add(gran - rem)?
+        };
+        let region = self.memory.reserve_watched(alloc_size, 0).ok()?;
+        if self
+            .memory
+            .commit(
+                &region,
+                0,
+                alloc_size,
+                nyxia_os::MemoryProtection::ReadWrite,
+            )
+            .is_err()
+        {
+            let _ = self.memory.free(region);
+            return None;
+        }
+        let Ok(handle) = self.page_watch.register_watch(&region, None) else {
+            let _ = self.memory.free(region);
+            return None;
+        };
+        let _ = self.page_watch.reset_dirty_pages(&handle);
+        Some(Box::new(OsWatchedBufferMemory {
+            memory: Arc::clone(&self.memory),
+            page_watch: Arc::clone(&self.page_watch),
+            region: Some(region),
+            handle: Some(handle),
+        }))
+    }
+}
+
 fn build_boot_d3d12_context(
     host: Arc<dyn HostGpu>,
     frame_sink: Arc<FrameSink>,
@@ -1845,6 +2020,7 @@ fn build_boot_d3d12_context(
     kernel: &Arc<KernelContext>,
 ) -> Arc<D3D12RuntimeContext> {
     crate::runtime::build_d3d12_runtime_context(host, frame_sink, event_signaler, kernel)
+        .with_dirty_page_tracker(OsDirtyPageTracker::default_platform())
 }
 
 fn build_runtime_with_session_host(
@@ -3859,6 +4035,7 @@ mod tests {
             gpu_milestones: BootGpuMilestonesSummary::default(),
             host_resources: None,
             fssm_shader_compilation: FssmShaderCompilationSummary::default(),
+            upload_flush: UploadFlushSummary::default(),
             pipeline_cache: None,
         };
 
@@ -6199,5 +6376,156 @@ mod tests {
                 destroyed: 0,
             }
         );
+    }
+
+    #[test]
+    fn os_dirty_page_tracker_tracks_and_resets_dirty_pages() {
+        use nyxia_d3d12::exports::{DirtyPagePoll, DirtyPageTracker};
+
+        let tracker = OsDirtyPageTracker::default_platform();
+        let Some(mem) = tracker.allocate_watched(64 * 1024) else {
+            // Non-Windows backends may return Unsupported; fallback path stays sound.
+            return;
+        };
+        let base = mem.base_addr();
+        let page = mem.page_size();
+        assert!(mem.capacity() >= 64 * 1024);
+        assert_eq!(mem.poll_dirty_pages(true), DirtyPagePoll::Pages(Vec::new()));
+
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(base as *mut u8, 64 * 1024);
+            slice[2 * page] = 0xAA;
+            slice[7 * page] = 0xBB;
+        }
+        match mem.poll_dirty_pages(true) {
+            DirtyPagePoll::Pages(mut addrs) => {
+                addrs.sort_unstable();
+                assert_eq!(addrs, vec![base + 2 * page, base + 7 * page]);
+            }
+            DirtyPagePoll::Overflow => panic!("unexpected dirty page overflow"),
+        }
+        // Subsequent poll after reset=true must be clean.
+        assert_eq!(mem.poll_dirty_pages(true), DirtyPagePoll::Pages(Vec::new()));
+    }
+
+    #[test]
+    #[ignore = "synthetic 64 MiB upload flush benchmark; run in --release with --ignored --nocapture"]
+    fn bench_upload_flush_dirty_range_64mib() {
+        use gantry_host_api::mock::MockHost;
+        use gantry_host_api::resource::{
+            BufferDesc, BufferUsage, MemoryClass, ResourceState as GpuResourceState,
+        };
+        use nyxia_d3d12::resource::{ResourceHandle, UploadTracker, new_resource};
+        use nyxia_d3d12::types::{
+            D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+        };
+
+        const BUF_SIZE: usize = 64 * 1024 * 1024;
+        const SUBMITS: usize = 200;
+        let workloads: &[(usize, &str)] = &[
+            (0, "0B"),
+            (4 * 1024, "4KiB"),
+            (1024 * 1024, "1MiB"),
+            (BUF_SIZE, "64MiB"),
+        ];
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let dirty_tracker = OsDirtyPageTracker::default_platform();
+        let upload_tracker = UploadTracker::with_dirty_page_tracker(Some(dirty_tracker));
+
+        let buf_id = host
+            .create_buffer(
+                &BufferDesc::new(
+                    BUF_SIZE as u64,
+                    BufferUsage {
+                        constant: true,
+                        ..BufferUsage::default()
+                    },
+                )
+                .in_memory(MemoryClass::Upload)
+                .starting_in(GpuResourceState::Common),
+            )
+            .expect("create 64 MiB upload buffer");
+        let rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width: BUF_SIZE as u64,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: 0,
+        };
+        let res = new_resource(
+            Arc::clone(&host),
+            ResourceHandle::Buffer(buf_id),
+            rd,
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Upload,
+            0x1000,
+            &upload_tracker,
+        );
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res.as_void_ptr(), 0, std::ptr::null(), &mut ptr) },
+            nyxia_d3d12::com::S_OK
+        );
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), BUF_SIZE) };
+        // Pre-fault backing pages before timing.
+        slice.fill(0);
+        upload_tracker.flush_all_mapped().expect("warmup flush");
+
+        println!(
+            "workload,mode,submits,upload_flush_bytes,upload_flush_us,skipped_clean,wall_ms,submits_per_sec"
+        );
+        for &(dirty_bytes, label) in workloads {
+            for &(force_full, mode) in &[(true, "before_full_flush"), (false, "after_dirty_range")]
+            {
+                upload_tracker.set_force_full_flush(force_full);
+                // Clear dirty bits prior to timing window.
+                upload_tracker.flush_all_mapped().expect("mode warmup");
+                let before = nyxia_d3d12::trace::snapshot_upload_flush_stats();
+                let t0 = std::time::Instant::now();
+                for i in 0..SUBMITS {
+                    if dirty_bytes > 0 {
+                        let pat = ((i as u8).wrapping_mul(31)).wrapping_add(1);
+                        if dirty_bytes == BUF_SIZE {
+                            slice.fill(pat);
+                        } else {
+                            // Touch the first byte of each 4 KiB page in [0..dirty_bytes).
+                            slice[..dirty_bytes].fill(pat);
+                        }
+                    }
+                    upload_tracker.flush_all_mapped().expect("flush");
+                }
+                let wall = t0.elapsed();
+                let delta =
+                    nyxia_d3d12::trace::snapshot_upload_flush_stats().saturating_sub(before);
+                let wall_ms = wall.as_secs_f64() * 1000.0;
+                let sps = (SUBMITS as f64) / wall.as_secs_f64().max(1e-9);
+                println!(
+                    "{label},{mode},{SUBMITS},{},{},{},{wall_ms:.2},{sps:.1}",
+                    delta.upload_flush_bytes,
+                    delta.upload_flush_us,
+                    delta.upload_flush_skipped_clean
+                );
+                if dirty_bytes > 0 {
+                    let expected = (((SUBMITS - 1) as u8).wrapping_mul(31)).wrapping_add(1);
+                    let mut mapped = host.map_buffer(buf_id, 0, dirty_bytes as u64).unwrap();
+                    let mut verify = vec![0u8; dirty_bytes.min(4096)];
+                    mapped.read(0, &mut verify).unwrap();
+                    host.unmap_buffer(mapped);
+                    assert!(verify.iter().all(|&b| b == expected));
+                }
+            }
+        }
     }
 }
