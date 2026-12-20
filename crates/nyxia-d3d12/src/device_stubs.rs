@@ -15,7 +15,7 @@ use crate::com::{E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
 use crate::device::is_active_device;
 use crate::device_registry::resolve_sret_call;
 use crate::dxgi::LUID;
-use crate::trace::trace_device_slot;
+use crate::trace::{CreateResourceFailureDiag, trace_create_resource_failure, trace_device_slot};
 use crate::types::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_ALLOCATION_INFO,
@@ -33,6 +33,25 @@ macro_rules! hresult_notimpl_stub {
             _arg3: usize,
         ) -> HRESULT {
             trace_device_slot($slot, $method, this);
+            E_NOTIMPL
+        }
+        }
+    };
+}
+
+macro_rules! create_resource_notimpl_stub {
+    ($name:ident, $slot:expr, $method:literal) => {
+        nyxia_guest_fn! {
+        /// Traced `E_NOTIMPL` resource-creation stub that never dereferences its arguments.
+        pub(crate) unsafe extern "win64" fn $name(
+            this: *mut c_void,
+            _arg1: usize,
+            _arg2: usize,
+            _arg3: usize,
+        ) -> HRESULT {
+            trace_device_slot($slot, $method, this);
+            let diag = CreateResourceFailureDiag::new($method, $slot, "stub_notimpl", E_NOTIMPL);
+            trace_create_resource_failure(&diag);
             E_NOTIMPL
         }
         }
@@ -81,7 +100,7 @@ pub(crate) unsafe extern "win64" fn dev_get_custom_heap_properties(
 }
 }
 
-hresult_notimpl_stub!(dev_create_reserved_resource, 30, "CreateReservedResource");
+create_resource_notimpl_stub!(dev_create_reserved_resource, 30, "CreateReservedResource");
 hresult_notimpl_stub!(dev_create_shared_handle, 31, "CreateSharedHandle");
 hresult_notimpl_stub!(dev_open_shared_handle, 32, "OpenSharedHandle");
 hresult_notimpl_stub!(dev_open_shared_handle_by_name, 33, "OpenSharedHandleByName");
@@ -221,12 +240,12 @@ hresult_notimpl_stub!(
     52,
     "CreateProtectedResourceSession"
 );
-hresult_notimpl_stub!(
+create_resource_notimpl_stub!(
     dev_create_committed_resource1,
     53,
     "CreateCommittedResource1"
 );
-hresult_notimpl_stub!(dev_create_reserved_resource1, 55, "CreateReservedResource1");
+create_resource_notimpl_stub!(dev_create_reserved_resource1, 55, "CreateReservedResource1");
 
 nyxia_guest_fn! {
 /// `ID3D12Device4::GetResourceAllocationInfo1` (slot 56): invalid-desc sentinel, no out writes.
