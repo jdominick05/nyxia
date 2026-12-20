@@ -10,15 +10,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nyxia_hle::audio_dsp::{
-    ACP_E_ALREADY_ALLOCATED, AcpHalShapeContexts, MAX_SHAPE_CONTEXT_COUNT,
-    MAX_XAPU_BASE_DATA_BYTES, SHAPE_CONTEXT_ALIGN_BYTES, SHAPE_CONTEXT_STRIDE_BYTES,
-    SHAPE_CONTEXT_TYPE_COUNT, XAPU_CONNECT_OPTION_ENABLE_RESULT_READY_EVENT,
-    XApuConnectInputParameters, XApuConnectOutputParameters, win64_acp_hal_allocate_shape_contexts,
+    ACP_E_ALREADY_ALLOCATED, ACP_E_ALREADY_CONNECTED, AcpHalObject, AcpHalShapeContexts,
+    IAcpHalVtbl, MAX_ACP_HAL_QUEUE_LENGTH, MAX_SHAPE_CONTEXT_COUNT, MAX_XAPU_BASE_DATA_BYTES,
+    SHAPE_CONTEXT_ALIGN_BYTES, SHAPE_CONTEXT_STRIDE_BYTES, SHAPE_CONTEXT_TYPE_COUNT,
+    XAPU_CONNECT_OPTION_ENABLE_RESULT_READY_EVENT, XApuConnectInputParameters,
+    XApuConnectOutputParameters, win64_acp_hal_allocate_shape_contexts, win64_acp_hal_create,
     win64_acp_hal_release_shape_contexts, win64_xapu_connect, win64_xapu_dequeue_result,
     win64_xapu_disconnect, win64_xapu_enqueue_command, win64_xapu_get_result_count,
 };
 use nyxia_hle::dstorage::E_NOTIMPL;
-use nyxia_hle::gdk::{E_INVALIDARG, E_POINTER, S_OK};
+use nyxia_hle::gdk::{E_FAIL, E_INVALIDARG, E_POINTER, S_OK};
 use nyxia_hle::{KernelContext, KernelGuard};
 use nyxia_os::{default_clock, default_memory};
 use nyxia_vfs::{LooseDirVfs, TitleVfs};
@@ -408,5 +409,106 @@ fn xapu_connect_without_kernel_context_leaves_event_zero() {
         assert!(output.base_data.is_null());
         assert_eq!(output.result_ready_event, 0);
         assert_eq!(win64_xapu_disconnect(handle), S_OK);
+    }
+}
+
+#[test]
+fn acp_hal_vtbl_abi_layout() {
+    assert_eq!(size_of::<IAcpHalVtbl>(), 6 * size_of::<usize>());
+    assert_eq!(offset_of!(IAcpHalVtbl, connect), 0x00);
+    assert_eq!(offset_of!(IAcpHalVtbl, disconnect), 0x08);
+    assert_eq!(offset_of!(IAcpHalVtbl, submit_command), 0x10);
+    assert_eq!(offset_of!(IAcpHalVtbl, pop_message), 0x18);
+    assert_eq!(offset_of!(IAcpHalVtbl, get_num_messages), 0x20);
+    assert_eq!(offset_of!(IAcpHalVtbl, release), 0x28);
+    assert_eq!(offset_of!(AcpHalObject, lp_vtbl), 0x00);
+}
+
+#[test]
+fn acp_hal_create_lifecycle_and_validation() {
+    unsafe {
+        // Null out-pointer is rejected.
+        assert_eq!(win64_acp_hal_create(ptr::null_mut()), E_POINTER);
+
+        let mut raw: *mut c_void = 0xDEADusize as *mut c_void;
+        assert_eq!(win64_acp_hal_create(&mut raw), S_OK);
+        assert!(!raw.is_null());
+
+        let obj = raw.cast::<AcpHalObject>();
+        let vtbl = &*(*obj).lp_vtbl;
+
+        // Null `this` guards across all 6 slots.
+        assert_eq!((vtbl.connect)(ptr::null_mut(), 16, 16), E_INVALIDARG);
+        assert_eq!((vtbl.disconnect)(ptr::null_mut()), E_INVALIDARG);
+        assert_eq!(
+            (vtbl.submit_command)(ptr::null_mut(), 1, 0x0123_4567_89AB_CDEF, 0, ptr::null(), 0),
+            E_INVALIDARG
+        );
+        let mut msg_buf = [0xAAu8; 32];
+        assert!(!(vtbl.pop_message)(
+            ptr::null_mut(),
+            msg_buf.as_mut_ptr().cast()
+        ));
+        assert_eq!((vtbl.get_num_messages)(ptr::null_mut()), 0);
+        assert_eq!((vtbl.release)(ptr::null_mut()), 0);
+
+        // Disconnect and SubmitCommand while disconnected fail cleanly.
+        assert_eq!((vtbl.disconnect)(raw), E_FAIL);
+        assert_eq!((vtbl.submit_command)(raw, 1, 1, 0, ptr::null(), 0), E_FAIL);
+
+        // Invalid queue lengths rejected without transitioning to connected.
+        assert_eq!((vtbl.connect)(raw, 0, 16), E_INVALIDARG);
+        assert_eq!(
+            (vtbl.connect)(raw, MAX_ACP_HAL_QUEUE_LENGTH + 1, 16),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            (vtbl.connect)(raw, 16, MAX_ACP_HAL_QUEUE_LENGTH + 1),
+            E_INVALIDARG
+        );
+
+        // Connect with zero message queue length is valid per public docs.
+        assert_eq!((vtbl.connect)(raw, 64, 0), S_OK);
+        // Double-connect returns ACP_E_ALREADY_CONNECTED.
+        assert_eq!((vtbl.connect)(raw, 64, 32), ACP_E_ALREADY_CONNECTED);
+        assert_eq!((vtbl.disconnect)(raw), S_OK);
+
+        // Reconnect with non-zero message queue length.
+        assert_eq!((vtbl.connect)(raw, 64, 32), S_OK);
+
+        // SubmitCommand preserves 64-bit command_id and returns honest E_NOTIMPL
+        // until command execution and notification signaling are modeled.
+        let payload = [0x11u8, 0x22, 0x33, 0x44];
+        assert_eq!(
+            (vtbl.submit_command)(
+                raw,
+                1,
+                0xDEAD_BEEF_CAFE_BABEu64,
+                42,
+                payload.as_ptr().cast(),
+                0x4000_0100,
+            ),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.submit_command)(raw, 2, 11, 1, ptr::null(), 0),
+            E_NOTIMPL
+        );
+
+        // GetNumMessages takes no out-pointer and returns 0 directly.
+        assert_eq!((vtbl.get_num_messages)(raw), 0);
+
+        // PopMessage returns false on null output and empty queue, leaving buffer intact.
+        assert!(!(vtbl.pop_message)(raw, ptr::null_mut()));
+        assert!(!(vtbl.pop_message)(raw, msg_buf.as_mut_ptr().cast()));
+        assert!(msg_buf.iter().all(|&b| b == 0xAA));
+
+        // Disconnect -> submit/disconnect rejected cleanly.
+        assert_eq!((vtbl.disconnect)(raw), S_OK);
+        assert_eq!((vtbl.submit_command)(raw, 1, 12, 0, ptr::null(), 0), E_FAIL);
+        assert_eq!((vtbl.disconnect)(raw), E_FAIL);
+
+        // Assumed slot-5 teardown transitions refcount 1 -> 0 and frees the object.
+        assert_eq!((vtbl.release)(raw), 0);
     }
 }

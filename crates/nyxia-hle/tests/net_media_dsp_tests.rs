@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::ptr;
 
 use nyxia_hle::audio_dsp::{
-    win64_acp_hal_allocate_shape_contexts, win64_acp_hal_create,
+    AcpHalObject, win64_acp_hal_allocate_shape_contexts, win64_acp_hal_create,
     win64_acp_hal_release_shape_contexts, win64_apu_alloc, win64_apu_create_heap, win64_apu_free,
     win64_apu_is_virtual_address_valid, win64_apu_map_apu_address, win64_apu_map_virtual_address,
     win64_xapu_connect, win64_xapu_dequeue_result, win64_xapu_disconnect,
@@ -614,11 +614,13 @@ fn audio_dsp_apu_heap_and_honest_notimpl() {
         assert_eq!(win64_apu_map_virtual_address(virt), 0);
         assert!(win64_apu_map_apu_address(apu_addr).is_null());
 
-        // Honest E_NOTIMPL for AcpHalCreate and CHAD DSP; clean-room validation
-        // for implemented ACP shape contexts and XAPU session lifecycle.
+        // Clean-room IAcpHal lifecycle for AcpHalCreate; honest E_NOTIMPL for CHAD DSP;
+        // clean-room validation for ACP shape contexts and XAPU session lifecycle.
         let mut out: *mut c_void = 0x1234usize as *mut c_void;
-        assert_eq!(win64_acp_hal_create(&mut out), E_NOTIMPL);
-        assert!(out.is_null());
+        assert_eq!(win64_acp_hal_create(&mut out), S_OK);
+        assert!(!out.is_null());
+        let acp_vtbl = &*(*out.cast::<AcpHalObject>()).lp_vtbl;
+        assert_eq!((acp_vtbl.release)(out), 0);
         assert_eq!(
             win64_acp_hal_allocate_shape_contexts(ptr::null_mut()),
             nyxia_hle::gdk::E_POINTER
