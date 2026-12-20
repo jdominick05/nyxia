@@ -301,6 +301,76 @@ fn gdk_runtime_task_queue_async_user_and_system_info() {
     win64_xgame_runtime_uninitialize();
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+#[test]
+fn gdk_host_callbacks_run_and_guest_span_callbacks_are_skipped() {
+    assert_eq!(win64_xgame_runtime_initialize(), S_OK);
+
+    static HOST_COUNT: AtomicUsize = AtomicUsize::new(0);
+    nyxia_guest_fn! {
+    unsafe extern "win64" fn on_host_work(ctx: *mut c_void, _canceled: bool) {
+            unsafe {
+                let counter = &*(ctx as *const AtomicUsize);
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    let mut queue: XTaskQueueHandle = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            win64_xtask_queue_create(
+                XTaskQueueDispatchMode::Manual as u32,
+                XTaskQueueDispatchMode::Manual as u32,
+                &mut queue,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            win64_xtask_queue_submit_callback(
+                queue,
+                XTaskQueuePort::Work as u32,
+                (&HOST_COUNT as *const AtomicUsize) as *mut c_void,
+                Some(on_host_work),
+            ),
+            S_OK
+        );
+    }
+    assert!(win64_xtask_queue_dispatch(
+        queue,
+        XTaskQueuePort::Work as u32,
+        0
+    ));
+    assert_eq!(HOST_COUNT.load(Ordering::Acquire), 1);
+
+    let span_base = on_host_work as *const () as usize;
+    let _span = nyxia_hle::seh::register_module_span(span_base, 1);
+    unsafe {
+        assert_eq!(
+            win64_xtask_queue_submit_callback(
+                queue,
+                XTaskQueuePort::Work as u32,
+                (&HOST_COUNT as *const AtomicUsize) as *mut c_void,
+                Some(on_host_work),
+            ),
+            S_OK
+        );
+    }
+    assert!(win64_xtask_queue_dispatch(
+        queue,
+        XTaskQueuePort::Work as u32,
+        0
+    ));
+    assert_eq!(
+        HOST_COUNT.load(Ordering::Acquire),
+        1,
+        "guest-span callback must not run on a non-x86 host"
+    );
+
+    win64_xtask_queue_close_handle(queue);
+    win64_xgame_runtime_uninitialize();
+}
+
 #[test]
 fn xaudio2_pcm16_stereo_and_f32_mono_mix_into_ring_buffer() {
     let temp = TempDir::new("xaudio2");

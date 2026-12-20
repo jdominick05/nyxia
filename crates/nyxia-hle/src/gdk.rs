@@ -197,6 +197,34 @@ struct QueuedCallback {
     canceled: bool,
 }
 
+/// Invoke an `XTaskQueueCallback` when the address is a host routine or the host is x86_64.
+///
+/// Guest-span addresses are skipped on non-x86_64 hosts, matching `threadpool.rs`.
+fn invoke_xtask_queue_callback(callback: XTaskQueueCallback, context: *mut c_void, canceled: bool) {
+    if !crate::error::may_invoke_guest_callback(callback as usize) {
+        return;
+    }
+    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+    // SAFETY: the caller registered `callback` for `context`; guest-span addresses
+    // are refused on non-x86 hosts before this call.
+    unsafe {
+        callback(context, canceled);
+    }
+}
+
+/// Invoke an `XAsyncCompletionRoutine` when the address is a host routine or the host is x86_64.
+fn invoke_xasync_completion(callback: XAsyncCompletionRoutine, block: *mut XAsyncBlock) {
+    if !crate::error::may_invoke_guest_callback(callback as usize) {
+        return;
+    }
+    let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+    // SAFETY: `callback` matches `XAsyncCompletionRoutine` for `block`; guest-span
+    // addresses are refused on non-x86 hosts before this call.
+    unsafe {
+        callback(block);
+    }
+}
+
 struct PortQueue {
     mode: XTaskQueueDispatchMode,
     items: Mutex<VecDeque<QueuedCallback>>,
@@ -240,10 +268,11 @@ impl PortQueue {
                                 ctx.modules().sync_active_guest_static_tls();
                             }
                             // SAFETY: guest callback and context were registered via XTaskQueueSubmitCallback.
-                            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-                            unsafe {
-                                (item.callback)(item.context as *mut c_void, item.canceled);
-                            }
+                            invoke_xtask_queue_callback(
+                                item.callback,
+                                item.context as *mut c_void,
+                                item.canceled,
+                            );
                         }
                         None => break,
                     }
@@ -453,11 +482,7 @@ unsafe extern "win64" fn async_completion_trampoline(context: *mut c_void, _canc
     }
     // SAFETY: `block` is the guest `XAsyncBlock` pointer passed to `complete_async_block`.
     if let Some(cb) = unsafe { (*block).callback } {
-        // SAFETY: guest completion routine matches `XAsyncCompletionRoutine`.
-        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-        unsafe {
-            cb(block);
-        }
+        invoke_xasync_completion(cb, block);
     }
 }
 }
@@ -498,11 +523,8 @@ pub unsafe fn complete_async_block(block: *mut XAsyncBlock, result: i32, payload
                 return;
             }
         }
-        // SAFETY: no queue (or invalid queue) -> invoke directly per GDK contract.
-        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-        unsafe {
-            cb(block);
-        }
+        // No queue (or invalid queue) -> invoke directly per GDK contract.
+        invoke_xasync_completion(cb, block);
     }
 }
 
@@ -1942,11 +1964,11 @@ pub unsafe extern "win64" fn win64_xtask_queue_submit_delayed_callback(
             thread::sleep(Duration::from_millis(u64::from(delay_ms)));
             if target_port.mode == XTaskQueueDispatchMode::Immediate {
                 let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
-                // SAFETY: caller guaranteed `cb` and `context` remain valid.
-                let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-                unsafe {
-                    (item.callback)(item.context as *mut c_void, item.canceled);
-                }
+                invoke_xtask_queue_callback(
+                    item.callback,
+                    item.context as *mut c_void,
+                    item.canceled,
+                );
             } else {
                 target_port.push(item);
             }
@@ -1955,11 +1977,11 @@ pub unsafe extern "win64" fn win64_xtask_queue_submit_delayed_callback(
     }
 
     if target_port.mode == XTaskQueueDispatchMode::Immediate {
-        // SAFETY: caller guaranteed `cb` and `context` remain valid.
-        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-        unsafe {
-            (item.callback)(item.context as *mut c_void, item.canceled);
-        }
+        invoke_xtask_queue_callback(
+            item.callback,
+            item.context as *mut c_void,
+            item.canceled,
+        );
     } else {
         target_port.push(item);
     }
@@ -1982,11 +2004,11 @@ pub extern "win64" fn win64_xtask_queue_dispatch(
     };
     let target_port = state.port(port_kind);
     if let Some(item) = target_port.pop_wait(timeout_ms) {
-        // SAFETY: callback and context were registered via `XTaskQueueSubmitCallback`.
-        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-        unsafe {
-            (item.callback)(item.context as *mut c_void, item.canceled);
-        }
+        invoke_xtask_queue_callback(
+            item.callback,
+            item.context as *mut c_void,
+            item.canceled,
+        );
         true
     } else {
         false
@@ -2145,11 +2167,8 @@ pub unsafe extern "win64" fn win64_xasync_cancel(async_block: *mut XAsyncBlock) 
                     return;
                 }
             }
-            // SAFETY: invoke directly when no queue is attached.
-            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
-            unsafe {
-                cb(async_block);
-            }
+            // Invoke directly when no queue is attached.
+            invoke_xasync_completion(cb, async_block);
         }
     }
 }
