@@ -7046,11 +7046,34 @@ fn wave32_saveexec_b64_ignores_dead_high_half_and_fails_closed_on_live_scc() {
         ))
     ));
 
-    // Negative (Compute): mixing strong Wave32 (saveexec_b32) and strong Wave64
-    // (saveexec_b64) mask ops in a compute shader must fail closed.
+    // Positive (Compute): Wave32-only saveexec_b32 resolves a name-only mix with
+    // saveexec_b64 / or_saveexec_b64 to Wave32 (matching gfx10-spv), compiling cleanly.
+    let isa_w32_cs = [
+        sop1(0x3C, 0, 0x7E),  // s_and_saveexec_b32 s0, exec_lo
+        sop1(0x24, 4, 0),     // s_and_saveexec_b64 s[4:5], s[0:1] (scc dead)
+        sop1(0x25, 6, 4),     // s_or_saveexec_b64 s[6:7], s[4:5] (scc dead)
+        vop1(1, 2, 0x80 + 1), // v_mov_b32 v2, 1
+        S_ENDPGM,
+    ];
+    let fssm_w32_cs = build_compute_fssm_image(0x008A, 64, &isa_w32_cs, &[]);
+    let dxil_w32_cs = wrap_fssm_in_nobc_dxil(5, &fssm_w32_cs);
+    let dxbc_w32_cs = build_dxbc_container(&[(b"DXIL", &dxil_w32_cs)]);
+    let c_w32_cs = parse_dxbc_container(&dxbc_w32_cs).unwrap();
+    let spv_w32_cs =
+        compile_nobc_fssm_to_spirv(&c_w32_cs, &dxil_w32_cs, ShaderStage::Compute, None)
+            .expect("Wave32 compute shader with saveexec_b32 + saveexec_b64 compiles as Wave32");
+    assert_eq!(spv_w32_cs[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_w32_cs),
+        None,
+        "Wave32 compute saveexec_b32 + saveexec_b64 spirv-val"
+    );
+
+    // Negative (Compute): mixing explicit hi-half register (exec_hi) with
+    // Wave32-only saveexec_b32 must fail closed.
     let isa_mixed_cs = [
         sop1(0x3C, 0, 0x7E),  // s_and_saveexec_b32 s0, exec_lo
-        sop1(0x24, 4, 0),     // s_and_saveexec_b64 s[4:5], s[0:1]
+        sop1(0x03, 0x7F, 0),  // s_mov_b32 exec_hi, s0
         vop1(1, 2, 0x80 + 1), // v_mov_b32 v2, 1
         S_ENDPGM,
     ];
@@ -7061,7 +7084,7 @@ fn wave32_saveexec_b64_ignores_dead_high_half_and_fails_closed_on_live_scc() {
     assert!(matches!(
         compile_nobc_fssm_to_spirv(&c_cs, &dxil_cs, ShaderStage::Compute, None),
         Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM compute shader mixes Wave32 and Wave64 mask operations"
+            "NOBC FSSM compute shader mixes hi-half Wave64 mask registers with Wave32-only mask operations"
         ))
     ));
 }

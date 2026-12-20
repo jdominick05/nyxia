@@ -3035,26 +3035,33 @@ fn fields_has_hi_half_mask(fields: &Fields) -> bool {
 ///
 /// Scans all instruction encodings for explicit `vcc_hi` (`107`) / `exec_hi` (`127`)
 /// mask operands and classifies SALU mask ops:
-/// - Strong Wave64: `s_*_saveexec_b64`, `s_*_wrexec_b64`, `s_wqm_b64`, or any operand
-///   referencing `107` (`vcc_hi`) / `127` (`exec_hi`) in any encoding.
-/// - Strong Wave32: `s_*_saveexec_b32`, `s_*_wrexec_b32`, `s_wqm_b32`.
-/// - Pair Wave64: any `Fields::Sop` op touching `Operand::Scalar { code: 106 | 126, dwords: 2 }`
-///   (regardless of suffix, covering `_b64`, `_i64`, `_u64`, `s_cmp_*_u64`, etc.).
-/// - Low-half 32-bit: any `Fields::Sop` op touching `Operand::Scalar { code: 106 | 126, dwords: 1 }`.
+/// - Explicit hi-half (`has_hi_half`): any operand referencing `107` (`vcc_hi`) or
+///   `127` (`exec_hi`) in any encoding (unambiguous Wave64 register usage).
+/// - Strong Wave32 (`has_strong_w32`): `s_*_saveexec_b32`, `s_*_wrexec_b32`, `s_wqm_b32`.
+/// - 64-bit exec/wqm (`has_b64_saveexec_wqm`): `s_*_saveexec_b64`, `s_*_wrexec_b64`,
+///   `s_wqm_b64` (modeled by `gfx10-spv` in both Wave32 and Wave64, so Wave32-only
+///   ops take precedence when no explicit hi-half register is used).
+/// - Pair Wave64 (`has_pair_w64`): any `Fields::Sop` op touching
+///   `Operand::Scalar { code: 106 | 126, dwords: 2 }` (regardless of suffix, covering
+///   `_b64`, `_i64`, `_u64`, `s_cmp_*_u64`, etc.).
+/// - Low-half 32-bit (`has_lo_b32`): any `Fields::Sop` op touching
+///   `Operand::Scalar { code: 106 | 126, dwords: 1 }`.
 ///
 /// SOPP branch ops (`s_cbranch_vccz`, `s_cbranch_vccnz`, `s_cbranch_execz`,
 /// `s_cbranch_execnz`) are wave-width-neutral in GFX10.3 (identical opcode in
 /// Wave32 and Wave64) and are intentionally not treated as Wave64-only evidence.
-/// Fails closed on conflicting strong indicators or ambiguous mixed 32/64-bit mask ops.
+/// Fails closed when explicit hi-half registers contradict Wave32-only ops or when
+/// 32-bit and 64-bit mask ops mix without an unambiguous wave-width indicator.
 pub fn detect_compute_wave64(decoded: &[gfx10::Instruction]) -> Result<bool, ShaderBridgeError> {
-    let mut has_strong_w64 = false;
+    let mut has_hi_half = false;
+    let mut has_b64_saveexec_wqm = false;
     let mut has_strong_w32 = false;
     let mut has_pair_w64 = false;
     let mut has_lo_b32 = false;
     for inst in decoded {
         let fields = inst.fields(false);
         if fields_has_hi_half_mask(&fields) {
-            has_strong_w64 = true;
+            has_hi_half = true;
         }
         let Some(name) = inst.name() else {
             continue;
@@ -3063,7 +3070,7 @@ pub fn detect_compute_wave64(decoded: &[gfx10::Instruction]) -> Result<bool, Sha
             continue;
         };
         if name.ends_with("_saveexec_b64") || name.ends_with("_wrexec_b64") || name == "s_wqm_b64" {
-            has_strong_w64 = true;
+            has_b64_saveexec_wqm = true;
         }
         if name.ends_with("_saveexec_b32") || name.ends_with("_wrexec_b32") || name == "s_wqm_b32" {
             has_strong_w32 = true;
@@ -3075,16 +3082,19 @@ pub fn detect_compute_wave64(decoded: &[gfx10::Instruction]) -> Result<bool, Sha
             has_lo_b32 = true;
         }
     }
-    if has_strong_w64 && has_strong_w32 {
+    if has_hi_half && has_strong_w32 {
         return Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM compute shader mixes Wave32 and Wave64 mask operations",
+            "NOBC FSSM compute shader mixes hi-half Wave64 mask registers with Wave32-only mask operations",
         ));
     }
-    if has_strong_w64 {
+    if has_hi_half {
         return Ok(true);
     }
     if has_strong_w32 {
         return Ok(false);
+    }
+    if has_b64_saveexec_wqm {
+        return Ok(true);
     }
     if has_pair_w64 && has_lo_b32 {
         return Err(ShaderBridgeError::Unsupported(
@@ -6007,15 +6017,25 @@ mod tests {
             Ok(false)
         ));
 
-        // Conflicting strong Wave64 + Wave32 -> Err(Unsupported).
+        // Wave32-only saveexec_b32 resolves name-only saveexec_b64 mix to Wave32 (matching gfx10-spv).
         assert!(matches!(
             detect_compute_wave64(&decode_words(&[
                 sop1(0x24, 0, 0x6A), // s_and_saveexec_b64 s[0:1], vcc
                 sop1(0x3C, 4, 0x7E), // s_and_saveexec_b32 s4, exec_lo
                 S_ENDPGM,
             ])),
+            Ok(false)
+        ));
+
+        // Explicit hi-half register (exec_hi) contradicting Wave32-only saveexec_b32 -> Err(Unsupported).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x3C, 4, 0x7E), // s_and_saveexec_b32 s4, exec_lo
+                sop1(0x03, 0x7F, 0), // s_mov_b32 exec_hi, s0
+                S_ENDPGM,
+            ])),
             Err(ShaderBridgeError::Unsupported(
-                "NOBC FSSM compute shader mixes Wave32 and Wave64 mask operations"
+                "NOBC FSSM compute shader mixes hi-half Wave64 mask registers with Wave32-only mask operations"
             ))
         ));
 
