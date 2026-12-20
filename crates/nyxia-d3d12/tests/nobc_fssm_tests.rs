@@ -12,14 +12,14 @@ use nyxia_d3d12::dxbc::{DxbcSignatureElement, parse_dxbc_container};
 use nyxia_d3d12::dxil_scan::{DxilScanOptions, DxilScanner};
 use nyxia_d3d12::nobc_fssm::{
     FSSM_MAGIC, FSSM_MIN_HEADER_BYTES, FSSM_VERSION, FssmDiagHeader, FssmTable1Entry,
-    FssmUserDataEntry, MAX_FSSM_HDR_DIAG_LINES, MAX_FSSM_SGPR_DIAG_LINES,
-    MAX_FSSM_SPV_ERR_DIAG_LINES, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG, MAX_FSSM_UNCOMPRESSED_BYTES,
-    MAX_FSSM_VGPR_DIAG_LINES, NOBC_MAGIC, S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC,
-    XBCH_VERSION, collect_uncovered_sgpr_insts_from_isa, compile_nobc_fssm_to_spirv,
-    compile_nobc_fssm_to_spirv_with_meta, format_fssm_compute_hdr_diag,
+    FssmUserDataEntry, MAX_FSSM_FALLBACK_DIAG_LINES, MAX_FSSM_HDR_DIAG_LINES,
+    MAX_FSSM_SGPR_DIAG_LINES, MAX_FSSM_SPV_ERR_DIAG_LINES, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG,
+    MAX_FSSM_UNCOMPRESSED_BYTES, MAX_FSSM_VGPR_DIAG_LINES, NOBC_MAGIC, S_CODE_END, S_ENDPGM,
+    XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION, collect_uncovered_sgpr_insts_from_isa,
+    compile_nobc_fssm_to_spirv, compile_nobc_fssm_to_spirv_with_meta, format_fssm_compute_hdr_diag,
     format_fssm_compute_spv_err_diag, format_fssm_hdr_diag, format_fssm_sgpr_diag,
-    format_fssm_spv_err_diag, format_fssm_vgpr_diag, has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm,
-    unpack_nobc_fssm_with_limit,
+    format_fssm_spv_err_diag, format_fssm_vgpr_diag, fssm_emit_counters, has_xbch_tail,
+    is_nobc_dxil, unpack_nobc_fssm, unpack_nobc_fssm_with_limit,
 };
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::shader::{SPIRV_MAGIC, ShaderBridgeError, ShaderCache};
@@ -7655,5 +7655,488 @@ fn fragment_movrel_indirect_write_tightened_fails_closed() {
             ))
         ),
         "unexpected result for isa_lower_base: {res_lower:?}"
+    );
+}
+
+fn has_spirv_capability(words: &[u32], capability: u32) -> bool {
+    const OP_CAPABILITY: u16 = 17;
+    let mut i = 5usize;
+    while i < words.len() {
+        let op = (words[i] & 0xFFFF) as u16;
+        let count = (words[i] >> 16) as usize;
+        if count == 0 || i + count > words.len() {
+            break;
+        }
+        if op == OP_CAPABILITY && count >= 2 && words[i + 1] == capability {
+            return true;
+        }
+        i += count;
+    }
+    false
+}
+
+#[test]
+fn fragment_raw_barycentric_read_emits_fragment_barycentric_khr() {
+    const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+
+    // Interpolate attr0.x using (v0, v1) AND read raw v0/v1 directly into export.
+    let mut raw_bary_isa = vec![
+        vintrp(0, 2, 0, 0, 0), // v_interp_p1_f32 v2, v0, attr0.x
+        vintrp(1, 2, 0, 0, 1), // v_interp_p2_f32 v2, v1, attr0.x
+    ];
+    raw_bary_isa.extend_from_slice(&exp_inst(0, 0x7, 0, 1, 2, 0, false, true, false));
+    raw_bary_isa.push(S_ENDPGM);
+    let spv = compile_ps_with_isg(&ps_isg, &raw_bary_isa)
+        .expect("fragment raw barycentric read compiles with ParamWidths::with_raw_barycentrics");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(
+        has_spirv_capability(&spv, CAP_FRAGMENT_BARYCENTRIC_KHR),
+        "expected FragmentBarycentricKHR capability for raw barycentric read"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "raw barycentric PS spirv-val"
+    );
+
+    // Non-raw-barycentric PS must NOT emit FragmentBarycentricKHR.
+    let mut plain_isa = vec![
+        vintrp(0, 2, 0, 0, 0), // v_interp_p1_f32 v2, v0, attr0.x
+        vintrp(1, 2, 0, 0, 1), // v_interp_p2_f32 v2, v1, attr0.x
+    ];
+    plain_isa.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    plain_isa.push(S_ENDPGM);
+    let plain_spv =
+        compile_ps_with_isg(&ps_isg, &plain_isa).expect("plain interpolated PS compiles");
+    assert_eq!(plain_spv[0], SPIRV_MAGIC);
+    assert!(
+        !has_spirv_capability(&plain_spv, CAP_FRAGMENT_BARYCENTRIC_KHR),
+        "plain interpolated PS must not emit FragmentBarycentricKHR"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&plain_spv),
+        None,
+        "plain interpolated PS spirv-val"
+    );
+}
+
+#[test]
+fn fragment_dpp_helper_lane_falls_back_to_approximate() {
+    // Cross-quad fi=0 DPP inside s_wqm triggers `"dpp helper lane"` under Strict,
+    // and compiles cleanly via the strict-first Approximate fallback.
+    let ps_isg = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x1)]);
+    let dpp16_row_shl1_fi0 = (0xFu32 << 28) | (0xFu32 << 24) | (0x101u32 << 8);
+    let mut isa = vec![
+        sop1(0x0A, 126, 126), // s_wqm_b64 exec, exec
+        vop1(0x01, 1, 0x80),  // v_mov_b32 v1, 0
+        0x7E02_02FA,          // v_mov_b32_dpp v1, v0 row_shl:1 fi:0
+        dpp16_row_shl1_fi0,
+    ];
+    isa.extend_from_slice(&exp_inst(0, 0xF, 1, 1, 1, 1, false, true, true));
+    isa.push(S_ENDPGM);
+    let spv = compile_ps_with_isg(&ps_isg, &isa)
+        .expect("fragment DPP helper lane compiles via Approximate fallback");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(
+        has_builtin_decoration(&spv, 23),
+        "expected HelperInvocation decoration under Approximate fallback"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "fragment DPP Approximate fallback spirv-val"
+    );
+}
+
+#[test]
+fn compute_bvh64_intersect_ray_falls_back_to_stub_miss() {
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+        }],
+        static_samplers: Vec::new(),
+    };
+    // Table 1 entry: kind=3 descriptor table pointer (param=0, dw=1, sgpr=4).
+    let t1_records = [[3, 0x00, 1, 0, 4]];
+    let mut isa = vec![s_mov_b32(8, 4), s_mov_b32(9, 0x80)];
+    isa.extend_from_slice(&s_load_dwordx4(12, 8, 0));
+    for reg in 1..=9u32 {
+        isa.push(vop1(0x01, reg, 0x80)); // v_mov_b32 vN, 0
+    }
+    isa.push(0xF19C_9F01);
+    isa.push(0x4003_1001); // image_bvh64_intersect_ray v[16:19], v[1:9], s[12:15] dmask:0xf unorm r128 a16
+    isa.push(S_ENDPGM);
+    isa.push(S_CODE_END);
+
+    let fssm = build_compute_fssm_image(0x008A, 32, &isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse BVH64 CS DXBC");
+
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Compute, Some(&rs))
+        .expect("compute image_bvh64_intersect_ray compiles via StubMiss fallback");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "compute BVH64 StubMiss fallback spirv-val"
+    );
+}
+
+#[test]
+fn compute_permlane_unlaunched_lane_falls_back_to_approximate() {
+    // Partial wave (local_size=[16,1,1]) with s_or_saveexec_b64 + v_permlanex16_b32 fi:1
+    // refuses `"permlane unlaunched lane"` under Strict and compiles under Approximate.
+    let isa = [
+        0x7E00_0280u32, // v_mov_b32 v0, 0
+        0x7E02_0285,    // v_mov_b32 v1, 5
+        0xBE8E_25C1,    // s_or_saveexec_b64 s[14:15], -1
+        0xD778_0802,    // v_permlanex16_b32 v2, v1, 0, 0 fi:1
+        (128 << 18) | (128 << 9) | 257,
+        S_ENDPGM,
+        S_CODE_END,
+    ];
+    let fssm = build_compute_fssm_image(0x0000, 16, &isa, &[]);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse permlane CS DXBC");
+
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Compute, None)
+        .expect("compute permlane unlaunched lane compiles via Approximate fallback");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "compute permlane Approximate fallback spirv-val"
+    );
+}
+
+#[test]
+fn strict_passing_compute_and_fragment_stay_minimal_and_unsupported_fails_closed() {
+    // Strict-passing Fragment emits no HelperInvocation (23) and no FragmentBarycentricKHR (5284).
+    const BUILTIN_HELPER_INVOCATION: u32 = 23;
+    const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let mut ps_isa = vec![vintrp(0, 2, 0, 0, 0), vintrp(1, 2, 0, 0, 1)];
+    ps_isa.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    ps_isa.push(S_ENDPGM);
+    let ps_spv = compile_ps_with_isg(&ps_isg, &ps_isa).expect("strict PS compiles");
+    assert_eq!(ps_spv[0], SPIRV_MAGIC);
+    assert!(
+        !has_builtin_decoration(&ps_spv, BUILTIN_HELPER_INVOCATION),
+        "strict PS must not gain HelperInvocation decoration"
+    );
+    assert!(
+        !has_spirv_capability(&ps_spv, CAP_FRAGMENT_BARYCENTRIC_KHR),
+        "strict PS must not gain FragmentBarycentricKHR capability"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&ps_spv),
+        None,
+        "strict PS spirv-val"
+    );
+
+    // Genuinely unsupported emission error (invalid BVH dmask=0x1, which StubMiss still refuses)
+    // must fail closed with ShaderBridgeError::Gfx10Spv(_).
+    let mut bad_bvh_isa = vec![
+        s_mov_b32(12, 0x80),
+        s_mov_b32(13, 0x80),
+        s_mov_b32(14, 0x80),
+        s_mov_b32(15, 0xFF),
+        0x8000_0000, // TYPE = 8 (BVH) in T# dword 3
+    ];
+    for reg in 1..=9u32 {
+        bad_bvh_isa.push(vop1(0x01, reg, 0x80));
+    }
+    bad_bvh_isa.push(0xF19C_9101); // dmask:0x1 (invalid for BVH64)
+    bad_bvh_isa.push(0x4003_1001);
+    bad_bvh_isa.push(S_ENDPGM);
+    bad_bvh_isa.push(S_CODE_END);
+    let bad_fssm = build_compute_fssm_image(0x0000, 32, &bad_bvh_isa, &[]);
+    let bad_dxil = wrap_fssm_in_nobc_dxil(5, &bad_fssm);
+    let bad_dxbc = build_dxbc_container(&[(b"DXIL", &bad_dxil)]);
+    let bad_container = parse_dxbc_container(&bad_dxbc).expect("parse bad BVH64 CS DXBC");
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&bad_container, &bad_dxil, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Gfx10Spv(_))
+    ));
+}
+
+const FSSM_FALLBACK_DIAG_CHILD_ENV: &str = "NYXIA_FSSM_FALLBACK_DIAG_CHILD";
+
+#[test]
+fn fssm_fallback_diag_and_counters_child_runner() {
+    if std::env::var_os(FSSM_FALLBACK_DIAG_CHILD_ENV).is_none() {
+        return;
+    }
+    assert_eq!(MAX_FSSM_FALLBACK_DIAG_LINES, 64);
+    let before = fssm_emit_counters();
+    assert_eq!(
+        (
+            before.strict_ok,
+            before.approx_fallback_ok,
+            before.bvh_stub_fallback_ok,
+            before.approx_and_bvh_stub_ok
+        ),
+        (0, 0, 0, 0)
+    );
+
+    // 1. Strict-passing Fragment (must NOT emit fssm_fallback_diag).
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let mut ps_isa = vec![vintrp(0, 2, 0, 0, 0), vintrp(1, 2, 0, 0, 1)];
+    ps_isa.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    ps_isa.push(S_ENDPGM);
+    compile_ps_with_isg(&ps_isg, &ps_isa).expect("strict PS");
+
+    // 2. Fragment DPP helper lane (run twice -> must dedupe to 1 diag line, count 2).
+    let dpp_isg = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x1)]);
+    let dpp16_row_shl1_fi0 = (0xFu32 << 28) | (0xFu32 << 24) | (0x101u32 << 8);
+    let mut dpp_isa = vec![
+        sop1(0x0A, 126, 126),
+        vop1(0x01, 1, 0x80),
+        0x7E02_02FA,
+        dpp16_row_shl1_fi0,
+    ];
+    dpp_isa.extend_from_slice(&exp_inst(0, 0xF, 1, 1, 1, 1, false, true, true));
+    dpp_isa.push(S_ENDPGM);
+    for _ in 0..2 {
+        compile_ps_with_isg(&dpp_isg, &dpp_isa).expect("dpp PS approx");
+    }
+
+    // 3. Compute BVH64 only -> bvh_stub.
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+        }],
+        static_samplers: Vec::new(),
+    };
+    let t1_records = [[3, 0x00, 1, 0, 4]];
+    let mut bvh_isa = vec![s_mov_b32(8, 4), s_mov_b32(9, 0x80)];
+    bvh_isa.extend_from_slice(&s_load_dwordx4(12, 8, 0));
+    for reg in 1..=9u32 {
+        bvh_isa.push(vop1(0x01, reg, 0x80));
+    }
+    bvh_isa.push(0xF19C_9F01);
+    bvh_isa.push(0x4003_1001);
+    bvh_isa.push(S_ENDPGM);
+    bvh_isa.push(S_CODE_END);
+    let bvh_fssm = build_compute_fssm_image(0x008A, 32, &bvh_isa, &t1_records);
+    let bvh_dxil = wrap_fssm_in_nobc_dxil(5, &bvh_fssm);
+    let bvh_dxbc = build_dxbc_container(&[(b"DXIL", &bvh_dxil)]);
+    let bvh_container = parse_dxbc_container(&bvh_dxbc).unwrap();
+    compile_nobc_fssm_to_spirv(&bvh_container, &bvh_dxil, ShaderStage::Compute, Some(&rs))
+        .expect("bvh CS");
+
+    // 4. Compute permlane only -> approx.
+    let perm_isa = [
+        0x7E00_0280u32,
+        0x7E02_0285,
+        0xBE8E_25C1,
+        0xD778_0802,
+        (128 << 18) | (128 << 9) | 257,
+        S_ENDPGM,
+        S_CODE_END,
+    ];
+    let perm_fssm = build_compute_fssm_image(0x0000, 16, &perm_isa, &[]);
+    let perm_dxil = wrap_fssm_in_nobc_dxil(5, &perm_fssm);
+    let perm_dxbc = build_dxbc_container(&[(b"DXIL", &perm_dxil)]);
+    let perm_container = parse_dxbc_container(&perm_dxbc).unwrap();
+    compile_nobc_fssm_to_spirv(&perm_container, &perm_dxil, ShaderStage::Compute, None)
+        .expect("perm CS");
+
+    // 5. Compute BVH64 + permlane -> approx+bvh_stub.
+    let mut both_isa = vec![s_mov_b32(8, 4), s_mov_b32(9, 0x80)];
+    both_isa.extend_from_slice(&s_load_dwordx4(12, 8, 0));
+    for reg in 0..=9u32 {
+        both_isa.push(vop1(0x01, reg, 0x80));
+    }
+    both_isa.push(0xF19C_9F01);
+    both_isa.push(0x4003_1001);
+    both_isa.push(0xBE8E_25C1);
+    both_isa.push(0xD778_0802);
+    both_isa.push((128 << 18) | (128 << 9) | 257);
+    both_isa.push(S_ENDPGM);
+    both_isa.push(S_CODE_END);
+    let both_fssm = build_compute_fssm_image(0x008A, 16, &both_isa, &t1_records);
+    let both_dxil = wrap_fssm_in_nobc_dxil(5, &both_fssm);
+    let both_dxbc = build_dxbc_container(&[(b"DXIL", &both_dxil)]);
+    let both_container = parse_dxbc_container(&both_dxbc).unwrap();
+    compile_nobc_fssm_to_spirv(&both_container, &both_dxil, ShaderStage::Compute, Some(&rs))
+        .expect("bvh+perm CS");
+
+    let after = fssm_emit_counters();
+    assert_eq!(after.strict_ok, 1, "strict_ok count");
+    assert_eq!(after.approx_fallback_ok, 3, "approx_fallback_ok count");
+    assert_eq!(after.bvh_stub_fallback_ok, 1, "bvh_stub_fallback_ok count");
+    assert_eq!(
+        after.approx_and_bvh_stub_ok, 1,
+        "approx_and_bvh_stub_ok count"
+    );
+}
+
+#[test]
+fn fssm_fallback_diag_and_counters_track_strict_vs_fallback() {
+    let exe = std::env::current_exe().expect("current test executable");
+    let out = Command::new(exe)
+        .args([
+            "--exact",
+            "fssm_fallback_diag_and_counters_child_runner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FSSM_FALLBACK_DIAG_CHILD_ENV, "1")
+        .env("NYXIA_TRACE_D3D12", "1")
+        .output()
+        .expect("spawn child test");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "child failed:\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&out.stdout),
+    );
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_fallback_diag "))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected exactly 4 deduplicated fssm_fallback_diag lines:\n{stderr}"
+    );
+    for line in &lines {
+        assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_fallback_diag ");
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("stage=fragment mode=approx strict_err="))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("stage=compute mode=bvh_stub strict_err="))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("stage=compute mode=approx strict_err="))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("stage=compute mode=approx+bvh_stub strict_err="))
+    );
+}
+
+#[test]
+fn compute_masked_image_sample_initial_gate_retries_approximate() {
+    // Lane-varying mask stored inside the T# descriptor range triggers the
+    // initial `"masked image sample"` gate under Strict (image.rs:1131, NOT
+    // `"masked image sample helper lane"`). Retrying under Approximate must
+    // advance past `"masked image sample"` and reach the later `"raw mask read"`
+    // descriptor refusal (proving the fallback predicate matches the initial gate
+    // while still failing closed on a genuinely invalid mask descriptor).
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 16,
+        }],
+        static_samplers: Vec::new(),
+    };
+    // Table 1 entry: kind=0 root constants (param=0, dw=16, sgpr=4..=19).
+    let t1_records = [[0, 0, 16, 0, 4]];
+    let isa = [
+        0x7E08_0280u32, // v_mov_b32 v4, 0
+        0x7E0A_0280,    // v_mov_b32 v5, 0
+        0x7D88_0088,    // v_cmp_gt_u32 vcc, 8, v0
+        0xBE88_246A,    // s_and_saveexec_b64 s[8:9], vcc (lands in T# s[8:15])
+        0xF080_0F08,    // image_sample v[6:9], v[4:5], s[8:15], s[16:19] dmask:0xf dim:2D
+        0x0082_0604,
+        S_ENDPGM,
+        S_CODE_END,
+    ];
+    let fssm = build_compute_fssm_image(0x0000, 32, &isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse masked sample CS DXBC");
+
+    let err = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Compute, Some(&rs))
+        .expect_err("raw mask descriptor must still fail closed after bypassing initial gate");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Gfx10Spv(gfx10_spv::ShaderError::Unsupported {
+                what: "raw mask read",
+                ..
+            })
+        ),
+        "expected Approximate retry to advance past 'masked image sample' to 'raw mask read', got {err:?}"
+    );
+}
+
+#[test]
+fn fragment_masked_image_sample_helper_lane_falls_back_to_approximate() {
+    // Unfaithful global_load_dword (with a global_store_dword in the same shader)
+    // feeding a narrowed-EXEC implicit image_sample triggers
+    // `"masked image sample helper lane"` under Strict and compiles cleanly via
+    // the strict-first Approximate fallback.
+    let ps_isg = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x1)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 16,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let ud_entries = [FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 16,
+        root_dword_offset: 0,
+        sgpr_start: 0,
+        flags: 0,
+    }];
+    let mut isa = vec![
+        sop1(0x04, 12, 126),  // s_mov_b64 s[12:13], exec
+        sop1(0x0A, 126, 126), // s_wqm_b64 exec, exec
+        vop1(0x01, 2, 0x80),  // v_mov_b32 v2, 0
+        0xDC30_8000,          // global_load_dword v4, v2, s[14:15]
+        0x040E_0002,
+        vop1(0x01, 5, 0xF0),      // v_mov_b32 v5, 0.5
+        sop2(0x0F, 126, 126, 12), // s_and_b64 exec, exec, s[12:13]
+        0xDC70_8000,              // global_store_dword v2, v5, s[14:15]
+        0x000E_0502,
+        0x7C00_0000 | (0xD2 << 17) | (5 << 9) | 128, // v_cmpx_lt_f32 0, v5 (narrow EXEC)
+        0xF080_0F08, // image_sample v[6:9], v[4:5], s[0:7], s[8:11] dim:2D
+        0x0040_0604,
+    ];
+    isa.extend_from_slice(&exp_inst(0, 0xF, 6, 7, 8, 9, false, true, true));
+    isa.push(S_ENDPGM);
+
+    let fssm = build_fssm_image_with_user_data(&isa, 3, None, None, &ud_entries);
+    let dxil = wrap_fssm_in_nobc_dxil(0, &fssm);
+    let dxbc = build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse masked sample PS DXBC");
+
+    let before = fssm_emit_counters();
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, Some(&rs))
+        .expect("fragment masked image sample compiles via Approximate fallback");
+    let after = fssm_emit_counters();
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(
+        after.approx_fallback_ok > before.approx_fallback_ok,
+        "expected approx_fallback_ok to increment (before={before:?}, after={after:?})"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "fragment masked image sample Approximate fallback spirv-val"
     );
 }
