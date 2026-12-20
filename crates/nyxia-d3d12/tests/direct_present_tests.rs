@@ -97,6 +97,8 @@ struct RecordingReadbackHost {
     fences_destroyed: AtomicUsize,
     maps: AtomicUsize,
     unmaps: AtomicUsize,
+    submits: AtomicUsize,
+    wait_fences: AtomicUsize,
 }
 
 impl RecordingReadbackHost {
@@ -114,6 +116,8 @@ impl RecordingReadbackHost {
             fences_destroyed: AtomicUsize::new(0),
             maps: AtomicUsize::new(0),
             unmaps: AtomicUsize::new(0),
+            submits: AtomicUsize::new(0),
+            wait_fences: AtomicUsize::new(0),
         }
     }
 
@@ -529,6 +533,7 @@ impl HostGpu for RecordingReadbackHost {
         if let Some(err) = self.faults.lock().expect("faults lock").submit.pop_front() {
             return Err(err);
         }
+        self.submits.fetch_add(1, Ordering::SeqCst);
         self.inner.submit(desc)
     }
 
@@ -542,6 +547,7 @@ impl HostGpu for RecordingReadbackHost {
         {
             return Err(err);
         }
+        self.wait_fences.fetch_add(1, Ordering::SeqCst);
         self.inner.wait_fence(fence, value, timeout_ns)
     }
 
@@ -673,6 +679,7 @@ fn make_buffer_resource(dyn_host: &Arc<dyn HostGpu>, size: u64) -> ComPtr<ID3D12
 fn direct_present_rgba8_unaligned_width_unpads_rows() {
     let (host, dyn_host) = host_pair(ReadbackFaults::default());
     let sink = Arc::new(FrameSink::new());
+    let _rb = sink.acquire_continuous_readback();
     let queue = make_queue(Arc::clone(&dyn_host));
     queue.set_frame_sink(Some(Arc::clone(&sink)));
 
@@ -703,6 +710,7 @@ fn direct_present_rgba8_unaligned_width_unpads_rows() {
         );
         let hr = queue.present_resource(&res);
         assert_eq!(hr, S_OK, "present_resource failed for {fmt:?}");
+        queue.flush_readback().expect("flush readback");
         let frame = sink.latest_frame().expect("frame published");
         assert_eq!(frame.width, width);
         assert_eq!(frame.height, height);
@@ -727,6 +735,7 @@ fn direct_present_rgba8_unaligned_width_unpads_rows() {
 fn direct_present_bgra8_swizzles_and_unpads() {
     let (host, dyn_host) = host_pair(ReadbackFaults::default());
     let sink = Arc::new(FrameSink::new());
+    let _rb = sink.acquire_continuous_readback();
     let queue = make_queue(Arc::clone(&dyn_host));
     queue.set_frame_sink(Some(Arc::clone(&sink)));
 
@@ -762,6 +771,7 @@ fn direct_present_bgra8_swizzles_and_unpads() {
             Some(bgra.clone()),
         );
         assert_eq!(queue.present_resource(&res), S_OK, "format {fmt:?}");
+        queue.flush_readback().expect("flush readback");
         let frame = sink.latest_frame().expect("frame published");
         assert_eq!(frame.width, width);
         assert_eq!(frame.height, height);
@@ -777,6 +787,7 @@ fn direct_present_bgra8_swizzles_and_unpads() {
 fn direct_present_r10g10b10a2_unpacks_to_rgba8() {
     let (host, dyn_host) = host_pair(ReadbackFaults::default());
     let sink = Arc::new(FrameSink::new());
+    sink.enable_first_frame_capture();
     let queue = make_queue(Arc::clone(&dyn_host));
     queue.set_frame_sink(Some(Arc::clone(&sink)));
 
@@ -826,7 +837,9 @@ fn direct_present_falls_back_to_runtime_context_sink() {
     let _guard = CONTEXT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (host, dyn_host) = host_pair(ReadbackFaults::default());
     let ctx_sink = Arc::new(FrameSink::new());
+    ctx_sink.enable_first_frame_capture();
     let override_sink = Arc::new(FrameSink::new());
+    override_sink.enable_first_frame_capture();
     let ctx = D3D12RuntimeContext::new(Arc::clone(&dyn_host), Arc::clone(&ctx_sink), None);
     let _ctx_guard = ctx.enter();
 
@@ -1055,6 +1068,7 @@ fn direct_present_rejects_invalid_resources() {
 fn direct_present_staging_growth_and_zero_leaks() {
     let (host, dyn_host) = host_pair(ReadbackFaults::default());
     let sink = Arc::new(FrameSink::new());
+    let _rb = sink.acquire_continuous_readback();
     let queue = make_queue(Arc::clone(&dyn_host));
     queue.set_frame_sink(Some(Arc::clone(&sink)));
 
@@ -1070,6 +1084,7 @@ fn direct_present_staging_growth_and_zero_leaks() {
         3,
         Some(vec![0x11; 5 * 3 * 4]),
     );
+    // Slot 0 allocates small staging buffer.
     assert_eq!(queue.present_resource(&small), S_OK);
     assert_eq!(host.buffers_created.load(Ordering::SeqCst), 1);
     assert_eq!(host.buffers_destroyed.load(Ordering::SeqCst), 0);
@@ -1086,13 +1101,24 @@ fn direct_present_staging_growth_and_zero_leaks() {
         3,
         Some(vec![0x22; 128 * 16 * 4]),
     );
+    // Slot 1 allocates large staging buffer (slot 0 remains intact for async pipelining).
     assert_eq!(queue.present_resource(&large), S_OK);
     assert_eq!(host.buffers_created.load(Ordering::SeqCst), 2);
-    assert_eq!(host.buffers_destroyed.load(Ordering::SeqCst), 1);
+    assert_eq!(host.buffers_destroyed.load(Ordering::SeqCst), 0);
 
-    // Re-presenting small reuses the larger staging buffer.
+    // Re-presenting small into slot 0 reuses slot 0's staging buffer.
     assert_eq!(queue.present_resource(&small), S_OK);
     assert_eq!(host.buffers_created.load(Ordering::SeqCst), 2);
+    assert_eq!(host.buffers_destroyed.load(Ordering::SeqCst), 0);
+
+    // Presenting large into slot 1 reuses slot 1's larger staging buffer.
+    assert_eq!(queue.present_resource(&large), S_OK);
+    assert_eq!(host.buffers_created.load(Ordering::SeqCst), 2);
+    assert_eq!(host.buffers_destroyed.load(Ordering::SeqCst), 0);
+
+    // Presenting large into slot 0 grows slot 0's buffer and destroys the old one.
+    assert_eq!(queue.present_resource(&large), S_OK);
+    assert_eq!(host.buffers_created.load(Ordering::SeqCst), 3);
     assert_eq!(host.buffers_destroyed.load(Ordering::SeqCst), 1);
 
     drop(queue);
@@ -1104,6 +1130,7 @@ fn direct_present_error_paths_return_efail_and_do_not_leak() {
     let make_fault_case = |faults: ReadbackFaults, label: &str| {
         let (host, dyn_host) = host_pair(faults);
         let sink = Arc::new(FrameSink::new());
+        sink.enable_first_frame_capture();
         let queue = make_queue(Arc::clone(&dyn_host));
         queue.set_frame_sink(Some(Arc::clone(&sink)));
 
@@ -1182,6 +1209,7 @@ fn direct_present_error_paths_return_efail_and_do_not_leak() {
     // and leave no stale handle behind.
     let (host, dyn_host) = host_pair(ReadbackFaults::default());
     let sink = Arc::new(FrameSink::new());
+    let _rb = sink.acquire_continuous_readback();
     let queue = make_queue(Arc::clone(&dyn_host));
     queue.set_frame_sink(Some(Arc::clone(&sink)));
 
@@ -1198,6 +1226,7 @@ fn direct_present_error_paths_return_efail_and_do_not_leak() {
         Some(vec![0x77; 4 * 2 * 4]),
     );
     assert_eq!(queue.present_resource(&small), S_OK);
+    queue.flush_readback().expect("flush small");
     assert_eq!(sink.frame_count(), 1);
     assert_eq!(queue.presented_frame_count(), 1);
 
@@ -1263,6 +1292,7 @@ fn direct_present_rejects_cross_device_resource() {
 fn swap_chain_present_recovers_after_mid_record_error() {
     let (host, dyn_host) = host_pair(ReadbackFaults::default());
     let sink = Arc::new(FrameSink::new());
+    sink.enable_first_frame_capture();
     let factory = create_dxgi_factory4(Arc::clone(&dyn_host), Arc::clone(&sink), 0);
 
     let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -1428,6 +1458,7 @@ fn present_x_publishes_frame_and_supports_headless_mode() {
 
     // Live FrameSink path (including upper 32 bits set in plane_count register).
     queue.set_frame_sink(Some(Arc::clone(&sink)));
+    let _rb = sink.acquire_continuous_readback();
     let plane_count_with_high_bits = (0xDEAD_BEEF_usize << 32) | 1;
     // SAFETY: `queue`, `plane0`, and `resources` are live and valid.
     let hr = unsafe {
@@ -1441,6 +1472,7 @@ fn present_x_publishes_frame_and_supports_headless_mode() {
     };
     assert_eq!(hr, S_OK);
     assert_eq!(queue.presented_frame_count(), 1);
+    queue.flush_readback().expect("flush frame 0");
     assert_eq!(sink.frame_count(), 1);
     let frame = sink.latest_frame().expect("PresentX published frame");
     assert_eq!(frame.width, width);
@@ -1474,6 +1506,7 @@ fn present_x_publishes_frame_and_supports_headless_mode() {
     let hr = unsafe { call_present_x(qp, vtbl, 1, unaligned_plane_ptr as usize, 0) };
     assert_eq!(hr, S_OK);
     assert_eq!(queue.presented_frame_count(), 2);
+    queue.flush_readback().expect("flush frame 1");
     assert_eq!(sink.frame_count(), 2);
     assert_eq!(sink.latest_frame().expect("unaligned frame").rgba8, pixels);
 
@@ -1705,6 +1738,7 @@ fn present_x_on_xbox_origin_queue_publishes_frame() {
     let _guard = CONTEXT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let (host, dyn_host) = host_pair(ReadbackFaults::default());
     let sink = Arc::new(FrameSink::new());
+    sink.enable_first_frame_capture();
     let queue = new_command_queue_for_origin(
         Arc::clone(&dyn_host),
         Arc::new(UploadTracker::default()),
@@ -1759,4 +1793,858 @@ fn present_x_on_xbox_origin_queue_publishes_frame() {
 
     drop(queue);
     host.assert_balanced_handles();
+}
+
+// ============================================================================
+// Opt-in readback demand & async 2-slot ring tests (Issue #423 Phase 1)
+// ============================================================================
+
+#[test]
+fn default_frame_sink_bypasses_readback_on_queue_and_swapchain() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    assert!(!sink.needs_readback());
+    assert!(!sink.needs_sync_readback());
+    assert!(!sink.is_continuous_readback());
+    assert_eq!(sink.readback_demand_bits(), 0);
+
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+    let res = make_texture_resource(
+        &host,
+        &dyn_host,
+        16,
+        8,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(vec![0xAA; 16 * 8 * 4]),
+    );
+
+    for _ in 0..4 {
+        assert_eq!(queue.present_resource(&res), S_OK);
+    }
+    assert_eq!(queue.presented_frame_count(), 4);
+    assert_eq!(sink.frame_count(), 4);
+    assert!(sink.latest_frame().is_none());
+    assert_eq!(host.buffers_created.load(Ordering::SeqCst), 0);
+    assert_eq!(host.cmd_lists_created.load(Ordering::SeqCst), 0);
+    assert_eq!(host.fences_created.load(Ordering::SeqCst), 0);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 0);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 0);
+    assert_eq!(host.maps.load(Ordering::SeqCst), 0);
+
+    // DXGI SwapChain::Present also bypasses StagingReadback completely when demand == 0.
+    let factory = create_dxgi_factory4(Arc::clone(&dyn_host), Arc::clone(&sink), 0);
+    let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+        width: 8,
+        height: 4,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        buffer_count: 2,
+        ..Default::default()
+    };
+    let mut sc_raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `factory` and `queue` are live and valid.
+    let hr = unsafe {
+        ((*factory.vtbl).create_swap_chain_for_hwnd)(
+            factory.as_void_ptr(),
+            queue.as_void_ptr(),
+            std::ptr::null_mut(),
+            &sc_desc,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut sc_raw,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    // SAFETY: `sc_raw` was just returned with refcount 1.
+    let sc = unsafe { ComPtr::<IDXGISwapChain3>::from_raw_owned(sc_raw.cast::<IDXGISwapChain3>()) };
+    for _ in 0..3 {
+        // SAFETY: `sc` is live and valid.
+        assert_eq!(
+            unsafe { ((*sc.vtbl).present)(sc.as_void_ptr(), 0, 0) },
+            S_OK
+        );
+    }
+    assert_eq!(sink.frame_count(), 7);
+    assert!(sink.latest_frame().is_none());
+    assert_eq!(host.buffers_created.load(Ordering::SeqCst), 0);
+    assert_eq!(host.cmd_lists_created.load(Ordering::SeqCst), 0);
+    assert_eq!(host.fences_created.load(Ordering::SeqCst), 0);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 0);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 0);
+    assert_eq!(host.maps.load(Ordering::SeqCst), 0);
+
+    drop(sc);
+    drop(factory);
+    drop(queue);
+    host.assert_balanced_handles();
+}
+
+#[test]
+fn first_frame_capture_reads_back_frame_zero_only_then_bypasses() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    sink.enable_first_frame_capture();
+    assert!(sink.needs_readback());
+    assert!(sink.needs_sync_readback());
+
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+    let pixels = vec![0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF];
+    let res = make_texture_resource(
+        &host,
+        &dyn_host,
+        2,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(pixels.clone()),
+    );
+
+    // Frame 0 triggers synchronous readback and latches first_frame, clearing demand.
+    assert_eq!(queue.present_resource(&res), S_OK);
+    assert_eq!(queue.presented_frame_count(), 1);
+    assert_eq!(sink.frame_count(), 1);
+    assert_eq!(sink.first_frame().expect("frame 0 latched").rgba8, pixels);
+    assert!(!sink.needs_readback());
+    assert_eq!(sink.readback_demand_bits(), 0);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 1);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 1);
+    assert_eq!(host.maps.load(Ordering::SeqCst), 1);
+
+    // Frames 1..4 bypass readback completely.
+    for _ in 0..4 {
+        assert_eq!(queue.present_resource(&res), S_OK);
+    }
+    assert_eq!(queue.presented_frame_count(), 5);
+    assert_eq!(sink.frame_count(), 5);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 1);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 1);
+    assert_eq!(host.maps.load(Ordering::SeqCst), 1);
+
+    drop(queue);
+    host.assert_balanced_handles();
+}
+
+#[test]
+fn first_nonblack_capture_clears_demand_after_latch_and_bypasses() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    sink.enable_first_nonblack_frame_capture();
+    assert!(sink.needs_readback());
+    assert!(sink.needs_sync_readback());
+
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+    let black = make_texture_resource(
+        &host,
+        &dyn_host,
+        2,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(vec![0, 0, 0, 255, 0, 0, 0, 0]),
+    );
+    let lit_pixels = vec![0, 0, 0, 255, 0, 7, 0, 255];
+    let lit = make_texture_resource(
+        &host,
+        &dyn_host,
+        2,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(lit_pixels.clone()),
+    );
+
+    // Frames 0 and 1 are black -> demand stays set.
+    assert_eq!(queue.present_resource(&black), S_OK);
+    assert!(sink.needs_readback());
+    assert!(sink.first_nonblack_frame().is_none());
+    assert_eq!(queue.present_resource(&black), S_OK);
+    assert!(sink.needs_readback());
+    assert_eq!(host.submits.load(Ordering::SeqCst), 2);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 2);
+
+    // Frame 2 is non-black -> latches index 2 and clears demand.
+    assert_eq!(queue.present_resource(&lit), S_OK);
+    let (idx, frame) = sink.first_nonblack_frame().expect("non-black latched");
+    assert_eq!(idx, 2);
+    assert_eq!(frame.rgba8, lit_pixels);
+    assert!(!sink.needs_readback());
+    assert_eq!(sink.readback_demand_bits(), 0);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 3);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 3);
+
+    // Subsequent frames bypass readback completely.
+    for _ in 0..3 {
+        assert_eq!(queue.present_resource(&lit), S_OK);
+    }
+    assert_eq!(queue.presented_frame_count(), 6);
+    assert_eq!(sink.frame_count(), 6);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 3);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 3);
+
+    drop(queue);
+    host.assert_balanced_handles();
+}
+
+#[test]
+fn frame_sink_readback_guard_refcounts_nested_consumers_and_drains_on_drop() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+    let res = make_texture_resource(
+        &host,
+        &dyn_host,
+        2,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(vec![10, 20, 30, 255, 40, 50, 60, 255]),
+    );
+
+    assert!(!sink.is_continuous_readback());
+    let g1 = sink.acquire_continuous_readback();
+    assert!(sink.is_continuous_readback());
+    assert!(!sink.needs_sync_readback());
+    let g2 = sink.acquire_continuous_readback();
+    assert!(sink.is_continuous_readback());
+
+    // Dropping inner guard keeps CONTINUOUS active.
+    drop(g2);
+    assert!(sink.is_continuous_readback());
+    assert_eq!(queue.present_resource(&res), S_OK);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 1);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 0);
+
+    // Dropping final guard returns demand to 0; next present drains the pending frame and
+    // skips submitting a new copy.
+    drop(g1);
+    assert!(!sink.is_continuous_readback());
+    assert!(!sink.needs_readback());
+    assert_eq!(queue.present_resource(&res), S_OK);
+    assert_eq!(sink.latest_frame().expect("drained frame 0").frame_index, 0);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 1);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 1);
+
+    // Subsequent presents perform zero submissions and zero additional fence waits.
+    assert_eq!(queue.present_resource(&res), S_OK);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 1);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 1);
+    assert_eq!(queue.presented_frame_count(), 3);
+    assert_eq!(sink.frame_count(), 3);
+
+    drop(queue);
+    host.assert_balanced_handles();
+}
+
+/// Forwarding host that holds fence completion until the test explicitly advances each fence.
+struct DelayedFenceHost {
+    inner: Arc<RecordingReadbackHost>,
+    completed: Mutex<HashMap<FenceId, u64>>,
+    signalled: Mutex<HashMap<FenceId, u64>>,
+    signalled_order: Mutex<Vec<(FenceId, u64)>>,
+    wait_calls: AtomicUsize,
+}
+
+impl DelayedFenceHost {
+    fn new(inner: Arc<RecordingReadbackHost>) -> Self {
+        Self {
+            inner,
+            completed: Mutex::new(HashMap::new()),
+            signalled: Mutex::new(HashMap::new()),
+            signalled_order: Mutex::new(Vec::new()),
+            wait_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn complete_all_fences(&self) {
+        let sig = self.signalled.lock().expect("signalled").clone();
+        let mut comp = self.completed.lock().expect("completed");
+        for (id, val) in sig {
+            comp.insert(id, val);
+        }
+    }
+
+    fn complete_fence(&self, id: FenceId, val: u64) {
+        self.completed.lock().expect("completed").insert(id, val);
+    }
+
+    fn signalled_fences(&self) -> Vec<(FenceId, u64)> {
+        self.signalled_order
+            .lock()
+            .expect("signalled_order")
+            .clone()
+    }
+}
+
+impl HostGpu for DelayedFenceHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &Features {
+        self.inner.features()
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.inner.destroy_buffer(buffer)
+    }
+    fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+    fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        self.inner.map_buffer(buffer, offset, size)
+    }
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.inner.unmap_buffer(range)
+    }
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, texture: TextureId) {
+        self.inner.destroy_texture(texture)
+    }
+    fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        self.inner.destroy_texture_view(view)
+    }
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap)
+    }
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first, descriptors)
+    }
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range)
+    }
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, signature: RootSignatureId) {
+        self.inner.destroy_root_signature(signature)
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(pipeline)
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(pipeline)
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, list: CommandListId) {
+        self.inner.destroy_command_list(list)
+    }
+    fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+    fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        start_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, start_slot, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+    fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        self.inner.dispatch(list, args)
+    }
+    fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+        let id = self.inner.create_fence(initial_value)?;
+        self.completed
+            .lock()
+            .expect("completed")
+            .insert(id, initial_value);
+        Ok(id)
+    }
+    fn destroy_fence(&self, fence: FenceId) {
+        self.completed.lock().expect("completed").remove(&fence);
+        self.signalled.lock().expect("signalled").remove(&fence);
+        self.inner.destroy_fence(fence);
+    }
+    fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+        Ok(*self
+            .completed
+            .lock()
+            .expect("completed")
+            .get(&fence)
+            .unwrap_or(&0))
+    }
+    fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        let res = self.inner.submit(desc);
+        if res.is_ok()
+            && let Some(signal) = desc.signal
+        {
+            self.signalled
+                .lock()
+                .expect("signalled")
+                .insert(signal.fence, signal.value);
+            self.signalled_order
+                .lock()
+                .expect("signalled_order")
+                .push((signal.fence, signal.value));
+        }
+        res
+    }
+    fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.wait_calls.fetch_add(1, Ordering::SeqCst);
+        self.completed
+            .lock()
+            .expect("completed")
+            .insert(fence, value);
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.complete_all_fences();
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: SwapchainId) {
+        self.inner.destroy_swapchain(swapchain)
+    }
+    fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(&self, swapchain: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
+
+#[test]
+fn async_ring_readback_nonblocking_fifo_and_shutdown_drain() {
+    let base = Arc::new(RecordingReadbackHost::new(ReadbackFaults::default()));
+    let delayed = Arc::new(DelayedFenceHost::new(Arc::clone(&base)));
+    let dyn_host: Arc<dyn HostGpu> = delayed.clone();
+    let sink = Arc::new(FrameSink::new());
+    let _rb = sink.acquire_continuous_readback();
+
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+
+    let p0 = vec![10, 0, 0, 255];
+    let p1 = vec![0, 20, 0, 255];
+    let p2 = vec![0, 0, 30, 255];
+    let t0 = make_texture_resource(
+        &base,
+        &dyn_host,
+        1,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(p0.clone()),
+    );
+    let t1 = make_texture_resource(
+        &base,
+        &dyn_host,
+        1,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(p1.clone()),
+    );
+    let t2 = make_texture_resource(
+        &base,
+        &dyn_host,
+        1,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(p2.clone()),
+    );
+
+    // Frame 0 submits to slot 0 with zero waits.
+    assert_eq!(queue.present_resource(&t0), S_OK);
+    assert_eq!(queue.presented_frame_count(), 1);
+    assert_eq!(sink.frame_count(), 0);
+    assert_eq!(delayed.wait_calls.load(Ordering::SeqCst), 0);
+
+    // Frame 1 submits to slot 1 with zero waits (slot 0 still pending).
+    assert_eq!(queue.present_resource(&t1), S_OK);
+    assert_eq!(queue.presented_frame_count(), 2);
+    assert_eq!(sink.frame_count(), 0);
+    assert_eq!(delayed.wait_calls.load(Ordering::SeqCst), 0);
+
+    // Simulate out-of-order GPU completion: slot 1 completes before slot 0.
+    // Presenting frame 2 must wait on slot 0 (1 wait call) and publish frame 0 then frame 1
+    // in strict FIFO order without ever publishing frame 1 ahead of frame 0.
+    let fences = delayed.signalled_fences();
+    assert_eq!(fences.len(), 2);
+    let (slot0_fence, slot0_val) = fences[0];
+    let (slot1_fence, slot1_val) = fences[1];
+    assert_ne!(slot0_fence, slot1_fence);
+    delayed.complete_fence(slot1_fence, slot1_val);
+
+    assert_eq!(queue.present_resource(&t2), S_OK);
+    assert_eq!(queue.presented_frame_count(), 3);
+    assert_eq!(delayed.wait_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.frame_count(), 2);
+    let latest = sink.latest_frame().expect("frame 1 should be latest");
+    assert_eq!(latest.frame_index, 1);
+    assert_eq!(latest.rgba8, p1);
+    let _ = (slot0_fence, slot0_val);
+
+    // Dropping the queue drains frame 2 cleanly in order with zero leaked handles.
+    drop(queue);
+    assert_eq!(sink.frame_count(), 3);
+    let drained = sink.latest_frame().expect("frame 2 drained on drop");
+    assert_eq!(drained.frame_index, 2);
+    assert_eq!(drained.rgba8, p2);
+    assert_eq!(delayed.wait_calls.load(Ordering::SeqCst), 2);
+    base.assert_balanced_handles();
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (RX 7900 XTX 4K PresentX readback benchmark)"]
+fn bench_present_x_4k_rgba8_readback_modes() {
+    use gantry_host::context::Context;
+    use gantry_host::vkhost::VkHost;
+    use std::time::Instant;
+
+    const WIDTH: u32 = 3840;
+    const HEIGHT: u32 = 2160;
+    const WARMUP: usize = 5;
+    const ITERS_SYNC: usize = 40;
+    const ITERS_FAST: usize = 500;
+    const ITERS_ASYNC: usize = 40;
+
+    let ctx = Context::new(false, None, None).expect("Vulkan context");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter = host.adapter_info().name.clone();
+
+    let tex_desc = TextureDesc::texture_2d(
+        WIDTH,
+        HEIGHT,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            render_target: true,
+            copy_source: true,
+            copy_dest: true,
+            ..Default::default()
+        },
+    )
+    .in_memory(MemoryClass::Device)
+    .starting_in(ResourceState::Common);
+    let tex_id = host.create_texture(&tex_desc).expect("4K texture");
+    // Explicitly clear the 4K texture to opaque black so FIRST_NONBLACK stays active on every
+    // iteration of the baseline sync readback measurement.
+    {
+        use gantry_host_api::resource::{SubresourceRange, TextureAspect, TextureViewDimension};
+        let view = host
+            .create_texture_view(&TextureViewDesc {
+                texture: tex_id,
+                format: Format::R8G8B8A8Unorm,
+                dimension: TextureViewDimension::D2,
+                aspect: TextureAspect::Color,
+                base_mip: 0,
+                mip_count: 1,
+                base_layer: 0,
+                layer_count: 1,
+            })
+            .expect("4K RTV");
+        let cmd = host
+            .create_command_list(CommandListKind::Graphics)
+            .expect("clear cmdlist");
+        let range = SubresourceRange::whole(TextureAspect::Color, 1, 1);
+        host.begin_command_list(cmd).expect("begin");
+        host.barriers(
+            cmd,
+            &[Barrier::texture(
+                tex_id,
+                range,
+                ResourceState::Common,
+                ResourceState::RenderTarget,
+            )],
+        )
+        .expect("barrier to RT");
+        host.clear_render_target(cmd, view, [0.0, 0.0, 0.0, 1.0])
+            .expect("clear");
+        host.barriers(
+            cmd,
+            &[Barrier::texture(
+                tex_id,
+                range,
+                ResourceState::RenderTarget,
+                ResourceState::Common,
+            )],
+        )
+        .expect("barrier to Common");
+        host.end_command_list(cmd).expect("end");
+        host.submit(&SubmitDesc::new(&[cmd])).expect("submit clear");
+        host.wait_idle().expect("wait clear");
+        host.destroy_command_list(cmd);
+        host.destroy_texture_view(view);
+    }
+    let d3d_desc = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        u64::from(WIDTH),
+        HEIGHT,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    );
+    let tracker = Arc::new(UploadTracker::default());
+    let res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id: tex_id,
+            format: Format::R8G8B8A8Unorm,
+        },
+        d3d_desc,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &tracker,
+    );
+    let resources = [res.as_void_ptr()];
+    let plane0 = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+        token: 1,
+        resource_count: 1,
+        pp_resources: resources.as_ptr(),
+        ..Default::default()
+    };
+
+    let measure = |label: &str,
+                   iters: usize,
+                   configure: &dyn Fn(
+        &Arc<FrameSink>,
+    ) -> Option<nyxia_d3d12::dxgi::FrameSinkReadbackGuard>| {
+        let sink = Arc::new(FrameSink::new());
+        let _guard = configure(&sink);
+        let queue = new_command_queue_for_origin(
+            Arc::clone(&host),
+            Arc::clone(&tracker),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+            DeviceOrigin::Xbox,
+        );
+        queue.set_frame_sink(Some(Arc::clone(&sink)));
+        let vtbl = unsafe { &*queue.vtbl };
+        let qp = queue.as_void_ptr();
+        let p_plane = (&plane0 as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS) as usize;
+
+        for _ in 0..WARMUP {
+            let hr = unsafe { call_present_x(qp, vtbl, 1, p_plane, 0) };
+            assert_eq!(hr, S_OK);
+        }
+        let mut samples_ms = Vec::with_capacity(iters);
+        let t_start = Instant::now();
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let hr = unsafe { call_present_x(qp, vtbl, 1, p_plane, 0) };
+            assert_eq!(hr, S_OK);
+            samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let total_s = t_start.elapsed().as_secs_f64();
+        let _ = queue.flush_readback();
+        let _ = host.wait_idle();
+        samples_ms.sort_by(|a, b| a.total_cmp(b));
+        let pct = |p: f64| -> f64 {
+            let idx = ((samples_ms.len() as f64 - 1.0) * p).round() as usize;
+            samples_ms[idx.min(samples_ms.len() - 1)]
+        };
+        let fps = (iters as f64) / total_s.max(1e-9);
+        println!(
+            "[{adapter}] 3840x2160 RGBA8 PresentX ({label}): iters={iters} total_s={total_s:.4} fps={fps:.2} p50_ms={:.4} p95_ms={:.4} p99_ms={:.4}",
+            pct(0.50),
+            pct(0.95),
+            pct(0.99),
+        );
+        drop(queue);
+    };
+
+    // Baseline sync readback: FIRST_NONBLACK on a zero-initialized (black) 4K texture executes
+    // StagingReadback::readback_texture_rgba8 synchronously on every frame.
+    measure("baseline_sync_readback", ITERS_SYNC, &|sink| {
+        sink.enable_first_nonblack_frame_capture();
+        None
+    });
+
+    // Zero-readback fast path: default FrameSink (demand == 0).
+    measure("readback_off_fast_path", ITERS_FAST, &|_sink| None);
+
+    // Async 2-slot ring readback: continuous GUI demand guard.
+    measure("async_2slot_ring_readback", ITERS_ASYNC, &|sink| {
+        Some(sink.acquire_continuous_readback())
+    });
+
+    drop(res);
+    let _ = host.wait_idle();
 }

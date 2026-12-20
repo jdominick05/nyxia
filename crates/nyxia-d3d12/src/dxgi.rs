@@ -2,7 +2,7 @@
 //! and cross-platform [`FrameSink`] / [`PresentedFrame`] presentation bridge.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -213,6 +213,29 @@ pub fn frame_has_nonblack_rgb(rgba: &[u8]) -> bool {
         .any(|px| (px[0] | px[1] | px[2]) != 0)
 }
 
+/// Readback demand bit: capture the very first presented frame synchronously.
+const READBACK_DEMAND_FIRST_FRAME: u8 = 1 << 0;
+/// Readback demand bit: capture frames synchronously until a non-black RGB frame latches.
+const READBACK_DEMAND_FIRST_NONBLACK: u8 = 1 << 1;
+/// Readback demand bit: continuous async ring-buffered readback while a consumer holds a guard.
+const READBACK_DEMAND_CONTINUOUS: u8 = 1 << 2;
+/// One-shot demand mask requiring synchronous frame-0 / first-nonblack capture.
+const READBACK_DEMAND_SYNC_MASK: u8 = READBACK_DEMAND_FIRST_FRAME | READBACK_DEMAND_FIRST_NONBLACK;
+
+/// RAII guard keeping continuous readback enabled on a [`FrameSink`] while alive.
+///
+/// Multiple guards may be held concurrently; continuous readback remains active until the
+/// last guard drops.
+pub struct FrameSinkReadbackGuard {
+    sink: Arc<FrameSink>,
+}
+
+impl Drop for FrameSinkReadbackGuard {
+    fn drop(&mut self) {
+        self.sink.release_continuous_readback();
+    }
+}
+
 struct FrameSinkInner {
     latest: Option<PresentedFrame>,
     count: u64,
@@ -220,13 +243,15 @@ struct FrameSinkInner {
     first_frame: Option<Arc<PresentedFrame>>,
     retain_first_nonblack_frame: bool,
     first_nonblack_frame: Option<(u64, Arc<PresentedFrame>)>,
+    continuous_readers: usize,
 }
 
 /// Thread-safe cross-platform frame sink receiving presented swapchain frames.
 pub struct FrameSink {
     inner: Mutex<FrameSinkInner>,
     cv: Condvar,
-    stop_requested: std::sync::atomic::AtomicBool,
+    stop_requested: AtomicBool,
+    readback_demand: AtomicU8,
 }
 
 impl Default for FrameSink {
@@ -236,7 +261,7 @@ impl Default for FrameSink {
 }
 
 impl FrameSink {
-    /// Create an empty [`FrameSink`].
+    /// Create an empty [`FrameSink`] with readback disabled (`demand == 0`).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -247,10 +272,86 @@ impl FrameSink {
                 first_frame: None,
                 retain_first_nonblack_frame: false,
                 first_nonblack_frame: None,
+                continuous_readers: 0,
             }),
             cv: Condvar::new(),
-            stop_requested: std::sync::atomic::AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
+            readback_demand: AtomicU8::new(0),
         }
+    }
+
+    /// Returns `true` when any readback consumer (one-shot dump or continuous guard) is active.
+    #[must_use]
+    #[inline]
+    pub fn needs_readback(&self) -> bool {
+        self.readback_demand.load(Ordering::Acquire) != 0
+    }
+
+    /// Returns `true` when a one-shot synchronous capture (`FIRST_FRAME` or `FIRST_NONBLACK`)
+    /// is still pending and requires immediate frame harvest.
+    #[must_use]
+    #[inline]
+    pub fn needs_sync_readback(&self) -> bool {
+        (self.readback_demand.load(Ordering::Acquire) & READBACK_DEMAND_SYNC_MASK) != 0
+    }
+
+    /// Returns `true` while at least one [`FrameSinkReadbackGuard`] keeps continuous readback active.
+    #[must_use]
+    #[inline]
+    pub fn is_continuous_readback(&self) -> bool {
+        (self.readback_demand.load(Ordering::Acquire) & READBACK_DEMAND_CONTINUOUS) != 0
+    }
+
+    /// Raw readback demand bitmask snapshot (useful for diagnostics and tests).
+    #[must_use]
+    #[inline]
+    pub fn readback_demand_bits(&self) -> u8 {
+        self.readback_demand.load(Ordering::Acquire)
+    }
+
+    /// Acquire a refcounted RAII guard enabling continuous readback on this sink.
+    ///
+    /// While one or more guards are alive, presentation uses async ring-buffered readback
+    /// (unless a one-shot synchronous capture is also pending). Dropping the final guard clears
+    /// the continuous demand bit so subsequent presents return to the zero-readback fast path.
+    #[must_use]
+    pub fn acquire_continuous_readback(self: &Arc<Self>) -> FrameSinkReadbackGuard {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = guard.continuous_readers;
+        guard.continuous_readers = prev.saturating_add(1);
+        if prev == 0 {
+            self.readback_demand
+                .fetch_or(READBACK_DEMAND_CONTINUOUS, Ordering::Release);
+        }
+        drop(guard);
+        FrameSinkReadbackGuard {
+            sink: Arc::clone(self),
+        }
+    }
+
+    fn release_continuous_readback(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        debug_assert!(guard.continuous_readers > 0, "continuous_readers underflow");
+        guard.continuous_readers = guard.continuous_readers.saturating_sub(1);
+        if guard.continuous_readers == 0 {
+            self.readback_demand
+                .fetch_and(!READBACK_DEMAND_CONTINUOUS, Ordering::Release);
+        }
+    }
+
+    /// Advance the presented frame count and wake waiting consumers without GPU readback.
+    ///
+    /// Used on the zero-readback fast path when [`Self::needs_readback`] is `false`.
+    pub fn advance_without_readback(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.count = guard.count.saturating_add(1);
+        // If first-frame capture raced after frame 0 started bypassing readback, avoid leaving
+        // the one-shot demand bit permanently set.
+        if guard.count > 0 || guard.first_frame.is_some() {
+            self.readback_demand
+                .fetch_and(!READBACK_DEMAND_FIRST_FRAME, Ordering::Release);
+        }
+        self.cv.notify_all();
     }
 
     /// Opt in to retaining the very first published frame immutably on the `0 -> 1` publish
@@ -258,6 +359,10 @@ impl FrameSink {
     pub fn enable_first_frame_capture(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.retain_first_frame = true;
+        if guard.count == 0 && guard.first_frame.is_none() {
+            self.readback_demand
+                .fetch_or(READBACK_DEMAND_FIRST_FRAME, Ordering::Release);
+        }
     }
 
     /// Return the immutably retained first published frame, if capture was enabled before frame #0
@@ -276,6 +381,10 @@ impl FrameSink {
     pub fn enable_first_nonblack_frame_capture(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.retain_first_nonblack_frame = true;
+        if guard.first_nonblack_frame.is_none() {
+            self.readback_demand
+                .fetch_or(READBACK_DEMAND_FIRST_NONBLACK, Ordering::Release);
+        }
     }
 
     /// Return the immutably retained first non-black published frame and its 0-based presented
@@ -344,6 +453,17 @@ impl FrameSink {
         {
             let arc = captured.unwrap_or_else(|| Arc::new(frame.clone()));
             guard.first_nonblack_frame = Some((prev_count, arc));
+        }
+        let mut clear_mask = 0u8;
+        if guard.first_frame.is_some() || prev_count > 0 || !guard.retain_first_frame {
+            clear_mask |= READBACK_DEMAND_FIRST_FRAME;
+        }
+        if guard.first_nonblack_frame.is_some() || !guard.retain_first_nonblack_frame {
+            clear_mask |= READBACK_DEMAND_FIRST_NONBLACK;
+        }
+        if clear_mask != 0 {
+            self.readback_demand
+                .fetch_and(!clear_mask, Ordering::Release);
         }
         guard.latest = Some(frame);
         guard.count = prev_count.saturating_add(1);
@@ -1211,23 +1331,66 @@ pub struct IDXGISwapChain3Vtbl {
     ),
 }
 
-/// Reusable staging buffer, command list, and timeline fence for 2D texture readback.
-///
-/// Shared by `IDXGISwapChain3::Present` and direct `ID3D12CommandQueue` presentation so both
-/// paths enforce identical layout checks, row unpadding, format conversion, and teardown.
-pub(crate) struct StagingReadback {
-    host: Arc<dyn HostGpu>,
+/// Number of staging slots in [`AsyncReadbackRing`].
+pub(crate) const READBACK_RING_SLOTS: usize = 2;
+
+/// Precomputed layout parameters for a 2D texture readback copy.
+struct ReadbackLayout {
+    width: u32,
+    height: u32,
+    format: Format,
+    bpp: u32,
+    row_bytes: usize,
+    row_pitch: u32,
+    slice_pitch: u64,
+    slice_pitch_u32: u32,
+    raw_len: usize,
+}
+
+impl ReadbackLayout {
+    fn compute(width: u32, height: u32, format: Format) -> GpuResult<Self> {
+        if width == 0 || height == 0 {
+            return Err(GpuError::InvalidArgument(
+                "readback texture dimensions must be non-zero",
+            ));
+        }
+        let bpp = readback_bytes_per_pixel(format);
+        let (row_bytes, row_pitch, slice_pitch) = compute_readback_layout(width, height, bpp)?;
+        let slice_pitch_u32 = u32::try_from(slice_pitch)
+            .map_err(|_| GpuError::InvalidArgument("readback slice pitch exceeds u32::MAX"))?;
+        let raw_len = usize::try_from(slice_pitch)
+            .map_err(|_| GpuError::InvalidArgument("readback slice pitch exceeds usize::MAX"))?;
+        Ok(Self {
+            width,
+            height,
+            format,
+            bpp,
+            row_bytes,
+            row_pitch,
+            slice_pitch,
+            slice_pitch_u32,
+            raw_len,
+        })
+    }
+}
+
+struct PendingReadback {
+    fence_value: u64,
+    layout: ReadbackLayout,
+    frame_index: u64,
+    elapsed_ms: f64,
+}
+
+struct ReadbackSlot {
     staging_buffer: Option<(BufferId, u64)>,
     cmd: CommandListId,
     fence: FenceId,
     fence_value: u64,
+    pending: Option<PendingReadback>,
 }
 
-impl StagingReadback {
-    /// Allocate a copy command list and timeline fence for texture readback.
-    ///
-    /// Destroys the command list before returning `Err` if `create_fence` fails.
-    pub(crate) fn new(host: Arc<dyn HostGpu>) -> GpuResult<Self> {
+impl ReadbackSlot {
+    fn new(host: &Arc<dyn HostGpu>) -> GpuResult<Self> {
         let cmd = host.create_command_list(CommandListKind::Copy)?;
         let fence = match host.create_fence(0) {
             Ok(fence) => fence,
@@ -1237,12 +1400,168 @@ impl StagingReadback {
             }
         };
         Ok(Self {
-            host,
             staging_buffer: None,
             cmd,
             fence,
             fence_value: 0,
+            pending: None,
         })
+    }
+
+    fn destroy(&mut self, host: &Arc<dyn HostGpu>) {
+        if let Some(pending) = self.pending.take() {
+            // Wait for any in-flight GPU copy before freeing the destination buffer/cmdlist.
+            let _ = host.wait_fence(self.fence, pending.fence_value, None);
+        }
+        if let Some((buf_id, _)) = self.staging_buffer.take() {
+            host.destroy_buffer(buf_id);
+        }
+        host.destroy_command_list(self.cmd);
+        host.destroy_fence(self.fence);
+    }
+
+    fn ensure_staging(&mut self, host: &Arc<dyn HostGpu>, slice_pitch: u64) -> GpuResult<BufferId> {
+        let recreate_staging = match self.staging_buffer {
+            Some((_, cached_size)) => cached_size < slice_pitch,
+            None => true,
+        };
+        if recreate_staging {
+            if let Some((old_id, _)) = self.staging_buffer.take() {
+                host.destroy_buffer(old_id);
+            }
+            let buf_desc = BufferDesc::new(
+                slice_pitch,
+                BufferUsage {
+                    copy_dest: true,
+                    ..Default::default()
+                },
+            )
+            .in_memory(MemoryClass::Readback);
+            let buf_id = host.create_buffer(&buf_desc)?;
+            self.staging_buffer = Some((buf_id, slice_pitch));
+        }
+        self.staging_buffer
+            .map(|(id, _)| id)
+            .ok_or(GpuError::InvalidArgument("staging buffer unavailable"))
+    }
+
+    fn submit_copy(
+        &mut self,
+        host: &Arc<dyn HostGpu>,
+        tex_id: TextureId,
+        layout: &ReadbackLayout,
+    ) -> GpuResult<u64> {
+        let staging_buf_id = self.ensure_staging(host, layout.slice_pitch)?;
+        let next_val = self
+            .fence_value
+            .checked_add(1)
+            .ok_or(GpuError::InvalidArgument("readback fence value overflow"))?;
+        self.fence_value = next_val;
+
+        let copy = BufferTextureCopy {
+            buffer: staging_buf_id,
+            buffer_offset: 0,
+            row_pitch: layout.row_pitch,
+            slice_pitch: layout.slice_pitch_u32,
+            texture: TextureSubresource::whole(tex_id, TextureAspect::Color),
+            extent: Extent3::new(layout.width, layout.height, 1),
+        };
+        let range = SubresourceRange::whole(TextureAspect::Color, 1, 1);
+
+        host.begin_command_list(self.cmd)?;
+        host.barriers(
+            self.cmd,
+            &[Barrier::texture(
+                tex_id,
+                range,
+                ResourceState::Common,
+                ResourceState::CopySource,
+            )],
+        )?;
+        host.copy_texture_to_buffer(self.cmd, &copy)?;
+        host.barriers(
+            self.cmd,
+            &[Barrier::texture(
+                tex_id,
+                range,
+                ResourceState::CopySource,
+                ResourceState::Common,
+            )],
+        )?;
+        host.end_command_list(self.cmd)?;
+        host.submit(&SubmitDesc::new(&[self.cmd]).signalling(self.fence, next_val))?;
+        Ok(next_val)
+    }
+
+    fn harvest_rgba8(
+        &mut self,
+        host: &Arc<dyn HostGpu>,
+        layout: &ReadbackLayout,
+    ) -> GpuResult<Vec<u8>> {
+        let Some((staging_buf_id, _)) = self.staging_buffer else {
+            return Err(GpuError::InvalidArgument("staging buffer unavailable"));
+        };
+        let mut mapped = host.map_buffer(staging_buf_id, 0, layout.slice_pitch)?;
+        let mut raw = vec![0u8; layout.raw_len];
+        let read_res = mapped.read(0, &mut raw);
+        host.unmap_buffer(mapped);
+        read_res?;
+
+        Ok(unpack_rows_to_rgba8(
+            &raw,
+            layout.width,
+            layout.height,
+            layout.format,
+            layout.bpp,
+            layout.row_bytes,
+            layout.row_pitch as usize,
+        ))
+    }
+
+    fn finish_pending(
+        &mut self,
+        host: &Arc<dyn HostGpu>,
+        wait: bool,
+    ) -> GpuResult<Option<PresentedFrame>> {
+        let Some(pending_ref) = self.pending.as_ref() else {
+            return Ok(None);
+        };
+        let target_val = pending_ref.fence_value;
+        if wait {
+            host.wait_fence(self.fence, target_val, None)?;
+        } else if host.fence_value(self.fence)? < target_val {
+            return Ok(None);
+        }
+        let Some(pending) = self.pending.take() else {
+            return Ok(None);
+        };
+        let rgba8 = self.harvest_rgba8(host, &pending.layout)?;
+        Ok(Some(PresentedFrame {
+            width: pending.layout.width,
+            height: pending.layout.height,
+            rgba8,
+            frame_index: pending.frame_index,
+            elapsed_ms: pending.elapsed_ms,
+        }))
+    }
+}
+
+/// Reusable staging buffer, command list, and timeline fence for synchronous 2D texture readback.
+///
+/// Used by one-shot `FIRST_FRAME` / `FIRST_NONBLACK` captures where exact frame-0 harvest is
+/// required immediately on `Present` / `PresentX`.
+pub(crate) struct StagingReadback {
+    host: Arc<dyn HostGpu>,
+    slot: ReadbackSlot,
+}
+
+impl StagingReadback {
+    /// Allocate a copy command list and timeline fence for texture readback.
+    ///
+    /// Destroys the command list before returning `Err` if `create_fence` fails.
+    pub(crate) fn new(host: Arc<dyn HostGpu>) -> GpuResult<Self> {
+        let slot = ReadbackSlot::new(&host)?;
+        Ok(Self { host, slot })
     }
 
     /// Copy a 2D color texture into a reusable readback staging buffer, wait on the
@@ -1255,107 +1574,118 @@ impl StagingReadback {
         height: u32,
         format: Format,
     ) -> GpuResult<Vec<u8>> {
-        if width == 0 || height == 0 {
-            return Err(GpuError::InvalidArgument(
-                "readback texture dimensions must be non-zero",
-            ));
-        }
-        let bpp = readback_bytes_per_pixel(format);
-        let (row_bytes, row_pitch, slice_pitch) = compute_readback_layout(width, height, bpp)?;
-        let slice_pitch_u32 = u32::try_from(slice_pitch)
-            .map_err(|_| GpuError::InvalidArgument("readback slice pitch exceeds u32::MAX"))?;
-        let raw_len = usize::try_from(slice_pitch)
-            .map_err(|_| GpuError::InvalidArgument("readback slice pitch exceeds usize::MAX"))?;
-
-        let recreate_staging = match self.staging_buffer {
-            Some((_, cached_size)) => cached_size < slice_pitch,
-            None => true,
-        };
-        if recreate_staging {
-            if let Some((old_id, _)) = self.staging_buffer.take() {
-                self.host.destroy_buffer(old_id);
-            }
-            let buf_desc = BufferDesc::new(
-                slice_pitch,
-                BufferUsage {
-                    copy_dest: true,
-                    ..Default::default()
-                },
-            )
-            .in_memory(MemoryClass::Readback);
-            let buf_id = self.host.create_buffer(&buf_desc)?;
-            self.staging_buffer = Some((buf_id, slice_pitch));
-        }
-        let Some((staging_buf_id, _)) = self.staging_buffer else {
-            return Err(GpuError::InvalidArgument("staging buffer unavailable"));
-        };
-
-        let next_val = self
-            .fence_value
-            .checked_add(1)
-            .ok_or(GpuError::InvalidArgument("readback fence value overflow"))?;
-        self.fence_value = next_val;
-
-        let copy = BufferTextureCopy {
-            buffer: staging_buf_id,
-            buffer_offset: 0,
-            row_pitch,
-            slice_pitch: slice_pitch_u32,
-            texture: TextureSubresource::whole(tex_id, TextureAspect::Color),
-            extent: Extent3::new(width, height, 1),
-        };
-        let range = SubresourceRange::whole(TextureAspect::Color, 1, 1);
-
-        self.host.begin_command_list(self.cmd)?;
-        self.host.barriers(
-            self.cmd,
-            &[Barrier::texture(
-                tex_id,
-                range,
-                ResourceState::Common,
-                ResourceState::CopySource,
-            )],
-        )?;
-        self.host.copy_texture_to_buffer(self.cmd, &copy)?;
-        self.host.barriers(
-            self.cmd,
-            &[Barrier::texture(
-                tex_id,
-                range,
-                ResourceState::CopySource,
-                ResourceState::Common,
-            )],
-        )?;
-        self.host.end_command_list(self.cmd)?;
-        self.host
-            .submit(&SubmitDesc::new(&[self.cmd]).signalling(self.fence, next_val))?;
-        self.host.wait_fence(self.fence, next_val, None)?;
-
-        let mut mapped = self.host.map_buffer(staging_buf_id, 0, slice_pitch)?;
-        let mut raw = vec![0u8; raw_len];
-        let read_res = mapped.read(0, &mut raw);
-        self.host.unmap_buffer(mapped);
-        read_res?;
-
-        Ok(unpack_rows_to_rgba8(
-            &raw,
-            width,
-            height,
-            format,
-            bpp,
-            row_bytes,
-            row_pitch as usize,
-        ))
+        let layout = ReadbackLayout::compute(width, height, format)?;
+        let next_val = self.slot.submit_copy(&self.host, tex_id, &layout)?;
+        self.host.wait_fence(self.slot.fence, next_val, None)?;
+        self.slot.harvest_rgba8(&self.host, &layout)
     }
 }
 
 impl Drop for StagingReadback {
     fn drop(&mut self) {
-        if let Some((buf_id, _)) = self.staging_buffer.take() {
-            self.host.destroy_buffer(buf_id);
+        self.slot.destroy(&self.host);
+    }
+}
+
+/// Two-slot ring-buffered asynchronous texture readback for continuous presentation consumers.
+///
+/// Submits copies into slot `N % 2` without blocking on `wait_fence`, harvests previously
+/// completed slots via non-blocking fence polling in strict FIFO order, and only waits on the
+/// oldest slot when both slots are in flight or when explicitly drained on resize/shutdown.
+pub(crate) struct AsyncReadbackRing {
+    host: Arc<dyn HostGpu>,
+    slots: [ReadbackSlot; READBACK_RING_SLOTS],
+    next_slot: usize,
+}
+
+impl AsyncReadbackRing {
+    /// Allocate a 2-slot async readback ring, cleaning up slot 0 if slot 1 allocation fails.
+    pub(crate) fn new(host: Arc<dyn HostGpu>) -> GpuResult<Self> {
+        let slot0 = ReadbackSlot::new(&host)?;
+        let slot1 = match ReadbackSlot::new(&host) {
+            Ok(s) => s,
+            Err(err) => {
+                let mut s0 = slot0;
+                s0.destroy(&host);
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            host,
+            slots: [slot0, slot1],
+            next_slot: 0,
+        })
+    }
+
+    /// Harvest completed prior frames (FIFO order) and submit `tex_id` into slot `N % 2`
+    /// without waiting on the newly submitted fence.
+    ///
+    /// Returns up to two harvested frames in monotonic `frame_index` order so callers can
+    /// publish them after releasing internal locks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_and_harvest(
+        &mut self,
+        tex_id: TextureId,
+        width: u32,
+        height: u32,
+        format: Format,
+        frame_index: u64,
+        elapsed_ms: f64,
+    ) -> GpuResult<[Option<PresentedFrame>; READBACK_RING_SLOTS]> {
+        let layout = ReadbackLayout::compute(width, height, format)?;
+        let target_idx = self.next_slot;
+        let other_idx = target_idx ^ 1;
+        let mut harvested: [Option<PresentedFrame>; READBACK_RING_SLOTS] = [None, None];
+        let mut out_len = 0usize;
+
+        if self.slots[target_idx].pending.is_some() {
+            // Reusing the oldest slot after two in-flight frames requires waiting on that slot.
+            if let Some(frame) = self.slots[target_idx].finish_pending(&self.host, true)? {
+                harvested[out_len] = Some(frame);
+                out_len += 1;
+            }
         }
-        self.host.destroy_command_list(self.cmd);
-        self.host.destroy_fence(self.fence);
+        // Poll the newer slot non-blocking only when no older pending frame remains, preserving
+        // strict FIFO frame ordering.
+        if self.slots[target_idx].pending.is_none()
+            && self.slots[other_idx].pending.is_some()
+            && let Some(frame) = self.slots[other_idx].finish_pending(&self.host, false)?
+        {
+            harvested[out_len] = Some(frame);
+        }
+
+        let fence_value = self.slots[target_idx].submit_copy(&self.host, tex_id, &layout)?;
+        self.slots[target_idx].pending = Some(PendingReadback {
+            fence_value,
+            layout,
+            frame_index,
+            elapsed_ms,
+        });
+        self.next_slot = other_idx;
+        Ok(harvested)
+    }
+
+    /// Wait for and harvest all pending ring slots in strict FIFO `frame_index` order.
+    pub(crate) fn drain(&mut self) -> GpuResult<[Option<PresentedFrame>; READBACK_RING_SLOTS]> {
+        let first_idx = self.next_slot;
+        let second_idx = first_idx ^ 1;
+        let mut harvested: [Option<PresentedFrame>; READBACK_RING_SLOTS] = [None, None];
+        let mut out_len = 0usize;
+        for idx in [first_idx, second_idx] {
+            if let Some(frame) = self.slots[idx].finish_pending(&self.host, true)? {
+                harvested[out_len] = Some(frame);
+                out_len += 1;
+            }
+        }
+        Ok(harvested)
+    }
+}
+
+impl Drop for AsyncReadbackRing {
+    fn drop(&mut self) {
+        for slot in &mut self.slots {
+            slot.destroy(&self.host);
+        }
     }
 }
 
@@ -1507,6 +1837,7 @@ struct SwapChainBuffers {
     desc: DXGI_SWAP_CHAIN_DESC1,
     buffers: Vec<BackBuffer>,
     readback: Option<StagingReadback>,
+    readback_ring: Option<AsyncReadbackRing>,
 }
 
 /// Inner state of `IDXGISwapChain3`.
@@ -1515,9 +1846,62 @@ pub struct SwapChainState {
     frame_sink: Arc<FrameSink>,
     upload_tracker: Arc<UploadTracker>,
     inner: Mutex<SwapChainBuffers>,
+    has_async_readback: AtomicBool,
     current_index: AtomicU32,
     frame_counter: AtomicU64,
     created_at: Instant,
+}
+
+impl SwapChainState {
+    /// Wait for and publish any in-flight async ring-buffered readback frames in FIFO order.
+    pub fn flush_readback(&self) -> GpuResult<()> {
+        if !self.has_async_readback.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let res = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(ring) = guard.readback_ring.as_mut() else {
+                self.has_async_readback.store(false, Ordering::Release);
+                return Ok(());
+            };
+            ring.drain()
+        };
+        match res {
+            Ok(frames) => {
+                for frame in frames.into_iter().flatten() {
+                    self.frame_sink.publish(frame);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = guard.readback_ring.take();
+                self.has_async_readback.store(false, Ordering::Release);
+                Err(err)
+            }
+        }
+    }
+}
+
+impl Drop for SwapChainState {
+    fn drop(&mut self) {
+        let drained = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let ring = guard.readback_ring.take();
+            self.has_async_readback.store(false, Ordering::Release);
+            if !self.frame_sink.is_stop_requested() {
+                ring.and_then(|mut r| r.drain().ok())
+            } else {
+                drop(ring);
+                None
+            }
+        };
+        if let Some(frames) = drained {
+            for frame in frames.into_iter().flatten() {
+                self.frame_sink.publish(frame);
+            }
+        }
+    }
 }
 
 impl ComImpl for SwapChainState {
@@ -1635,7 +2019,6 @@ fn new_swap_chain(
 ) -> Result<ComPtr<IDXGISwapChain3>, ()> {
     let upload_tracker = Arc::new(UploadTracker::default());
     let buffers = allocate_back_buffers(&host, &upload_tracker, &desc)?;
-    let readback = StagingReadback::new(Arc::clone(&host)).map_err(|_| ())?;
 
     Ok(ComObject::new(
         &SWAP_CHAIN_VTBL,
@@ -1646,8 +2029,10 @@ fn new_swap_chain(
             inner: Mutex::new(SwapChainBuffers {
                 desc,
                 buffers,
-                readback: Some(readback),
+                readback: None,
+                readback_ring: None,
             }),
+            has_async_readback: AtomicBool::new(false),
             current_index: AtomicU32::new(0),
             frame_counter: AtomicU64::new(0),
             created_at: Instant::now(),
@@ -1665,11 +2050,107 @@ unsafe extern "win64" fn swap_chain_present(
     let Some(sc) = (unsafe { IDXGISwapChain3::from_raw(this) }) else {
         return E_INVALIDARG;
     };
-    if sc.state.frame_sink.is_stop_requested() {
+    let sink = &sc.state.frame_sink;
+    if sink.is_stop_requested() {
         return DXGI_ERROR_DEVICE_REMOVED;
     }
 
-    let (rgba8, width, height, idx, count) = {
+    // Zero-readback fast path: bypass StagingReadback, copy cmdlist, submit, wait_fence, and
+    // CPU unpack completely whenever no readback consumer is active.
+    if !sink.needs_readback() {
+        let (drained, idx, count) = {
+            let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let count = guard.buffers.len() as u32;
+            if count == 0 {
+                return DXGI_ERROR_DEVICE_REMOVED;
+            }
+            let idx = sc.state.current_index.load(Ordering::Acquire) % count;
+            let drained = if sc.state.has_async_readback.load(Ordering::Acquire) {
+                sc.state.has_async_readback.store(false, Ordering::Release);
+                guard.readback_ring.take().and_then(|mut r| r.drain().ok())
+            } else {
+                None
+            };
+            (drained, idx, count)
+        };
+        if let Some(frames) = drained {
+            for frame in frames.into_iter().flatten() {
+                sink.publish(frame);
+            }
+        }
+        let _ = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
+        crate::trace::record_presented_frame();
+        sink.advance_without_readback();
+        sc.state
+            .current_index
+            .store((idx + 1) % count, Ordering::Release);
+        return S_OK;
+    }
+
+    if sink.needs_sync_readback() {
+        let (drained, rgba8, width, height, idx, count) = {
+            let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let count = guard.buffers.len() as u32;
+            if count == 0 {
+                return DXGI_ERROR_DEVICE_REMOVED;
+            }
+            let drained = if sc.state.has_async_readback.load(Ordering::Acquire) {
+                sc.state.has_async_readback.store(false, Ordering::Release);
+                guard.readback_ring.take().and_then(|mut r| r.drain().ok())
+            } else {
+                None
+            };
+            let idx = sc.state.current_index.load(Ordering::Acquire) % count;
+            let tex_id = guard.buffers[idx as usize].texture_id;
+            let width = guard.desc.width.max(1);
+            let height = guard.desc.height.max(1);
+            let format = format_from_dxgi(guard.desc.format);
+            if guard.readback.is_none() {
+                let readback = match StagingReadback::new(Arc::clone(&sc.state.host)) {
+                    Ok(rb) => rb,
+                    Err(_) => return E_FAIL,
+                };
+                guard.readback = Some(readback);
+            }
+            let Some(readback) = guard.readback.as_mut() else {
+                return E_FAIL;
+            };
+            let rgba8 = match readback.readback_texture_rgba8(tex_id, width, height, format) {
+                Ok(pixels) => pixels,
+                Err(_) => {
+                    // `wait_fence` uses an infinite timeout, so an error indicates device loss,
+                    // an invalid handle, or a mid-record failure. Drop the context so subsequent
+                    // `Present` calls reinitialize cleanly and all host handles clean up once.
+                    let _ = guard.readback.take();
+                    return E_FAIL;
+                }
+            };
+            (drained, rgba8, width, height, idx, count)
+        };
+
+        if let Some(frames) = drained {
+            for frame in frames.into_iter().flatten() {
+                sink.publish(frame);
+            }
+        }
+        let frame_index = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
+        let elapsed_ms = sc.state.created_at.elapsed().as_secs_f64() * 1000.0;
+        sink.publish(PresentedFrame {
+            width,
+            height,
+            rgba8,
+            frame_index,
+            elapsed_ms,
+        });
+        crate::trace::record_presented_frame();
+        sc.state
+            .current_index
+            .store((idx + 1) % count, Ordering::Release);
+        return S_OK;
+    }
+
+    // Continuous mode: non-blocking 2-slot ring-buffered readback.
+    let (harvested, idx, count) = {
         let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
         let count = guard.buffers.len() as u32;
         if count == 0 {
@@ -1680,40 +2161,42 @@ unsafe extern "win64" fn swap_chain_present(
         let width = guard.desc.width.max(1);
         let height = guard.desc.height.max(1);
         let format = format_from_dxgi(guard.desc.format);
-        if guard.readback.is_none() {
-            let readback = match StagingReadback::new(Arc::clone(&sc.state.host)) {
-                Ok(rb) => rb,
+        if guard.readback_ring.is_none() {
+            let ring = match AsyncReadbackRing::new(Arc::clone(&sc.state.host)) {
+                Ok(r) => r,
                 Err(_) => return E_FAIL,
             };
-            guard.readback = Some(readback);
+            guard.readback_ring = Some(ring);
+            sc.state.has_async_readback.store(true, Ordering::Release);
         }
-        let Some(readback) = guard.readback.as_mut() else {
+        let frame_index = sc.state.frame_counter.load(Ordering::Acquire);
+        let elapsed_ms = sc.state.created_at.elapsed().as_secs_f64() * 1000.0;
+        let Some(ring) = guard.readback_ring.as_mut() else {
             return E_FAIL;
         };
-        let rgba8 = match readback.readback_texture_rgba8(tex_id, width, height, format) {
-            Ok(pixels) => pixels,
+        let harvested = match ring.submit_and_harvest(
+            tex_id,
+            width,
+            height,
+            format,
+            frame_index,
+            elapsed_ms,
+        ) {
+            Ok(frames) => frames,
             Err(_) => {
-                // `wait_fence` uses an infinite timeout, so an error indicates device loss,
-                // an invalid handle, or a mid-record failure. Drop the context so subsequent
-                // `Present` calls reinitialize cleanly and all host handles clean up once.
-                let _ = guard.readback.take();
+                let _ = guard.readback_ring.take();
+                sc.state.has_async_readback.store(false, Ordering::Release);
                 return E_FAIL;
             }
         };
-        (rgba8, width, height, idx, count)
+        (harvested, idx, count)
     };
 
-    let frame_index = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
-    let elapsed_ms = sc.state.created_at.elapsed().as_secs_f64() * 1000.0;
-    sc.state.frame_sink.publish(PresentedFrame {
-        width,
-        height,
-        rgba8,
-        frame_index,
-        elapsed_ms,
-    });
+    let _ = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
     crate::trace::record_presented_frame();
-
+    for frame in harvested.into_iter().flatten() {
+        sink.publish(frame);
+    }
     sc.state
         .current_index
         .store((idx + 1) % count, Ordering::Release);
@@ -1802,30 +2285,44 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
     let Some(sc) = (unsafe { IDXGISwapChain3::from_raw(this) }) else {
         return E_INVALIDARG;
     };
-    let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
-    let mut next_desc = guard.desc;
-    if buffer_count != 0 {
-        next_desc.buffer_count = buffer_count;
-    }
-    if width != 0 {
-        next_desc.width = width;
-    }
-    if height != 0 {
-        next_desc.height = height;
-    }
-    if new_format != DXGI_FORMAT_UNKNOWN {
-        next_desc.format = new_format;
-    }
-    next_desc.flags = swap_chain_flags;
+    // Drain pending async readback copies before destroying old back-buffer textures.
+    let drained = {
+        let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let drained = if let Some(ring) = guard.readback_ring.as_mut() {
+            ring.drain().ok()
+        } else {
+            None
+        };
+        let mut next_desc = guard.desc;
+        if buffer_count != 0 {
+            next_desc.buffer_count = buffer_count;
+        }
+        if width != 0 {
+            next_desc.width = width;
+        }
+        if height != 0 {
+            next_desc.height = height;
+        }
+        if new_format != DXGI_FORMAT_UNKNOWN {
+            next_desc.format = new_format;
+        }
+        next_desc.flags = swap_chain_flags;
 
-    guard.buffers.clear();
-    let Ok(new_bufs) = allocate_back_buffers(&sc.state.host, &sc.state.upload_tracker, &next_desc)
-    else {
-        return E_FAIL;
+        guard.buffers.clear();
+        let Ok(new_bufs) = allocate_back_buffers(&sc.state.host, &sc.state.upload_tracker, &next_desc)
+        else {
+            return E_FAIL;
+        };
+        guard.desc = next_desc;
+        guard.buffers = new_bufs;
+        sc.state.current_index.store(0, Ordering::Release);
+        drained
     };
-    guard.desc = next_desc;
-    guard.buffers = new_bufs;
-    sc.state.current_index.store(0, Ordering::Release);
+    if let Some(frames) = drained {
+        for frame in frames.into_iter().flatten() {
+            sc.state.frame_sink.publish(frame);
+        }
+    }
     S_OK
 }
 }

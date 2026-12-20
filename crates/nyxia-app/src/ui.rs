@@ -70,6 +70,7 @@ pub struct TitleWindowSession {
     pub session_id: u64,
     pub viewport_id: ViewportId,
     pub session: LaunchSession,
+    _readback_guard: nyxia_d3d12::dxgi::FrameSinkReadbackGuard,
     pub texture: Option<TextureHandle>,
     pub last_frame_index: Option<u64>,
     pub fps_ema: f32,
@@ -85,10 +86,12 @@ pub struct TitleWindowSession {
 
 impl TitleWindowSession {
     fn new(session_id: u64, session: LaunchSession) -> Self {
+        let readback_guard = session.frame_sink.acquire_continuous_readback();
         Self {
             session_id,
             viewport_id: ViewportId::from_hash_of(("nyxia_title_viewport", session_id)),
             session,
+            _readback_guard: readback_guard,
             texture: None,
             last_frame_index: None,
             fps_ema: 0.0,
