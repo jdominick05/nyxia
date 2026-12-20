@@ -84,6 +84,45 @@ pub trait GuestResourceAllocator: Send + Sync {
     fn free(&self, address: usize, attributes: u64);
 }
 
+/// Result of polling OS dirty pages for a write-watched upload shadow buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirtyPagePoll {
+    /// Page base virtual addresses dirtied since the last reset.
+    Pages(Vec<usize>),
+    /// Dirty-page tracking overflowed, failed, or is unsupported; caller must flush the full buffer.
+    Overflow,
+}
+
+/// Owned committed memory region backed by OS dirty-page write watching (e.g., `MEM_WRITE_WATCH`).
+///
+/// The backing allocation stays committed, CPU-readable/writable, and at a stable address until
+/// dropped.
+pub trait WatchedBufferMemory: Send + Sync {
+    /// Base virtual address of the write-watched allocation.
+    fn base_addr(&self) -> usize;
+    /// Committed byte capacity (`>= requested min_size`).
+    fn capacity(&self) -> usize;
+    /// Dirty-page tracking granularity in bytes (typically 4096).
+    fn page_size(&self) -> usize;
+    /// Query dirty page base virtual addresses since the last reset.
+    ///
+    /// When `reset` is `true`, implementations must clear OS dirty bits *before* returning so
+    /// concurrent CPU stores during the caller's copy re-arm the dirty bit for the next submit.
+    fn poll_dirty_pages(&self, reset: bool) -> DirtyPagePoll;
+    /// Clear recorded dirty-page bits without returning them.
+    fn reset_dirty_pages(&self);
+}
+
+/// OS-independent dirty-page tracker factory injected into [`D3D12RuntimeContext`].
+///
+/// Used for persistently mapped shadow-buffered `Upload` buffers `>= 16 KiB` so submissions
+/// flush only modified page spans without adding OS-specific dependencies to `nyxia-d3d12`.
+pub trait DirtyPageTracker: Send + Sync {
+    /// Allocate a committed, read-write, zero-initialized, write-watched buffer of at least
+    /// `min_size` bytes. Returns `None` if write watching is unavailable or allocation fails.
+    fn allocate_watched(&self, min_size: usize) -> Option<Box<dyn WatchedBufferMemory>>;
+}
+
 /// Active D3D12/DXGI runtime state bound during guest PE32+ execution.
 pub struct D3D12RuntimeContext {
     /// Host GPU backend (`VkHost` or `MockHost`).
@@ -98,6 +137,8 @@ pub struct D3D12RuntimeContext {
     pub resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
     /// Optional guest virtual-memory pinner gating zero-copy host buffer imports.
     pub memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    /// Optional OS dirty-page tracker for persistently mapped shadow upload buffers `>= 16 KiB`.
+    pub dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
 }
 
 thread_local! {
@@ -139,11 +180,13 @@ impl D3D12RuntimeContext {
             virtual_allocation_query: None,
             resource_allocator: None,
             memory_pinner: None,
+            dirty_page_tracker: None,
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// resource allocator, and memory pinner with `query` installed. Call before `enter()`.
+    /// resource allocator, memory pinner, and dirty-page tracker with `query` installed.
+    /// Call before `enter()`.
     #[must_use]
     pub fn with_virtual_allocation_query(
         self: Arc<Self>,
@@ -156,12 +199,13 @@ impl D3D12RuntimeContext {
             virtual_allocation_query: Some(query),
             resource_allocator: self.resource_allocator.clone(),
             memory_pinner: self.memory_pinner.clone(),
+            dirty_page_tracker: self.dirty_page_tracker.clone(),
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// virtual-allocation query, and memory pinner with `allocator` installed. Call before
-    /// `enter()`.
+    /// virtual-allocation query, memory pinner, and dirty-page tracker with `allocator` installed.
+    /// Call before `enter()`.
     #[must_use]
     pub fn with_guest_resource_allocator(
         self: Arc<Self>,
@@ -174,12 +218,13 @@ impl D3D12RuntimeContext {
             virtual_allocation_query: self.virtual_allocation_query.clone(),
             resource_allocator: Some(allocator),
             memory_pinner: self.memory_pinner.clone(),
+            dirty_page_tracker: self.dirty_page_tracker.clone(),
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// virtual-allocation query, and resource allocator with `pinner` installed. Call before
-    /// `enter()`.
+    /// virtual-allocation query, resource allocator, and dirty-page tracker with `pinner`
+    /// installed. Call before `enter()`.
     #[must_use]
     pub fn with_guest_memory_pinner(
         self: Arc<Self>,
@@ -192,6 +237,26 @@ impl D3D12RuntimeContext {
             virtual_allocation_query: self.virtual_allocation_query.clone(),
             resource_allocator: self.resource_allocator.clone(),
             memory_pinner: Some(pinner),
+            dirty_page_tracker: self.dirty_page_tracker.clone(),
+        })
+    }
+
+    /// Return a new context sharing this context's host, frame sink, event signaler,
+    /// virtual-allocation query, resource allocator, and memory pinner with `tracker` installed.
+    /// Call before `enter()`.
+    #[must_use]
+    pub fn with_dirty_page_tracker(
+        self: Arc<Self>,
+        tracker: Arc<dyn DirtyPageTracker>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            host: Arc::clone(&self.host),
+            frame_sink: Arc::clone(&self.frame_sink),
+            event_signaler: self.event_signaler.clone(),
+            virtual_allocation_query: self.virtual_allocation_query.clone(),
+            resource_allocator: self.resource_allocator.clone(),
+            memory_pinner: self.memory_pinner.clone(),
+            dirty_page_tracker: Some(tracker),
         })
     }
 
@@ -246,6 +311,7 @@ fn create_runtime_device(
         ctx.virtual_allocation_query.clone(),
         ctx.resource_allocator.clone(),
         ctx.memory_pinner.clone(),
+        ctx.dirty_page_tracker.clone(),
         device_origin,
     )
 }

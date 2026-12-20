@@ -230,6 +230,35 @@ pub(crate) struct FssmShaderCompilationSummary {
     pub(crate) approx_and_bvh_stub_ok: u64,
 }
 
+/// Mapped upload buffer flush telemetry counters captured during a boot probe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UploadFlushSummary {
+    /// Total upload flush calls (`submit_flush_calls + unmap_flush_calls`).
+    pub(crate) upload_flush_calls: u64,
+    /// Upload flush batch calls triggered by `ExecuteCommandLists`.
+    pub(crate) submit_flush_calls: u64,
+    /// Upload flush calls triggered by `ID3D12Resource::Unmap`.
+    pub(crate) unmap_flush_calls: u64,
+    /// Total individual buffer host writes performed.
+    pub(crate) upload_flush_buffers: u64,
+    /// Total bytes written to host upload buffers (`shadow_bytes + guest_va_sync_bytes`).
+    pub(crate) upload_flush_bytes: u64,
+    /// Bytes flushed from shadow-buffered `Upload` resources.
+    pub(crate) shadow_bytes: u64,
+    /// Bytes flushed from `GuestVaSync` UMA upload resources.
+    pub(crate) guest_va_sync_bytes: u64,
+    /// Cumulative wall microseconds spent flushing upload buffers.
+    pub(crate) upload_flush_us: u64,
+    /// Peak bytes flushed in a single `ExecuteCommandLists` submission.
+    pub(crate) max_submission_flush_bytes: u64,
+    /// Peak buffers flushed in a single `ExecuteCommandLists` submission.
+    pub(crate) max_submission_flush_buffers: u64,
+    /// Peak wall microseconds spent flushing in a single `ExecuteCommandLists` submission.
+    pub(crate) max_submission_flush_us: u64,
+    /// Upload buffers skipped because zero dirty bytes were pending.
+    pub(crate) upload_flush_skipped_clean: u64,
+}
+
 /// Privacy-safe summary of `VkPipelineCache` loading and initialization.
 ///
 /// Intentionally contains no host file paths, driver strings, or UUID bytes.
@@ -350,6 +379,9 @@ pub(crate) struct BootProbeSummary {
     /// `NOBC+FSSM` shader compilation counters by strict vs fallback policy during the probe.
     #[serde(default)]
     pub(crate) fssm_shader_compilation: FssmShaderCompilationSummary,
+    /// Mapped upload buffer flush telemetry counters observed during the probe.
+    #[serde(default)]
+    pub(crate) upload_flush: UploadFlushSummary,
     /// Privacy-safe `VkPipelineCache` initialization diagnostics (omitted when `--pipeline-cache` was not supplied).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pipeline_cache: Option<PipelineCacheSummary>,
@@ -390,6 +422,7 @@ impl BootProbeSummary {
             gpu_milestones: BootGpuMilestonesSummary::default(),
             host_resources: None,
             fssm_shader_compilation: FssmShaderCompilationSummary::default(),
+            upload_flush: UploadFlushSummary::default(),
             pipeline_cache: None,
         }
     }
@@ -690,6 +723,7 @@ mod tests {
             gpu_milestones: BootGpuMilestonesSummary::default(),
             host_resources: None,
             fssm_shader_compilation: FssmShaderCompilationSummary::default(),
+            upload_flush: UploadFlushSummary::default(),
             pipeline_cache: None,
         }
     }
@@ -823,6 +857,24 @@ mod tests {
                     "stage",
                     "status",
                     "timeout_ms",
+                    "upload_flush",
+                ]
+            );
+            assert_eq!(
+                sorted_object_keys(&value["upload_flush"]),
+                vec![
+                    "guest_va_sync_bytes",
+                    "max_submission_flush_buffers",
+                    "max_submission_flush_bytes",
+                    "max_submission_flush_us",
+                    "shadow_bytes",
+                    "submit_flush_calls",
+                    "unmap_flush_calls",
+                    "upload_flush_buffers",
+                    "upload_flush_bytes",
+                    "upload_flush_calls",
+                    "upload_flush_skipped_clean",
+                    "upload_flush_us",
                 ]
             );
             assert_eq!(
@@ -948,6 +1000,7 @@ mod tests {
             legacy.fssm_shader_compilation,
             FssmShaderCompilationSummary::default()
         );
+        assert_eq!(legacy.upload_flush, UploadFlushSummary::default());
 
         // Legacy v1 JSON with the original 7 gpu_milestones fields still deserializes cleanly.
         let legacy_milestones_json = r#"{
@@ -1025,6 +1078,31 @@ mod tests {
         let rich_decoded: BootProbeSummary = serde_json::from_str(&rich_json).unwrap();
         assert_eq!(rich_decoded.gpu_milestones, rich.gpu_milestones);
 
+        // Non-zero values for upload_flush round-trip cleanly.
+        let mut with_upload = sample_summary(
+            BootStage::Entry,
+            BootProbeStatus::Exited,
+            Some(0),
+            Some("app.exe"),
+        );
+        with_upload.upload_flush = UploadFlushSummary {
+            upload_flush_calls: 10,
+            submit_flush_calls: 7,
+            unmap_flush_calls: 3,
+            upload_flush_buffers: 8,
+            upload_flush_bytes: 32768,
+            shadow_bytes: 28672,
+            guest_va_sync_bytes: 4096,
+            upload_flush_us: 42,
+            max_submission_flush_bytes: 8192,
+            max_submission_flush_buffers: 2,
+            max_submission_flush_us: 11,
+            upload_flush_skipped_clean: 4,
+        };
+        let upload_json = render_boot_summary_json(&with_upload).unwrap();
+        let upload_decoded: BootProbeSummary = serde_json::from_str(&upload_json).unwrap();
+        assert_eq!(upload_decoded.upload_flush, with_upload.upload_flush);
+
         // All GPU runtime enum tokens serialize exactly.
         for (kind, token) in [
             (GpuRuntimeKind::Vulkan13, "vulkan_1_3"),
@@ -1065,6 +1143,7 @@ mod tests {
             "gpu_milestones",
             "host_resources",
             "fssm_shader_compilation",
+            "upload_flush",
         ]
         .iter()
         .map(|key| fixed.find(&format!("  \"{key}\":")).unwrap())
