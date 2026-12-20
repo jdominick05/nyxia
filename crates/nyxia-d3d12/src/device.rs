@@ -2045,7 +2045,9 @@ unsafe extern "win64" fn dev_create_root_signature(
     let id = match nyrs.create_on_host(&*dev.state.host) {
         Ok(id) => id,
         Err(err) => {
-            trace_create_root_signature_failure("host", E_FAIL, &err.to_string(), Some(&nyrs));
+            if d3d12_trace_enabled() {
+                trace_create_root_signature_failure("host", E_FAIL, &err.to_string(), Some(&nyrs));
+            }
             return E_FAIL;
         }
     };

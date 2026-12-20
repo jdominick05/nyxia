@@ -8486,58 +8486,22 @@ fn emit_dxil_spirv(
                     register_space,
                     ranges,
                 } => {
-                    at_dwords = at_dwords.next_multiple_of(2);
-                    let mut next_reg = [0u32; 4];
-                    for r in ranges {
+                    if !ranges.is_empty() {
+                        at_dwords = at_dwords.next_multiple_of(2);
                         let member_idx = pc_member_types.len();
                         pc_member_types.push(ty_v2u32);
                         pc_member_offsets.push(at_dwords * 4);
                         at_dwords += 2;
-                        let kind_idx = match r.kind {
-                            DescriptorKind::ConstantBufferView => 0,
-                            DescriptorKind::ShaderResourceView => 1,
-                            DescriptorKind::UnorderedAccessView => 2,
-                            DescriptorKind::Sampler => 3,
-                            _ => 1,
-                        };
-                        let base_reg = shader_register + next_reg[kind_idx];
-                        next_reg[kind_idx] += r.count;
-                        let stride = if matches!(r.kind, DescriptorKind::Sampler) {
-                            16
-                        } else {
-                            32
-                        };
-                        for k in 0..r.count {
-                            let byte_offset = k * stride;
-                            let slot = BufferSource::TableSlot {
-                                member_idx,
-                                byte_offset,
-                            };
-                            match r.kind {
-                                DescriptorKind::ConstantBufferView => {
-                                    cbv_sources.insert(
-                                        (base_reg + k, *register_space),
-                                        CbvSource::Buffer(slot),
-                                    );
-                                }
-                                DescriptorKind::ShaderResourceView => {
-                                    srv_sources.insert(base_reg + k, slot);
-                                }
-                                DescriptorKind::UnorderedAccessView => {
-                                    uav_sources.insert(base_reg + k, slot);
-                                }
-                                DescriptorKind::Sampler => {
-                                    sampler_sources.insert(
-                                        base_reg + k,
-                                        SamplerSource::TableSlot {
-                                            member_idx,
-                                            byte_offset,
-                                        },
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
+                        populate_root_table_push_sources(
+                            member_idx,
+                            *shader_register,
+                            *register_space,
+                            ranges,
+                            &mut cbv_sources,
+                            &mut srv_sources,
+                            &mut uav_sources,
+                            &mut sampler_sources,
+                        );
                     }
                 }
                 RootParamMeta::ResourceHeap => {
@@ -16394,6 +16358,65 @@ mod dxil_unit_tests {
     }
 }
 
+fn populate_root_table_push_sources(
+    member_idx: usize,
+    shader_register: u32,
+    register_space: u32,
+    ranges: &[gantry_host_api::pipeline::TableRange],
+    cbv_sources: &mut HashMap<(u32, u32), CbvSource>,
+    srv_sources: &mut HashMap<u32, BufferSource>,
+    uav_sources: &mut HashMap<u32, BufferSource>,
+    sampler_sources: &mut HashMap<u32, SamplerSource>,
+) {
+    let mut next_reg = [0u32; 4];
+    let mut cumulative_slots = 0u32;
+    for r in ranges {
+        let kind_idx = match r.kind {
+            DescriptorKind::ConstantBufferView => 0,
+            DescriptorKind::ShaderResourceView => 1,
+            DescriptorKind::UnorderedAccessView => 2,
+            DescriptorKind::Sampler => 3,
+            _ => 1,
+        };
+        let base_reg = shader_register + next_reg[kind_idx];
+        next_reg[kind_idx] += r.count;
+        let stride = if matches!(r.kind, DescriptorKind::Sampler) {
+            16
+        } else {
+            32
+        };
+        for k in 0..r.count {
+            let byte_offset = cumulative_slots.saturating_add(k).saturating_mul(stride);
+            let slot = BufferSource::TableSlot {
+                member_idx,
+                byte_offset,
+            };
+            match r.kind {
+                DescriptorKind::ConstantBufferView => {
+                    cbv_sources.insert((base_reg + k, register_space), CbvSource::Buffer(slot));
+                }
+                DescriptorKind::ShaderResourceView => {
+                    srv_sources.insert(base_reg + k, slot);
+                }
+                DescriptorKind::UnorderedAccessView => {
+                    uav_sources.insert(base_reg + k, slot);
+                }
+                DescriptorKind::Sampler => {
+                    sampler_sources.insert(
+                        base_reg + k,
+                        SamplerSource::TableSlot {
+                            member_idx,
+                            byte_offset,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        cumulative_slots = cumulative_slots.saturating_add(r.count);
+    }
+}
+
 #[cfg(test)]
 mod dxil_cfg_unit_tests {
     use super::*;
@@ -16714,6 +16737,101 @@ mod dxil_cfg_unit_tests {
             Err(ShaderBridgeError::UnsupportedDxil(
                 "branch without structured merge block in DXIL"
             ))
+        ));
+    }
+
+    #[test]
+    fn root_table_push_sources_coalesce_multi_range_offsets() {
+        use gantry_host_api::pipeline::TableRange;
+        let mut cbv = HashMap::new();
+        let mut srv = HashMap::new();
+        let mut uav = HashMap::new();
+        let mut smp = HashMap::new();
+        let view_ranges = [
+            TableRange::new(DescriptorKind::ConstantBufferView, 2),
+            TableRange::new(DescriptorKind::ShaderResourceView, 3),
+            TableRange::new(DescriptorKind::UnorderedAccessView, 1),
+        ];
+        populate_root_table_push_sources(
+            7,
+            10,
+            2,
+            &view_ranges,
+            &mut cbv,
+            &mut srv,
+            &mut uav,
+            &mut smp,
+        );
+        assert!(matches!(
+            cbv.get(&(10, 2)),
+            Some(CbvSource::Buffer(BufferSource::TableSlot {
+                member_idx: 7,
+                byte_offset: 0,
+            }))
+        ));
+        assert!(matches!(
+            cbv.get(&(11, 2)),
+            Some(CbvSource::Buffer(BufferSource::TableSlot {
+                member_idx: 7,
+                byte_offset: 32,
+            }))
+        ));
+        assert!(matches!(
+            srv.get(&10),
+            Some(BufferSource::TableSlot {
+                member_idx: 7,
+                byte_offset: 64,
+            })
+        ));
+        assert!(matches!(
+            srv.get(&12),
+            Some(BufferSource::TableSlot {
+                member_idx: 7,
+                byte_offset: 128,
+            })
+        ));
+        assert!(matches!(
+            uav.get(&10),
+            Some(BufferSource::TableSlot {
+                member_idx: 7,
+                byte_offset: 160,
+            })
+        ));
+
+        let smp_ranges = [
+            TableRange::new(DescriptorKind::Sampler, 2),
+            TableRange::new(DescriptorKind::Sampler, 2),
+        ];
+        populate_root_table_push_sources(
+            8,
+            4,
+            0,
+            &smp_ranges,
+            &mut cbv,
+            &mut srv,
+            &mut uav,
+            &mut smp,
+        );
+        assert!(matches!(
+            smp.get(&4),
+            Some(SamplerSource::TableSlot {
+                member_idx: 8,
+                byte_offset: 0,
+            })
+        ));
+        assert!(matches!(
+            smp.get(&6),
+            Some(SamplerSource::TableSlot {
+                member_idx: 8,
+                byte_offset: 32,
+            })
+        ));
+        assert!(matches!(
+            smp.get(&7),
+            Some(SamplerSource::TableSlot {
+                member_idx: 8,
+                byte_offset: 48,
+            })
         ));
     }
 }

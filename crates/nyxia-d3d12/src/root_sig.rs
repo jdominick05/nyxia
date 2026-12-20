@@ -104,6 +104,38 @@ pub struct NyrsRootSignature {
     pub static_samplers: Vec<StaticSampler>,
 }
 
+/// Coalesce a D3D12 descriptor table's ranges into a single host [`TableRange`] when valid.
+///
+/// In D3D12 a descriptor table root parameter is a single contiguous GPU heap base pointer
+/// (1 D3D12 root dword, 1 `uvec2` = 2 host push-constant dwords) regardless of how many
+/// `D3D12_DESCRIPTOR_RANGE` entries it contains. Invalid tables (empty, zero-count,
+/// mixed sampler/view kinds, or `u32` total-count overflow) are returned mapped but
+/// uncoalesced so the host rejects them with its exact error.
+pub(crate) fn coalesce_host_table_ranges(ranges: &[TableRange]) -> Vec<TableRange> {
+    let mapped: Vec<TableRange> = ranges
+        .iter()
+        .map(|r| match r.kind {
+            DescriptorKind::Sampler => TableRange::new(DescriptorKind::Sampler, r.count),
+            // D3D12 unifies CBV/SRV/UAV into a single heap type (`ShaderResourceView` in Gantry).
+            _ => TableRange::new(DescriptorKind::ShaderResourceView, r.count),
+        })
+        .collect();
+    if mapped.is_empty() || mapped.iter().any(|r| r.count == 0) {
+        return mapped;
+    }
+    let host_kind = mapped[0].kind;
+    if mapped.iter().any(|r| r.kind != host_kind) {
+        return mapped;
+    }
+    let Some(total) = mapped
+        .iter()
+        .try_fold(0u32, |acc, r| acc.checked_add(r.count))
+    else {
+        return mapped;
+    };
+    vec![TableRange::new(host_kind, total)]
+}
+
 impl NyrsRootSignature {
     /// Encode this root signature into a `NYRS` byte blob suitable for
     /// `ID3D12Device::CreateRootSignature`.
@@ -453,18 +485,7 @@ impl NyrsRootSignature {
             .parameters
             .iter()
             .filter_map(|p| match p {
-                RootParamMeta::Table { ranges, .. } => Some(
-                    ranges
-                        .iter()
-                        .map(|r| match r.kind {
-                            DescriptorKind::Sampler => {
-                                TableRange::new(DescriptorKind::Sampler, r.count)
-                            }
-                            // D3D12 unifies CBV/SRV/UAV into a single heap type (`ShaderResourceView` in Gantry).
-                            _ => TableRange::new(DescriptorKind::ShaderResourceView, r.count),
-                        })
-                        .collect(),
-                ),
+                RootParamMeta::Table { ranges, .. } => Some(coalesce_host_table_ranges(ranges)),
                 _ => None,
             })
             .collect();
@@ -1730,5 +1751,562 @@ pub unsafe fn serialize_versioned_root_signature_desc(
             E_INVALIDARG,
             format!("unsupported root signature version: {other}"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gantry_host_api::command::{
+        Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+        DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+        ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    };
+    use gantry_host_api::descriptor::{
+        Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+    };
+    use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::pipeline::{
+        ComputePipelineDesc, GraphicsPipelineDesc, GraphicsPipelineDescEx, RootSignatureDesc,
+    };
+    use gantry_host_api::resource::{
+        BufferDesc, GpuAddress, MappedRange, TextureDesc, TextureViewDesc,
+    };
+    use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+    use gantry_host_api::{
+        BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuError, GpuResult,
+        GraphicsPipelineId, SwapchainId, TextureId, TextureViewId,
+    };
+    use std::sync::Mutex;
+
+    /// Minimal wrapper around `MockHost` enforcing Gantry's `vkhost/roots.rs` rules
+    /// and capturing the coalesced `RootParameter::Table` ranges sent to the host.
+    struct ValidatingRootHost {
+        inner: MockHost,
+        captured_tables: Mutex<Vec<(u32, u32, Vec<TableRange>)>>,
+        last_push_dwords: Mutex<u64>,
+    }
+
+    impl ValidatingRootHost {
+        fn new() -> Self {
+            Self {
+                inner: MockHost::new(),
+                captured_tables: Mutex::new(Vec::new()),
+                last_push_dwords: Mutex::new(0),
+            }
+        }
+    }
+
+    impl HostGpu for ValidatingRootHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            let mut cost = 0u64;
+            let mut at = 0u64;
+            let mut tables = Vec::new();
+            for p in desc.parameters {
+                match *p {
+                    RootParameter::Constants { dword_count, .. } => {
+                        cost += u64::from(dword_count);
+                        at += u64::from(dword_count);
+                    }
+                    RootParameter::Cbv { .. }
+                    | RootParameter::Srv { .. }
+                    | RootParameter::Uav { .. } => {
+                        cost += 2;
+                        at = at.next_multiple_of(4) + 4;
+                    }
+                    RootParameter::Table {
+                        shader_register,
+                        register_space,
+                        ranges,
+                    } => {
+                        if ranges.is_empty() || ranges.iter().any(|r| r.count == 0) {
+                            return Err(GpuError::InvalidArgument("empty descriptor table"));
+                        }
+                        let has_sampler = ranges
+                            .iter()
+                            .any(|r| matches!(r.kind, DescriptorKind::Sampler));
+                        let has_view = ranges
+                            .iter()
+                            .any(|r| !matches!(r.kind, DescriptorKind::Sampler));
+                        if has_sampler && has_view {
+                            return Err(GpuError::Unsupported(
+                                "descriptor table mixes samplers and views",
+                            ));
+                        }
+                        let mut next = 0u64;
+                        for r in ranges {
+                            let first = u64::from(shader_register) + next;
+                            let end = first + u64::from(r.count);
+                            if end - 1 > u64::from(u32::MAX) {
+                                return Err(GpuError::InvalidArgument("root register range"));
+                            }
+                            next += u64::from(r.count);
+                        }
+                        cost += 1;
+                        at = at.next_multiple_of(2) + 2 * ranges.len() as u64;
+                        tables.push((shader_register, register_space, ranges.to_vec()));
+                    }
+                    RootParameter::ResourceHeap | RootParameter::SamplerHeap => {
+                        at = at.next_multiple_of(4) + 4;
+                    }
+                    _ => return Err(GpuError::Unsupported("root parameter")),
+                }
+            }
+            if cost > 64 {
+                return Err(GpuError::Unsupported("root signature exceeds 64 dwords"));
+            }
+            if !desc.static_samplers.is_empty() {
+                at = at.next_multiple_of(2) + 2;
+            }
+            if at > 64 {
+                return Err(GpuError::Unsupported(
+                    "root signature exceeds push constants",
+                ));
+            }
+            *self.last_push_dwords.lock().unwrap() = at;
+            *self.captured_tables.lock().unwrap() = tables;
+            // MockHost::new() opts out of descriptor_heap_roots; delegate with an empty
+            // descriptor once all Gantry vkhost/roots.rs invariants above have passed.
+            if desc
+                .parameters
+                .iter()
+                .any(|p| matches!(p, RootParameter::ResourceHeap | RootParameter::SamplerHeap))
+            {
+                self.inner
+                    .create_root_signature(&RootSignatureDesc::new(&[]))
+            } else {
+                self.inner.create_root_signature(desc)
+            }
+        }
+        fn destroy_root_signature(&self, signature: RootSignatureId) {
+            self.inner.destroy_root_signature(signature);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn create_graphics_pipeline_ex(
+            &self,
+            desc: &GraphicsPipelineDescEx<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline_ex(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(
+            &self,
+            list: CommandListId,
+            constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_root_constants(list, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            list: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+    }
+
+    #[test]
+    fn coalesce_host_table_ranges_handles_valid_and_preserves_invalid() {
+        // Multi-range mixed non-sampler views coalesce to one SRV range.
+        let views = [
+            TableRange::new(DescriptorKind::ConstantBufferView, 2),
+            TableRange::new(DescriptorKind::ShaderResourceView, 4),
+            TableRange::new(DescriptorKind::UnorderedAccessView, 3),
+        ];
+        assert_eq!(
+            coalesce_host_table_ranges(&views),
+            vec![TableRange::new(DescriptorKind::ShaderResourceView, 9)]
+        );
+
+        // Multi-range samplers coalesce to one Sampler range.
+        let samplers = [
+            TableRange::new(DescriptorKind::Sampler, 2),
+            TableRange::new(DescriptorKind::Sampler, 5),
+        ];
+        assert_eq!(
+            coalesce_host_table_ranges(&samplers),
+            vec![TableRange::new(DescriptorKind::Sampler, 7)]
+        );
+
+        // Empty table stays empty (host returns InvalidArgument("empty descriptor table")).
+        assert!(coalesce_host_table_ranges(&[]).is_empty());
+
+        // Zero-count range stays uncoalesced.
+        let zero = [
+            TableRange::new(DescriptorKind::ShaderResourceView, 2),
+            TableRange::new(DescriptorKind::UnorderedAccessView, 0),
+        ];
+        assert_eq!(
+            coalesce_host_table_ranges(&zero),
+            vec![
+                TableRange::new(DescriptorKind::ShaderResourceView, 2),
+                TableRange::new(DescriptorKind::ShaderResourceView, 0),
+            ]
+        );
+
+        // Mixed sampler + view stays uncoalesced.
+        let mixed = [
+            TableRange::new(DescriptorKind::ShaderResourceView, 1),
+            TableRange::new(DescriptorKind::Sampler, 1),
+        ];
+        assert_eq!(coalesce_host_table_ranges(&mixed), mixed.to_vec());
+
+        // u32 total-count overflow stays uncoalesced.
+        let overflow = [
+            TableRange::new(DescriptorKind::ShaderResourceView, u32::MAX),
+            TableRange::new(DescriptorKind::UnorderedAccessView, 2),
+        ];
+        assert_eq!(
+            coalesce_host_table_ranges(&overflow),
+            vec![
+                TableRange::new(DescriptorKind::ShaderResourceView, u32::MAX),
+                TableRange::new(DescriptorKind::ShaderResourceView, 2),
+            ]
+        );
+
+        // Verify host rejects each invalid case with its exact error.
+        let host = ValidatingRootHost::new();
+        for (ranges, expected) in [
+            (vec![], GpuError::InvalidArgument("empty descriptor table")),
+            (
+                zero.to_vec(),
+                GpuError::InvalidArgument("empty descriptor table"),
+            ),
+            (
+                mixed.to_vec(),
+                GpuError::Unsupported("descriptor table mixes samplers and views"),
+            ),
+            (
+                overflow.to_vec(),
+                GpuError::InvalidArgument("root register range"),
+            ),
+        ] {
+            let rs = NyrsRootSignature {
+                parameters: vec![RootParamMeta::Table {
+                    shader_register: 0,
+                    register_space: 0,
+                    ranges,
+                }],
+                static_samplers: Vec::new(),
+            };
+            assert_eq!(rs.create_on_host(&host).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn create_on_host_coalesces_268_ranges_with_heap_and_22_static_samplers() {
+        let host = ValidatingRootHost::new();
+        let table_a: Vec<TableRange> = (0..180u32)
+            .map(|i| {
+                let kind = match i % 3 {
+                    0 => DescriptorKind::ConstantBufferView,
+                    1 => DescriptorKind::ShaderResourceView,
+                    _ => DescriptorKind::UnorderedAccessView,
+                };
+                TableRange::new(kind, 1)
+            })
+            .collect();
+        let table_b: Vec<TableRange> = (0..88u32)
+            .map(|_| TableRange::new(DescriptorKind::ShaderResourceView, 1))
+            .collect();
+        let static_samplers: Vec<StaticSampler> = (0..22u32)
+            .map(|shader_register| StaticSampler {
+                shader_register,
+                register_space: 0,
+                desc: SamplerDesc::default(),
+            })
+            .collect();
+        let rs = NyrsRootSignature {
+            parameters: vec![
+                RootParamMeta::Table {
+                    shader_register: 0,
+                    register_space: 0,
+                    ranges: table_a,
+                },
+                RootParamMeta::Table {
+                    shader_register: 0,
+                    register_space: 1,
+                    ranges: table_b,
+                },
+                RootParamMeta::ResourceHeap,
+            ],
+            static_samplers,
+        };
+        rs.create_on_host(&host)
+            .expect("coalesced 268-range root signature should fit push constants");
+        // Table A (2) + Table B (2) + ResourceHeap (4) + static samplers (2) = 10 dwords.
+        assert_eq!(*host.last_push_dwords.lock().unwrap(), 10);
+        assert_eq!(
+            *host.captured_tables.lock().unwrap(),
+            vec![
+                (
+                    0,
+                    0,
+                    vec![TableRange::new(DescriptorKind::ShaderResourceView, 180)]
+                ),
+                (
+                    0,
+                    1,
+                    vec![TableRange::new(DescriptorKind::ShaderResourceView, 88)]
+                ),
+            ]
+        );
+        // Original metadata stays untouched for deserialization/diagnostics.
+        let RootParamMeta::Table { ranges: orig_a, .. } = &rs.parameters[0] else {
+            panic!("expected table");
+        };
+        assert_eq!(orig_a.len(), 180);
+        let RootParamMeta::Table { ranges: orig_b, .. } = &rs.parameters[1] else {
+            panic!("expected table");
+        };
+        assert_eq!(orig_b.len(), 88);
     }
 }

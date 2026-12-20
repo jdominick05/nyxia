@@ -1759,16 +1759,15 @@ fn zero_sgpr_ps_emits_root_block_matching_root_signature_and_keeps_offline_minim
         vec![vec![(0, PushMemberKind::U32)]]
     );
 
-    // 3. Shared root sig (`Srv` + `Constants(3)` + `Table(2)` + static sampler).
+    // 3. Shared root sig (`Srv` + `Constants(3)` + `Table(2)` coalesced to `Table(1)` + static sampler).
     let mixed_rs = shared_mixed_root_sig();
     let expected_mixed = vec![
         (0, PushMemberKind::UVec4),  // Srv @ dword 0
         (16, PushMemberKind::U32),   // Constants[0] @ dword 4
         (20, PushMemberKind::U32),   // Constants[1] @ dword 5
         (24, PushMemberKind::U32),   // Constants[2] @ dword 6
-        (32, PushMemberKind::UVec2), // Table range 0 @ dword 8 (aligned to 2)
-        (40, PushMemberKind::UVec2), // Table range 1 @ dword 10
-        (48, PushMemberKind::UVec2), // Static sampler table @ dword 12
+        (32, PushMemberKind::UVec2), // Coalesced Table @ dword 8 (aligned to 2)
+        (40, PushMemberKind::UVec2), // Static sampler table @ dword 10
     ];
     let spv_ps_mixed = compile_nobc_fssm_to_spirv(
         &ps_container,
@@ -2380,7 +2379,6 @@ fn create_graphics_pipeline_state_pairs_sgpr_vs_and_zero_sgpr_ps_with_shared_roo
         (24, PushMemberKind::U32),
         (32, PushMemberKind::UVec2),
         (40, PushMemberKind::UVec2),
-        (48, PushMemberKind::UVec2),
     ]];
     assert_eq!(extract_push_constant_blocks(vs_words), expected_layout);
     assert_eq!(extract_push_constant_blocks(ps_words), expected_layout);
@@ -2489,88 +2487,115 @@ fn table_and_heap_user_data_bindings_compile_and_validate() {
         }],
         static_samplers: Vec::new(),
     };
-    let expected_table_layout = vec![vec![
-        (0, PushMemberKind::UVec2), // range 0
-        (8, PushMemberKind::UVec2), // range 1
-    ]];
+    let expected_table_layout = vec![vec![(0, PushMemberKind::UVec2)]];
 
-    // 1. Table 1-SGPR TablePtr32 (range 0 @ offset 0, range 1 @ offset 2).
-    let mut ptr32_modules = Vec::new();
-    for (range, offset) in [(0u32, 0u32), (1u32, 2u32)] {
-        let entry = FssmUserDataEntry {
-            param_index: 0,
-            dword_count: 1,
-            root_dword_offset: offset,
-            sgpr_start: 8,
-            flags: 0,
-        };
-        let dxil = wrap_fssm_in_nobc_dxil(
-            0,
-            &build_fssm_image_with_user_data(&read_single_sgpr_ps_isa(8), 4, None, None, &[entry]),
-        );
-        let dxbc =
-            build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
-        let container = parse_dxbc_container(&dxbc).unwrap();
-        let spv =
-            compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, Some(&table_rs))
-                .unwrap_or_else(|e| panic!("TablePtr32 range {range} failed: {e:?}"));
-        assert_eq!(spv[0], SPIRV_MAGIC);
-        assert_eq!(
-            validate_with_spirv_val(&spv),
+    // 1. Table 1-SGPR TablePtr32 (coalesced to single range 0 @ offset 0; range 1 rejected).
+    let entry_ptr32 = FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 1,
+        root_dword_offset: 0,
+        sgpr_start: 8,
+        flags: 0,
+    };
+    let dxil = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_user_data(
+            &read_single_sgpr_ps_isa(8),
+            4,
             None,
-            "TablePtr32 range {range} spirv-val"
-        );
-        assert_eq!(extract_push_constant_blocks(&spv), expected_table_layout);
-        assert_eq!(
-            extract_push_constant_member_indices(&spv),
-            vec![range],
-            "TablePtr32 range {range} should access push-constant member {range}"
-        );
-        ptr32_modules.push(spv);
-    }
-    assert_ne!(
-        ptr32_modules[0], ptr32_modules[1],
-        "TablePtr32 range 0 and range 1 should emit distinct SPIR-V modules"
+            None,
+            &[entry_ptr32],
+        ),
     );
+    let dxbc = build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).unwrap();
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, Some(&table_rs))
+        .expect("TablePtr32 range 0 failed");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "TablePtr32 range 0 spirv-val"
+    );
+    assert_eq!(extract_push_constant_blocks(&spv), expected_table_layout);
+    assert_eq!(
+        extract_push_constant_member_indices(&spv),
+        vec![0],
+        "TablePtr32 range 0 should access push-constant member 0"
+    );
+    let bad_ptr32 = FssmUserDataEntry {
+        root_dword_offset: 2,
+        ..entry_ptr32
+    };
+    let bad_dxil = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_user_data(&read_single_sgpr_ps_isa(8), 4, None, None, &[bad_ptr32]),
+    );
+    let bad_dxbc =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &bad_dxil)]);
+    let bad_container = parse_dxbc_container(&bad_dxbc).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(
+            &bad_container,
+            &bad_dxil,
+            ShaderStage::Fragment,
+            Some(&table_rs)
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: unsupported parameter entry shape"
+        ))
+    ));
 
-    // 2. Table 2-SGPR TableLo/TableHi (range 0 @ offset 0, range 1 @ offset 2).
-    let mut lohi_modules = Vec::new();
-    for (range, offset) in [(0u32, 0u32), (1u32, 2u32)] {
-        let entry = FssmUserDataEntry {
-            param_index: 0,
-            dword_count: 2,
-            root_dword_offset: offset,
-            sgpr_start: 8,
-            flags: 0,
-        };
-        let dxil = wrap_fssm_in_nobc_dxil(
-            0,
-            &build_fssm_image_with_user_data(&read_pair_sgpr_ps_isa(8), 4, None, None, &[entry]),
-        );
-        let dxbc =
-            build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
-        let container = parse_dxbc_container(&dxbc).unwrap();
-        let spv =
-            compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, Some(&table_rs))
-                .unwrap_or_else(|e| panic!("TableLo/Hi range {range} failed: {e:?}"));
-        assert_eq!(spv[0], SPIRV_MAGIC);
-        assert_eq!(
-            validate_with_spirv_val(&spv),
-            None,
-            "TableLo/Hi range {range} spirv-val"
-        );
-        assert_eq!(extract_push_constant_blocks(&spv), expected_table_layout);
-        assert_eq!(
-            extract_push_constant_member_indices(&spv),
-            vec![range],
-            "TableLo/Hi range {range} should access push-constant member {range}"
-        );
-        lohi_modules.push(spv);
-    }
-    assert_ne!(
-        lohi_modules[0], lohi_modules[1],
-        "TableLo/Hi range 0 and range 1 should emit distinct SPIR-V modules"
+    // 2. Table 2-SGPR TableLo/TableHi (coalesced to single range 0 @ offset 0; range 1 rejected).
+    let entry_lohi = FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 2,
+        root_dword_offset: 0,
+        sgpr_start: 8,
+        flags: 0,
+    };
+    let dxil = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_user_data(&read_pair_sgpr_ps_isa(8), 4, None, None, &[entry_lohi]),
     );
+    let dxbc = build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).unwrap();
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, Some(&table_rs))
+        .expect("TableLo/Hi range 0 failed");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "TableLo/Hi range 0 spirv-val"
+    );
+    assert_eq!(extract_push_constant_blocks(&spv), expected_table_layout);
+    assert_eq!(
+        extract_push_constant_member_indices(&spv),
+        vec![0],
+        "TableLo/Hi range 0 should access push-constant member 0"
+    );
+    let bad_lohi = FssmUserDataEntry {
+        root_dword_offset: 2,
+        ..entry_lohi
+    };
+    let bad_dxil = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_user_data(&read_pair_sgpr_ps_isa(8), 4, None, None, &[bad_lohi]),
+    );
+    let bad_dxbc =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &bad_dxil)]);
+    let bad_container = parse_dxbc_container(&bad_dxbc).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(
+            &bad_container,
+            &bad_dxil,
+            ShaderStage::Fragment,
+            Some(&table_rs)
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: unsupported parameter entry shape"
+        ))
+    ));
 
     // 3. ResourceHeap & SamplerHeap: 1-SGPR Ptr32 and 2-SGPR Lo/Hi.
     for (label, param) in [

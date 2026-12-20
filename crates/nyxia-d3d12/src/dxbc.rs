@@ -1349,59 +1349,64 @@ fn emit_spirv(
                     ranges,
                     ..
                 } => {
-                    at_dwords = at_dwords.next_multiple_of(2);
-                    let mut next_reg = [0u32; 4];
-                    for r in ranges {
+                    if !ranges.is_empty() {
+                        at_dwords = at_dwords.next_multiple_of(2);
                         let member_idx = pc_member_types.len();
                         pc_member_types.push(ty_v2u32);
                         pc_member_offsets.push(at_dwords * 4);
                         at_dwords += 2;
-                        let kind_idx = match r.kind {
-                            DescriptorKind::ConstantBufferView => 0,
-                            DescriptorKind::ShaderResourceView => 1,
-                            DescriptorKind::UnorderedAccessView => 2,
-                            DescriptorKind::Sampler => 3,
-                            _ => 1,
-                        };
-                        let base_reg = shader_register + next_reg[kind_idx];
-                        next_reg[kind_idx] += r.count;
-                        let stride = if matches!(r.kind, DescriptorKind::Sampler) {
-                            16
-                        } else {
-                            32
-                        };
-                        for k in 0..r.count {
-                            let byte_offset = k * stride;
-                            match r.kind {
-                                DescriptorKind::ConstantBufferView => {
-                                    cbv_sources.insert(
-                                        base_reg + k,
-                                        CbvSource::TableSlot {
-                                            member_idx,
-                                            byte_offset,
-                                        },
-                                    );
+                        let mut next_reg = [0u32; 4];
+                        let mut cumulative_slots = 0u32;
+                        for r in ranges {
+                            let kind_idx = match r.kind {
+                                DescriptorKind::ConstantBufferView => 0,
+                                DescriptorKind::ShaderResourceView => 1,
+                                DescriptorKind::UnorderedAccessView => 2,
+                                DescriptorKind::Sampler => 3,
+                                _ => 1,
+                            };
+                            let base_reg = shader_register + next_reg[kind_idx];
+                            next_reg[kind_idx] += r.count;
+                            let stride = if matches!(r.kind, DescriptorKind::Sampler) {
+                                16
+                            } else {
+                                32
+                            };
+                            for k in 0..r.count {
+                                let byte_offset =
+                                    cumulative_slots.saturating_add(k).saturating_mul(stride);
+                                match r.kind {
+                                    DescriptorKind::ConstantBufferView => {
+                                        cbv_sources.insert(
+                                            base_reg + k,
+                                            CbvSource::TableSlot {
+                                                member_idx,
+                                                byte_offset,
+                                            },
+                                        );
+                                    }
+                                    DescriptorKind::ShaderResourceView => {
+                                        srv_sources.insert(
+                                            base_reg + k,
+                                            TableSlot {
+                                                member_idx,
+                                                byte_offset,
+                                            },
+                                        );
+                                    }
+                                    DescriptorKind::Sampler => {
+                                        sampler_sources.insert(
+                                            base_reg + k,
+                                            SamplerSource::TableSlot {
+                                                member_idx,
+                                                byte_offset,
+                                            },
+                                        );
+                                    }
+                                    _ => {}
                                 }
-                                DescriptorKind::ShaderResourceView => {
-                                    srv_sources.insert(
-                                        base_reg + k,
-                                        TableSlot {
-                                            member_idx,
-                                            byte_offset,
-                                        },
-                                    );
-                                }
-                                DescriptorKind::Sampler => {
-                                    sampler_sources.insert(
-                                        base_reg + k,
-                                        SamplerSource::TableSlot {
-                                            member_idx,
-                                            byte_offset,
-                                        },
-                                    );
-                                }
-                                _ => {}
                             }
+                            cumulative_slots = cumulative_slots.saturating_add(r.count);
                         }
                     }
                 }
@@ -2404,4 +2409,204 @@ fn emit_spirv(
     }
     SpvBuilder::emit(&mut b.body, OP_FUNCTION_END, &[]);
     Ok(b.finish(use_psb64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gantry_host_api::pipeline::TableRange;
+
+    fn build_sig(entries: &[(&str, u32, u32, u32, u32, u8)]) -> Vec<u8> {
+        let count = entries.len();
+        let header_size = 8 + count * 24;
+        let mut names = Vec::new();
+        let mut offs = Vec::new();
+        for &(name, ..) in entries {
+            offs.push((header_size + names.len()) as u32);
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
+        }
+        let mut out = Vec::with_capacity(header_size + names.len());
+        out.extend_from_slice(&(count as u32).to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        for (i, &(_, sem_idx, sys_val, comp_type, reg, mask)) in entries.iter().enumerate() {
+            out.extend_from_slice(&offs[i].to_le_bytes());
+            out.extend_from_slice(&sem_idx.to_le_bytes());
+            out.extend_from_slice(&sys_val.to_le_bytes());
+            out.extend_from_slice(&comp_type.to_le_bytes());
+            out.extend_from_slice(&reg.to_le_bytes());
+            out.extend_from_slice(&[mask, mask, 0, 0]);
+        }
+        out.extend_from_slice(&names);
+        out
+    }
+
+    fn build_container(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let header = 32 + chunks.len() * 4;
+        let mut body = Vec::new();
+        let mut offsets = Vec::new();
+        for &(tag, data) in chunks {
+            offsets.push((header + body.len()) as u32);
+            body.extend_from_slice(tag);
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+        }
+        let total = (header + body.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        for off in offsets {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn build_shex(stage: u32, major: u32, minor: u32, body: &[u32]) -> Vec<u8> {
+        let len = (2 + body.len()) as u32;
+        let mut words = Vec::with_capacity(len as usize);
+        words.push((stage << 16) | (major << 4) | minor);
+        words.push(len);
+        words.extend_from_slice(body);
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn sm_inst(op: u32, flags: u32, operands: &[u32]) -> Vec<u32> {
+        let len = 1 + operands.len() as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.push(op | flags | (len << 24));
+        out.extend_from_slice(operands);
+        out
+    }
+
+    fn op_mask(kind: u32, mask: u32, idx: u32) -> [u32; 2] {
+        [2 | (mask << 4) | (kind << 12) | (1 << 20), idx]
+    }
+
+    fn op_swiz(kind: u32, s: [u32; 4], idx: u32) -> [u32; 2] {
+        let sw = s[0] | (s[1] << 2) | (s[2] << 4) | (s[3] << 6);
+        [2 | (1 << 2) | (sw << 4) | (kind << 12) | (1 << 20), idx]
+    }
+
+    fn extract_push_member_offsets(spv: &[u32]) -> Vec<u32> {
+        let mut pc_type_id = None;
+        let mut i = 5;
+        while i < spv.len() {
+            let wc = (spv[i] >> 16) as usize;
+            let op = spv[i] & 0xFFFF;
+            if wc == 0 || i + wc > spv.len() {
+                break;
+            }
+            if op == u32::from(OP_TYPE_POINTER) && wc >= 4 && spv[i + 2] == SC_PUSH_CONSTANT {
+                pc_type_id = Some(spv[i + 3]);
+                break;
+            }
+            i += wc;
+        }
+        let pc_type_id = pc_type_id.expect("expected PushConstant struct pointer type");
+        let mut offsets = Vec::new();
+        let mut j = 5;
+        while j < spv.len() {
+            let wc = (spv[j] >> 16) as usize;
+            let op = spv[j] & 0xFFFF;
+            if wc == 0 || j + wc > spv.len() {
+                break;
+            }
+            if op == u32::from(OP_MEMBER_DECORATE)
+                && wc >= 5
+                && spv[j + 1] == pc_type_id
+                && spv[j + 3] == DEC_OFFSET
+            {
+                offsets.push(spv[j + 4]);
+            }
+            j += wc;
+        }
+        offsets
+    }
+
+    #[test]
+    fn multi_range_tables_emit_single_uvec2_with_cumulative_byte_offsets() {
+        let isgn = build_sig(&[
+            ("SV_Position", 0, 1, 3, 0, 0xF),
+            ("TEXCOORD", 0, 0, 3, 1, 0x3),
+        ]);
+        let osgn = build_sig(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+        let samp_tok =
+            |slot: u32| -> [u32; 2] { [2 | (1 << 2) | (0xE4 << 4) | (6 << 12) | (1 << 20), slot] };
+        let res_tok =
+            |slot: u32| -> [u32; 2] { [2 | (1 << 2) | (0xE4 << 4) | (7 << 12) | (1 << 20), slot] };
+        let mut body = Vec::new();
+        body.extend(sm_inst(0x5A, 0, &samp_tok(3)));
+        body.extend(sm_inst(
+            0x58,
+            2 << 11,
+            &[res_tok(0)[0], res_tok(0)[1], 0x5555],
+        ));
+        body.extend(sm_inst(0x62, 2 << 11, &op_mask(1, 0x3, 1)));
+        body.extend(sm_inst(0x65, 0, &op_mask(2, 0xF, 0)));
+        body.extend(sm_inst(
+            0x45,
+            0,
+            &[
+                op_mask(2, 0xF, 0)[0],
+                op_mask(2, 0xF, 0)[1],
+                op_swiz(1, [0, 1, 2, 3], 1)[0],
+                op_swiz(1, [0, 1, 2, 3], 1)[1],
+                res_tok(0)[0],
+                res_tok(0)[1],
+                samp_tok(3)[0],
+                samp_tok(3)[1],
+            ],
+        ));
+        body.extend(sm_inst(0x3E, 0, &[]));
+        let dxbc = build_container(&[
+            (b"ISGN", &isgn),
+            (b"OSGN", &osgn),
+            (b"SHEX", &build_shex(0, 5, 0, &body)),
+        ]);
+
+        // Table 0: [CBV:1, UAV:1, SRV:1] -> 1 uvec2 @ offset 0; SRV t0 is at slot 2 -> byte 64.
+        // Table 1: [Sampler:2, Sampler:2] -> 1 uvec2 @ offset 8; Sampler s3 is at slot 3 -> byte 48.
+        let rs = NyrsRootSignature {
+            parameters: vec![
+                RootParamMeta::Table {
+                    shader_register: 0,
+                    register_space: 0,
+                    ranges: vec![
+                        TableRange::new(DescriptorKind::ConstantBufferView, 1),
+                        TableRange::new(DescriptorKind::UnorderedAccessView, 1),
+                        TableRange::new(DescriptorKind::ShaderResourceView, 1),
+                    ],
+                },
+                RootParamMeta::Table {
+                    shader_register: 0,
+                    register_space: 0,
+                    ranges: vec![
+                        TableRange::new(DescriptorKind::Sampler, 2),
+                        TableRange::new(DescriptorKind::Sampler, 2),
+                    ],
+                },
+                RootParamMeta::Table {
+                    shader_register: 0,
+                    register_space: 2,
+                    ranges: Vec::new(),
+                },
+            ],
+            static_samplers: Vec::new(),
+        };
+        let spv = compile_dxbc_to_spirv_with_root(&dxbc, ShaderStage::Fragment, Some(&rs))
+            .expect("compile multi-range PS");
+        assert_eq!(extract_push_member_offsets(&spv), vec![0, 8]);
+        let has_const_64 = spv.windows(4).any(|w| (w[0] & 0xFFFF) == 43 && w[3] == 64);
+        let has_const_48 = spv.windows(4).any(|w| (w[0] & 0xFFFF) == 43 && w[3] == 48);
+        assert!(has_const_64, "expected 64-byte cumulative offset for t0");
+        assert!(has_const_48, "expected 48-byte cumulative offset for s3");
+    }
 }
