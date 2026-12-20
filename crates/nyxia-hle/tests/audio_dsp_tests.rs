@@ -18,6 +18,8 @@ use nyxia_hle::audio_dsp::{
     XApuConnectOutputParameters, win64_acp_hal_allocate_shape_contexts, win64_acp_hal_create,
     win64_acp_hal_release_shape_contexts, win64_xapu_connect, win64_xapu_dequeue_result,
     win64_xapu_disconnect, win64_xapu_enqueue_command, win64_xapu_get_result_count,
+    win64_xdsp_activate, win64_xdsp_connect_with_max_stream_limit, win64_xdsp_deactivate,
+    win64_xdsp_disconnect, win64_xdsp_submit_command,
 };
 use nyxia_hle::dstorage::E_NOTIMPL;
 use nyxia_hle::gdk::{E_FAIL, E_INVALIDARG, E_POINTER, S_OK};
@@ -575,5 +577,80 @@ fn acp_hal_create_lifecycle_and_validation() {
 
         // Assumed slot-5 teardown transitions refcount 1 -> 0 and frees the object.
         assert_eq!((vtbl.release)(raw), 0);
+    }
+}
+
+#[test]
+fn xdsp_connect_uses_six_arg_win64_abi_without_dereferencing_length() {
+    unsafe {
+        // Passing a non-pointer byte length in arg2 (previously mistaken for pp_dsp)
+        // must never fault; a valid aligned pp_dsp in arg6 is zeroed and E_NOTIMPL returned.
+        let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        assert_eq!(
+            win64_xdsp_connect_with_max_stream_limit(
+                ptr::null_mut(),
+                0x60000,
+                30,
+                128,
+                1,
+                &mut out
+            ),
+            E_NOTIMPL
+        );
+        assert!(out.is_null());
+
+        // Non-null unmapped sentinel in arg1 and byte length in arg2 must not be dereferenced.
+        out = 0xCAFE_BABEusize as *mut c_void;
+        assert_eq!(
+            win64_xdsp_connect_with_max_stream_limit(
+                0x1000usize as *mut c_void,
+                0x60000,
+                30,
+                128,
+                1,
+                &mut out,
+            ),
+            E_NOTIMPL
+        );
+        assert!(out.is_null());
+
+        // Null pp_dsp returns honest E_NOTIMPL cleanly.
+        assert_eq!(
+            win64_xdsp_connect_with_max_stream_limit(
+                ptr::null_mut(),
+                0x60000,
+                30,
+                128,
+                1,
+                ptr::null_mut(),
+            ),
+            E_NOTIMPL
+        );
+
+        // Misaligned non-null pp_dsp is not written and still returns honest E_NOTIMPL cleanly.
+        #[repr(align(8))]
+        struct AlignedBuf([u8; 16]);
+        let mut aligned_buf = AlignedBuf([0xAAu8; 16]);
+        let misaligned = aligned_buf.0.as_mut_ptr().add(1).cast::<*mut c_void>();
+        assert!(!misaligned.is_aligned());
+        assert_eq!(
+            win64_xdsp_connect_with_max_stream_limit(
+                ptr::null_mut(),
+                0x60000,
+                30,
+                128,
+                1,
+                misaligned,
+            ),
+            E_NOTIMPL
+        );
+        assert!(aligned_buf.0.iter().all(|&b| b == 0xAA));
+
+        // Companion entry points never dereference sentinel pointers.
+        let sentinel = 0x1000usize as *mut c_void;
+        assert_eq!(win64_xdsp_disconnect(sentinel), E_NOTIMPL);
+        assert_eq!(win64_xdsp_activate(sentinel), E_NOTIMPL);
+        assert_eq!(win64_xdsp_deactivate(sentinel), E_NOTIMPL);
+        assert_eq!(win64_xdsp_submit_command(sentinel, sentinel, 64), E_NOTIMPL);
     }
 }
