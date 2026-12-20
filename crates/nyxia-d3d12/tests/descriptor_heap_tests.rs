@@ -2559,6 +2559,7 @@ fn view_handlers_validate_heap_type_bounds_and_host_failure() {
         view_dimension: 4,
         flags: 0,
         mip_slice: 0,
+        ..Default::default()
     };
     unsafe {
         ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_start);
@@ -3181,6 +3182,7 @@ fn copy_rtv_dsv_creates_distinct_views_and_cleans_up_failures() {
         view_dimension: 4,
         flags: 0,
         mip_slice: 0,
+        ..Default::default()
     };
     let dsv_src_cpu = heap_cpu_handle(dsv_src);
     let dsv_dst_cpu = heap_cpu_handle(dsv_dst);
@@ -3327,6 +3329,7 @@ fn copy_rtv_dsv_preserves_nonzero_mip_recipe() {
         view_dimension: 4,
         flags: 0,
         mip_slice: 1,
+        ..Default::default()
     };
     let dsv_src_cpu = heap_cpu_handle(dsv_src);
     let dsv_dst_cpu = heap_cpu_handle(dsv_dst);
@@ -3434,6 +3437,7 @@ fn command_list_cpu_consumers_and_descriptor_heap_binding() {
         view_dimension: 4,
         flags: 0,
         mip_slice: 0,
+        ..Default::default()
     };
     unsafe {
         ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_a_cpu);
@@ -3782,6 +3786,7 @@ fn om_set_render_targets_misaligned_array_and_scalar_validation() {
         view_dimension: 4,
         flags: 0,
         mip_slice: 0,
+        ..Default::default()
     };
     unsafe {
         ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv0_cpu);
@@ -5349,6 +5354,7 @@ fn clear_render_target_view_validates_color_and_handle_state() {
         view_dimension: 4,
         flags: 0,
         mip_slice: 0,
+        ..Default::default()
     };
     unsafe {
         ((*dev.vtbl).create_depth_stencil_view)(dev.as_void_ptr(), ds_tex, &dsv_desc, dsv_cpu);
@@ -6289,6 +6295,7 @@ mod windows_placed_tests {
             view_dimension: 4,
             flags: 0,
             mip_slice: 0,
+            ..Default::default()
         };
         unsafe {
             ((*dev.vtbl).create_depth_stencil_view)(
@@ -6750,6 +6757,7 @@ mod windows_placed_tests {
             view_dimension: 4,
             flags: 0,
             mip_slice: 0,
+            ..Default::default()
         };
         unsafe {
             for slot in 0..2 {
@@ -7095,6 +7103,7 @@ mod windows_placed_tests {
             view_dimension: 4,
             flags: 0,
             mip_slice: 0,
+            ..Default::default()
         };
         unsafe {
             ((*dev.vtbl).create_render_target_view)(

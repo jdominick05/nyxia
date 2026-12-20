@@ -1,13 +1,16 @@
 //! `ID3D12Resource` COM object and sound `Map`/`Unmap` shadow-buffer staging.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::align_of;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
-use gantry_host_api::resource::{Format, MemoryClass};
-use gantry_host_api::{BufferId, GpuResult, HostGpu, TextureId};
+use gantry_host_api::command::Extent3;
+use gantry_host_api::resource::{
+    Format, MemoryClass, ResourceState as GpuResourceState, TextureDesc, TextureUsage,
+};
+use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu, TextureId};
 
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, GUID, HRESULT,
@@ -17,8 +20,193 @@ use crate::com::{
 use crate::exports::{GuestMemoryPin, GuestResourceAllocator, VirtualAllocationQueryCallback};
 use crate::types::{
     D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE,
-    D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
 };
+
+/// Coherence dirty state for one subresource of a dual depth+UAV texture pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirtyState {
+    /// Both depth and storage companion backings match (or companion is not yet allocated).
+    Clean,
+    /// Primary depth texture holds newer data than the storage companion.
+    DepthDirty,
+    /// Storage companion texture holds newer data than the primary depth texture.
+    StorageDirty,
+}
+
+/// Per-subresource coherence and tracked host resource state for a dual depth+UAV pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubresourceSync {
+    /// Which backing currently holds the latest contents.
+    pub dirty: DirtyState,
+    /// Last tracked host state for this subresource on the primary depth texture.
+    pub depth_state: GpuResourceState,
+    /// Last tracked host state for this subresource on the storage companion texture.
+    pub storage_state: GpuResourceState,
+}
+
+/// Shared registry mapping primary depth `TextureId`s to their [`DualDepthUavState`].
+pub type DualDepthUavRegistry = RwLock<HashMap<TextureId, Arc<DualDepthUavState>>>;
+
+/// Shared state linking a primary depth texture with its lazy, format-locked storage companion
+/// for Xbox-origin slot-133 depth+UAV placed resources.
+pub struct DualDepthUavState {
+    /// Primary depth texture ID (created without `unordered_access`).
+    pub depth_id: TextureId,
+    /// Primary depth format (`Format::D16Unorm` or `Format::D32Float`).
+    pub depth_format: Format,
+    /// Texture dimension (`D3D12_RESOURCE_DIMENSION_TEXTURE1D` or `TEXTURE2D`).
+    pub dimension: u32,
+    /// Texture width in texels.
+    pub width: u32,
+    /// Texture height in texels (`1` for 1D).
+    pub height: u32,
+    /// Array layer count (`>= 1`).
+    pub depth_or_array: u32,
+    /// Mip level count (`>= 1`).
+    pub mip_levels: u32,
+    /// Lazily created, format-locked storage companion texture `(id, format)`.
+    pub storage: Mutex<Option<(TextureId, Format)>>,
+    /// Whether at least one depth-format SRV has been written against `depth_id`.
+    pub has_depth_srv: AtomicBool,
+    /// Whether at least one color-format SRV has been written against `storage_id`.
+    pub has_storage_srv: AtomicBool,
+    /// Per-subresource coherence state indexed by `mip + layer * mip_levels`.
+    pub coherence: Mutex<Vec<SubresourceSync>>,
+}
+
+impl DualDepthUavState {
+    /// Construct initial dual depth+UAV state for a freshly created depth texture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        depth_id: TextureId,
+        depth_format: Format,
+        dimension: u32,
+        width: u32,
+        height: u32,
+        depth_or_array: u32,
+        mip_levels: u32,
+        initial_state: GpuResourceState,
+    ) -> Self {
+        let layers = depth_or_array.max(1);
+        let mips = mip_levels.max(1);
+        let count = (layers as usize).saturating_mul(mips as usize);
+        let coherence = vec![
+            SubresourceSync {
+                dirty: DirtyState::Clean,
+                depth_state: initial_state,
+                storage_state: GpuResourceState::Common,
+            };
+            count
+        ];
+        Self {
+            depth_id,
+            depth_format,
+            dimension,
+            width: width.max(1),
+            height: if dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+                1
+            } else {
+                height.max(1)
+            },
+            depth_or_array: layers,
+            mip_levels: mips,
+            storage: Mutex::new(None),
+            has_depth_srv: AtomicBool::new(false),
+            has_storage_srv: AtomicBool::new(false),
+            coherence: Mutex::new(coherence),
+        }
+    }
+
+    /// Return `true` when `requested` is a valid bit-compatible color companion format for
+    /// `depth_format`.
+    pub const fn compatible_storage_format(depth_format: Format, requested: Format) -> bool {
+        match depth_format {
+            Format::D16Unorm => matches!(
+                requested,
+                Format::R16Unorm | Format::R16Uint | Format::R16Float
+            ),
+            Format::D32Float => matches!(
+                requested,
+                Format::R32Float | Format::R32Uint | Format::R32Sint
+            ),
+            _ => false,
+        }
+    }
+
+    /// Return the currently locked storage companion `(TextureId, Format)`, if allocated.
+    pub fn storage_id(&self) -> Option<(TextureId, Format)> {
+        *self.storage.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Return the flat coherence table index for `(mip, layer)`.
+    pub fn subresource_index(&self, mip: u32, layer: u32) -> Option<usize> {
+        if mip >= self.mip_levels || layer >= self.depth_or_array {
+            return None;
+        }
+        Some((mip + layer * self.mip_levels) as usize)
+    }
+
+    /// Return the texel extent for one mip level.
+    pub fn mip_extent(&self, mip: u32) -> Extent3 {
+        Extent3::new(
+            (self.width >> mip).max(1),
+            if self.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+                1
+            } else {
+                (self.height >> mip).max(1)
+            },
+            1,
+        )
+    }
+
+    /// Lazily create and lock the storage companion texture on first UAV or color-SRV view.
+    ///
+    /// Returns an explicit error string if `requested_fmt` is incompatible with `depth_format`,
+    /// conflicts with the already-locked companion format, or fails host creation.
+    pub fn ensure_storage(
+        &self,
+        host: &dyn HostGpu,
+        requested_fmt: Format,
+    ) -> Result<(TextureId, Format), &'static str> {
+        if !Self::compatible_storage_format(self.depth_format, requested_fmt) {
+            return Err("incompatible_storage_format");
+        }
+        let mut guard = self.storage.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((id, locked_fmt)) = *guard {
+            if locked_fmt == requested_fmt {
+                return Ok((id, locked_fmt));
+            }
+            return Err("storage_format_conflict");
+        }
+        let usage = TextureUsage {
+            sampled: true,
+            render_target: false,
+            depth_stencil: false,
+            unordered_access: true,
+            copy_source: true,
+            copy_dest: true,
+        };
+        let tex_desc = if self.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+            TextureDesc::texture_1d(self.width, requested_fmt, usage)
+        } else {
+            TextureDesc::texture_2d(self.width, self.height, requested_fmt, usage)
+        }
+        .with_layers(self.depth_or_array)
+        .with_mips(self.mip_levels)
+        .in_memory(MemoryClass::Device)
+        .starting_in(GpuResourceState::Common);
+        let id = host.create_texture(&tex_desc).map_err(|err| match err {
+            GpuError::InvalidArgument(_) => "host_invalid_arg",
+            GpuError::Unsupported(_) => "host_unsupported",
+            GpuError::OutOfMemory => "host_oom",
+            GpuError::DeviceLost => "host_device_lost",
+            _ => "host_create_storage_failed",
+        })?;
+        *guard = Some((id, requested_fmt));
+        Ok((id, requested_fmt))
+    }
+}
 
 /// Underlying Gantry resource handle.
 #[derive(Clone, Copy, Debug)]
@@ -181,6 +369,8 @@ pub struct ResourceInner {
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     /// Optional guest-VA sync source for unaligned console placed upload buffers.
     guest_va_sync: Option<GuestVaSync>,
+    /// Optional dual depth+UAV companion state for Xbox-origin slot-133 depth+UAV resources.
+    pub dual_depth_uav: Option<Arc<DualDepthUavState>>,
     /// Optional cleanup hook invoked before the host resource handle is destroyed on drop.
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
@@ -381,6 +571,16 @@ impl Drop for ResourceInner {
             ResourceHandle::Texture { id, .. } => {
                 if let Some(on_drop) = self.on_drop.take() {
                     on_drop();
+                }
+                if let Some(dual) = self.dual_depth_uav.take() {
+                    if let Some((storage_id, _)) = dual
+                        .storage
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                    {
+                        self.host.destroy_texture(storage_id);
+                    }
                 }
                 self.host.destroy_texture(id);
                 if let Some(allocation) = self.guest_allocation.take() {
@@ -598,6 +798,7 @@ pub fn new_resource(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -628,6 +829,40 @@ pub(crate) fn new_resource_with_drop_hook(
         None,
         None,
         None,
+        None,
+        Some(on_drop),
+    )
+}
+
+/// Create an `ID3D12Resource` COM object backed by a dual depth+UAV companion texture pair.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_resource_with_dual_depth_uav(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    dual_depth_uav: Arc<DualDepthUavState>,
+    on_drop: Box<dyn FnOnce() + Send + Sync>,
+) -> ComPtr<ID3D12Resource> {
+    new_resource_inner(
+        host,
+        handle,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        false,
+        None,
+        None,
+        None,
+        None,
+        Some(dual_depth_uav),
         Some(on_drop),
     )
 }
@@ -656,6 +891,7 @@ pub fn new_reserved_resource(
         gpu_address,
         upload_tracker,
         true,
+        None,
         None,
         None,
         None,
@@ -693,6 +929,7 @@ pub(crate) fn new_resource_with_guest_allocation(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -724,6 +961,7 @@ pub(crate) fn new_resource_with_external_host_import(
         None,
         Some(host_import_addr),
         Some(host_import_pin),
+        None,
         None,
         None,
     )
@@ -758,6 +996,7 @@ pub(crate) fn new_resource_with_guest_va_sync(
         None,
         Some(guest_va_sync),
         None,
+        None,
     )
 }
 
@@ -776,6 +1015,7 @@ fn new_resource_inner(
     external_host_import_addr: Option<usize>,
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     guest_va_sync: Option<GuestVaSync>,
+    dual_depth_uav: Option<Arc<DualDepthUavState>>,
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 ) -> ComPtr<ID3D12Resource> {
     let inner = Arc::new(ResourceInner {
@@ -793,6 +1033,7 @@ fn new_resource_inner(
         external_host_import_addr,
         external_host_import_pin,
         guest_va_sync,
+        dual_depth_uav,
         on_drop,
     });
     upload_tracker.register(&inner);
