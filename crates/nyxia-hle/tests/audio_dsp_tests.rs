@@ -10,9 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nyxia_hle::audio_dsp::{
-    ACP_E_ALREADY_ALLOCATED, ACP_E_ALREADY_CONNECTED, AcpHalObject, AcpHalShapeContexts,
-    IAcpHalVtbl, MAX_ACP_HAL_QUEUE_LENGTH, MAX_SHAPE_CONTEXT_COUNT, MAX_XAPU_BASE_DATA_BYTES,
-    SHAPE_CONTEXT_ALIGN_BYTES, SHAPE_CONTEXT_STRIDE_BYTES, SHAPE_CONTEXT_TYPE_COUNT,
+    ACP_E_ALREADY_ALLOCATED, ACP_HAL_MESSAGE_BYTES, AcpHalObject, AcpHalShapeContexts,
+    AcpHalSubmittedCommand, IAcpHalVtbl, MAX_ACP_HAL_QUEUE_LENGTH, MAX_ACP_HAL_RECENT_COMMANDS,
+    MAX_SHAPE_CONTEXT_COUNT, MAX_XAPU_BASE_DATA_BYTES, SHAPE_CONTEXT_ALIGN_BYTES,
+    SHAPE_CONTEXT_STRIDE_BYTES, SHAPE_CONTEXT_TYPE_COUNT,
     XAPU_CONNECT_OPTION_ENABLE_RESULT_READY_EVENT, XApuConnectInputParameters,
     XApuConnectOutputParameters, win64_acp_hal_allocate_shape_contexts, win64_acp_hal_create,
     win64_acp_hal_release_shape_contexts, win64_xapu_connect, win64_xapu_dequeue_result,
@@ -444,7 +445,7 @@ fn acp_hal_create_lifecycle_and_validation() {
             (vtbl.submit_command)(ptr::null_mut(), 1, 0x0123_4567_89AB_CDEF, 0, ptr::null(), 0),
             E_INVALIDARG
         );
-        let mut msg_buf = [0xAAu8; 32];
+        let mut msg_buf = [0xAAu8; ACP_HAL_MESSAGE_BYTES];
         assert!(!(vtbl.pop_message)(
             ptr::null_mut(),
             msg_buf.as_mut_ptr().cast()
@@ -453,8 +454,10 @@ fn acp_hal_create_lifecycle_and_validation() {
         assert_eq!((vtbl.release)(ptr::null_mut()), 0);
 
         // Disconnect and SubmitCommand while disconnected fail cleanly.
+        assert!(!(*obj).is_connected());
         assert_eq!((vtbl.disconnect)(raw), E_FAIL);
         assert_eq!((vtbl.submit_command)(raw, 1, 1, 0, ptr::null(), 0), E_FAIL);
+        assert_eq!((*obj).submitted_commands(), 0);
 
         // Invalid queue lengths rejected without transitioning to connected.
         assert_eq!((vtbl.connect)(raw, 0, 16), E_INVALIDARG);
@@ -466,18 +469,26 @@ fn acp_hal_create_lifecycle_and_validation() {
             (vtbl.connect)(raw, 16, MAX_ACP_HAL_QUEUE_LENGTH + 1),
             E_INVALIDARG
         );
+        assert!(!(*obj).is_connected());
 
         // Connect with zero message queue length is valid per public docs.
         assert_eq!((vtbl.connect)(raw, 64, 0), S_OK);
-        // Double-connect returns ACP_E_ALREADY_CONNECTED.
-        assert_eq!((vtbl.connect)(raw, 64, 32), ACP_E_ALREADY_CONNECTED);
+        assert!((*obj).is_connected());
+        assert_eq!((*obj).command_queue_capacity(), 64);
+        assert_eq!((*obj).message_queue_capacity(), 0);
+        // Double-connect returns E_FAIL (matching Disconnect's no-guess policy).
+        assert_eq!((vtbl.connect)(raw, 64, 32), E_FAIL);
+        assert_eq!((*obj).command_queue_capacity(), 64);
+        assert_eq!((*obj).message_queue_capacity(), 0);
         assert_eq!((vtbl.disconnect)(raw), S_OK);
+        assert!(!(*obj).is_connected());
 
-        // Reconnect with non-zero message queue length.
-        assert_eq!((vtbl.connect)(raw, 64, 32), S_OK);
+        // Reconnect with small capacity to verify bounded ring eviction and silent-sink retirement.
+        assert_eq!((vtbl.connect)(raw, 4, 32), S_OK);
+        assert_eq!((*obj).command_queue_capacity(), 4);
+        assert_eq!((*obj).message_queue_capacity(), 32);
 
-        // SubmitCommand preserves 64-bit command_id and returns honest E_NOTIMPL
-        // until command execution and notification signaling are modeled.
+        // SubmitCommand preserves 64-bit command_id, records has_data, and returns S_OK.
         let payload = [0x11u8, 0x22, 0x33, 0x44];
         assert_eq!(
             (vtbl.submit_command)(
@@ -488,12 +499,42 @@ fn acp_hal_create_lifecycle_and_validation() {
                 payload.as_ptr().cast(),
                 0x4000_0100,
             ),
-            E_NOTIMPL
+            S_OK
         );
+        assert_eq!((vtbl.submit_command)(raw, 2, 11, 1, ptr::null(), 0), S_OK);
+        assert_eq!((*obj).submitted_commands(), 2);
         assert_eq!(
-            (vtbl.submit_command)(raw, 2, 11, 1, ptr::null(), 0),
-            E_NOTIMPL
+            (*obj).recent_commands(),
+            vec![
+                AcpHalSubmittedCommand {
+                    command_type: 1,
+                    command_id: 0xDEAD_BEEF_CAFE_BABEu64,
+                    audio_frame: 42,
+                    has_data: true,
+                    notification_apu_addr: 0x4000_0100,
+                },
+                AcpHalSubmittedCommand {
+                    command_type: 2,
+                    command_id: 11,
+                    audio_frame: 1,
+                    has_data: false,
+                    notification_apu_addr: 0,
+                },
+            ]
         );
+
+        // Submitting beyond queue capacity succeeds in silent-sink mode and bounds the ring buffer.
+        for i in 0..10u64 {
+            assert_eq!(
+                (vtbl.submit_command)(raw, 3, 100 + i, 200 + i as u32, ptr::null(), 0),
+                S_OK
+            );
+        }
+        assert_eq!((*obj).submitted_commands(), 12);
+        let recent = (*obj).recent_commands();
+        assert_eq!(recent.len(), 4);
+        assert_eq!(recent[0].command_id, 106);
+        assert_eq!(recent[3].command_id, 109);
 
         // GetNumMessages takes no out-pointer and returns 0 directly.
         assert_eq!((vtbl.get_num_messages)(raw), 0);
@@ -503,10 +544,34 @@ fn acp_hal_create_lifecycle_and_validation() {
         assert!(!(vtbl.pop_message)(raw, msg_buf.as_mut_ptr().cast()));
         assert!(msg_buf.iter().all(|&b| b == 0xAA));
 
-        // Disconnect -> submit/disconnect rejected cleanly.
+        // Disconnect resets state and rejects subsequent submit/disconnect calls.
         assert_eq!((vtbl.disconnect)(raw), S_OK);
+        assert!(!(*obj).is_connected());
+        assert_eq!((*obj).command_queue_capacity(), 0);
+        assert_eq!((*obj).message_queue_capacity(), 0);
+        assert_eq!((*obj).submitted_commands(), 0);
+        assert!((*obj).recent_commands().is_empty());
         assert_eq!((vtbl.submit_command)(raw, 1, 12, 0, ptr::null(), 0), E_FAIL);
         assert_eq!((vtbl.disconnect)(raw), E_FAIL);
+
+        // Large capacity ring buffer is capped at MAX_ACP_HAL_RECENT_COMMANDS.
+        assert_eq!((vtbl.connect)(raw, MAX_ACP_HAL_QUEUE_LENGTH, 0), S_OK);
+        let total = (MAX_ACP_HAL_RECENT_COMMANDS as u64) + 50;
+        for i in 0..total {
+            assert_eq!(
+                (vtbl.submit_command)(raw, 7, i, i as u32, ptr::null(), 0),
+                S_OK
+            );
+        }
+        assert_eq!((*obj).submitted_commands(), total);
+        let capped = (*obj).recent_commands();
+        assert_eq!(capped.len(), MAX_ACP_HAL_RECENT_COMMANDS);
+        assert_eq!(capped[0].command_id, 50);
+        assert_eq!(
+            capped[MAX_ACP_HAL_RECENT_COMMANDS - 1].command_id,
+            total - 1
+        );
+        assert_eq!((vtbl.disconnect)(raw), S_OK);
 
         // Assumed slot-5 teardown transitions refcount 1 -> 0 and frees the object.
         assert_eq!((vtbl.release)(raw), 0);

@@ -11,14 +11,23 @@
 //! `GetNumMessages`), with an assumed clean-room teardown slot at slot 5.
 //! `xapu` provides a clean-room opaque session lifecycle (`XApuConnect`,
 //! `XApuDisconnect`, `XApuEnqueueCommand`, `XApuGetResultCount`,
-//! `XApuDequeueResult`). Unmodeled hardware execution (`IAcpHal::SubmitCommand`,
-//! `XApuEnqueueCommand`, `chad`) returns honest `E_NOTIMPL` (`0x8000_4001`).
+//! `XApuDequeueResult`).
+//!
+//! `IAcpHal` models the Audio Coprocessor as a **headless silent DSP sink**:
+//! `SubmitCommand` validates `this`, connection state, and non-zero command
+//! queue capacity, records command metadata into a bounded software ring log
+//! capped at `command_queue_capacity.min(256)`, retires each command
+//! immediately so long-running titles never stall waiting for hardware DMA,
+//! and returns `S_OK`. `GetNumMessages` and `PopMessage` expose a bounded
+//! software message queue that remains empty in silent-sink mode (leaving
+//! caller output buffers untouched). Unmodeled hardware execution
+//! (`XApuEnqueueCommand`, `chad`) returns honest `E_NOTIMPL` (`0x8000_4001`).
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::dstorage::E_NOTIMPL;
@@ -33,10 +42,6 @@ const APU_BASE_ADDR: u32 = 0x4000_0000;
 /// Returned by `AcpHalAllocateShapeContexts` when any slot already references a
 /// live allocation in the registry (`ACP_E_ALREADY_ALLOCATED`).
 pub const ACP_E_ALREADY_ALLOCATED: i32 = 0x8AC8_0007u32 as i32;
-/// Returned by `IAcpHal::Connect` when called on an already-connected instance
-/// (`ACP_E_ALREADY_CONNECTED`; numeric value is clean-room assumed within the
-/// `0x8AC8_0000` ACP facility).
-pub const ACP_E_ALREADY_CONNECTED: i32 = 0x8AC8_0008u32 as i32;
 
 /// Number of ACP shape context slots in [`AcpHalShapeContexts`].
 pub const SHAPE_CONTEXT_TYPE_COUNT: usize = 6;
@@ -44,10 +49,15 @@ pub const SHAPE_CONTEXT_TYPE_COUNT: usize = 6;
 pub const MAX_SHAPE_CONTEXT_COUNT: u32 = 65_536;
 /// Conservative clean-room upper bound for `IAcpHal::Connect` queue lengths.
 pub const MAX_ACP_HAL_QUEUE_LENGTH: u32 = 65_536;
-/// Cap on per-instance `IAcpHal::SubmitCommand` trace entries before sampling.
-const ACP_HAL_SUBMIT_TRACE_HEAD: u64 = 4;
-/// Sample interval for `IAcpHal::SubmitCommand` trace entries after the head.
-const ACP_HAL_SUBMIT_TRACE_STRIDE: u64 = 1024;
+/// Maximum number of recent commands retained in the per-instance
+/// `IAcpHal::SubmitCommand` software ring buffer.
+pub const MAX_ACP_HAL_RECENT_COMMANDS: usize = 256;
+/// Byte size of one queued message slot in the clean-room `IAcpHal` message queue.
+pub const ACP_HAL_MESSAGE_BYTES: usize = 64;
+/// Maximum number of `IAcpHal::SubmitCommand` calls traced per process.
+const ACP_HAL_SUBMIT_TRACE_LIMIT: u32 = 64;
+
+static ACP_HAL_SUBMIT_TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Conservative clean-room byte stride allocated per ACP shape context entry.
 /// Per-shape context sizes vary across DMA/SRC/EQComp/FiltVol/XMA/PCM shapes,
 /// so this fixed stride is chosen to safely cover common public context sizes
@@ -342,6 +352,10 @@ pub struct IAcpHalVtbl {
     /// Slot 1 (`+0x08`): `Disconnect() -> HRESULT`.
     pub disconnect: unsafe extern "win64" fn(this: *mut c_void) -> i32,
     /// Slot 2 (`+0x10`): `SubmitCommand(commandType, commandId, audioFrame, pCommandData, notification) -> HRESULT`.
+    ///
+    /// In headless silent-DSP sink mode, validates connection state and queue
+    /// capacity, records metadata in the bounded software ring log, retires the
+    /// command immediately, and returns `S_OK`.
     pub submit_command: unsafe extern "win64" fn(
         this: *mut c_void,
         command_type: u32,
@@ -351,6 +365,10 @@ pub struct IAcpHalVtbl {
         notification: u32,
     ) -> i32,
     /// Slot 3 (`+0x18`): `PopMessage(pMessage) -> bool`.
+    ///
+    /// Pops one queued message if present and returns `true`; in silent-sink
+    /// mode the queue is empty, leaving `*message` untouched and returning
+    /// `false`.
     pub pop_message: unsafe extern "win64" fn(this: *mut c_void, message: *mut c_void) -> bool,
     /// Slot 4 (`+0x20`): `GetNumMessages() -> UINT32`.
     pub get_num_messages: unsafe extern "win64" fn(this: *mut c_void) -> u32,
@@ -358,16 +376,126 @@ pub struct IAcpHalVtbl {
     pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
 }
 
+/// Recorded metadata for a command accepted by `IAcpHal::SubmitCommand` in
+/// headless silent-DSP sink mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcpHalSubmittedCommand {
+    /// Guest `ACP_COMMAND_TYPE` discriminant.
+    pub command_type: u32,
+    /// Guest 64-bit command identifier.
+    pub command_id: u64,
+    /// Target audio frame index.
+    pub audio_frame: u32,
+    /// Whether `command_data` was non-null at submission time.
+    pub has_data: bool,
+    /// Guest notification `APU_ADDRESS` (`0` when unrequested).
+    pub notification_apu_addr: u32,
+}
+
+struct AcpHalState {
+    connected: bool,
+    command_queue_capacity: u32,
+    message_queue_capacity: u32,
+    submitted_commands: u64,
+    recent_commands: VecDeque<AcpHalSubmittedCommand>,
+    messages: VecDeque<[u8; ACP_HAL_MESSAGE_BYTES]>,
+}
+
+impl AcpHalState {
+    fn new() -> Self {
+        Self {
+            connected: false,
+            command_queue_capacity: 0,
+            message_queue_capacity: 0,
+            submitted_commands: 0,
+            recent_commands: VecDeque::new(),
+            messages: VecDeque::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.connected = false;
+        self.command_queue_capacity = 0;
+        self.message_queue_capacity = 0;
+        self.submitted_commands = 0;
+        self.recent_commands.clear();
+        self.messages.clear();
+    }
+}
+
 /// Clean-room `IAcpHal` instance returned by [`win64_acp_hal_create`].
+///
+/// Models the Audio Coprocessor as a headless silent DSP sink with a bounded
+/// command ring log and bounded message queue guarded by an internal `Mutex`.
 #[repr(C)]
 pub struct AcpHalObject {
     /// Pointer to the TLS-bridge-wrapped [`IAcpHalVtbl`] (`+0x00`).
     pub lp_vtbl: *const IAcpHalVtbl,
     refcount: AtomicU32,
-    connected: AtomicBool,
-    command_queue_length: AtomicU32,
-    message_queue_length: AtomicU32,
-    submitted_commands: AtomicU64,
+    state: Mutex<AcpHalState>,
+}
+
+impl AcpHalObject {
+    /// Returns whether the instance is currently connected.
+    pub fn is_connected(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connected
+    }
+
+    /// Returns the configured command queue capacity (`0` when disconnected).
+    pub fn command_queue_capacity(&self) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .command_queue_capacity
+    }
+
+    /// Returns the configured message queue capacity (`0` when disconnected).
+    pub fn message_queue_capacity(&self) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .message_queue_capacity
+    }
+
+    /// Returns the monotonic count of commands accepted since the last `Connect`.
+    pub fn submitted_commands(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .submitted_commands
+    }
+
+    /// Returns a snapshot of retained recent commands in oldest-to-newest order.
+    pub fn recent_commands(&self) -> Vec<AcpHalSubmittedCommand> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recent_commands
+            .iter()
+            .copied()
+            .collect()
+    }
+}
+
+fn should_trace_acp_hal_submit() -> bool {
+    let mut cur = ACP_HAL_SUBMIT_TRACE_COUNT.load(Ordering::Relaxed);
+    loop {
+        if cur >= ACP_HAL_SUBMIT_TRACE_LIMIT {
+            return false;
+        }
+        match ACP_HAL_SUBMIT_TRACE_COUNT.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
 }
 
 static ACP_HAL_VTBL: LazyLock<IAcpHalVtbl> = LazyLock::new(|| {
@@ -405,20 +533,30 @@ unsafe extern "win64" fn acp_hal_connect(
     }
     // SAFETY: Non-null `this` points to a live `AcpHalObject` created by `win64_acp_hal_create`.
     let obj = unsafe { &*this.cast::<AcpHalObject>() };
-    if obj
-        .connected
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    // Public `IAcpHal::Connect` fails with `ACP_E_ALREADY_CONNECTED` on double-connect;
+    // return honest `E_FAIL` here (matching `Disconnect`) rather than guessing an
+    // unverified numeric HRESULT constant.
+    let already_connected = {
+        let mut state = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.connected {
+            true
+        } else {
+            let recent_cap = (command_queue_length as usize).min(MAX_ACP_HAL_RECENT_COMMANDS);
+            state.connected = true;
+            state.command_queue_capacity = command_queue_length;
+            state.message_queue_capacity = message_queue_length;
+            state.submitted_commands = 0;
+            state.recent_commands = VecDeque::with_capacity(recent_cap);
+            state.messages.clear();
+            false
+        }
+    };
+    if already_connected {
         crate::trace::record_hle_call(format!(
-            "IAcpHal::Connect(cmdLen={command_queue_length}, msgLen={message_queue_length}) -> {ACP_E_ALREADY_CONNECTED:#x}"
+            "IAcpHal::Connect(cmdLen={command_queue_length}, msgLen={message_queue_length}) -> {E_FAIL:#x}"
         ));
-        return ACP_E_ALREADY_CONNECTED;
+        return E_FAIL;
     }
-    obj.command_queue_length
-        .store(command_queue_length, Ordering::Release);
-    obj.message_queue_length
-        .store(message_queue_length, Ordering::Release);
     crate::trace::record_hle_call(format!(
         "IAcpHal::Connect(cmdLen={command_queue_length}, msgLen={message_queue_length}) -> {S_OK:#x}"
     ));
@@ -434,20 +572,31 @@ unsafe extern "win64" fn acp_hal_disconnect(this: *mut c_void) -> i32 {
     // Public `IAcpHal::Disconnect` fails with `ACP_E_NOT_CONNECTED` when not
     // connected; return honest `E_FAIL` here rather than guessing an unverified
     // numeric HRESULT constant.
-    if obj
-        .connected
-        .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let was_connected = {
+        let mut state = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.connected {
+            state.reset();
+            true
+        } else {
+            false
+        }
+    };
+    if !was_connected {
         crate::trace::record_hle_call(format!("IAcpHal::Disconnect() -> {E_FAIL:#x}"));
         return E_FAIL;
     }
-    obj.command_queue_length.store(0, Ordering::Release);
-    obj.message_queue_length.store(0, Ordering::Release);
     crate::trace::record_hle_call(format!("IAcpHal::Disconnect() -> {S_OK:#x}"));
     S_OK
 }
 
+/// Headless silent-DSP sink implementation of `IAcpHal::SubmitCommand`.
+///
+/// Validates `this`, connection state, and non-zero command queue capacity,
+/// records the command into the bounded ring log (capped at
+/// `command_queue_capacity.min(MAX_ACP_HAL_RECENT_COMMANDS)`), retires it
+/// immediately in silent-sink mode so titles never stall waiting for hardware
+/// DMA, and returns `S_OK`. Trace logging is capped to the first
+/// [`ACP_HAL_SUBMIT_TRACE_LIMIT`] calls per process.
 unsafe extern "win64" fn acp_hal_submit_command(
     this: *mut c_void,
     command_type: u32,
@@ -461,38 +610,68 @@ unsafe extern "win64" fn acp_hal_submit_command(
     }
     // SAFETY: Non-null `this` points to a live `AcpHalObject` created by `win64_acp_hal_create`.
     let obj = unsafe { &*this.cast::<AcpHalObject>() };
-    if !obj.connected.load(Ordering::Acquire) {
-        return E_FAIL;
-    }
-    let seq = obj.submitted_commands.fetch_add(1, Ordering::Relaxed) + 1;
-    if seq <= ACP_HAL_SUBMIT_TRACE_HEAD || seq.is_multiple_of(ACP_HAL_SUBMIT_TRACE_STRIDE) {
+    let has_data = !command_data.is_null();
+    let seq = {
+        let mut state = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.connected || state.command_queue_capacity == 0 {
+            return E_FAIL;
+        }
+        let cap = (state.command_queue_capacity as usize).min(MAX_ACP_HAL_RECENT_COMMANDS);
+        while state.recent_commands.len() >= cap {
+            state.recent_commands.pop_front();
+        }
+        state.recent_commands.push_back(AcpHalSubmittedCommand {
+            command_type,
+            command_id,
+            audio_frame,
+            has_data,
+            notification_apu_addr: notification,
+        });
+        state.submitted_commands = state.submitted_commands.saturating_add(1);
+        state.submitted_commands
+    };
+    if should_trace_acp_hal_submit() {
         crate::trace::record_hle_call(format!(
-            "IAcpHal::SubmitCommand(seq={seq}, type={command_type}, id={command_id:#x}, frame={audio_frame}, data={:#x}, notify={notification:#x}) -> {E_NOTIMPL:#x}",
-            command_data as usize
+            "IAcpHal::SubmitCommand(seq={seq}, type={command_type}, id={command_id:#x}, frame={audio_frame}, has_data={has_data}, notify={notification:#x}) -> {S_OK:#x} (silent-sink)"
         ));
     }
-    // Command execution and `notification` APU_ADDRESS completion signaling
-    // are not modeled yet; return honest `E_NOTIMPL` (matching `XApuEnqueueCommand`).
-    E_NOTIMPL
+    S_OK
 }
 
 unsafe extern "win64" fn acp_hal_pop_message(this: *mut c_void, message: *mut c_void) -> bool {
     if this.is_null() || message.is_null() {
         return false;
     }
-    // Public `IAcpHal::PopMessage` returns `bool`: `true` only when a message
-    // was written into `*message`. The clean-room headless queue is empty, so
-    // leave `*message` untouched and return `false`.
-    false
+    // SAFETY: Non-null `this` points to a live `AcpHalObject` created by `win64_acp_hal_create`.
+    let obj = unsafe { &*this.cast::<AcpHalObject>() };
+    let next = {
+        let mut state = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.messages.pop_front()
+    };
+    // Public `IAcpHal::PopMessage` returns `true` only when a message was
+    // written into `*message`. In headless silent-sink mode no messages are
+    // produced, so `*message` is left untouched and `false` is returned.
+    let Some(msg) = next else {
+        return false;
+    };
+    // SAFETY: Caller must provide a valid writable buffer of at least
+    // `ACP_HAL_MESSAGE_BYTES` bytes when messages are queued.
+    unsafe {
+        ptr::copy_nonoverlapping(msg.as_ptr(), message.cast::<u8>(), msg.len());
+    }
+    true
 }
 
 unsafe extern "win64" fn acp_hal_get_num_messages(this: *mut c_void) -> u32 {
     if this.is_null() {
         return 0;
     }
+    // SAFETY: Non-null `this` points to a live `AcpHalObject` created by `win64_acp_hal_create`.
+    let obj = unsafe { &*this.cast::<AcpHalObject>() };
     // Public `IAcpHal::GetNumMessages()` takes no out-pointer and returns the
-    // pending message count directly (`0` in clean-room headless mode).
-    0
+    // pending message count directly (`0` in headless silent-sink mode).
+    let state = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.messages.len() as u32
 }
 
 unsafe extern "win64" fn acp_hal_release(this: *mut c_void) -> u32 {
@@ -553,10 +732,7 @@ pub unsafe extern "win64" fn win64_acp_hal_create(pp_acp_hal: *mut *mut c_void) 
     let obj = Box::new(AcpHalObject {
         lp_vtbl: &*ACP_HAL_VTBL,
         refcount: AtomicU32::new(1),
-        connected: AtomicBool::new(false),
-        command_queue_length: AtomicU32::new(0),
-        message_queue_length: AtomicU32::new(0),
-        submitted_commands: AtomicU64::new(0),
+        state: Mutex::new(AcpHalState::new()),
     });
     let raw = Box::into_raw(obj).cast::<c_void>();
     // SAFETY: Non-null output pointer checked above.
