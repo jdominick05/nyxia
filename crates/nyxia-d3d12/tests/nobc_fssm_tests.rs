@@ -16,9 +16,9 @@ use nyxia_d3d12::nobc_fssm::{
     MAX_FSSM_SPV_ERR_DIAG_LINES, MAX_FSSM_UNCOMPRESSED_BYTES, MAX_FSSM_VGPR_DIAG_LINES, NOBC_MAGIC,
     S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION,
     collect_uncovered_sgpr_insts_from_isa, compile_nobc_fssm_to_spirv,
-    format_fssm_compute_hdr_diag, format_fssm_hdr_diag, format_fssm_sgpr_diag,
-    format_fssm_spv_err_diag, format_fssm_vgpr_diag, has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm,
-    unpack_nobc_fssm_with_limit,
+    format_fssm_compute_hdr_diag, format_fssm_compute_spv_err_diag, format_fssm_hdr_diag,
+    format_fssm_sgpr_diag, format_fssm_spv_err_diag, format_fssm_vgpr_diag, has_xbch_tail,
+    is_nobc_dxil, unpack_nobc_fssm, unpack_nobc_fssm_with_limit,
 };
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::shader::{SPIRV_MAGIC, ShaderBridgeError, ShaderCache};
@@ -6837,18 +6837,19 @@ fn compute_rejects_invalid_dimensions_unmapped_vgpr_overlap_and_group_info() {
         ))
     ));
 
-    // 3. Unmapped VGPR v1 when tidig_comp_cnt == 0 rejected.
+    // 3. Unmapped VGPR v1 when tidig_comp_cnt == 0 is NOT bound to
+    // ThreadIdInGroup(1); direct read without prior definition fails closed in gfx10-spv.
     let unmapped_v1 = [vop2(0x25, 3, 1, 0x100), S_ENDPGM];
     let fssm_v1 = build_compute_fssm_image(0x008A, 64, &unmapped_v1, &[]);
     let dxil_v1 = wrap_fssm_in_nobc_dxil(5, &fssm_v1);
     let dxbc_v1 = build_dxbc_container(&[(b"DXIL", &dxil_v1)]);
     let c_v1 = parse_dxbc_container(&dxbc_v1).unwrap();
-    assert!(matches!(
-        compile_nobc_fssm_to_spirv(&c_v1, &dxil_v1, ShaderStage::Compute, None),
-        Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM compute VGPR input mapping unavailable"
-        ))
-    ));
+    let v1_err = compile_nobc_fssm_to_spirv(&c_v1, &dxil_v1, ShaderStage::Compute, None)
+        .expect_err("direct unmapped v1 read with tidig_comp_cnt == 0 must fail closed");
+    assert!(
+        matches!(v1_err, ShaderBridgeError::Gfx10Spv(_)),
+        "expected gfx10-spv error for direct unmapped v1 read, got: {v1_err:?}"
+    );
 
     // 4. TG_SIZE_EN / GroupInfo read fails closed.
     let tg_size_rsrc2 = (1u32 << 10) | (5u32 << 1); // user_sgpr=5, tg_size_en=1 (s5)
@@ -6959,4 +6960,211 @@ fn compute_rejects_invalid_dimensions_unmapped_vgpr_overlap_and_group_info() {
             "NOBC FSSM stage requires unavailable metadata"
         ))
     ));
+}
+
+// --- Issue #380: Compute scratch VGPRs, saveexec_b64 masks, Wave64 probe diagnostics ---
+
+const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+    0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0
+}
+
+#[test]
+fn compute_branch_phi_scratch_vgpr_compiles_and_validates() {
+    // Conditional branch where scratch VGPR v8 is written only in the taken
+    // block and read after the merge (creating a phi with uninitialized entry v8).
+    // tidig_comp_cnt=0 (only v0 is hardware ThreadIdInGroup(0)).
+    let isa = [
+        0x7D88_0084,             // v_cmp_gt_u32 vcc, 4, v0
+        0xBF88_0001,             // s_cbranch_execz +1 -> skip v8 write
+        vop1(1, 8, 0x80 + 7),    // v_mov_b32 v8, 7
+        vop2(0x25, 9, 0, 0x108), // v_add_nc_u32 v9, v8, v0 (reads merged phi v8)
+        S_ENDPGM,
+    ];
+    let fssm = build_compute_fssm_image(0x008A, 64, &isa, &[]);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse CS DXBC");
+
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Compute, None)
+        .expect("compute shader with conditional-branch phi scratch v8 compiles");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(spirv_has_local_size(&spv, 64, 1, 1));
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "compute phi scratch v8 spirv-val"
+    );
+}
+
+#[test]
+fn wave32_saveexec_b64_ignores_dead_high_half_and_fails_closed_on_live_scc() {
+    // Positive: s0 locally defined as a Wave32 Bool lane mask, s1 unwritten.
+    // `s_and_saveexec_b64 s[4:5], s[0:1]` and `s_or_saveexec_b64 s[6:7], s[4:5]`
+    // with dead scc must skip the unwritten odd upper halves.
+    let isa_ok = [
+        sop1(0x3C, 0, 0x7E),  // s_and_saveexec_b32 s0, exec_lo (local s0; s1 unwritten)
+        sop1(0x24, 4, 0),     // s_and_saveexec_b64 s[4:5], s[0:1] (scc dead)
+        sop1(0x25, 6, 4),     // s_or_saveexec_b64 s[6:7], s[4:5] (scc dead)
+        vop1(1, 2, 0x80 + 1), // v_mov_b32 v2, 1
+        S_ENDPGM,
+    ];
+    let fssm_ok = build_compute_fssm_image(0x008A, 64, &isa_ok, &[]);
+    let dxil_ok = wrap_fssm_in_nobc_dxil(5, &fssm_ok);
+    let dxbc_ok = build_dxbc_container(&[(b"DXIL", &dxil_ok)]);
+    let c_ok = parse_dxbc_container(&dxbc_ok).unwrap();
+    let spv_ok = compile_nobc_fssm_to_spirv(&c_ok, &dxil_ok, ShaderStage::Compute, None)
+        .expect("Wave32 saveexec_b64 with local low half and dead scc compiles");
+    assert_eq!(spv_ok[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_ok),
+        None,
+        "Wave32 saveexec_b64 spirv-val"
+    );
+
+    // Negative: s_and_saveexec_b64 s[4:5], s[0:1] where scc IS live (s_cbranch_scc1).
+    let isa_live = [
+        sop1(0x3C, 0, 0x7E), // s_and_saveexec_b32 s0, exec_lo (s1 unwritten)
+        sop1(0x24, 4, 0),    // s_and_saveexec_b64 s[4:5], s[0:1] (scc LIVE!)
+        0xBF85_0001,         // s_cbranch_scc1 +1
+        vop1(1, 2, 0x80),
+        vop1(1, 2, 0x80 + 1),
+        S_ENDPGM,
+    ];
+    let fssm_live = build_compute_fssm_image(0x008A, 64, &isa_live, &[]);
+    let dxil_live = wrap_fssm_in_nobc_dxil(5, &fssm_live);
+    let dxbc_live = build_dxbc_container(&[(b"DXIL", &dxil_live)]);
+    let c_live = parse_dxbc_container(&dxbc_live).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_live, &dxil_live, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: missing user-data table"
+        ))
+    ));
+}
+
+#[test]
+fn format_fssm_compute_spv_err_diag_formats_w64_probe_without_isa_dwords() {
+    let code_off = 0x140usize;
+    let code_end = 0x160usize;
+    let sentinel_isa_dword: u32 = 0xDEAD_C0DE;
+    let mut raw = vec![0u8; code_end];
+    raw[0xF8..0xFC].copy_from_slice(&3u32.to_le_bytes());
+    raw[0xFC..0x100].copy_from_slice(&1u32.to_le_bytes());
+    raw[code_off..code_off + 4].copy_from_slice(&sentinel_isa_dword.to_le_bytes());
+    let hdr = FssmDiagHeader::from_raw(&raw, 9, code_off, code_end);
+
+    let line = format_fssm_compute_spv_err_diag(
+        "emit_compute",
+        "wave32 failure",
+        hdr,
+        &raw,
+        Some([64, 2, 1]),
+        Some(0x0000_098A),
+        Ok(()),
+        Some(Err("C:\\path\\err\nline2")),
+    );
+    assert_diag_privacy_invariants(&line, "[nyxia-d3d12] fssm_spv_err_diag ");
+    assert!(line.contains("stage=compute phase=emit_compute err=wave32 failure "));
+    assert!(line.contains("hdr={sec=9,code_off=0x140,code_end=0x160,ud_cnt=1,t1_cnt=3}"));
+    assert!(
+        line.contains("local=[64,2,1] rsrc2=0x0000098a w64_ir=ok w64_emit=err(C:_path_err line2)")
+    );
+    assert!(!line.contains("deadc0de") && !line.contains("DEADC0DE"));
+
+    let ir_err_line = format_fssm_compute_spv_err_diag(
+        "ir_build",
+        "ir failed",
+        hdr,
+        &raw,
+        Some([32, 1, 1]),
+        Some(0x0000_008A),
+        Err("GFX10 code at 0x0: unsupported\nop"),
+        None,
+    );
+    assert_diag_privacy_invariants(&ir_err_line, "[nyxia-d3d12] fssm_spv_err_diag ");
+    assert!(ir_err_line.contains("w64_ir=err(GFX10 code at 0x0: unsupported op)"));
+    assert!(!ir_err_line.contains("w64_emit="));
+    assert!(!ir_err_line.contains("deadc0de") && !ir_err_line.contains("DEADC0DE"));
+}
+
+const FSSM_CS_SPV_ERR_CHILD_ENV: &str = "NYXIA_FSSM_CS_SPV_ERR_CHILD";
+
+#[test]
+fn fssm_compute_spv_err_diag_child_runner() {
+    if std::env::var_os(FSSM_CS_SPV_ERR_CHILD_ENV).is_none() {
+        return;
+    }
+    // Emit the same compute ir_build failure twice -> must deduplicate to 1 line.
+    let ir_isa = [0xBE80_2E01u32, S_ENDPGM]; // s_movrels_b32 s0, s1
+    let ir_fssm = build_compute_fssm_image(0x008A, 64, &ir_isa, &[]);
+    let ir_dxil = wrap_fssm_in_nobc_dxil(5, &ir_fssm);
+    let ir_dxbc = build_dxbc_container(&[(b"DXIL", &ir_dxil)]);
+    let ir_container = parse_dxbc_container(&ir_dxbc).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            compile_nobc_fssm_to_spirv(&ir_container, &ir_dxil, ShaderStage::Compute, None),
+            Err(ShaderBridgeError::Gfx10Spv(_))
+        ));
+    }
+
+    // Emit a compute emit_compute failure (direct read of unmapped v1 with tidig_comp_cnt==0).
+    let emit_isa = [vop2(0x25, 3, 1, 0x100), S_ENDPGM];
+    let emit_fssm = build_compute_fssm_image(0x008A, 32, &emit_isa, &[]);
+    let emit_dxil = wrap_fssm_in_nobc_dxil(5, &emit_fssm);
+    let emit_dxbc = build_dxbc_container(&[(b"DXIL", &emit_dxil)]);
+    let emit_container = parse_dxbc_container(&emit_dxbc).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            compile_nobc_fssm_to_spirv(&emit_container, &emit_dxil, ShaderStage::Compute, None),
+            Err(ShaderBridgeError::Gfx10Spv(_))
+        ));
+    }
+}
+
+#[test]
+fn fssm_compute_spv_err_diag_trace_emits_w64_probe_and_no_isa_dwords() {
+    let exe = std::env::current_exe().expect("current test executable");
+    let out = Command::new(exe)
+        .args([
+            "--exact",
+            "fssm_compute_spv_err_diag_child_runner",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FSSM_CS_SPV_ERR_CHILD_ENV, "1")
+        .env("NYXIA_TRACE_D3D12", "1")
+        .output()
+        .expect("spawn child test");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "child failed:\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&out.stdout),
+    );
+    let err_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_spv_err_diag "))
+        .collect();
+    assert_eq!(
+        err_lines.len(),
+        2,
+        "expected exactly 2 deduplicated compute fssm_spv_err_diag lines:\n{stderr}"
+    );
+    for line in &err_lines {
+        assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_spv_err_diag ");
+        assert!(!line.contains("be802e01") && !line.contains("bf810000"));
+        assert!(!line.contains("4a060201"));
+    }
+    assert!(
+        err_lines[0].contains("stage=compute phase=ir_build ")
+            && err_lines[0].contains("local=[64,1,1] rsrc2=0x0000008a w64_ir=err("),
+        "unexpected compute ir_build line: {}",
+        err_lines[0]
+    );
+    assert!(
+        err_lines[1].contains("stage=compute phase=emit_compute ")
+            && err_lines[1].contains("local=[32,1,1] rsrc2=0x0000008a w64_ir=ok w64_emit=err("),
+        "unexpected compute emit_compute line: {}",
+        err_lines[1]
+    );
 }
