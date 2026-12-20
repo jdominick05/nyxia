@@ -16,16 +16,16 @@ use nyxia_hle::dstorage::{
 use nyxia_hle::gdk::{
     E_ABORT, E_INSUFFICIENT_BUFFER, E_INVALIDARG, E_NOINTERFACE, E_PENDING, E_POINTER, GdkGuid,
     S_OK, SYNTHETIC_XBOX_TITLE_ID, SYNTHETIC_XUID, XAsyncBlock, XGameRuntimeOptions,
-    XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XTaskQueueDispatchMode, XTaskQueueHandle, XTaskQueuePort,
-    XUSER_STATE_SIGNED_IN, XUserHandle, win64_initialize_api_impl, win64_initialize_api_impl_ex,
-    win64_initialize_api_impl_ex2, win64_query_api_impl, win64_uninitialize_api_impl,
-    win64_xasync_cancel, win64_xasync_get_result_size, win64_xasync_get_status, win64_xasync_wait,
-    win64_xerror_report, win64_xerror_set_callback, win64_xerror_set_options,
-    win64_xgame_get_xbox_title_id, win64_xgame_runtime_initialize,
-    win64_xgame_runtime_initialize_internal, win64_xgame_runtime_initialize_with_options,
-    win64_xgame_runtime_uninitialize, win64_xsystem_get_analytics_info,
-    win64_xsystem_get_app_specific_device_id, win64_xsystem_get_console_id,
-    win64_xsystem_get_device_type, win64_xsystem_get_installation_id,
+    XSYSTEM_DEVICE_TYPE_XBOX_SERIES_S, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XTaskQueueDispatchMode,
+    XTaskQueueHandle, XTaskQueuePort, XUSER_STATE_SIGNED_IN, XUserHandle,
+    win64_initialize_api_impl, win64_initialize_api_impl_ex, win64_initialize_api_impl_ex2,
+    win64_query_api_impl, win64_uninitialize_api_impl, win64_xasync_cancel,
+    win64_xasync_get_result_size, win64_xasync_get_status, win64_xasync_wait, win64_xerror_report,
+    win64_xerror_set_callback, win64_xerror_set_options, win64_xgame_get_xbox_title_id,
+    win64_xgame_runtime_initialize, win64_xgame_runtime_initialize_internal,
+    win64_xgame_runtime_initialize_with_options, win64_xgame_runtime_uninitialize,
+    win64_xsystem_get_analytics_info, win64_xsystem_get_app_specific_device_id,
+    win64_xsystem_get_console_id, win64_xsystem_get_device_type, win64_xsystem_get_installation_id,
     win64_xsystem_get_xbox_live_sandbox_id, win64_xtask_queue_close_handle,
     win64_xtask_queue_create, win64_xtask_queue_dispatch, win64_xtask_queue_duplicate_handle,
     win64_xtask_queue_get_current_process_task_queue,
@@ -217,10 +217,13 @@ fn gdk_runtime_task_queue_async_user_and_system_info() {
     win64_xuser_close_handle(dup_user);
 
     // 3. System info & Title ID
+    assert_eq!(XSYSTEM_DEVICE_TYPE_XBOX_SERIES_S, 6);
+    assert_eq!(XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, 7);
     assert_eq!(
         win64_xsystem_get_device_type(),
         XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X
     );
+    assert_eq!(win64_xsystem_get_device_type(), 7);
     let mut id_buf = [0u8; 64];
     let mut id_used = 0usize;
     let mut title_id = 0u32;
