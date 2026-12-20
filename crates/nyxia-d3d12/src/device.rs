@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use gantry_host_api::descriptor::{
     BufferView, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
@@ -1962,6 +1962,43 @@ unsafe fn validate_compute_pipeline_state(
     Ok((root_sig, rs_meta))
 }
 
+/// Default maximum SPIR-V module size (in 32-bit words, i.e. 4 MiB) accepted for host pipeline
+/// creation before failing closed with `E_FAIL`.
+pub const DEFAULT_MAX_HOST_SPIRV_WORDS: usize = 1_000_000;
+
+const COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR: &str = "compiled_spirv_exceeds_budget";
+
+/// Parse the optional `NYXIA_MAX_SPIRV_WORDS` setting.
+///
+/// Whitespace is trimmed before parsing as `usize`. A value of `0` disables the budget (unlimited);
+/// `None` or any parse error falls back to [`DEFAULT_MAX_HOST_SPIRV_WORDS`].
+#[must_use]
+pub fn parse_max_host_spirv_words(raw: Option<&str>) -> usize {
+    let Some(text) = raw else {
+        return DEFAULT_MAX_HOST_SPIRV_WORDS;
+    };
+    text.trim()
+        .parse::<usize>()
+        .unwrap_or(DEFAULT_MAX_HOST_SPIRV_WORDS)
+}
+
+/// Cached process-wide host SPIR-V word-count budget read from `NYXIA_MAX_SPIRV_WORDS`.
+#[must_use]
+pub fn max_host_spirv_words() -> usize {
+    static MAX_WORDS: OnceLock<usize> = OnceLock::new();
+    *MAX_WORDS.get_or_init(|| {
+        let raw = std::env::var("NYXIA_MAX_SPIRV_WORDS").ok();
+        parse_max_host_spirv_words(raw.as_deref())
+    })
+}
+
+/// Returns `true` when `limit` is non-zero and `word_len` exceeds `limit`.
+#[inline]
+#[must_use]
+pub(crate) const fn exceeds_host_spirv_word_budget(word_len: usize, limit: usize) -> bool {
+    limit > 0 && word_len > limit
+}
+
 /// Compile and create the shared compute pipeline object for slots 11 and Xbox slot 62.
 ///
 /// Compiles the compute shader through the device shader cache with root metadata and creates
@@ -1971,6 +2008,24 @@ unsafe fn create_compute_pipeline_state_object(
     desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
     root_signature: RootSignatureId,
     rs_meta: &NyrsRootSignature,
+) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
+    unsafe {
+        create_compute_pipeline_state_object_with_budget(
+            dev,
+            desc,
+            root_signature,
+            rs_meta,
+            max_host_spirv_words(),
+        )
+    }
+}
+
+unsafe fn create_compute_pipeline_state_object_with_budget(
+    dev: &ID3D12Device,
+    desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    root_signature: RootSignatureId,
+    rs_meta: &NyrsRootSignature,
+    max_spirv_words: usize,
 ) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
     // SAFETY: Caller validated non-null shader bytecode pointer and non-zero length.
     let cs_bytes = unsafe {
@@ -2024,6 +2079,22 @@ unsafe fn create_compute_pipeline_state_object(
             compiled.required_subgroup_size,
             compiled.cache_hit,
         );
+    }
+    if exceeds_host_spirv_word_budget(compiled.words.len(), max_spirv_words) {
+        if let (Some(ord), Some(t0)) = (ordinal, started) {
+            let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+            let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            trace_pso_diag(PsoDiagEvent {
+                ordinal: ord,
+                stage: PsoTraceStage::Compute,
+                duration_us,
+                cache_hit: compiled.cache_hit,
+                category: PsoFailureCategory::UnsupportedShader,
+                error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+                ok_count,
+            });
+        }
+        return Err(E_FAIL);
     }
     let id = match dev.state.host.create_compute_pipeline(&pipe_desc) {
         Ok(id) => id,
@@ -2156,6 +2227,14 @@ unsafe fn create_graphics_pipeline_state_object(
     dev: &ID3D12Device,
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
 ) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
+    unsafe { create_graphics_pipeline_state_object_with_budget(dev, d, max_host_spirv_words()) }
+}
+
+unsafe fn create_graphics_pipeline_state_object_with_budget(
+    dev: &ID3D12Device,
+    d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    max_spirv_words: usize,
+) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
     if d.vs.shader_bytecode.is_null()
         || d.vs.byte_length == 0
         || d.ps.shader_bytecode.is_null()
@@ -2207,6 +2286,21 @@ unsafe fn create_graphics_pipeline_state_object(
     let vs_duration_us =
         vs_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
     let vs_cache_hit = vs_compiled.cache_hit;
+    if exceeds_host_spirv_word_budget(vs_compiled.words.len(), max_spirv_words) {
+        if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
+            let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+            trace_pso_diag(PsoDiagEvent {
+                ordinal: ord,
+                stage: PsoTraceStage::Vertex,
+                duration_us: vs_us,
+                cache_hit: vs_cache_hit,
+                category: PsoFailureCategory::UnsupportedShader,
+                error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+                ok_count,
+            });
+        }
+        return Err(E_FAIL);
+    }
 
     let ps_started = trace_on.then(std::time::Instant::now);
     let ps_compiled = match dev.state.shader_cache.get_or_compile_with_root_info(
@@ -2245,6 +2339,30 @@ unsafe fn create_graphics_pipeline_state_object(
     let ps_duration_us =
         ps_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
     let ps_cache_hit = ps_compiled.cache_hit;
+    if exceeds_host_spirv_word_budget(ps_compiled.words.len(), max_spirv_words) {
+        if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us) {
+            let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+            trace_pso_diag(PsoDiagEvent {
+                ordinal: ord,
+                stage: PsoTraceStage::Vertex,
+                duration_us: vs_us,
+                cache_hit: vs_cache_hit,
+                category: PsoFailureCategory::Ok,
+                error: "none",
+                ok_count,
+            });
+            trace_pso_diag(PsoDiagEvent {
+                ordinal: ord,
+                stage: PsoTraceStage::Pixel,
+                duration_us: ps_us,
+                cache_hit: ps_cache_hit,
+                category: PsoFailureCategory::UnsupportedShader,
+                error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+                ok_count,
+            });
+        }
+        return Err(E_FAIL);
+    }
     let vs_words = vs_compiled.words;
     let ps_words = ps_compiled.words;
 
@@ -11859,5 +11977,484 @@ mod tests {
 
         let recorded = host.recorded.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!(recorded.as_slice(), &[Some(64), Some(64), None]);
+    }
+
+    #[test]
+    fn parse_and_check_host_spirv_word_budget() {
+        assert_eq!(
+            parse_max_host_spirv_words(None),
+            DEFAULT_MAX_HOST_SPIRV_WORDS
+        );
+        assert_eq!(parse_max_host_spirv_words(Some("500000")), 500_000);
+        assert_eq!(parse_max_host_spirv_words(Some(" 0 ")), 0);
+        assert_eq!(
+            parse_max_host_spirv_words(Some("invalid")),
+            DEFAULT_MAX_HOST_SPIRV_WORDS
+        );
+        assert_eq!(
+            parse_max_host_spirv_words(Some("-1")),
+            DEFAULT_MAX_HOST_SPIRV_WORDS
+        );
+
+        assert!(!exceeds_host_spirv_word_budget(16, 16));
+        assert!(exceeds_host_spirv_word_budget(17, 16));
+        assert!(!exceeds_host_spirv_word_budget(usize::MAX, 0));
+    }
+
+    #[test]
+    fn compute_and_graphics_psos_enforce_spirv_word_budget() {
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::types::{
+            D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_SHADER_BYTECODE,
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        struct CountingPipelineHost {
+            inner: MockHost,
+            compute_calls: AtomicUsize,
+            graphics_calls: AtomicUsize,
+        }
+
+        impl CountingPipelineHost {
+            fn new() -> Self {
+                Self {
+                    inner: MockHost::new(),
+                    compute_calls: AtomicUsize::new(0),
+                    graphics_calls: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl HostGpu for CountingPipelineHost {
+            fn adapter_info(&self) -> &AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, buffer: BufferId) {
+                self.inner.destroy_buffer(buffer);
+            }
+            fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(buffer)
+            }
+            fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+                self.inner.buffer_address(buffer)
+            }
+            fn map_buffer(
+                &self,
+                buffer: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<MappedRange<'_>> {
+                self.inner.map_buffer(buffer, offset, size)
+            }
+            fn unmap_buffer(&self, range: MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, texture: TextureId) {
+                self.inner.destroy_texture(texture);
+            }
+            fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+                self.inner.texture_desc(texture)
+            }
+            fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, view: TextureViewId) {
+                self.inner.destroy_texture_view(view);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(heap);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                first: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, first, descriptors)
+            }
+            fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, root: RootSignatureId) {
+                self.inner.destroy_root_signature(root);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.graphics_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(pipeline);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.compute_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(pipeline);
+            }
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.inner.destroy_command_list(list);
+            }
+            fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+            fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+            fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+            fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.inner.barriers(list, barriers)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+            fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(list, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer_to_texture(list, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(list, copy)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, pipeline)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, pipeline)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, viewports)
+            }
+            fn set_scissors(&self, list: CommandListId, scissor: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scissor)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first_slot: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first_slot, views)
+            }
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+            fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+            fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+            fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+            fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(initial_value)
+            }
+            fn destroy_fence(&self, fence: FenceId) {
+                self.inner.destroy_fence(fence);
+            }
+            fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(fence)
+            }
+            fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(desc)
+            }
+            fn wait_fence(
+                &self,
+                fence: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(fence, value, timeout_ns)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, swapchain: SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+            fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+            fn acquire_next_image(
+                &self,
+                swapchain: SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+            fn present(
+                &self,
+                swapchain: SwapchainId,
+                image: AcquiredImage,
+            ) -> GpuResult<PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+            fn resize_swapchain(
+                &self,
+                swapchain: SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+            fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+                self.inner.create_heap(desc)
+            }
+            fn destroy_heap(&self, heap: HeapId) {
+                self.inner.destroy_heap(heap);
+            }
+            fn create_placed_buffer(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &BufferDesc,
+            ) -> GpuResult<BufferId> {
+                self.inner.create_placed_buffer(heap, offset, desc)
+            }
+            fn create_placed_texture(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &TextureDesc,
+            ) -> GpuResult<TextureId> {
+                self.inner.create_placed_texture(heap, offset, desc)
+            }
+        }
+
+        let _milestone_guard = GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let host = Arc::new(CountingPipelineHost::new());
+        let dyn_host: Arc<dyn HostGpu> = host.clone();
+        let dev = create_device(Arc::clone(&dyn_host));
+        let dev_ref = unsafe { &*dev.as_ptr() };
+        let rs_id = dyn_host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let rs = new_root_signature(Arc::clone(&dyn_host), rs_id, Vec::new(), Vec::new());
+        let rs_meta = NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+        };
+
+        let make_spirv_bytes = |word_count: usize| -> Vec<u8> {
+            let mut words = vec![0u32; word_count];
+            words[0] = crate::shader::SPIRV_MAGIC;
+            words[1] = 0x0001_0600;
+            words[3] = 1;
+            words.into_iter().flat_map(|w| w.to_le_bytes()).collect()
+        };
+
+        let small_bytes = make_spirv_bytes(5);
+        let large_bytes = make_spirv_bytes(8);
+
+        // Compute PSO: limit = N - 1 rejects with 0 host calls; limit = N and 0 succeed.
+        let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs.as_ptr() as *mut c_void,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: large_bytes.as_ptr() as *const c_void,
+                byte_length: large_bytes.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        assert!(matches!(
+            unsafe {
+                create_compute_pipeline_state_object_with_budget(
+                    dev_ref, &cs_desc, rs_id, &rs_meta, 7,
+                )
+            },
+            Err(E_FAIL)
+        ));
+        assert_eq!(host.compute_calls.load(Ordering::Relaxed), 0);
+
+        assert!(
+            unsafe {
+                create_compute_pipeline_state_object_with_budget(
+                    dev_ref, &cs_desc, rs_id, &rs_meta, 8,
+                )
+            }
+            .is_ok()
+        );
+        assert_eq!(host.compute_calls.load(Ordering::Relaxed), 1);
+
+        assert!(
+            unsafe {
+                create_compute_pipeline_state_object_with_budget(
+                    dev_ref, &cs_desc, rs_id, &rs_meta, 0,
+                )
+            }
+            .is_ok()
+        );
+        assert_eq!(host.compute_calls.load(Ordering::Relaxed), 2);
+
+        // Graphics PSO: oversized VS and oversized PS each fail closed with 0 host calls.
+        let mut gfx_base: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
+        gfx_base.root_signature = rs.as_ptr() as *mut c_void;
+        gfx_base.num_render_targets = 1;
+        gfx_base.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        gfx_base.primitive_topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        gfx_base.sample_desc = DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        };
+
+        let mut gfx_big_vs = gfx_base;
+        gfx_big_vs.vs = D3D12_SHADER_BYTECODE {
+            shader_bytecode: large_bytes.as_ptr() as *const c_void,
+            byte_length: large_bytes.len(),
+        };
+        gfx_big_vs.ps = D3D12_SHADER_BYTECODE {
+            shader_bytecode: small_bytes.as_ptr() as *const c_void,
+            byte_length: small_bytes.len(),
+        };
+        assert!(matches!(
+            unsafe { create_graphics_pipeline_state_object_with_budget(dev_ref, &gfx_big_vs, 7) },
+            Err(E_FAIL)
+        ));
+        assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 0);
+
+        let mut gfx_big_ps = gfx_base;
+        gfx_big_ps.vs = D3D12_SHADER_BYTECODE {
+            shader_bytecode: small_bytes.as_ptr() as *const c_void,
+            byte_length: small_bytes.len(),
+        };
+        gfx_big_ps.ps = D3D12_SHADER_BYTECODE {
+            shader_bytecode: large_bytes.as_ptr() as *const c_void,
+            byte_length: large_bytes.len(),
+        };
+        assert!(matches!(
+            unsafe { create_graphics_pipeline_state_object_with_budget(dev_ref, &gfx_big_ps, 7) },
+            Err(E_FAIL)
+        ));
+        assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 0);
+
+        assert!(
+            unsafe { create_graphics_pipeline_state_object_with_budget(dev_ref, &gfx_big_ps, 8) }
+                .is_ok()
+        );
+        assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 1);
+
+        assert!(
+            unsafe { create_graphics_pipeline_state_object_with_budget(dev_ref, &gfx_big_ps, 0) }
+                .is_ok()
+        );
+        assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 2);
     }
 }

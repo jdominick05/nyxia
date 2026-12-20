@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gantry_host_api::HostGpu;
@@ -471,6 +472,86 @@ pub unsafe extern "win64" fn win64_d3d12_serialize_root_signature(
     }
 }
 
+const ROOT_SIG_TRACE_CAP: u32 = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SerializeVersionedRootSigOutcome<'a> {
+    Ok { bytes: usize },
+    Err { hr: HRESULT, msg: &'a str },
+}
+
+fn try_take_trace_slot(counter: &AtomicU32, limit: u32) -> bool {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        if current >= limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+fn sanitize_trace_message(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    for ch in msg.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_serialize_versioned_root_signature_trace(
+    version: Option<u32>,
+    outcome: SerializeVersionedRootSigOutcome<'_>,
+) -> String {
+    let version_desc = match version {
+        Some(v) => v.to_string(),
+        None => "none".to_string(),
+    };
+    match outcome {
+        SerializeVersionedRootSigOutcome::Ok { bytes } => format!(
+            "[nyxia-d3d12] D3D12SerializeVersionedRootSignature(version={version_desc}) bytes={bytes} -> S_OK"
+        ),
+        SerializeVersionedRootSigOutcome::Err { hr, msg } => format!(
+            "[nyxia-d3d12] D3D12SerializeVersionedRootSignature(version={version_desc}) hr={:#x} err={}",
+            hr as u32,
+            sanitize_trace_message(msg)
+        ),
+    }
+}
+
+fn trace_serialize_versioned_root_signature(
+    version: Option<u32>,
+    outcome: SerializeVersionedRootSigOutcome<'_>,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static OK_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static ERR_EMITTED: AtomicU32 = AtomicU32::new(0);
+    let counter = match outcome {
+        SerializeVersionedRootSigOutcome::Ok { .. } => &OK_EMITTED,
+        SerializeVersionedRootSigOutcome::Err { .. } => &ERR_EMITTED,
+    };
+    if !try_take_trace_slot(counter, ROOT_SIG_TRACE_CAP) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_serialize_versioned_root_signature_trace(version, outcome)
+    );
+}
+
 /// Win64 ABI thunk for `d3d12.dll!D3D12SerializeVersionedRootSignature`.
 ///
 /// # Safety
@@ -481,33 +562,51 @@ pub unsafe extern "win64" fn win64_d3d12_serialize_versioned_root_signature(
     pp_blob: *mut *mut c_void,
     pp_error_blob: *mut *mut c_void,
 ) -> HRESULT {
-    if d3d12_trace_enabled() {
-        eprintln!(
-            "[nyxia-d3d12] D3D12SerializeVersionedRootSignature(p_root_signature={p_root_signature:p}, pp_blob={pp_blob:p})"
-        );
-    }
     if !pp_error_blob.is_null() {
         // SAFETY: Checked non-null.
         unsafe { *pp_error_blob = std::ptr::null_mut() };
     }
     if pp_blob.is_null() {
+        trace_serialize_versioned_root_signature(
+            None,
+            SerializeVersionedRootSigOutcome::Err {
+                hr: E_POINTER,
+                msg: "null pp_blob",
+            },
+        );
         return E_POINTER;
     }
     // SAFETY: Checked non-null.
     unsafe { *pp_blob = std::ptr::null_mut() };
     if p_root_signature.is_null() {
+        trace_serialize_versioned_root_signature(
+            None,
+            SerializeVersionedRootSigOutcome::Err {
+                hr: E_INVALIDARG,
+                msg: "null p_root_signature",
+            },
+        );
         return E_INVALIDARG;
     }
     // SAFETY: Caller guarantees valid `D3D12_VERSIONED_ROOT_SIGNATURE_DESC`.
     let desc = unsafe { &*p_root_signature };
+    let version = desc.version;
     match unsafe { serialize_versioned_root_signature_desc(desc) } {
         Ok(bytes) => {
+            trace_serialize_versioned_root_signature(
+                Some(version),
+                SerializeVersionedRootSigOutcome::Ok { bytes: bytes.len() },
+            );
             let blob = create_blob(bytes);
             // SAFETY: Checked non-null.
             unsafe { *pp_blob = blob.into_raw() as *mut c_void };
             S_OK
         }
         Err((hr, msg)) => {
+            trace_serialize_versioned_root_signature(
+                Some(version),
+                SerializeVersionedRootSigOutcome::Err { hr, msg: &msg },
+            );
             if !pp_error_blob.is_null() {
                 let mut err_bytes = msg.into_bytes();
                 err_bytes.push(0);
@@ -994,5 +1093,50 @@ mod tests {
             ((*(*d10).vtbl).unknown.release)(deser_1_0);
             ((*(*b10).vtbl).unknown.release)(blob_1_0);
         }
+    }
+
+    #[test]
+    fn serialize_versioned_root_signature_trace_formats_and_caps() {
+        let ok_line = format_serialize_versioned_root_signature_trace(
+            Some(2),
+            SerializeVersionedRootSigOutcome::Ok { bytes: 48 },
+        );
+        assert_eq!(
+            ok_line,
+            "[nyxia-d3d12] D3D12SerializeVersionedRootSignature(version=2) bytes=48 -> S_OK"
+        );
+
+        let err_line = format_serialize_versioned_root_signature_trace(
+            Some(1),
+            SerializeVersionedRootSigOutcome::Err {
+                hr: E_INVALIDARG,
+                msg: "bad desc\nline two\r\t!",
+            },
+        );
+        assert_eq!(
+            err_line,
+            "[nyxia-d3d12] D3D12SerializeVersionedRootSignature(version=1) hr=0x80070057 err=bad desc line two  !"
+        );
+        assert!(!err_line.contains('\n'));
+        assert!(!err_line.contains('\r'));
+
+        let null_line = format_serialize_versioned_root_signature_trace(
+            None,
+            SerializeVersionedRootSigOutcome::Err {
+                hr: E_POINTER,
+                msg: "null pp_blob",
+            },
+        );
+        assert_eq!(
+            null_line,
+            "[nyxia-d3d12] D3D12SerializeVersionedRootSignature(version=none) hr=0x80004003 err=null pp_blob"
+        );
+
+        let counter = AtomicU32::new(0);
+        let allowed = (0..(ROOT_SIG_TRACE_CAP + 10))
+            .filter(|_| try_take_trace_slot(&counter, ROOT_SIG_TRACE_CAP))
+            .count();
+        assert_eq!(allowed, ROOT_SIG_TRACE_CAP as usize);
+        assert_eq!(counter.load(Ordering::Relaxed), ROOT_SIG_TRACE_CAP);
     }
 }
