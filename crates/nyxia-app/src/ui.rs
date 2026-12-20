@@ -210,6 +210,7 @@ pub struct NyxiaApp {
     // Deterministic capture mode disables background probing/timers for golden PNGs.
     deterministic: bool,
     applied_theme: Option<ThemeId>,
+    pipeline_cache_path: Option<PathBuf>,
     gamepad_poller: HostGamepadPoller,
 }
 
@@ -217,7 +218,10 @@ impl NyxiaApp {
     /// Construct the live desktop application, loading `nyxia-config.json` from
     /// next to the executable and scanning configured library folders/files.
     #[must_use]
-    pub fn new_live(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new_live(
+        cc: &eframe::CreationContext<'_>,
+        pipeline_cache_path: Option<PathBuf>,
+    ) -> Self {
         let config_path = resolve_portable_config_path();
         let (config, config_status) = config::load_config(&config_path);
         let palette = config.theme.palette();
@@ -295,6 +299,7 @@ impl NyxiaApp {
             update_status: None,
             update_action_err: None,
             deterministic: false,
+            pipeline_cache_path,
             gamepad_poller: HostGamepadPoller::new(),
         }
     }
@@ -406,6 +411,7 @@ impl NyxiaApp {
             update_action_err: None,
             deterministic: true,
             applied_theme: None,
+            pipeline_cache_path: None,
             gamepad_poller: HostGamepadPoller::new(),
         }
     }
@@ -3495,6 +3501,7 @@ impl NyxiaApp {
             Some(self.config.selected_device),
             true,
             self.config.frame_cap_mode,
+            self.pipeline_cache_path.clone(),
         );
         self.title_windows
             .push(TitleWindowSession::new(id, session));
@@ -3568,6 +3575,7 @@ impl NyxiaApp {
             Some(self.config.selected_device),
             true,
             self.config.frame_cap_mode,
+            self.pipeline_cache_path.clone(),
         );
         self.title_windows
             .push(TitleWindowSession::new(id, session));

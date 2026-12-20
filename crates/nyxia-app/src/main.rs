@@ -19,6 +19,7 @@ mod gpu_upscale;
 mod headless_png;
 mod jobs;
 mod library;
+mod pipeline_cache;
 mod runtime;
 mod smoke;
 mod theme;
@@ -148,6 +149,10 @@ struct Cli {
     #[arg(long = "dump-first-nonblack-frame", value_name = "PATH")]
     dump_first_nonblack_frame: Option<PathBuf>,
 
+    /// Persist Vulkan VkPipelineCache bytes to PATH across --boot-probe or GUI sessions.
+    #[arg(long = "pipeline-cache", value_name = "PATH")]
+    pipeline_cache: Option<PathBuf>,
+
     /// Offline DXIL compatibility scanner for a file, directory, or .szvd virtual disk.
     #[arg(long = "scan-dxil", value_name = "PATH")]
     scan_dxil: Option<PathBuf>,
@@ -251,6 +256,7 @@ fn main() -> Result<()> {
             d3d12_trace_enabled,
             dump_first_frame: cli.dump_first_frame.as_deref(),
             dump_first_nonblack_frame: cli.dump_first_nonblack_frame.as_deref(),
+            pipeline_cache: cli.pipeline_cache.as_deref(),
         };
         let stdout = std::io::stdout();
         let mut lock = stdout.lock();
@@ -268,7 +274,7 @@ fn main() -> Result<()> {
         );
     }
 
-    run_gui()
+    run_gui(cli.pipeline_cache)
 }
 
 pub(crate) fn write_report_and_flush<W: std::io::Write>(
@@ -410,6 +416,14 @@ fn validate_cli(cli: &Cli) -> Result<()> {
 
     if let Some(path) = &cli.dump_first_nonblack_frame {
         validate_file_path(path, "--dump-first-nonblack-frame")?;
+    }
+
+    if cli.pipeline_cache.is_some() && modes > 0 && cli.boot_probe.is_none() {
+        bail!("--pipeline-cache requires --boot-probe or GUI mode");
+    }
+
+    if let Some(path) = &cli.pipeline_cache {
+        validate_file_path(path, "--pipeline-cache")?;
     }
 
     Ok(())
@@ -755,6 +769,7 @@ mod tests {
         assert!(text.contains("--probe-summary-json"), "{text}");
         assert!(text.contains("--dump-first-frame"), "{text}");
         assert!(text.contains("--dump-first-nonblack-frame"), "{text}");
+        assert!(text.contains("--pipeline-cache"), "{text}");
         assert!(text.contains("--scan-dxil"), "{text}");
         assert!(text.contains("--spirv-val"), "{text}");
         assert!(text.contains("--max-containers"), "{text}");
@@ -901,6 +916,7 @@ mod tests {
             vec!["--probe-summary-json", "p.json"],
             vec!["--dump-first-frame", "f.png"],
             vec!["--dump-first-nonblack-frame", "nb.png"],
+            vec!["--pipeline-cache", "cache.bin"],
         ] {
             let mut args = vec!["nyxia-app", "--scan-dxil", "in.szvd"];
             args.extend(bad);
@@ -1061,6 +1077,92 @@ mod tests {
     }
 
     #[test]
+    fn cli_validates_pipeline_cache_flag() {
+        // Allowed in GUI mode (no headless mode selected) and with --boot-probe.
+        let cli = Cli::parse_from(["nyxia-app", "--pipeline-cache", "vk_cache.bin"]);
+        assert!(validate_cli(&cli).is_ok());
+        assert_eq!(cli.pipeline_cache, Some(PathBuf::from("vk_cache.bin")));
+
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--pipeline-cache",
+            "vk_cache.bin",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
+        assert_eq!(cli.pipeline_cache, Some(PathBuf::from("vk_cache.bin")));
+
+        // Rejected with incompatible modes.
+        for args in [
+            vec!["nyxia-app", "--smoke", "--pipeline-cache", "vk_cache.bin"],
+            vec!["nyxia-app", "--bench", "--pipeline-cache", "vk_cache.bin"],
+            vec![
+                "nyxia-app",
+                "--dry-run-boot",
+                "title.szvd",
+                "--pipeline-cache",
+                "vk_cache.bin",
+            ],
+            vec![
+                "nyxia-app",
+                "--audit-imports",
+                "title.szvd",
+                "--pipeline-cache",
+                "vk_cache.bin",
+            ],
+            vec![
+                "nyxia-app",
+                "--scan-dxil",
+                "title.szvd",
+                "--pipeline-cache",
+                "vk_cache.bin",
+            ],
+        ] {
+            let cli = Cli::parse_from(args);
+            assert_eq!(
+                validate_cli(&cli).unwrap_err().to_string(),
+                "--pipeline-cache requires --boot-probe or GUI mode"
+            );
+        }
+
+        // Missing value rejected by clap.
+        assert!(Cli::try_parse_from(["nyxia-app", "--pipeline-cache"]).is_err());
+
+        // Empty/root/trailing-separator paths rejected.
+        let root = std::path::MAIN_SEPARATOR.to_string();
+        for bad in ["", root.as_str(), "out/dir/", "out\\dir\\", "/", "."] {
+            let mut cli = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd"]);
+            cli.pipeline_cache = Some(PathBuf::from(bad));
+            assert_eq!(
+                validate_cli(&cli).unwrap_err().to_string(),
+                "--pipeline-cache path must name a file",
+                "for {bad:?}"
+            );
+        }
+
+        // Existing directory path rejected.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nyxia-cli-pipeline-cache-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--pipeline-cache",
+            tmp_dir.to_str().unwrap(),
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--pipeline-cache path must name a file, not a directory"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn cli_version_flag_outputs_package_version_and_sha() {
         let err = Cli::try_parse_from(["nyxia-app", "--version"])
             .expect_err("--version exits via clap DisplayVersion");
@@ -1186,7 +1288,7 @@ mod tests {
     }
 }
 
-fn run_gui() -> Result<()> {
+fn run_gui(pipeline_cache: Option<PathBuf>) -> Result<()> {
     updater::cleanup_previous_update_artifacts();
     let config_path = config::resolve_portable_config_path();
     let (initial_cfg, _) = config::load_config(&config_path);
@@ -1206,7 +1308,7 @@ fn run_gui() -> Result<()> {
     eframe::run_native(
         "Nyxia",
         native_options,
-        Box::new(|cc| Ok(Box::new(ui::NyxiaApp::new_live(cc)))),
+        Box::new(move |cc| Ok(Box::new(ui::NyxiaApp::new_live(cc, pipeline_cache)))),
     )
     .map_err(|e| anyhow::anyhow!("eframe desktop UI failed: {e}"))
 }

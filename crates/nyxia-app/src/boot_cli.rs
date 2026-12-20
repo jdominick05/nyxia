@@ -12,6 +12,7 @@ use crate::boot_summary::{
     BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, GpuRuntimeKind,
     render_boot_probe_stdout, write_bytes_atomic, write_summary_json,
 };
+use crate::pipeline_cache::{PipelineCacheSaver, load_pipeline_cache_bytes};
 use anyhow::{Result, bail};
 use gantry_host::context::Context as GantryContext;
 use gantry_host::vkhost::VkHost;
@@ -579,6 +580,7 @@ fn append_thread_summary(out: &mut String, summary: &nyxia_hle::handles::ThreadS
 
 struct SessionHostShutdownGuard {
     host: Option<Arc<SessionHostGpu>>,
+    pipeline_cache_saver: Option<PipelineCacheSaver>,
     quiesce: bool,
 }
 
@@ -586,6 +588,9 @@ impl SessionHostShutdownGuard {
     fn shutdown_now(&mut self, quiesce: bool) {
         if let Some(host) = self.host.take() {
             host.shutdown_quiesce(quiesce);
+        }
+        if let Some(mut saver) = self.pipeline_cache_saver.take() {
+            saver.save_once();
         }
     }
 }
@@ -714,6 +719,7 @@ pub(crate) struct BootProbeCliOptions<'a> {
     pub(crate) d3d12_trace_enabled: bool,
     pub(crate) dump_first_frame: Option<&'a Path>,
     pub(crate) dump_first_nonblack_frame: Option<&'a Path>,
+    pub(crate) pipeline_cache: Option<&'a Path>,
 }
 
 /// Run a staged live multi-module Win64 boot probe on a `.szvd` virtual disk.
@@ -796,6 +802,7 @@ fn run_boot_probe_with_facts_and_dump(
         trace_hle,
         dump_first_frame,
         dump_first_nonblack_frame,
+        None,
         dump_outcome,
         nonblack_dump_outcome,
         milestones_outcome,
@@ -817,6 +824,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     trace_hle: bool,
     dump_first_frame: Option<&Path>,
     dump_first_nonblack_frame: Option<&Path>,
+    pipeline_cache: Option<&Path>,
     dump_outcome: &mut FirstFrameDumpOutcome,
     nonblack_dump_outcome: &mut FirstNonBlackFrameDumpOutcome,
     milestones_outcome: &mut BootGpuMilestonesSummary,
@@ -862,9 +870,10 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let _kernel_guard = KernelContext::enter(&ctx);
 
     let mut gpu_note = String::new();
-    let (d3d_ctx, session_host): (
+    let (d3d_ctx, session_host, pipeline_cache_saver): (
         Option<Arc<D3D12RuntimeContext>>,
         Option<Arc<SessionHostGpu>>,
+        Option<PipelineCacheSaver>,
     ) = if matches!(stage, BootStage::Init | BootStage::Entry) {
         nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk);
         #[cfg(test)]
@@ -874,47 +883,56 @@ fn run_boot_probe_with_facts_and_dump_inner(
                 build_runtime_with_session_host(&ctx, mock_host, frame_sink);
             gpu_note = format!("GPU Runtime: Vulkan 1.3 ({adapter_name})\n");
             gpu_runtime = GpuRuntimeKind::Vulkan13;
-            (Some(runtime_ctx), Some(session_host))
+            (Some(runtime_ctx), Some(session_host), None)
         } else {
             let explicit_gpu = device.is_some() || validation;
-            match init_d3d12_runtime(&ctx, device, validation) {
-                Ok((runtime_ctx, session_host, adapter_name)) => {
-                    gpu_note = format!("GPU Runtime: Vulkan 1.3 ({adapter_name})\n");
+            match init_d3d12_runtime(&ctx, device, validation, pipeline_cache) {
+                Ok(init) => {
+                    gpu_note = format!("GPU Runtime: Vulkan 1.3 ({})\n", init.adapter_name);
                     gpu_runtime = GpuRuntimeKind::Vulkan13;
-                    (Some(runtime_ctx), Some(session_host))
+                    (
+                        Some(init.context),
+                        Some(init.session_host),
+                        init.pipeline_cache_saver,
+                    )
                 }
                 Err(err) if explicit_gpu => return Err(err),
                 Err(err) => {
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
                     gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
-                    (None, None)
+                    (None, None, None)
                 }
             }
         }
         #[cfg(not(test))]
         {
             let explicit_gpu = device.is_some() || validation;
-            match init_d3d12_runtime(&ctx, device, validation) {
-                Ok((runtime_ctx, session_host, adapter_name)) => {
-                    gpu_note = format!("GPU Runtime: Vulkan 1.3 ({adapter_name})\n");
+            match init_d3d12_runtime(&ctx, device, validation, pipeline_cache) {
+                Ok(init) => {
+                    gpu_note = format!("GPU Runtime: Vulkan 1.3 ({})\n", init.adapter_name);
                     gpu_runtime = GpuRuntimeKind::Vulkan13;
-                    (Some(runtime_ctx), Some(session_host))
+                    (
+                        Some(init.context),
+                        Some(init.session_host),
+                        init.pipeline_cache_saver,
+                    )
                 }
                 Err(err) if explicit_gpu => return Err(err),
                 Err(err) => {
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
                     gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
-                    (None, None)
+                    (None, None, None)
                 }
             }
         }
     } else {
-        (None, None)
+        (None, None, None)
     };
     let mut session_host_guard = SessionHostShutdownGuard {
         host: session_host,
+        pipeline_cache_saver,
         quiesce: true,
     };
     let frame_sink = d3d_ctx.as_ref().map(|c| Arc::clone(&c.frame_sink));
@@ -1537,6 +1555,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
         opts.trace_hle,
         opts.dump_first_frame,
         opts.dump_first_nonblack_frame,
+        opts.pipeline_cache,
         &mut dump_outcome,
         &mut nonblack_dump_outcome,
         &mut milestones_outcome,
@@ -1670,21 +1689,52 @@ fn build_runtime_with_session_host(
     (d3d_ctx, session_host, adapter_name)
 }
 
+struct InitializedD3d12Runtime {
+    context: Arc<D3D12RuntimeContext>,
+    session_host: Arc<SessionHostGpu>,
+    adapter_name: String,
+    pipeline_cache_saver: Option<PipelineCacheSaver>,
+}
+
 fn init_d3d12_runtime(
     kernel: &Arc<KernelContext>,
     device: Option<usize>,
     validation: bool,
-) -> Result<(Arc<D3D12RuntimeContext>, Arc<SessionHostGpu>, String)> {
+    pipeline_cache: Option<&Path>,
+) -> Result<InitializedD3d12Runtime> {
     let vk_ctx = GantryContext::new(validation, device, None)
         .map_err(|e| anyhow::anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
-    let host: Arc<dyn HostGpu> = Arc::new(
-        VkHost::new(vk_ctx).map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
-    );
-    Ok(build_runtime_with_session_host(
-        kernel,
-        host,
-        Arc::new(FrameSink::new()),
-    ))
+    let (host, pipeline_cache_saver): (Arc<dyn HostGpu>, Option<PipelineCacheSaver>) =
+        if let Some(cache_path) = pipeline_cache {
+            let initial_bytes = match load_pipeline_cache_bytes(cache_path) {
+                Ok(bytes) => bytes,
+                Err(warn) => {
+                    eprintln!("[nyxia-pipeline-cache] warning: {warn}");
+                    Vec::new()
+                }
+            };
+            let vk_host = Arc::new(
+                VkHost::with_pipeline_cache(vk_ctx, &initial_bytes)
+                    .map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
+            );
+            let saver =
+                PipelineCacheSaver::for_vk_host(cache_path.to_path_buf(), Arc::clone(&vk_host));
+            (vk_host as Arc<dyn HostGpu>, Some(saver))
+        } else {
+            let host: Arc<dyn HostGpu> = Arc::new(
+                VkHost::new(vk_ctx)
+                    .map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
+            );
+            (host, None)
+        };
+    let (context, session_host, adapter_name) =
+        build_runtime_with_session_host(kernel, host, Arc::new(FrameSink::new()));
+    Ok(InitializedD3d12Runtime {
+        context,
+        session_host,
+        adapter_name,
+        pipeline_cache_saver,
+    })
 }
 
 /// Format a [`LaunchPlan`] into a structured human-readable report.
@@ -3160,6 +3210,7 @@ mod tests {
             d3d12_trace_enabled,
             dump_first_frame: None,
             dump_first_nonblack_frame: None,
+            pipeline_cache: None,
         }
     }
 
@@ -3355,6 +3406,7 @@ mod tests {
             d3d12_trace_enabled: false,
             dump_first_frame: None,
             dump_first_nonblack_frame: None,
+            pipeline_cache: None,
         };
         let mut out = Vec::<u8>::new();
         let err = run_boot_probe_cli(&opts, &mut out).unwrap_err();
@@ -3417,6 +3469,7 @@ mod tests {
             d3d12_trace_enabled: false,
             dump_first_frame: None,
             dump_first_nonblack_frame: None,
+            pipeline_cache: None,
         };
         let mut writer = FailingWriter;
         let err = run_boot_probe_cli(&opts, &mut writer).unwrap_err();
@@ -3485,6 +3538,7 @@ mod tests {
             d3d12_trace_enabled: false,
             dump_first_frame: None,
             dump_first_nonblack_frame: None,
+            pipeline_cache: None,
         };
         let mut out = Vec::<u8>::new();
         run_boot_probe_cli(&opts, &mut out).unwrap();
@@ -4060,6 +4114,7 @@ mod tests {
             d3d12_trace_enabled: false,
             dump_first_frame: None,
             dump_first_nonblack_frame: None,
+            pipeline_cache: None,
         };
         LAST_TIMEOUT_PHASE_MS.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
         let started = std::time::Instant::now();
@@ -5122,6 +5177,7 @@ mod tests {
             d3d12_trace_enabled: false,
             dump_first_frame: Some(&dump_path),
             dump_first_nonblack_frame: None,
+            pipeline_cache: None,
         };
         let mut captured = Vec::<u8>::new();
         let err = run_boot_probe_cli_inner(
@@ -5233,6 +5289,7 @@ mod tests {
             d3d12_trace_enabled: false,
             dump_first_frame: Some(&dump_f0_both),
             dump_first_nonblack_frame: Some(&dump_nb_both),
+            pipeline_cache: Some(&tmp.join("probe_cache_path_must_not_leak.bin")),
         };
         let mut captured_both = Vec::<u8>::new();
         let err_both = run_boot_probe_cli_inner(
@@ -5282,6 +5339,102 @@ mod tests {
         assert!(!DETACH_CALLED.load(Ordering::SeqCst));
         assert_eq!(wait_idle_calls.load(Ordering::Relaxed), 2);
         assert!(dropped.load(Ordering::Acquire));
+        assert!(!report_both.contains("probe_cache_path_must_not_leak"));
+        assert!(
+            !std::fs::read_to_string(&summary_both_path)
+                .unwrap()
+                .contains("probe_cache_path_must_not_leak")
+        );
+
+        // Verify SessionHostShutdownGuard revokes/quiesces SessionHostGpu BEFORE saving the
+        // pipeline cache, is idempotent, and also saves on Drop.
+        {
+            use std::sync::atomic::AtomicUsize;
+
+            let guard_wait_idle = Arc::new(AtomicUsize::new(0));
+            let guard_dropped = Arc::new(AtomicBool::new(false));
+            let guard_host: Arc<dyn HostGpu> = Arc::new(MockBootHost {
+                adapter: AdapterInfo::new("Guard Cache Adapter", 0x1002, 0x73DF, Api::Vulkan),
+                features: Features::default(),
+                device_info: DeviceInfo {
+                    api_version: (1, 3),
+                    driver_version: (1, 0),
+                    unified_memory: false,
+                    memory_budget: 1024 * 1024,
+                },
+                wait_idle_calls: Arc::clone(&guard_wait_idle),
+                dropped: Arc::clone(&guard_dropped),
+            });
+            let save_calls = Arc::new(AtomicUsize::new(0));
+            let cache_path = tmp.join("guard_shutdown_cache.bin");
+            let wait_in_saver = Arc::clone(&guard_wait_idle);
+            let save_calls_bg = Arc::clone(&save_calls);
+            let saver = PipelineCacheSaver::with_fetcher(
+                cache_path.clone(),
+                move || {
+                    assert_eq!(wait_in_saver.load(Ordering::SeqCst), 1);
+                    save_calls_bg.fetch_add(1, Ordering::SeqCst);
+                    Ok(b"guard-shutdown-bytes".to_vec())
+                },
+                |_| {},
+            );
+            let mut guard = SessionHostShutdownGuard {
+                host: Some(Arc::new(SessionHostGpu::new(guard_host))),
+                pipeline_cache_saver: Some(saver),
+                quiesce: true,
+            };
+            guard.shutdown_now(true);
+            guard.shutdown_now(true);
+            drop(guard);
+            assert_eq!(guard_wait_idle.load(Ordering::SeqCst), 1);
+            assert_eq!(save_calls.load(Ordering::SeqCst), 1);
+            assert!(guard_dropped.load(Ordering::Acquire));
+            assert_eq!(
+                crate::pipeline_cache::load_pipeline_cache_bytes(&cache_path),
+                Ok(b"guard-shutdown-bytes".to_vec())
+            );
+
+            let drop_wait_idle = Arc::new(AtomicUsize::new(0));
+            let drop_dropped = Arc::new(AtomicBool::new(false));
+            let drop_host: Arc<dyn HostGpu> = Arc::new(MockBootHost {
+                adapter: AdapterInfo::new("Guard Drop Adapter", 0x1002, 0x73DF, Api::Vulkan),
+                features: Features::default(),
+                device_info: DeviceInfo {
+                    api_version: (1, 3),
+                    driver_version: (1, 0),
+                    unified_memory: false,
+                    memory_budget: 1024 * 1024,
+                },
+                wait_idle_calls: Arc::clone(&drop_wait_idle),
+                dropped: Arc::clone(&drop_dropped),
+            });
+            let drop_save_calls = Arc::new(AtomicUsize::new(0));
+            let drop_cache_path = tmp.join("guard_drop_cache.bin");
+            let drop_wait_in_saver = Arc::clone(&drop_wait_idle);
+            let drop_save_bg = Arc::clone(&drop_save_calls);
+            let drop_saver = PipelineCacheSaver::with_fetcher(
+                drop_cache_path.clone(),
+                move || {
+                    assert_eq!(drop_wait_in_saver.load(Ordering::SeqCst), 0);
+                    drop_save_bg.fetch_add(1, Ordering::SeqCst);
+                    Ok(b"guard-drop-bytes".to_vec())
+                },
+                |_| {},
+            );
+            {
+                let _guard = SessionHostShutdownGuard {
+                    host: Some(Arc::new(SessionHostGpu::new(drop_host))),
+                    pipeline_cache_saver: Some(drop_saver),
+                    quiesce: false,
+                };
+            }
+            assert_eq!(drop_save_calls.load(Ordering::SeqCst), 1);
+            assert!(drop_dropped.load(Ordering::Acquire));
+            assert_eq!(
+                crate::pipeline_cache::load_pipeline_cache_bytes(&drop_cache_path),
+                Ok(b"guard-drop-bytes".to_vec())
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

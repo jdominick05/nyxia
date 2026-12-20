@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::pipeline_cache::{
+    PipelineCacheSaver, default_gui_pipeline_cache_path, load_pipeline_cache_bytes,
+};
 use anyhow::{Context as AnyhowContext, Result, anyhow, ensure};
 use gantry_host::context::{Context as GantryContext, validation_errors};
 use gantry_host::vkhost::VkHost;
@@ -183,6 +186,7 @@ impl LaunchSession {
         device: Option<usize>,
         validation: bool,
         frame_cap_mode: FrameCapMode,
+        pipeline_cache_override: Option<PathBuf>,
     ) -> Self {
         Self::spawn_session(
             "Nyxia D3D12 Homebrew Demo".to_string(),
@@ -190,6 +194,7 @@ impl LaunchSession {
             device,
             validation,
             frame_cap_mode,
+            pipeline_cache_override,
         )
     }
 
@@ -327,8 +332,16 @@ impl LaunchSession {
         device: Option<usize>,
         validation: bool,
         frame_cap_mode: FrameCapMode,
+        pipeline_cache_override: Option<PathBuf>,
     ) -> Self {
-        Self::spawn_session(title_name, Some(path), device, validation, frame_cap_mode)
+        Self::spawn_session(
+            title_name,
+            Some(path),
+            device,
+            validation,
+            frame_cap_mode,
+            pipeline_cache_override,
+        )
     }
 
     /// Update the live frame pacing mode for this running session.
@@ -376,7 +389,9 @@ impl LaunchSession {
         device: Option<usize>,
         validation: bool,
         frame_cap_mode: FrameCapMode,
+        pipeline_cache_override: Option<PathBuf>,
     ) -> Self {
+        let pipeline_cache_path = pipeline_cache_override.or_else(default_gui_pipeline_cache_path);
         let frame_sink = Arc::new(FrameSink::new());
         let input_target = Arc::new(Mutex::new(None));
         let logs = Arc::new(Mutex::new(Vec::new()));
@@ -402,6 +417,7 @@ impl LaunchSession {
                     title_path,
                     device,
                     validation,
+                    pipeline_cache_path,
                     sink_bg,
                     input_bg,
                     logs_bg,
@@ -605,6 +621,7 @@ impl Drop for TempDir {
 struct SessionHostShutdownGuard {
     host: Option<Arc<SessionHostGpu>>,
     slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    pipeline_cache_saver: Option<PipelineCacheSaver>,
     quiesce: bool,
 }
 
@@ -616,6 +633,9 @@ impl SessionHostShutdownGuard {
             if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &host)) {
                 *slot = None;
             }
+        }
+        if let Some(mut saver) = self.pipeline_cache_saver.take() {
+            saver.save_once();
         }
     }
 }
@@ -673,6 +693,7 @@ pub fn run_homebrew_demo_cli(
                 None,
                 device,
                 validation,
+                None,
                 sink_bg,
                 input_bg,
                 logs_bg,
@@ -745,6 +766,7 @@ fn run_session_thread(
     title_path: Option<PathBuf>,
     device: Option<usize>,
     validation: bool,
+    pipeline_cache_path: Option<PathBuf>,
     frame_sink: Arc<FrameSink>,
     input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
     logs: Arc<Mutex<Vec<String>>>,
@@ -753,15 +775,40 @@ fn run_session_thread(
     frame_cap: Arc<AtomicU8>,
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
 ) {
+    let logs_for_cache = Arc::clone(&logs);
     run_session_thread_with_init(
         title_path,
         move || {
             let vk_ctx = GantryContext::new(validation, device, None)
                 .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
-            let host: Arc<dyn HostGpu> = Arc::new(
-                VkHost::new(vk_ctx).map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
-            );
-            Ok(host)
+            if let Some(cache_path) = pipeline_cache_path {
+                let initial_bytes = match load_pipeline_cache_bytes(&cache_path) {
+                    Ok(bytes) => bytes,
+                    Err(warn) => {
+                        push_log(&logs_for_cache, format!("Pipeline cache warning: {warn}"));
+                        Vec::new()
+                    }
+                };
+                let vk_host = Arc::new(
+                    VkHost::with_pipeline_cache(vk_ctx, &initial_bytes)
+                        .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
+                );
+                let logs_for_saver = Arc::clone(&logs_for_cache);
+                let saver = PipelineCacheSaver::for_vk_host_with_warn(
+                    cache_path,
+                    Arc::clone(&vk_host),
+                    move |msg| {
+                        push_log(&logs_for_saver, format!("Pipeline cache warning: {msg}"));
+                    },
+                );
+                Ok((vk_host as Arc<dyn HostGpu>, Some(saver)))
+            } else {
+                let host: Arc<dyn HostGpu> = Arc::new(
+                    VkHost::new(vk_ctx)
+                        .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
+                );
+                Ok((host, None))
+            }
         },
         frame_sink,
         input_target,
@@ -788,7 +835,7 @@ fn run_session_with_host(
 ) {
     run_session_thread_with_init(
         title_path,
-        move || Ok(raw_host),
+        move || Ok((raw_host, None)),
         frame_sink,
         input_target,
         logs,
@@ -811,7 +858,7 @@ fn run_session_thread_with_init<F>(
     frame_cap: Arc<AtomicU8>,
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
 ) where
-    F: FnOnce() -> Result<Arc<dyn HostGpu>>,
+    F: FnOnce() -> Result<(Arc<dyn HostGpu>, Option<PipelineCacheSaver>)>,
 {
     let baseline = validation_errors();
     let res = run_session_inner(
@@ -896,7 +943,7 @@ fn run_session_inner<F>(
     session_host_slot: &Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
 ) -> Result<()>
 where
-    F: FnOnce() -> Result<Arc<dyn HostGpu>>,
+    F: FnOnce() -> Result<(Arc<dyn HostGpu>, Option<PipelineCacheSaver>)>,
 {
     let is_homebrew = title_path.is_none();
     let _temp_guard: Option<TempDir>;
@@ -952,12 +999,13 @@ where
     nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk);
 
     push_log(logs, "Initializing GPU host...");
-    let raw_host = init_host()?;
+    let (raw_host, pipeline_cache_saver) = init_host()?;
     let session_host = Arc::new(SessionHostGpu::new(raw_host));
     *session_host_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&session_host));
     let mut session_host_guard = SessionHostShutdownGuard {
         host: Some(Arc::clone(&session_host)),
         slot: Arc::clone(session_host_slot),
+        pipeline_cache_saver,
         quiesce: true,
     };
 
