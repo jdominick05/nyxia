@@ -5,11 +5,12 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::dstorage::IID_IUNKNOWN;
 use crate::exports::ExportRegistry;
 use crate::kernel::{KernelContext, WorkerContextGuard};
 
@@ -710,6 +711,350 @@ pub unsafe extern "win64" fn win64_uninitialize_api_impl() {
     crate::trace::record_hle_call(format!("UninitializeApiImpl() (refs={next_val})"));
 }
 
+/// Mixed-endian Win32 GUID for the `XSystem` `QueryApiImpl` provider
+/// (`{E349BD1A-FC20-4E40-B99C-4178CC6B409F}`).
+pub const PROVIDER_XSYSTEM: [u8; 16] = [
+    0x1A, 0xBD, 0x49, 0xE3, 0x20, 0xFC, 0x40, 0x4E, 0xB9, 0x9C, 0x41, 0x78, 0xCC, 0x6B, 0x40, 0x9F,
+];
+/// Mixed-endian Win32 GUID for the `XSystem` `QueryApiImpl` interface
+/// (`{1861CF2E-E18B-4834-A9F5-B4A4E6EFB4CF}`).
+pub const IID_XSYSTEM_PROVIDER: [u8; 16] = [
+    0x2E, 0xCF, 0x61, 0x18, 0x8B, 0xE1, 0x34, 0x48, 0xA9, 0xF5, 0xB4, 0xA4, 0xE6, 0xEF, 0xB4, 0xCF,
+];
+/// Mixed-endian Win32 GUID for the `XGame` `QueryApiImpl` provider
+/// (`{973A344E-24BF-4D0F-8457-56C534892B29}`).
+pub const PROVIDER_XGAME: [u8; 16] = [
+    0x4E, 0x34, 0x3A, 0x97, 0xBF, 0x24, 0x0F, 0x4D, 0x84, 0x57, 0x56, 0xC5, 0x34, 0x89, 0x2B, 0x29,
+];
+/// Mixed-endian Win32 GUID for the `XGame` `QueryApiImpl` interface
+/// (`{2549F142-6419-4A06-97B5-931AAB7C2F34}`).
+pub const IID_XGAME_PROVIDER: [u8; 16] = [
+    0x42, 0xF1, 0x49, 0x25, 0x19, 0x64, 0x06, 0x4A, 0x97, 0xB5, 0x93, 0x1A, 0xAB, 0x7C, 0x2F, 0x34,
+];
+
+/// COM vtable for the `XSystem` `QueryApiImpl` provider (6 slots).
+#[repr(C)]
+pub struct IXSystemProviderVtbl {
+    /// `IUnknown::QueryInterface` (slot 0, `+0x00`).
+    pub query_interface:
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    /// `IUnknown::AddRef` (slot 1, `+0x08`).
+    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    /// `IUnknown::Release` (slot 2, `+0x10`).
+    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    /// `GetConsoleId` (slot 3, `+0x18`).
+    pub get_console_id: unsafe extern "win64" fn(
+        this: *mut c_void,
+        console_id_size: usize,
+        console_id: *mut u8,
+        console_id_used: *mut usize,
+    ) -> i32,
+    /// `GetXboxLiveSandboxId` (slot 4, `+0x20`).
+    pub get_xbox_live_sandbox_id: unsafe extern "win64" fn(
+        this: *mut c_void,
+        sandbox_id_size: usize,
+        sandbox_id: *mut u8,
+        sandbox_id_used: *mut usize,
+    ) -> i32,
+    /// `GetAppSpecificDeviceId` (slot 5, `+0x28`).
+    pub get_app_specific_device_id: unsafe extern "win64" fn(
+        this: *mut c_void,
+        app_specific_device_id_size: usize,
+        app_specific_device_id: *mut u8,
+        app_specific_device_id_used: *mut usize,
+    ) -> i32,
+}
+
+/// COM vtable for the `XGame` `QueryApiImpl` provider (5 slots).
+#[repr(C)]
+pub struct IXGameProviderVtbl {
+    /// `IUnknown::QueryInterface` (slot 0, `+0x00`).
+    pub query_interface:
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32,
+    /// `IUnknown::AddRef` (slot 1, `+0x08`).
+    pub add_ref: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    /// `IUnknown::Release` (slot 2, `+0x10`).
+    pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    /// `GetXboxTitleId` (slot 3, `+0x18`).
+    pub get_xbox_title_id: unsafe extern "win64" fn(this: *mut c_void, title_id: *mut u32) -> i32,
+    /// `LaunchTitle` (slot 4, `+0x20`).
+    pub launch_title: unsafe extern "win64" fn(this: *mut c_void, a1: usize, a2: usize, a3: usize),
+}
+
+#[repr(C)]
+struct XSystemProviderObject {
+    lp_vtbl: *const IXSystemProviderVtbl,
+    refcount: AtomicU32,
+}
+
+#[repr(C)]
+struct XGameProviderObject {
+    lp_vtbl: *const IXGameProviderVtbl,
+    refcount: AtomicU32,
+}
+
+fn com_add_ref_count(refcount: &AtomicU32) -> u32 {
+    let mut current = refcount.load(Ordering::Acquire);
+    loop {
+        if current == 0 {
+            return 0;
+        }
+        let next = current.saturating_add(1);
+        match refcount.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+unsafe fn com_release_obj<T>(this: *mut T, refcount_ptr: *const AtomicU32) -> u32 {
+    // SAFETY: caller guarantees `this` is a live `Box<T>` and `refcount_ptr` points to its refcount field.
+    let mut current = unsafe { (*refcount_ptr).load(Ordering::Acquire) };
+    loop {
+        if current == 0 {
+            return 0;
+        }
+        // SAFETY: object remains live until this CAS transitions `1 -> 0`.
+        match unsafe {
+            (*refcount_ptr).compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+        } {
+            Ok(_) => {
+                if current == 1 {
+                    // SAFETY: `this` was allocated via `Box::into_raw(Box::new(T))`
+                    // and this thread transitioned the refcount from 1 to 0.
+                    unsafe {
+                        drop(Box::from_raw(this));
+                    }
+                }
+                return current - 1;
+            }
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+unsafe fn com_query_interface_single(
+    this: *mut c_void,
+    refcount: &AtomicU32,
+    supported_iid: [u8; 16],
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` is non-null and writable.
+    unsafe {
+        *ppv = std::ptr::null_mut();
+    }
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `riid` is non-null and points to a 16-byte COM GUID.
+    let iid = unsafe { *(riid as *const [u8; 16]) };
+    if iid == IID_IUNKNOWN || iid == supported_iid {
+        if com_add_ref_count(refcount) == 0 {
+            return E_INVALIDARG;
+        }
+        // SAFETY: `ppv` is non-null and writable.
+        unsafe {
+            *ppv = this;
+        }
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "win64" fn xsystem_provider_query_interface(
+    this: *mut c_void,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` is non-null and writable.
+    unsafe {
+        *ppv = std::ptr::null_mut();
+    }
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `this` points to a live `XSystemProviderObject`.
+    let obj = unsafe { &*(this as *const XSystemProviderObject) };
+    // SAFETY: `ppv` is validated and `riid` is checked inside `com_query_interface_single`.
+    unsafe { com_query_interface_single(this, &obj.refcount, IID_XSYSTEM_PROVIDER, riid, ppv) }
+}
+
+unsafe extern "win64" fn xsystem_provider_add_ref(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` points to a live `XSystemProviderObject`.
+    let obj = unsafe { &*(this as *const XSystemProviderObject) };
+    com_add_ref_count(&obj.refcount)
+}
+
+unsafe extern "win64" fn xsystem_provider_release(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = this as *mut XSystemProviderObject;
+    // SAFETY: `obj` points to a live `XSystemProviderObject`.
+    let refcount_ptr = unsafe { std::ptr::addr_of!((*obj).refcount) };
+    // SAFETY: `obj` was allocated as `Box<XSystemProviderObject>`.
+    unsafe { com_release_obj(obj, refcount_ptr) }
+}
+
+unsafe extern "win64" fn xsystem_provider_get_console_id(
+    this: *mut c_void,
+    console_id_size: usize,
+    console_id: *mut u8,
+    console_id_used: *mut usize,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xsystem_get_console_id` with caller-validated buffers.
+    unsafe { win64_xsystem_get_console_id(console_id_size, console_id, console_id_used) }
+}
+
+unsafe extern "win64" fn xsystem_provider_get_xbox_live_sandbox_id(
+    this: *mut c_void,
+    sandbox_id_size: usize,
+    sandbox_id: *mut u8,
+    sandbox_id_used: *mut usize,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xsystem_get_xbox_live_sandbox_id` with caller-validated buffers.
+    unsafe { win64_xsystem_get_xbox_live_sandbox_id(sandbox_id_size, sandbox_id, sandbox_id_used) }
+}
+
+unsafe extern "win64" fn xsystem_provider_get_app_specific_device_id(
+    this: *mut c_void,
+    app_specific_device_id_size: usize,
+    app_specific_device_id: *mut u8,
+    app_specific_device_id_used: *mut usize,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xsystem_get_app_specific_device_id` with caller-validated buffers.
+    unsafe {
+        win64_xsystem_get_app_specific_device_id(
+            app_specific_device_id_size,
+            app_specific_device_id,
+            app_specific_device_id_used,
+        )
+    }
+}
+
+unsafe extern "win64" fn xgame_provider_query_interface(
+    this: *mut c_void,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` is non-null and writable.
+    unsafe {
+        *ppv = std::ptr::null_mut();
+    }
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `this` points to a live `XGameProviderObject`.
+    let obj = unsafe { &*(this as *const XGameProviderObject) };
+    // SAFETY: `ppv` is validated and `riid` is checked inside `com_query_interface_single`.
+    unsafe { com_query_interface_single(this, &obj.refcount, IID_XGAME_PROVIDER, riid, ppv) }
+}
+
+unsafe extern "win64" fn xgame_provider_add_ref(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` points to a live `XGameProviderObject`.
+    let obj = unsafe { &*(this as *const XGameProviderObject) };
+    com_add_ref_count(&obj.refcount)
+}
+
+unsafe extern "win64" fn xgame_provider_release(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = this as *mut XGameProviderObject;
+    // SAFETY: `obj` points to a live `XGameProviderObject`.
+    let refcount_ptr = unsafe { std::ptr::addr_of!((*obj).refcount) };
+    // SAFETY: `obj` was allocated as `Box<XGameProviderObject>`.
+    unsafe { com_release_obj(obj, refcount_ptr) }
+}
+
+unsafe extern "win64" fn xgame_provider_get_xbox_title_id(
+    this: *mut c_void,
+    title_id: *mut u32,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xgame_get_xbox_title_id` with caller-validated pointer.
+    unsafe { win64_xgame_get_xbox_title_id(title_id) }
+}
+
+unsafe extern "win64" fn xgame_provider_launch_title(
+    _this: *mut c_void,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+) {
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "IXGameProvider::LaunchTitle(a1={a1:#x}, a2={a2:#x}, a3={a3:#x}) -> noop"
+        ));
+    }
+}
+
+fn xsystem_provider_vtbl() -> &'static IXSystemProviderVtbl {
+    static VTBL: OnceLock<IXSystemProviderVtbl> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IXSystemProviderVtbl {
+            query_interface: xsystem_provider_query_interface,
+            add_ref: xsystem_provider_add_ref,
+            release: xsystem_provider_release,
+            get_console_id: xsystem_provider_get_console_id,
+            get_xbox_live_sandbox_id: xsystem_provider_get_xbox_live_sandbox_id,
+            get_app_specific_device_id: xsystem_provider_get_app_specific_device_id,
+        };
+        // SAFETY: `IXSystemProviderVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
+
+fn xgame_provider_vtbl() -> &'static IXGameProviderVtbl {
+    static VTBL: OnceLock<IXGameProviderVtbl> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IXGameProviderVtbl {
+            query_interface: xgame_provider_query_interface,
+            add_ref: xgame_provider_add_ref,
+            release: xgame_provider_release,
+            get_xbox_title_id: xgame_provider_get_xbox_title_id,
+            launch_title: xgame_provider_launch_title,
+        };
+        // SAFETY: `IXGameProviderVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
+
 /// `QueryApiImpl(provider_id, interface_id, ppv_object) -> HRESULT`.
 ///
 /// # Safety
@@ -733,13 +1078,43 @@ pub unsafe extern "win64" fn win64_query_api_impl(
         return E_INVALIDARG;
     }
     // SAFETY: caller guarantees non-null `provider_id` and `interface_id` point to 16-byte GUIDs.
-    let provider_guid = format_mixed_endian_guid(unsafe { &*provider_id });
+    let provider_bytes = unsafe { *provider_id };
     // SAFETY: caller guarantees non-null `interface_id` points to a 16-byte GUID.
-    let iid_guid = format_mixed_endian_guid(unsafe { &*interface_id });
+    let iid_bytes = unsafe { *interface_id };
+    let provider_guid = format_mixed_endian_guid(&provider_bytes);
+    let iid_guid = format_mixed_endian_guid(&iid_bytes);
+
+    let obj_ptr = match (provider_bytes, iid_bytes) {
+        (PROVIDER_XSYSTEM, IID_XSYSTEM_PROVIDER) => {
+            let obj = Box::new(XSystemProviderObject {
+                lp_vtbl: xsystem_provider_vtbl(),
+                refcount: AtomicU32::new(1),
+            });
+            Box::into_raw(obj) as *mut c_void
+        }
+        (PROVIDER_XGAME, IID_XGAME_PROVIDER) => {
+            let obj = Box::new(XGameProviderObject {
+                lp_vtbl: xgame_provider_vtbl(),
+                refcount: AtomicU32::new(1),
+            });
+            Box::into_raw(obj) as *mut c_void
+        }
+        _ => {
+            crate::trace::record_hle_call(format!(
+                "QueryApiImpl(provider={provider_guid}, iid={iid_guid}) -> E_NOINTERFACE"
+            ));
+            return E_NOINTERFACE;
+        }
+    };
+
+    // SAFETY: `ppv_object` is non-null and writable.
+    unsafe {
+        *ppv_object = obj_ptr;
+    }
     crate::trace::record_hle_call(format!(
-        "QueryApiImpl(provider={provider_guid}, iid={iid_guid}) -> E_NOINTERFACE"
+        "QueryApiImpl(provider={provider_guid}, iid={iid_guid}) -> S_OK"
     ));
-    E_NOINTERFACE
+    S_OK
 }
 
 /// `XTaskQueueCreate(work_mode, completion_mode, queue) -> HRESULT`.
