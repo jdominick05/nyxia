@@ -10383,7 +10383,9 @@ unsafe extern "win64" fn dev_get_resource_allocation_info(
         // SAFETY: `resource_descs` is non-null, `count * size_of::<D3D12_RESOURCE_DESC>()` fits
         // in `isize`, and the caller supplies `num_resource_descs` readable descriptors.
         let rd = unsafe { std::ptr::read_unaligned(resource_descs.add(i)) };
-        let Some((size, align)) = resource_alloc_info_for_desc(dev.state.host.as_ref(), &rd) else {
+        let Some((size, align)) =
+            resource_alloc_info_for_desc(dev.state.host.as_ref(), dev.state.device_origin, &rd)
+        else {
             return write_invalid();
         };
         let Some(aligned_offset) = align_up_checked(total_size, align) else {
@@ -10521,6 +10523,7 @@ fn estimate_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
 
 fn resource_alloc_info_for_desc(
     host: &dyn HostGpu,
+    origin: DeviceOrigin,
     rd: &D3D12_RESOURCE_DESC,
 ) -> Option<(u64, u64)> {
     const D3D12_SMALL_ALIGNMENT: u64 = 0x1000;
@@ -10530,6 +10533,11 @@ fn resource_alloc_info_for_desc(
     if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         if rd.width == 0 {
             return None;
+        }
+        if origin == DeviceOrigin::Xbox {
+            let align = normalize_pow2_align(rd.alignment.max(D3D12_DEFAULT_ALIGNMENT))?;
+            let size = align_up_checked(rd.width, align)?;
+            return Some((size, align));
         }
         let host_req = d3d12_resource_desc_to_gantry(rd, MemoryClass::Device, 0)
             .ok()
@@ -10560,6 +10568,25 @@ fn resource_alloc_info_for_desc(
     }
 
     let is_msaa = rd.sample_desc.count > 1;
+    if origin == DeviceOrigin::Xbox {
+        let raw_size = estimate_texture_size(rd)?;
+        let want_small = rd.alignment == D3D12_SMALL_ALIGNMENT
+            && !is_msaa
+            && raw_size <= D3D12_DEFAULT_ALIGNMENT;
+        let align = if want_small {
+            D3D12_SMALL_ALIGNMENT
+        } else {
+            let base_default = if is_msaa && rd.alignment >= D3D12_DEFAULT_MSAA_ALIGNMENT {
+                D3D12_DEFAULT_MSAA_ALIGNMENT
+            } else {
+                D3D12_DEFAULT_ALIGNMENT
+            };
+            normalize_pow2_align(rd.alignment.max(base_default))?
+        };
+        let size = align_up_checked(raw_size.max(1), align)?;
+        return Some((size, align));
+    }
+
     let mut gantry_rd = *rd;
     if gantry_rd.mip_levels == 0 {
         gantry_rd.mip_levels = expanded_mip_count(rd).min(u64::from(u16::MAX)) as u16;
@@ -10603,10 +10630,10 @@ nyxia_guest_fn! {
 /// support returning the output pointer in `rax`.
 ///
 /// Accepts both MSVC member form (`arg1 = this`, `arg2 = result`) and guest sret-first form
-/// (`arg1 = result`, `arg2 = this`) via [`device_registry::resolve_sret_call`]. Handles typeless
-/// and console-flagged textures via a deterministic mip/block-size fallback instead of failing
-/// with `u64::MAX`, and honors 4 KiB (`0x1000`) small-resource alignment for non-MSAA textures
-/// whose unaligned size is at most 64 KiB when the host allows it.
+/// (`arg1 = result`, `arg2 = this`) via [`device_registry::resolve_sret_call`]. Uses
+/// architectural D3D12 placement sizing on `DeviceOrigin::Xbox` (4 KiB small / 64 KiB default /
+/// 4 MiB MSAA) with a deterministic mip/block-size calculation rather than desktop Vulkan host
+/// memory requirements, so fixed-budget console aliasing pools are not inflated by driver padding.
 pub(crate) unsafe extern "win64" fn dev_xbox_get_resource_allocation_info1(
     arg1: *mut c_void,
     arg2: *mut c_void,
@@ -10689,7 +10716,9 @@ pub(crate) unsafe extern "win64" fn dev_xbox_get_resource_allocation_info1(
         // SAFETY: `p_resource_descs` is non-null, `count * size_of::<D3D12_RESOURCE_DESC>()`
         // fits in `isize`, and the caller supplies `num_resource_descs` readable descriptors.
         let rd = unsafe { std::ptr::read_unaligned(p_resource_descs.add(i)) };
-        let Some((size, align)) = resource_alloc_info_for_desc(dev.state.host.as_ref(), &rd) else {
+        let Some((size, align)) =
+            resource_alloc_info_for_desc(dev.state.host.as_ref(), dev.state.device_origin, &rd)
+        else {
             return write_fail(u64::MAX, 0);
         };
         let Some(aligned_offset) = align_up_checked(total_size, align) else {
