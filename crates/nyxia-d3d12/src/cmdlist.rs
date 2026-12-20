@@ -1079,11 +1079,6 @@ impl PhaseRootState {
 struct Recording {
     list_type: D3D12_COMMAND_LIST_TYPE,
     segments: Vec<Segment>,
-    /// Fresh one-shot command lists materialized when this command list is resubmitted.
-    ///
-    /// Retained until `Reset` or `Drop` so submitted replay handles stay alive while in flight
-    /// and are destroyed only after `wait_idle()`.
-    retired_replay_segments: Vec<CommandListId>,
     /// Temporary upload staging buffers referenced by recorded commands (e.g. `ClearUAV`).
     ///
     /// Kept alive until `Reset` or `Drop` so `VkHost` never invalidates the command buffer
@@ -1541,9 +1536,9 @@ impl CommandListState {
     /// device-lost/failure semantics are preserved without double-submitting a spent handle.
     /// On error, any command lists created during this call are destroyed before returning.
     ///
-    /// Returned handles are not yet retained on this command list; callers must either pass them
-    /// to [`Self::retain_replay_segments`] before submitting or destroy them if the batch is
-    /// aborted prior to submission.
+    /// Returned handles are not retained on this command list; callers must destroy every
+    /// returned handle via [`HostGpu::destroy_command_list`] immediately after submitting them
+    /// (or if the batch is aborted prior to submission).
     pub fn materialize_replay_segments(&self) -> GpuResult<Vec<CommandListId>> {
         let (snapshot, total_ops, empty): (Vec<(CommandListKind, Vec<ReplayOp>)>, usize, bool) = {
             let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
@@ -1611,13 +1606,6 @@ impl CommandListState {
         Ok(created)
     }
 
-    /// Retain freshly materialized replay [`CommandListId`] handles so they remain valid while
-    /// in flight on the GPU and are destroyed only after `wait_idle()` in `Reset` or `Drop`.
-    pub fn retain_replay_segments(&self, ids: impl IntoIterator<Item = CommandListId>) {
-        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        guard.retired_replay_segments.extend(ids);
-    }
-
     /// Return a read-only snapshot of tracked Xbox extension slot 131/132 state.
     #[must_use]
     pub fn xbox_ext_state_snapshot(&self) -> XboxCmdlistExtStateSnapshot {
@@ -1638,14 +1626,13 @@ impl Drop for CommandListState {
         if this != 0 {
             unregister_cmdlist(this as *mut c_void);
         }
-        let (segs, replay_segs, pending, was_closed) = {
+        let (segs, pending, was_closed) = {
             let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
             let segs: Vec<Segment> = guard.segments.drain(..).collect();
-            let replay_segs: Vec<CommandListId> = guard.retired_replay_segments.drain(..).collect();
             let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
-            (segs, replay_segs, pending, guard.closed)
+            (segs, pending, guard.closed)
         };
-        let quiesced = if was_closed && (!pending.is_empty() || !replay_segs.is_empty()) {
+        let quiesced = if was_closed && !pending.is_empty() {
             self.host.wait_idle().is_ok()
         } else {
             true
@@ -1653,13 +1640,10 @@ impl Drop for CommandListState {
         for seg in segs {
             self.host.destroy_command_list(seg.id);
         }
-        // Only destroy retired replay segments and scratch buffers once GPU quiescence is
-        // confirmed; on `wait_idle()` failure (e.g. device loss) intentionally skip destroying
-        // potentially in-flight GPU handles/memory.
+        // Only destroy scratch buffers once GPU quiescence is confirmed; on `wait_idle()`
+        // failure (e.g. device loss) intentionally skip destroying potentially in-flight
+        // buffer memory. Command-list handles defer destruction inside `HostGpu`.
         if quiesced {
-            for id in replay_segs {
-                self.host.destroy_command_list(id);
-            }
             for buf_id in pending {
                 self.host.destroy_buffer(buf_id);
             }
@@ -1905,7 +1889,6 @@ fn new_command_list_with_vtbl(
             ended: false,
             replay_ops: Vec::new(),
         }],
-        retired_replay_segments: Vec::new(),
         scratch_buffers: Vec::new(),
         closed: false,
         submitted_since_reset: false,
@@ -2025,12 +2008,12 @@ unsafe fn cmd_reset_inner(
             .recording
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        rec.closed && (!rec.scratch_buffers.is_empty() || !rec.retired_replay_segments.is_empty())
+        rec.closed && !rec.scratch_buffers.is_empty()
     };
     if should_wait {
-        // Wait for GPU quiescence before resetting/destroying retired replay segments or scratch
-        // buffers referenced by a previously closed (and potentially submitted) command list. On
-        // failure, leave both lists intact and fail the reset.
+        // Wait for GPU quiescence before resetting/destroying scratch buffers referenced by a
+        // previously closed (and potentially submitted) command list. On failure, leave the list
+        // intact and fail the reset.
         if obj.state.host.wait_idle().is_err() {
             crate::trace::record_cmdlist_reset_error();
             crate::trace::trace_cmdlist_lifecycle_error("Reset", "wait_idle_failed");
@@ -2045,9 +2028,6 @@ unsafe fn cmd_reset_inner(
             .unwrap_or_else(|p| p.into_inner());
         for seg in rec.segments.drain(1..) {
             obj.state.host.destroy_command_list(seg.id);
-        }
-        for id in rec.retired_replay_segments.drain(..) {
-            obj.state.host.destroy_command_list(id);
         }
         let wanted = default_kind_for_type(rec.list_type);
         let seg_id = if let Some(seg) = rec.segments.first_mut() {
@@ -7440,7 +7420,6 @@ mod tests {
         let mut rec = Recording {
             list_type: 0,
             segments: Vec::new(),
-            retired_replay_segments: Vec::new(),
             scratch_buffers: Vec::new(),
             closed: false,
             submitted_since_reset: false,
@@ -8031,7 +8010,10 @@ mod tests {
         assert_ne!(replay[0], orig);
         assert!(host.ops_for(replay[0]).is_empty());
         assert_eq!(host.created_count.load(Ordering::Relaxed), 2);
-        cl.state.retain_replay_segments(replay);
+        for id in replay {
+            host.destroy_command_list(id);
+        }
+        assert_eq!(host.live_count(), 1);
 
         drop(cl);
         assert_eq!(host.live_count(), 0);
@@ -8170,14 +8152,18 @@ mod tests {
         assert_eq!(host.ops_for(replay[0]), orig_ops);
         assert_eq!(host.live_count(), 2);
 
-        cl.state.retain_replay_segments(replay);
-        // Reset waits idle, destroys retired replay segments, and clears replay_ops.
+        for id in replay {
+            host.destroy_command_list(id);
+        }
+        assert_eq!(host.live_count(), 1);
+
+        // Reset clears replay_ops without forcing wait_idle when no scratch buffers exist.
         let wait_before = host.wait_idle_calls.load(Ordering::Relaxed);
         assert_eq!(
             unsafe { cmd_reset(cl.as_void_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) },
             S_OK
         );
-        assert!(host.wait_idle_calls.load(Ordering::Relaxed) > wait_before);
+        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), wait_before);
         assert_eq!(host.live_count(), 1);
         assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
         let orig_after_reset = cl.state.collect_closed_segments().expect("closed")[0];
@@ -8188,7 +8174,10 @@ mod tests {
         assert_eq!(post_reset_replay.len(), 1);
         assert_ne!(post_reset_replay[0], orig_after_reset);
         assert!(host.ops_for(post_reset_replay[0]).is_empty());
-        cl.state.retain_replay_segments(post_reset_replay);
+        for id in post_reset_replay {
+            host.destroy_command_list(id);
+        }
+        assert_eq!(host.live_count(), 1);
 
         drop(cl);
         assert_eq!(host.live_count(), 0);
