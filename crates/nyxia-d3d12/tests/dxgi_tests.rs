@@ -244,7 +244,8 @@ fn dxgi_factory_adapter_swapchain_and_export_table_on_mock_host() {
         assert!(!bb0.is_null());
         com_release(bb0);
 
-        // Present frame 0 -> FrameSink receives 64x64 RGBA8 frame and back buffer index advances.
+        // Present frame 0 with one-shot first-frame capture -> synchronous RGBA8 publish.
+        sink.enable_first_frame_capture();
         assert_eq!((sc_vt.present)(sc3_ptr, 0, 0), S_OK);
         assert_eq!((sc_vt.get_current_back_buffer_index)(sc3_ptr), 1);
         assert_eq!(sink.frame_count(), 1);
@@ -265,7 +266,13 @@ fn dxgi_factory_adapter_swapchain_and_export_table_on_mock_host() {
         assert_eq!(got_desc.height, 96);
         assert_eq!(got_desc.buffer_count, 3);
 
+        // Continuous readback guard uses async 2-slot ring; flush drains frame 1 in order.
+        let _rb = sink.acquire_continuous_readback();
         assert_eq!((sc_vt.present)(sc3_ptr, 0, 0), S_OK);
+        (*(sc3_ptr as *const IDXGISwapChain3))
+            .state
+            .flush_readback()
+            .expect("flush async readback");
         let frame1 = sink.latest_frame().expect("frame 1 published");
         assert_eq!(frame1.width, 128);
         assert_eq!(frame1.height, 96);

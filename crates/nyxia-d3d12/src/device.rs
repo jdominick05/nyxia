@@ -1173,6 +1173,7 @@ pub fn create_device_with_callbacks(
         virtual_allocation_query,
         None,
         None,
+        None,
         DeviceOrigin::Windows,
     )
 }
@@ -1189,6 +1190,7 @@ pub(crate) fn create_device_with_callbacks_and_origin(
     virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
     resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
     memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    dirty_page_tracker: Option<Arc<dyn crate::exports::DirtyPageTracker>>,
     device_origin: DeviceOrigin,
 ) -> ComPtr<ID3D12Device> {
     let vtbl: &'static ID3D12DeviceVtbl = match device_origin {
@@ -1201,7 +1203,7 @@ pub(crate) fn create_device_with_callbacks_and_origin(
             host,
             shader_cache: Arc::new(ShaderCache::new()),
             descriptors: Arc::new(DescriptorRegistry::new()),
-            upload_tracker: Arc::new(UploadTracker::default()),
+            upload_tracker: Arc::new(UploadTracker::with_dirty_page_tracker(dirty_page_tracker)),
             buffer_addrs: Arc::new(BufferAddressRegistry::default()),
             texture_addrs: Arc::new(TextureAddressRegistry::default()),
             dual_depth_uav_textures: Arc::new(RwLock::new(HashMap::new())),
@@ -15484,6 +15486,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             DeviceOrigin::Xbox,
         );
         let xbox_this = xbox_dev.as_ptr() as *mut c_void;
@@ -15736,6 +15739,7 @@ mod tests {
         let xbox_host = Arc::new(MockHost::new());
         let xbox_dev = create_device_with_callbacks_and_origin(
             xbox_host.clone(),
+            None,
             None,
             None,
             None,
@@ -16607,6 +16611,7 @@ mod tests {
         let pc_dev = create_device(Arc::clone(&host_dyn));
         let xbox_dev = create_device_with_callbacks_and_origin(
             Arc::clone(&host_dyn),
+            None,
             None,
             None,
             None,
