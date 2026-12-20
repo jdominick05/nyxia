@@ -93,13 +93,13 @@ use crate::trace::{
     trace_create_descriptor_heap, trace_create_pipeline_state, trace_create_pipeline_state_slot,
     trace_create_query_heap, trace_create_reserved_resource2, trace_create_sampler2,
     trace_create_shader_cache_session, trace_device_slot, trace_open_existing_heap_from_address,
-    trace_pso_diag, trace_rtv_dsv_create, trace_va_translate_miss, trace_xbox_create_command_list,
-    trace_xbox_create_command_queue, trace_xbox_create_committed_resource3,
-    trace_xbox_create_compute_pipeline_state_x, trace_xbox_create_placed_resource_x,
-    trace_xbox_create_sampler_x, trace_xbox_create_shader_resource_view_x,
-    trace_xbox_create_unordered_access_view_x, trace_xbox_get_resource_allocation_info1,
-    trace_xbox_map_virtual_memory_x, trace_xbox_schedule_frame_event_x,
-    trace_xbox_set_frame_interval_x,
+    trace_pso_diag, trace_pso_slow_compile, trace_rtv_dsv_create, trace_va_translate_miss,
+    trace_xbox_create_command_list, trace_xbox_create_command_queue,
+    trace_xbox_create_committed_resource3, trace_xbox_create_compute_pipeline_state_x,
+    trace_xbox_create_placed_resource_x, trace_xbox_create_sampler_x,
+    trace_xbox_create_shader_resource_view_x, trace_xbox_create_unordered_access_view_x,
+    trace_xbox_get_resource_allocation_info1, trace_xbox_map_virtual_memory_x,
+    trace_xbox_schedule_frame_event_x, trace_xbox_set_frame_interval_x,
 };
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -2003,7 +2003,7 @@ unsafe fn create_compute_pipeline_state_object(
             return Err(E_FAIL);
         }
     };
-    let pipe_desc = ComputePipelineDesc::new(
+    let mut pipe_desc = ComputePipelineDesc::new(
         root_signature,
         ShaderDesc::new(
             ShaderStage::Compute,
@@ -2011,6 +2011,20 @@ unsafe fn create_compute_pipeline_state_object(
             "main",
         ),
     );
+    if let Some(size) = compiled.required_subgroup_size {
+        pipe_desc = pipe_desc.with_subgroup_size(size);
+    }
+    if let (Some(ord), Some(t0)) = (ordinal, started) {
+        let compile_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        trace_pso_slow_compile(
+            ord,
+            PsoTraceStage::Compute,
+            compile_us,
+            compiled.words.len(),
+            compiled.required_subgroup_size,
+            compiled.cache_hit,
+        );
+    }
     let id = match dev.state.host.create_compute_pipeline(&pipe_desc) {
         Ok(id) => id,
         Err(err) => {
@@ -11402,5 +11416,448 @@ mod tests {
             resolve_or_auto_import_xbox_host_address(&st_import_fail, BASE, 256),
             Err("import_failed")
         );
+    }
+
+    #[test]
+    fn compute_pso_propagates_wave64_required_subgroup_size_and_none_for_lane_local() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use gantry_host_api::pipeline::ComputePipelineDesc;
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        use crate::com::IID_ID3D12PIPELINE_STATE;
+        use crate::root_sig::new_root_signature;
+        use crate::types::{D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE};
+
+        struct SubgroupRecordingHost {
+            inner: MockHost,
+            recorded: Mutex<Vec<Option<u32>>>,
+        }
+
+        impl HostGpu for SubgroupRecordingHost {
+            fn adapter_info(&self) -> &AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, buffer: BufferId) {
+                self.inner.destroy_buffer(buffer);
+            }
+            fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(buffer)
+            }
+            fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+                self.inner.buffer_address(buffer)
+            }
+            fn map_buffer(
+                &self,
+                buffer: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<MappedRange<'_>> {
+                self.inner.map_buffer(buffer, offset, size)
+            }
+            fn unmap_buffer(&self, range: MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, texture: TextureId) {
+                self.inner.destroy_texture(texture);
+            }
+            fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+                self.inner.texture_desc(texture)
+            }
+            fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, view: TextureViewId) {
+                self.inner.destroy_texture_view(view);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(heap);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                first: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, first, descriptors)
+            }
+            fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, root: RootSignatureId) {
+                self.inner.destroy_root_signature(root);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(pipeline);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.recorded
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(desc.subgroup_size);
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(pipeline);
+            }
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.inner.destroy_command_list(list);
+            }
+            fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+            fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+            fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+            fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.inner.barriers(list, barriers)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+            fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(list, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer_to_texture(list, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(list, copy)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, pipeline)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, pipeline)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, viewports)
+            }
+            fn set_scissors(&self, list: CommandListId, scissor: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scissor)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first_slot: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first_slot, views)
+            }
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+            fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+            fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+            fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+            fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(initial_value)
+            }
+            fn destroy_fence(&self, fence: FenceId) {
+                self.inner.destroy_fence(fence);
+            }
+            fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(fence)
+            }
+            fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(desc)
+            }
+            fn wait_fence(
+                &self,
+                fence: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(fence, value, timeout_ns)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, swapchain: SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+            fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+            fn acquire_next_image(
+                &self,
+                swapchain: SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+            fn present(
+                &self,
+                swapchain: SwapchainId,
+                image: AcquiredImage,
+            ) -> GpuResult<PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+            fn resize_swapchain(
+                &self,
+                swapchain: SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+            fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+                self.inner.create_heap(desc)
+            }
+            fn destroy_heap(&self, heap: HeapId) {
+                self.inner.destroy_heap(heap);
+            }
+            fn create_placed_buffer(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &BufferDesc,
+            ) -> GpuResult<BufferId> {
+                self.inner.create_placed_buffer(heap, offset, desc)
+            }
+            fn create_placed_texture(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &TextureDesc,
+            ) -> GpuResult<TextureId> {
+                self.inner.create_placed_texture(heap, offset, desc)
+            }
+        }
+
+        let build_compute_dxbc = |isa: &[u32]| -> Vec<u8> {
+            let code_off = 0x140usize;
+            let code_size = isa.len() * 4;
+            let code_end = code_off + code_size;
+            let mut fssm = vec![0u8; code_end];
+            let body_len = (fssm.len() - 16) as u32;
+            fssm[0..4].copy_from_slice(b"FSSM");
+            fssm[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+            fssm[8..12].copy_from_slice(&body_len.to_le_bytes());
+            fssm[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+            fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+            fssm[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+            fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+            fssm[0xF0..0xF4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+            fssm[0x138..0x13C].copy_from_slice(&0x008Au32.to_le_bytes());
+            fssm[0x13C..0x140].copy_from_slice(&64u32.to_le_bytes());
+            for (i, &w) in isa.iter().enumerate() {
+                let off = code_off + i * 4;
+                fssm[off..off + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&fssm).expect("zlib write");
+            let compressed = enc.finish().expect("zlib finish");
+            let mut xbch = Vec::with_capacity(0x18 + compressed.len());
+            xbch.extend_from_slice(b"XBCH");
+            xbch.extend_from_slice(&3u32.to_le_bytes());
+            xbch.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            xbch.extend_from_slice(&0u32.to_le_bytes());
+            xbch.extend_from_slice(&(fssm.len() as u32).to_le_bytes());
+            xbch.extend_from_slice(&0u32.to_le_bytes());
+            xbch.extend_from_slice(&compressed);
+
+            let mut dxil = Vec::new();
+            dxil.extend_from_slice(&0x0005_0060u32.to_le_bytes());
+            let total_dwords = (24 + 4 + xbch.len()).div_ceil(4) as u32;
+            dxil.extend_from_slice(&total_dwords.to_le_bytes());
+            dxil.extend_from_slice(b"DXIL");
+            dxil.extend_from_slice(&0x0000_0100u32.to_le_bytes());
+            dxil.extend_from_slice(&16u32.to_le_bytes());
+            dxil.extend_from_slice(&((4 + xbch.len()) as u32).to_le_bytes());
+            dxil.extend_from_slice(b"NOBC");
+            dxil.extend_from_slice(&xbch);
+
+            let chunk_off = 32usize + 4;
+            let total_len = chunk_off + 8 + dxil.len();
+            let mut dxbc = Vec::with_capacity(total_len);
+            dxbc.extend_from_slice(b"DXBC");
+            dxbc.extend_from_slice(&[0u8; 16]);
+            dxbc.extend_from_slice(&1u32.to_le_bytes());
+            dxbc.extend_from_slice(&(total_len as u32).to_le_bytes());
+            dxbc.extend_from_slice(&1u32.to_le_bytes());
+            dxbc.extend_from_slice(&(chunk_off as u32).to_le_bytes());
+            dxbc.extend_from_slice(b"DXIL");
+            dxbc.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
+            dxbc.extend_from_slice(&dxil);
+            dxbc
+        };
+
+        let host = Arc::new(SubgroupRecordingHost {
+            inner: MockHost::new(),
+            recorded: Mutex::new(Vec::new()),
+        });
+        let dyn_host: Arc<dyn HostGpu> = host.clone();
+        let dev = create_device(Arc::clone(&dyn_host));
+        let rs_id = dyn_host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("root sig");
+        let rs = new_root_signature(Arc::clone(&dyn_host), rs_id, Vec::new(), Vec::new());
+
+        // Wave64 compute shader with wave-wide SCC branch (requires subgroup size 64).
+        let w64_dxbc = build_compute_dxbc(&[
+            0x7D88_0084, // v_cmp_gt_u32 vcc, 4, v0
+            0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+            0x8A82_6A00, // s_andn2_b64 s[2:3], s[0:1], vcc
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0x7E04_0281, // v_mov_b32 v2, 1
+            0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+            0xBF81_0000, // s_endpgm
+        ]);
+        // Lane-local compute shader (no Wave64 mask ops).
+        let lane_local_dxbc = build_compute_dxbc(&[
+            0x7E04_0281, // v_mov_b32 v2, 1
+            0xBF81_0000, // s_endpgm
+        ]);
+
+        let create = |bytes: &[u8]| -> HRESULT {
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                root_signature: rs.as_ptr() as *mut c_void,
+                cs: D3D12_SHADER_BYTECODE {
+                    shader_bytecode: bytes.as_ptr() as *const c_void,
+                    byte_length: bytes.len(),
+                },
+                node_mask: 0,
+                cached_pso: std::ptr::null(),
+                cached_pso_size: 0,
+                flags: 0,
+            };
+            let mut out: *mut c_void = std::ptr::null_mut();
+            unsafe {
+                dev_create_compute_pipeline_state(
+                    dev.as_ptr() as *mut c_void,
+                    &desc,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut out,
+                )
+            }
+        };
+
+        assert_eq!(create(&w64_dxbc), S_OK, "w64 PSO create miss");
+        assert_eq!(create(&w64_dxbc), S_OK, "w64 PSO create cache hit");
+        assert_eq!(create(&lane_local_dxbc), S_OK, "lane-local PSO create");
+
+        let recorded = host.recorded.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(recorded.as_slice(), &[Some(64), Some(64), None]);
     }
 }

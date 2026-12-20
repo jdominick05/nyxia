@@ -16,9 +16,10 @@ use nyxia_d3d12::nobc_fssm::{
     MAX_FSSM_SPV_ERR_DIAG_LINES, MAX_FSSM_UNCOMPRESSED_BYTES, MAX_FSSM_VGPR_DIAG_LINES, NOBC_MAGIC,
     S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION,
     collect_uncovered_sgpr_insts_from_isa, compile_nobc_fssm_to_spirv,
-    format_fssm_compute_hdr_diag, format_fssm_compute_spv_err_diag, format_fssm_hdr_diag,
-    format_fssm_sgpr_diag, format_fssm_spv_err_diag, format_fssm_vgpr_diag, has_xbch_tail,
-    is_nobc_dxil, unpack_nobc_fssm, unpack_nobc_fssm_with_limit,
+    compile_nobc_fssm_to_spirv_with_meta, format_fssm_compute_hdr_diag,
+    format_fssm_compute_spv_err_diag, format_fssm_hdr_diag, format_fssm_sgpr_diag,
+    format_fssm_spv_err_diag, format_fssm_vgpr_diag, has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm,
+    unpack_nobc_fssm_with_limit,
 };
 use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
 use nyxia_d3d12::shader::{SPIRV_MAGIC, ShaderBridgeError, ShaderCache};
@@ -6998,21 +6999,21 @@ fn compute_branch_phi_scratch_vgpr_compiles_and_validates() {
 
 #[test]
 fn wave32_saveexec_b64_ignores_dead_high_half_and_fails_closed_on_live_scc() {
-    // Positive: s0 locally defined as a Wave32 Bool lane mask, s1 unwritten.
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+
+    // Positive (Wave32 Fragment): s0 locally defined as a Wave32 Bool lane mask, s1 unwritten.
     // `s_and_saveexec_b64 s[4:5], s[0:1]` and `s_or_saveexec_b64 s[6:7], s[4:5]`
     // with dead scc must skip the unwritten odd upper halves.
-    let isa_ok = [
+    let mut isa_ok = vec![
         sop1(0x3C, 0, 0x7E),  // s_and_saveexec_b32 s0, exec_lo (local s0; s1 unwritten)
         sop1(0x24, 4, 0),     // s_and_saveexec_b64 s[4:5], s[0:1] (scc dead)
         sop1(0x25, 6, 4),     // s_or_saveexec_b64 s[6:7], s[4:5] (scc dead)
         vop1(1, 2, 0x80 + 1), // v_mov_b32 v2, 1
-        S_ENDPGM,
     ];
-    let fssm_ok = build_compute_fssm_image(0x008A, 64, &isa_ok, &[]);
-    let dxil_ok = wrap_fssm_in_nobc_dxil(5, &fssm_ok);
-    let dxbc_ok = build_dxbc_container(&[(b"DXIL", &dxil_ok)]);
-    let c_ok = parse_dxbc_container(&dxbc_ok).unwrap();
-    let spv_ok = compile_nobc_fssm_to_spirv(&c_ok, &dxil_ok, ShaderStage::Compute, None)
+    isa_ok.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    isa_ok.push(S_ENDPGM);
+    let spv_ok = compile_ps_with_isg(&ps_isg, &isa_ok)
         .expect("Wave32 saveexec_b64 with local low half and dead scc compiles");
     assert_eq!(spv_ok[0], SPIRV_MAGIC);
     assert_eq!(
@@ -7021,23 +7022,69 @@ fn wave32_saveexec_b64_ignores_dead_high_half_and_fails_closed_on_live_scc() {
         "Wave32 saveexec_b64 spirv-val"
     );
 
-    // Negative: s_and_saveexec_b64 s[4:5], s[0:1] where scc IS live (s_cbranch_scc1).
-    let isa_live = [
+    // Negative (Wave32 Fragment): s_and_saveexec_b64 s[4:5], s[0:1] where scc IS live.
+    let mut isa_live = vec![
         sop1(0x3C, 0, 0x7E), // s_and_saveexec_b32 s0, exec_lo (s1 unwritten)
         sop1(0x24, 4, 0),    // s_and_saveexec_b64 s[4:5], s[0:1] (scc LIVE!)
         0xBF85_0001,         // s_cbranch_scc1 +1
         vop1(1, 2, 0x80),
         vop1(1, 2, 0x80 + 1),
-        S_ENDPGM,
     ];
-    let fssm_live = build_compute_fssm_image(0x008A, 64, &isa_live, &[]);
-    let dxil_live = wrap_fssm_in_nobc_dxil(5, &fssm_live);
-    let dxbc_live = build_dxbc_container(&[(b"DXIL", &dxil_live)]);
+    isa_live.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false));
+    isa_live.push(S_ENDPGM);
+    let dxil_live = wrap_fssm_in_nobc_dxil(0, &build_fssm_image(&isa_live, 3));
+    let dxbc_live = build_dxbc_container(&[
+        (b"ISG1", &ps_isg),
+        (b"OSG1", &ps_osg),
+        (b"DXIL", &dxil_live),
+    ]);
     let c_live = parse_dxbc_container(&dxbc_live).unwrap();
     assert!(matches!(
-        compile_nobc_fssm_to_spirv(&c_live, &dxil_live, ShaderStage::Compute, None),
+        compile_nobc_fssm_to_spirv(&c_live, &dxil_live, ShaderStage::Fragment, None),
         Err(ShaderBridgeError::Unsupported(
             "NOBC FSSM user SGPR binding layout unavailable: missing user-data table"
+        ))
+    ));
+
+    // Positive (Compute): Wave32-only saveexec_b32 resolves a name-only mix with
+    // saveexec_b64 / or_saveexec_b64 to Wave32 (matching gfx10-spv), compiling cleanly.
+    let isa_w32_cs = [
+        sop1(0x3C, 0, 0x7E),  // s_and_saveexec_b32 s0, exec_lo
+        sop1(0x24, 4, 0),     // s_and_saveexec_b64 s[4:5], s[0:1] (scc dead)
+        sop1(0x25, 6, 4),     // s_or_saveexec_b64 s[6:7], s[4:5] (scc dead)
+        vop1(1, 2, 0x80 + 1), // v_mov_b32 v2, 1
+        S_ENDPGM,
+    ];
+    let fssm_w32_cs = build_compute_fssm_image(0x008A, 64, &isa_w32_cs, &[]);
+    let dxil_w32_cs = wrap_fssm_in_nobc_dxil(5, &fssm_w32_cs);
+    let dxbc_w32_cs = build_dxbc_container(&[(b"DXIL", &dxil_w32_cs)]);
+    let c_w32_cs = parse_dxbc_container(&dxbc_w32_cs).unwrap();
+    let spv_w32_cs =
+        compile_nobc_fssm_to_spirv(&c_w32_cs, &dxil_w32_cs, ShaderStage::Compute, None)
+            .expect("Wave32 compute shader with saveexec_b32 + saveexec_b64 compiles as Wave32");
+    assert_eq!(spv_w32_cs[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_w32_cs),
+        None,
+        "Wave32 compute saveexec_b32 + saveexec_b64 spirv-val"
+    );
+
+    // Negative (Compute): mixing explicit hi-half register (exec_hi) with
+    // Wave32-only saveexec_b32 must fail closed.
+    let isa_mixed_cs = [
+        sop1(0x3C, 0, 0x7E),  // s_and_saveexec_b32 s0, exec_lo
+        sop1(0x03, 0x7F, 0),  // s_mov_b32 exec_hi, s0
+        vop1(1, 2, 0x80 + 1), // v_mov_b32 v2, 1
+        S_ENDPGM,
+    ];
+    let fssm_cs = build_compute_fssm_image(0x008A, 64, &isa_mixed_cs, &[]);
+    let dxil_cs = wrap_fssm_in_nobc_dxil(5, &fssm_cs);
+    let dxbc_cs = build_dxbc_container(&[(b"DXIL", &dxil_cs)]);
+    let c_cs = parse_dxbc_container(&dxbc_cs).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_cs, &dxil_cs, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM compute shader mixes hi-half Wave64 mask registers with Wave32-only mask operations"
         ))
     ));
 }
@@ -7119,6 +7166,28 @@ fn fssm_compute_spv_err_diag_child_runner() {
             Err(ShaderBridgeError::Gfx10Spv(_))
         ));
     }
+
+    // Emit an already-Wave64 compute emit_compute failure: must report
+    // `w64_ir=ok w64_emit=err(...)` directly without re-probing.
+    let w64_emit_isa = [
+        vop2(0x25, 3, 1, 0x100), // reads unmapped v1 with tidig_comp_cnt==0
+        sop1(0x10, 0, 0x6A),     // s_bcnt1_i32_b64 s0, vcc (Wave64 mask op, no exec write)
+        S_ENDPGM,
+    ];
+    let w64_emit_fssm = build_compute_fssm_image(0x008A, 64, &w64_emit_isa, &[]);
+    let w64_emit_dxil = wrap_fssm_in_nobc_dxil(5, &w64_emit_fssm);
+    let w64_emit_dxbc = build_dxbc_container(&[(b"DXIL", &w64_emit_dxil)]);
+    let w64_emit_container = parse_dxbc_container(&w64_emit_dxbc).unwrap();
+    let w64_res = compile_nobc_fssm_to_spirv(
+        &w64_emit_container,
+        &w64_emit_dxil,
+        ShaderStage::Compute,
+        None,
+    );
+    assert!(
+        matches!(w64_res, Err(ShaderBridgeError::Gfx10Spv(_))),
+        "expected Gfx10Spv error for already-Wave64 emit_compute failure, got: {w64_res:?}"
+    );
 }
 
 #[test]
@@ -7147,13 +7216,13 @@ fn fssm_compute_spv_err_diag_trace_emits_w64_probe_and_no_isa_dwords() {
         .collect();
     assert_eq!(
         err_lines.len(),
-        2,
-        "expected exactly 2 deduplicated compute fssm_spv_err_diag lines:\n{stderr}"
+        3,
+        "expected exactly 3 deduplicated compute fssm_spv_err_diag lines:\n{stderr}"
     );
     for line in &err_lines {
         assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_spv_err_diag ");
         assert!(!line.contains("be802e01") && !line.contains("bf810000"));
-        assert!(!line.contains("4a060201"));
+        assert!(!line.contains("4a060201") && !line.contains("be80106a"));
     }
     assert!(
         err_lines[0].contains("stage=compute phase=ir_build ")
@@ -7166,5 +7235,87 @@ fn fssm_compute_spv_err_diag_trace_emits_w64_probe_and_no_isa_dwords() {
             && err_lines[1].contains("local=[32,1,1] rsrc2=0x0000008a w64_ir=ok w64_emit=err("),
         "unexpected compute emit_compute line: {}",
         err_lines[1]
+    );
+    assert!(
+        err_lines[2].contains("stage=compute phase=emit_compute ")
+            && err_lines[2].contains("local=[64,1,1] rsrc2=0x0000008a w64_ir=ok w64_emit=err("),
+        "unexpected already-Wave64 compute emit_compute line: {}",
+        err_lines[2]
+    );
+}
+
+#[test]
+fn compute_wave64_fssm_compiles_validates_and_sets_subgroup_64() {
+    // Wave64 compute shader:
+    // - v_cmp_gt_u32 vcc, 4, v0
+    // - s_and_saveexec_b64 s[0:1], vcc
+    // - s_andn2_b64 s[2:3], s[0:1], vcc  (sets live SCC)
+    // - s_cbranch_scc1 +1
+    // - v_mov_b32 v2, 1
+    // - s_mov_b64 exec, s[0:1]
+    // - s_endpgm
+    let isa = [
+        0x7D88_0084,            // v_cmp_gt_u32 vcc, 4, v0
+        sop1(0x24, 0, 0x6A),    // s_and_saveexec_b64 s[0:1], vcc
+        sop2(0x15, 2, 0, 0x6A), // s_andn2_b64 s[2:3], s[0:1], vcc
+        0xBF85_0001,            // s_cbranch_scc1 +1
+        vop1(1, 2, 0x80 + 1),   // v_mov_b32 v2, 1
+        sop1(0x04, 0x7E, 0),    // s_mov_b64 exec, s[0:1]
+        S_ENDPGM,
+    ];
+    let fssm = build_compute_fssm_image(0x008A, 64, &isa, &[]);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse W64 CS DXBC");
+
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, None)
+            .expect("Wave64 compute shader compiles");
+    assert_eq!(compiled.words[0], SPIRV_MAGIC);
+    assert_eq!(compiled.required_subgroup_size, Some(64));
+    assert!(spirv_has_local_size(&compiled.words, 64, 1, 1));
+    assert_eq!(
+        validate_with_spirv_val(&compiled.words),
+        None,
+        "Wave64 compute spirv-val"
+    );
+
+    // ShaderCache must preserve required_subgroup_size on both miss and hit.
+    let cache = ShaderCache::new();
+    let miss = cache
+        .get_or_compile_with_root_info(&dxbc, ShaderStage::Compute, None)
+        .expect("cache miss compile");
+    assert!(!miss.cache_hit);
+    assert_eq!(miss.required_subgroup_size, Some(64));
+    let hit = cache
+        .get_or_compile_with_root_info(&dxbc, ShaderStage::Compute, None)
+        .expect("cache hit compile");
+    assert!(hit.cache_hit);
+    assert_eq!(hit.required_subgroup_size, Some(64));
+}
+
+#[test]
+fn compute_v_movrels_compiles_and_validates() {
+    let isa = [
+        sop1(0x03, 124, 0x80),   // s_mov_b32 m0, 0
+        vop1(1, 4, 0x80 + 10),   // v_mov_b32 v4, 10
+        vop1(1, 5, 0x80 + 20),   // v_mov_b32 v5, 20
+        vop1(0x43, 6, 0x104),    // v_movrels_b32 v6, v4
+        vop2(0x25, 7, 6, 0x100), // v_add_nc_u32 v7, v0, v6
+        S_ENDPGM,
+    ];
+    let fssm = build_compute_fssm_image(0x008A, 64, &isa, &[]);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse v_movrels CS DXBC");
+
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Compute, None)
+        .expect("compute shader with v_movrels_b32 compiles");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(spirv_has_local_size(&spv, 64, 1, 1));
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "compute v_movrels_b32 spirv-val"
     );
 }

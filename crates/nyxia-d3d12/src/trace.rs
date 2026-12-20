@@ -1806,6 +1806,58 @@ pub fn trace_pso_diag(event: PsoDiagEvent) {
     eprintln!("{}", format_pso_diag_trace(event));
 }
 
+/// Compile-duration threshold (microseconds) for emitting `pso_slow_compile`.
+pub const PSO_SLOW_COMPILE_THRESHOLD_US: u64 = 500_000;
+
+/// SPIR-V word-count threshold for emitting `pso_slow_compile`.
+pub const PSO_SLOW_COMPILE_THRESHOLD_WORDS: usize = 65_536;
+
+/// Pure single-line formatter for pre-host slow or large PSO compilation diagnostics.
+///
+/// Contains only scalar counters, stage label, cache flag, and optional subgroup size
+/// (`none` or integer); zero host paths, raw pointers, or ISA dwords.
+#[must_use]
+pub fn format_pso_slow_compile_trace(
+    ordinal: u64,
+    stage: PsoTraceStage,
+    compile_us: u64,
+    spirv_words: usize,
+    subgroup: Option<u32>,
+    cache_hit: bool,
+) -> String {
+    let subgroup_desc = match subgroup {
+        Some(size) => size.to_string(),
+        None => "none".to_string(),
+    };
+    format!(
+        "[nyxia-d3d12] pso_slow_compile ordinal={ordinal} stage={} compile_us={compile_us} spirv_words={spirv_words} subgroup={subgroup_desc} cache_hit={cache_hit}",
+        stage.as_str(),
+    )
+}
+
+/// Emit one pre-host `pso_slow_compile` line when `NYXIA_TRACE_D3D12` is enabled
+/// and either the compile duration or SPIR-V word count meets its threshold.
+pub fn trace_pso_slow_compile(
+    ordinal: u64,
+    stage: PsoTraceStage,
+    compile_us: u64,
+    spirv_words: usize,
+    subgroup: Option<u32>,
+    cache_hit: bool,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if compile_us < PSO_SLOW_COMPILE_THRESHOLD_US && spirv_words < PSO_SLOW_COMPILE_THRESHOLD_WORDS
+    {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_pso_slow_compile_trace(ordinal, stage, compile_us, spirv_words, subgroup, cache_hit)
+    );
+}
+
 /// Classify a [`crate::shader::ShaderBridgeError`] into a privacy-safe category and static label.
 #[must_use]
 pub fn classify_shader_bridge_error(
@@ -4329,5 +4381,35 @@ mod tests {
 
         // Disabled emitter must be a safe zero-work no-op.
         trace_cmdlist_draw_diag(&indexed);
+    }
+
+    #[test]
+    fn format_pso_slow_compile_trace_formats_subgroup_and_counters_without_leaks() {
+        let with_subgroup = format_pso_slow_compile_trace(
+            7,
+            PsoTraceStage::Compute,
+            750_000,
+            12_345,
+            Some(64),
+            false,
+        );
+        assert_eq!(
+            with_subgroup,
+            "[nyxia-d3d12] pso_slow_compile ordinal=7 stage=compute compile_us=750000 spirv_words=12345 subgroup=64 cache_hit=false"
+        );
+        assert!(!with_subgroup.contains('\n') && !with_subgroup.contains('\r'));
+        assert!(!with_subgroup.contains("0x"));
+
+        let without_subgroup =
+            format_pso_slow_compile_trace(8, PsoTraceStage::Compute, 120, 70_000, None, true);
+        assert_eq!(
+            without_subgroup,
+            "[nyxia-d3d12] pso_slow_compile ordinal=8 stage=compute compile_us=120 spirv_words=70000 subgroup=none cache_hit=true"
+        );
+        assert_eq!(PSO_SLOW_COMPILE_THRESHOLD_US, 500_000);
+        assert_eq!(PSO_SLOW_COMPILE_THRESHOLD_WORDS, 65_536);
+
+        // Disabled emitter must be a safe zero-work no-op.
+        trace_pso_slow_compile(1, PsoTraceStage::Compute, 999_999, 99_999, Some(64), false);
     }
 }

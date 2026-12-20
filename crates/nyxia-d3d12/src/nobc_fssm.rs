@@ -54,7 +54,7 @@ use gfx10_spv::spirv::{
 use crate::dxbc::{DxbcContainer, DxbcSignatureElement};
 use crate::dxil::parse_dxil_program_header_raw;
 use crate::root_sig::{NyrsRootSignature, RootParamMeta};
-use crate::shader::ShaderBridgeError;
+use crate::shader::{CompiledSpirv, ShaderBridgeError};
 
 /// 4-byte sentinel indicating stripped DXIL bitcode (`b"NOBC"`).
 pub const NOBC_MAGIC: [u8; 4] = *b"NOBC";
@@ -352,6 +352,7 @@ struct FssmSgprDiagCtx<'a> {
     swappc_skip: Option<&'static str>,
     prim_skips: HashMap<u8, String>,
     m0_other: Option<&'static str>,
+    suppress_diag: bool,
 }
 
 impl FssmSgprDiagCtx<'_> {
@@ -1568,7 +1569,7 @@ fn maybe_emit_fssm_sgpr_diag(
     user_data: &[FssmUserDataEntry],
     root_sig: Option<&NyrsRootSignature>,
 ) {
-    if !crate::trace::d3d12_trace_enabled() || SGPR_DIAG_DEDUPER.is_full() {
+    if ctx.suppress_diag || !crate::trace::d3d12_trace_enabled() || SGPR_DIAG_DEDUPER.is_full() {
         return;
     }
     let stage = stage_label(Some(ctx.stage));
@@ -1725,8 +1726,7 @@ struct FssmComputeW64EmitCtx<'a> {
     container: &'a DxbcContainer<'a>,
     decoded: &'a [gfx10::Instruction],
     covered_sgprs: &'a [bool; FIRST_SPECIAL_SGPR as usize],
-    root_block: &'a RootBlock,
-    bindings: &'a [(u8, SgprBinding)],
+    root_sig: Option<&'a NyrsRootSignature>,
 }
 
 fn probe_compute_w64_emit(
@@ -1743,6 +1743,37 @@ fn probe_compute_w64_emit(
         &[],
         ctx.covered_sgprs,
     );
+    if meta
+        .tg_size_sgpr
+        .is_some_and(|s| real_sgpr_reads.contains(&s))
+    {
+        return Err("NOBC FSSM compute TG_SIZE_EN / GroupInfo input unsupported".to_string());
+    }
+    let user_sgpr_reads: BTreeSet<u8> = real_sgpr_reads
+        .iter()
+        .copied()
+        .filter(|&sgpr| !meta.is_system_sgpr(sgpr))
+        .collect();
+    let diag_ctx = FssmSgprDiagCtx {
+        stage: ShaderStage::Compute,
+        program: w64_program,
+        unpacked,
+        swappc_skip: None,
+        prim_skips: HashMap::new(),
+        m0_other: None,
+        suppress_diag: true,
+    };
+    let (root_block, bindings) = build_root_layout_and_bindings(
+        &user_sgpr_reads,
+        &unpacked.user_data,
+        &unpacked.table1,
+        ctx.root_sig,
+        &diag_ctx,
+    )
+    .map_err(|e| e.to_string())?;
+    if bindings.iter().any(|&(sgpr, _)| meta.is_system_sgpr(sgpr)) {
+        return Err("NOBC FSSM compute user-data SGPR overlaps system SGPR".to_string());
+    }
     let io_inputs = derive_stage_inputs(
         w64_program,
         ctx.container,
@@ -1764,8 +1795,8 @@ fn probe_compute_w64_emit(
     emit_compute_root_with(
         w64_program,
         &io,
-        ctx.root_block,
-        ctx.bindings,
+        &root_block,
+        &bindings,
         meta.local_size,
         lds_bytes,
         EmitOptions::default(),
@@ -1780,6 +1811,7 @@ fn maybe_emit_fssm_spv_err_diag(
     err: &gfx10_spv::ShaderError,
     unpacked: &UnpackedFssm,
     compute_meta: Option<FssmComputeMeta>,
+    compiled_wave64: bool,
     w64_emit_ctx: Option<&FssmComputeW64EmitCtx<'_>>,
 ) {
     if !crate::trace::d3d12_trace_enabled() || SPV_ERR_DIAG_DEDUPER.is_full() {
@@ -1799,6 +1831,26 @@ fn maybe_emit_fssm_spv_err_diag(
         unpacked.code_end,
     );
     if stage == ShaderStage::Compute {
+        if compiled_wave64 {
+            let (w64_ir_status, w64_emit_status) = match phase {
+                "emit_compute" => (Ok(()), Some(Err(err_str.as_str()))),
+                _ => (Err(err_str.as_str()), None),
+            };
+            eprintln!(
+                "{}",
+                format_fssm_compute_spv_err_diag(
+                    phase,
+                    &err_str,
+                    hdr,
+                    &unpacked.raw,
+                    compute_meta.map(|m| m.local_size),
+                    compute_meta.map(|m| m.rsrc2),
+                    w64_ir_status,
+                    w64_emit_status,
+                )
+            );
+            return;
+        }
         let w64_ir_res = ir::build(&unpacked.isa, true, 256);
         let w64_emit_owned = match (&w64_ir_res, compute_meta, w64_emit_ctx) {
             (Ok(w64_prog), Some(meta), Some(ctx)) if phase == "emit_compute" => {
@@ -2904,6 +2956,161 @@ fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
+fn sop_touches_scalar_mask(dst: Option<Operand>, src: &[Operand], expected_dwords: u8) -> bool {
+    dst.into_iter().chain(src.iter().copied()).any(|op| {
+        matches!(
+            op,
+            Operand::Scalar {
+                code: 106 | 126,
+                dwords,
+            } if dwords == expected_dwords
+        )
+    })
+}
+
+fn fields_has_exec_hi_mask(fields: &Fields) -> bool {
+    let is_exec_hi = |op: Operand| matches!(op, Operand::Scalar { code: 127, .. });
+    match fields {
+        Fields::Sop { dst, src, .. } => {
+            dst.is_some_and(is_exec_hi) || src.iter().copied().any(is_exec_hi)
+        }
+        Fields::Sopp { .. } => false,
+        Fields::Smem {
+            data,
+            base,
+            soffset,
+            ..
+        } => data.is_some_and(is_exec_hi) || is_exec_hi(*base) || is_exec_hi(*soffset),
+        Fields::Valu(v) => {
+            v.dst.is_some_and(is_exec_hi)
+                || v.carry.is_some_and(is_exec_hi)
+                || v.src.iter().copied().any(is_exec_hi)
+        }
+        Fields::Vintrp { dst, src, attr } => {
+            is_exec_hi(*dst) || is_exec_hi(*src) || is_exec_hi(*attr)
+        }
+        Fields::Ds {
+            dst, addr, data, ..
+        } => {
+            dst.is_some_and(is_exec_hi)
+                || addr.is_some_and(is_exec_hi)
+                || data.iter().copied().any(is_exec_hi)
+        }
+        Fields::Buffer {
+            data,
+            addr,
+            rsrc,
+            soffset,
+            ..
+        } => {
+            data.is_some_and(is_exec_hi)
+                || is_exec_hi(*addr)
+                || is_exec_hi(*rsrc)
+                || is_exec_hi(*soffset)
+        }
+        Fields::Image {
+            data,
+            addr,
+            rsrc,
+            sampler,
+            ..
+        } => {
+            is_exec_hi(*data)
+                || addr.iter().copied().any(is_exec_hi)
+                || is_exec_hi(*rsrc)
+                || sampler.is_some_and(is_exec_hi)
+        }
+        Fields::Flat {
+            dst,
+            addr,
+            data,
+            saddr,
+            ..
+        } => {
+            dst.is_some_and(is_exec_hi)
+                || addr.is_some_and(is_exec_hi)
+                || data.is_some_and(is_exec_hi)
+                || saddr.is_some_and(is_exec_hi)
+        }
+        Fields::Exp { src, .. } => src.iter().flatten().copied().any(is_exec_hi),
+    }
+}
+
+/// Detect whether a decoded compute shader executes in Wave64 mode.
+///
+/// Scans all instruction encodings for explicit `exec_hi` (`127`) mask operands
+/// and classifies SALU mask ops:
+/// - Explicit `exec_hi` (`has_exec_hi`): any operand referencing `127` (`exec_hi`)
+///   in any encoding (unambiguous Wave64 register usage). Note that `vcc_hi` (`107`)
+///   is intentionally excluded because in Wave32 on GFX10.3 (and `gfx10-spv`),
+///   `vcc_hi` is a legal ordinary scratch SGPR (`Ty::U32`).
+/// - Strong Wave32 (`has_strong_w32`): `s_*_saveexec_b32`, `s_*_wrexec_b32`, `s_wqm_b32`.
+/// - 64-bit exec/wqm (`has_b64_saveexec_wqm`): `s_*_saveexec_b64`, `s_*_wrexec_b64`,
+///   `s_wqm_b64` (modeled by `gfx10-spv` in both Wave32 and Wave64, so Wave32-only
+///   ops take precedence when no explicit `exec_hi` register is used).
+/// - Pair Wave64 (`has_pair_w64`): any `Fields::Sop` op touching
+///   `Operand::Scalar { code: 106 | 126, dwords: 2 }` (regardless of suffix, covering
+///   `_b64`, `_i64`, `_u64`, `s_cmp_*_u64`, etc.).
+/// - Low-half 32-bit (`has_lo_b32`): any `Fields::Sop` op touching
+///   `Operand::Scalar { code: 106 | 126, dwords: 1 }`.
+///
+/// SOPP branch ops (`s_cbranch_vccz`, `s_cbranch_vccnz`, `s_cbranch_execz`,
+/// `s_cbranch_execnz`) are wave-width-neutral in GFX10.3 (identical opcode in
+/// Wave32 and Wave64) and are intentionally not treated as Wave64-only evidence.
+/// Fails closed when explicit `exec_hi` contradicts Wave32-only ops or when
+/// 32-bit and 64-bit mask ops mix without an unambiguous wave-width indicator.
+pub fn detect_compute_wave64(decoded: &[gfx10::Instruction]) -> Result<bool, ShaderBridgeError> {
+    let mut has_exec_hi = false;
+    let mut has_b64_saveexec_wqm = false;
+    let mut has_strong_w32 = false;
+    let mut has_pair_w64 = false;
+    let mut has_lo_b32 = false;
+    for inst in decoded {
+        let fields = inst.fields(false);
+        if fields_has_exec_hi_mask(&fields) {
+            has_exec_hi = true;
+        }
+        let Some(name) = inst.name() else {
+            continue;
+        };
+        let Fields::Sop { dst, src, .. } = fields else {
+            continue;
+        };
+        if name.ends_with("_saveexec_b64") || name.ends_with("_wrexec_b64") || name == "s_wqm_b64" {
+            has_b64_saveexec_wqm = true;
+        }
+        if name.ends_with("_saveexec_b32") || name.ends_with("_wrexec_b32") || name == "s_wqm_b32" {
+            has_strong_w32 = true;
+        }
+        if sop_touches_scalar_mask(dst, &src, 2) {
+            has_pair_w64 = true;
+        }
+        if sop_touches_scalar_mask(dst, &src, 1) {
+            has_lo_b32 = true;
+        }
+    }
+    if has_exec_hi && has_strong_w32 {
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM compute shader mixes hi-half Wave64 mask registers with Wave32-only mask operations",
+        ));
+    }
+    if has_exec_hi {
+        return Ok(true);
+    }
+    if has_strong_w32 {
+        return Ok(false);
+    }
+    if has_b64_saveexec_wqm {
+        return Ok(true);
+    }
+    if has_pair_w64 && has_lo_b32 {
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM compute shader mixes 32-bit and 64-bit mask operations without unambiguous wave width",
+        ));
+    }
+    Ok(has_pair_w64)
+}
+
 /// Unpack a stripped `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 shader and
 /// compile its GFX10.3 machine code to Vulkan 1.3 SPIR-V via `gfx10-spv`.
 ///
@@ -2917,6 +3124,19 @@ pub fn compile_nobc_fssm_to_spirv(
     expected_stage: ShaderStage,
     root_sig: Option<&NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
+    compile_nobc_fssm_to_spirv_with_meta(container, dxil_bytes, expected_stage, root_sig)
+        .map(|c| c.words)
+}
+
+/// Unpack a stripped `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 shader and
+/// compile its GFX10.3 machine code to Vulkan 1.3 SPIR-V plus required subgroup
+/// size metadata via `gfx10-spv`.
+pub fn compile_nobc_fssm_to_spirv_with_meta(
+    container: &DxbcContainer<'_>,
+    dxil_bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&NyrsRootSignature>,
+) -> Result<CompiledSpirv, ShaderBridgeError> {
     let unpacked =
         unpack_nobc_fssm_with_diag_ctx(dxil_bytes, MAX_FSSM_UNCOMPRESSED_BYTES, root_sig)?;
     match unpacked.stage {
@@ -2956,14 +3176,37 @@ pub fn compile_nobc_fssm_to_spirv(
         None
     };
 
+    // Validate raw decoding upfront and detect Wave64 lane-mask usage for compute.
+    let decoded = gfx10::decode(&unpacked.isa).map_err(|e| {
+        maybe_emit_fssm_spv_err_diag(
+            expected_stage,
+            "decode",
+            &e,
+            &unpacked,
+            compute_meta,
+            false,
+            None,
+        );
+        ShaderBridgeError::Gfx10Spv(e)
+    })?;
+    let wave64 = if expected_stage == ShaderStage::Compute {
+        detect_compute_wave64(&decoded)?
+    } else {
+        false
+    };
     let spv_err = |phase: &'static str, err: gfx10_spv::ShaderError| -> ShaderBridgeError {
-        maybe_emit_fssm_spv_err_diag(expected_stage, phase, &err, &unpacked, compute_meta, None);
+        maybe_emit_fssm_spv_err_diag(
+            expected_stage,
+            phase,
+            &err,
+            &unpacked,
+            compute_meta,
+            wave64,
+            None,
+        );
         ShaderBridgeError::Gfx10Spv(err)
     };
-
-    // Validate raw decoding upfront and build wave32 SSA IR.
-    let decoded = gfx10::decode(&unpacked.isa).map_err(|e| spv_err("decode", e))?;
-    let mut program = ir::build(&unpacked.isa, false, 256).map_err(|e| spv_err("ir_build", e))?;
+    let mut program = ir::build(&unpacked.isa, wave64, 256).map_err(|e| spv_err("ir_build", e))?;
 
     validate_stage_exports(&program, expected_stage)?;
 
@@ -3009,6 +3252,7 @@ pub fn compile_nobc_fssm_to_spirv(
         swappc_skip,
         prim_skips,
         m0_other,
+        suppress_diag: false,
     };
     let (root_block, bindings) = build_root_layout_and_bindings(
         &user_sgpr_reads,
@@ -3048,7 +3292,7 @@ pub fn compile_nobc_fssm_to_spirv(
             patched_isa[off..end].copy_from_slice(&S_NOP_0.to_le_bytes());
         }
         program =
-            ir::build(&patched_isa, false, 256).map_err(|e| spv_err("ir_build_patched", e))?;
+            ir::build(&patched_isa, wave64, 256).map_err(|e| spv_err("ir_build_patched", e))?;
     }
 
     let io_inputs = derive_stage_inputs(
@@ -3100,8 +3344,7 @@ pub fn compile_nobc_fssm_to_spirv(
                     container,
                     decoded: &decoded,
                     covered_sgprs: &covered_sgprs,
-                    root_block: &root_block,
-                    bindings: &bindings,
+                    root_sig,
                 };
                 maybe_emit_fssm_spv_err_diag(
                     expected_stage,
@@ -3109,6 +3352,7 @@ pub fn compile_nobc_fssm_to_spirv(
                     &e,
                     &unpacked,
                     compute_meta,
+                    wave64,
                     Some(&probe_ctx),
                 );
                 ShaderBridgeError::Gfx10Spv(e)
@@ -3117,7 +3361,10 @@ pub fn compile_nobc_fssm_to_spirv(
         _ => unreachable!("guarded above"),
     };
 
-    Ok(module.words)
+    Ok(CompiledSpirv {
+        words: module.words,
+        required_subgroup_size: module.required_subgroup_size,
+    })
 }
 
 fn root_block_from_nyrs(rs: &NyrsRootSignature) -> Result<RootBlock, ShaderBridgeError> {
@@ -5624,5 +5871,230 @@ mod tests {
                 Err::<ir::Program, _>("w64\nfail")
             });
         assert_eq!(both_err, "w32=err(w32 fail),w64=err(w64 fail)");
+    }
+
+    #[test]
+    fn detect_compute_wave64_classifies_mask_ops() {
+        let decode_words = |words: &[u32]| {
+            let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+            gfx10::decode(&bytes).expect("decode")
+        };
+        let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+        let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+            0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+        };
+        let sopc =
+            |op: u32, ssrc0: u32, ssrc1: u32| 0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0;
+
+        // Pure Wave64 mask ops -> Ok(true).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x24, 0, 0x6A), // s_and_saveexec_b64 s[0:1], vcc
+                S_ENDPGM,
+            ])),
+            Ok(true)
+        ));
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x04, 0x7E, 0x6A), // s_mov_b64 exec, vcc
+                S_ENDPGM,
+            ])),
+            Ok(true)
+        ));
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop2(0x15, 0x6A, 0x7E, 0), // s_andn2_b64 vcc, exec, s[0:1]
+                S_ENDPGM,
+            ])),
+            Ok(true)
+        ));
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x10, 0, 0x6A), // s_bcnt1_i32_b64 s0, vcc
+                S_ENDPGM,
+            ])),
+            Ok(true)
+        ));
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x0A, 0, 0), // s_wqm_b64 s[0:1], s[0:1]
+                S_ENDPGM,
+            ])),
+            Ok(true)
+        ));
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x3A, 0, 0), // s_andn2_wrexec_b64 s[0:1], s[0:1]
+                S_ENDPGM,
+            ])),
+            Ok(true)
+        ));
+
+        // Split Wave64 exec (exec_lo + exec_hi) -> Ok(true).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x03, 0x7E, 0), // s_mov_b32 exec_lo, s0
+                sop1(0x03, 0x7F, 1), // s_mov_b32 exec_hi, s1
+                S_ENDPGM,
+            ])),
+            Ok(true)
+        ));
+
+        // Strong Wave64 + 32-bit low-half op -> Ok(true).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x24, 0, 0x6A),    // s_and_saveexec_b64 s[0:1], vcc
+                sop1(0x1D, 0x7E, 0x80), // s_bitset1_b32 exec_lo, 0
+                S_ENDPGM,
+            ])),
+            Ok(true)
+        ));
+
+        // Non-_b64 2-dword SALU ops (_u64 / _i64) on vcc/exec -> Ok(true).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sopc(0x12, 0x6A, 0), // s_cmp_eq_u64 vcc, s[0:1]
+                S_ENDPGM,
+            ])),
+            Ok(true)
+        ));
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop2(0x23, 0x6A, 0, 2), // s_ashr_i64 vcc, s[0:1], s2
+                S_ENDPGM,
+            ])),
+            Ok(true)
+        ));
+
+        // `vcc_hi` (107) is an ordinary scratch SGPR in Wave32 (gfx10-spv Ty::U32),
+        // so it must NOT trigger Wave64 or conflict with Wave32-only saveexec_b32.
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x03, 0x6B, 0), // s_mov_b32 vcc_hi, s0
+                S_ENDPGM,
+            ])),
+            Ok(false)
+        ));
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x3C, 4, 0x7E), // s_and_saveexec_b32 s4, exec_lo
+                sop1(0x03, 0x6B, 0), // s_mov_b32 vcc_hi, s0
+                S_ENDPGM,
+            ])),
+            Ok(false)
+        ));
+
+        // VALU v_readlane_b32 / v_writelane_b32 referencing exec_hi (127) -> Ok(true).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                0xD760_007F, // v_readlane_b32 exec_hi, v0, s0 (w0)
+                0x0000_0100, // (w1)
+                S_ENDPGM,
+            ])),
+            Ok(true)
+        ));
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                0xD761_0000, // v_writelane_b32 v0, exec_hi, s0 (w0)
+                0x0000_007F, // (w1)
+                S_ENDPGM,
+            ])),
+            Ok(true)
+        ));
+
+        // Pure Wave32 mask ops -> Ok(false).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x3C, 0, 0x7E), // s_and_saveexec_b32 s0, exec_lo
+                S_ENDPGM,
+            ])),
+            Ok(false)
+        ));
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x03, 0x7E, 0x6A), // s_mov_b32 exec_lo, vcc_lo
+                S_ENDPGM,
+            ])),
+            Ok(false)
+        ));
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop2(0x0E, 0x6A, 0x7E, 0), // s_and_b32 vcc_lo, exec_lo, s0
+                S_ENDPGM,
+            ])),
+            Ok(false)
+        ));
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x09, 0, 0), // s_wqm_b32 s0, s0
+                S_ENDPGM,
+            ])),
+            Ok(false)
+        ));
+
+        // Wave32 strong + *_b64 lane-mask op (gfx10-spv Wave32 form) -> Ok(false).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x3C, 0, 0x7E),    // s_and_saveexec_b32 s0, exec_lo
+                sop2(0x0F, 0x6A, 0, 2), // s_and_b64 vcc, s[0:1], s[2:3]
+                S_ENDPGM,
+            ])),
+            Ok(false)
+        ));
+
+        // Wave32-only saveexec_b32 resolves name-only saveexec_b64 mix to Wave32 (matching gfx10-spv).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x24, 0, 0x6A), // s_and_saveexec_b64 s[0:1], vcc
+                sop1(0x3C, 4, 0x7E), // s_and_saveexec_b32 s4, exec_lo
+                S_ENDPGM,
+            ])),
+            Ok(false)
+        ));
+
+        // Explicit hi-half register (exec_hi) contradicting Wave32-only saveexec_b32 -> Err(Unsupported).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x3C, 4, 0x7E), // s_and_saveexec_b32 s4, exec_lo
+                sop1(0x03, 0x7F, 0), // s_mov_b32 exec_hi, s0
+                S_ENDPGM,
+            ])),
+            Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM compute shader mixes hi-half Wave64 mask registers with Wave32-only mask operations"
+            ))
+        ));
+
+        // Ambiguous pair _b64 + low-half _b32 without strong indicator -> Err(Unsupported).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop2(0x0F, 0x6A, 0, 2), // s_and_b64 vcc, s[0:1], s[2:3]
+                sop1(0x03, 0x7E, 0),    // s_mov_b32 exec_lo, s0
+                S_ENDPGM,
+            ])),
+            Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM compute shader mixes 32-bit and 64-bit mask operations without unambiguous wave width"
+            ))
+        ));
+
+        // SOPP s_cbranch_execz alone is wave-width-neutral -> Ok(false).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                0xBF88_0001, // s_cbranch_execz +1 -> S_ENDPGM
+                S_NOP_0,
+                S_ENDPGM,
+            ])),
+            Ok(false)
+        ));
+
+        // Straight-line / non-mask _b64 or _b32 ops -> Ok(false).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                0x4A06_0302u32,   // v_add_nc_u32 v3, v2, v1
+                sop1(0x04, 0, 2), // s_mov_b64 s[0:1], s[2:3]
+                sop1(0x03, 4, 5), // s_mov_b32 s4, s5
+                S_ENDPGM,
+            ])),
+            Ok(false)
+        ));
     }
 }
