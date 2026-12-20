@@ -209,11 +209,12 @@ use crate::types::{
     DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB,
     DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM,
     DXGI_FORMAT_BC6H_SF16, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM,
-    DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT,
-    DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-    DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R24G8_TYPELESS,
-    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT,
-    DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN,
+    DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D16_UNORM_S8_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT,
+    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G8X24_TYPELESS,
+    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_X16_TYPELESS_G8_UINT,
     DXGI_SAMPLE_DESC, XBOX_CONSOLE_RESOURCE_FLAGS_MASK, d3d12_barrier_layout_to_gantry,
     d3d12_committed_resource_footprint, d3d12_depth_to_gantry,
     d3d12_guest_committed_resource_attributes, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
@@ -1449,7 +1450,10 @@ fn format_support_for_dxgi(format: DXGI_FORMAT) -> (u32, u32) {
                 | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX
                 | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX,
         ),
-        DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_D24_UNORM_S8_UINT => (
+        DXGI_FORMAT_D32_FLOAT
+        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+        | DXGI_FORMAT_D24_UNORM_S8_UINT
+        | DXGI_FORMAT_D16_UNORM_S8_UINT => (
             D3D12_FORMAT_SUPPORT1_TEXTURE2D
                 | D3D12_FORMAT_SUPPORT1_TEXTURECUBE
                 | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
@@ -3575,7 +3579,10 @@ fn depth_stencil_plane_srv_format(
 ) -> Option<Format> {
     match (view_dxgi_fmt, resource_fmt) {
         (
-            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+            | DXGI_FORMAT_R16_UNORM_X8_TYPELESS
+            | DXGI_FORMAT_X16_TYPELESS_G8_UINT,
             Format::D32FloatS8Uint,
         ) => Some(Format::D32FloatS8Uint),
         (
@@ -3603,12 +3610,17 @@ fn resolve_non_dual_depth_srv_format(resource_fmt: Format, view_fmt: Format) -> 
 ///
 /// Sampled image descriptors cannot use combined `TextureAspect::DepthStencil`.
 /// For `D32FloatS8Uint` and `D24UnormS8Uint`, stencil-plane DXGI view formats
-/// (`22` / `47`) select [`TextureAspect::Stencil`], while depth-plane formats
-/// (`21` / `46`), `DXGI_FORMAT_UNKNOWN`, and combined formats select
+/// (`22` / `47` / `120`) select [`TextureAspect::Stencil`], while depth-plane formats
+/// (`21` / `46` / `119`), `DXGI_FORMAT_UNKNOWN`, and combined formats select
 /// [`TextureAspect::Depth`].
 fn srv_aspect_for_format(view_dxgi_fmt: DXGI_FORMAT, target_fmt: Format) -> TextureAspect {
     match target_fmt {
-        Format::D32FloatS8Uint if view_dxgi_fmt == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT => {
+        Format::D32FloatS8Uint
+            if matches!(
+                view_dxgi_fmt,
+                DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X16_TYPELESS_G8_UINT
+            ) =>
+        {
             TextureAspect::Stencil
         }
         Format::D32FloatS8Uint => TextureAspect::Depth,
@@ -3740,7 +3752,9 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
                     let fmt = if d.format == DXGI_FORMAT_UNKNOWN {
                         format
                     } else {
-                        dxgi_to_format(d.format).unwrap_or(format)
+                        dxgi_to_format(d.format)
+                            .or_else(|| depth_stencil_plane_srv_format(d.format, format))
+                            .unwrap_or(format)
                     };
                     let base_mip = (d.first_element_or_mip & 0xFFFF_FFFF) as u32;
                     let raw_mip_hi = (d.first_element_or_mip >> 32) as u32;
@@ -9529,7 +9543,8 @@ fn xbox_slot133_dual_depth_uav_desc(
     }
     if matches!(
         rd.format,
-        DXGI_FORMAT_D24_UNORM_S8_UINT
+        DXGI_FORMAT_D16_UNORM_S8_UINT
+            | DXGI_FORMAT_D24_UNORM_S8_UINT
             | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
             | DXGI_FORMAT_R24G8_TYPELESS
             | DXGI_FORMAT_R32G8X24_TYPELESS
@@ -10428,25 +10443,26 @@ fn xbox_fallback_format_block_info(fmt: DXGI_FORMAT) -> Option<(u64, u64)> {
     match fmt {
         // Standard typeless and depth/stencil view DXGI formats not covered by
         // `dxgi_format_block_info`.
-        1 => Some((1, 16)), // DXGI_FORMAT_R32G32B32A32_TYPELESS
-        5 => Some((1, 12)), // DXGI_FORMAT_R32G32B32_TYPELESS
-        9 => Some((1, 8)),  // DXGI_FORMAT_R16G16B16A16_TYPELESS
-        15 => Some((1, 8)), // DXGI_FORMAT_R32G32_TYPELESS
-        19 => Some((1, 8)), // DXGI_FORMAT_R32G8X24_TYPELESS
-        21 => Some((1, 8)), // DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
-        22 => Some((1, 8)), // DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
-        23 => Some((1, 4)), // DXGI_FORMAT_R10G10B10A2_TYPELESS
-        27 => Some((1, 4)), // DXGI_FORMAT_R8G8B8A8_TYPELESS
-        33 => Some((1, 4)), // DXGI_FORMAT_R16G16_TYPELESS
-        39 => Some((1, 4)), // DXGI_FORMAT_R32_TYPELESS
-        44 => Some((1, 4)), // DXGI_FORMAT_R24G8_TYPELESS
-        46 => Some((1, 4)), // DXGI_FORMAT_R24_UNORM_X8_TYPELESS
-        47 => Some((1, 4)), // DXGI_FORMAT_X24_TYPELESS_G8_UINT
-        48 => Some((1, 2)), // DXGI_FORMAT_R8G8_TYPELESS
-        53 => Some((1, 2)), // DXGI_FORMAT_R16_TYPELESS
-        60 => Some((1, 1)), // DXGI_FORMAT_R8_TYPELESS
-        90 => Some((1, 4)), // DXGI_FORMAT_B8G8R8A8_TYPELESS
-        92 => Some((1, 4)), // DXGI_FORMAT_B8G8R8X8_TYPELESS
+        1 => Some((1, 16)),              // DXGI_FORMAT_R32G32B32A32_TYPELESS
+        5 => Some((1, 12)),              // DXGI_FORMAT_R32G32B32_TYPELESS
+        9 => Some((1, 8)),               // DXGI_FORMAT_R16G16B16A16_TYPELESS
+        15 => Some((1, 8)),              // DXGI_FORMAT_R32G32_TYPELESS
+        19 => Some((1, 8)),              // DXGI_FORMAT_R32G8X24_TYPELESS
+        21 => Some((1, 8)),              // DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+        22 => Some((1, 8)),              // DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+        23 => Some((1, 4)),              // DXGI_FORMAT_R10G10B10A2_TYPELESS
+        27 => Some((1, 4)),              // DXGI_FORMAT_R8G8B8A8_TYPELESS
+        33 => Some((1, 4)),              // DXGI_FORMAT_R16G16_TYPELESS
+        39 => Some((1, 4)),              // DXGI_FORMAT_R32_TYPELESS
+        44 => Some((1, 4)),              // DXGI_FORMAT_R24G8_TYPELESS
+        46 => Some((1, 4)),              // DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+        47 => Some((1, 4)),              // DXGI_FORMAT_X24_TYPELESS_G8_UINT
+        48 => Some((1, 2)),              // DXGI_FORMAT_R8G8_TYPELESS
+        53 => Some((1, 2)),              // DXGI_FORMAT_R16_TYPELESS
+        60 => Some((1, 1)),              // DXGI_FORMAT_R8_TYPELESS
+        90 => Some((1, 4)),              // DXGI_FORMAT_B8G8R8A8_TYPELESS
+        92 => Some((1, 4)),              // DXGI_FORMAT_B8G8R8X8_TYPELESS
+        118 | 119 | 120 => Some((1, 4)), // Xbox D16_UNORM_S8_UINT & plane SRV views
         0 => None,
         _ => Some((1, 4)),
     }
@@ -14934,6 +14950,25 @@ mod tests {
         assert!(calls[0].depth.write);
         assert!(calls[0].depth.stencil.is_some());
 
+        // 3b. Stencil enabled with Xbox-extended D16_UNORM_S8_UINT (118) -> S_OK, backed by
+        //     D32FloatS8Uint, stencil preserved.
+        let (hr, _) = make_pso(
+            &minimal_spirv,
+            &minimal_spirv,
+            DXGI_FORMAT_D16_UNORM_S8_UINT,
+            1,
+            1,
+            1,
+        );
+        assert_eq!(hr, S_OK);
+        let calls = host.take_calls();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].is_ex);
+        assert_eq!(calls[0].depth_format, Some(Format::D32FloatS8Uint));
+        assert!(calls[0].depth.test);
+        assert!(calls[0].depth.write);
+        assert!(calls[0].depth.stencil.is_some());
+
         // 4. Wave64 NYXS VS/PS shaders propagate subgroup size through initial creation
         //    AND lazy per-topology variant creation in GraphicsPipelineTemplate::get_or_create.
         let wave64_words: [u32; 7] = [
@@ -16788,6 +16823,7 @@ mod tests {
             DXGI_FORMAT_D24_UNORM_S8_UINT,
             DXGI_FORMAT_R32G8X24_TYPELESS,
             DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            DXGI_FORMAT_D16_UNORM_S8_UINT,
         ] {
             let bad = make_desc(bad_fmt, 1, 1, 1, dual_flags);
             let hr = unsafe {
@@ -17998,6 +18034,93 @@ mod tests {
             TextureAspect::Depth
         );
         assert_eq!(
+            srv_aspect_for_format(DXGI_FORMAT_R16_UNORM_X8_TYPELESS, Format::D32FloatS8Uint),
+            TextureAspect::Depth
+        );
+        assert_eq!(
+            srv_aspect_for_format(DXGI_FORMAT_X16_TYPELESS_G8_UINT, Format::D32FloatS8Uint),
+            TextureAspect::Stencil
+        );
+        assert_eq!(
+            depth_stencil_plane_srv_format(
+                DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
+                Format::D32FloatS8Uint
+            ),
+            Some(Format::D32FloatS8Uint)
+        );
+        assert_eq!(
+            depth_stencil_plane_srv_format(
+                DXGI_FORMAT_X16_TYPELESS_G8_UINT,
+                Format::D32FloatS8Uint
+            ),
+            Some(Format::D32FloatS8Uint)
+        );
+        assert_eq!(
+            depth_stencil_plane_srv_format(
+                DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
+                Format::D24UnormS8Uint
+            ),
+            None
+        );
+        assert_eq!(
+            depth_stencil_plane_srv_format(
+                DXGI_FORMAT_X16_TYPELESS_G8_UINT,
+                Format::D24UnormS8Uint
+            ),
+            None
+        );
+
+        let d16s8_tex_desc = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 1024,
+            height: 1024,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_D16_UNORM_S8_UINT,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        };
+        assert_eq!(
+            dxgi_to_format(DXGI_FORMAT_D16_UNORM_S8_UINT),
+            Some(Format::D32FloatS8Uint)
+        );
+        assert_eq!(
+            dxgi_resource_to_format(
+                DXGI_FORMAT_D16_UNORM_S8_UINT,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ),
+            Some(Format::D32FloatS8Uint)
+        );
+        for fmt in [
+            DXGI_FORMAT_D16_UNORM_S8_UINT,
+            DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
+            DXGI_FORMAT_X16_TYPELESS_G8_UINT,
+        ] {
+            assert_eq!(dxgi_format_block_info(fmt), Some((1, 4)));
+            assert_eq!(xbox_fallback_format_block_info(fmt), Some((1, 4)));
+        }
+        let (s1, s2) = format_support_for_dxgi(DXGI_FORMAT_D16_UNORM_S8_UINT);
+        assert_ne!(s1 & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL, 0);
+        assert_eq!(s2, 0);
+        assert_eq!(
+            format_support_for_dxgi(DXGI_FORMAT_D16_UNORM_S8_UINT),
+            format_support_for_dxgi(DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+        );
+        let d16s8_dual_desc = D3D12_RESOURCE_DESC {
+            flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                | crate::types::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..d16s8_tex_desc
+        };
+        assert!(matches!(
+            xbox_slot133_dual_depth_uav_desc(&d16s8_dual_desc, ResourceState::Undefined),
+            Some(Err(E_INVALIDARG))
+        ));
+        assert_eq!(
             srv_aspect_for_format(DXGI_FORMAT_R32_FLOAT, Format::R32Float),
             TextureAspect::Color
         );
@@ -18361,6 +18484,269 @@ mod tests {
             let vtbl = *(ptr as *const *const crate::com::IUnknownVtbl);
             ((*vtbl).release)(ptr);
         };
+
+        // Xbox-extended DXGI_FORMAT_D16_UNORM_S8_UINT (118): slot 25 / slot 108 allocation info,
+        // slot 133 creation, DSV creation (118 and UNKNOWN), and slot 18 / slot 70 plane SRVs
+        // (119 Depth, 120 Stencil, UNKNOWN Depth, 118 Depth, plus mismatch rejection on R24G8).
+        {
+            use crate::types::{
+                D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_DEPTH_STENCIL_VIEW_DESC,
+                D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                D3D12_DSV_DIMENSION_TEXTURE2D, D3D12_RESOURCE_ALLOCATION_INFO,
+                D3D12_RESOURCE_ALLOCATION_INFO1,
+            };
+
+            // Slot 25 GetResourceAllocationInfo.
+            let mut alloc_s25 = D3D12_RESOURCE_ALLOCATION_INFO::default();
+            let s25_ret = unsafe {
+                ((*dev.vtbl).get_resource_allocation_info)(
+                    dev_ptr,
+                    &mut alloc_s25 as *mut D3D12_RESOURCE_ALLOCATION_INFO as *mut c_void,
+                    0,
+                    1,
+                    &d16s8_tex_desc,
+                )
+            };
+            assert!(!s25_ret.is_null());
+            assert_ne!(alloc_s25.size_in_bytes, u64::MAX);
+            assert_eq!(alloc_s25.size_in_bytes, 1024 * 1024 * 4);
+            assert_eq!(alloc_s25.alignment, 65536);
+
+            // Slot 108 Xbox GetResourceAllocationInfo1.
+            let mut alloc_s108 = D3D12_RESOURCE_ALLOCATION_INFO::default();
+            let mut info1 = D3D12_RESOURCE_ALLOCATION_INFO1::default();
+            let s108_ret = unsafe {
+                dev_xbox_get_resource_allocation_info1(
+                    dev_ptr,
+                    &mut alloc_s108 as *mut D3D12_RESOURCE_ALLOCATION_INFO as *mut c_void,
+                    0,
+                    1,
+                    &d16s8_tex_desc,
+                    &mut info1,
+                )
+            };
+            assert!(!s108_ret.is_null());
+            assert_ne!(alloc_s108.size_in_bytes, u64::MAX);
+            assert_eq!(alloc_s108.size_in_bytes, 1024 * 1024 * 4);
+            assert_eq!(alloc_s108.alignment, 65536);
+            assert_eq!(info1.size_in_bytes, 1024 * 1024 * 4);
+            assert_eq!(info1.alignment, 65536);
+
+            // Slot 133 XboxCreatePlacedResourceX.
+            let mut d16s8_ptr: *mut c_void = std::ptr::null_mut();
+            let va_d16s8 = 0x7000_0000usize;
+            let hr = unsafe {
+                dev_xbox_create_placed_resource_x(
+                    dev_ptr,
+                    va_d16s8,
+                    &d16s8_tex_desc as *const D3D12_RESOURCE_DESC as usize,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                    0,
+                    &IID_ID3D12RESOURCE as *const GUID as usize,
+                    &mut d16s8_ptr as *mut *mut c_void as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(hr, S_OK);
+            assert!(!d16s8_ptr.is_null());
+            let d16s8_res = unsafe { ID3D12Resource::from_raw(d16s8_ptr) }.unwrap();
+            assert_eq!(
+                d16s8_res.state.inner.desc.format,
+                DXGI_FORMAT_D16_UNORM_S8_UINT
+            );
+            match d16s8_res.state.inner.handle {
+                ResourceHandle::Texture { id, format } => {
+                    assert_eq!(format, Format::D32FloatS8Uint);
+                    assert_eq!(
+                        host.inner.texture_desc(id).unwrap().format,
+                        Format::D32FloatS8Uint
+                    );
+                }
+                _ => panic!("expected texture resource"),
+            }
+
+            // DSV creation with 118 and UNKNOWN.
+            let dsv_heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                num_descriptors: 4,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                node_mask: 0,
+            };
+            let mut dsv_heap_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    ((*dev.vtbl).create_descriptor_heap)(
+                        dev_ptr,
+                        &dsv_heap_desc,
+                        &crate::com::IID_ID3D12DESCRIPTOR_HEAP,
+                        &mut dsv_heap_ptr,
+                    )
+                },
+                S_OK
+            );
+            let dsv_heap = unsafe { ID3D12DescriptorHeap::from_raw(dsv_heap_ptr) }.unwrap();
+            let dsv_cpu0 = unsafe { ((*dsv_heap.vtbl).get_cpu_handle)(dsv_heap_ptr) };
+            let dsv_inc = unsafe {
+                ((*dev.vtbl).get_descriptor_handle_increment_size)(
+                    dev_ptr,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                )
+            } as usize;
+            let (_, dsv_traces) = with_captured_depth_uav_views(|| unsafe {
+                for (slot, fmt) in [
+                    (0usize, DXGI_FORMAT_D16_UNORM_S8_UINT),
+                    (1usize, DXGI_FORMAT_UNKNOWN),
+                ] {
+                    let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                        format: fmt,
+                        view_dimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                        flags: 0,
+                        mip_slice: 0,
+                        first_array_slice: 0,
+                        array_size: 0,
+                    };
+                    ((*dev.vtbl).create_depth_stencil_view)(
+                        dev_ptr,
+                        d16s8_ptr,
+                        &dsv_desc,
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: dsv_cpu0.ptr + dsv_inc * slot,
+                        },
+                    );
+                }
+            });
+            assert_eq!(dsv_traces.len(), 2);
+            for v in &dsv_traces {
+                assert_eq!(v.status, "ok", "unexpected DSV failure: {:?}", v);
+                assert_eq!(v.resolved_fmt, "D32FloatS8Uint");
+            }
+            for slot in 0..2 {
+                let h = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: dsv_cpu0.ptr + dsv_inc * slot,
+                };
+                let resolved =
+                    resolve_descriptor_destination(&dev, h, D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
+                        .expect("dsv slot");
+                let slots = resolved
+                    .entry
+                    .slots
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                match slots[resolved.slot as usize] {
+                    CpuDescriptorSlot::Dsv { view, .. } => {
+                        let views = host.views.lock().unwrap_or_else(|p| p.into_inner());
+                        let vd = views.get(&view).expect("dsv view desc");
+                        assert_eq!(vd.format, Format::D32FloatS8Uint);
+                        assert_eq!(vd.aspect, TextureAspect::DepthStencil);
+                    }
+                    _ => panic!("expected Dsv slot"),
+                }
+            }
+
+            // Slot 18 SRVs: 119 (Depth), 120 (Stencil), UNKNOWN (Depth).
+            host.clear_written();
+            let (_, d16s8_s18) = with_captured_depth_uav_views(|| unsafe {
+                for (slot, fmt) in [
+                    (24usize, DXGI_FORMAT_R16_UNORM_X8_TYPELESS),
+                    (25usize, DXGI_FORMAT_X16_TYPELESS_G8_UINT),
+                    (26usize, DXGI_FORMAT_UNKNOWN),
+                ] {
+                    let srv = make_srv_desc(fmt);
+                    ((*dev.vtbl).create_shader_resource_view)(
+                        dev_ptr,
+                        d16s8_ptr,
+                        &srv,
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: cpu0.ptr + inc * slot,
+                        },
+                    );
+                }
+            });
+            assert_eq!(d16s8_s18.len(), 3);
+            for v in &d16s8_s18 {
+                assert_eq!(v.status, "ok", "unexpected d16s8 slot 18 failure: {:?}", v);
+            }
+            assert_eq!(
+                host.written(),
+                vec![
+                    (24, TextureAspect::Depth, Format::D32FloatS8Uint),
+                    (25, TextureAspect::Stencil, Format::D32FloatS8Uint),
+                    (26, TextureAspect::Depth, Format::D32FloatS8Uint),
+                ]
+            );
+
+            // Slot 70 SRVs: 119 (Depth), 120 (Stencil), UNKNOWN (Depth), 118 (Depth),
+            // plus mismatched 119/120 on R24G8 rejected with unsupported_format.
+            host.clear_written();
+            let (_, d16s8_s70) = with_captured_depth_uav_views(|| unsafe {
+                for (slot, rd, va, fmt) in [
+                    (
+                        27usize,
+                        &d16s8_tex_desc,
+                        va_d16s8 as u64,
+                        DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
+                    ),
+                    (
+                        28usize,
+                        &d16s8_tex_desc,
+                        va_d16s8 as u64,
+                        DXGI_FORMAT_X16_TYPELESS_G8_UINT,
+                    ),
+                    (
+                        29usize,
+                        &d16s8_tex_desc,
+                        va_d16s8 as u64,
+                        DXGI_FORMAT_UNKNOWN,
+                    ),
+                    (
+                        30usize,
+                        &d16s8_tex_desc,
+                        va_d16s8 as u64,
+                        DXGI_FORMAT_D16_UNORM_S8_UINT,
+                    ),
+                    (
+                        31usize,
+                        &r24g8_desc,
+                        va_r24g8,
+                        DXGI_FORMAT_X16_TYPELESS_G8_UINT,
+                    ),
+                ] {
+                    let srv_x = make_srv_x(va, fmt);
+                    let hr = dev_xbox_create_shader_resource_view_x(
+                        dev_ptr,
+                        rd as *const D3D12_RESOURCE_DESC as *mut c_void,
+                        &srv_x as *const D3D12_SHADER_RESOURCE_VIEW_DESC_X as u64,
+                        (cpu0.ptr + inc * slot) as *const D3D12_RESOURCE_DESC1,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    );
+                    assert_eq!(hr, S_OK);
+                }
+            });
+            assert_eq!(d16s8_s70.len(), 5);
+            for v in &d16s8_s70[..4] {
+                assert_eq!(v.status, "ok", "unexpected d16s8 slot 70 failure: {:?}", v);
+            }
+            assert_eq!(d16s8_s70[4].status, "unsupported_format");
+            assert_eq!(
+                host.written(),
+                vec![
+                    (27, TextureAspect::Depth, Format::D32FloatS8Uint),
+                    (28, TextureAspect::Stencil, Format::D32FloatS8Uint),
+                    (29, TextureAspect::Depth, Format::D32FloatS8Uint),
+                    (30, TextureAspect::Depth, Format::D32FloatS8Uint),
+                ]
+            );
+
+            release_com(d16s8_ptr);
+            release_com(dsv_heap_ptr);
+        }
+
         release_com(r16_ds_ptr);
         release_com(r32_ds_ptr);
         release_com(r32g8_ptr);

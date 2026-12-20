@@ -289,6 +289,12 @@ pub const DXGI_FORMAT_BC7_TYPELESS: DXGI_FORMAT = 97;
 pub const DXGI_FORMAT_BC7_UNORM: DXGI_FORMAT = 98;
 /// `BC7_UNORM_SRGB`.
 pub const DXGI_FORMAT_BC7_UNORM_SRGB: DXGI_FORMAT = 99;
+/// Xbox-extended combined depth-stencil format `D16_UNORM_S8_UINT`.
+pub const DXGI_FORMAT_D16_UNORM_S8_UINT: DXGI_FORMAT = 118;
+/// Xbox-extended single-plane depth SRV view format `R16_UNORM_X8_TYPELESS`.
+pub const DXGI_FORMAT_R16_UNORM_X8_TYPELESS: DXGI_FORMAT = 119;
+/// Xbox-extended single-plane stencil SRV view format `X16_TYPELESS_G8_UINT`.
+pub const DXGI_FORMAT_X16_TYPELESS_G8_UINT: DXGI_FORMAT = 120;
 
 /// Convert a `DXGI_FORMAT` into a Gantry [`Format`].
 pub const fn dxgi_to_format(fmt: DXGI_FORMAT) -> Option<Format> {
@@ -358,6 +364,9 @@ pub const fn dxgi_to_format(fmt: DXGI_FORMAT) -> Option<Format> {
         DXGI_FORMAT_BC6H_SF16 => Format::Bc6hSfloat,
         DXGI_FORMAT_BC7_UNORM => Format::Bc7Unorm,
         DXGI_FORMAT_BC7_UNORM_SRGB => Format::Bc7UnormSrgb,
+        // Map to D32FloatS8Uint (universally supported across Vulkan 1.3 drivers including AMD,
+        // where D24UnormS8Uint may be unavailable) as a lossless precision superset of D16 + S8.
+        DXGI_FORMAT_D16_UNORM_S8_UINT => Format::D32FloatS8Uint,
         _ => return None,
     })
 }
@@ -534,7 +543,10 @@ pub const fn dxgi_format_block_info(fmt: DXGI_FORMAT) -> Option<(u32, u32)> {
         | DXGI_FORMAT_R32_UINT
         | DXGI_FORMAT_R32_SINT
         | DXGI_FORMAT_R24G8_TYPELESS
-        | DXGI_FORMAT_D24_UNORM_S8_UINT => (1, 4),
+        | DXGI_FORMAT_D24_UNORM_S8_UINT
+        | DXGI_FORMAT_D16_UNORM_S8_UINT
+        | DXGI_FORMAT_R16_UNORM_X8_TYPELESS
+        | DXGI_FORMAT_X16_TYPELESS_G8_UINT => (1, 4),
         DXGI_FORMAT_R8G8_TYPELESS
         | DXGI_FORMAT_R8G8_UNORM
         | DXGI_FORMAT_R8G8_UINT
