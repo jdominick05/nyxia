@@ -6365,7 +6365,7 @@ fn format_fssm_compute_hdr_diag_caps_code_head_and_reports_preamble_flags() {
         0x0000_0002u32,
         0x0000_0002,
         0x0000_0000,
-        0x0000_0000,
+        0x0000_0001, // dw3 != 0 invalidates compute preamble header
         0xD580_0001,
         0x0000_0002,
         0x0000_0003,
@@ -6533,4 +6533,430 @@ fn fssm_spv_err_diag_trace_emits_deduped_sanitized_lines() {
         "unexpected decode line: {}",
         err_lines[1]
     );
+}
+
+// --- Issue #376: Native GFX10.3 compute NOBC FSSM compilation ---
+
+const fn ds_write_b32(addr: u32, data0: u32) -> [u32; 2] {
+    [0xD834_0000, (data0 << 8) | addr]
+}
+
+fn build_compute_fssm_image(
+    rsrc2: u32,
+    num_thread_x: u32,
+    isa_words: &[u32],
+    t1_records: &[[u32; 5]],
+) -> Vec<u8> {
+    let isa = words_to_bytes(isa_words);
+    let code_off = 0x140usize;
+    let code_size = isa.len();
+    let code_end = code_off + code_size;
+    let t1_base = code_end + 16; // 4 x S_CODE_END separator
+    let t1_bytes = t1_records.len() * 20;
+    let total_len = t1_base + t1_bytes;
+
+    let mut raw = vec![0u8; total_len];
+    raw[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    raw[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    raw[0x08..0x0C].copy_from_slice(&((total_len - 16) as u32).to_le_bytes());
+    raw[0x10..0x14].copy_from_slice(&9u32.to_le_bytes());
+    raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    raw[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    raw[0xF0..0xF4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    raw[0xF8..0xFC].copy_from_slice(&(t1_records.len() as u32).to_le_bytes());
+    raw[0x138..0x13C].copy_from_slice(&rsrc2.to_le_bytes());
+    raw[0x13C..0x140].copy_from_slice(&num_thread_x.to_le_bytes());
+
+    raw[code_off..code_end].copy_from_slice(&isa);
+    for i in 0..4usize {
+        let off = code_end + i * 4;
+        raw[off..off + 4].copy_from_slice(&S_CODE_END.to_le_bytes());
+    }
+    for (idx, rec) in t1_records.iter().enumerate() {
+        let base = t1_base + idx * 20;
+        for (j, word) in rec.iter().enumerate() {
+            raw[base + j * 4..base + j * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    raw
+}
+
+fn spirv_has_local_size(words: &[u32], x: u32, y: u32, z: u32) -> bool {
+    const OP_EXECUTION_MODE: u32 = 16;
+    const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        if op == OP_EXECUTION_MODE
+            && wc == 6
+            && words[i + 2] == EXECUTION_MODE_LOCAL_SIZE
+            && words[i + 3] == x
+            && words[i + 4] == y
+            && words[i + 5] == z
+        {
+            return true;
+        }
+        i += wc;
+    }
+    false
+}
+
+fn spirv_has_u32_array_len(words: &[u32], expected_len: u32) -> bool {
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_CONSTANT: u32 = 43;
+    let mut u32_types = std::collections::HashSet::new();
+    let mut matching_consts = std::collections::HashSet::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        match op {
+            OP_TYPE_INT if wc == 4 && words[i + 2] == 32 && words[i + 3] == 0 => {
+                u32_types.insert(words[i + 1]);
+            }
+            OP_CONSTANT
+                if wc == 4 && u32_types.contains(&words[i + 1]) && words[i + 3] == expected_len =>
+            {
+                matching_consts.insert(words[i + 2]);
+            }
+            OP_TYPE_ARRAY
+                if wc == 4
+                    && u32_types.contains(&words[i + 2])
+                    && matching_consts.contains(&words[i + 3]) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    false
+}
+
+#[test]
+fn compute_1d_table1_group_id_compiles_and_validates() {
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+        }],
+        static_samplers: Vec::new(),
+    };
+    // Table 1 entry: kind=3 descriptor table pointer (param=0, dw=1, sgpr=4).
+    let t1_records = [[3, 0x00, 1, 0, (0 << 8) | 4]];
+    // s4 = Table1 ptr32, s5 = GroupId(0) (user_sgpr=5, tgid_x_en=1, tidig_comp_cnt=0).
+    let mut isa = vec![
+        s_mov_b32(8, 4), // s8 = s4
+        s_mov_b32(9, 0x80),
+    ];
+    isa.extend_from_slice(&s_load_dwordx4(12, 8, 0));
+    isa.push(vop2(0x25, 2, 0, 5)); // v_add_nc_u32 v2, s5, v0
+    isa.push(vop2(0x25, 3, 2, 12)); // v_add_nc_u32 v3, s12, v2
+    isa.push(S_ENDPGM);
+    isa.push(S_CODE_END);
+
+    let fssm = build_compute_fssm_image(0x008A, 64, &isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse CS DXBC");
+
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Compute, Some(&rs))
+        .expect("compile 1D compute FSSM");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(
+        spirv_has_local_size(&spv, 64, 1, 1),
+        "expected LocalSize 64 1 1"
+    );
+    assert_eq!(validate_with_spirv_val(&spv), None, "1D CS spirv-val");
+
+    let cache = ShaderCache::new();
+    let r1 = cache
+        .get_or_compile_with_root_info(&dxbc, ShaderStage::Compute, Some(&rs))
+        .expect("ShaderCache CS miss");
+    assert!(!r1.cache_hit);
+    assert_eq!(*r1.words, spv);
+    let r2 = cache
+        .get_or_compile_with_root_info(&dxbc, ShaderStage::Compute, Some(&rs))
+        .expect("ShaderCache CS hit");
+    assert!(r2.cache_hit);
+}
+
+#[test]
+fn compute_2d_with_preamble_compiles_and_validates() {
+    // 40-byte compute preamble declaring NUM_THREAD_Y=8, NUM_THREAD_Z=1.
+    let mut isa = fssm_code_preamble([8, 1, 0, 0]).to_vec();
+    // COMPUTE_PGM_RSRC2 = 0x098A: user_sgpr=5, tgid_x_en=1 (s5), tgid_y_en=1 (s6),
+    // tidig_comp_cnt=1 (v0, v1).
+    isa.push(vop2(0x25, 2, 0, 5)); // v_add_nc_u32 v2, s5, v0
+    isa.push(vop2(0x25, 3, 1, 6)); // v_add_nc_u32 v3, s6, v1
+    isa.push(vop2(0x25, 4, 2, 0x100 + 3)); // v_add_nc_u32 v4, v3, v2
+    isa.push(S_ENDPGM);
+    isa.push(S_CODE_END);
+
+    let fssm = build_compute_fssm_image(0x098A, 8, &isa, &[]);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let unpacked = unpack_nobc_fssm(&dxil).expect("unpack 2D compute FSSM");
+    assert_eq!(unpacked.stage, Some(ShaderStage::Compute));
+    assert_eq!(
+        unpacked.isa.len(),
+        4 * 4,
+        "40-byte preamble and trailing s_code_end should be stripped"
+    );
+
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse 2D CS DXBC");
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Compute, None)
+        .expect("compile 2D compute FSSM");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(
+        spirv_has_local_size(&spv, 8, 8, 1),
+        "expected LocalSize 8 8 1"
+    );
+    assert_eq!(validate_with_spirv_val(&spv), None, "2D CS spirv-val");
+}
+
+#[test]
+fn compute_3d_with_preamble_compiles_and_validates() {
+    // 40-byte compute preamble declaring NUM_THREAD_Y=4, NUM_THREAD_Z=4.
+    let mut isa = fssm_code_preamble([4, 4, 0, 0]).to_vec();
+    // user_sgpr=5, tgid_x_en=1 (s5), tgid_y_en=1 (s6), tgid_z_en=1 (s7),
+    // tidig_comp_cnt=2 (v0, v1, v2).
+    let rsrc2 = (5u32 << 1) | (1 << 7) | (1 << 8) | (1 << 9) | (2 << 11);
+    isa.push(vop2(0x25, 3, 0, 5)); // v_add_nc_u32 v3, s5, v0
+    isa.push(vop2(0x25, 4, 1, 6)); // v_add_nc_u32 v4, s6, v1
+    isa.push(vop2(0x25, 5, 2, 7)); // v_add_nc_u32 v5, s7, v2
+    isa.push(vop2(0x25, 6, 3, 0x100 + 4)); // v_add_nc_u32 v6, v4, v3
+    isa.push(vop2(0x25, 7, 5, 0x100 + 6)); // v_add_nc_u32 v7, v6, v5
+    isa.push(S_ENDPGM);
+    isa.push(S_CODE_END);
+
+    let fssm = build_compute_fssm_image(rsrc2, 4, &isa, &[]);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse 3D CS DXBC");
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Compute, None)
+        .expect("compile 3D compute FSSM");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(
+        spirv_has_local_size(&spv, 4, 4, 4),
+        "expected LocalSize 4 4 4"
+    );
+    assert_eq!(validate_with_spirv_val(&spv), None, "3D CS spirv-val");
+}
+
+#[test]
+fn compute_lds_uses_rsrc2_or_32k_fallback() {
+    let mut isa = vec![vop1(1, 1, 0x80 + 42)]; // v_mov_b32 v1, 42
+    isa.extend_from_slice(&ds_write_b32(0, 1));
+    isa.extend_from_slice(&ds_read_b32(2, 0));
+    isa.push(S_ENDPGM);
+
+    // Explicit RSRC2.LDS_SIZE = 4 granules (4 * 512 = 2048 bytes = 512 dwords).
+    let explicit_rsrc2 = (4u32 << 15) | 0x008A;
+    let fssm_explicit = build_compute_fssm_image(explicit_rsrc2, 64, &isa, &[]);
+    let dxil_explicit = wrap_fssm_in_nobc_dxil(5, &fssm_explicit);
+    let dxbc_explicit = build_dxbc_container(&[(b"DXIL", &dxil_explicit)]);
+    let container_explicit = parse_dxbc_container(&dxbc_explicit).unwrap();
+    let spv_explicit = compile_nobc_fssm_to_spirv(
+        &container_explicit,
+        &dxil_explicit,
+        ShaderStage::Compute,
+        None,
+    )
+    .expect("compile explicit-LDS compute FSSM");
+    assert_eq!(spv_explicit[0], SPIRV_MAGIC);
+    assert!(
+        spirv_has_u32_array_len(&spv_explicit, 512),
+        "expected 512-dword (2048-byte) LDS array"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&spv_explicit),
+        None,
+        "explicit-LDS CS spirv-val"
+    );
+
+    // Zero RSRC2.LDS_SIZE falls back to 32 KiB (8192 dwords).
+    let fssm_fallback = build_compute_fssm_image(0x008A, 64, &isa, &[]);
+    let dxil_fallback = wrap_fssm_in_nobc_dxil(5, &fssm_fallback);
+    let dxbc_fallback = build_dxbc_container(&[(b"DXIL", &dxil_fallback)]);
+    let container_fallback = parse_dxbc_container(&dxbc_fallback).unwrap();
+    let spv_fallback = compile_nobc_fssm_to_spirv(
+        &container_fallback,
+        &dxil_fallback,
+        ShaderStage::Compute,
+        None,
+    )
+    .expect("compile fallback-LDS compute FSSM");
+    assert_eq!(spv_fallback[0], SPIRV_MAGIC);
+    assert!(
+        spirv_has_u32_array_len(&spv_fallback, 8192),
+        "expected 8192-dword (32 KiB) fallback LDS array"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&spv_fallback),
+        None,
+        "fallback-LDS CS spirv-val"
+    );
+}
+
+#[test]
+fn compute_rejects_invalid_dimensions_unmapped_vgpr_overlap_and_group_info() {
+    // 1. Workgroup dimension 0 rejected.
+    let fssm_zero = build_compute_fssm_image(0x008A, 0, &[S_ENDPGM], &[]);
+    let dxil_zero = wrap_fssm_in_nobc_dxil(5, &fssm_zero);
+    let dxbc_zero = build_dxbc_container(&[(b"DXIL", &dxil_zero)]);
+    let c_zero = parse_dxbc_container(&dxbc_zero).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_zero, &dxil_zero, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM compute workgroup dimension out of range"
+        ))
+    ));
+
+    // 2. Workgroup thread product > 1024 rejected.
+    let mut big_isa = fssm_code_preamble([32, 1, 0, 0]).to_vec();
+    big_isa.push(S_ENDPGM);
+    let fssm_big = build_compute_fssm_image(0x008A, 64, &big_isa, &[]);
+    let dxil_big = wrap_fssm_in_nobc_dxil(5, &fssm_big);
+    let dxbc_big = build_dxbc_container(&[(b"DXIL", &dxil_big)]);
+    let c_big = parse_dxbc_container(&dxbc_big).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_big, &dxil_big, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM compute workgroup thread count exceeds 1024"
+        ))
+    ));
+
+    // 3. Unmapped VGPR v1 when tidig_comp_cnt == 0 rejected.
+    let unmapped_v1 = [vop2(0x25, 3, 1, 0x100), S_ENDPGM];
+    let fssm_v1 = build_compute_fssm_image(0x008A, 64, &unmapped_v1, &[]);
+    let dxil_v1 = wrap_fssm_in_nobc_dxil(5, &fssm_v1);
+    let dxbc_v1 = build_dxbc_container(&[(b"DXIL", &dxil_v1)]);
+    let c_v1 = parse_dxbc_container(&dxbc_v1).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_v1, &dxil_v1, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM compute VGPR input mapping unavailable"
+        ))
+    ));
+
+    // 4. TG_SIZE_EN / GroupInfo read fails closed.
+    let tg_size_rsrc2 = (1u32 << 10) | (5u32 << 1); // user_sgpr=5, tg_size_en=1 (s5)
+    let read_s5 = [vop2(0x25, 2, 0, 5), S_ENDPGM];
+    let fssm_tg = build_compute_fssm_image(tg_size_rsrc2, 64, &read_s5, &[]);
+    let dxil_tg = wrap_fssm_in_nobc_dxil(5, &fssm_tg);
+    let dxbc_tg = build_dxbc_container(&[(b"DXIL", &dxil_tg)]);
+    let c_tg = parse_dxbc_container(&dxbc_tg).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_tg, &dxil_tg, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM compute TG_SIZE_EN / GroupInfo input unsupported"
+        ))
+    ));
+
+    // 5. Reserved tidig_comp_cnt == 3 rejected.
+    let bad_tidig_rsrc2 = (3u32 << 11) | 0x008A;
+    let fssm_tidig = build_compute_fssm_image(bad_tidig_rsrc2, 64, &[S_ENDPGM], &[]);
+    let dxil_tidig = wrap_fssm_in_nobc_dxil(5, &fssm_tidig);
+    let dxbc_tidig = build_dxbc_container(&[(b"DXIL", &dxil_tidig)]);
+    let c_tidig = parse_dxbc_container(&dxbc_tidig).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_tidig, &dxil_tidig, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM compute TIDIG_COMP_CNT unsupported"
+        ))
+    ));
+
+    // 6. Export instruction in compute shader rejected.
+    let mut bad_exp = exp_inst(0, 0xF, 0, 0, 0, 0, false, true, false).to_vec();
+    bad_exp.push(S_ENDPGM);
+    let fssm_exp = build_compute_fssm_image(0x008A, 64, &bad_exp, &[]);
+    let dxil_exp = wrap_fssm_in_nobc_dxil(5, &fssm_exp);
+    let dxbc_exp = build_dxbc_container(&[(b"DXIL", &dxil_exp)]);
+    let c_exp = parse_dxbc_container(&dxbc_exp).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_exp, &dxil_exp, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM unsupported exp target for stage"
+        ))
+    ));
+
+    // 7. Table 1 user-data SGPR span overlapping a system SGPR (s[4:5] vs s5=GroupId(0)) rejected.
+    let rs_overlap = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+        }],
+        static_samplers: Vec::new(),
+    };
+    let overlap_t1 = [[3, 0x00, 2, 0, (0 << 8) | 4]]; // covers s4..s6
+    let overlap_isa = [s_mov_b32(8, 4), S_ENDPGM]; // reads s4 -> binds s4 and s5
+    let fssm_overlap = build_compute_fssm_image(0x008A, 64, &overlap_isa, &overlap_t1);
+    let dxil_overlap = wrap_fssm_in_nobc_dxil(5, &fssm_overlap);
+    let dxbc_overlap = build_dxbc_container(&[(b"DXIL", &dxil_overlap)]);
+    let c_overlap = parse_dxbc_container(&dxbc_overlap).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(
+            &c_overlap,
+            &dxil_overlap,
+            ShaderStage::Compute,
+            Some(&rs_overlap)
+        ),
+        Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM compute user-data SGPR overlaps system SGPR"
+        ))
+    ));
+
+    // 8. Declared LDS > 64 KiB rejected instead of silently shrinking to 32 KiB.
+    let mut lds_isa = vec![vop1(1, 1, 0x80 + 1)];
+    lds_isa.extend_from_slice(&ds_read_b32(2, 0));
+    lds_isa.push(S_ENDPGM);
+    let over_lds_rsrc2 = (129u32 << 15) | 0x008A; // 129 * 512 = 66,048 bytes
+    let fssm_over_lds = build_compute_fssm_image(over_lds_rsrc2, 64, &lds_isa, &[]);
+    let dxil_over_lds = wrap_fssm_in_nobc_dxil(5, &fssm_over_lds);
+    let dxbc_over_lds = build_dxbc_container(&[(b"DXIL", &dxil_over_lds)]);
+    let c_over_lds = parse_dxbc_container(&dxbc_over_lds).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_over_lds, &dxil_over_lds, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM compute LDS size exceeds 64 KiB"
+        ))
+    ));
+
+    // 9. Present-but-unrecognized preamble (0xD580 tags, dw3 != 0) rejected explicitly.
+    let mut bad_pre_isa = fssm_code_preamble([8, 1, 0, 1]).to_vec();
+    bad_pre_isa.push(S_ENDPGM);
+    let fssm_bad_pre = build_compute_fssm_image(0x008A, 8, &bad_pre_isa, &[]);
+    let dxil_bad_pre = wrap_fssm_in_nobc_dxil(5, &fssm_bad_pre);
+    let dxbc_bad_pre = build_dxbc_container(&[(b"DXIL", &dxil_bad_pre)]);
+    let c_bad_pre = parse_dxbc_container(&dxbc_bad_pre).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_bad_pre, &dxil_bad_pre, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM compute preamble header unrecognized"
+        ))
+    ));
+
+    // 10. Short compute header (code_off = 0x100 < 0x140) fails closed.
+    let fssm_short = build_fssm_image_with_user_data(&[S_ENDPGM], 9, None, None, &[]);
+    let dxil_short = wrap_fssm_in_nobc_dxil(5, &fssm_short);
+    let dxbc_short = build_dxbc_container(&[(b"DXIL", &dxil_short)]);
+    let c_short = parse_dxbc_container(&dxbc_short).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_short, &dxil_short, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM stage requires unavailable metadata"
+        ))
+    ));
 }
