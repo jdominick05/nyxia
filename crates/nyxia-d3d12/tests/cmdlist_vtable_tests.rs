@@ -1931,6 +1931,7 @@ fn om_set_rt_and_clear_rejection_paths_preserve_state() {
         view_dimension: 4,
         flags: 0,
         mip_slice: 0,
+        ..Default::default()
     };
     unsafe {
         (dev_vtbl.create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_base);
@@ -2647,6 +2648,7 @@ fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
         host,
         Arc::new(DescriptorRegistry::new()),
         Arc::new(BufferAddressRegistry::default()),
+        Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         D3D12_COMMAND_LIST_TYPE_DIRECT,
         std::ptr::null_mut(),
     )

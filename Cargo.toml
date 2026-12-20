@@ -42,6 +42,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 zstd = "0.13"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-gfx10-spv = { git = "https://github.com/jdominick05/gantry", rev = "4652d405bd22cf4fb7029baf3ff17e7d723149f9" }
-gantry-host-api = { git = "https://github.com/jdominick05/gantry", rev = "4652d405bd22cf4fb7029baf3ff17e7d723149f9" }
-gantry-host = { git = "https://github.com/jdominick05/gantry", rev = "4652d405bd22cf4fb7029baf3ff17e7d723149f9" }
+gfx10-spv = { git = "https://github.com/jdominick05/gantry", rev = "3628abb265fb5b6d6b9d91f5de19f50e9bf64334" }
+gantry-host-api = { git = "https://github.com/jdominick05/gantry", rev = "3628abb265fb5b6d6b9d91f5de19f50e9bf64334" }
+gantry-host = { git = "https://github.com/jdominick05/gantry", rev = "3628abb265fb5b6d6b9d91f5de19f50e9bf64334" }

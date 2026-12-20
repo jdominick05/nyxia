@@ -35,7 +35,9 @@ use crate::heap::{
     CpuDescriptorSlot, DescriptorRegistry, HeapEntry, UavTextureSubresource, decode_gpu_handle,
 };
 use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState, PipelineKind};
-use crate::resource::{ID3D12Resource, ResourceHandle};
+use crate::resource::{
+    DirtyState, DualDepthUavRegistry, DualDepthUavState, ID3D12Resource, ResourceHandle,
+};
 use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
 use crate::trace::{
     DepthUavSyncDiag, classify_depth_uav_sync_dir, d3d12_trace_enabled,
@@ -51,12 +53,12 @@ use crate::types::{
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GPU_VIRTUAL_ADDRESS,
     D3D12_INDEX_BUFFER_VIEW, D3D12_RECT, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT,
-    DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, d3d_topology_to_gantry, d3d12_state_to_gantry,
-    dxgi_to_format, dxgi_to_index_format,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, DXGI_FORMAT, DXGI_FORMAT_UNKNOWN,
+    d3d_topology_to_gantry, d3d12_state_to_gantry, dxgi_to_format, dxgi_to_index_format,
 };
 
 /// Registry of live buffer GPU virtual address ranges for `IASetVertexBuffers`,
@@ -1483,6 +1485,8 @@ pub struct CommandListState {
     pub descriptors: Arc<DescriptorRegistry>,
     /// Buffer VA registry.
     pub buffer_addrs: Arc<BufferAddressRegistry>,
+    /// Live Xbox slot-133 dual depth+UAV texture registry.
+    pub dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
     /// True for Xbox-origin command lists (fail-closed guest-VA translation).
     is_xbox: bool,
     recording: Mutex<Recording>,
@@ -1833,6 +1837,7 @@ pub fn new_command_list(
         host,
         descriptors,
         buffer_addrs,
+        Arc::new(RwLock::new(HashMap::new())),
         list_type,
         initial_pso,
         false,
@@ -1845,6 +1850,7 @@ pub fn new_xbox_command_list(
     host: Arc<dyn HostGpu>,
     descriptors: Arc<DescriptorRegistry>,
     buffer_addrs: Arc<BufferAddressRegistry>,
+    dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
@@ -1864,17 +1870,20 @@ pub fn new_xbox_command_list(
         host,
         descriptors,
         buffer_addrs,
+        dual_depth_uav_textures,
         list_type,
         initial_pso,
         true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn new_command_list_with_vtbl(
     vtbl: &'static ID3D12GraphicsCommandListVtbl,
     host: Arc<dyn HostGpu>,
     descriptors: Arc<DescriptorRegistry>,
     buffer_addrs: Arc<BufferAddressRegistry>,
+    dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
     is_xbox: bool,
@@ -1924,6 +1933,7 @@ fn new_command_list_with_vtbl(
             host,
             descriptors,
             buffer_addrs,
+            dual_depth_uav_textures,
             is_xbox,
             recording: Mutex::new(rec),
             com_this: AtomicUsize::new(0),
@@ -2393,6 +2403,682 @@ unsafe extern "win64" fn cmd_copy_buffer_region(
 }
 }
 
+fn decode_d3d12_subresource(subresource: u32, mip_levels: u32, array_layers: u32) -> (u32, u32) {
+    let mips = mip_levels.max(1);
+    let layers = array_layers.max(1);
+    let mip = (subresource % mips).min(mips - 1);
+    let layer = (subresource / mips).min(layers - 1);
+    (mip, layer)
+}
+
+fn single_texture_subresource(
+    texture: TextureId,
+    format: Format,
+    rd: &D3D12_RESOURCE_DESC,
+    subresource_index: u32,
+) -> TextureSubresource {
+    let mips = u32::from(rd.mip_levels).max(1);
+    let layers = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(rd.depth_or_array_size).max(1)
+    };
+    let (mip, layer) = decode_d3d12_subresource(subresource_index, mips, layers);
+    TextureSubresource {
+        texture,
+        subresource: SubresourceRange {
+            aspect: format.aspect(),
+            base_mip: mip,
+            mip_count: 1,
+            base_layer: layer,
+            layer_count: 1,
+        },
+        offset: Offset3::ZERO,
+    }
+}
+
+fn default_subresource_extent(rd: &D3D12_RESOURCE_DESC, mip: u32) -> Extent3 {
+    let width = (rd.width.min(u64::from(u32::MAX)) as u32 >> mip).max(1);
+    let height = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+        1
+    } else {
+        (rd.height >> mip).max(1)
+    };
+    let depth = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        (u32::from(rd.depth_or_array_size).max(1) >> mip).max(1)
+    } else {
+        1
+    };
+    Extent3::new(width, height, depth)
+}
+
+fn emit_barriers_op(
+    host: &dyn HostGpu,
+    rec: &mut Recording,
+    cmd: CommandListId,
+    barriers: Vec<Barrier>,
+) {
+    if barriers.is_empty() {
+        return;
+    }
+    let r = host.barriers(cmd, &barriers);
+    rec.record_op(r, ReplayOp::Barriers(barriers));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_dual_range_depth_to_storage(
+    host: &dyn HostGpu,
+    rec: &mut Recording,
+    cmd: CommandListId,
+    dual: &DualDepthUavState,
+    op_name: &'static str,
+    rd: &D3D12_RESOURCE_DESC,
+    base_mip: u32,
+    mip_count: u32,
+    base_layer: u32,
+    layer_count: u32,
+    after_depth_state: Option<ResourceState>,
+    after_storage_state: Option<ResourceState>,
+) -> bool {
+    let Some((storage_id, storage_fmt)) = dual.storage_id() else {
+        return false;
+    };
+    let mut pre = Vec::new();
+    let mut copies = Vec::new();
+    let mut post = Vec::new();
+    let mut traces = Vec::new();
+    {
+        let mut coherence = dual.coherence.lock().unwrap_or_else(|p| p.into_inner());
+        for layer in base_layer..base_layer.saturating_add(layer_count) {
+            for mip in base_mip..base_mip.saturating_add(mip_count) {
+                let Some(idx) = dual.subresource_index(mip, layer) else {
+                    continue;
+                };
+                let entry = &mut coherence[idx];
+                if entry.dirty != DirtyState::DepthDirty {
+                    continue;
+                }
+                let d_before = entry.depth_state;
+                let s_before = entry.storage_state;
+                let d_range = SubresourceRange {
+                    aspect: dual.depth_format.aspect(),
+                    base_mip: mip,
+                    mip_count: 1,
+                    base_layer: layer,
+                    layer_count: 1,
+                };
+                let s_range = SubresourceRange {
+                    aspect: storage_fmt.aspect(),
+                    base_mip: mip,
+                    mip_count: 1,
+                    base_layer: layer,
+                    layer_count: 1,
+                };
+                if d_before != ResourceState::CopySource {
+                    pre.push(Barrier::texture(
+                        dual.depth_id,
+                        d_range,
+                        d_before,
+                        ResourceState::CopySource,
+                    ));
+                }
+                if s_before != ResourceState::CopyDest {
+                    pre.push(Barrier::texture(
+                        storage_id,
+                        s_range,
+                        s_before,
+                        ResourceState::CopyDest,
+                    ));
+                }
+                copies.push(TextureCopy {
+                    src: TextureSubresource {
+                        texture: dual.depth_id,
+                        subresource: d_range,
+                        offset: Offset3::ZERO,
+                    },
+                    dst: TextureSubresource {
+                        texture: storage_id,
+                        subresource: s_range,
+                        offset: Offset3::ZERO,
+                    },
+                    extent: dual.mip_extent(mip),
+                });
+                let d_after = after_depth_state.unwrap_or(d_before);
+                let s_after = after_storage_state.unwrap_or(s_before);
+                if d_after != ResourceState::CopySource {
+                    post.push(Barrier::texture(
+                        dual.depth_id,
+                        d_range,
+                        ResourceState::CopySource,
+                        d_after,
+                    ));
+                }
+                if s_after != ResourceState::CopyDest {
+                    post.push(Barrier::texture(
+                        storage_id,
+                        s_range,
+                        ResourceState::CopyDest,
+                        s_after,
+                    ));
+                }
+                entry.dirty = DirtyState::Clean;
+                entry.depth_state = d_after;
+                entry.storage_state = s_after;
+                traces.push(DepthUavSyncDiag {
+                    op: op_name,
+                    res_dxgi_fmt: rd.format,
+                    res_flags: rd.flags,
+                    subresource: mip + layer * dual.mip_levels,
+                    before: resource_state_name(d_before),
+                    after: resource_state_name(s_after),
+                    before_raw: 0,
+                    after_raw: 0,
+                    sync_dir: "depth_to_storage",
+                });
+            }
+        }
+    }
+    if copies.is_empty() {
+        return false;
+    }
+    emit_barriers_op(host, rec, cmd, pre);
+    for copy in copies {
+        let r = host.copy_texture(cmd, &copy);
+        rec.record_op(r, ReplayOp::CopyTexture(copy));
+    }
+    emit_barriers_op(host, rec, cmd, post);
+    for diag in traces {
+        trace_depth_uav_sync_op(&diag);
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_dual_range_storage_to_depth(
+    host: &dyn HostGpu,
+    rec: &mut Recording,
+    cmd: CommandListId,
+    dual: &DualDepthUavState,
+    op_name: &'static str,
+    rd: &D3D12_RESOURCE_DESC,
+    base_mip: u32,
+    mip_count: u32,
+    base_layer: u32,
+    layer_count: u32,
+    after_depth_state: Option<ResourceState>,
+    after_storage_state: Option<ResourceState>,
+) -> bool {
+    let Some((storage_id, storage_fmt)) = dual.storage_id() else {
+        return false;
+    };
+    let mut pre = Vec::new();
+    let mut copies = Vec::new();
+    let mut post = Vec::new();
+    let mut traces = Vec::new();
+    {
+        let mut coherence = dual.coherence.lock().unwrap_or_else(|p| p.into_inner());
+        for layer in base_layer..base_layer.saturating_add(layer_count) {
+            for mip in base_mip..base_mip.saturating_add(mip_count) {
+                let Some(idx) = dual.subresource_index(mip, layer) else {
+                    continue;
+                };
+                let entry = &mut coherence[idx];
+                if entry.dirty != DirtyState::StorageDirty {
+                    continue;
+                }
+                let d_before = entry.depth_state;
+                let s_before = entry.storage_state;
+                let d_range = SubresourceRange {
+                    aspect: dual.depth_format.aspect(),
+                    base_mip: mip,
+                    mip_count: 1,
+                    base_layer: layer,
+                    layer_count: 1,
+                };
+                let s_range = SubresourceRange {
+                    aspect: storage_fmt.aspect(),
+                    base_mip: mip,
+                    mip_count: 1,
+                    base_layer: layer,
+                    layer_count: 1,
+                };
+                if s_before != ResourceState::CopySource {
+                    pre.push(Barrier::texture(
+                        storage_id,
+                        s_range,
+                        s_before,
+                        ResourceState::CopySource,
+                    ));
+                }
+                if d_before != ResourceState::CopyDest {
+                    pre.push(Barrier::texture(
+                        dual.depth_id,
+                        d_range,
+                        d_before,
+                        ResourceState::CopyDest,
+                    ));
+                }
+                copies.push(TextureCopy {
+                    src: TextureSubresource {
+                        texture: storage_id,
+                        subresource: s_range,
+                        offset: Offset3::ZERO,
+                    },
+                    dst: TextureSubresource {
+                        texture: dual.depth_id,
+                        subresource: d_range,
+                        offset: Offset3::ZERO,
+                    },
+                    extent: dual.mip_extent(mip),
+                });
+                let d_after = after_depth_state.unwrap_or(d_before);
+                let s_after = after_storage_state.unwrap_or(s_before);
+                if s_after != ResourceState::CopySource {
+                    post.push(Barrier::texture(
+                        storage_id,
+                        s_range,
+                        ResourceState::CopySource,
+                        s_after,
+                    ));
+                }
+                if d_after != ResourceState::CopyDest {
+                    post.push(Barrier::texture(
+                        dual.depth_id,
+                        d_range,
+                        ResourceState::CopyDest,
+                        d_after,
+                    ));
+                }
+                entry.dirty = DirtyState::Clean;
+                entry.depth_state = d_after;
+                entry.storage_state = s_after;
+                traces.push(DepthUavSyncDiag {
+                    op: op_name,
+                    res_dxgi_fmt: rd.format,
+                    res_flags: rd.flags,
+                    subresource: mip + layer * dual.mip_levels,
+                    before: resource_state_name(s_before),
+                    after: resource_state_name(d_after),
+                    before_raw: 0,
+                    after_raw: 0,
+                    sync_dir: "storage_to_depth",
+                });
+            }
+        }
+    }
+    if copies.is_empty() {
+        return false;
+    }
+    emit_barriers_op(host, rec, cmd, pre);
+    for copy in copies {
+        let r = host.copy_texture(cmd, &copy);
+        rec.record_op(r, ReplayOp::CopyTexture(copy));
+    }
+    emit_barriers_op(host, rec, cmd, post);
+    for diag in traces {
+        trace_depth_uav_sync_op(&diag);
+    }
+    true
+}
+
+fn mark_dual_range_dirty(
+    dual: &DualDepthUavState,
+    base_mip: u32,
+    mip_count: u32,
+    base_layer: u32,
+    layer_count: u32,
+    dirty: DirtyState,
+    new_depth_state: Option<ResourceState>,
+    new_storage_state: Option<ResourceState>,
+) {
+    let mut coherence = dual.coherence.lock().unwrap_or_else(|p| p.into_inner());
+    for layer in base_layer..base_layer.saturating_add(layer_count) {
+        for mip in base_mip..base_mip.saturating_add(mip_count) {
+            let Some(idx) = dual.subresource_index(mip, layer) else {
+                continue;
+            };
+            coherence[idx].dirty = dirty;
+            if let Some(ds) = new_depth_state {
+                coherence[idx].depth_state = ds;
+            }
+            if let Some(ss) = new_storage_state {
+                coherence[idx].storage_state = ss;
+            }
+        }
+    }
+}
+
+fn transition_dual_backing_range(
+    host: &dyn HostGpu,
+    rec: &mut Recording,
+    cmd: CommandListId,
+    dual: &DualDepthUavState,
+    is_storage: bool,
+    base_mip: u32,
+    mip_count: u32,
+    base_layer: u32,
+    layer_count: u32,
+    after: ResourceState,
+) {
+    let (tex_id, aspect) = if is_storage {
+        let Some((id, fmt)) = dual.storage_id() else {
+            return;
+        };
+        (id, fmt.aspect())
+    } else {
+        (dual.depth_id, dual.depth_format.aspect())
+    };
+    let mut barriers = Vec::new();
+    {
+        let mut coherence = dual.coherence.lock().unwrap_or_else(|p| p.into_inner());
+        for layer in base_layer..base_layer.saturating_add(layer_count) {
+            for mip in base_mip..base_mip.saturating_add(mip_count) {
+                let Some(idx) = dual.subresource_index(mip, layer) else {
+                    continue;
+                };
+                let state_slot = if is_storage {
+                    &mut coherence[idx].storage_state
+                } else {
+                    &mut coherence[idx].depth_state
+                };
+                let before = *state_slot;
+                if before == after {
+                    continue;
+                }
+                let range = SubresourceRange {
+                    aspect,
+                    base_mip: mip,
+                    mip_count: 1,
+                    base_layer: layer,
+                    layer_count: 1,
+                };
+                barriers.push(Barrier::texture(tex_id, range, before, after));
+                *state_slot = after;
+            }
+        }
+    }
+    emit_barriers_op(host, rec, cmd, barriers);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_dual_transition(
+    host: &dyn HostGpu,
+    rec: &mut Recording,
+    cmd: CommandListId,
+    dual: &DualDepthUavState,
+    rd: &D3D12_RESOURCE_DESC,
+    subresource: u32,
+    before: ResourceState,
+    after: ResourceState,
+    before_raw: u32,
+    after_raw: u32,
+) {
+    let (base_mip, mip_count, base_layer, layer_count) =
+        if subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+            (0, dual.mip_levels, 0, dual.depth_or_array)
+        } else {
+            let (mip, layer) =
+                decode_d3d12_subresource(subresource, dual.mip_levels, dual.depth_or_array);
+            (mip, 1, layer, 1)
+        };
+    let mut synced = false;
+    match after {
+        ResourceState::DepthStencilWrite | ResourceState::DepthStencilRead => {
+            synced = sync_dual_range_storage_to_depth(
+                host,
+                rec,
+                cmd,
+                dual,
+                "ResourceBarrierTransition",
+                rd,
+                base_mip,
+                mip_count,
+                base_layer,
+                layer_count,
+                Some(after),
+                None,
+            );
+            transition_dual_backing_range(
+                host,
+                rec,
+                cmd,
+                dual,
+                false,
+                base_mip,
+                mip_count,
+                base_layer,
+                layer_count,
+                after,
+            );
+            if after == ResourceState::DepthStencilWrite {
+                mark_dual_range_dirty(
+                    dual,
+                    base_mip,
+                    mip_count,
+                    base_layer,
+                    layer_count,
+                    DirtyState::DepthDirty,
+                    Some(after),
+                    None,
+                );
+            }
+        }
+        ResourceState::UnorderedAccess => {
+            if dual.storage_id().is_some() {
+                synced = sync_dual_range_depth_to_storage(
+                    host,
+                    rec,
+                    cmd,
+                    dual,
+                    "ResourceBarrierTransition",
+                    rd,
+                    base_mip,
+                    mip_count,
+                    base_layer,
+                    layer_count,
+                    None,
+                    Some(ResourceState::UnorderedAccess),
+                );
+                transition_dual_backing_range(
+                    host,
+                    rec,
+                    cmd,
+                    dual,
+                    true,
+                    base_mip,
+                    mip_count,
+                    base_layer,
+                    layer_count,
+                    ResourceState::UnorderedAccess,
+                );
+                mark_dual_range_dirty(
+                    dual,
+                    base_mip,
+                    mip_count,
+                    base_layer,
+                    layer_count,
+                    DirtyState::StorageDirty,
+                    None,
+                    Some(ResourceState::UnorderedAccess),
+                );
+            } else {
+                trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                    op: "ResourceBarrierTransition",
+                    res_dxgi_fmt: rd.format,
+                    res_flags: rd.flags,
+                    subresource,
+                    before: resource_state_name(before),
+                    after: resource_state_name(after),
+                    before_raw,
+                    after_raw,
+                    sync_dir: "none",
+                });
+                return;
+            }
+        }
+        ResourceState::ShaderResource => {
+            let depth_srv = dual.has_depth_srv.load(Ordering::Acquire);
+            let has_storage = dual.storage_id().is_some();
+            let storage_srv = dual.has_storage_srv.load(Ordering::Acquire) && has_storage;
+            let sync_depth = depth_srv || !storage_srv;
+            let sync_storage = storage_srv || (!depth_srv && has_storage);
+            if sync_storage {
+                synced |= sync_dual_range_depth_to_storage(
+                    host,
+                    rec,
+                    cmd,
+                    dual,
+                    "ResourceBarrierTransition",
+                    rd,
+                    base_mip,
+                    mip_count,
+                    base_layer,
+                    layer_count,
+                    sync_depth.then_some(ResourceState::ShaderResource),
+                    Some(ResourceState::ShaderResource),
+                );
+            }
+            if sync_depth {
+                synced |= sync_dual_range_storage_to_depth(
+                    host,
+                    rec,
+                    cmd,
+                    dual,
+                    "ResourceBarrierTransition",
+                    rd,
+                    base_mip,
+                    mip_count,
+                    base_layer,
+                    layer_count,
+                    Some(ResourceState::ShaderResource),
+                    sync_storage.then_some(ResourceState::ShaderResource),
+                );
+            }
+            if sync_depth {
+                transition_dual_backing_range(
+                    host,
+                    rec,
+                    cmd,
+                    dual,
+                    false,
+                    base_mip,
+                    mip_count,
+                    base_layer,
+                    layer_count,
+                    ResourceState::ShaderResource,
+                );
+            }
+            if sync_storage {
+                transition_dual_backing_range(
+                    host,
+                    rec,
+                    cmd,
+                    dual,
+                    true,
+                    base_mip,
+                    mip_count,
+                    base_layer,
+                    layer_count,
+                    ResourceState::ShaderResource,
+                );
+            }
+        }
+        ResourceState::CopySource => {
+            synced = sync_dual_range_storage_to_depth(
+                host,
+                rec,
+                cmd,
+                dual,
+                "ResourceBarrierTransition",
+                rd,
+                base_mip,
+                mip_count,
+                base_layer,
+                layer_count,
+                Some(ResourceState::CopySource),
+                None,
+            );
+            transition_dual_backing_range(
+                host,
+                rec,
+                cmd,
+                dual,
+                false,
+                base_mip,
+                mip_count,
+                base_layer,
+                layer_count,
+                ResourceState::CopySource,
+            );
+        }
+        ResourceState::CopyDest => {
+            transition_dual_backing_range(
+                host,
+                rec,
+                cmd,
+                dual,
+                false,
+                base_mip,
+                mip_count,
+                base_layer,
+                layer_count,
+                ResourceState::CopyDest,
+            );
+            mark_dual_range_dirty(
+                dual,
+                base_mip,
+                mip_count,
+                base_layer,
+                layer_count,
+                DirtyState::DepthDirty,
+                Some(ResourceState::CopyDest),
+                None,
+            );
+        }
+        _ => {
+            transition_dual_backing_range(
+                host,
+                rec,
+                cmd,
+                dual,
+                false,
+                base_mip,
+                mip_count,
+                base_layer,
+                layer_count,
+                after,
+            );
+            if dual.storage_id().is_some() {
+                transition_dual_backing_range(
+                    host,
+                    rec,
+                    cmd,
+                    dual,
+                    true,
+                    base_mip,
+                    mip_count,
+                    base_layer,
+                    layer_count,
+                    after,
+                );
+            }
+        }
+    }
+    if !synced && should_trace_depth_uav_transition(rd.format, rd.flags, before, after) {
+        trace_depth_uav_sync_op(&DepthUavSyncDiag {
+            op: "ResourceBarrierTransition",
+            res_dxgi_fmt: rd.format,
+            res_flags: rd.flags,
+            subresource,
+            before: resource_state_name(before),
+            after: resource_state_name(after),
+            before_raw,
+            after_raw,
+            sync_dir: classify_depth_uav_sync_dir(before, after),
+        });
+    }
+}
+
 nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_copy_texture_region(
     this: *mut c_void,
@@ -2491,6 +3177,30 @@ unsafe extern "win64" fn cmd_copy_texture_region(
             D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             ResourceHandle::Texture { id: tex_id, format },
         ) => {
+            // SAFETY: `src.ty == SUBRESOURCE_INDEX`.
+            let src_sub_index = unsafe { src.u.subresource_index };
+            let src_sub = single_texture_subresource(
+                tex_id,
+                format,
+                &src_res.state.inner.desc,
+                src_sub_index,
+            );
+            if let Some(dual) = src_res.state.inner.dual_depth_uav.as_ref() {
+                sync_dual_range_storage_to_depth(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    dual,
+                    "CopyTextureRegion",
+                    &src_res.state.inner.desc,
+                    src_sub.subresource.base_mip,
+                    1,
+                    src_sub.subresource.base_layer,
+                    1,
+                    Some(ResourceState::CopySource),
+                    None,
+                );
+            }
             emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
             emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
             // SAFETY: `dst.ty == PLACED_FOOTPRINT`.
@@ -2504,7 +3214,7 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                 buffer_offset: fp.offset,
                 row_pitch: fp.row_pitch,
                 slice_pitch,
-                texture: TextureSubresource::whole(tex_id, format.aspect()).at(src_offset),
+                texture: src_sub.at(src_offset),
                 extent,
             };
             let r = obj.state.host.copy_texture_to_buffer(cmd, &copy);
@@ -2517,6 +3227,14 @@ unsafe extern "win64" fn cmd_copy_texture_region(
             D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             ResourceHandle::Buffer(buf_id),
         ) => {
+            // SAFETY: `dst.ty == SUBRESOURCE_INDEX`.
+            let dst_sub_index = unsafe { dst.u.subresource_index };
+            let dst_sub = single_texture_subresource(
+                tex_id,
+                format,
+                &dst_res.state.inner.desc,
+                dst_sub_index,
+            );
             emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
             emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
             // SAFETY: `src.ty == PLACED_FOOTPRINT`.
@@ -2530,12 +3248,23 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                 buffer_offset: fp.offset,
                 row_pitch: fp.row_pitch,
                 slice_pitch,
-                texture: TextureSubresource::whole(tex_id, format.aspect())
-                    .at(Offset3::new(dst_x, dst_y, dst_z)),
+                texture: dst_sub.at(Offset3::new(dst_x, dst_y, dst_z)),
                 extent,
             };
             let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
             rec.record_op(r, ReplayOp::CopyBufferToTexture(copy));
+            if let Some(dual) = dst_res.state.inner.dual_depth_uav.as_ref() {
+                mark_dual_range_dirty(
+                    dual,
+                    dst_sub.subresource.base_mip,
+                    1,
+                    dst_sub.subresource.base_layer,
+                    1,
+                    DirtyState::DepthDirty,
+                    Some(ResourceState::CopyDest),
+                    None,
+                );
+            }
         }
         // Texture -> Texture
         (
@@ -2550,23 +3279,61 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                 format: src_fmt,
             },
         ) => {
+            // SAFETY: both `dst.ty` and `src.ty` are `SUBRESOURCE_INDEX`.
+            let dst_sub_index = unsafe { dst.u.subresource_index };
+            let src_sub_index = unsafe { src.u.subresource_index };
+            let dst_sub = single_texture_subresource(
+                dst_tex,
+                dst_fmt,
+                &dst_res.state.inner.desc,
+                dst_sub_index,
+            );
+            let src_sub = single_texture_subresource(
+                src_tex,
+                src_fmt,
+                &src_res.state.inner.desc,
+                src_sub_index,
+            );
+            if let Some(dual) = src_res.state.inner.dual_depth_uav.as_ref() {
+                sync_dual_range_storage_to_depth(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    dual,
+                    "CopyTextureRegion",
+                    &src_res.state.inner.desc,
+                    src_sub.subresource.base_mip,
+                    1,
+                    src_sub.subresource.base_layer,
+                    1,
+                    Some(ResourceState::CopySource),
+                    None,
+                );
+            }
             emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
             emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
             let extent = box_extent.unwrap_or_else(|| {
-                Extent3::new(
-                    src_res.state.inner.desc.width as u32,
-                    src_res.state.inner.desc.height,
-                    u32::from(src_res.state.inner.desc.depth_or_array_size).max(1),
-                )
+                default_subresource_extent(&src_res.state.inner.desc, src_sub.subresource.base_mip)
             });
             let copy = TextureCopy {
-                src: TextureSubresource::whole(src_tex, src_fmt.aspect()).at(src_offset),
-                dst: TextureSubresource::whole(dst_tex, dst_fmt.aspect())
-                    .at(Offset3::new(dst_x, dst_y, dst_z)),
+                src: src_sub.at(src_offset),
+                dst: dst_sub.at(Offset3::new(dst_x, dst_y, dst_z)),
                 extent,
             };
             let r = obj.state.host.copy_texture(cmd, &copy);
             rec.record_op(r, ReplayOp::CopyTexture(copy));
+            if let Some(dual) = dst_res.state.inner.dual_depth_uav.as_ref() {
+                mark_dual_range_dirty(
+                    dual,
+                    dst_sub.subresource.base_mip,
+                    1,
+                    dst_sub.subresource.base_layer,
+                    1,
+                    DirtyState::DepthDirty,
+                    Some(ResourceState::CopyDest),
+                    None,
+                );
+            }
         }
         _ => {}
     }
@@ -2616,6 +3383,22 @@ unsafe extern "win64" fn cmd_copy_resource(
                 format: src_fmt,
             },
         ) => {
+            if let Some(dual) = src.state.inner.dual_depth_uav.as_ref() {
+                sync_dual_range_storage_to_depth(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    dual,
+                    "CopyResource",
+                    &src.state.inner.desc,
+                    0,
+                    dual.mip_levels,
+                    0,
+                    dual.depth_or_array,
+                    Some(ResourceState::CopySource),
+                    None,
+                );
+            }
             if is_depth_or_typeless_texture(dst.state.inner.desc.format, dst.state.inner.desc.flags)
             {
                 trace_depth_uav_sync_op(&DepthUavSyncDiag {
@@ -2656,6 +3439,18 @@ unsafe extern "win64" fn cmd_copy_resource(
             };
             let r = obj.state.host.copy_texture(cmd, &copy);
             rec.record_op(r, ReplayOp::CopyTexture(copy));
+            if let Some(dual) = dst.state.inner.dual_depth_uav.as_ref() {
+                mark_dual_range_dirty(
+                    dual,
+                    0,
+                    dual.mip_levels,
+                    0,
+                    dual.depth_or_array,
+                    DirtyState::DepthDirty,
+                    Some(ResourceState::CopyDest),
+                    None,
+                );
+            }
         }
         _ => {}
     }
@@ -2893,6 +3688,159 @@ unsafe extern "win64" fn cmd_resource_barrier(
     };
     // Grow only as barriers translate; never pre-size from an unvalidated guest count.
     let mut translated = Vec::new();
+    let has_dual = slice.iter().any(|b| match b.ty {
+        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+            // SAFETY: `b.ty == TRANSITION`.
+            let t = unsafe { b.u.transition };
+            unsafe { ID3D12Resource::from_raw(t.resource) }
+                .is_some_and(|r| r.state.inner.dual_depth_uav.is_some())
+        }
+        D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+            // SAFETY: `b.ty == UAV`.
+            let u = unsafe { b.u.uav };
+            unsafe { ID3D12Resource::from_raw(u.resource) }
+                .is_some_and(|r| r.state.inner.dual_depth_uav.is_some())
+        }
+        _ => false,
+    });
+
+    if !has_dual {
+        for b in slice {
+            match b.ty {
+                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                    // SAFETY: `b.ty == TRANSITION`.
+                    let t = unsafe { b.u.transition };
+                    // SAFETY: Valid `ID3D12Resource` pointer.
+                    let Some(res) = (unsafe { ID3D12Resource::from_raw(t.resource) }) else {
+                        continue;
+                    };
+                    let before = d3d12_state_to_gantry(t.state_before);
+                    let after = d3d12_state_to_gantry(t.state_after);
+                    if should_trace_depth_uav_transition(
+                        res.state.inner.desc.format,
+                        res.state.inner.desc.flags,
+                        before,
+                        after,
+                    ) {
+                        trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                            op: "ResourceBarrierTransition",
+                            res_dxgi_fmt: res.state.inner.desc.format,
+                            res_flags: res.state.inner.desc.flags,
+                            subresource: t.subresource,
+                            before: resource_state_name(before),
+                            after: resource_state_name(after),
+                            before_raw: t.state_before,
+                            after_raw: t.state_after,
+                            sync_dir: classify_depth_uav_sync_dir(before, after),
+                        });
+                    }
+                    if before == after {
+                        continue;
+                    }
+                    match res.state.inner.handle {
+                        ResourceHandle::Buffer(buf_id) => {
+                            translated.push(Barrier::buffer(buf_id, before, after));
+                        }
+                        ResourceHandle::Texture { id: tex_id, format } => {
+                            let mip_levels = u32::from(res.state.inner.desc.mip_levels).max(1);
+                            let array_layers =
+                                u32::from(res.state.inner.desc.depth_or_array_size).max(1);
+                            let range = if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+                                SubresourceRange::whole(format.aspect(), mip_levels, array_layers)
+                            } else {
+                                let (base_mip, base_layer) = decode_d3d12_subresource(
+                                    t.subresource,
+                                    mip_levels,
+                                    array_layers,
+                                );
+                                SubresourceRange {
+                                    aspect: format.aspect(),
+                                    base_mip,
+                                    mip_count: 1,
+                                    base_layer,
+                                    layer_count: 1,
+                                }
+                            };
+                            translated.push(Barrier::texture(tex_id, range, before, after));
+                        }
+                    }
+                }
+                D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                    // SAFETY: `b.ty == UAV`.
+                    let u = unsafe { b.u.uav };
+                    if let Some(res) = unsafe { ID3D12Resource::from_raw(u.resource) } {
+                        if is_depth_uav_sync_target(
+                            res.state.inner.desc.format,
+                            res.state.inner.desc.flags,
+                        ) {
+                            trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                                op: "ResourceBarrierUav",
+                                res_dxgi_fmt: res.state.inner.desc.format,
+                                res_flags: res.state.inner.desc.flags,
+                                subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                before: "UnorderedAccess",
+                                after: "UnorderedAccess",
+                                before_raw: 0,
+                                after_raw: 0,
+                                sync_dir: "uav_barrier",
+                            });
+                        }
+                        match res.state.inner.handle {
+                            ResourceHandle::Buffer(buf_id) => {
+                                translated.push(Barrier::buffer(
+                                    buf_id,
+                                    ResourceState::UnorderedAccess,
+                                    ResourceState::UnorderedAccess,
+                                ));
+                            }
+                            ResourceHandle::Texture { id: tex_id, format } => {
+                                let range = SubresourceRange::whole(
+                                    format.aspect(),
+                                    u32::from(res.state.inner.desc.mip_levels).max(1),
+                                    u32::from(res.state.inner.desc.depth_or_array_size).max(1),
+                                );
+                                translated.push(Barrier::texture(
+                                    tex_id,
+                                    range,
+                                    ResourceState::UnorderedAccess,
+                                    ResourceState::UnorderedAccess,
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if translated.is_empty() {
+            return;
+        }
+
+        let mut rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        rec.end_pass_if_active(&*obj.state.host);
+        if let Some(seg) = rec.active_segment() {
+            let cmd = seg.id;
+            let r = obj.state.host.barriers(cmd, &translated);
+            rec.record_op(r, ReplayOp::Barriers(translated));
+        }
+        return;
+    }
+
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    rec.end_pass_if_active(&*obj.state.host);
+    let Some(seg) = rec.active_segment() else {
+        return;
+    };
+    let cmd = seg.id;
 
     for b in slice {
         match b.ty {
@@ -2905,6 +3853,23 @@ unsafe extern "win64" fn cmd_resource_barrier(
                 };
                 let before = d3d12_state_to_gantry(t.state_before);
                 let after = d3d12_state_to_gantry(t.state_after);
+                if let Some(dual) = res.state.inner.dual_depth_uav.as_ref() {
+                    let pending = std::mem::take(&mut translated);
+                    emit_barriers_op(&*obj.state.host, &mut rec, cmd, pending);
+                    apply_dual_transition(
+                        &*obj.state.host,
+                        &mut rec,
+                        cmd,
+                        dual,
+                        &res.state.inner.desc,
+                        t.subresource,
+                        before,
+                        after,
+                        t.state_before,
+                        t.state_after,
+                    );
+                    continue;
+                }
                 if should_trace_depth_uav_transition(
                     res.state.inner.desc.format,
                     res.state.inner.desc.flags,
@@ -2937,8 +3902,8 @@ unsafe extern "win64" fn cmd_resource_barrier(
                         let range = if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
                             SubresourceRange::whole(format.aspect(), mip_levels, array_layers)
                         } else {
-                            let base_mip = (t.subresource % mip_levels).min(mip_levels - 1);
-                            let base_layer = (t.subresource / mip_levels).min(array_layers - 1);
+                            let (base_mip, base_layer) =
+                                decode_d3d12_subresource(t.subresource, mip_levels, array_layers);
                             SubresourceRange {
                                 aspect: format.aspect(),
                                 base_mip,
@@ -2955,6 +3920,54 @@ unsafe extern "win64" fn cmd_resource_barrier(
                 // SAFETY: `b.ty == UAV`.
                 let u = unsafe { b.u.uav };
                 if let Some(res) = unsafe { ID3D12Resource::from_raw(u.resource) } {
+                    if let Some(dual) = res.state.inner.dual_depth_uav.as_ref() {
+                        let pending = std::mem::take(&mut translated);
+                        emit_barriers_op(&*obj.state.host, &mut rec, cmd, pending);
+                        if let Some((storage_id, storage_fmt)) = dual.storage_id() {
+                            sync_dual_range_depth_to_storage(
+                                &*obj.state.host,
+                                &mut rec,
+                                cmd,
+                                dual,
+                                "ResourceBarrierUav",
+                                &res.state.inner.desc,
+                                0,
+                                dual.mip_levels,
+                                0,
+                                dual.depth_or_array,
+                                None,
+                                Some(ResourceState::UnorderedAccess),
+                            );
+                            let s_range = SubresourceRange::whole(
+                                storage_fmt.aspect(),
+                                dual.mip_levels,
+                                dual.depth_or_array,
+                            );
+                            emit_barriers_op(
+                                &*obj.state.host,
+                                &mut rec,
+                                cmd,
+                                vec![Barrier::texture(
+                                    storage_id,
+                                    s_range,
+                                    ResourceState::UnorderedAccess,
+                                    ResourceState::UnorderedAccess,
+                                )],
+                            );
+                            trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                                op: "ResourceBarrierUav",
+                                res_dxgi_fmt: res.state.inner.desc.format,
+                                res_flags: res.state.inner.desc.flags,
+                                subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                before: "UnorderedAccess",
+                                after: "UnorderedAccess",
+                                before_raw: 0,
+                                after_raw: 0,
+                                sync_dir: "uav_barrier",
+                            });
+                        }
+                        continue;
+                    }
                     if is_depth_uav_sync_target(
                         res.state.inner.desc.format,
                         res.state.inner.desc.flags,
@@ -2999,21 +4012,7 @@ unsafe extern "win64" fn cmd_resource_barrier(
         }
     }
 
-    if translated.is_empty() {
-        return;
-    }
-
-    let mut rec = obj
-        .state
-        .recording
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    rec.end_pass_if_active(&*obj.state.host);
-    if let Some(seg) = rec.active_segment() {
-        let cmd = seg.id;
-        let r = obj.state.host.barriers(cmd, &translated);
-        rec.record_op(r, ReplayOp::Barriers(translated));
-    }
+    emit_barriers_op(&*obj.state.host, &mut rec, cmd, translated);
 }
 }
 
@@ -4012,7 +5011,7 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
         }
     }
 
-    let dsv = if dsv_descriptor.is_null() {
+    let dsv_info = if dsv_descriptor.is_null() {
         None
     } else {
         // SAFETY: Checked non-null.
@@ -4048,7 +5047,24 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
             .read()
             .unwrap_or_else(|p| p.into_inner());
         match slots.get(resolved.slot as usize) {
-            Some(CpuDescriptorSlot::Dsv { view, .. }) => Some(*view),
+            Some(CpuDescriptorSlot::Dsv {
+                view,
+                texture,
+                mip,
+                base_layer,
+                layer_count,
+                res_dxgi_fmt,
+                res_flags,
+                ..
+            }) => Some((
+                *view,
+                *texture,
+                *mip,
+                *base_layer,
+                *layer_count,
+                *res_dxgi_fmt,
+                *res_flags,
+            )),
             _ => {
                 crate::trace::trace_cmdlist_rt_rejected(
                     "OMSetRenderTargets",
@@ -4068,9 +5084,52 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.end_pass_if_active(&*obj.state.host);
+    if let Some((_, texture, mip, base_layer, layer_count, res_dxgi_fmt, res_flags)) = dsv_info {
+        let dual = obj
+            .state
+            .dual_depth_uav_textures
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&texture)
+            .cloned();
+        if let Some(dual) = dual {
+            if let Some(seg) = rec.active_segment() {
+                let cmd = seg.id;
+                let dummy_desc = D3D12_RESOURCE_DESC {
+                    format: res_dxgi_fmt,
+                    flags: res_flags,
+                    ..Default::default()
+                };
+                sync_dual_range_storage_to_depth(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    &dual,
+                    "OMSetRenderTargets",
+                    &dummy_desc,
+                    mip,
+                    1,
+                    base_layer,
+                    layer_count,
+                    Some(ResourceState::DepthStencilWrite),
+                    None,
+                );
+                mark_dual_range_dirty(
+                    &dual,
+                    mip,
+                    1,
+                    base_layer,
+                    layer_count,
+                    DirtyState::DepthDirty,
+                    Some(ResourceState::DepthStencilWrite),
+                    None,
+                );
+            }
+        }
+    }
     rec.bound_rtvs = rtvs;
     rec.bound_rtv0_dims = rtv0_dims;
-    rec.bound_dsv = dsv;
+    rec.bound_dsv = dsv_info.map(|(view, ..)| view);
     crate::trace::trace_cmdlist_rt_event(
         "OMSetRenderTargets",
         rec.bound_rtvs.len() as u32,
@@ -4119,7 +5178,7 @@ unsafe extern "win64" fn cmd_clear_depth_stencil_view(
         );
         return;
     }
-    let (view, dsv_mip, dsv_res_dxgi_fmt, dsv_res_flags) = {
+    let (view, dsv_tex_id, dsv_mip, dsv_base_layer, dsv_layer_count, dsv_res_dxgi_fmt, dsv_res_flags) = {
         let slots = resolved
             .entry
             .slots
@@ -4128,11 +5187,22 @@ unsafe extern "win64" fn cmd_clear_depth_stencil_view(
         match slots.get(resolved.slot as usize) {
             Some(CpuDescriptorSlot::Dsv {
                 view,
+                texture,
                 mip,
+                base_layer,
+                layer_count,
                 res_dxgi_fmt,
                 res_flags,
                 ..
-            }) => (*view, *mip, *res_dxgi_fmt, *res_flags),
+            }) => (
+                *view,
+                *texture,
+                *mip,
+                *base_layer,
+                *layer_count,
+                *res_dxgi_fmt,
+                *res_flags,
+            ),
             _ => {
                 crate::trace::trace_cmdlist_rt_rejected(
                     "ClearDepthStencilView",
@@ -4175,6 +5245,44 @@ unsafe extern "win64" fn cmd_clear_depth_stencil_view(
         return;
     };
     let cmd = seg.id;
+    let dual = obj
+        .state
+        .dual_depth_uav_textures
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&dsv_tex_id)
+        .cloned();
+    if let Some(dual) = dual {
+        let dummy_desc = D3D12_RESOURCE_DESC {
+            format: dsv_res_dxgi_fmt,
+            flags: dsv_res_flags,
+            ..Default::default()
+        };
+        sync_dual_range_storage_to_depth(
+            &*obj.state.host,
+            &mut rec,
+            cmd,
+            &dual,
+            "ClearDepthStencilView",
+            &dummy_desc,
+            dsv_mip,
+            1,
+            dsv_base_layer,
+            dsv_layer_count,
+            Some(ResourceState::DepthStencilWrite),
+            None,
+        );
+        mark_dual_range_dirty(
+            &dual,
+            dsv_mip,
+            1,
+            dsv_base_layer,
+            dsv_layer_count,
+            DirtyState::DepthDirty,
+            Some(ResourceState::DepthStencilWrite),
+            None,
+        );
+    }
     let clear_d = (clear_flags & D3D12_CLEAR_FLAG_DEPTH) != 0;
     let clear_s = (clear_flags & D3D12_CLEAR_FLAG_STENCIL) != 0;
     let (r, op) =
@@ -5111,6 +6219,15 @@ unsafe fn record_clear_uav(
             if sub.base_mip >= mip_levels || sub.base_layer >= array_layers {
                 return;
             }
+            let dual = res.state.inner.dual_depth_uav.as_ref();
+            let (tex_id, format) = if let Some(dual) = dual {
+                let Some((storage_id, storage_fmt)) = dual.storage_id() else {
+                    return;
+                };
+                (storage_id, storage_fmt)
+            } else {
+                (tex_id, format)
+            };
             let Some(bpp) = format.bytes_per_pixel() else {
                 return;
             };
@@ -5119,13 +6236,46 @@ unsafe fn record_clear_uav(
                     op,
                     res_dxgi_fmt: res.state.inner.desc.format,
                     res_flags: res.state.inner.desc.flags,
-                    subresource: sub.base_mip,
+                    subresource: sub.base_mip + sub.base_layer * mip_levels,
                     before: "UnorderedAccess",
                     after: "UnorderedAccess",
                     before_raw: 0,
                     after_raw: 0,
                     sync_dir: "clear_uav",
                 });
+            }
+            if let Some(dual) = dual {
+                rec.end_pass_if_active(&*obj.state.host);
+                let Some(seg) = rec.active_segment() else {
+                    return;
+                };
+                let cmd = seg.id;
+                sync_dual_range_depth_to_storage(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    dual,
+                    op,
+                    &res.state.inner.desc,
+                    sub.base_mip,
+                    1,
+                    sub.base_layer,
+                    1,
+                    None,
+                    Some(ResourceState::UnorderedAccess),
+                );
+                transition_dual_backing_range(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    dual,
+                    true,
+                    sub.base_mip,
+                    1,
+                    sub.base_layer,
+                    1,
+                    ResourceState::UnorderedAccess,
+                );
             }
             let range = SubresourceRange {
                 aspect: format.aspect(),
@@ -5192,6 +6342,18 @@ unsafe fn record_clear_uav(
                     );
                     let r = obj.state.host.barriers(cmd, &[barrier_to_uav]);
                     rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_uav]));
+                    if let Some(dual) = dual {
+                        mark_dual_range_dirty(
+                            dual,
+                            sub.base_mip,
+                            1,
+                            sub.base_layer,
+                            1,
+                            DirtyState::StorageDirty,
+                            None,
+                            Some(ResourceState::UnorderedAccess),
+                        );
+                    }
                     return;
                 }
             }
@@ -5229,6 +6391,18 @@ unsafe fn record_clear_uav(
                 );
                 let r = obj.state.host.barriers(cmd, &[barrier_to_uav]);
                 rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_uav]));
+                if let Some(dual) = dual {
+                    mark_dual_range_dirty(
+                        dual,
+                        sub.base_mip,
+                        1,
+                        sub.base_layer,
+                        1,
+                        DirtyState::StorageDirty,
+                        None,
+                        Some(ResourceState::UnorderedAccess),
+                    );
+                }
                 return;
             }
             // Exact staging path (all Uint clears, non-RT textures, and rect clears).
@@ -5392,6 +6566,18 @@ unsafe fn record_clear_uav(
             );
             let r = obj.state.host.barriers(cmd, &[barrier_to_uav]);
             rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_uav]));
+            if let Some(dual) = dual {
+                mark_dual_range_dirty(
+                    dual,
+                    sub.base_mip,
+                    1,
+                    sub.base_layer,
+                    1,
+                    DirtyState::StorageDirty,
+                    None,
+                    Some(ResourceState::UnorderedAccess),
+                );
+            }
         }
         _ => {}
     }

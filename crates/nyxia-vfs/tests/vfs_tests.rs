@@ -1,11 +1,11 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 
 use nyxia_vfs::{
-    CancelToken, LayeredVfs, LooseDirVfs, MAX_THREADS, ProgressPhase, ProgressSnapshot,
+    CancelToken, ChunkKind, LayeredVfs, LooseDirVfs, MAX_THREADS, ProgressPhase, ProgressSnapshot,
     SzvdOptions, SzvdReader, SzvdWriter, TitleVfs, VfsError, szvd_extract,
 };
 
@@ -678,4 +678,235 @@ fn duplicate_heavy_archive_deduplicates_deterministically_and_bounds_threads() {
         reader.verify_with_progress(Some(MAX_THREADS + 1), None, |_| {}),
         Err(VfsError::InvalidFormat(_))
     ));
+}
+
+#[test]
+fn chunk_cache_hits_avoid_redecompression_and_zero_capacity_bypasses() {
+    let tmp = TempDir::new("cache-hits");
+    let src = tmp.path().join("src");
+    let archive = tmp.path().join("compressed.szvd");
+    fs::create_dir_all(&src).unwrap();
+
+    let chunk_bytes = 64 * 1024;
+    let payload = deterministic_bytes(chunk_bytes * 4, 101);
+    fs::write(src.join("stream.bin"), &payload).unwrap();
+
+    let opts = SzvdOptions::default().with_chunk_kib(64).unwrap();
+    let info = SzvdWriter::pack_dir(&src, &archive, opts).unwrap();
+    assert_eq!(info.zstd_chunks, 4);
+
+    // Cache enabled: repeated sub-chunk reads into chunk 0 decompress only once.
+    let cached = SzvdReader::open_with_cache_bytes(&archive, chunk_bytes * 4).unwrap();
+    let handle = cached.open("stream.bin").unwrap();
+    let mut buf = vec![0u8; 4096];
+    for i in 0..8 {
+        let off = (i * 4096) as u64;
+        assert_eq!(cached.read_at(&handle, off, &mut buf).unwrap(), buf.len());
+        assert_eq!(&buf[..], &payload[off as usize..off as usize + buf.len()]);
+    }
+    let stats = cached.cache_stats();
+    assert_eq!(stats.decompressions, 1);
+    assert_eq!(stats.loads, 1);
+    assert_eq!(stats.misses, 1);
+    assert_eq!(stats.hits, 7);
+    assert_eq!(stats.cached_chunks, 1);
+    assert_eq!(stats.bytes_used, chunk_bytes);
+
+    cached.clear_cache();
+    let after_clear = cached.cache_stats();
+    assert_eq!(after_clear.cached_chunks, 0);
+    assert_eq!(after_clear.bytes_used, 0);
+
+    // Cache disabled (capacity 0): every read decompresses again with zero cached bytes.
+    let uncached = SzvdReader::open_with_cache_bytes(&archive, 0).unwrap();
+    let u_handle = uncached.open("stream.bin").unwrap();
+    for i in 0..5 {
+        let off = (i * 4096) as u64;
+        assert_eq!(
+            uncached.read_at(&u_handle, off, &mut buf).unwrap(),
+            buf.len()
+        );
+        assert_eq!(&buf[..], &payload[off as usize..off as usize + buf.len()]);
+    }
+    let u_stats = uncached.cache_stats();
+    assert_eq!(u_stats.max_bytes, 0);
+    assert_eq!(u_stats.bytes_used, 0);
+    assert_eq!(u_stats.cached_chunks, 0);
+    assert_eq!(u_stats.hits, 0);
+    assert_eq!(u_stats.decompressions, 5);
+}
+
+#[test]
+fn chunk_cache_eviction_stays_strictly_within_byte_budget() {
+    let tmp = TempDir::new("cache-budget");
+    let src = tmp.path().join("src");
+    let archive = tmp.path().join("multi.szvd");
+    fs::create_dir_all(&src).unwrap();
+
+    let chunk_bytes = 64 * 1024;
+    let payload = deterministic_bytes(chunk_bytes * 6, 202);
+    fs::write(src.join("multi.bin"), &payload).unwrap();
+
+    let opts = SzvdOptions::default().with_chunk_kib(64).unwrap();
+    let info = SzvdWriter::pack_dir(&src, &archive, opts).unwrap();
+    assert_eq!(info.zstd_chunks, 6);
+
+    let budget = chunk_bytes * 2;
+    let reader = SzvdReader::open_with_cache_bytes(&archive, budget).unwrap();
+    let handle = reader.open("multi.bin").unwrap();
+    let mut buf = vec![0u8; 1024];
+
+    for chunk_idx in 0..6usize {
+        let off = (chunk_idx * chunk_bytes) as u64;
+        assert_eq!(reader.read_at(&handle, off, &mut buf).unwrap(), buf.len());
+        assert_eq!(&buf[..], &payload[off as usize..off as usize + buf.len()]);
+        let st = reader.cache_stats();
+        assert!(
+            st.bytes_used <= budget,
+            "bytes_used {} exceeded budget {budget}",
+            st.bytes_used
+        );
+    }
+
+    let st = reader.cache_stats();
+    assert_eq!(st.bytes_used, budget);
+    assert_eq!(st.cached_chunks, 2);
+    assert_eq!(st.evictions, 4);
+
+    // Chunks 4 and 5 are still resident (MRU/LRU).
+    let hits_before = st.hits;
+    for chunk_idx in [4usize, 5usize] {
+        let off = (chunk_idx * chunk_bytes) as u64;
+        assert_eq!(reader.read_at(&handle, off, &mut buf).unwrap(), buf.len());
+    }
+    assert_eq!(reader.cache_stats().hits, hits_before + 2);
+}
+
+#[test]
+fn chunk_cache_single_flight_and_corrupt_chunk_fanout() {
+    let tmp = TempDir::new("cache-single-flight");
+    let src = tmp.path().join("src");
+    let archive = tmp.path().join("sf.szvd");
+    fs::create_dir_all(&src).unwrap();
+
+    let chunk_bytes = 64 * 1024;
+    let payload = deterministic_bytes(chunk_bytes * 2, 303);
+    fs::write(src.join("data.bin"), &payload).unwrap();
+
+    let opts = SzvdOptions::default().with_chunk_kib(64).unwrap();
+    SzvdWriter::pack_dir(&src, &archive, opts).unwrap();
+
+    let reader = Arc::new(SzvdReader::open_with_cache_bytes(&archive, chunk_bytes * 4).unwrap());
+    let chunks = reader.file_chunks("data.bin").unwrap();
+    assert_eq!(chunks[0].kind, ChunkKind::Zstd);
+
+    // 8 threads race to read chunk 0 simultaneously: verify exact bytes and bounded decompress count.
+    let handle = reader.open("data.bin").unwrap();
+    let expected = Arc::new(payload.clone());
+    let barrier = Arc::new(Barrier::new(8));
+    let mut workers = Vec::new();
+    for tid in 0..8usize {
+        let r = Arc::clone(&reader);
+        let b = Arc::clone(&barrier);
+        let exp = Arc::clone(&expected);
+        workers.push(thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+            let off = (tid * 1024) as u64;
+            b.wait();
+            let n = r.read_at(&handle, off, &mut buf).unwrap();
+            assert_eq!(n, buf.len());
+            assert_eq!(&buf[..], &exp[off as usize..off as usize + buf.len()]);
+        }));
+    }
+    for w in workers {
+        w.join().unwrap();
+    }
+    let st = reader.cache_stats();
+    assert_eq!(st.decompressions, 1);
+    assert_eq!(st.hits + st.misses, 8);
+    assert_eq!(st.cached_chunks, 1);
+
+    // Corrupt chunk 0 on disk and verify all concurrent waiters receive IntegrityMismatch
+    // without poisoning the cache.
+    let flip_offset = chunks[0].phys_offset + 8;
+    drop(reader);
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&archive)
+        .unwrap();
+    f.seek(SeekFrom::Start(flip_offset)).unwrap();
+    let mut byte = [0u8; 1];
+    f.read_exact(&mut byte).unwrap();
+    byte[0] ^= 0x01;
+    f.seek(SeekFrom::Start(flip_offset)).unwrap();
+    f.write_all(&byte).unwrap();
+    f.flush().unwrap();
+    drop(f);
+
+    let corrupt = Arc::new(SzvdReader::open_with_cache_bytes(&archive, chunk_bytes * 4).unwrap());
+    let c_handle = corrupt.open("data.bin").unwrap();
+    let c_barrier = Arc::new(Barrier::new(8));
+    let mut c_workers = Vec::new();
+    for _ in 0..8 {
+        let r = Arc::clone(&corrupt);
+        let b = Arc::clone(&c_barrier);
+        c_workers.push(thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+            b.wait();
+            r.read_at(&c_handle, 0, &mut buf)
+        }));
+    }
+    for w in c_workers {
+        let res = w.join().unwrap();
+        assert!(
+            matches!(res, Err(VfsError::IntegrityMismatch(_))),
+            "expected IntegrityMismatch on corrupt chunk, got {res:?}"
+        );
+    }
+    let c_stats = corrupt.cache_stats();
+    assert_eq!(c_stats.cached_chunks, 0);
+    assert_eq!(c_stats.bytes_used, 0);
+    assert_eq!(c_stats.hits, 0);
+}
+
+#[test]
+fn delta_parent_ref_reads_hit_base_chunk_cache() {
+    let tmp = TempDir::new("cache-delta");
+    let base_dir = tmp.path().join("base");
+    let updated_dir = tmp.path().join("updated");
+    let base_szvd = tmp.path().join("base.szvd");
+    let patch_szvd = tmp.path().join("patch.szvd");
+    fs::create_dir_all(&base_dir).unwrap();
+    fs::create_dir_all(&updated_dir).unwrap();
+
+    let chunk_bytes = 64 * 1024;
+    let mut data = deterministic_bytes(chunk_bytes * 4, 404);
+    fs::write(base_dir.join("big.bin"), &data).unwrap();
+
+    let opts = SzvdOptions::default().with_chunk_kib(64).unwrap();
+    SzvdWriter::pack_dir(&base_dir, &base_szvd, opts).unwrap();
+    let base_reader =
+        Arc::new(SzvdReader::open_with_cache_bytes(&base_szvd, chunk_bytes * 4).unwrap());
+
+    // Modify only chunk 3 so chunk 0 is a ParentRef into base.
+    data[chunk_bytes * 3 + 16] ^= 0xFF;
+    fs::write(updated_dir.join("big.bin"), &data).unwrap();
+    SzvdWriter::pack_delta(&base_reader, &updated_dir, &patch_szvd, opts).unwrap();
+    let patch_reader =
+        Arc::new(SzvdReader::open_delta(&patch_szvd, Arc::clone(&base_reader)).unwrap());
+
+    let handle = patch_reader.open("big.bin").unwrap();
+    let mut buf = vec![0u8; 4096];
+    for i in 0..4 {
+        let off = (i * 4096) as u64;
+        assert_eq!(
+            patch_reader.read_at(&handle, off, &mut buf).unwrap(),
+            buf.len()
+        );
+        assert_eq!(&buf[..], &data[off as usize..off as usize + buf.len()]);
+    }
+    let base_stats = base_reader.cache_stats();
+    assert_eq!(base_stats.decompressions, 1);
+    assert_eq!(base_stats.hits, 3);
 }

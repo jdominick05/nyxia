@@ -794,6 +794,7 @@ fn typeless_textures_succeed_and_reject_invalid_depth_flags() {
         view_dimension: 4,
         flags: 0,
         mip_slice: 0,
+        ..Default::default()
     };
 
     let dsv_entry = dsv_heap
@@ -1026,6 +1027,7 @@ fn typeless_textures_succeed_and_reject_invalid_depth_flags() {
         assert!(res_c.is_null());
 
         let mut res_x: *mut c_void = std::ptr::null_mut();
+        let expected_x = if idx == 4 { S_OK } else { E_INVALIDARG };
         assert_eq!(
             unsafe {
                 f133(
@@ -1042,10 +1044,17 @@ fn typeless_textures_succeed_and_reject_invalid_depth_flags() {
                     0,
                 )
             },
-            E_INVALIDARG,
-            "placed_x invalid case {idx}"
+            expected_x,
+            "placed_x case {idx}"
         );
-        assert!(res_x.is_null());
+        if expected_x == S_OK {
+            assert!(!res_x.is_null());
+            unsafe {
+                com_release(res_x);
+            }
+        } else {
+            assert!(res_x.is_null());
+        }
     }
 
     assert_eq!(unsafe { com_release(dsv_heap_ptr) }, 0);
