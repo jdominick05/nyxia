@@ -5,12 +5,14 @@
 //! `ApuAlloc`, `ApuFree`, `ApuIsVirtualAddressValid`, `ApuMapVirtualAddress`,
 //! `ApuMapApuAddress`), shape context allocation
 //! (`AcpHalAllocateShapeContexts`, `AcpHalReleaseShapeContexts`), and the
-//! non-`IUnknown` 6-slot `IAcpHal` COM/C++ interface (`AcpHalCreate`, wrapped
-//! with the Slot-0 TLS bridge). `xapu` provides a clean-room opaque session
-//! lifecycle (`XApuConnect`, `XApuDisconnect`, `XApuEnqueueCommand`,
-//! `XApuGetResultCount`, `XApuDequeueResult`). Unmodeled hardware interfaces
-//! (`XApuEnqueueCommand`, `chad`) return honest `E_NOTIMPL` (`0x8000_4001`) and
-//! zero out-ptrs.
+//! non-`IUnknown` `IAcpHal` C++ interface (`AcpHalCreate`, wrapped with the
+//! Slot-0 TLS bridge). The five publicly documented `IAcpHal` methods occupy
+//! slots 0–4 (`Connect`, `Disconnect`, `SubmitCommand`, `PopMessage`,
+//! `GetNumMessages`), with an assumed clean-room teardown slot at slot 5.
+//! `xapu` provides a clean-room opaque session lifecycle (`XApuConnect`,
+//! `XApuDisconnect`, `XApuEnqueueCommand`, `XApuGetResultCount`,
+//! `XApuDequeueResult`). Unmodeled hardware execution (`IAcpHal::SubmitCommand`,
+//! `XApuEnqueueCommand`, `chad`) returns honest `E_NOTIMPL` (`0x8000_4001`).
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::HashMap;
@@ -31,6 +33,10 @@ const APU_BASE_ADDR: u32 = 0x4000_0000;
 /// Returned by `AcpHalAllocateShapeContexts` when any slot already references a
 /// live allocation in the registry (`ACP_E_ALREADY_ALLOCATED`).
 pub const ACP_E_ALREADY_ALLOCATED: i32 = 0x8AC8_0007u32 as i32;
+/// Returned by `IAcpHal::Connect` when called on an already-connected instance
+/// (`ACP_E_ALREADY_CONNECTED`; numeric value is clean-room assumed within the
+/// `0x8AC8_0000` ACP facility).
+pub const ACP_E_ALREADY_CONNECTED: i32 = 0x8AC8_0008u32 as i32;
 
 /// Number of ACP shape context slots in [`AcpHalShapeContexts`].
 pub const SHAPE_CONTEXT_TYPE_COUNT: usize = 6;
@@ -313,35 +319,42 @@ pub unsafe extern "win64" fn win64_apu_map_apu_address(apu_address: u32) -> *mut
     ptr::null_mut()
 }
 
-/// Clean-room vtable for the non-`IUnknown` 6-slot `IAcpHal` C++ interface (`acphal.h`).
+/// Clean-room vtable for the non-`IUnknown` `IAcpHal` C++ interface (`acphal.h`).
 ///
-/// Unlike standard COM interfaces, `IAcpHal` has no `QueryInterface`/`AddRef` prefix;
-/// `Release` occupies slot 5 (`+0x28`).
+/// The public `IAcpHal` documentation lists five methods in slots 0–4 with no
+/// `IUnknown` prefix:
+/// - Slot 0 (`+0x00`): `Connect(UINT32 numCommands, UINT32 numMessages) -> HRESULT`
+/// - Slot 1 (`+0x08`): `Disconnect() -> HRESULT`
+/// - Slot 2 (`+0x10`): `SubmitCommand(ACP_COMMAND_TYPE, UINT64, UINT32, const void*, APU_ADDRESS) -> HRESULT`
+/// - Slot 3 (`+0x18`): `PopMessage(ACP_MESSAGE*) -> bool`
+/// - Slot 4 (`+0x20`): `GetNumMessages() -> UINT32`
+///
+/// Slot 5 (`+0x28`) is an assumed clean-room teardown slot for releasing the
+/// heap-allocated instance (not part of the public 5-method listing).
 #[repr(C)]
 pub struct IAcpHalVtbl {
-    /// Slot 0 (`+0x00`): `Connect(commandQueueLength, messageQueueLength)`.
+    /// Slot 0 (`+0x00`): `Connect(numCommands, numMessages) -> HRESULT`.
     pub connect: unsafe extern "win64" fn(
         this: *mut c_void,
         command_queue_length: u32,
         message_queue_length: u32,
     ) -> i32,
-    /// Slot 1 (`+0x08`): `Disconnect()`.
+    /// Slot 1 (`+0x08`): `Disconnect() -> HRESULT`.
     pub disconnect: unsafe extern "win64" fn(this: *mut c_void) -> i32,
-    /// Slot 2 (`+0x10`): `SubmitCommand(type, id, flags, pCommandData, blocked)`.
+    /// Slot 2 (`+0x10`): `SubmitCommand(commandType, commandId, audioFrame, pCommandData, notification) -> HRESULT`.
     pub submit_command: unsafe extern "win64" fn(
         this: *mut c_void,
         command_type: u32,
-        command_id: u32,
-        flags: u32,
+        command_id: u64,
+        audio_frame: u32,
         command_data: *const c_void,
-        blocked: u32,
+        notification: u32,
     ) -> i32,
-    /// Slot 3 (`+0x18`): `PopMessage(pMessage)`.
-    pub pop_message: unsafe extern "win64" fn(this: *mut c_void, message: *mut c_void) -> i32,
-    /// Slot 4 (`+0x20`): `GetNumMessages(pNumMessages)`.
-    pub get_num_messages:
-        unsafe extern "win64" fn(this: *mut c_void, num_messages: *mut u32) -> i32,
-    /// Slot 5 (`+0x28`): `Release()`.
+    /// Slot 3 (`+0x18`): `PopMessage(pMessage) -> bool`.
+    pub pop_message: unsafe extern "win64" fn(this: *mut c_void, message: *mut c_void) -> bool,
+    /// Slot 4 (`+0x20`): `GetNumMessages() -> UINT32`.
+    pub get_num_messages: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    /// Slot 5 (`+0x28`): Assumed clean-room teardown slot releasing the instance.
     pub release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
 }
 
@@ -379,9 +392,10 @@ unsafe extern "win64" fn acp_hal_connect(
     if this.is_null() {
         return E_INVALIDARG;
     }
+    // Public `IAcpHal::Connect` requires `numCommands > 0` and allows
+    // `numMessages == 0` for titles that do not process received messages.
     if command_queue_length == 0
         || command_queue_length > MAX_ACP_HAL_QUEUE_LENGTH
-        || message_queue_length == 0
         || message_queue_length > MAX_ACP_HAL_QUEUE_LENGTH
     {
         crate::trace::record_hle_call(format!(
@@ -397,9 +411,9 @@ unsafe extern "win64" fn acp_hal_connect(
         .is_err()
     {
         crate::trace::record_hle_call(format!(
-            "IAcpHal::Connect(cmdLen={command_queue_length}, msgLen={message_queue_length}) -> {E_FAIL:#x}"
+            "IAcpHal::Connect(cmdLen={command_queue_length}, msgLen={message_queue_length}) -> {ACP_E_ALREADY_CONNECTED:#x}"
         ));
-        return E_FAIL;
+        return ACP_E_ALREADY_CONNECTED;
     }
     obj.command_queue_length
         .store(command_queue_length, Ordering::Release);
@@ -417,7 +431,17 @@ unsafe extern "win64" fn acp_hal_disconnect(this: *mut c_void) -> i32 {
     }
     // SAFETY: Non-null `this` points to a live `AcpHalObject` created by `win64_acp_hal_create`.
     let obj = unsafe { &*this.cast::<AcpHalObject>() };
-    obj.connected.store(false, Ordering::Release);
+    // Public `IAcpHal::Disconnect` fails with `ACP_E_NOT_CONNECTED` when not
+    // connected; return honest `E_FAIL` here rather than guessing an unverified
+    // numeric HRESULT constant.
+    if obj
+        .connected
+        .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        crate::trace::record_hle_call(format!("IAcpHal::Disconnect() -> {E_FAIL:#x}"));
+        return E_FAIL;
+    }
     obj.command_queue_length.store(0, Ordering::Release);
     obj.message_queue_length.store(0, Ordering::Release);
     crate::trace::record_hle_call(format!("IAcpHal::Disconnect() -> {S_OK:#x}"));
@@ -427,10 +451,10 @@ unsafe extern "win64" fn acp_hal_disconnect(this: *mut c_void) -> i32 {
 unsafe extern "win64" fn acp_hal_submit_command(
     this: *mut c_void,
     command_type: u32,
-    command_id: u32,
-    flags: u32,
+    command_id: u64,
+    audio_frame: u32,
     command_data: *const c_void,
-    blocked: u32,
+    notification: u32,
 ) -> i32 {
     if this.is_null() {
         return E_INVALIDARG;
@@ -443,38 +467,32 @@ unsafe extern "win64" fn acp_hal_submit_command(
     let seq = obj.submitted_commands.fetch_add(1, Ordering::Relaxed) + 1;
     if seq <= ACP_HAL_SUBMIT_TRACE_HEAD || seq.is_multiple_of(ACP_HAL_SUBMIT_TRACE_STRIDE) {
         crate::trace::record_hle_call(format!(
-            "IAcpHal::SubmitCommand(seq={seq}, type={command_type}, id={command_id}, flags={flags:#x}, data={:#x}, blocked={blocked}) -> {S_OK:#x}",
+            "IAcpHal::SubmitCommand(seq={seq}, type={command_type}, id={command_id:#x}, frame={audio_frame}, data={:#x}, notify={notification:#x}) -> {E_NOTIMPL:#x}",
             command_data as usize
         ));
     }
-    S_OK
+    // Command execution and `notification` APU_ADDRESS completion signaling
+    // are not modeled yet; return honest `E_NOTIMPL` (matching `XApuEnqueueCommand`).
+    E_NOTIMPL
 }
 
-unsafe extern "win64" fn acp_hal_pop_message(this: *mut c_void, message: *mut c_void) -> i32 {
-    if this.is_null() {
-        return E_INVALIDARG;
+unsafe extern "win64" fn acp_hal_pop_message(this: *mut c_void, message: *mut c_void) -> bool {
+    if this.is_null() || message.is_null() {
+        return false;
     }
-    if message.is_null() {
-        return E_POINTER;
-    }
-    // Clean-room headless queue is always empty: leave `*message` untouched and
-    // return non-failing `S_FALSE` (`1`).
-    S_FALSE
+    // Public `IAcpHal::PopMessage` returns `bool`: `true` only when a message
+    // was written into `*message`. The clean-room headless queue is empty, so
+    // leave `*message` untouched and return `false`.
+    false
 }
 
-unsafe extern "win64" fn acp_hal_get_num_messages(
-    this: *mut c_void,
-    num_messages: *mut u32,
-) -> i32 {
+unsafe extern "win64" fn acp_hal_get_num_messages(this: *mut c_void) -> u32 {
     if this.is_null() {
-        return E_INVALIDARG;
+        return 0;
     }
-    if num_messages.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: Non-null output pointer checked above.
-    unsafe { *num_messages = 0 };
-    S_OK
+    // Public `IAcpHal::GetNumMessages()` takes no out-pointer and returns the
+    // pending message count directly (`0` in clean-room headless mode).
+    0
 }
 
 unsafe extern "win64" fn acp_hal_release(this: *mut c_void) -> u32 {
