@@ -2391,8 +2391,13 @@ pub fn trace_create_resource_failure(diag: &CreateResourceFailureDiag) {
     eprintln!("{}", format_create_resource_failure(diag));
 }
 
-/// Process-wide cap for `depth_uav_view` trace lines (independent of 64-call caps).
+/// Process-wide cap for successful (`status == "ok"`) `depth_uav_view` trace lines (independent of
+/// 64-call caps and [`DEPTH_UAV_VIEW_ERROR_TRACE_CAP`]).
 pub const DEPTH_UAV_VIEW_TRACE_CAP: u32 = 256;
+
+/// Process-wide cap for failed (`status != "ok"`) `depth_uav_view` trace lines (independent of
+/// [`DEPTH_UAV_VIEW_TRACE_CAP`] so early `ok` SRVs cannot silence later view failures).
+pub const DEPTH_UAV_VIEW_ERROR_TRACE_CAP: u32 = 256;
 
 /// Process-wide cap for `depth_uav_sync` trace lines (independent of 64-call caps).
 pub const DEPTH_UAV_SYNC_TRACE_CAP: u32 = 256;
@@ -2587,10 +2592,49 @@ pub(crate) fn with_captured_depth_uav_views<R>(
     (result, captured)
 }
 
+/// Returns `true` when `state` is a depth/stencil resource state.
+#[must_use]
+pub const fn is_depth_resource_state(state: ResourceState) -> bool {
+    matches!(
+        state,
+        ResourceState::DepthStencilRead | ResourceState::DepthStencilWrite
+    )
+}
+
+/// Returns `true` when a `ResourceBarrier` transition should emit `depth_uav_sync` diagnostics:
+/// either a depth+UAV resource (any transition) or a depth/typeless/`ALLOW_DEPTH_STENCIL` resource
+/// transitioning into or out of a depth/stencil state.
+#[must_use]
+pub const fn should_trace_depth_uav_transition(
+    res_dxgi_fmt: DXGI_FORMAT,
+    res_flags: u32,
+    before: ResourceState,
+    after: ResourceState,
+) -> bool {
+    is_depth_uav_sync_target(res_dxgi_fmt, res_flags)
+        || (is_depth_or_typeless_texture(res_dxgi_fmt, res_flags)
+            && (is_depth_resource_state(before) || is_depth_resource_state(after)))
+}
+
+/// Pure budget gate keeping `status == "ok"` and failed (`status != "ok"`) `depth_uav_view` lines
+/// on independent saturating 256-entry caps.
+fn take_depth_uav_view_budget(
+    status: &str,
+    ok_counter: &AtomicU32,
+    err_counter: &AtomicU32,
+) -> bool {
+    if status == "ok" {
+        take_saturating_trace_budget(ok_counter, DEPTH_UAV_VIEW_TRACE_CAP)
+    } else {
+        take_saturating_trace_budget(err_counter, DEPTH_UAV_VIEW_ERROR_TRACE_CAP)
+    }
+}
+
 /// Emit one bounded, pointer-free `depth_uav_view` trace line when `NYXIA_TRACE_D3D12` is set.
 ///
-/// Uses [`DEPTH_UAV_VIEW_TRACE_CAP`] independently of all existing 64-call caps. When disabled,
-/// returns immediately with zero allocations and zero atomic writes.
+/// Uses independent saturating budgets for `status == "ok"` ([`DEPTH_UAV_VIEW_TRACE_CAP`]) and
+/// failures ([`DEPTH_UAV_VIEW_ERROR_TRACE_CAP`]) so early successful views cannot silence later
+/// failures. When disabled, returns immediately with zero allocations and zero atomic writes.
 pub fn trace_depth_uav_view(diag: &DepthUavViewDiag) {
     #[cfg(test)]
     CAPTURED_DEPTH_UAV_VIEWS.with(|slot| {
@@ -2601,8 +2645,9 @@ pub fn trace_depth_uav_view(diag: &DepthUavViewDiag) {
     if !d3d12_trace_enabled() {
         return;
     }
-    static EMITTED: AtomicU32 = AtomicU32::new(0);
-    if !take_saturating_trace_budget(&EMITTED, DEPTH_UAV_VIEW_TRACE_CAP) {
+    static OK_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static ERR_EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_depth_uav_view_budget(diag.status, &OK_EMITTED, &ERR_EMITTED) {
         return;
     }
     eprintln!("{}", format_depth_uav_view(diag));
@@ -5730,6 +5775,32 @@ mod tests {
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
         ));
 
+        // Pure-depth resources emit for depth-state transitions; UAV-only color resources do not.
+        assert!(should_trace_depth_uav_transition(
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ResourceState::DepthStencilWrite,
+            ResourceState::ShaderResource
+        ));
+        assert!(should_trace_depth_uav_transition(
+            DXGI_FORMAT_D32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ResourceState::Common,
+            ResourceState::DepthStencilWrite
+        ));
+        assert!(!should_trace_depth_uav_transition(
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ResourceState::Common,
+            ResourceState::ShaderResource
+        ));
+        assert!(!should_trace_depth_uav_transition(
+            28,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ResourceState::UnorderedAccess,
+            ResourceState::ShaderResource
+        ));
+
         assert_eq!(
             classify_depth_uav_sync_dir(
                 ResourceState::UnorderedAccess,
@@ -5756,9 +5827,11 @@ mod tests {
     #[test]
     fn depth_uav_trace_caps_independent_and_disabled_noop() {
         assert_eq!(DEPTH_UAV_VIEW_TRACE_CAP, 256);
+        assert_eq!(DEPTH_UAV_VIEW_ERROR_TRACE_CAP, 256);
         assert_eq!(DEPTH_UAV_SYNC_TRACE_CAP, 256);
 
-        let view_cap = AtomicU32::new(0);
+        let view_ok_cap = AtomicU32::new(0);
+        let view_err_cap = AtomicU32::new(0);
         let sync_cap = AtomicU32::new(0);
         let other_cap = AtomicU32::new(0);
 
@@ -5767,18 +5840,39 @@ mod tests {
         }
         assert!(!take_saturating_trace_budget(&other_cap, 64));
 
-        // Exhausting a 64-call cap does not affect either 256-call cap.
+        // Exhausting the 256-entry ok budget must not silence failed view diagnostics.
         for _ in 0..DEPTH_UAV_VIEW_TRACE_CAP {
-            assert!(take_saturating_trace_budget(
-                &view_cap,
-                DEPTH_UAV_VIEW_TRACE_CAP
+            assert!(take_depth_uav_view_budget(
+                "ok",
+                &view_ok_cap,
+                &view_err_cap
             ));
         }
-        assert!(!take_saturating_trace_budget(
-            &view_cap,
-            DEPTH_UAV_VIEW_TRACE_CAP
+        assert!(!take_depth_uav_view_budget(
+            "ok",
+            &view_ok_cap,
+            &view_err_cap
         ));
-        assert_eq!(view_cap.load(Ordering::Relaxed), DEPTH_UAV_VIEW_TRACE_CAP);
+        assert_eq!(
+            view_ok_cap.load(Ordering::Relaxed),
+            DEPTH_UAV_VIEW_TRACE_CAP
+        );
+        for _ in 0..DEPTH_UAV_VIEW_ERROR_TRACE_CAP {
+            assert!(take_depth_uav_view_budget(
+                "unsupported_format",
+                &view_ok_cap,
+                &view_err_cap
+            ));
+        }
+        assert!(!take_depth_uav_view_budget(
+            "host_view_failed",
+            &view_ok_cap,
+            &view_err_cap
+        ));
+        assert_eq!(
+            view_err_cap.load(Ordering::Relaxed),
+            DEPTH_UAV_VIEW_ERROR_TRACE_CAP
+        );
 
         for _ in 0..DEPTH_UAV_SYNC_TRACE_CAP {
             assert!(take_saturating_trace_budget(

@@ -38,8 +38,9 @@ use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState, PipelineKin
 use crate::resource::{ID3D12Resource, ResourceHandle};
 use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
 use crate::trace::{
-    DepthUavSyncDiag, classify_depth_uav_sync_dir, d3d12_trace_enabled, is_depth_uav_sync_target,
-    resource_state_name, trace_depth_uav_sync_op, trace_va_translate_miss,
+    DepthUavSyncDiag, classify_depth_uav_sync_dir, d3d12_trace_enabled,
+    is_depth_or_typeless_texture, is_depth_uav_sync_target, resource_state_name,
+    should_trace_depth_uav_transition, trace_depth_uav_sync_op, trace_va_translate_miss,
 };
 use crate::types::{
     D3D_PRIMITIVE_TOPOLOGY, D3D12_BOX, D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL,
@@ -2456,7 +2457,7 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                            loc: &D3D12_TEXTURE_COPY_LOCATION,
                            state: &'static str,
                            sync_dir: &'static str| {
-        if is_depth_uav_sync_target(rd.format, rd.flags) {
+        if is_depth_or_typeless_texture(rd.format, rd.flags) {
             let subresource = if loc.ty == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
                 // SAFETY: `loc.ty == SUBRESOURCE_INDEX`.
                 unsafe { loc.u.subresource_index }
@@ -2476,8 +2477,6 @@ unsafe extern "win64" fn cmd_copy_texture_region(
             });
         }
     };
-    emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
-    emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
 
     match (
         dst.ty,
@@ -2492,6 +2491,8 @@ unsafe extern "win64" fn cmd_copy_texture_region(
             D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             ResourceHandle::Texture { id: tex_id, format },
         ) => {
+            emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
+            emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
             // SAFETY: `dst.ty == PLACED_FOOTPRINT`.
             let fp = unsafe { dst.u.placed_footprint };
             let extent = box_extent.unwrap_or_else(|| {
@@ -2516,6 +2517,8 @@ unsafe extern "win64" fn cmd_copy_texture_region(
             D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             ResourceHandle::Buffer(buf_id),
         ) => {
+            emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
+            emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
             // SAFETY: `src.ty == PLACED_FOOTPRINT`.
             let fp = unsafe { src.u.placed_footprint };
             let extent = box_extent.unwrap_or_else(|| {
@@ -2547,6 +2550,8 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                 format: src_fmt,
             },
         ) => {
+            emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
+            emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
             let extent = box_extent.unwrap_or_else(|| {
                 Extent3::new(
                     src_res.state.inner.desc.width as u32,
@@ -2594,32 +2599,6 @@ unsafe extern "win64" fn cmd_copy_resource(
         return;
     };
     let cmd = seg.id;
-    if is_depth_uav_sync_target(dst.state.inner.desc.format, dst.state.inner.desc.flags) {
-        trace_depth_uav_sync_op(&DepthUavSyncDiag {
-            op: "CopyResource",
-            res_dxgi_fmt: dst.state.inner.desc.format,
-            res_flags: dst.state.inner.desc.flags,
-            subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            before: "CopyDest",
-            after: "CopyDest",
-            before_raw: 0,
-            after_raw: 0,
-            sync_dir: "copy_dst",
-        });
-    }
-    if is_depth_uav_sync_target(src.state.inner.desc.format, src.state.inner.desc.flags) {
-        trace_depth_uav_sync_op(&DepthUavSyncDiag {
-            op: "CopyResource",
-            res_dxgi_fmt: src.state.inner.desc.format,
-            res_flags: src.state.inner.desc.flags,
-            subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            before: "CopySource",
-            after: "CopySource",
-            before_raw: 0,
-            after_raw: 0,
-            sync_dir: "copy_src",
-        });
-    }
     match (dst.state.inner.handle, src.state.inner.handle) {
         (ResourceHandle::Buffer(dst_buf), ResourceHandle::Buffer(src_buf)) => {
             let size = dst.state.inner.desc.width.min(src.state.inner.desc.width);
@@ -2637,6 +2616,34 @@ unsafe extern "win64" fn cmd_copy_resource(
                 format: src_fmt,
             },
         ) => {
+            if is_depth_or_typeless_texture(dst.state.inner.desc.format, dst.state.inner.desc.flags)
+            {
+                trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                    op: "CopyResource",
+                    res_dxgi_fmt: dst.state.inner.desc.format,
+                    res_flags: dst.state.inner.desc.flags,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    before: "CopyDest",
+                    after: "CopyDest",
+                    before_raw: 0,
+                    after_raw: 0,
+                    sync_dir: "copy_dst",
+                });
+            }
+            if is_depth_or_typeless_texture(src.state.inner.desc.format, src.state.inner.desc.flags)
+            {
+                trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                    op: "CopyResource",
+                    res_dxgi_fmt: src.state.inner.desc.format,
+                    res_flags: src.state.inner.desc.flags,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    before: "CopySource",
+                    after: "CopySource",
+                    before_raw: 0,
+                    after_raw: 0,
+                    sync_dir: "copy_src",
+                });
+            }
             let extent = Extent3::new(
                 src.state.inner.desc.width as u32,
                 src.state.inner.desc.height,
@@ -2898,8 +2905,12 @@ unsafe extern "win64" fn cmd_resource_barrier(
                 };
                 let before = d3d12_state_to_gantry(t.state_before);
                 let after = d3d12_state_to_gantry(t.state_after);
-                if is_depth_uav_sync_target(res.state.inner.desc.format, res.state.inner.desc.flags)
-                {
+                if should_trace_depth_uav_transition(
+                    res.state.inner.desc.format,
+                    res.state.inner.desc.flags,
+                    before,
+                    after,
+                ) {
                     trace_depth_uav_sync_op(&DepthUavSyncDiag {
                         op: "ResourceBarrierTransition",
                         res_dxgi_fmt: res.state.inner.desc.format,
@@ -4134,7 +4145,7 @@ unsafe extern "win64" fn cmd_clear_depth_stencil_view(
             }
         }
     };
-    if is_depth_uav_sync_target(dsv_res_dxgi_fmt, dsv_res_flags) {
+    if is_depth_or_typeless_texture(dsv_res_dxgi_fmt, dsv_res_flags) {
         trace_depth_uav_sync_op(&DepthUavSyncDiag {
             op: "ClearDepthStencilView",
             res_dxgi_fmt: dsv_res_dxgi_fmt,
@@ -5084,20 +5095,6 @@ unsafe fn record_clear_uav(
             },
             ResourceHandle::Texture { id: tex_id, format },
         ) => {
-            if is_depth_uav_sync_target(res.state.inner.desc.format, res.state.inner.desc.flags) {
-                trace_depth_uav_sync_op(&DepthUavSyncDiag {
-                    op,
-                    res_dxgi_fmt: res.state.inner.desc.format,
-                    res_flags: res.state.inner.desc.flags,
-                    subresource: subresource
-                        .map_or(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, |s| s.base_mip),
-                    before: "UnorderedAccess",
-                    after: "UnorderedAccess",
-                    before_raw: 0,
-                    after_raw: 0,
-                    sync_dir: "clear_uav",
-                });
-            }
             if res.state.inner.desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 || format.is_block_compressed()
             {
@@ -5117,6 +5114,19 @@ unsafe fn record_clear_uav(
             let Some(bpp) = format.bytes_per_pixel() else {
                 return;
             };
+            if is_depth_uav_sync_target(res.state.inner.desc.format, res.state.inner.desc.flags) {
+                trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                    op,
+                    res_dxgi_fmt: res.state.inner.desc.format,
+                    res_flags: res.state.inner.desc.flags,
+                    subresource: sub.base_mip,
+                    before: "UnorderedAccess",
+                    after: "UnorderedAccess",
+                    before_raw: 0,
+                    after_raw: 0,
+                    sync_dir: "clear_uav",
+                });
+            }
             let range = SubresourceRange {
                 aspect: format.aspect(),
                 base_mip: sub.base_mip,

@@ -14918,10 +14918,11 @@ mod tests {
             D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER,
             D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_TEXTURE_COPY_LOCATION, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
-            DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM,
-            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_TEXTURE_COPY_LOCATION,
+            DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_FLOAT,
+            DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R32_TYPELESS,
         };
 
         let host = Arc::new(MockHost::new());
@@ -15371,7 +15372,22 @@ mod tests {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             ),
             D3D12_RESOURCE_BARRIER::uav(r16_res_ptr),
-            // Control barrier on color texture -> NOT recorded.
+            // Pure-depth R32_TYPELESS | ALLOW_DEPTH_STENCIL: depth->SRV transition recorded;
+            // UAV barrier excluded (no ALLOW_UNORDERED_ACCESS).
+            D3D12_RESOURCE_BARRIER::transition(
+                r32_res_ptr,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            ),
+            D3D12_RESOURCE_BARRIER::uav(r32_res_ptr),
+            // Control barriers on color texture -> NOT recorded.
+            D3D12_RESOURCE_BARRIER::transition(
+                color_res_ptr,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            ),
             D3D12_RESOURCE_BARRIER::uav(color_res_ptr),
         ];
         let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -15404,6 +15420,16 @@ mod tests {
                 0,
                 std::ptr::null(),
             );
+            // Pure-depth R32_TYPELESS | ALLOW_DEPTH_STENCIL DSV clear -> recorded.
+            ((*list.vtbl).clear_depth_stencil_view)(
+                list_ptr,
+                dsv_cpu0,
+                D3D12_CLEAR_FLAG_DEPTH,
+                1.0,
+                0,
+                0,
+                std::ptr::null(),
+            );
             ((*list.vtbl).clear_unordered_access_view_uint)(
                 list_ptr,
                 uav_gpu,
@@ -15425,7 +15451,7 @@ mod tests {
             ((*list.vtbl).copy_resource)(list_ptr, color_res_ptr, r16_res_ptr);
         });
 
-        assert_eq!(sync_ops.len(), 6, "captured sync ops: {sync_ops:?}");
+        assert_eq!(sync_ops.len(), 8, "captured sync ops: {sync_ops:?}");
         for s in &sync_ops {
             let line = format_depth_uav_sync_op(s);
             assert!(!line.contains("0x"), "{line}");
@@ -15434,14 +15460,29 @@ mod tests {
         assert_eq!(sync_ops[0].sync_dir, "depth_to_uav");
         assert_eq!(sync_ops[1].op, "ResourceBarrierUav");
         assert_eq!(sync_ops[1].sync_dir, "uav_barrier");
-        assert_eq!(sync_ops[2].op, "ClearDepthStencilView");
-        assert_eq!(sync_ops[2].sync_dir, "clear_dsv");
-        assert_eq!(sync_ops[3].op, "ClearUnorderedAccessViewUint");
-        assert_eq!(sync_ops[3].sync_dir, "clear_uav");
-        assert_eq!(sync_ops[4].op, "CopyTextureRegion");
-        assert_eq!(sync_ops[4].sync_dir, "copy_src");
-        assert_eq!(sync_ops[5].op, "CopyResource");
-        assert_eq!(sync_ops[5].sync_dir, "copy_src");
+        assert_eq!(sync_ops[2].op, "ResourceBarrierTransition");
+        assert_eq!(sync_ops[2].res_dxgi_fmt, DXGI_FORMAT_R32_TYPELESS);
+        assert_eq!(
+            sync_ops[2].res_flags,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        );
+        assert_eq!(sync_ops[2].sync_dir, "depth_to_srv");
+        assert_eq!(sync_ops[3].op, "ClearDepthStencilView");
+        assert_eq!(sync_ops[3].res_dxgi_fmt, DXGI_FORMAT_R16_TYPELESS);
+        assert_eq!(sync_ops[3].sync_dir, "clear_dsv");
+        assert_eq!(sync_ops[4].op, "ClearDepthStencilView");
+        assert_eq!(sync_ops[4].res_dxgi_fmt, DXGI_FORMAT_R32_TYPELESS);
+        assert_eq!(
+            sync_ops[4].res_flags,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        );
+        assert_eq!(sync_ops[4].sync_dir, "clear_dsv");
+        assert_eq!(sync_ops[5].op, "ClearUnorderedAccessViewUint");
+        assert_eq!(sync_ops[5].sync_dir, "clear_uav");
+        assert_eq!(sync_ops[6].op, "CopyTextureRegion");
+        assert_eq!(sync_ops[6].sync_dir, "copy_src");
+        assert_eq!(sync_ops[7].op, "CopyResource");
+        assert_eq!(sync_ops[7].sync_dir, "copy_src");
 
         // Release COM objects through each object's own IUnknown vtable.
         let release_com = |ptr: *mut c_void| unsafe {
