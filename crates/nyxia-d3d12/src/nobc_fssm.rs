@@ -54,7 +54,7 @@ use gfx10_spv::spirv::{
 use crate::dxbc::{DxbcContainer, DxbcSignatureElement};
 use crate::dxil::parse_dxil_program_header_raw;
 use crate::root_sig::{NyrsRootSignature, RootParamMeta};
-use crate::shader::ShaderBridgeError;
+use crate::shader::{CompiledSpirv, ShaderBridgeError};
 
 /// 4-byte sentinel indicating stripped DXIL bitcode (`b"NOBC"`).
 pub const NOBC_MAGIC: [u8; 4] = *b"NOBC";
@@ -352,6 +352,7 @@ struct FssmSgprDiagCtx<'a> {
     swappc_skip: Option<&'static str>,
     prim_skips: HashMap<u8, String>,
     m0_other: Option<&'static str>,
+    suppress_diag: bool,
 }
 
 impl FssmSgprDiagCtx<'_> {
@@ -1568,7 +1569,7 @@ fn maybe_emit_fssm_sgpr_diag(
     user_data: &[FssmUserDataEntry],
     root_sig: Option<&NyrsRootSignature>,
 ) {
-    if !crate::trace::d3d12_trace_enabled() || SGPR_DIAG_DEDUPER.is_full() {
+    if ctx.suppress_diag || !crate::trace::d3d12_trace_enabled() || SGPR_DIAG_DEDUPER.is_full() {
         return;
     }
     let stage = stage_label(Some(ctx.stage));
@@ -1725,8 +1726,7 @@ struct FssmComputeW64EmitCtx<'a> {
     container: &'a DxbcContainer<'a>,
     decoded: &'a [gfx10::Instruction],
     covered_sgprs: &'a [bool; FIRST_SPECIAL_SGPR as usize],
-    root_block: &'a RootBlock,
-    bindings: &'a [(u8, SgprBinding)],
+    root_sig: Option<&'a NyrsRootSignature>,
 }
 
 fn probe_compute_w64_emit(
@@ -1743,6 +1743,37 @@ fn probe_compute_w64_emit(
         &[],
         ctx.covered_sgprs,
     );
+    if meta
+        .tg_size_sgpr
+        .is_some_and(|s| real_sgpr_reads.contains(&s))
+    {
+        return Err("NOBC FSSM compute TG_SIZE_EN / GroupInfo input unsupported".to_string());
+    }
+    let user_sgpr_reads: BTreeSet<u8> = real_sgpr_reads
+        .iter()
+        .copied()
+        .filter(|&sgpr| !meta.is_system_sgpr(sgpr))
+        .collect();
+    let diag_ctx = FssmSgprDiagCtx {
+        stage: ShaderStage::Compute,
+        program: w64_program,
+        unpacked,
+        swappc_skip: None,
+        prim_skips: HashMap::new(),
+        m0_other: None,
+        suppress_diag: true,
+    };
+    let (root_block, bindings) = build_root_layout_and_bindings(
+        &user_sgpr_reads,
+        &unpacked.user_data,
+        &unpacked.table1,
+        ctx.root_sig,
+        &diag_ctx,
+    )
+    .map_err(|e| e.to_string())?;
+    if bindings.iter().any(|&(sgpr, _)| meta.is_system_sgpr(sgpr)) {
+        return Err("NOBC FSSM compute user-data SGPR overlaps system SGPR".to_string());
+    }
     let io_inputs = derive_stage_inputs(
         w64_program,
         ctx.container,
@@ -1764,8 +1795,8 @@ fn probe_compute_w64_emit(
     emit_compute_root_with(
         w64_program,
         &io,
-        ctx.root_block,
-        ctx.bindings,
+        &root_block,
+        &bindings,
         meta.local_size,
         lds_bytes,
         EmitOptions::default(),
@@ -1780,6 +1811,7 @@ fn maybe_emit_fssm_spv_err_diag(
     err: &gfx10_spv::ShaderError,
     unpacked: &UnpackedFssm,
     compute_meta: Option<FssmComputeMeta>,
+    compiled_wave64: bool,
     w64_emit_ctx: Option<&FssmComputeW64EmitCtx<'_>>,
 ) {
     if !crate::trace::d3d12_trace_enabled() || SPV_ERR_DIAG_DEDUPER.is_full() {
@@ -1799,6 +1831,26 @@ fn maybe_emit_fssm_spv_err_diag(
         unpacked.code_end,
     );
     if stage == ShaderStage::Compute {
+        if compiled_wave64 {
+            let (w64_ir_status, w64_emit_status) = match phase {
+                "emit_compute" => (Ok(()), Some(Err(err_str.as_str()))),
+                _ => (Err(err_str.as_str()), None),
+            };
+            eprintln!(
+                "{}",
+                format_fssm_compute_spv_err_diag(
+                    phase,
+                    &err_str,
+                    hdr,
+                    &unpacked.raw,
+                    compute_meta.map(|m| m.local_size),
+                    compute_meta.map(|m| m.rsrc2),
+                    w64_ir_status,
+                    w64_emit_status,
+                )
+            );
+            return;
+        }
         let w64_ir_res = ir::build(&unpacked.isa, true, 256);
         let w64_emit_owned = match (&w64_ir_res, compute_meta, w64_emit_ctx) {
             (Ok(w64_prog), Some(meta), Some(ctx)) if phase == "emit_compute" => {
@@ -2904,6 +2956,49 @@ fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
+fn sop_touches_scalar_mask(dst: Option<Operand>, src: &[Operand], expected_dwords: u8) -> bool {
+    dst.into_iter().chain(src.iter().copied()).any(|op| {
+        matches!(
+            op,
+            Operand::Scalar {
+                code: 106 | 126,
+                dwords,
+            } if dwords == expected_dwords
+        )
+    })
+}
+
+/// Detect whether a decoded compute shader uses Wave64 lane-mask SOP ops
+/// without any Wave32 lane-mask SOP ops.
+#[must_use]
+pub fn detect_compute_wave64(decoded: &[gfx10::Instruction]) -> bool {
+    let mut has_w64_mask = false;
+    let mut has_w32_mask = false;
+    for inst in decoded {
+        let Some(name) = inst.name() else {
+            continue;
+        };
+        let Fields::Sop { dst, src, .. } = inst.fields(false) else {
+            continue;
+        };
+        if name.ends_with("_saveexec_b64")
+            || name.ends_with("_wrexec_b64")
+            || name == "s_wqm_b64"
+            || (name.ends_with("_b64") && sop_touches_scalar_mask(dst, &src, 2))
+        {
+            has_w64_mask = true;
+        }
+        if name.ends_with("_saveexec_b32")
+            || name.ends_with("_wrexec_b32")
+            || name == "s_wqm_b32"
+            || (name.ends_with("_b32") && sop_touches_scalar_mask(dst, &src, 1))
+        {
+            has_w32_mask = true;
+        }
+    }
+    has_w64_mask && !has_w32_mask
+}
+
 /// Unpack a stripped `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 shader and
 /// compile its GFX10.3 machine code to Vulkan 1.3 SPIR-V via `gfx10-spv`.
 ///
@@ -2917,6 +3012,19 @@ pub fn compile_nobc_fssm_to_spirv(
     expected_stage: ShaderStage,
     root_sig: Option<&NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
+    compile_nobc_fssm_to_spirv_with_meta(container, dxil_bytes, expected_stage, root_sig)
+        .map(|c| c.words)
+}
+
+/// Unpack a stripped `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 shader and
+/// compile its GFX10.3 machine code to Vulkan 1.3 SPIR-V plus required subgroup
+/// size metadata via `gfx10-spv`.
+pub fn compile_nobc_fssm_to_spirv_with_meta(
+    container: &DxbcContainer<'_>,
+    dxil_bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&NyrsRootSignature>,
+) -> Result<CompiledSpirv, ShaderBridgeError> {
     let unpacked =
         unpack_nobc_fssm_with_diag_ctx(dxil_bytes, MAX_FSSM_UNCOMPRESSED_BYTES, root_sig)?;
     match unpacked.stage {
@@ -2956,14 +3064,33 @@ pub fn compile_nobc_fssm_to_spirv(
         None
     };
 
+    // Validate raw decoding upfront and detect Wave64 lane-mask usage for compute.
+    let decoded = gfx10::decode(&unpacked.isa).map_err(|e| {
+        maybe_emit_fssm_spv_err_diag(
+            expected_stage,
+            "decode",
+            &e,
+            &unpacked,
+            compute_meta,
+            false,
+            None,
+        );
+        ShaderBridgeError::Gfx10Spv(e)
+    })?;
+    let wave64 = expected_stage == ShaderStage::Compute && detect_compute_wave64(&decoded);
     let spv_err = |phase: &'static str, err: gfx10_spv::ShaderError| -> ShaderBridgeError {
-        maybe_emit_fssm_spv_err_diag(expected_stage, phase, &err, &unpacked, compute_meta, None);
+        maybe_emit_fssm_spv_err_diag(
+            expected_stage,
+            phase,
+            &err,
+            &unpacked,
+            compute_meta,
+            wave64,
+            None,
+        );
         ShaderBridgeError::Gfx10Spv(err)
     };
-
-    // Validate raw decoding upfront and build wave32 SSA IR.
-    let decoded = gfx10::decode(&unpacked.isa).map_err(|e| spv_err("decode", e))?;
-    let mut program = ir::build(&unpacked.isa, false, 256).map_err(|e| spv_err("ir_build", e))?;
+    let mut program = ir::build(&unpacked.isa, wave64, 256).map_err(|e| spv_err("ir_build", e))?;
 
     validate_stage_exports(&program, expected_stage)?;
 
@@ -3009,6 +3136,7 @@ pub fn compile_nobc_fssm_to_spirv(
         swappc_skip,
         prim_skips,
         m0_other,
+        suppress_diag: false,
     };
     let (root_block, bindings) = build_root_layout_and_bindings(
         &user_sgpr_reads,
@@ -3048,7 +3176,7 @@ pub fn compile_nobc_fssm_to_spirv(
             patched_isa[off..end].copy_from_slice(&S_NOP_0.to_le_bytes());
         }
         program =
-            ir::build(&patched_isa, false, 256).map_err(|e| spv_err("ir_build_patched", e))?;
+            ir::build(&patched_isa, wave64, 256).map_err(|e| spv_err("ir_build_patched", e))?;
     }
 
     let io_inputs = derive_stage_inputs(
@@ -3100,8 +3228,7 @@ pub fn compile_nobc_fssm_to_spirv(
                     container,
                     decoded: &decoded,
                     covered_sgprs: &covered_sgprs,
-                    root_block: &root_block,
-                    bindings: &bindings,
+                    root_sig,
                 };
                 maybe_emit_fssm_spv_err_diag(
                     expected_stage,
@@ -3109,6 +3236,7 @@ pub fn compile_nobc_fssm_to_spirv(
                     &e,
                     &unpacked,
                     compute_meta,
+                    wave64,
                     Some(&probe_ctx),
                 );
                 ShaderBridgeError::Gfx10Spv(e)
@@ -3117,7 +3245,10 @@ pub fn compile_nobc_fssm_to_spirv(
         _ => unreachable!("guarded above"),
     };
 
-    Ok(module.words)
+    Ok(CompiledSpirv {
+        words: module.words,
+        required_subgroup_size: module.required_subgroup_size,
+    })
 }
 
 fn root_block_from_nyrs(rs: &NyrsRootSignature) -> Result<RootBlock, ShaderBridgeError> {
@@ -5624,5 +5755,76 @@ mod tests {
                 Err::<ir::Program, _>("w64\nfail")
             });
         assert_eq!(both_err, "w32=err(w32 fail),w64=err(w64 fail)");
+    }
+
+    #[test]
+    fn detect_compute_wave64_classifies_mask_ops() {
+        let decode_words = |words: &[u32]| {
+            let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+            gfx10::decode(&bytes).expect("decode")
+        };
+        let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+        let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+            0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+        };
+
+        // Pure Wave64 mask ops -> true.
+        assert!(detect_compute_wave64(&decode_words(&[
+            sop1(0x24, 0, 0x6A), // s_and_saveexec_b64 s[0:1], vcc
+            S_ENDPGM,
+        ])));
+        assert!(detect_compute_wave64(&decode_words(&[
+            sop1(0x04, 0x7E, 0x6A), // s_mov_b64 exec, vcc
+            S_ENDPGM,
+        ])));
+        assert!(detect_compute_wave64(&decode_words(&[
+            sop2(0x15, 0x6A, 0x7E, 0), // s_andn2_b64 vcc, exec, s[0:1]
+            S_ENDPGM,
+        ])));
+        assert!(detect_compute_wave64(&decode_words(&[
+            sop1(0x10, 0, 0x6A), // s_bcnt1_i32_b64 s0, vcc
+            S_ENDPGM,
+        ])));
+        assert!(detect_compute_wave64(&decode_words(&[
+            sop1(0x0A, 0, 0), // s_wqm_b64 s[0:1], s[0:1]
+            S_ENDPGM,
+        ])));
+        assert!(detect_compute_wave64(&decode_words(&[
+            sop1(0x3A, 0, 0), // s_andn2_wrexec_b64 s[0:1], s[0:1]
+            S_ENDPGM,
+        ])));
+
+        // Pure Wave32 mask ops -> false.
+        assert!(!detect_compute_wave64(&decode_words(&[
+            sop1(0x3C, 0, 0x7E), // s_and_saveexec_b32 s0, exec_lo
+            S_ENDPGM,
+        ])));
+        assert!(!detect_compute_wave64(&decode_words(&[
+            sop1(0x03, 0x7E, 0x6A), // s_mov_b32 exec_lo, vcc_lo
+            S_ENDPGM,
+        ])));
+        assert!(!detect_compute_wave64(&decode_words(&[
+            sop2(0x0E, 0x6A, 0x7E, 0), // s_and_b32 vcc_lo, exec_lo, s0
+            S_ENDPGM,
+        ])));
+        assert!(!detect_compute_wave64(&decode_words(&[
+            sop1(0x09, 0, 0), // s_wqm_b32 s0, s0
+            S_ENDPGM,
+        ])));
+
+        // Mixed Wave32 + Wave64 -> false.
+        assert!(!detect_compute_wave64(&decode_words(&[
+            sop1(0x3C, 0, 0x7E), // s_and_saveexec_b32 s0, exec_lo
+            sop1(0x24, 4, 0),    // s_and_saveexec_b64 s[4:5], s[0:1]
+            S_ENDPGM,
+        ])));
+
+        // Straight-line / non-mask _b64 or _b32 ops -> false.
+        assert!(!detect_compute_wave64(&decode_words(&[
+            0x4A06_0302u32,   // v_add_nc_u32 v3, v2, v1
+            sop1(0x04, 0, 2), // s_mov_b64 s[0:1], s[2:3]
+            sop1(0x03, 4, 5), // s_mov_b32 s4, s5
+            S_ENDPGM,
+        ])));
     }
 }

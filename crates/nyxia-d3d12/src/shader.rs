@@ -481,6 +481,12 @@ impl NyxsShaderPackage {
 
     /// Compile this `NYXS` package via `gfx10-spv` to SPIR-V 1.6 words.
     pub fn compile_to_spirv(&self) -> Result<Vec<u32>, ShaderBridgeError> {
+        self.compile_to_spirv_with_meta().map(|c| c.words)
+    }
+
+    /// Compile this `NYXS` package via `gfx10-spv` to SPIR-V 1.6 words plus
+    /// required subgroup size metadata.
+    pub fn compile_to_spirv_with_meta(&self) -> Result<CompiledSpirv, ShaderBridgeError> {
         let user_sgprs = self
             .sgpr_bindings
             .iter()
@@ -619,7 +625,10 @@ impl NyxsShaderPackage {
             _ => return Err(ShaderBridgeError::Unsupported("unsupported shader stage")),
         };
 
-        Ok(module.words)
+        Ok(CompiledSpirv {
+            words: module.words,
+            required_subgroup_size: module.required_subgroup_size,
+        })
     }
 }
 
@@ -667,17 +676,45 @@ fn stage_key(stage: ShaderStage) -> u8 {
     }
 }
 
+/// Compiled SPIR-V 1.6 words paired with optional required subgroup size metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledSpirv {
+    /// Compiled SPIR-V words.
+    pub words: Vec<u32>,
+    /// Optional required subgroup size emitted by `gfx10-spv` (e.g. `Some(64)` for Wave64).
+    pub required_subgroup_size: Option<u32>,
+}
+
+impl CompiledSpirv {
+    /// Wrap compiled SPIR-V words with no required subgroup size.
+    #[must_use]
+    pub const fn without_subgroup_size(words: Vec<u32>) -> Self {
+        Self {
+            words,
+            required_subgroup_size: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedSpirv {
+    words: Arc<Vec<u32>>,
+    required_subgroup_size: Option<u32>,
+}
+
 /// Result of resolving a shader blob through [`ShaderCache`].
 pub struct ShaderCompileResult {
     /// Compiled or cached SPIR-V words.
     pub words: Arc<Vec<u32>>,
+    /// Optional required subgroup size emitted by `gfx10-spv` (e.g. `Some(64)` for Wave64).
+    pub required_subgroup_size: Option<u32>,
     /// `true` if returned from the in-memory BLAKE3 cache; `false` if freshly compiled.
     pub cache_hit: bool,
 }
 
 /// In-memory BLAKE3-keyed cache of compiled SPIR-V modules.
 pub struct ShaderCache {
-    modules: RwLock<HashMap<([u8; 32], u8), Arc<Vec<u32>>>>,
+    modules: RwLock<HashMap<([u8; 32], u8), CachedSpirv>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -755,19 +792,24 @@ impl ShaderCache {
             if let Some(cached) = guard.get(&key) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(ShaderCompileResult {
-                    words: Arc::clone(cached),
+                    words: Arc::clone(&cached.words),
+                    required_subgroup_size: cached.required_subgroup_size,
                     cache_hit: true,
                 });
             }
         }
 
-        let words = compile_shader_blob_with_root(bytes, expected_stage, root_sig)?;
-        let arc = Arc::new(words);
+        let compiled = compile_shader_blob_with_root_meta(bytes, expected_stage, root_sig)?;
+        let cached = CachedSpirv {
+            words: Arc::new(compiled.words),
+            required_subgroup_size: compiled.required_subgroup_size,
+        };
         let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
-        let entry = guard.entry(key).or_insert_with(|| Arc::clone(&arc));
+        let entry = guard.entry(key).or_insert_with(|| cached.clone());
         self.misses.fetch_add(1, Ordering::Relaxed);
         Ok(ShaderCompileResult {
-            words: Arc::clone(entry),
+            words: Arc::clone(&entry.words),
+            required_subgroup_size: entry.required_subgroup_size,
             cache_hit: false,
         })
     }
@@ -799,6 +841,16 @@ pub fn compile_shader_blob_with_root(
     expected_stage: ShaderStage,
     root_sig: Option<&crate::root_sig::NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
+    compile_shader_blob_with_root_meta(bytes, expected_stage, root_sig).map(|c| c.words)
+}
+
+/// Decode or compile `bytes` with an optional [`crate::root_sig::NyrsRootSignature`]
+/// for DXBC `RootBlock` layout, preserving required subgroup size metadata.
+pub fn compile_shader_blob_with_root_meta(
+    bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&crate::root_sig::NyrsRootSignature>,
+) -> Result<CompiledSpirv, ShaderBridgeError> {
     if bytes.len() < 4 {
         return Err(ShaderBridgeError::Malformed(
             "shader blob shorter than 4 bytes",
@@ -815,7 +867,7 @@ pub fn compile_shader_blob_with_root(
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        return Ok(words);
+        return Ok(CompiledSpirv::without_subgroup_size(words));
     }
     if bytes[..4] == NYXS_MAGIC {
         let pkg = NyxsShaderPackage::decode(bytes)?;
@@ -824,10 +876,10 @@ pub fn compile_shader_blob_with_root(
                 "NYXS shader stage does not match pipeline stage",
             ));
         }
-        return pkg.compile_to_spirv();
+        return pkg.compile_to_spirv_with_meta();
     }
     if bytes[..4] == crate::dxbc::DXBC_MAGIC {
-        return crate::dxbc::compile_dxbc_to_spirv_with_root(bytes, expected_stage, root_sig);
+        return crate::dxbc::compile_dxbc_to_spirv_with_root_meta(bytes, expected_stage, root_sig);
     }
     Err(ShaderBridgeError::Unsupported(
         "unrecognized shader blob (expected SPIR-V magic, NYXS container, or DXBC container)",

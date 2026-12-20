@@ -6,7 +6,7 @@ use gantry_host_api::descriptor::DescriptorKind;
 use gantry_host_api::pipeline::ShaderStage;
 
 use crate::root_sig::{NyrsRootSignature, RootParamMeta};
-use crate::shader::ShaderBridgeError;
+use crate::shader::{CompiledSpirv, ShaderBridgeError};
 
 /// DXBC container magic (`b"DXBC"`).
 pub const DXBC_MAGIC: [u8; 4] = *b"DXBC";
@@ -826,10 +826,20 @@ pub fn compile_dxbc_to_spirv_with_root(
     expected_stage: ShaderStage,
     root_sig: Option<&NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
+    compile_dxbc_to_spirv_with_root_meta(bytes, expected_stage, root_sig).map(|c| c.words)
+}
+
+/// Compile a DXBC (`b"DXBC"`) shader container into Vulkan 1.3 SPIR-V 1.6 words
+/// and optional required subgroup size metadata using an explicit [`NyrsRootSignature`].
+pub fn compile_dxbc_to_spirv_with_root_meta(
+    bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&NyrsRootSignature>,
+) -> Result<CompiledSpirv, ShaderBridgeError> {
     let container = parse_dxbc_container(bytes)?;
     if let Some(dxil_bytes) = container.dxil_bytes {
         if crate::nobc_fssm::is_nobc_dxil(dxil_bytes) {
-            return crate::nobc_fssm::compile_nobc_fssm_to_spirv(
+            return crate::nobc_fssm::compile_nobc_fssm_to_spirv_with_meta(
                 &container,
                 dxil_bytes,
                 expected_stage,
@@ -841,7 +851,8 @@ pub fn compile_dxbc_to_spirv_with_root(
             dxil_bytes,
             expected_stage,
             root_sig,
-        );
+        )
+        .map(CompiledSpirv::without_subgroup_size);
     }
     if container.has_dxil && container.shader_bytes.is_none() {
         return Err(ShaderBridgeError::UnsupportedDxil(
@@ -858,7 +869,7 @@ pub fn compile_dxbc_to_spirv_with_root(
         ));
     }
 
-    emit_spirv(&container, &prog, root_sig)
+    emit_spirv(&container, &prog, root_sig).map(CompiledSpirv::without_subgroup_size)
 }
 
 #[derive(Clone, Copy)]
