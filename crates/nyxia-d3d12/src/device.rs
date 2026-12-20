@@ -15,8 +15,8 @@ use gantry_host_api::pipeline::{
     ShaderDesc, ShaderStage, VertexElement,
 };
 use gantry_host_api::resource::{
-    BufferDesc, BufferUsage, Format, MemoryClass, MemoryHeapDesc, ResourceState, TextureDesc,
-    TextureUsage, TextureViewDesc, TextureViewDimension,
+    BufferDesc, BufferUsage, Format, MemoryClass, MemoryHeapDesc, ResourceState, TextureAspect,
+    TextureDesc, TextureUsage, TextureViewDesc, TextureViewDimension,
 };
 use gantry_host_api::{
     BufferId, DescriptorHeapId, GpuError, HostGpu, RootSignatureId, TextureId, TextureViewId,
@@ -3562,6 +3562,51 @@ unsafe extern "win64" fn dev_create_constant_buffer_view(
 }
 }
 
+const DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: DXGI_FORMAT = 21;
+const DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: DXGI_FORMAT = 22;
+const DXGI_FORMAT_R24_UNORM_X8_TYPELESS: DXGI_FORMAT = 46;
+const DXGI_FORMAT_X24_TYPELESS_G8_UINT: DXGI_FORMAT = 47;
+
+/// Returns the combined depth-stencil [`Format`] when `view_dxgi_fmt` is a DXGI
+/// single-plane depth-only or stencil-only SRV view format matching `resource_fmt`.
+fn depth_stencil_plane_srv_format(
+    view_dxgi_fmt: DXGI_FORMAT,
+    resource_fmt: Format,
+) -> Option<Format> {
+    match (view_dxgi_fmt, resource_fmt) {
+        (
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+            Format::D32FloatS8Uint,
+        ) => Some(Format::D32FloatS8Uint),
+        (
+            DXGI_FORMAT_R24_UNORM_X8_TYPELESS | DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+            Format::D24UnormS8Uint,
+        ) => Some(Format::D24UnormS8Uint),
+        _ => None,
+    }
+}
+
+/// Selects the [`TextureAspect`] for a shader resource view.
+///
+/// Sampled image descriptors cannot use combined `TextureAspect::DepthStencil`.
+/// For `D32FloatS8Uint` and `D24UnormS8Uint`, stencil-plane DXGI view formats
+/// (`22` / `47`) select [`TextureAspect::Stencil`], while depth-plane formats
+/// (`21` / `46`), `DXGI_FORMAT_UNKNOWN`, and combined formats select
+/// [`TextureAspect::Depth`].
+fn srv_aspect_for_format(view_dxgi_fmt: DXGI_FORMAT, target_fmt: Format) -> TextureAspect {
+    match target_fmt {
+        Format::D32FloatS8Uint if view_dxgi_fmt == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT => {
+            TextureAspect::Stencil
+        }
+        Format::D32FloatS8Uint => TextureAspect::Depth,
+        Format::D24UnormS8Uint if view_dxgi_fmt == DXGI_FORMAT_X24_TYPELESS_G8_UINT => {
+            TextureAspect::Stencil
+        }
+        Format::D24UnormS8Uint => TextureAspect::Depth,
+        _ => target_fmt.aspect(),
+    }
+}
+
 nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_shader_resource_view(
     this: *mut c_void,
@@ -3815,7 +3860,7 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
                     texture: target_id,
                     dimension: view_dimension,
                     format: target_fmt,
-                    aspect: target_fmt.aspect(),
+                    aspect: srv_aspect_for_format(view_dxgi_fmt, target_fmt),
                     base_mip,
                     mip_count,
                     base_layer,
@@ -8329,7 +8374,9 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
         let entry_is_depth = entry.format.is_depth() || dual.is_some();
         let view_fmt = if srv_desc.format == DXGI_FORMAT_UNKNOWN {
             entry.format
-        } else if let Some(fmt) = dxgi_to_format(srv_desc.format) {
+        } else if let Some(fmt) = dxgi_to_format(srv_desc.format)
+            .or_else(|| depth_stencil_plane_srv_format(srv_desc.format, entry.format))
+        {
             fmt
         } else {
             emit_trace(
@@ -8587,7 +8634,7 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
             texture: target_id,
             dimension: view_dimension,
             format: target_fmt,
-            aspect: target_fmt.aspect(),
+            aspect: srv_aspect_for_format(srv_desc.format, target_fmt),
             base_mip,
             mip_count,
             base_layer,
@@ -13783,6 +13830,9 @@ mod tests {
             }
         };
 
+        let _milestone_guard = GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         assert_eq!(create(&w64_dxbc), S_OK, "w64 PSO create miss");
         assert_eq!(create(&w64_dxbc), S_OK, "w64 PSO create cache hit");
         assert_eq!(create(&lane_local_dxbc), S_OK, "lane-local PSO create");
@@ -17243,5 +17293,666 @@ mod tests {
         release_com(alloc_ptr);
         release_com(dsv_heap_ptr);
         release_com(srv_heap_ptr);
+    }
+
+    #[test]
+    fn depth_stencil_plane_srv_aspect_selection_slot18_and_slot70() {
+        use std::collections::HashMap as StdHashMap;
+        use std::sync::Mutex as StdMutex;
+
+        use gantry_host_api::command::{
+            Barrier, BufferCopy, BufferTextureCopy, ClearColor, CommandListKind, DescriptorTable,
+            DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc,
+            RootConstants, RootDescriptor, SubmitDesc, TextureCopy, VertexBufferView,
+        };
+        use gantry_host_api::mock::MockHost;
+        use gantry_host_api::pipeline::{
+            ComputePipelineDesc, GraphicsPipelineDesc, GraphicsPipelineDescEx, RootSignatureDesc,
+        };
+        use gantry_host_api::resource::{SubresourceRange, TextureDesc as GTextureDesc};
+        use gantry_host_api::swapchain::{
+            AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo,
+        };
+        use gantry_host_api::{
+            CommandListId, ComputePipelineId, FenceId, GraphicsPipelineId, HeapId, SwapchainId,
+        };
+
+        use crate::com::IID_ID3D12RESOURCE;
+        use crate::trace::with_captured_depth_uav_views;
+        use crate::types::{
+            D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_X,
+            D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_SAMPLE_DESC,
+        };
+
+        struct SinglePlaneSrvHost {
+            inner: MockHost,
+            views: StdMutex<StdHashMap<TextureViewId, TextureViewDesc>>,
+            written: StdMutex<Vec<(u32, TextureAspect, Format)>>,
+        }
+
+        impl SinglePlaneSrvHost {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    inner: MockHost::new(),
+                    views: StdMutex::new(StdHashMap::new()),
+                    written: StdMutex::new(Vec::new()),
+                })
+            }
+
+            fn written(&self) -> Vec<(u32, TextureAspect, Format)> {
+                self.written
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+            }
+
+            fn clear_written(&self) {
+                self.written
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
+            }
+        }
+
+        impl HostGpu for SinglePlaneSrvHost {
+            fn adapter_info(&self) -> &AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, buffer: BufferId) {
+                self.inner.destroy_buffer(buffer);
+            }
+            fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(buffer)
+            }
+            fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+                self.inner.buffer_address(buffer)
+            }
+            fn map_buffer(
+                &self,
+                buffer: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<MappedRange<'_>> {
+                self.inner.map_buffer(buffer, offset, size)
+            }
+            fn unmap_buffer(&self, range: MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(&self, desc: &GTextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, texture: TextureId) {
+                self.inner.destroy_texture(texture);
+            }
+            fn texture_desc(&self, texture: TextureId) -> GpuResult<GTextureDesc> {
+                self.inner.texture_desc(texture)
+            }
+            fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                let id = self.inner.create_texture_view(desc)?;
+                self.views
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(id, *desc);
+                Ok(id)
+            }
+            fn destroy_texture_view(&self, view: TextureViewId) {
+                self.views
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&view);
+                self.inner.destroy_texture_view(view);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(heap);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                first: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                // Mirror Gantry's write_image_slot contract: combined DepthStencil is rejected.
+                for (i, desc) in descriptors.iter().enumerate() {
+                    if let Descriptor::Texture(view_id) = desc {
+                        let views = self.views.lock().unwrap_or_else(|p| p.into_inner());
+                        let view_desc = views
+                            .get(view_id)
+                            .ok_or_else(|| GpuError::InvalidArgument("missing view".into()))?;
+                        if view_desc.aspect == TextureAspect::DepthStencil {
+                            return Err(GpuError::InvalidArgument(
+                                "sampled image view cannot use combined DepthStencil aspect".into(),
+                            ));
+                        }
+                        self.written
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push((first + i as u32, view_desc.aspect, view_desc.format));
+                    }
+                }
+                self.inner.write_descriptors(heap, first, descriptors)
+            }
+            fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, signature: RootSignatureId) {
+                self.inner.destroy_root_signature(signature);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn create_graphics_pipeline_ex(
+                &self,
+                desc: &GraphicsPipelineDescEx<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline_ex(desc)
+            }
+            fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(pipeline);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(pipeline);
+            }
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.inner.destroy_command_list(list);
+            }
+            fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+            fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+            fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+            fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.inner.barriers(list, barriers)
+            }
+            fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+            fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(list, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer_to_texture(list, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(list, copy)
+            }
+            fn clear_color_texture(
+                &self,
+                list: CommandListId,
+                texture: TextureId,
+                subresource: SubresourceRange,
+                color: ClearColor,
+            ) -> GpuResult<()> {
+                self.inner
+                    .clear_color_texture(list, texture, subresource, color)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, pipeline)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, pipeline)
+            }
+            fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, viewports)
+            }
+            fn set_scissors(&self, list: CommandListId, scissor: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scissor)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first_slot: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first_slot, views)
+            }
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+            fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+            fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+            fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+            fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(initial_value)
+            }
+            fn destroy_fence(&self, fence: FenceId) {
+                self.inner.destroy_fence(fence);
+            }
+            fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(fence)
+            }
+            fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(desc)
+            }
+            fn wait_fence(
+                &self,
+                fence: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(fence, value, timeout_ns)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, swapchain: SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+            fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+            fn acquire_next_image(
+                &self,
+                swapchain: SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+            fn present(
+                &self,
+                swapchain: SwapchainId,
+                image: AcquiredImage,
+            ) -> GpuResult<PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+            fn resize_swapchain(
+                &self,
+                swapchain: SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+            fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+                self.inner.create_heap(desc)
+            }
+            fn destroy_heap(&self, heap: HeapId) {
+                self.inner.destroy_heap(heap);
+            }
+            fn create_placed_buffer(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &BufferDesc,
+            ) -> GpuResult<BufferId> {
+                self.inner.create_placed_buffer(heap, offset, desc)
+            }
+        }
+
+        // Pure helper checks.
+        assert_eq!(
+            srv_aspect_for_format(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, Format::D32FloatS8Uint),
+            TextureAspect::Depth
+        );
+        assert_eq!(
+            srv_aspect_for_format(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, Format::D32FloatS8Uint),
+            TextureAspect::Stencil
+        );
+        assert_eq!(
+            srv_aspect_for_format(DXGI_FORMAT_UNKNOWN, Format::D32FloatS8Uint),
+            TextureAspect::Depth
+        );
+        assert_eq!(
+            srv_aspect_for_format(DXGI_FORMAT_R24_UNORM_X8_TYPELESS, Format::D24UnormS8Uint),
+            TextureAspect::Depth
+        );
+        assert_eq!(
+            srv_aspect_for_format(DXGI_FORMAT_X24_TYPELESS_G8_UINT, Format::D24UnormS8Uint),
+            TextureAspect::Stencil
+        );
+        assert_eq!(
+            srv_aspect_for_format(DXGI_FORMAT_UNKNOWN, Format::D24UnormS8Uint),
+            TextureAspect::Depth
+        );
+        assert_eq!(
+            srv_aspect_for_format(DXGI_FORMAT_R32_FLOAT, Format::R32Float),
+            TextureAspect::Color
+        );
+
+        let host = SinglePlaneSrvHost::new();
+        let dyn_host: Arc<dyn HostGpu> = host.clone();
+        let dev = create_device_with_callbacks_and_origin(
+            dyn_host,
+            None,
+            None,
+            None,
+            None,
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let dev_ptr = dev.as_ptr() as *mut c_void;
+
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 16,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        };
+        let mut heap_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            ((*dev.vtbl).create_descriptor_heap)(
+                dev_ptr,
+                &heap_desc,
+                &crate::com::IID_ID3D12DESCRIPTOR_HEAP,
+                &mut heap_ptr,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let heap = unsafe { ID3D12DescriptorHeap::from_raw(heap_ptr) }.unwrap();
+        let cpu0 = unsafe { ((*heap.vtbl).get_cpu_handle)(heap_ptr) };
+        let inc = unsafe {
+            ((*dev.vtbl).get_descriptor_handle_increment_size)(
+                dev_ptr,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            )
+        } as usize;
+
+        let heap_props = D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_DEFAULT,
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        };
+        let make_tex_desc = |format: DXGI_FORMAT| D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        };
+        let make_srv_desc = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            shader_4_component_mapping: 0x1688,
+            first_element_or_mip: 1u64 << 32,
+            num_elements_or_mips: 0,
+            structure_byte_stride: 0,
+        };
+
+        let r32g8_desc = make_tex_desc(DXGI_FORMAT_R32G8X24_TYPELESS);
+        let r24g8_desc = make_tex_desc(DXGI_FORMAT_R24G8_TYPELESS);
+        let mut r32g8_ptr: *mut c_void = std::ptr::null_mut();
+        let mut r24g8_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_committed_resource)(
+                    dev_ptr,
+                    &heap_props,
+                    0,
+                    &r32g8_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut r32g8_ptr,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_committed_resource)(
+                    dev_ptr,
+                    &heap_props,
+                    0,
+                    &r24g8_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut r24g8_ptr,
+                )
+            },
+            S_OK
+        );
+
+        // Slot 18: R32G8X24_TYPELESS with 21 (Depth), 22 (Stencil), 0 (Depth default),
+        // and R24G8_TYPELESS with 46 (Depth), 47 (Stencil), 0 (Depth default).
+        let (_, slot18_views) = with_captured_depth_uav_views(|| unsafe {
+            let slot18_cases = [
+                (r32g8_ptr, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
+                (r32g8_ptr, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+                (r32g8_ptr, DXGI_FORMAT_UNKNOWN),
+                (r24g8_ptr, DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
+                (r24g8_ptr, DXGI_FORMAT_X24_TYPELESS_G8_UINT),
+                (r24g8_ptr, DXGI_FORMAT_UNKNOWN),
+            ];
+            for (slot, (res_ptr, view_fmt)) in slot18_cases.into_iter().enumerate() {
+                let srv = make_srv_desc(view_fmt);
+                ((*dev.vtbl).create_shader_resource_view)(
+                    dev_ptr,
+                    res_ptr,
+                    &srv,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: cpu0.ptr + inc * slot,
+                    },
+                );
+            }
+        });
+        assert_eq!(slot18_views.len(), 6);
+        for v in &slot18_views {
+            assert_eq!(v.status, "ok", "unexpected slot 18 failure: {:?}", v);
+        }
+        assert_eq!(
+            host.written(),
+            vec![
+                (0, TextureAspect::Depth, Format::D32FloatS8Uint),
+                (1, TextureAspect::Stencil, Format::D32FloatS8Uint),
+                (2, TextureAspect::Depth, Format::D32FloatS8Uint),
+                (3, TextureAspect::Depth, Format::D24UnormS8Uint),
+                (4, TextureAspect::Stencil, Format::D24UnormS8Uint),
+                (5, TextureAspect::Depth, Format::D24UnormS8Uint),
+            ]
+        );
+
+        // Slot 70 parity: CreateShaderResourceViewX for the same plane formats plus mismatched
+        // plane rejection.
+        host.clear_written();
+        let make_srv_x = |guest_va: u64, format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            shader_4_component_mapping: 0x1688,
+            gpu_virtual_address: guest_va,
+            first_element_or_mip: 1u64 << 32,
+            num_elements_or_mips: 0,
+            structure_byte_stride: 0,
+            ..Default::default()
+        };
+        let va_r32g8 = 0x5000_0000u64;
+        let va_r24g8 = 0x6000_0000u64;
+        let (_, slot70_views) = with_captured_depth_uav_views(|| unsafe {
+            let slot70_cases = [
+                (
+                    6,
+                    &r32g8_desc,
+                    va_r32g8,
+                    DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+                ),
+                (
+                    7,
+                    &r32g8_desc,
+                    va_r32g8,
+                    DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+                ),
+                (8, &r32g8_desc, va_r32g8, DXGI_FORMAT_UNKNOWN),
+                (9, &r24g8_desc, va_r24g8, DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
+                (10, &r24g8_desc, va_r24g8, DXGI_FORMAT_X24_TYPELESS_G8_UINT),
+                (11, &r24g8_desc, va_r24g8, DXGI_FORMAT_UNKNOWN),
+                // Mismatched plane formats must be rejected with unsupported_format.
+                (12, &r32g8_desc, va_r32g8, DXGI_FORMAT_X24_TYPELESS_G8_UINT),
+                (
+                    13,
+                    &r24g8_desc,
+                    va_r24g8,
+                    DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+                ),
+            ];
+            for (slot, rd, va, view_fmt) in slot70_cases {
+                let srv_x = make_srv_x(va, view_fmt);
+                let hr = dev_xbox_create_shader_resource_view_x(
+                    dev_ptr,
+                    rd as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &srv_x as *const D3D12_SHADER_RESOURCE_VIEW_DESC_X as u64,
+                    (cpu0.ptr + inc * slot) as *const D3D12_RESOURCE_DESC1,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(hr, S_OK);
+            }
+        });
+        assert_eq!(slot70_views.len(), 8);
+        for v in &slot70_views[..6] {
+            assert_eq!(v.status, "ok", "unexpected slot 70 failure: {:?}", v);
+        }
+        assert_eq!(slot70_views[6].status, "unsupported_format");
+        assert_eq!(slot70_views[7].status, "unsupported_format");
+        assert_eq!(
+            host.written(),
+            vec![
+                (6, TextureAspect::Depth, Format::D32FloatS8Uint),
+                (7, TextureAspect::Stencil, Format::D32FloatS8Uint),
+                (8, TextureAspect::Depth, Format::D32FloatS8Uint),
+                (9, TextureAspect::Depth, Format::D24UnormS8Uint),
+                (10, TextureAspect::Stencil, Format::D24UnormS8Uint),
+                (11, TextureAspect::Depth, Format::D24UnormS8Uint),
+            ]
+        );
+
+        let release_com = |ptr: *mut c_void| unsafe {
+            let vtbl = *(ptr as *const *const crate::com::IUnknownVtbl);
+            ((*vtbl).release)(ptr);
+        };
+        release_com(r32g8_ptr);
+        release_com(r24g8_ptr);
+        release_com(heap_ptr);
     }
 }
