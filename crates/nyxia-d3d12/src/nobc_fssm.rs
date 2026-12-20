@@ -2968,41 +2968,46 @@ fn sop_touches_scalar_mask(dst: Option<Operand>, src: &[Operand], expected_dword
     })
 }
 
-fn fields_has_hi_half_mask(fields: &Fields) -> bool {
-    let is_hi = |op: Operand| {
-        matches!(
-            op,
-            Operand::Scalar {
-                code: 107 | 127,
-                ..
-            }
-        )
-    };
+fn fields_has_exec_hi_mask(fields: &Fields) -> bool {
+    let is_exec_hi = |op: Operand| matches!(op, Operand::Scalar { code: 127, .. });
     match fields {
-        Fields::Sop { dst, src, .. } => dst.is_some_and(is_hi) || src.iter().copied().any(is_hi),
+        Fields::Sop { dst, src, .. } => {
+            dst.is_some_and(is_exec_hi) || src.iter().copied().any(is_exec_hi)
+        }
         Fields::Sopp { .. } => false,
         Fields::Smem {
             data,
             base,
             soffset,
             ..
-        } => data.is_some_and(is_hi) || is_hi(*base) || is_hi(*soffset),
+        } => data.is_some_and(is_exec_hi) || is_exec_hi(*base) || is_exec_hi(*soffset),
         Fields::Valu(v) => {
-            v.dst.is_some_and(is_hi)
-                || v.carry.is_some_and(is_hi)
-                || v.src.iter().copied().any(is_hi)
+            v.dst.is_some_and(is_exec_hi)
+                || v.carry.is_some_and(is_exec_hi)
+                || v.src.iter().copied().any(is_exec_hi)
         }
-        Fields::Vintrp { dst, src, attr } => is_hi(*dst) || is_hi(*src) || is_hi(*attr),
+        Fields::Vintrp { dst, src, attr } => {
+            is_exec_hi(*dst) || is_exec_hi(*src) || is_exec_hi(*attr)
+        }
         Fields::Ds {
             dst, addr, data, ..
-        } => dst.is_some_and(is_hi) || addr.is_some_and(is_hi) || data.iter().copied().any(is_hi),
+        } => {
+            dst.is_some_and(is_exec_hi)
+                || addr.is_some_and(is_exec_hi)
+                || data.iter().copied().any(is_exec_hi)
+        }
         Fields::Buffer {
             data,
             addr,
             rsrc,
             soffset,
             ..
-        } => data.is_some_and(is_hi) || is_hi(*addr) || is_hi(*rsrc) || is_hi(*soffset),
+        } => {
+            data.is_some_and(is_exec_hi)
+                || is_exec_hi(*addr)
+                || is_exec_hi(*rsrc)
+                || is_exec_hi(*soffset)
+        }
         Fields::Image {
             data,
             addr,
@@ -3010,10 +3015,10 @@ fn fields_has_hi_half_mask(fields: &Fields) -> bool {
             sampler,
             ..
         } => {
-            is_hi(*data)
-                || addr.iter().copied().any(is_hi)
-                || is_hi(*rsrc)
-                || sampler.is_some_and(is_hi)
+            is_exec_hi(*data)
+                || addr.iter().copied().any(is_exec_hi)
+                || is_exec_hi(*rsrc)
+                || sampler.is_some_and(is_exec_hi)
         }
         Fields::Flat {
             dst,
@@ -3022,25 +3027,27 @@ fn fields_has_hi_half_mask(fields: &Fields) -> bool {
             saddr,
             ..
         } => {
-            dst.is_some_and(is_hi)
-                || addr.is_some_and(is_hi)
-                || data.is_some_and(is_hi)
-                || saddr.is_some_and(is_hi)
+            dst.is_some_and(is_exec_hi)
+                || addr.is_some_and(is_exec_hi)
+                || data.is_some_and(is_exec_hi)
+                || saddr.is_some_and(is_exec_hi)
         }
-        Fields::Exp { src, .. } => src.iter().flatten().copied().any(is_hi),
+        Fields::Exp { src, .. } => src.iter().flatten().copied().any(is_exec_hi),
     }
 }
 
 /// Detect whether a decoded compute shader executes in Wave64 mode.
 ///
-/// Scans all instruction encodings for explicit `vcc_hi` (`107`) / `exec_hi` (`127`)
-/// mask operands and classifies SALU mask ops:
-/// - Explicit hi-half (`has_hi_half`): any operand referencing `107` (`vcc_hi`) or
-///   `127` (`exec_hi`) in any encoding (unambiguous Wave64 register usage).
+/// Scans all instruction encodings for explicit `exec_hi` (`127`) mask operands
+/// and classifies SALU mask ops:
+/// - Explicit `exec_hi` (`has_exec_hi`): any operand referencing `127` (`exec_hi`)
+///   in any encoding (unambiguous Wave64 register usage). Note that `vcc_hi` (`107`)
+///   is intentionally excluded because in Wave32 on GFX10.3 (and `gfx10-spv`),
+///   `vcc_hi` is a legal ordinary scratch SGPR (`Ty::U32`).
 /// - Strong Wave32 (`has_strong_w32`): `s_*_saveexec_b32`, `s_*_wrexec_b32`, `s_wqm_b32`.
 /// - 64-bit exec/wqm (`has_b64_saveexec_wqm`): `s_*_saveexec_b64`, `s_*_wrexec_b64`,
 ///   `s_wqm_b64` (modeled by `gfx10-spv` in both Wave32 and Wave64, so Wave32-only
-///   ops take precedence when no explicit hi-half register is used).
+///   ops take precedence when no explicit `exec_hi` register is used).
 /// - Pair Wave64 (`has_pair_w64`): any `Fields::Sop` op touching
 ///   `Operand::Scalar { code: 106 | 126, dwords: 2 }` (regardless of suffix, covering
 ///   `_b64`, `_i64`, `_u64`, `s_cmp_*_u64`, etc.).
@@ -3050,18 +3057,18 @@ fn fields_has_hi_half_mask(fields: &Fields) -> bool {
 /// SOPP branch ops (`s_cbranch_vccz`, `s_cbranch_vccnz`, `s_cbranch_execz`,
 /// `s_cbranch_execnz`) are wave-width-neutral in GFX10.3 (identical opcode in
 /// Wave32 and Wave64) and are intentionally not treated as Wave64-only evidence.
-/// Fails closed when explicit hi-half registers contradict Wave32-only ops or when
+/// Fails closed when explicit `exec_hi` contradicts Wave32-only ops or when
 /// 32-bit and 64-bit mask ops mix without an unambiguous wave-width indicator.
 pub fn detect_compute_wave64(decoded: &[gfx10::Instruction]) -> Result<bool, ShaderBridgeError> {
-    let mut has_hi_half = false;
+    let mut has_exec_hi = false;
     let mut has_b64_saveexec_wqm = false;
     let mut has_strong_w32 = false;
     let mut has_pair_w64 = false;
     let mut has_lo_b32 = false;
     for inst in decoded {
         let fields = inst.fields(false);
-        if fields_has_hi_half_mask(&fields) {
-            has_hi_half = true;
+        if fields_has_exec_hi_mask(&fields) {
+            has_exec_hi = true;
         }
         let Some(name) = inst.name() else {
             continue;
@@ -3082,12 +3089,12 @@ pub fn detect_compute_wave64(decoded: &[gfx10::Instruction]) -> Result<bool, Sha
             has_lo_b32 = true;
         }
     }
-    if has_hi_half && has_strong_w32 {
+    if has_exec_hi && has_strong_w32 {
         return Err(ShaderBridgeError::Unsupported(
             "NOBC FSSM compute shader mixes hi-half Wave64 mask registers with Wave32-only mask operations",
         ));
     }
-    if has_hi_half {
+    if has_exec_hi {
         return Ok(true);
     }
     if has_strong_w32 {
@@ -5959,10 +5966,28 @@ mod tests {
             Ok(true)
         ));
 
-        // VALU v_readlane_b32 / v_writelane_b32 referencing vcc_hi (107) / exec_hi (127) -> Ok(true).
+        // `vcc_hi` (107) is an ordinary scratch SGPR in Wave32 (gfx10-spv Ty::U32),
+        // so it must NOT trigger Wave64 or conflict with Wave32-only saveexec_b32.
         assert!(matches!(
             detect_compute_wave64(&decode_words(&[
-                0xD760_006B, // v_readlane_b32 vcc_hi, v0, s0 (w0)
+                sop1(0x03, 0x6B, 0), // s_mov_b32 vcc_hi, s0
+                S_ENDPGM,
+            ])),
+            Ok(false)
+        ));
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                sop1(0x3C, 4, 0x7E), // s_and_saveexec_b32 s4, exec_lo
+                sop1(0x03, 0x6B, 0), // s_mov_b32 vcc_hi, s0
+                S_ENDPGM,
+            ])),
+            Ok(false)
+        ));
+
+        // VALU v_readlane_b32 / v_writelane_b32 referencing exec_hi (127) -> Ok(true).
+        assert!(matches!(
+            detect_compute_wave64(&decode_words(&[
+                0xD760_007F, // v_readlane_b32 exec_hi, v0, s0 (w0)
                 0x0000_0100, // (w1)
                 S_ENDPGM,
             ])),
