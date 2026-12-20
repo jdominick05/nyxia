@@ -17737,6 +17737,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             DeviceOrigin::Xbox,
         );
         let dev_ptr = dev.as_ptr() as *mut c_void;
