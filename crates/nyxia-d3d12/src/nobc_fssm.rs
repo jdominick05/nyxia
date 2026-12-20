@@ -48,7 +48,7 @@ use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
 use gfx10_spv::spirv::{
     EmitOptions, HeapBinding, HeapKind, ParamWidths, RootBlock, RootShape, SgprBinding,
-    VertexOptions, emit_fragment_root_with, emit_vertex_root_with,
+    VertexOptions, emit_compute_root_with, emit_fragment_root_with, emit_vertex_root_with,
 };
 
 use crate::dxbc::{DxbcContainer, DxbcSignatureElement};
@@ -126,6 +126,29 @@ const FSSM_CODE_PREAMBLE_BYTES: usize = 0x28;
 
 /// Upper 16-bit tag identifying each 12-byte metadata record in the preamble.
 const FSSM_PREAMBLE_RECORD_TAG: u32 = 0xD580;
+
+/// Extended `FSSM` header size required to cover compute `COMPUTE_PGM_RSRC2`
+/// (`+0x138`) and `COMPUTE_NUM_THREAD_X` (`+0x13C`).
+const FSSM_COMPUTE_HEADER_BYTES: usize = 0x140;
+
+/// Offset of AMD GFX10.3 `COMPUTE_PGM_RSRC2` (`u32` LE) in compute `FSSM` headers.
+const FSSM_COMPUTE_PGM_RSRC2_OFFSET: usize = 0x138;
+
+/// Offset of `COMPUTE_NUM_THREAD_X` (`u32` LE) in compute `FSSM` headers.
+const FSSM_COMPUTE_NUM_THREAD_X_OFFSET: usize = 0x13C;
+
+/// Maximum invocations per compute workgroup (`1024`).
+const MAX_COMPUTE_WORKGROUP_THREADS: u32 = 1024;
+
+/// Maximum accepted value for compute preamble word `dw2`.
+const MAX_COMPUTE_PREAMBLE_DW2: u32 = 65_536;
+
+/// Fallback LDS allocation (32 KiB) when a compute shader executes `ds_*`
+/// instructions but `COMPUTE_PGM_RSRC2.LDS_SIZE` is zero.
+const COMPUTE_LDS_FALLBACK_BYTES: u32 = 32_768;
+
+/// Maximum per-workgroup LDS allocation supported by `gfx10-spv` (64 KiB).
+const MAX_COMPUTE_LDS_BYTES: u32 = 65_536;
 
 /// Maximum number of unique `fssm_sgpr_diag` lines emitted per process.
 pub const MAX_FSSM_SGPR_DIAG_LINES: u32 = 64;
@@ -887,6 +910,17 @@ impl FssmPreambleDiag {
     }
 }
 
+fn is_recognized_preamble_hdr(pre_hdr: [u32; 4], stage: Option<ShaderStage>) -> bool {
+    if matches!(pre_hdr, [0, 0, 0, 0] | [1, 1, 0, 0]) {
+        return true;
+    }
+    stage == Some(ShaderStage::Compute)
+        && (1..=MAX_COMPUTE_WORKGROUP_THREADS).contains(&pre_hdr[0])
+        && (1..=MAX_COMPUTE_WORKGROUP_THREADS).contains(&pre_hdr[1])
+        && pre_hdr[2] <= MAX_COMPUTE_PREAMBLE_DW2
+        && pre_hdr[3] == 0
+}
+
 fn inspect_fssm_code_preamble<'a>(
     raw: &'a [u8],
     hdr: FssmDiagHeader,
@@ -907,7 +941,7 @@ fn inspect_fssm_code_preamble<'a>(
         let dw4 = read_u32_le(trimmed, 0x10);
         let dw7 = read_u32_le(trimmed, 0x1C);
         (
-            matches!(pre_hdr, [0, 0, 0, 0] | [1, 1, 0, 0]),
+            is_recognized_preamble_hdr(pre_hdr, Some(ShaderStage::Compute)),
             (dw4 >> 16) == FSSM_PREAMBLE_RECORD_TAG,
             (dw7 >> 16) == FSSM_PREAMBLE_RECORD_TAG,
         )
@@ -2103,7 +2137,7 @@ fn parse_fssm_image(
             "FSSM ISA contains only s_code_end padding",
         ));
     }
-    let isa = strip_fssm_code_preamble(trimmed);
+    let (isa, _) = strip_fssm_code_preamble(trimmed, stage);
     let (user_data, table1) =
         match parse_fssm_user_data(raw, code_off, code_end, stage, section_count, root_sig)? {
             FssmUserDataSource::Table1(t1) => (Vec::new(), t1),
@@ -2539,7 +2573,10 @@ fn parse_fssm_user_data_inner(
     Ok(FssmUserDataSource::Legacy(entries))
 }
 
-fn strip_fssm_code_preamble(code: &[u8]) -> &[u8] {
+fn strip_fssm_code_preamble(
+    code: &[u8],
+    stage: Option<ShaderStage>,
+) -> (&[u8], Option<(u32, u32)>) {
     if code.len() > FSSM_CODE_PREAMBLE_BYTES {
         let hdr = [
             read_u32_le(code, 0x00),
@@ -2549,14 +2586,147 @@ fn strip_fssm_code_preamble(code: &[u8]) -> &[u8] {
         ];
         let dw4 = read_u32_le(code, 0x10);
         let dw7 = read_u32_le(code, 0x1C);
-        if matches!(hdr, [0, 0, 0, 0] | [1, 1, 0, 0])
+        if is_recognized_preamble_hdr(hdr, stage)
             && (dw4 >> 16) == FSSM_PREAMBLE_RECORD_TAG
             && (dw7 >> 16) == FSSM_PREAMBLE_RECORD_TAG
         {
-            return &code[FSSM_CODE_PREAMBLE_BYTES..];
+            let threads_yz = (stage == Some(ShaderStage::Compute)).then(|| {
+                let y = if hdr[0] == 0 { 1 } else { hdr[0] };
+                let z = if hdr[1] == 0 { 1 } else { hdr[1] };
+                (y, z)
+            });
+            return (&code[FSSM_CODE_PREAMBLE_BYTES..], threads_yz);
         }
     }
-    code
+    (code, None)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FssmComputeMeta {
+    user_sgpr: u8,
+    tgid_x_sgpr: Option<u8>,
+    tgid_y_sgpr: Option<u8>,
+    tgid_z_sgpr: Option<u8>,
+    tg_size_sgpr: Option<u8>,
+    tidig_comp_cnt: u8,
+    rsrc2_lds_bytes: u32,
+    local_size: [u32; 3],
+    system_sgpr_end: u8,
+}
+
+impl FssmComputeMeta {
+    #[inline]
+    fn is_system_sgpr(self, sgpr: u8) -> bool {
+        sgpr >= self.user_sgpr && sgpr < self.system_sgpr_end
+    }
+}
+
+fn parse_fssm_compute_meta(
+    unpacked: &UnpackedFssm,
+    root_sig: Option<&NyrsRootSignature>,
+) -> Result<FssmComputeMeta, ShaderBridgeError> {
+    if unpacked.code_off < FSSM_COMPUTE_HEADER_BYTES
+        || unpacked.raw.len() < FSSM_COMPUTE_HEADER_BYTES
+    {
+        maybe_emit_fssm_compute_hdr_diag(
+            "NOBC FSSM stage requires unavailable metadata",
+            unpacked,
+            root_sig,
+        );
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM stage requires unavailable metadata",
+        ));
+    }
+
+    let rsrc2 = read_u32_le(&unpacked.raw, FSSM_COMPUTE_PGM_RSRC2_OFFSET);
+    let num_thread_x = read_u32_le(&unpacked.raw, FSSM_COMPUTE_NUM_THREAD_X_OFFSET);
+    let trimmed = unpacked
+        .raw
+        .get(unpacked.code_off..unpacked.code_end.min(unpacked.raw.len()))
+        .map(trim_trailing_code_end)
+        .unwrap_or(&[]);
+    let (_, threads_yz) = strip_fssm_code_preamble(trimmed, Some(ShaderStage::Compute));
+    let (num_thread_y, num_thread_z) = threads_yz.unwrap_or((1, 1));
+
+    if num_thread_x == 0
+        || num_thread_y == 0
+        || num_thread_z == 0
+        || num_thread_x > MAX_COMPUTE_WORKGROUP_THREADS
+        || num_thread_y > MAX_COMPUTE_WORKGROUP_THREADS
+        || num_thread_z > MAX_COMPUTE_WORKGROUP_THREADS
+    {
+        return Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM compute workgroup dimension out of range",
+        ));
+    }
+    if num_thread_x
+        .checked_mul(num_thread_y)
+        .and_then(|xy| xy.checked_mul(num_thread_z))
+        .is_none_or(|n| n > MAX_COMPUTE_WORKGROUP_THREADS)
+    {
+        return Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM compute workgroup thread count exceeds 1024",
+        ));
+    }
+
+    let user_sgpr = ((rsrc2 >> 1) & 0x1F) as u8;
+    let tgid_x_en = ((rsrc2 >> 7) & 1) != 0;
+    let tgid_y_en = ((rsrc2 >> 8) & 1) != 0;
+    let tgid_z_en = ((rsrc2 >> 9) & 1) != 0;
+    let tg_size_en = ((rsrc2 >> 10) & 1) != 0;
+    let tidig_comp_cnt = ((rsrc2 >> 11) & 0x3) as u8;
+    if tidig_comp_cnt > 2 {
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM compute TIDIG_COMP_CNT unsupported",
+        ));
+    }
+    let rsrc2_lds_bytes = ((rsrc2 >> 15) & 0x1FF) * 512;
+
+    let mut next_sgpr = user_sgpr;
+    let mut alloc = |enabled: bool| -> Option<u8> {
+        if !enabled {
+            return None;
+        }
+        let s = next_sgpr;
+        next_sgpr = next_sgpr.saturating_add(1);
+        Some(s)
+    };
+    let tgid_x_sgpr = alloc(tgid_x_en);
+    let tgid_y_sgpr = alloc(tgid_y_en);
+    let tgid_z_sgpr = alloc(tgid_z_en);
+    let tg_size_sgpr = alloc(tg_size_en);
+    if next_sgpr > FIRST_SPECIAL_SGPR {
+        return Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM compute system SGPR range out of bounds",
+        ));
+    }
+
+    Ok(FssmComputeMeta {
+        user_sgpr,
+        tgid_x_sgpr,
+        tgid_y_sgpr,
+        tgid_z_sgpr,
+        tg_size_sgpr,
+        tidig_comp_cnt,
+        rsrc2_lds_bytes,
+        local_size: [num_thread_x, num_thread_y, num_thread_z],
+        system_sgpr_end: next_sgpr,
+    })
+}
+
+fn compute_lds_bytes(program: &ir::Program, rsrc2_lds_bytes: u32) -> u32 {
+    let has_lds = program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|inst| matches!(inst.fields, Fields::Ds { .. }));
+    if !has_lds {
+        0
+    } else if rsrc2_lds_bytes > 0 && rsrc2_lds_bytes <= MAX_COMPUTE_LDS_BYTES {
+        rsrc2_lds_bytes
+    } else {
+        COMPUTE_LDS_FALLBACK_BYTES
+    }
 }
 
 fn trim_trailing_code_end(code: &[u8]) -> &[u8] {
@@ -2604,28 +2774,29 @@ pub fn compile_nobc_fssm_to_spirv(
             ));
         }
     }
-    if !matches!(expected_stage, ShaderStage::Vertex | ShaderStage::Fragment) {
-        if expected_stage == ShaderStage::Compute {
-            maybe_emit_fssm_compute_hdr_diag(
-                "NOBC FSSM stage requires unavailable metadata",
-                &unpacked,
-                root_sig,
-            );
-        } else {
-            maybe_emit_fssm_hdr_diag(
-                Some(expected_stage),
-                "NOBC FSSM stage requires unavailable metadata",
-                &unpacked.raw,
-                unpacked.section_count,
-                unpacked.code_off,
-                unpacked.code_end,
-                root_sig,
-            );
-        }
+    if !matches!(
+        expected_stage,
+        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
+    ) {
+        maybe_emit_fssm_hdr_diag(
+            Some(expected_stage),
+            "NOBC FSSM stage requires unavailable metadata",
+            &unpacked.raw,
+            unpacked.section_count,
+            unpacked.code_off,
+            unpacked.code_end,
+            root_sig,
+        );
         return Err(ShaderBridgeError::Unsupported(
             "NOBC FSSM stage requires unavailable metadata",
         ));
     }
+
+    let compute_meta = if expected_stage == ShaderStage::Compute {
+        Some(parse_fssm_compute_meta(&unpacked, root_sig)?)
+    } else {
+        None
+    };
 
     let spv_err = |phase: &'static str, err: gfx10_spv::ShaderError| -> ShaderBridgeError {
         maybe_emit_fssm_spv_err_diag(expected_stage, phase, &err, &unpacked);
@@ -2638,7 +2809,12 @@ pub fn compile_nobc_fssm_to_spirv(
 
     validate_stage_exports(&program, expected_stage)?;
 
-    let covered_sgprs = compute_covered_sgprs(&unpacked.user_data, &unpacked.table1);
+    let mut covered_sgprs = compute_covered_sgprs(&unpacked.user_data, &unpacked.table1);
+    if let Some(meta) = compute_meta {
+        for sgpr in meta.user_sgpr..meta.system_sgpr_end {
+            covered_sgprs[sgpr as usize] = true;
+        }
+    }
     let (elided_swappcs, swappc_skip) =
         collect_elidable_vs_prolog_swappcs(&program, &decoded, unpacked.isa.len(), expected_stage);
     let (real_vgpr_reads, real_sgpr_reads, prim_mask_m0_inits, m0_other, prim_skips) =
@@ -2650,6 +2826,24 @@ pub fn compile_nobc_fssm_to_spirv(
             &elided_swappcs,
             &covered_sgprs,
         );
+    if let Some(meta) = compute_meta
+        && meta
+            .tg_size_sgpr
+            .is_some_and(|s| real_sgpr_reads.contains(&s))
+    {
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM compute TG_SIZE_EN / GroupInfo input unsupported",
+        ));
+    }
+    let user_sgpr_reads: BTreeSet<u8> = if let Some(meta) = compute_meta {
+        real_sgpr_reads
+            .iter()
+            .copied()
+            .filter(|&sgpr| !meta.is_system_sgpr(sgpr))
+            .collect()
+    } else {
+        real_sgpr_reads.clone()
+    };
     let diag_ctx = FssmSgprDiagCtx {
         stage: expected_stage,
         program: &program,
@@ -2659,12 +2853,19 @@ pub fn compile_nobc_fssm_to_spirv(
         m0_other,
     };
     let (root_block, bindings) = build_root_layout_and_bindings(
-        &real_sgpr_reads,
+        &user_sgpr_reads,
         &unpacked.user_data,
         &unpacked.table1,
         root_sig,
         &diag_ctx,
     )?;
+    if let Some(meta) = compute_meta
+        && bindings.iter().any(|&(sgpr, _)| meta.is_system_sgpr(sgpr))
+    {
+        return Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM compute user-data SGPR overlaps system SGPR",
+        ));
+    }
 
     // Patch proved-dead 4-byte prolog instructions to `s_nop 0` (preserving all
     // byte offsets) and rebuild the IR once so `io_inputs` matches the module
@@ -2697,6 +2898,8 @@ pub fn compile_nobc_fssm_to_spirv(
         container,
         expected_stage,
         &real_vgpr_reads,
+        &real_sgpr_reads,
+        compute_meta,
         &unpacked,
     )?;
     let io = Io {
@@ -2721,6 +2924,20 @@ pub fn compile_nobc_fssm_to_spirv(
         ShaderStage::Fragment => {
             emit_fragment_root_with(&program, &io, &root_block, &bindings, &widths)
                 .map_err(|e| spv_err("emit_fragment", e))?
+        }
+        ShaderStage::Compute => {
+            let meta = compute_meta.expect("compute metadata validated");
+            let lds_bytes = compute_lds_bytes(&program, meta.rsrc2_lds_bytes);
+            emit_compute_root_with(
+                &program,
+                &io,
+                &root_block,
+                &bindings,
+                meta.local_size,
+                lds_bytes,
+                EmitOptions::default(),
+            )
+            .map_err(|e| spv_err("emit_compute", e))?
         }
         _ => unreachable!("guarded above"),
     };
@@ -3395,6 +3612,8 @@ fn derive_stage_inputs(
     container: &DxbcContainer<'_>,
     stage: ShaderStage,
     real_vgpr_reads: &BTreeSet<u8>,
+    real_sgpr_reads: &BTreeSet<u8>,
+    compute_meta: Option<FssmComputeMeta>,
     unpacked: &UnpackedFssm,
 ) -> Result<Vec<(Value, Input)>, ShaderBridgeError> {
     let mut io_inputs = Vec::new();
@@ -3620,6 +3839,46 @@ fn derive_stage_inputs(
                     ));
                 };
                 if let Some(val) = find_input(Reg::V(reg)) {
+                    io_inputs.push((val, input));
+                }
+            }
+        }
+        ShaderStage::Compute => {
+            let meta = compute_meta.expect("compute metadata validated");
+            let mut vgpr_map: HashMap<u8, Input> = HashMap::new();
+            vgpr_map.insert(0, Input::ThreadIdInGroup(0));
+            if meta.tidig_comp_cnt >= 1 {
+                vgpr_map.insert(1, Input::ThreadIdInGroup(1));
+            }
+            if meta.tidig_comp_cnt >= 2 {
+                vgpr_map.insert(2, Input::ThreadIdInGroup(2));
+            }
+            for &reg in real_vgpr_reads {
+                let Some(&input) = vgpr_map.get(&reg) else {
+                    maybe_emit_fssm_vgpr_diag(
+                        stage,
+                        "compute_vgpr_unmapped",
+                        real_vgpr_reads,
+                        &container.inputs,
+                        unpacked,
+                    );
+                    return Err(ShaderBridgeError::Unsupported(
+                        "NOBC FSSM compute VGPR input mapping unavailable",
+                    ));
+                };
+                if let Some(val) = find_input(Reg::V(reg)) {
+                    io_inputs.push((val, input));
+                }
+            }
+            for (sgpr_opt, input) in [
+                (meta.tgid_x_sgpr, Input::GroupId(0)),
+                (meta.tgid_y_sgpr, Input::GroupId(1)),
+                (meta.tgid_z_sgpr, Input::GroupId(2)),
+            ] {
+                if let Some(sgpr) = sgpr_opt
+                    && real_sgpr_reads.contains(&sgpr)
+                    && let Some(val) = find_input(Reg::S(sgpr))
+                {
                     io_inputs.push((val, input));
                 }
             }
