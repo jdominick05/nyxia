@@ -6726,6 +6726,35 @@ fn compute_2d_with_preamble_compiles_and_validates() {
 }
 
 #[test]
+fn compute_3d_with_preamble_compiles_and_validates() {
+    // 40-byte compute preamble declaring NUM_THREAD_Y=4, NUM_THREAD_Z=4.
+    let mut isa = fssm_code_preamble([4, 4, 0, 0]).to_vec();
+    // user_sgpr=5, tgid_x_en=1 (s5), tgid_y_en=1 (s6), tgid_z_en=1 (s7),
+    // tidig_comp_cnt=2 (v0, v1, v2).
+    let rsrc2 = (5u32 << 1) | (1 << 7) | (1 << 8) | (1 << 9) | (2 << 11);
+    isa.push(vop2(0x25, 3, 0, 5)); // v_add_nc_u32 v3, s5, v0
+    isa.push(vop2(0x25, 4, 1, 6)); // v_add_nc_u32 v4, s6, v1
+    isa.push(vop2(0x25, 5, 2, 7)); // v_add_nc_u32 v5, s7, v2
+    isa.push(vop2(0x25, 6, 3, 0x100 + 4)); // v_add_nc_u32 v6, v4, v3
+    isa.push(vop2(0x25, 7, 5, 0x100 + 6)); // v_add_nc_u32 v7, v6, v5
+    isa.push(S_ENDPGM);
+    isa.push(S_CODE_END);
+
+    let fssm = build_compute_fssm_image(rsrc2, 4, &isa, &[]);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse 3D CS DXBC");
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Compute, None)
+        .expect("compile 3D compute FSSM");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(
+        spirv_has_local_size(&spv, 4, 4, 4),
+        "expected LocalSize 4 4 4"
+    );
+    assert_eq!(validate_with_spirv_val(&spv), None, "3D CS spirv-val");
+}
+
+#[test]
 fn compute_lds_uses_rsrc2_or_32k_fallback() {
     let mut isa = vec![vop1(1, 1, 0x80 + 42)]; // v_mov_b32 v1, 42
     isa.extend_from_slice(&ds_write_b32(0, 1));
@@ -6886,6 +6915,48 @@ fn compute_rejects_invalid_dimensions_unmapped_vgpr_overlap_and_group_info() {
         ),
         Err(ShaderBridgeError::Malformed(
             "NOBC FSSM compute user-data SGPR overlaps system SGPR"
+        ))
+    ));
+
+    // 8. Declared LDS > 64 KiB rejected instead of silently shrinking to 32 KiB.
+    let mut lds_isa = vec![vop1(1, 1, 0x80 + 1)];
+    lds_isa.extend_from_slice(&ds_read_b32(2, 0));
+    lds_isa.push(S_ENDPGM);
+    let over_lds_rsrc2 = (129u32 << 15) | 0x008A; // 129 * 512 = 66,048 bytes
+    let fssm_over_lds = build_compute_fssm_image(over_lds_rsrc2, 64, &lds_isa, &[]);
+    let dxil_over_lds = wrap_fssm_in_nobc_dxil(5, &fssm_over_lds);
+    let dxbc_over_lds = build_dxbc_container(&[(b"DXIL", &dxil_over_lds)]);
+    let c_over_lds = parse_dxbc_container(&dxbc_over_lds).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_over_lds, &dxil_over_lds, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM compute LDS size exceeds 64 KiB"
+        ))
+    ));
+
+    // 9. Present-but-unrecognized preamble (0xD580 tags, dw3 != 0) rejected explicitly.
+    let mut bad_pre_isa = fssm_code_preamble([8, 1, 0, 1]).to_vec();
+    bad_pre_isa.push(S_ENDPGM);
+    let fssm_bad_pre = build_compute_fssm_image(0x008A, 8, &bad_pre_isa, &[]);
+    let dxil_bad_pre = wrap_fssm_in_nobc_dxil(5, &fssm_bad_pre);
+    let dxbc_bad_pre = build_dxbc_container(&[(b"DXIL", &dxil_bad_pre)]);
+    let c_bad_pre = parse_dxbc_container(&dxbc_bad_pre).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_bad_pre, &dxil_bad_pre, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM compute preamble header unrecognized"
+        ))
+    ));
+
+    // 10. Short compute header (code_off = 0x100 < 0x140) fails closed.
+    let fssm_short = build_fssm_image_with_user_data(&[S_ENDPGM], 9, None, None, &[]);
+    let dxil_short = wrap_fssm_in_nobc_dxil(5, &fssm_short);
+    let dxbc_short = build_dxbc_container(&[(b"DXIL", &dxil_short)]);
+    let c_short = parse_dxbc_container(&dxbc_short).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_short, &dxil_short, ShaderStage::Compute, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM stage requires unavailable metadata"
         ))
     ));
 }

@@ -2573,6 +2573,23 @@ fn parse_fssm_user_data_inner(
     Ok(FssmUserDataSource::Legacy(entries))
 }
 
+fn has_unrecognized_fssm_preamble(code: &[u8], stage: Option<ShaderStage>) -> bool {
+    if code.len() <= FSSM_CODE_PREAMBLE_BYTES {
+        return false;
+    }
+    let hdr = [
+        read_u32_le(code, 0x00),
+        read_u32_le(code, 0x04),
+        read_u32_le(code, 0x08),
+        read_u32_le(code, 0x0C),
+    ];
+    let dw4 = read_u32_le(code, 0x10);
+    let dw7 = read_u32_le(code, 0x1C);
+    (dw4 >> 16) == FSSM_PREAMBLE_RECORD_TAG
+        && (dw7 >> 16) == FSSM_PREAMBLE_RECORD_TAG
+        && !is_recognized_preamble_hdr(hdr, stage)
+}
+
 fn strip_fssm_code_preamble(
     code: &[u8],
     stage: Option<ShaderStage>,
@@ -2645,6 +2662,11 @@ fn parse_fssm_compute_meta(
         .get(unpacked.code_off..unpacked.code_end.min(unpacked.raw.len()))
         .map(trim_trailing_code_end)
         .unwrap_or(&[]);
+    if has_unrecognized_fssm_preamble(trimmed, Some(ShaderStage::Compute)) {
+        return Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM compute preamble header unrecognized",
+        ));
+    }
     let (_, threads_yz) = strip_fssm_code_preamble(trimmed, Some(ShaderStage::Compute));
     let (num_thread_y, num_thread_z) = threads_yz.unwrap_or((1, 1));
 
@@ -2714,18 +2736,25 @@ fn parse_fssm_compute_meta(
     })
 }
 
-fn compute_lds_bytes(program: &ir::Program, rsrc2_lds_bytes: u32) -> u32 {
+fn compute_lds_bytes(
+    program: &ir::Program,
+    rsrc2_lds_bytes: u32,
+) -> Result<u32, ShaderBridgeError> {
     let has_lds = program
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
         .any(|inst| matches!(inst.fields, Fields::Ds { .. }));
     if !has_lds {
-        0
-    } else if rsrc2_lds_bytes > 0 && rsrc2_lds_bytes <= MAX_COMPUTE_LDS_BYTES {
-        rsrc2_lds_bytes
+        Ok(0)
+    } else if rsrc2_lds_bytes == 0 {
+        Ok(COMPUTE_LDS_FALLBACK_BYTES)
+    } else if rsrc2_lds_bytes <= MAX_COMPUTE_LDS_BYTES {
+        Ok(rsrc2_lds_bytes)
     } else {
-        COMPUTE_LDS_FALLBACK_BYTES
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM compute LDS size exceeds 64 KiB",
+        ))
     }
 }
 
@@ -2927,7 +2956,7 @@ pub fn compile_nobc_fssm_to_spirv(
         }
         ShaderStage::Compute => {
             let meta = compute_meta.expect("compute metadata validated");
-            let lds_bytes = compute_lds_bytes(&program, meta.rsrc2_lds_bytes);
+            let lds_bytes = compute_lds_bytes(&program, meta.rsrc2_lds_bytes)?;
             emit_compute_root_with(
                 &program,
                 &io,
