@@ -4282,41 +4282,167 @@ fn derive_stage_inputs(
                 }
             }
 
-            let mut entry_direct_reads: HashSet<Value> = HashSet::new();
-            let mut phi_arg_values: HashSet<Value> = HashSet::new();
-            let mut written_vgprs: HashSet<u8> = HashSet::new();
-            let mut has_v_movreld = false;
+            let mut entry_vgprs: HashMap<Value, u8> = HashMap::new();
+            for &(reg, val) in &program.inputs {
+                if let Reg::V(r) = reg {
+                    entry_vgprs.insert(val, r);
+                }
+            }
+
+            let mut local_written_vgprs: HashSet<u8> = HashSet::new();
+            let mut movrel_write_bases: Vec<u8> = Vec::new();
+            let mut saw_valid_use: HashSet<Value> = HashSet::new();
+            let mut has_disallowed_use: HashSet<Value> = HashSet::new();
             if has_unmapped {
                 for block in &program.blocks {
-                    for phi in &block.phis {
-                        for &arg in &phi.args {
-                            phi_arg_values.insert(arg);
-                        }
-                    }
                     for inst in &block.insts {
-                        for &(_, val) in &inst.reads {
-                            entry_direct_reads.insert(val);
-                        }
                         let name = inst.name();
-                        if name == "v_movreld_b32" {
-                            has_v_movreld = true;
+                        if matches!(
+                            name,
+                            "v_movreld_b32"
+                                | "v_movrelsd_b32"
+                                | "v_movrelsd_2_b32"
+                                | "v_swaprel_b32"
+                        ) && let Fields::Valu(v) = &inst.fields
+                            && let Some(Operand::Vector { reg: base_d, .. }) = v.dst
+                        {
+                            movrel_write_bases.push(base_d);
                         }
                         if name != "v_swap_b32" {
                             for &(wreg, _) in &inst.writes {
                                 if let Reg::V(r) = wreg {
-                                    written_vgprs.insert(r);
+                                    local_written_vgprs.insert(r);
                                 }
+                            }
+                        }
+                    }
+                }
+                let window_has_write = |base: u8, reg: u8| -> bool {
+                    local_written_vgprs.contains(&base)
+                        || movrel_write_bases.iter().any(|&d| d <= reg)
+                };
+
+                for block in &program.blocks {
+                    for phi in &block.phis {
+                        for &arg in &phi.args {
+                            let Some(&entry_r) = entry_vgprs.get(&arg) else {
+                                continue;
+                            };
+                            let has_local_sibling = phi
+                                .args
+                                .iter()
+                                .any(|&a| a != arg && !entry_vgprs.contains_key(&a));
+                            if phi.reg == Reg::V(entry_r) && has_local_sibling {
+                                saw_valid_use.insert(arg);
+                            } else {
+                                has_disallowed_use.insert(arg);
+                            }
+                        }
+                    }
+                    for inst in &block.insts {
+                        let name = inst.name();
+                        let movrel_info = match (&inst.fields, name) {
+                            (
+                                Fields::Valu(v),
+                                "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32"
+                                | "v_movrelsd_2_b32" | "v_swaprel_b32",
+                            ) => {
+                                let src_base = match v.src.first() {
+                                    Some(Operand::Vector { reg, .. }) => Some(*reg),
+                                    _ => None,
+                                };
+                                let dst_base = match v.dst {
+                                    Some(Operand::Vector { reg, .. }) => Some(reg),
+                                    _ => None,
+                                };
+                                let src_is_direct = name == "v_movreld_b32";
+                                let (src_idx_base, dst_idx_base) = match name {
+                                    "v_movrels_b32" => (src_base, None),
+                                    "v_movreld_b32" => (None, dst_base),
+                                    _ => (src_base, dst_base),
+                                };
+                                let direct_src_range = if src_is_direct {
+                                    match v.src.first() {
+                                        Some(Operand::Vector { reg, dwords }) => {
+                                            Some((*reg, reg.saturating_add(*dwords)))
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                Some((src_idx_base, dst_idx_base, direct_src_range))
+                            }
+                            _ => None,
+                        };
+                        for &(rreg, val) in &inst.reads {
+                            let Some(&entry_r) = entry_vgprs.get(&val) else {
+                                continue;
+                            };
+                            // Ignore inactive-lane preserved destination old values on
+                            // non-swap, non-indexed VALU writes when the register is not
+                            // also read as a source operand (matching `collect_real_source_reads`).
+                            let is_inactive_lane_dst_old_val = !matches!(
+                                name,
+                                "v_swap_b32"
+                                    | "v_movreld_b32"
+                                    | "v_movrelsd_b32"
+                                    | "v_movrelsd_2_b32"
+                                    | "v_swaprel_b32"
+                            ) && match &inst.fields {
+                                Fields::Valu(v) => {
+                                    let in_dst = matches!(
+                                        v.dst,
+                                        Some(Operand::Vector { reg: d, dwords })
+                                            if rreg == Reg::V(entry_r)
+                                                && entry_r >= d
+                                                && entry_r < d.saturating_add(dwords)
+                                    );
+                                    let in_src = v.src.iter().any(|op| {
+                                        matches!(
+                                            *op,
+                                            Operand::Vector { reg: s, dwords }
+                                                if entry_r >= s && entry_r < s.saturating_add(dwords)
+                                        )
+                                    });
+                                    in_dst && !in_src
+                                }
+                                _ => false,
+                            };
+                            if is_inactive_lane_dst_old_val {
+                                continue;
+                            }
+                            let allowed = if let Some((src_idx, dst_idx, direct_src_range)) =
+                                movrel_info
+                            {
+                                let hits_direct_src = direct_src_range
+                                    .is_some_and(|(lo, hi)| entry_r >= lo && entry_r < hi);
+                                let in_src_win = src_idx
+                                    .is_some_and(|b| entry_r >= b && window_has_write(b, entry_r));
+                                let in_dst_win = dst_idx
+                                    .is_some_and(|b| entry_r >= b && window_has_write(b, entry_r));
+                                !hits_direct_src
+                                    && rreg == Reg::V(entry_r)
+                                    && (in_src_win || in_dst_win)
+                            } else {
+                                false
+                            };
+                            if allowed {
+                                saw_valid_use.insert(val);
+                            } else {
+                                has_disallowed_use.insert(val);
                             }
                         }
                     }
                 }
             }
 
-            // Highest RDNA2 single-barycentric (v0, v1) + full SV_Position (v2..=v5)
-            // hardware input slot is v5; unmapped VGPRs strictly above v5 are allowed
-            // only when written locally (or when `v_movreld_b32` writes indexed VGPRs),
-            // or when their entry SSA value is consumed exclusively as a phi argument.
-            const FIRST_SCRATCH_FRAG_VGPR: u8 = 6;
+            // Allow an unmapped fragment VGPR only when every use of its entry
+            // SSA value is either:
+            // 1. a phi arm on the same VGPR with at least one non-entry sibling arm, or
+            // 2. an indexed `v_movrel*`/`v_swaprel_b32` window element (`reg >= base`,
+            //    never the implicit `v0` lane index or a direct source operand) whose
+            //    window has at least one local write in `program`.
             for &reg in real_vgpr_reads {
                 if let Some(&input) = mapped_vgprs.get(&reg) {
                     if let Some(val) = find_input(Reg::V(reg)) {
@@ -4324,15 +4450,10 @@ fn derive_stage_inputs(
                     }
                     continue;
                 }
-                let entry_val = find_input(Reg::V(reg));
-                let is_phi_only_written = entry_val.is_some_and(|val| {
-                    phi_arg_values.contains(&val)
-                        && !entry_direct_reads.contains(&val)
-                        && written_vgprs.contains(&reg)
+                let is_proven_scratch = find_input(Reg::V(reg)).is_some_and(|val| {
+                    saw_valid_use.contains(&val) && !has_disallowed_use.contains(&val)
                 });
-                let is_high_scratch = reg >= FIRST_SCRATCH_FRAG_VGPR
-                    && (written_vgprs.contains(&reg) || has_v_movreld);
-                if is_phi_only_written || is_high_scratch {
+                if is_proven_scratch {
                     continue;
                 }
                 maybe_emit_fssm_vgpr_diag(
@@ -4801,7 +4922,6 @@ fn collect_real_source_reads_inner(
     };
 
     let mut m0_consumers: HashMap<Value, Vec<M0Consumer>> = HashMap::new();
-    let mut m0_other_global: Option<&'static str> = None;
     if stage == ShaderStage::Fragment {
         for block in &program.blocks {
             for phi in &block.phis {
@@ -4826,9 +4946,7 @@ fn collect_real_source_reads_inner(
                     let consumer = if is_vintrp_m0_user(inst) {
                         M0Consumer::Vintrp
                     } else {
-                        let name = inst.name();
-                        m0_other_global.get_or_insert(name);
-                        M0Consumer::Other(name)
+                        M0Consumer::Other(inst.name())
                     };
                     m0_consumers.entry(val).or_default().push(consumer);
                 }
@@ -4883,7 +5001,7 @@ fn collect_real_source_reads_inner(
         let mut m0_inits: Vec<PrimM0Init> = Vec::new();
         let mut unverified_entry_s_movs: Vec<(u8, usize)> = Vec::new();
         let mut entry_copy_candidates: Vec<(u8, usize, Value)> = Vec::new();
-        let mut entry_m0_candidates: Vec<(u8, usize, Value)> = Vec::new();
+        let mut entry_m0_candidates: Vec<(u8, usize, Option<&'static str>)> = Vec::new();
 
         for block in &program.blocks {
             for phi in &block.phis {
@@ -4935,7 +5053,7 @@ fn collect_real_source_reads_inner(
                                     entry_m0_candidates.push((
                                         entry_sgpr,
                                         inst.machine.offset,
-                                        src_val,
+                                        Some(other_name),
                                     ));
                                 }
                                 continue;
@@ -4949,11 +5067,7 @@ fn collect_real_source_reads_inner(
                                 .or_default()
                                 .push(PrimConsumer::M0Init(src_val));
                             if let Some(&entry_sgpr) = entry_sgprs.get(&src_val) {
-                                entry_m0_candidates.push((
-                                    entry_sgpr,
-                                    inst.machine.offset,
-                                    src_val,
-                                ));
+                                entry_m0_candidates.push((entry_sgpr, inst.machine.offset, None));
                             }
                             continue;
                         }
@@ -5144,9 +5258,9 @@ fn collect_real_source_reads_inner(
                     .or_insert_with(|| "unverified_word".to_string());
             }
         }
-        for (sgpr, off, _src_val) in entry_m0_candidates {
+        for (sgpr, off, blocked_by) in entry_m0_candidates {
             if !prim_mask_m0_inits_set.contains(&off) {
-                let reason = if m0_other.is_some() {
+                let reason = if blocked_by.is_some() {
                     "m0_not_vintrp_only"
                 } else {
                     "non_entry_src"
@@ -5160,9 +5274,6 @@ fn collect_real_source_reads_inner(
                     .entry(sgpr)
                     .or_insert_with(|| classify_copy_skip(dst_val));
             }
-        }
-        if m0_other.is_none() {
-            m0_other = m0_other_global;
         }
     }
 

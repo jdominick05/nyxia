@@ -7503,3 +7503,44 @@ fn fragment_per_ssa_m0_elision_elides_vintrp_and_rejects_shared_movreld() {
         ))
     ));
 }
+
+#[test]
+fn fragment_direct_read_of_unwritten_high_vgpr_fails_closed() {
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+
+    // 1. Direct read of unwritten-at-read v6 that is written later in the shader.
+    let mut isa_read_before_write = vec![
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+        vop1(1, 4, 0x100 + 6), // direct read of entry v6 (unwritten here!)
+        vop1(1, 6, 0xF2),      // later write to v6
+    ];
+    isa_read_before_write.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    isa_read_before_write.push(S_ENDPGM);
+    assert!(matches!(
+        compile_ps_with_isg(&ps_isg, &isa_read_before_write),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM fragment VGPR input mapping unavailable"
+        ))
+    ));
+
+    // 2. Direct read of unwritten v6 alongside an unrelated v_movreld_b32 targeting v10.
+    let mut isa_unrelated_movreld = vec![
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+        vop1(1, 0, 0x80),      // overwrite v0 after interp
+        sop1(0x03, 124, 0x80), // s_mov_b32 m0, 0
+        vop1(1, 4, 0x100 + 6), // direct read of entry v6 (unrelated to v10 window!)
+        vop1(1, 10, 0x80),     // v_mov_b32 v10, 0
+        vop1(0x42, 10, 0x102), // v_movreld_b32 v10, v2 (targets v10.., not v6)
+        vop1(0x43, 5, 0x100 + 10),
+    ];
+    isa_unrelated_movreld.extend_from_slice(&exp_inst(0, 0x3, 4, 5, 0, 0, false, true, false));
+    isa_unrelated_movreld.push(S_ENDPGM);
+    assert!(matches!(
+        compile_ps_with_isg(&ps_isg, &isa_unrelated_movreld),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM fragment VGPR input mapping unavailable"
+        ))
+    ));
+}
