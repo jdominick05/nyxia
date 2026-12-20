@@ -647,7 +647,7 @@ fn execute_submit_error_is_observed_void_and_not_retried() {
 }
 
 #[test]
-fn natural_mock_host_duplicate_list_rejection_remains_safe() {
+fn duplicate_list_in_batch_replays_and_submits_safely() {
     let mock = Arc::new(MockHost::new());
     let host: Arc<dyn HostGpu> = mock.clone();
     let list = DeviceClosedList::new(Arc::clone(&host));
@@ -658,7 +658,7 @@ fn natural_mock_host_duplicate_list_rejection_remains_safe() {
     let lists = [list.ptr(), list.ptr()];
     call_execute(&queue, &lists);
 
-    assert_eq!(mock.submissions(), 0);
+    assert_eq!(mock.submissions(), 1);
     assert_eq!(queue.ref_count(), 1);
     assert_eq!(unsafe { *(qp as *const usize) }, header_before);
 }
