@@ -2351,12 +2351,16 @@ fn resolve_subresource_uses_hardware_resolve_when_enabled() {
     release_com(cl);
 
     // DIRECT command list after a Dispatch switches back to a Graphics segment for resolve_texture.
-    // Run on a dedicated list because MockHost::dispatch rejects calls without a bound compute PSO.
+    let cs_pso = nyxia_d3d12::pipeline::new_compute_pipeline(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        ComputePipelineId::new(9001, 1),
+    );
     let cl_switch = create_cmd_list(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
     let cvt_switch =
         unsafe { &*(*(cl_switch as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl };
     host.clear_logs();
     unsafe {
+        (cvt_switch.set_pipeline_state)(cl_switch, cs_pso.as_void_ptr());
         (cvt_switch.dispatch)(cl_switch, 1, 1, 1);
         assert!(
             host.command_list_kinds
