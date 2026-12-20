@@ -5,8 +5,8 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::pipeline::{
-    DepthState, GraphicsPipelineDesc, PrimitiveTopology, RasterState, RenderTargetState,
-    ShaderCode, ShaderDesc, ShaderStage, VertexElement,
+    DepthState, GraphicsPipelineDesc, GraphicsPipelineDescEx, PrimitiveTopology, RasterState,
+    RenderTargetState, ShaderCode, ShaderDesc, ShaderStage, VertexElement,
 };
 use gantry_host_api::resource::Format;
 use gantry_host_api::{ComputePipelineId, GpuResult, GraphicsPipelineId, HostGpu, RootSignatureId};
@@ -61,8 +61,33 @@ pub struct GraphicsPipelineTemplate {
     pub sample_count: u32,
     /// Default topology from `PrimitiveTopologyType`.
     pub base_topology: PrimitiveTopology,
+    /// Required subgroup size for the vertex stage, if any.
+    pub vertex_subgroup_size: Option<u32>,
+    /// Required subgroup size for the fragment stage, if any.
+    pub fragment_subgroup_size: Option<u32>,
     /// Cached per-topology Gantry `GraphicsPipelineId`s.
     pub variants: Mutex<HashMap<PrimitiveTopology, GraphicsPipelineId>>,
+}
+
+/// Create a host graphics pipeline, using [`HostGpu::create_graphics_pipeline_ex`]
+/// only when at least one stage requests an explicit subgroup size.
+pub(crate) fn create_host_graphics_pipeline(
+    host: &dyn HostGpu,
+    desc: &GraphicsPipelineDesc<'_>,
+    vertex_subgroup_size: Option<u32>,
+    fragment_subgroup_size: Option<u32>,
+) -> GpuResult<GraphicsPipelineId> {
+    if vertex_subgroup_size.is_none() && fragment_subgroup_size.is_none() {
+        return host.create_graphics_pipeline(desc);
+    }
+    let mut ex = GraphicsPipelineDescEx::new(*desc);
+    if let Some(size) = vertex_subgroup_size {
+        ex = ex.with_vertex_subgroup_size(size);
+    }
+    if let Some(size) = fragment_subgroup_size {
+        ex = ex.with_fragment_subgroup_size(size);
+    }
+    host.create_graphics_pipeline_ex(&ex)
 }
 
 impl GraphicsPipelineTemplate {
@@ -96,7 +121,12 @@ impl GraphicsPipelineTemplate {
             raster: self.raster,
             sample_count: self.sample_count,
         };
-        let id = host.create_graphics_pipeline(&desc)?;
+        let id = create_host_graphics_pipeline(
+            host,
+            &desc,
+            self.vertex_subgroup_size,
+            self.fragment_subgroup_size,
+        )?;
         guard.insert(topology, id);
         Ok(id)
     }
@@ -234,4 +264,481 @@ unsafe extern "win64" fn stub_get_cached_blob(
         unsafe { *pp_blob = std::ptr::null_mut() };
     }
     E_NOTIMPL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gantry_host_api::command::{
+        Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+        DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+        ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    };
+    use gantry_host_api::descriptor::{
+        Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+    };
+    use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::pipeline::{ComputePipelineDesc, RootSignatureDesc};
+    use gantry_host_api::resource::{
+        BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, TextureDesc, TextureViewDesc,
+    };
+    use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+    use gantry_host_api::{
+        BufferId, CommandListId, DescriptorHeapId, FenceId, HeapId, SwapchainId, TextureId,
+        TextureViewId,
+    };
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecordedCreateCall {
+        Plain {
+            topology: PrimitiveTopology,
+        },
+        Ex {
+            topology: PrimitiveTopology,
+            vertex_subgroup_size: Option<u32>,
+            fragment_subgroup_size: Option<u32>,
+        },
+    }
+
+    struct RecordingPipelineHost {
+        inner: MockHost,
+        calls: Mutex<Vec<RecordedCreateCall>>,
+    }
+
+    impl RecordingPipelineHost {
+        fn new() -> Self {
+            Self {
+                inner: MockHost::new(),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_calls(&self) -> Vec<RecordedCreateCall> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+    }
+
+    impl HostGpu for RecordingPipelineHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, root: RootSignatureId) {
+            self.inner.destroy_root_signature(root);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.calls.lock().unwrap().push(RecordedCreateCall::Plain {
+                topology: desc.topology,
+            });
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn create_graphics_pipeline_ex(
+            &self,
+            desc: &GraphicsPipelineDescEx<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.calls.lock().unwrap().push(RecordedCreateCall::Ex {
+                topology: desc.base.topology,
+                vertex_subgroup_size: desc.vertex_subgroup_size,
+                fragment_subgroup_size: desc.fragment_subgroup_size,
+            });
+            self.inner.create_graphics_pipeline(&desc.base)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(
+            &self,
+            list: CommandListId,
+            constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_root_constants(list, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            list: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+        fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+            self.inner.create_heap(desc)
+        }
+        fn destroy_heap(&self, heap: HeapId) {
+            self.inner.destroy_heap(heap);
+        }
+        fn create_placed_buffer(
+            &self,
+            heap: HeapId,
+            offset: u64,
+            desc: &BufferDesc,
+        ) -> GpuResult<BufferId> {
+            self.inner.create_placed_buffer(heap, offset, desc)
+        }
+        fn create_placed_texture(
+            &self,
+            heap: HeapId,
+            offset: u64,
+            desc: &TextureDesc,
+        ) -> GpuResult<TextureId> {
+            self.inner.create_placed_texture(heap, offset, desc)
+        }
+    }
+
+    #[test]
+    fn create_host_graphics_pipeline_dispatches_plain_vs_ex_by_subgroup_size() {
+        let host = RecordingPipelineHost::new();
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let words = [0x0723_0203u32];
+        let rts = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
+        let base = GraphicsPipelineDesc {
+            root_signature: rs_id,
+            vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&words), "main"),
+            fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&words), "main"),
+            vertices: &[],
+            topology: PrimitiveTopology::TriangleList,
+            render_targets: &rts,
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+        };
+
+        create_host_graphics_pipeline(&host, &base, None, None).expect("plain");
+        create_host_graphics_pipeline(&host, &base, Some(64), None).expect("vs only");
+        create_host_graphics_pipeline(&host, &base, None, Some(32)).expect("ps only");
+        create_host_graphics_pipeline(&host, &base, Some(64), Some(64)).expect("both");
+
+        assert_eq!(
+            host.take_calls(),
+            vec![
+                RecordedCreateCall::Plain {
+                    topology: PrimitiveTopology::TriangleList,
+                },
+                RecordedCreateCall::Ex {
+                    topology: PrimitiveTopology::TriangleList,
+                    vertex_subgroup_size: Some(64),
+                    fragment_subgroup_size: None,
+                },
+                RecordedCreateCall::Ex {
+                    topology: PrimitiveTopology::TriangleList,
+                    vertex_subgroup_size: None,
+                    fragment_subgroup_size: Some(32),
+                },
+                RecordedCreateCall::Ex {
+                    topology: PrimitiveTopology::TriangleList,
+                    vertex_subgroup_size: Some(64),
+                    fragment_subgroup_size: Some(64),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn template_get_or_create_preserves_subgroup_sizes_for_lazy_variants() {
+        let host = RecordingPipelineHost::new();
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let tmpl = GraphicsPipelineTemplate {
+            root_signature: rs_id,
+            vs_words: Arc::new(vec![0x0723_0203u32]),
+            ps_words: Arc::new(vec![0x0723_0203u32]),
+            vertices: Vec::new(),
+            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: Some(64),
+            fragment_subgroup_size: Some(32),
+            variants: Mutex::new(HashMap::new()),
+        };
+
+        let strip_id = tmpl
+            .get_or_create(&host, PrimitiveTopology::TriangleStrip)
+            .expect("strip variant");
+        let strip_id_cached = tmpl
+            .get_or_create(&host, PrimitiveTopology::TriangleStrip)
+            .expect("cached strip variant");
+        assert_eq!(strip_id, strip_id_cached);
+        assert_eq!(
+            host.take_calls(),
+            vec![RecordedCreateCall::Ex {
+                topology: PrimitiveTopology::TriangleStrip,
+                vertex_subgroup_size: Some(64),
+                fragment_subgroup_size: Some(32),
+            }]
+        );
+
+        let plain_tmpl = GraphicsPipelineTemplate {
+            root_signature: rs_id,
+            vs_words: Arc::new(vec![0x0723_0203u32]),
+            ps_words: Arc::new(vec![0x0723_0203u32]),
+            vertices: Vec::new(),
+            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: None,
+            fragment_subgroup_size: None,
+            variants: Mutex::new(HashMap::new()),
+        };
+        plain_tmpl
+            .get_or_create(&host, PrimitiveTopology::LineList)
+            .expect("plain line variant");
+        assert_eq!(
+            host.take_calls(),
+            vec![RecordedCreateCall::Plain {
+                topology: PrimitiveTopology::LineList,
+            }]
+        );
+    }
 }

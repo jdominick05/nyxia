@@ -3026,6 +3026,8 @@ mod tests {
                 raster: gantry_host_api::pipeline::RasterState::default(),
                 sample_count: 1,
                 base_topology: gantry_host_api::pipeline::PrimitiveTopology::TriangleList,
+                vertex_subgroup_size: None,
+                fragment_subgroup_size: None,
                 variants: std::sync::Mutex::new(std::collections::HashMap::new()),
             },
         );
