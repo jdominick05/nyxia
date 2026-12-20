@@ -3596,8 +3596,8 @@ fn depth_stencil_plane_srv_format(
 /// Resolves the storage companion format requested for a dual depth+UAV resource view.
 ///
 /// Maps depth/stencil plane alias formats to their bit-compatible color companion formats
-/// (`R32Float` for depth aliases on `D32FloatS8Uint`, `R8Uint` for stencil aliases on combined
-/// depth-stencil formats).
+/// (`R32Float` for depth aliases on `D32FloatS8Uint`, `R32Uint` for `R24_UNORM_X8_TYPELESS` on
+/// `D24UnormS8Uint`, and `R8Uint` for stencil aliases on combined depth-stencil formats).
 fn resolve_dual_uav_storage_format(
     dual: &DualDepthUavState,
     view_dxgi_fmt: DXGI_FORMAT,
@@ -3613,6 +3613,7 @@ fn resolve_dual_uav_storage_format(
             Format::D32FloatS8Uint,
             DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS | DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
         ) => Some(Format::R32Float),
+        (Format::D24UnormS8Uint, DXGI_FORMAT_R24_UNORM_X8_TYPELESS) => Some(Format::R32Uint),
         (
             Format::D32FloatS8Uint,
             DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X16_TYPELESS_G8_UINT,
@@ -19743,6 +19744,65 @@ mod tests {
             resolve_dual_uav_storage_format(&dual_d16s8_stencil, DXGI_FORMAT_R8_UINT),
             Ok(Format::R8Uint)
         );
+        assert_eq!(
+            resolve_dual_uav_storage_format(&dual_d24s8, DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
+            Ok(Format::R32Uint)
+        );
+        // Slot 19 & slot 71: R24_UNORM_X8_TYPELESS -> R32Uint on D24UnormS8Uint.
+        let va_d24s8_depth = 0x6300_0000u64;
+        let (res_d24s8_depth, rd_d24s8_depth) =
+            make_dual(va_d24s8_depth, DXGI_FORMAT_D24_UNORM_S8_UINT, 8, 8, 1, 1);
+        let dual_d24s8_depth = unsafe { ID3D12Resource::from_raw(res_d24s8_depth) }
+            .unwrap()
+            .state
+            .inner
+            .dual_depth_uav
+            .clone()
+            .unwrap();
+        let (_, d24_depth_uavs) = with_captured_depth_uav_views(|| {
+            let uav_d24_depth_alias = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                format: DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+                view_dimension: 4,
+                first_element_or_mip: 0,
+                num_elements_or_plane: 0,
+                structure_byte_stride: 0,
+            };
+            unsafe {
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_d24s8_depth,
+                    std::ptr::null_mut(),
+                    &uav_d24_depth_alias,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc * 21,
+                    },
+                );
+            }
+            let uav_d24_depth_alias_x =
+                make_uav_x(va_d24s8_depth, DXGI_FORMAT_R24_UNORM_X8_TYPELESS);
+            unsafe {
+                dev_xbox_create_unordered_access_view_x(
+                    dev_ptr,
+                    &rd_d24s8_depth as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &uav_d24_depth_alias_x as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X
+                        as *mut c_void,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc * 22,
+                    },
+                );
+            }
+        });
+        assert_eq!(d24_depth_uavs.len(), 2);
+        assert_eq!(d24_depth_uavs[0].status, "ok");
+        assert_eq!(d24_depth_uavs[0].resolved_fmt, "R32Uint");
+        assert_eq!(d24_depth_uavs[1].status, "ok");
+        assert_eq!(d24_depth_uavs[1].resolved_fmt, "R32Uint");
+        assert_eq!(
+            dual_d24s8_depth.storage_id().map(|(_, f)| f),
+            Some(Format::R32Uint)
+        );
+        assert!(dual_d24s8_depth.staging_buffer.lock().unwrap().is_none());
+        release_com(res_d24s8_depth);
         // Staging buffer stays unallocated until first dirty sync.
         assert!(dual_d32s8_depth.staging_buffer.lock().unwrap().is_none());
         assert!(dual_d16s8_stencil.staging_buffer.lock().unwrap().is_none());
