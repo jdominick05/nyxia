@@ -7,6 +7,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::chunk_cache::{ChunkCache, ChunkCacheStats, DEFAULT_CHUNK_CACHE_BYTES};
 use crate::crc32c::crc32c;
 use crate::error::{VfsError, VfsResult};
 use crate::path::{CaseIndex, ancestors, normalize_path, split_parent};
@@ -324,7 +325,8 @@ impl SzvdWriter {
     }
 }
 
-/// Read-only, lock-free thread-safe `.szvd` v1 container reader.
+/// Read-only, thread-safe `.szvd` v1 container reader with a bounded,
+/// single-flight decompressed chunk cache.
 pub struct SzvdReader {
     vfs_id: u64,
     pub(crate) file: File,
@@ -338,6 +340,7 @@ pub struct SzvdReader {
     children: BTreeMap<String, Vec<usize>>,
     chunk_by_hash: HashMap<([u8; 32], u32), usize>,
     parent: Option<Arc<SzvdReader>>,
+    chunk_cache: ChunkCache,
 }
 
 impl std::fmt::Debug for SzvdReader {
@@ -352,17 +355,52 @@ impl std::fmt::Debug for SzvdReader {
 }
 
 impl SzvdReader {
-    /// Open a standalone or base `.szvd` v1 container.
+    /// Open a standalone or base `.szvd` v1 container with the default chunk cache budget.
     pub fn open(path: impl AsRef<Path>) -> VfsResult<Self> {
-        Self::open_internal(path.as_ref(), None)
+        Self::open_internal(path.as_ref(), None, DEFAULT_CHUNK_CACHE_BYTES)
+    }
+
+    /// Open a standalone or base `.szvd` v1 container with an explicit chunk cache byte budget.
+    ///
+    /// Passing `0` disables caching and performs direct uncached decompression
+    /// on every read while preserving BLAKE3 integrity verification.
+    pub fn open_with_cache_bytes(
+        path: impl AsRef<Path>,
+        max_cache_bytes: usize,
+    ) -> VfsResult<Self> {
+        Self::open_internal(path.as_ref(), None, max_cache_bytes)
     }
 
     /// Open a delta `.szvd` v1 container backed by `base` for `ParentRef` chunks.
     pub fn open_delta(path: impl AsRef<Path>, base: Arc<SzvdReader>) -> VfsResult<Self> {
-        Self::open_internal(path.as_ref(), Some(base))
+        Self::open_internal(path.as_ref(), Some(base), DEFAULT_CHUNK_CACHE_BYTES)
     }
 
-    fn open_internal(path: &Path, parent: Option<Arc<SzvdReader>>) -> VfsResult<Self> {
+    /// Open a delta `.szvd` v1 container backed by `base` with an explicit chunk cache byte budget.
+    pub fn open_delta_with_cache_bytes(
+        path: impl AsRef<Path>,
+        base: Arc<SzvdReader>,
+        max_cache_bytes: usize,
+    ) -> VfsResult<Self> {
+        Self::open_internal(path.as_ref(), Some(base), max_cache_bytes)
+    }
+
+    /// Return a snapshot of this reader's decompressed chunk cache statistics.
+    #[must_use]
+    pub fn cache_stats(&self) -> ChunkCacheStats {
+        self.chunk_cache.stats()
+    }
+
+    /// Evict all currently cached decompressed chunks from memory.
+    pub fn clear_cache(&self) {
+        self.chunk_cache.clear();
+    }
+
+    fn open_internal(
+        path: &Path,
+        parent: Option<Arc<SzvdReader>>,
+        max_cache_bytes: usize,
+    ) -> VfsResult<Self> {
         let file = File::open(path)?;
         let file_len = file.metadata()?.len();
         let min_len = (HEADER_SIZE + FOOTER_SIZE) as u64;
@@ -502,6 +540,7 @@ impl SzvdReader {
             children,
             chunk_by_hash,
             parent,
+            chunk_cache: ChunkCache::new(max_cache_bytes),
         })
     }
 
@@ -689,12 +728,11 @@ impl SzvdReader {
         &self,
         blake3: &[u8; 32],
         raw_len: u32,
-    ) -> VfsResult<Option<Vec<u8>>> {
+    ) -> VfsResult<Option<Arc<[u8]>>> {
         let Some(&chunk_idx) = self.chunk_by_hash.get(&(*blake3, raw_len)) else {
             return Ok(None);
         };
-        let chunk = &self.chunk_table[chunk_idx];
-        let data = self.read_local_chunk(chunk)?;
+        let data = self.read_cached_chunk(chunk_idx)?;
         Ok(Some(data))
     }
 
@@ -706,7 +744,7 @@ impl SzvdReader {
         resolve_parent: F,
     ) -> VfsResult<usize>
     where
-        F: Fn(&[u8; 32], u32) -> VfsResult<Vec<u8>>,
+        F: Fn(&[u8; 32], u32) -> VfsResult<Arc<[u8]>>,
     {
         if handle.vfs_id != self.vfs_id {
             return Err(VfsError::InvalidHandle);
@@ -737,7 +775,7 @@ impl SzvdReader {
             let chunk = &self.chunk_table[chunk_idx as usize];
             let chunk_data = match chunk.kind {
                 ChunkKind::ParentRef => resolve_parent(&chunk.blake3, chunk.raw_len)?,
-                _ => self.read_local_chunk(chunk)?,
+                _ => self.read_cached_chunk(chunk_idx as usize)?,
             };
 
             let avail = chunk_data.len().saturating_sub(in_chunk);
@@ -751,6 +789,19 @@ impl SzvdReader {
         }
 
         Ok(written)
+    }
+
+    fn read_cached_chunk(&self, chunk_idx: usize) -> VfsResult<Arc<[u8]>> {
+        let chunk = &self.chunk_table[chunk_idx];
+        if chunk.kind == ChunkKind::ParentRef {
+            return Err(VfsError::InvalidFormat(
+                "ParentRef chunk cannot be read directly without base layer".into(),
+            ));
+        }
+        self.chunk_cache
+            .get_or_load(chunk_idx, chunk.kind == ChunkKind::Zstd, || {
+                self.read_local_chunk(chunk).map(Arc::<[u8]>::from)
+            })
     }
 
     fn read_local_chunk(&self, chunk: &ChunkEntry) -> VfsResult<Vec<u8>> {
