@@ -1108,10 +1108,25 @@ unsafe extern "win64" fn queue_execute_command_lists(
     let slice = unsafe { std::slice::from_raw_parts(command_lists, num_command_lists as usize) };
     let mut ids = Vec::new();
     let mut validated_lists: Vec<&ID3D12GraphicsCommandList> = Vec::with_capacity(slice.len());
+    let mut pending_replays: Vec<(
+        &ID3D12GraphicsCommandList,
+        Vec<gantry_host_api::CommandListId>,
+    )> = Vec::new();
     let mut any_resubmitted = false;
+    let destroy_pending_replays = |pending: Vec<(
+        &ID3D12GraphicsCommandList,
+        Vec<gantry_host_api::CommandListId>,
+    )>| {
+        for (cl, replay_ids) in pending {
+            for id in replay_ids {
+                cl.state.host.destroy_command_list(id);
+            }
+        }
+    };
     for (idx, &ptr) in slice.iter().enumerate() {
         // SAFETY: Valid `ID3D12GraphicsCommandList` pointer.
         let Some(cl) = (unsafe { ID3D12GraphicsCommandList::from_raw(ptr) }) else {
+            destroy_pending_replays(pending_replays);
             crate::trace::trace_queue_cmdlist_skipped(
                 "null_or_invalid_cmdlist",
                 idx as u32,
@@ -1120,15 +1135,46 @@ unsafe extern "win64" fn queue_execute_command_lists(
             return;
         };
         let Some((segs, resubmitted)) = cl.state.collect_closed_segments_with_resubmit() else {
+            destroy_pending_replays(pending_replays);
             crate::trace::trace_queue_cmdlist_skipped("not_closed", idx as u32, num_command_lists);
             return;
         };
         let dup_in_batch = validated_lists.iter().any(|prev| std::ptr::eq(*prev, cl));
-        any_resubmitted |= resubmitted || dup_in_batch;
+        let needs_replay = resubmitted || dup_in_batch;
+        any_resubmitted |= needs_replay;
         validated_lists.push(cl);
-        ids.extend(segs);
+        if needs_replay {
+            match cl.state.materialize_replay_segments() {
+                Ok(replay_ids) => {
+                    if !replay_ids.is_empty() {
+                        ids.extend(replay_ids.iter().copied());
+                        pending_replays.push((cl, replay_ids));
+                    }
+                }
+                Err(error) => {
+                    let segments_so_far = ids.len();
+                    destroy_pending_replays(pending_replays);
+                    report_queue_diag_failure(
+                        QueueDiagOperation::ExecuteCommandLists,
+                        QueueDiagStage::Replay,
+                        obj.state.desc,
+                        num_command_lists,
+                        segments_so_far,
+                        None,
+                        Some(true),
+                        &error,
+                    );
+                    return;
+                }
+            }
+        } else {
+            ids.extend(segs);
+        }
     }
     if !ids.is_empty() {
+        for (cl, replay_ids) in pending_replays {
+            cl.state.retain_replay_segments(replay_ids);
+        }
         for cl in validated_lists {
             cl.state.mark_submitted();
         }
@@ -1595,6 +1641,7 @@ enum QueueDiagStage {
     CreateCommandList,
     BeginCommandList,
     EndCommandList,
+    Replay,
     Submit,
 }
 
@@ -1605,6 +1652,7 @@ impl QueueDiagStage {
             QueueDiagStage::CreateCommandList => "create_command_list",
             QueueDiagStage::BeginCommandList => "begin_command_list",
             QueueDiagStage::EndCommandList => "end_command_list",
+            QueueDiagStage::Replay => "replay",
             QueueDiagStage::Submit => "submit",
         }
     }
@@ -2364,5 +2412,852 @@ mod tests {
             QUEUE_SUBMIT_TRACE_CAP
         ));
         assert_eq!(near_saturated.load(Ordering::Relaxed), u32::MAX);
+    }
+
+    struct StrictOneShotHost {
+        inner: gantry_host_api::mock::MockHost,
+        submitted: std::sync::Mutex<std::collections::HashSet<gantry_host_api::CommandListId>>,
+        submit_batches: std::sync::Mutex<Vec<Vec<gantry_host_api::CommandListId>>>,
+        live_lists: std::sync::Mutex<std::collections::HashSet<gantry_host_api::CommandListId>>,
+        ops: std::sync::Mutex<
+            std::collections::HashMap<gantry_host_api::CommandListId, Vec<&'static str>>,
+        >,
+        created_count: AtomicUsize,
+        wait_idle_calls: AtomicUsize,
+    }
+
+    impl StrictOneShotHost {
+        fn new() -> Self {
+            Self {
+                inner: gantry_host_api::mock::MockHost::new(),
+                submitted: std::sync::Mutex::new(std::collections::HashSet::new()),
+                submit_batches: std::sync::Mutex::new(Vec::new()),
+                live_lists: std::sync::Mutex::new(std::collections::HashSet::new()),
+                ops: std::sync::Mutex::new(std::collections::HashMap::new()),
+                created_count: AtomicUsize::new(0),
+                wait_idle_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn record(&self, list: gantry_host_api::CommandListId, op: &'static str) {
+            self.ops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(list)
+                .or_default()
+                .push(op);
+        }
+
+        fn ops_for(&self, list: gantry_host_api::CommandListId) -> Vec<&'static str> {
+            self.ops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&list)
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn batches(&self) -> Vec<Vec<gantry_host_api::CommandListId>> {
+            self.submit_batches
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+
+        fn live_count(&self) -> usize {
+            self.live_lists
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len()
+        }
+    }
+
+    impl gantry_host_api::HostGpu for StrictOneShotHost {
+        fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &gantry_host_api::device::Features {
+            self.inner.features()
+        }
+        fn create_buffer(
+            &self,
+            desc: &gantry_host_api::resource::BufferDesc,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: gantry_host_api::BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(
+            &self,
+            buffer: gantry_host_api::BufferId,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::resource::BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(
+            &self,
+            buffer: gantry_host_api::BufferId,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::resource::GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: gantry_host_api::BufferId,
+            offset: u64,
+            size: u64,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(
+            &self,
+            desc: &gantry_host_api::resource::TextureDesc,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: gantry_host_api::TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(
+            &self,
+            texture: gantry_host_api::TextureId,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::resource::TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(
+            &self,
+            desc: &gantry_host_api::resource::TextureViewDesc,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: gantry_host_api::TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(
+            &self,
+            desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: gantry_host_api::DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: gantry_host_api::DescriptorHeapId,
+            first: u32,
+            descriptors: &[gantry_host_api::descriptor::Descriptor],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn copy_descriptors(
+            &self,
+            copies: &[gantry_host_api::descriptor::DescriptorCopy],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: gantry_host_api::descriptor::DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, signature: gantry_host_api::RootSignatureId) {
+            self.inner.destroy_root_signature(signature);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: gantry_host_api::GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: gantry_host_api::ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(
+            &self,
+            kind: gantry_host_api::command::CommandListKind,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::CommandListId> {
+            let id = self.inner.create_command_list(kind)?;
+            self.created_count.fetch_add(1, Ordering::Relaxed);
+            self.live_lists
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id);
+            Ok(id)
+        }
+        fn destroy_command_list(&self, list: gantry_host_api::CommandListId) {
+            self.live_lists
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&list);
+            self.submitted
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&list);
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(
+            &self,
+            list: gantry_host_api::CommandListId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.ops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&list);
+            self.submitted
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&list);
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(
+            &self,
+            list: gantry_host_api::CommandListId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(
+            &self,
+            list: gantry_host_api::CommandListId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.ops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&list);
+            self.submitted
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&list);
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(
+            &self,
+            list: gantry_host_api::CommandListId,
+            barriers: &[gantry_host_api::command::Barrier],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.barriers(list, barriers)?;
+            self.record(list, "barriers");
+            Ok(())
+        }
+        fn copy_buffer(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::BufferCopy,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_buffer(list, copy)?;
+            self.record(list, "copy_buffer");
+            Ok(())
+        }
+        fn copy_texture(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::TextureCopy,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_texture(list, copy)?;
+            self.record(list, "copy_texture");
+            Ok(())
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::BufferTextureCopy,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)?;
+            self.record(list, "copy_buffer_to_texture");
+            Ok(())
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: gantry_host_api::CommandListId,
+            copy: &gantry_host_api::command::BufferTextureCopy,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)?;
+            self.record(list, "copy_texture_to_buffer");
+            Ok(())
+        }
+        fn clear_render_target(
+            &self,
+            list: gantry_host_api::CommandListId,
+            view: gantry_host_api::TextureViewId,
+            color: [f32; 4],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)?;
+            self.record(list, "clear_render_target");
+            Ok(())
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: gantry_host_api::CommandListId,
+            view: gantry_host_api::TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)?;
+            self.record(list, "clear_depth_stencil");
+            Ok(())
+        }
+        fn begin_render_pass(
+            &self,
+            list: gantry_host_api::CommandListId,
+            desc: &gantry_host_api::command::RenderPassDesc<'_>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)?;
+            self.record(list, "begin_render_pass");
+            Ok(())
+        }
+        fn end_render_pass(
+            &self,
+            list: gantry_host_api::CommandListId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.end_render_pass(list)?;
+            self.record(list, "end_render_pass");
+            Ok(())
+        }
+        fn set_viewports(
+            &self,
+            list: gantry_host_api::CommandListId,
+            viewports: &[gantry_host_api::command::Viewport],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_viewports(list, viewports)?;
+            self.record(list, "set_viewports");
+            Ok(())
+        }
+        fn set_scissors(
+            &self,
+            list: gantry_host_api::CommandListId,
+            scissors: &[gantry_host_api::command::ScissorRect],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_scissors(list, scissors)?;
+            self.record(list, "set_scissors");
+            Ok(())
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: gantry_host_api::CommandListId,
+            pipeline: gantry_host_api::GraphicsPipelineId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)?;
+            self.record(list, "bind_graphics_pipeline");
+            Ok(())
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: gantry_host_api::CommandListId,
+            pipeline: gantry_host_api::ComputePipelineId,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)?;
+            self.record(list, "bind_compute_pipeline");
+            Ok(())
+        }
+        fn set_root_constants(
+            &self,
+            list: gantry_host_api::CommandListId,
+            constants: gantry_host_api::command::RootConstants<'_>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_root_constants(list, constants)?;
+            self.record(list, "set_root_constants");
+            Ok(())
+        }
+        fn set_root_descriptor(
+            &self,
+            list: gantry_host_api::CommandListId,
+            descriptor: gantry_host_api::command::RootDescriptor,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)?;
+            self.record(list, "set_root_descriptor");
+            Ok(())
+        }
+        fn set_descriptor_table(
+            &self,
+            list: gantry_host_api::CommandListId,
+            table: gantry_host_api::command::DescriptorTable<'_>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)?;
+            self.record(list, "set_descriptor_table");
+            Ok(())
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: gantry_host_api::CommandListId,
+            first_slot: u32,
+            views: &[gantry_host_api::command::VertexBufferView],
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)?;
+            self.record(list, "set_vertex_buffers");
+            Ok(())
+        }
+        fn set_index_buffer(
+            &self,
+            list: gantry_host_api::CommandListId,
+            view: gantry_host_api::command::IndexBufferView,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.set_index_buffer(list, view)?;
+            self.record(list, "set_index_buffer");
+            Ok(())
+        }
+        fn draw(
+            &self,
+            list: gantry_host_api::CommandListId,
+            args: gantry_host_api::command::DrawArgs,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.draw(list, args)?;
+            self.record(list, "draw");
+            Ok(())
+        }
+        fn draw_indexed(
+            &self,
+            list: gantry_host_api::CommandListId,
+            args: gantry_host_api::command::DrawIndexedArgs,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.draw_indexed(list, args)?;
+            self.record(list, "draw_indexed");
+            Ok(())
+        }
+        fn dispatch(
+            &self,
+            list: gantry_host_api::CommandListId,
+            args: gantry_host_api::command::DispatchArgs,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.dispatch(list, args)?;
+            self.record(list, "dispatch");
+            Ok(())
+        }
+        fn create_fence(
+            &self,
+            initial_value: u64,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: gantry_host_api::FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: gantry_host_api::FenceId) -> gantry_host_api::GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn submit(
+            &self,
+            desc: &gantry_host_api::command::SubmitDesc<'_>,
+        ) -> gantry_host_api::GpuResult<()> {
+            // Enforce VkHost's one-time-submit rule: submitting any already-submitted handle
+            // fails the entire submission with `InvalidArgument("command list is not closed")`.
+            let mut submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+            let mut seen_in_batch = std::collections::HashSet::new();
+            for &id in desc.command_lists {
+                if submitted.contains(&id) || !seen_in_batch.insert(id) {
+                    return Err(GpuError::InvalidArgument("command list is not closed"));
+                }
+            }
+            self.inner.submit(desc)?;
+            submitted.extend(desc.command_lists.iter().copied());
+            self.submit_batches
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(desc.command_lists.to_vec());
+            Ok(())
+        }
+        fn wait_fence(
+            &self,
+            fence: gantry_host_api::FenceId,
+            value: u64,
+            timeout_ns: Option<u64>,
+        ) -> gantry_host_api::GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn wait_idle(&self) -> gantry_host_api::GpuResult<()> {
+            self.wait_idle_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(
+            &self,
+            desc: &gantry_host_api::swapchain::SwapchainDesc,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            image: gantry_host_api::swapchain::AcquiredImage,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+    }
+
+    struct SampleGraphicsResources {
+        _rt_res: crate::com::ComPtr<crate::resource::ID3D12Resource>,
+        _rtv_heap: crate::com::ComPtr<crate::heap::ID3D12DescriptorHeap>,
+        _pso: crate::com::ComPtr<crate::pipeline::ID3D12PipelineState>,
+    }
+
+    fn record_sample_graphics_commands(
+        host: &std::sync::Arc<StrictOneShotHost>,
+        descriptors: &std::sync::Arc<crate::heap::DescriptorRegistry>,
+        upload_tracker: &crate::resource::UploadTracker,
+        cl: &crate::com::ComPtr<crate::cmdlist::ID3D12GraphicsCommandList>,
+    ) -> SampleGraphicsResources {
+        use gantry_host_api::HostGpu as _;
+        let host_dyn: std::sync::Arc<dyn gantry_host_api::HostGpu> = host.clone();
+        let format = gantry_host_api::resource::Format::R8G8B8A8Unorm;
+        let rt_tex = host
+            .create_texture(&gantry_host_api::resource::TextureDesc::texture_2d(
+                16,
+                16,
+                format,
+                gantry_host_api::resource::TextureUsage {
+                    render_target: true,
+                    ..gantry_host_api::resource::TextureUsage::NONE
+                },
+            ))
+            .expect("rt tex");
+        let rt_res = crate::resource::new_resource(
+            std::sync::Arc::clone(&host_dyn),
+            crate::resource::ResourceHandle::Texture { id: rt_tex, format },
+            crate::types::D3D12_RESOURCE_DESC {
+                dimension: crate::types::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                alignment: 0,
+                width: 16,
+                height: 16,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: crate::types::DXGI_FORMAT_R8G8B8A8_UNORM,
+                sample_desc: crate::types::DXGI_SAMPLE_DESC {
+                    count: 1,
+                    quality: 0,
+                },
+                layout: crate::types::D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                flags: crate::types::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            },
+            crate::types::D3D12_HEAP_PROPERTIES {
+                ty: crate::types::D3D12_HEAP_TYPE_DEFAULT,
+                cpu_page_property: 0,
+                memory_pool_preference: 0,
+                creation_node_mask: 1,
+                visible_node_mask: 1,
+            },
+            crate::types::D3D12_HEAP_FLAG_NONE,
+            gantry_host_api::resource::MemoryClass::Device,
+            0,
+            upload_tracker,
+        );
+        let rt_view = host
+            .create_texture_view(&gantry_host_api::resource::TextureViewDesc::level_zero(
+                rt_tex, format,
+            ))
+            .expect("rt view");
+        let (rtv_storage, _) = crate::heap::try_alloc_descriptor_heap_storage(1).expect("storage");
+        let rtv_heap = crate::heap::new_descriptor_heap(
+            std::sync::Arc::clone(&host_dyn),
+            std::sync::Arc::clone(descriptors),
+            crate::types::D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: crate::types::D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                num_descriptors: 1,
+                flags: 0,
+                node_mask: 0,
+            },
+            None,
+            crate::heap::HeapCpuBacking::Owned(rtv_storage),
+            vec![crate::heap::CpuDescriptorSlot::Rtv {
+                view: rt_view,
+                texture: rt_tex,
+                format,
+                width: 16,
+                height: 16,
+                mip: 0,
+            }],
+        )
+        .expect("rtv heap");
+        let rtv_cpu = crate::types::D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: rtv_heap.state.entry.cpu_base(),
+        };
+        let rs_id = host
+            .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let pso = crate::pipeline::new_graphics_pipeline(
+            host_dyn,
+            crate::pipeline::GraphicsPipelineTemplate {
+                root_signature: rs_id,
+                vs_words: std::sync::Arc::new(vec![0u32; 1]),
+                ps_words: std::sync::Arc::new(vec![0u32; 1]),
+                vertices: Vec::new(),
+                render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(format)],
+                depth_format: None,
+                depth: gantry_host_api::pipeline::DepthState::default(),
+                raster: gantry_host_api::pipeline::RasterState::default(),
+                sample_count: 1,
+                base_topology: gantry_host_api::pipeline::PrimitiveTopology::TriangleList,
+                variants: std::sync::Mutex::new(std::collections::HashMap::new()),
+            },
+        );
+        let barrier = crate::types::D3D12_RESOURCE_BARRIER {
+            ty: crate::types::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            flags: 0,
+            u: crate::types::D3D12_RESOURCE_BARRIER_UNION {
+                transition: crate::types::D3D12_RESOURCE_TRANSITION_BARRIER {
+                    resource: rt_res.as_void_ptr(),
+                    subresource: crate::types::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before: crate::types::D3D12_RESOURCE_STATE_COMMON,
+                    state_after: crate::types::D3D12_RESOURCE_STATE_RENDER_TARGET,
+                },
+            },
+        };
+        let clear = [0.1f32, 0.2, 0.3, 1.0];
+        let vtbl = unsafe { &*cl.vtbl };
+        unsafe {
+            (vtbl.resource_barrier)(cl.as_void_ptr(), 1, &barrier);
+            (vtbl.clear_render_target_view)(cl.as_void_ptr(), rtv_cpu, &clear, 0, std::ptr::null());
+            (vtbl.set_pipeline_state)(cl.as_void_ptr(), pso.as_void_ptr());
+            (vtbl.om_set_render_targets)(cl.as_void_ptr(), 1, &rtv_cpu, 0, std::ptr::null());
+            (vtbl.draw_instanced)(cl.as_void_ptr(), 3, 1, 0, 0);
+            assert_eq!((vtbl.close)(cl.as_void_ptr()), crate::com::S_OK);
+        }
+        SampleGraphicsResources {
+            _rt_res: rt_res,
+            _rtv_heap: rtv_heap,
+            _pso: pso,
+        }
+    }
+
+    #[test]
+    fn resubmit_empty_closed_command_list_succeeds_without_double_submit() {
+        let host = std::sync::Arc::new(StrictOneShotHost::new());
+        let host_dyn: std::sync::Arc<dyn gantry_host_api::HostGpu> = host.clone();
+        let queue = super::new_command_queue(
+            std::sync::Arc::clone(&host_dyn),
+            std::sync::Arc::new(crate::resource::UploadTracker::default()),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+        );
+        let cl = crate::cmdlist::new_command_list(
+            host_dyn,
+            std::sync::Arc::new(crate::heap::DescriptorRegistry::new()),
+            std::sync::Arc::new(crate::cmdlist::BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("create cl");
+        let cl_vtbl = unsafe { &*cl.vtbl };
+        assert_eq!(
+            unsafe { (cl_vtbl.close)(cl.as_void_ptr()) },
+            crate::com::S_OK
+        );
+        assert_eq!(host.created_count.load(Ordering::Relaxed), 1);
+
+        let orig = cl.state.collect_closed_segments().expect("closed")[0];
+        let lists = [cl.as_void_ptr()];
+        unsafe {
+            super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr());
+            // Resubmit empty closed command list: materializes a fresh empty one-shot handle
+            // so submission/failure semantics are preserved without double-submitting `orig`.
+            super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr());
+        }
+        let batches = host.batches();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0], vec![orig]);
+        assert_eq!(batches[1].len(), 1);
+        assert_ne!(batches[1][0], orig);
+        assert!(host.ops_for(batches[1][0]).is_empty());
+        assert_eq!(host.created_count.load(Ordering::Relaxed), 2);
+        drop(cl);
+        assert_eq!(host.live_count(), 0);
+    }
+
+    #[test]
+    fn resubmit_non_empty_command_list_replays_and_reset_restores_direct_path() {
+        let host = std::sync::Arc::new(StrictOneShotHost::new());
+        let host_dyn: std::sync::Arc<dyn gantry_host_api::HostGpu> = host.clone();
+        let descriptors = std::sync::Arc::new(crate::heap::DescriptorRegistry::new());
+        let upload_tracker = std::sync::Arc::new(crate::resource::UploadTracker::default());
+        let queue = super::new_command_queue(
+            std::sync::Arc::clone(&host_dyn),
+            std::sync::Arc::clone(&upload_tracker),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+        );
+        let cl = crate::cmdlist::new_command_list(
+            host_dyn,
+            std::sync::Arc::clone(&descriptors),
+            std::sync::Arc::new(crate::cmdlist::BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("create cl");
+        let _res = record_sample_graphics_commands(&host, &descriptors, &upload_tracker, &cl);
+        let orig = cl.state.collect_closed_segments().expect("closed")[0];
+        let orig_ops = host.ops_for(orig);
+        assert!(orig_ops.contains(&"barriers"));
+        assert!(orig_ops.contains(&"clear_render_target"));
+        assert!(orig_ops.contains(&"bind_graphics_pipeline"));
+        assert!(orig_ops.contains(&"draw"));
+
+        let lists = [cl.as_void_ptr()];
+        // First submit uses `orig` directly (zero extra command list creation).
+        unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+        assert_eq!(host.created_count.load(Ordering::Relaxed), 1);
+        assert_eq!(host.batches().len(), 1);
+        assert_eq!(host.batches()[0], vec![orig]);
+
+        // Resubmit creates a fresh one-shot replay list with identical ops.
+        unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+        assert_eq!(host.created_count.load(Ordering::Relaxed), 2);
+        assert_eq!(host.batches().len(), 2);
+        let replay1 = host.batches()[1][0];
+        assert_ne!(replay1, orig);
+        assert_eq!(host.ops_for(replay1), orig_ops);
+        assert_eq!(host.live_count(), 2);
+
+        // Reset waits idle, destroys `replay1`, clears `replay_ops`, and restores direct path.
+        let wait_before = host.wait_idle_calls.load(Ordering::Relaxed);
+        let cl_vtbl = unsafe { &*cl.vtbl };
+        assert_eq!(
+            unsafe {
+                (cl_vtbl.reset)(cl.as_void_ptr(), std::ptr::null_mut(), std::ptr::null_mut())
+            },
+            crate::com::S_OK
+        );
+        assert!(host.wait_idle_calls.load(Ordering::Relaxed) > wait_before);
+        assert_eq!(host.live_count(), 1);
+        assert_eq!(
+            unsafe { (cl_vtbl.close)(cl.as_void_ptr()) },
+            crate::com::S_OK
+        );
+        unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+        assert_eq!(host.created_count.load(Ordering::Relaxed), 2);
+        assert_eq!(host.batches().len(), 3);
+        assert_eq!(host.batches()[2], vec![orig]);
+
+        drop(cl);
+        assert_eq!(host.live_count(), 0);
+    }
+
+    #[test]
+    fn duplicate_command_list_in_single_batch_submits_orig_and_replay_and_cleans_on_drop() {
+        let host = std::sync::Arc::new(StrictOneShotHost::new());
+        let host_dyn: std::sync::Arc<dyn gantry_host_api::HostGpu> = host.clone();
+        let descriptors = std::sync::Arc::new(crate::heap::DescriptorRegistry::new());
+        let upload_tracker = std::sync::Arc::new(crate::resource::UploadTracker::default());
+        let queue = super::new_command_queue(
+            std::sync::Arc::clone(&host_dyn),
+            std::sync::Arc::clone(&upload_tracker),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+        );
+        let cl = crate::cmdlist::new_command_list(
+            host_dyn,
+            std::sync::Arc::clone(&descriptors),
+            std::sync::Arc::new(crate::cmdlist::BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("create cl");
+        let _res = record_sample_graphics_commands(&host, &descriptors, &upload_tracker, &cl);
+        let orig = cl.state.collect_closed_segments().expect("closed")[0];
+        let orig_ops = host.ops_for(orig);
+
+        // Passing [cl, cl] in one ExecuteCommandLists batch submits [orig, replay].
+        let lists = [cl.as_void_ptr(), cl.as_void_ptr()];
+        unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 2, lists.as_ptr()) };
+        assert_eq!(host.batches().len(), 1);
+        assert_eq!(host.batches()[0].len(), 2);
+        assert_eq!(host.batches()[0][0], orig);
+        let replay = host.batches()[0][1];
+        assert_ne!(replay, orig);
+        assert_eq!(host.ops_for(replay), orig_ops);
+        assert_eq!(host.live_count(), 2);
+
+        // Drop without Reset waits idle and destroys both `orig` and `replay`.
+        let wait_before = host.wait_idle_calls.load(Ordering::Relaxed);
+        drop(cl);
+        assert!(host.wait_idle_calls.load(Ordering::Relaxed) > wait_before);
+        assert_eq!(host.live_count(), 0);
+    }
+
+    #[test]
+    fn aborted_batch_validation_destroys_pending_replay_handles() {
+        let host = std::sync::Arc::new(StrictOneShotHost::new());
+        let host_dyn: std::sync::Arc<dyn gantry_host_api::HostGpu> = host.clone();
+        let descriptors = std::sync::Arc::new(crate::heap::DescriptorRegistry::new());
+        let upload_tracker = std::sync::Arc::new(crate::resource::UploadTracker::default());
+        let queue = super::new_command_queue(
+            std::sync::Arc::clone(&host_dyn),
+            std::sync::Arc::clone(&upload_tracker),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+        );
+        let cl = crate::cmdlist::new_command_list(
+            std::sync::Arc::clone(&host_dyn),
+            std::sync::Arc::clone(&descriptors),
+            std::sync::Arc::new(crate::cmdlist::BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("create cl");
+        let unclosed = crate::cmdlist::new_command_list(
+            host_dyn,
+            std::sync::Arc::clone(&descriptors),
+            std::sync::Arc::new(crate::cmdlist::BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("create unclosed");
+        let _res = record_sample_graphics_commands(&host, &descriptors, &upload_tracker, &cl);
+        assert_eq!(host.live_count(), 2);
+
+        // [cl, cl, unclosed] materializes a replay for the second `cl`, then rejects on `unclosed`.
+        let lists = [cl.as_void_ptr(), cl.as_void_ptr(), unclosed.as_void_ptr()];
+        unsafe { super::queue_execute_command_lists(queue.as_void_ptr(), 3, lists.as_ptr()) };
+        assert!(host.batches().is_empty());
+        assert_eq!(
+            host.live_count(),
+            2,
+            "uncommitted replay handle must be destroyed"
+        );
+        assert!(
+            !cl.state
+                .collect_closed_segments_with_resubmit()
+                .expect("still closed")
+                .1,
+            "aborted batch must not mark command list submitted"
+        );
+
+        drop(cl);
+        drop(unclosed);
+        assert_eq!(host.live_count(), 0);
     }
 }

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferFill, BufferRange, BufferTextureCopy, ClearColor, ColorAttachment,
     CommandListKind, DepthAttachment, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs,
-    Extent3, IndexBufferView, LoadOp, Offset3, RenderPassDesc, RootConstants, RootDescriptor,
+    Extent3, IndexBufferView, LoadOp, Offset3, Rect, RenderPassDesc, RootConstants, RootDescriptor,
     ScissorRect, StoreOp, TextureCopy, TextureResolve, TextureSubresource, VertexBufferView,
     Viewport,
 };
@@ -20,8 +20,8 @@ use gantry_host_api::resource::{
     copy_compatible,
 };
 use gantry_host_api::{
-    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, GpuResult, GraphicsPipelineId,
-    HostGpu, TextureViewId,
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, GpuError, GpuResult,
+    GraphicsPipelineId, HostGpu, TextureId, TextureViewId,
 };
 
 use crate::com::{
@@ -609,10 +609,163 @@ pub struct ID3D12XboxGraphicsCommandListVtbl {
     pub xbox_discovery: [XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_TAIL_SLOT_COUNT],
 }
 
+/// Owned replay record for one `HostGpu` command-list recording call.
+///
+/// Replayed onto a fresh one-shot [`CommandListId`] only when a closed D3D12 command list is
+/// resubmitted (or appears more than once in the same `ExecuteCommandLists` batch), keeping the
+/// first submit zero-overhead.
+#[derive(Clone, Debug)]
+enum ReplayOp {
+    Barriers(Vec<Barrier>),
+    CopyBuffer(BufferCopy),
+    CopyTexture(TextureCopy),
+    CopyBufferToTexture(BufferTextureCopy),
+    CopyTextureToBuffer(BufferTextureCopy),
+    FillBuffer(BufferFill),
+    ClearColorTexture {
+        texture: TextureId,
+        subresource: SubresourceRange,
+        color: ClearColor,
+    },
+    ClearRenderTarget {
+        view: TextureViewId,
+        color: [f32; 4],
+    },
+    ClearDepthStencil {
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    },
+    ClearDepthStencilPlanes {
+        view: TextureViewId,
+        depth: Option<f32>,
+        stencil: Option<u8>,
+    },
+    ResolveTexture(TextureResolve),
+    BeginRenderPass {
+        colors: Vec<ColorAttachment>,
+        depth: Option<DepthAttachment>,
+        area: Option<Rect>,
+    },
+    EndRenderPass,
+    SetDescriptorHeaps(Vec<DescriptorHeapId>),
+    BindGraphicsPipeline(GraphicsPipelineId),
+    BindComputePipeline(ComputePipelineId),
+    SetRootConstants {
+        parameter: u32,
+        data: Vec<u32>,
+    },
+    SetRootDescriptor(RootDescriptor),
+    SetDescriptorTable {
+        parameter: u32,
+        ranges: Vec<DescriptorRange>,
+    },
+    SetViewports(Vec<Viewport>),
+    SetScissors(Vec<ScissorRect>),
+    SetBlendFactor([f32; 4]),
+    SetStencilReference(u32),
+    SetVertexBuffers {
+        first_slot: u32,
+        views: Vec<VertexBufferView>,
+    },
+    SetIndexBuffer(IndexBufferView),
+    Draw(DrawArgs),
+    DrawIndexed(DrawIndexedArgs),
+    Dispatch(DispatchArgs),
+}
+
+impl ReplayOp {
+    fn replay(&self, host: &dyn HostGpu, cmd: CommandListId) -> GpuResult<()> {
+        match self {
+            ReplayOp::Barriers(barriers) => host.barriers(cmd, barriers),
+            ReplayOp::CopyBuffer(copy) => host.copy_buffer(cmd, copy),
+            ReplayOp::CopyTexture(copy) => host.copy_texture(cmd, copy),
+            ReplayOp::CopyBufferToTexture(copy) => host.copy_buffer_to_texture(cmd, copy),
+            ReplayOp::CopyTextureToBuffer(copy) => host.copy_texture_to_buffer(cmd, copy),
+            ReplayOp::FillBuffer(fill) => host.fill_buffer(cmd, fill),
+            ReplayOp::ClearColorTexture {
+                texture,
+                subresource,
+                color,
+            } => host.clear_color_texture(cmd, *texture, *subresource, *color),
+            ReplayOp::ClearRenderTarget { view, color } => {
+                host.clear_render_target(cmd, *view, *color)
+            }
+            ReplayOp::ClearDepthStencil {
+                view,
+                depth,
+                stencil,
+            } => host.clear_depth_stencil(cmd, *view, *depth, *stencil),
+            ReplayOp::ClearDepthStencilPlanes {
+                view,
+                depth,
+                stencil,
+            } => host.clear_depth_stencil_planes(cmd, *view, *depth, *stencil),
+            ReplayOp::ResolveTexture(resolve) => host.resolve_texture(cmd, resolve),
+            ReplayOp::BeginRenderPass {
+                colors,
+                depth,
+                area,
+            } => {
+                let mut desc = RenderPassDesc::color(colors);
+                if let Some(d) = *depth {
+                    desc = desc.with_depth(d);
+                }
+                if let Some(r) = *area {
+                    desc = desc.in_area(r);
+                }
+                host.begin_render_pass(cmd, &desc)
+            }
+            ReplayOp::EndRenderPass => host.end_render_pass(cmd),
+            ReplayOp::SetDescriptorHeaps(heaps) => host.set_descriptor_heaps(cmd, heaps),
+            ReplayOp::BindGraphicsPipeline(pipe) => host.bind_graphics_pipeline(cmd, *pipe),
+            ReplayOp::BindComputePipeline(pipe) => host.bind_compute_pipeline(cmd, *pipe),
+            ReplayOp::SetRootConstants { parameter, data } => {
+                host.set_root_constants(cmd, RootConstants::new(*parameter, data))
+            }
+            ReplayOp::SetRootDescriptor(desc) => host.set_root_descriptor(cmd, *desc),
+            ReplayOp::SetDescriptorTable { parameter, ranges } => {
+                host.set_descriptor_table(cmd, DescriptorTable::new(*parameter, ranges))
+            }
+            ReplayOp::SetViewports(viewports) => host.set_viewports(cmd, viewports),
+            ReplayOp::SetScissors(scissors) => host.set_scissors(cmd, scissors),
+            ReplayOp::SetBlendFactor(factor) => host.set_blend_factor(cmd, *factor),
+            ReplayOp::SetStencilReference(reference) => host.set_stencil_reference(cmd, *reference),
+            ReplayOp::SetVertexBuffers { first_slot, views } => {
+                host.set_vertex_buffers(cmd, *first_slot, views)
+            }
+            ReplayOp::SetIndexBuffer(view) => host.set_index_buffer(cmd, *view),
+            ReplayOp::Draw(args) => host.draw(cmd, *args),
+            ReplayOp::DrawIndexed(args) => host.draw_indexed(cmd, *args),
+            ReplayOp::Dispatch(args) => host.dispatch(cmd, *args),
+        }
+    }
+}
+
+/// Process-wide cap on `NYXIA_TRACE_D3D12`-gated `cmdlist_resubmit` trace lines.
+const CMDLIST_RESUBMIT_TRACE_CAP: usize = 64;
+
+/// Process-wide counter for `cmdlist_resubmit` trace lines; touched only when trace is enabled.
+static CMDLIST_RESUBMIT_TRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn trace_cmdlist_resubmit(ops: usize, empty: bool, status: &str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if CMDLIST_RESUBMIT_TRACE_COUNT.load(Ordering::Relaxed) >= CMDLIST_RESUBMIT_TRACE_CAP {
+        return;
+    }
+    if CMDLIST_RESUBMIT_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= CMDLIST_RESUBMIT_TRACE_CAP {
+        return;
+    }
+    eprintln!("[nyxia-d3d12] cmdlist_resubmit ops={ops} empty={empty} status={status}");
+}
+
 struct Segment {
     id: CommandListId,
     kind: CommandListKind,
     ended: bool,
+    replay_ops: Vec<ReplayOp>,
 }
 
 #[derive(Default)]
@@ -640,51 +793,65 @@ impl PhaseRootState {
         host: &dyn HostGpu,
         cmd: CommandListId,
         phase_name: &'static str,
+        replay_ops: &mut Vec<ReplayOp>,
     ) -> GpuResult<()> {
         let mut first_err: Option<gantry_host_api::GpuError> = None;
         for (&param, words) in &self.constants {
-            if let Err(e) = host.set_root_constants(cmd, RootConstants::new(param, words)) {
-                crate::trace::trace_cmdlist_root_flush_err(
-                    phase_name,
-                    "constants",
-                    param,
-                    crate::trace::classify_host_pipeline_error(&e),
-                );
-                if first_err.is_none() {
-                    first_err = Some(e);
+            match host.set_root_constants(cmd, RootConstants::new(param, words)) {
+                Ok(()) => replay_ops.push(ReplayOp::SetRootConstants {
+                    parameter: param,
+                    data: words.clone(),
+                }),
+                Err(e) => {
+                    crate::trace::trace_cmdlist_root_flush_err(
+                        phase_name,
+                        "constants",
+                        param,
+                        crate::trace::classify_host_pipeline_error(&e),
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
             }
         }
         for (&param, &(address, size)) in &self.descriptors {
-            if let Err(e) = host.set_root_descriptor(
-                cmd,
-                RootDescriptor {
-                    parameter: param,
-                    address,
-                    size,
-                },
-            ) {
-                crate::trace::trace_cmdlist_root_flush_err(
-                    phase_name,
-                    "descriptor",
-                    param,
-                    crate::trace::classify_host_pipeline_error(&e),
-                );
-                if first_err.is_none() {
-                    first_err = Some(e);
+            let desc = RootDescriptor {
+                parameter: param,
+                address,
+                size,
+            };
+            match host.set_root_descriptor(cmd, desc) {
+                Ok(()) => replay_ops.push(ReplayOp::SetRootDescriptor(desc)),
+                Err(e) => {
+                    crate::trace::trace_cmdlist_root_flush_err(
+                        phase_name,
+                        "descriptor",
+                        param,
+                        crate::trace::classify_host_pipeline_error(&e),
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
             }
         }
         for (&param, ranges) in &self.tables {
-            if let Err(e) = host.set_descriptor_table(cmd, DescriptorTable::new(param, ranges)) {
-                crate::trace::trace_cmdlist_root_flush_err(
-                    phase_name,
-                    "table",
-                    param,
-                    crate::trace::classify_host_pipeline_error(&e),
-                );
-                if first_err.is_none() {
-                    first_err = Some(e);
+            match host.set_descriptor_table(cmd, DescriptorTable::new(param, ranges)) {
+                Ok(()) => replay_ops.push(ReplayOp::SetDescriptorTable {
+                    parameter: param,
+                    ranges: ranges.clone(),
+                }),
+                Err(e) => {
+                    crate::trace::trace_cmdlist_root_flush_err(
+                        phase_name,
+                        "table",
+                        param,
+                        crate::trace::classify_host_pipeline_error(&e),
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
             }
         }
@@ -701,6 +868,11 @@ impl PhaseRootState {
 struct Recording {
     list_type: D3D12_COMMAND_LIST_TYPE,
     segments: Vec<Segment>,
+    /// Fresh one-shot command lists materialized when this command list is resubmitted.
+    ///
+    /// Retained until `Reset` or `Drop` so submitted replay handles stay alive while in flight
+    /// and are destroyed only after `wait_idle()`.
+    retired_replay_segments: Vec<CommandListId>,
     /// Temporary upload staging buffers referenced by recorded commands (e.g. `ClearUAV`).
     ///
     /// Kept alive until `Reset` or `Drop` so `VkHost` never invalidates the command buffer
@@ -747,6 +919,20 @@ impl Recording {
         }
     }
 
+    fn push_replay_op(&mut self, op: ReplayOp) {
+        if let Some(seg) = self.segments.last_mut() {
+            seg.replay_ops.push(op);
+        }
+    }
+
+    fn record_op(&mut self, res: GpuResult<()>, op: ReplayOp) {
+        if res.is_ok() {
+            self.push_replay_op(op);
+        } else {
+            self.record_err(res);
+        }
+    }
+
     fn flush_graphics_root(
         &mut self,
         host: &dyn HostGpu,
@@ -755,7 +941,12 @@ impl Recording {
         if !self.graphics_root.dirty {
             return Ok(());
         }
-        match self.graphics_root.replay(host, cmd, "graphics") {
+        let mut ops = Vec::new();
+        let res = self.graphics_root.replay(host, cmd, "graphics", &mut ops);
+        if let Some(seg) = self.segments.last_mut() {
+            seg.replay_ops.extend(ops);
+        }
+        match res {
             Ok(()) => Ok(()),
             Err(e) => {
                 let reason = crate::trace::classify_host_pipeline_error(&e);
@@ -773,7 +964,12 @@ impl Recording {
         if !self.compute_root.dirty {
             return Ok(());
         }
-        match self.compute_root.replay(host, cmd, "compute") {
+        let mut ops = Vec::new();
+        let res = self.compute_root.replay(host, cmd, "compute", &mut ops);
+        if let Some(seg) = self.segments.last_mut() {
+            seg.replay_ops.extend(ops);
+        }
+        match res {
             Ok(()) => Ok(()),
             Err(e) => {
                 let reason = crate::trace::classify_host_pipeline_error(&e);
@@ -792,7 +988,7 @@ impl Recording {
             Ok(pipe_id) => {
                 if self.bound_graphics_variant != Some(pipe_id) {
                     let r = host.bind_graphics_pipeline(cmd, pipe_id);
-                    self.record_err(r);
+                    self.record_op(r, ReplayOp::BindGraphicsPipeline(pipe_id));
                     self.bound_graphics_variant = Some(pipe_id);
                     self.graphics_root.dirty = true;
                 }
@@ -818,7 +1014,7 @@ impl Recording {
         if self.in_pass {
             if let Some(seg) = self.segments.last() {
                 let r = host.end_render_pass(seg.id);
-                self.record_err(r);
+                self.record_op(r, ReplayOp::EndRenderPass);
             }
             self.in_pass = false;
         }
@@ -841,17 +1037,23 @@ impl Recording {
                     id,
                     kind: wanted,
                     ended: false,
+                    replay_ops: Vec::new(),
                 });
                 // Replay retained state onto the newly created segment.
                 if !self.descriptor_heaps.is_empty() && host.features().descriptor_heap_roots {
                     let r = host.set_descriptor_heaps(id, &self.descriptor_heaps);
-                    self.record_err(r);
+                    if r.is_ok() {
+                        let heaps = self.descriptor_heaps.clone();
+                        self.push_replay_op(ReplayOp::SetDescriptorHeaps(heaps));
+                    } else {
+                        self.record_err(r);
+                    }
                 }
                 match wanted {
                     CommandListKind::Compute => {
                         if let Some(pso) = self.compute_pso {
                             let r = host.bind_compute_pipeline(id, pso);
-                            self.record_err(r);
+                            self.record_op(r, ReplayOp::BindComputePipeline(pso));
                         }
                         self.compute_root.dirty = true;
                     }
@@ -861,25 +1063,45 @@ impl Recording {
                         self.graphics_root.dirty = true;
                         if !self.viewports.is_empty() {
                             let r = host.set_viewports(id, &self.viewports);
-                            self.record_err(r);
+                            if r.is_ok() {
+                                let vps = self.viewports.clone();
+                                self.push_replay_op(ReplayOp::SetViewports(vps));
+                            } else {
+                                self.record_err(r);
+                            }
                         }
                         if !self.scissors.is_empty() {
                             let r = host.set_scissors(id, &self.scissors);
-                            self.record_err(r);
+                            if r.is_ok() {
+                                let scs = self.scissors.clone();
+                                self.push_replay_op(ReplayOp::SetScissors(scs));
+                            } else {
+                                self.record_err(r);
+                            }
                         }
                         let mut vb_err = None;
+                        let mut ok_vbs = Vec::new();
                         for (slot, views) in &self.vertex_buffers {
-                            if let Err(e) = host.set_vertex_buffers(id, *slot, views) {
-                                vb_err = Some(e);
-                                break;
+                            match host.set_vertex_buffers(id, *slot, views) {
+                                Ok(()) => ok_vbs.push(ReplayOp::SetVertexBuffers {
+                                    first_slot: *slot,
+                                    views: views.clone(),
+                                }),
+                                Err(e) => {
+                                    vb_err = Some(e);
+                                    break;
+                                }
                             }
+                        }
+                        if let Some(seg) = self.segments.last_mut() {
+                            seg.replay_ops.extend(ok_vbs);
                         }
                         if let Some(e) = vb_err {
                             self.record_err(Err(e));
                         }
                         if let Some(ib) = self.index_buffer {
                             let r = host.set_index_buffer(id, ib);
-                            self.record_err(r);
+                            self.record_op(r, ReplayOp::SetIndexBuffer(ib));
                         }
                     }
                     CommandListKind::Copy => {}
@@ -897,7 +1119,7 @@ impl Recording {
         if self.in_pass {
             if let Some(seg) = self.active_segment() {
                 let r = host.end_render_pass(seg.id);
-                self.record_err(r);
+                self.record_op(r, ReplayOp::EndRenderPass);
             }
             self.in_pass = false;
         }
@@ -934,15 +1156,30 @@ impl Recording {
                 self.record_err(Err(e));
                 return None;
             }
+            self.push_replay_op(ReplayOp::BeginRenderPass {
+                colors,
+                depth,
+                area: None,
+            });
             self.in_pass = true;
             // Re-apply dynamic viewport/scissor state inside the newly opened render pass.
             if !self.viewports.is_empty() {
                 let r = host.set_viewports(cmd, &self.viewports);
-                self.record_err(r);
+                if r.is_ok() {
+                    let vps = self.viewports.clone();
+                    self.push_replay_op(ReplayOp::SetViewports(vps));
+                } else {
+                    self.record_err(r);
+                }
             }
             if !self.scissors.is_empty() {
                 let r = host.set_scissors(cmd, &self.scissors);
-                self.record_err(r);
+                if r.is_ok() {
+                    let scs = self.scissors.clone();
+                    self.push_replay_op(ReplayOp::SetScissors(scs));
+                } else {
+                    self.record_err(r);
+                }
             }
         }
         Some(cmd)
@@ -1079,6 +1316,91 @@ impl CommandListState {
         guard.submitted_since_reset = true;
     }
 
+    /// Materialize fresh one-shot [`CommandListId`] segments by replaying the recorded host
+    /// command stream onto newly created command lists.
+    ///
+    /// For closed empty command lists (no recorded host operations), materializes a single fresh
+    /// empty one-shot command list (`create` + `begin` + `end`) so D3D12 submission and
+    /// device-lost/failure semantics are preserved without double-submitting a spent handle.
+    /// On error, any command lists created during this call are destroyed before returning.
+    ///
+    /// Returned handles are not yet retained on this command list; callers must either pass them
+    /// to [`Self::retain_replay_segments`] before submitting or destroy them if the batch is
+    /// aborted prior to submission.
+    pub fn materialize_replay_segments(&self) -> GpuResult<Vec<CommandListId>> {
+        let (snapshot, total_ops, empty): (Vec<(CommandListKind, Vec<ReplayOp>)>, usize, bool) = {
+            let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            if !guard.closed {
+                return Err(GpuError::InvalidArgument("command list is not closed"));
+            }
+            let non_empty: Vec<(CommandListKind, Vec<ReplayOp>)> = guard
+                .segments
+                .iter()
+                .filter(|s| !s.replay_ops.is_empty())
+                .map(|s| (s.kind, s.replay_ops.clone()))
+                .collect();
+            let total_ops: usize = non_empty.iter().map(|(_, ops)| ops.len()).sum();
+            if non_empty.is_empty() {
+                let kind = guard
+                    .segments
+                    .first()
+                    .map(|s| s.kind)
+                    .unwrap_or_else(|| default_kind_for_type(guard.list_type));
+                (vec![(kind, Vec::new())], 0, true)
+            } else {
+                (non_empty, total_ops, false)
+            }
+        };
+        let host = &*self.host;
+        let mut created: Vec<CommandListId> = Vec::with_capacity(snapshot.len());
+        for (kind, ops) in snapshot {
+            let id = match host.create_command_list(kind) {
+                Ok(id) => id,
+                Err(e) => {
+                    for prev in created {
+                        host.destroy_command_list(prev);
+                    }
+                    trace_cmdlist_resubmit(
+                        total_ops,
+                        empty,
+                        crate::trace::classify_host_pipeline_error(&e),
+                    );
+                    return Err(e);
+                }
+            };
+            let replay_res = (|| -> GpuResult<()> {
+                host.begin_command_list(id)?;
+                for op in &ops {
+                    op.replay(host, id)?;
+                }
+                host.end_command_list(id)?;
+                Ok(())
+            })();
+            if let Err(e) = replay_res {
+                host.destroy_command_list(id);
+                for prev in created {
+                    host.destroy_command_list(prev);
+                }
+                trace_cmdlist_resubmit(
+                    total_ops,
+                    empty,
+                    crate::trace::classify_host_pipeline_error(&e),
+                );
+                return Err(e);
+            }
+            created.push(id);
+        }
+        trace_cmdlist_resubmit(total_ops, empty, "ok");
+        Ok(created)
+    }
+
+    /// Retain freshly materialized replay [`CommandListId`] handles so they remain valid while
+    /// in flight on the GPU and are destroyed only after `wait_idle()` in `Reset` or `Drop`.
+    pub fn retain_replay_segments(&self, ids: impl IntoIterator<Item = CommandListId>) {
+        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retired_replay_segments.extend(ids);
+    }
+
     /// Return a read-only snapshot of tracked Xbox extension slot 131/132 state.
     #[must_use]
     pub fn xbox_ext_state_snapshot(&self) -> XboxCmdlistExtStateSnapshot {
@@ -1099,13 +1421,14 @@ impl Drop for CommandListState {
         if this != 0 {
             unregister_cmdlist(this as *mut c_void);
         }
-        let (segs, pending, was_closed) = {
+        let (segs, replay_segs, pending, was_closed) = {
             let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
             let segs: Vec<Segment> = guard.segments.drain(..).collect();
+            let replay_segs: Vec<CommandListId> = guard.retired_replay_segments.drain(..).collect();
             let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
-            (segs, pending, guard.closed)
+            (segs, replay_segs, pending, guard.closed)
         };
-        let quiesced = if was_closed && !pending.is_empty() {
+        let quiesced = if was_closed && (!pending.is_empty() || !replay_segs.is_empty()) {
             self.host.wait_idle().is_ok()
         } else {
             true
@@ -1113,10 +1436,13 @@ impl Drop for CommandListState {
         for seg in segs {
             self.host.destroy_command_list(seg.id);
         }
-        // Only destroy scratch buffers once GPU quiescence is confirmed; on `wait_idle()` failure
-        // (e.g. device loss) intentionally skip `destroy_buffer` rather than freeing potentially
-        // in-flight GPU memory.
+        // Only destroy retired replay segments and scratch buffers once GPU quiescence is
+        // confirmed; on `wait_idle()` failure (e.g. device loss) intentionally skip destroying
+        // potentially in-flight GPU handles/memory.
         if quiesced {
+            for id in replay_segs {
+                self.host.destroy_command_list(id);
+            }
             for buf_id in pending {
                 self.host.destroy_buffer(buf_id);
             }
@@ -1360,7 +1686,9 @@ fn new_command_list_with_vtbl(
             id,
             kind,
             ended: false,
+            replay_ops: Vec::new(),
         }],
+        retired_replay_segments: Vec::new(),
         scratch_buffers: Vec::new(),
         closed: false,
         submitted_since_reset: false,
@@ -1476,12 +1804,12 @@ unsafe fn cmd_reset_inner(
             .recording
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        rec.closed && !rec.scratch_buffers.is_empty()
+        rec.closed && (!rec.scratch_buffers.is_empty() || !rec.retired_replay_segments.is_empty())
     };
     if should_wait {
-        // Wait for GPU quiescence before resetting/destroying scratch buffers referenced by a
-        // previously closed (and potentially submitted) command list. On failure, leave
-        // `scratch_buffers` intact and fail the reset.
+        // Wait for GPU quiescence before resetting/destroying retired replay segments or scratch
+        // buffers referenced by a previously closed (and potentially submitted) command list. On
+        // failure, leave both lists intact and fail the reset.
         if obj.state.host.wait_idle().is_err() {
             crate::trace::record_cmdlist_reset_error();
             crate::trace::trace_cmdlist_lifecycle_error("Reset", "wait_idle_failed");
@@ -1497,10 +1825,14 @@ unsafe fn cmd_reset_inner(
         for seg in rec.segments.drain(1..) {
             obj.state.host.destroy_command_list(seg.id);
         }
+        for id in rec.retired_replay_segments.drain(..) {
+            obj.state.host.destroy_command_list(id);
+        }
         let wanted = default_kind_for_type(rec.list_type);
         let seg_id = if let Some(seg) = rec.segments.first_mut() {
             let _ = obj.state.host.reset_command_list(seg.id);
             seg.ended = false;
+            seg.replay_ops.clear();
             seg.id
         } else {
             let Ok(id) = obj.state.host.create_command_list(wanted) else {
@@ -1512,6 +1844,7 @@ unsafe fn cmd_reset_inner(
                 id,
                 kind: wanted,
                 ended: false,
+                replay_ops: Vec::new(),
             });
             id
         };
@@ -1642,6 +1975,7 @@ unsafe extern "win64" fn cmd_draw_instanced(
     let r = obj.state.host.draw(cmd, args);
     match &r {
         Ok(()) => {
+            rec.push_replay_op(ReplayOp::Draw(args));
             let ordinal = crate::trace::record_draw_call_with_ordinal();
             if crate::trace::d3d12_trace_enabled() {
                 let info = rec.draw_diag_info(
@@ -1714,6 +2048,7 @@ unsafe extern "win64" fn cmd_draw_indexed_instanced(
     let r = obj.state.host.draw_indexed(cmd, args);
     match &r {
         Ok(()) => {
+            rec.push_replay_op(ReplayOp::DrawIndexed(args));
             let ordinal = crate::trace::record_draw_call_with_ordinal();
             if crate::trace::d3d12_trace_enabled() {
                 let info = rec.draw_diag_info(
@@ -1767,9 +2102,13 @@ unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u32, z: u32)
         crate::trace::trace_cmdlist_dispatch_rejected(reason);
         return;
     }
-    let r = obj.state.host.dispatch(cmd, DispatchArgs::new(x, y, z));
+    let args = DispatchArgs::new(x, y, z);
+    let r = obj.state.host.dispatch(cmd, args);
     match &r {
-        Ok(()) => crate::trace::record_compute_dispatch(),
+        Ok(()) => {
+            rec.push_replay_op(ReplayOp::Dispatch(args));
+            crate::trace::record_compute_dispatch();
+        }
         Err(e) => {
             crate::trace::record_compute_dispatch_rejected();
             crate::trace::trace_cmdlist_dispatch_rejected(
@@ -1813,15 +2152,13 @@ unsafe extern "win64" fn cmd_copy_buffer_region(
         return;
     };
     let cmd = seg.id;
-    let r = obj.state.host.copy_buffer(
-        cmd,
-        &BufferCopy::new(
-            BufferRange::new(src_buf, src_offset, num_bytes),
-            dst_buf,
-            dst_offset,
-        ),
+    let copy = BufferCopy::new(
+        BufferRange::new(src_buf, src_offset, num_bytes),
+        dst_buf,
+        dst_offset,
     );
-    rec.record_err(r);
+    let r = obj.state.host.copy_buffer(cmd, &copy);
+    rec.record_op(r, ReplayOp::CopyBuffer(copy));
 }
 
 unsafe extern "win64" fn cmd_copy_texture_region(
@@ -1911,7 +2248,7 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                 extent,
             };
             let r = obj.state.host.copy_texture_to_buffer(cmd, &copy);
-            rec.record_err(r);
+            rec.record_op(r, ReplayOp::CopyTextureToBuffer(copy));
         }
         // Buffer -> Texture
         (
@@ -1936,7 +2273,7 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                 extent,
             };
             let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
-            rec.record_err(r);
+            rec.record_op(r, ReplayOp::CopyBufferToTexture(copy));
         }
         // Texture -> Texture
         (
@@ -1965,7 +2302,7 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                 extent,
             };
             let r = obj.state.host.copy_texture(cmd, &copy);
-            rec.record_err(r);
+            rec.record_op(r, ReplayOp::CopyTexture(copy));
         }
         _ => {}
     }
@@ -1999,11 +2336,9 @@ unsafe extern "win64" fn cmd_copy_resource(
     match (dst.state.inner.handle, src.state.inner.handle) {
         (ResourceHandle::Buffer(dst_buf), ResourceHandle::Buffer(src_buf)) => {
             let size = dst.state.inner.desc.width.min(src.state.inner.desc.width);
-            let r = obj.state.host.copy_buffer(
-                cmd,
-                &BufferCopy::new(BufferRange::new(src_buf, 0, size), dst_buf, 0),
-            );
-            rec.record_err(r);
+            let copy = BufferCopy::new(BufferRange::new(src_buf, 0, size), dst_buf, 0);
+            let r = obj.state.host.copy_buffer(cmd, &copy);
+            rec.record_op(r, ReplayOp::CopyBuffer(copy));
         }
         (
             ResourceHandle::Texture {
@@ -2020,15 +2355,13 @@ unsafe extern "win64" fn cmd_copy_resource(
                 src.state.inner.desc.height,
                 u32::from(src.state.inner.desc.depth_or_array_size).max(1),
             );
-            let r = obj.state.host.copy_texture(
-                cmd,
-                &TextureCopy {
-                    src: TextureSubresource::whole(src_tex, src_fmt.aspect()),
-                    dst: TextureSubresource::whole(dst_tex, dst_fmt.aspect()),
-                    extent,
-                },
-            );
-            rec.record_err(r);
+            let copy = TextureCopy {
+                src: TextureSubresource::whole(src_tex, src_fmt.aspect()),
+                dst: TextureSubresource::whole(dst_tex, dst_fmt.aspect()),
+                extent,
+            };
+            let r = obj.state.host.copy_texture(cmd, &copy);
+            rec.record_op(r, ReplayOp::CopyTexture(copy));
         }
         _ => {}
     }
@@ -2083,12 +2416,17 @@ unsafe extern "win64" fn cmd_rs_set_viewports(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.viewports = mapped.clone();
+    rec.viewports = mapped;
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
-            let r = obj.state.host.set_viewports(cmd, &mapped);
-            rec.record_err(r);
+            let r = obj.state.host.set_viewports(cmd, &rec.viewports);
+            if r.is_ok() {
+                let vps = rec.viewports.clone();
+                rec.push_replay_op(ReplayOp::SetViewports(vps));
+            } else {
+                rec.record_err(r);
+            }
         }
     }
 }
@@ -2123,12 +2461,17 @@ unsafe extern "win64" fn cmd_rs_set_scissor_rects(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    rec.scissors = mapped.clone();
+    rec.scissors = mapped;
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
-            let r = obj.state.host.set_scissors(cmd, &mapped);
-            rec.record_err(r);
+            let r = obj.state.host.set_scissors(cmd, &rec.scissors);
+            if r.is_ok() {
+                let scs = rec.scissors.clone();
+                rec.push_replay_op(ReplayOp::SetScissors(scs));
+            } else {
+                rec.record_err(r);
+            }
         }
     }
 }
@@ -2143,14 +2486,16 @@ unsafe extern "win64" fn cmd_om_set_blend_factor(this: *mut c_void, factor: *con
     }
     // SAFETY: Checked non-null.
     let f = unsafe { *factor };
-    let rec = obj
+    let mut rec = obj
         .state
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics && obj.state.host.features().blend_factor {
-            let _ = obj.state.host.set_blend_factor(seg.id, f);
+            if obj.state.host.set_blend_factor(seg.id, f).is_ok() {
+                rec.push_replay_op(ReplayOp::SetBlendFactor(f));
+            }
         }
     }
 }
@@ -2160,14 +2505,21 @@ unsafe extern "win64" fn cmd_om_set_stencil_ref(this: *mut c_void, stencil_ref: 
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
         return;
     };
-    let rec = obj
+    let mut rec = obj
         .state
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics && obj.state.host.features().stencil_reference {
-            let _ = obj.state.host.set_stencil_reference(seg.id, stencil_ref);
+            if obj
+                .state
+                .host
+                .set_stencil_reference(seg.id, stencil_ref)
+                .is_ok()
+            {
+                rec.push_replay_op(ReplayOp::SetStencilReference(stencil_ref));
+            }
         }
     }
 }
@@ -2195,7 +2547,7 @@ unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, pso_ptr: *mut
             }
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Compute) {
                 let r = obj.state.host.bind_compute_pipeline(cmd, id);
-                rec.record_err(r);
+                rec.record_op(r, ReplayOp::BindComputePipeline(id));
             }
         }
         PipelineKind::Graphics(tmpl) => {
@@ -2318,7 +2670,7 @@ unsafe extern "win64" fn cmd_resource_barrier(
     if let Some(seg) = rec.active_segment() {
         let cmd = seg.id;
         let r = obj.state.host.barriers(cmd, &translated);
-        rec.record_err(r);
+        rec.record_op(r, ReplayOp::Barriers(translated));
     }
 }
 
@@ -2345,7 +2697,9 @@ unsafe extern "win64" fn cmd_set_descriptor_heaps(
             .unwrap_or_else(|p| p.into_inner());
         rec.descriptor_heaps.clear();
         if let Some(seg) = rec.active_segment() {
-            let _ = obj.state.host.set_descriptor_heaps(seg.id, &[]);
+            if obj.state.host.set_descriptor_heaps(seg.id, &[]).is_ok() {
+                rec.push_replay_op(ReplayOp::SetDescriptorHeaps(Vec::new()));
+            }
         }
         crate::trace::trace_cmdlist_set_descriptor_heaps(0, 0);
         return;
@@ -2410,7 +2764,9 @@ unsafe extern "win64" fn cmd_set_descriptor_heaps(
         .unwrap_or_else(|p| p.into_inner());
     rec.descriptor_heaps = ids.clone();
     if let Some(seg) = rec.active_segment() {
-        let _ = obj.state.host.set_descriptor_heaps(seg.id, &ids);
+        if obj.state.host.set_descriptor_heaps(seg.id, &ids).is_ok() {
+            rec.push_replay_op(ReplayOp::SetDescriptorHeaps(ids));
+        }
     }
     crate::trace::trace_cmdlist_set_descriptor_heaps(num_heaps, resolved_count);
 }
@@ -3002,7 +3358,7 @@ unsafe extern "win64" fn cmd_ia_set_index_buffer(
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
             let r = obj.state.host.set_index_buffer(cmd, ib_view);
-            rec.record_err(r);
+            rec.record_op(r, ReplayOp::SetIndexBuffer(ib_view));
         }
     }
     crate::trace::trace_cmdlist_ia_set_index_buffer(true, v.format, true);
@@ -3071,7 +3427,13 @@ unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
             let r = obj.state.host.set_vertex_buffers(cmd, start_slot, &mapped);
-            rec.record_err(r);
+            rec.record_op(
+                r,
+                ReplayOp::SetVertexBuffers {
+                    first_slot: start_slot,
+                    views: mapped,
+                },
+            );
         }
     }
     crate::trace::trace_cmdlist_ia_set_vertex_buffers(start_slot, num_views, resolved_count);
@@ -3418,19 +3780,33 @@ unsafe extern "win64" fn cmd_clear_depth_stencil_view(
     let cmd = seg.id;
     let clear_d = (clear_flags & D3D12_CLEAR_FLAG_DEPTH) != 0;
     let clear_s = (clear_flags & D3D12_CLEAR_FLAG_STENCIL) != 0;
-    let r = if obj.state.host.features().selective_depth_stencil_clears && (clear_d != clear_s) {
-        obj.state.host.clear_depth_stencil_planes(
-            cmd,
-            view,
-            clear_d.then_some(depth),
-            clear_s.then_some(stencil),
-        )
-    } else {
-        obj.state
-            .host
-            .clear_depth_stencil(cmd, view, depth, stencil)
-    };
-    if let Err(e) = &r {
+    let (r, op) =
+        if obj.state.host.features().selective_depth_stencil_clears && (clear_d != clear_s) {
+            let d = clear_d.then_some(depth);
+            let s = clear_s.then_some(stencil);
+            (
+                obj.state.host.clear_depth_stencil_planes(cmd, view, d, s),
+                ReplayOp::ClearDepthStencilPlanes {
+                    view,
+                    depth: d,
+                    stencil: s,
+                },
+            )
+        } else {
+            (
+                obj.state
+                    .host
+                    .clear_depth_stencil(cmd, view, depth, stencil),
+                ReplayOp::ClearDepthStencil {
+                    view,
+                    depth,
+                    stencil,
+                },
+            )
+        };
+    if r.is_ok() {
+        rec.push_replay_op(op);
+    } else if let Err(e) = &r {
         crate::trace::trace_cmdlist_rt_rejected(
             "ClearDepthStencilView",
             crate::trace::classify_host_pipeline_error(e),
@@ -3532,6 +3908,7 @@ unsafe extern "win64" fn cmd_clear_render_target_view(
     let r = obj.state.host.clear_render_target(cmd, view, color);
     match &r {
         Ok(()) => {
+            rec.push_replay_op(ReplayOp::ClearRenderTarget { view, color });
             crate::trace::record_render_target_clear();
             crate::trace::trace_cmdlist_rt_event("ClearRenderTargetView", 1, false);
             crate::trace::trace_cmdlist_clear_rt_color(
@@ -4205,31 +4582,25 @@ unsafe fn record_clear_uav(
                     return;
                 };
                 let cmd = seg.id;
-                let r = obj.state.host.barriers(
-                    cmd,
-                    &[Barrier::buffer(
-                        dst_buf,
-                        ResourceState::UnorderedAccess,
-                        ResourceState::CopyDest,
-                    )],
+                let barrier_to_dst = Barrier::buffer(
+                    dst_buf,
+                    ResourceState::UnorderedAccess,
+                    ResourceState::CopyDest,
                 );
-                rec.record_err(r);
+                let r = obj.state.host.barriers(cmd, &[barrier_to_dst]);
+                rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_dst]));
                 for (off, len) in spans {
-                    let r = obj
-                        .state
-                        .host
-                        .fill_buffer(cmd, &BufferFill::new(dst_buf, off, len, word));
-                    rec.record_err(r);
+                    let fill = BufferFill::new(dst_buf, off, len, word);
+                    let r = obj.state.host.fill_buffer(cmd, &fill);
+                    rec.record_op(r, ReplayOp::FillBuffer(fill));
                 }
-                let r = obj.state.host.barriers(
-                    cmd,
-                    &[Barrier::buffer(
-                        dst_buf,
-                        ResourceState::CopyDest,
-                        ResourceState::UnorderedAccess,
-                    )],
+                let barrier_to_uav = Barrier::buffer(
+                    dst_buf,
+                    ResourceState::CopyDest,
+                    ResourceState::UnorderedAccess,
                 );
-                rec.record_err(r);
+                let r = obj.state.host.barriers(cmd, &[barrier_to_uav]);
+                rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_uav]));
                 return;
             }
             // Keep the staging chunk size an exact multiple of `elem_size` when splitting large
@@ -4277,38 +4648,33 @@ unsafe fn record_clear_uav(
                 return;
             };
             let cmd = seg.id;
-            let r = obj.state.host.barriers(
-                cmd,
-                &[Barrier::buffer(
-                    dst_buf,
-                    ResourceState::UnorderedAccess,
-                    ResourceState::CopyDest,
-                )],
+            let barrier_to_dst = Barrier::buffer(
+                dst_buf,
+                ResourceState::UnorderedAccess,
+                ResourceState::CopyDest,
             );
-            rec.record_err(r);
+            let r = obj.state.host.barriers(cmd, &[barrier_to_dst]);
+            rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_dst]));
             for (off, len) in spans {
                 let mut cursor = off;
                 let mut remaining = len;
                 while remaining > 0 {
                     let take = remaining.min(chunk_bytes);
-                    let r = obj.state.host.copy_buffer(
-                        cmd,
-                        &BufferCopy::new(BufferRange::new(staging_id, 0, take), dst_buf, cursor),
-                    );
-                    rec.record_err(r);
+                    let copy =
+                        BufferCopy::new(BufferRange::new(staging_id, 0, take), dst_buf, cursor);
+                    let r = obj.state.host.copy_buffer(cmd, &copy);
+                    rec.record_op(r, ReplayOp::CopyBuffer(copy));
                     cursor += take;
                     remaining -= take;
                 }
             }
-            let r = obj.state.host.barriers(
-                cmd,
-                &[Barrier::buffer(
-                    dst_buf,
-                    ResourceState::CopyDest,
-                    ResourceState::UnorderedAccess,
-                )],
+            let barrier_to_uav = Barrier::buffer(
+                dst_buf,
+                ResourceState::CopyDest,
+                ResourceState::UnorderedAccess,
             );
-            rec.record_err(r);
+            let r = obj.state.host.barriers(cmd, &[barrier_to_uav]);
+            rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_uav]));
         }
         (
             UavSlot::StorageTexture {
@@ -4373,31 +4739,34 @@ unsafe fn record_clear_uav(
                         return;
                     };
                     let cmd = seg.id;
-                    let r = obj.state.host.barriers(
-                        cmd,
-                        &[Barrier::texture(
-                            tex_id,
-                            range,
-                            ResourceState::UnorderedAccess,
-                            ResourceState::CopyDest,
-                        )],
+                    let barrier_to_dst = Barrier::texture(
+                        tex_id,
+                        range,
+                        ResourceState::UnorderedAccess,
+                        ResourceState::CopyDest,
                     );
-                    rec.record_err(r);
+                    let r = obj.state.host.barriers(cmd, &[barrier_to_dst]);
+                    rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_dst]));
                     let r = obj
                         .state
                         .host
                         .clear_color_texture(cmd, tex_id, range, color);
-                    rec.record_err(r);
-                    let r = obj.state.host.barriers(
-                        cmd,
-                        &[Barrier::texture(
-                            tex_id,
-                            range,
-                            ResourceState::CopyDest,
-                            ResourceState::UnorderedAccess,
-                        )],
+                    rec.record_op(
+                        r,
+                        ReplayOp::ClearColorTexture {
+                            texture: tex_id,
+                            subresource: range,
+                            color,
+                        },
                     );
-                    rec.record_err(r);
+                    let barrier_to_uav = Barrier::texture(
+                        tex_id,
+                        range,
+                        ResourceState::CopyDest,
+                        ResourceState::UnorderedAccess,
+                    );
+                    let r = obj.state.host.barriers(cmd, &[barrier_to_uav]);
+                    rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_uav]));
                     return;
                 }
             }
@@ -4411,28 +4780,30 @@ unsafe fn record_clear_uav(
                     return;
                 };
                 let cmd = seg.id;
-                let r = obj.state.host.barriers(
-                    cmd,
-                    &[Barrier::texture(
-                        tex_id,
-                        range,
-                        ResourceState::UnorderedAccess,
-                        ResourceState::RenderTarget,
-                    )],
+                let barrier_to_rt = Barrier::texture(
+                    tex_id,
+                    range,
+                    ResourceState::UnorderedAccess,
+                    ResourceState::RenderTarget,
                 );
-                rec.record_err(r);
+                let r = obj.state.host.barriers(cmd, &[barrier_to_rt]);
+                rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_rt]));
                 let r = obj.state.host.clear_render_target(cmd, view_id, color);
-                rec.record_err(r);
-                let r = obj.state.host.barriers(
-                    cmd,
-                    &[Barrier::texture(
-                        tex_id,
-                        range,
-                        ResourceState::RenderTarget,
-                        ResourceState::UnorderedAccess,
-                    )],
+                rec.record_op(
+                    r,
+                    ReplayOp::ClearRenderTarget {
+                        view: view_id,
+                        color,
+                    },
                 );
-                rec.record_err(r);
+                let barrier_to_uav = Barrier::texture(
+                    tex_id,
+                    range,
+                    ResourceState::RenderTarget,
+                    ResourceState::UnorderedAccess,
+                );
+                let r = obj.state.host.barriers(cmd, &[barrier_to_uav]);
+                rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_uav]));
                 return;
             }
             // Exact staging path (all Uint clears, non-RT textures, and rect clears).
@@ -4564,16 +4935,14 @@ unsafe fn record_clear_uav(
                 return;
             };
             let cmd = seg.id;
-            let r = obj.state.host.barriers(
-                cmd,
-                &[Barrier::texture(
-                    tex_id,
-                    range,
-                    ResourceState::UnorderedAccess,
-                    ResourceState::CopyDest,
-                )],
+            let barrier_to_dst = Barrier::texture(
+                tex_id,
+                range,
+                ResourceState::UnorderedAccess,
+                ResourceState::CopyDest,
             );
-            rec.record_err(r);
+            let r = obj.state.host.barriers(cmd, &[barrier_to_dst]);
+            rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_dst]));
             for rect in prepared {
                 let copy = BufferTextureCopy {
                     buffer: rect.buffer,
@@ -4588,18 +4957,16 @@ unsafe fn record_clear_uav(
                     extent: Extent3::texture_2d(rect.w, rect.h),
                 };
                 let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
-                rec.record_err(r);
+                rec.record_op(r, ReplayOp::CopyBufferToTexture(copy));
             }
-            let r = obj.state.host.barriers(
-                cmd,
-                &[Barrier::texture(
-                    tex_id,
-                    range,
-                    ResourceState::CopyDest,
-                    ResourceState::UnorderedAccess,
-                )],
+            let barrier_to_uav = Barrier::texture(
+                tex_id,
+                range,
+                ResourceState::CopyDest,
+                ResourceState::UnorderedAccess,
             );
-            rec.record_err(r);
+            let r = obj.state.host.barriers(cmd, &[barrier_to_uav]);
+            rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_uav]));
         }
         _ => {}
     }
@@ -4811,7 +5178,7 @@ unsafe extern "win64" fn cmd_resolve_subresource(
             extent: src_ext,
         };
         let r = obj.state.host.copy_texture(cmd, &copy);
-        rec.record_err(r);
+        rec.record_op(r, ReplayOp::CopyTexture(copy));
     } else if src_samples > 1 && dst_samples == 1 {
         if obj.state.host.features().transfer_clears_and_resolve {
             if default_kind_for_type(rec.list_type) != CommandListKind::Graphics {
@@ -4855,7 +5222,7 @@ unsafe extern "win64" fn cmd_resolve_subresource(
                 src_ext,
             );
             let r = obj.state.host.resolve_texture(cmd, &resolve);
-            rec.record_err(r);
+            rec.record_op(r, ReplayOp::ResolveTexture(resolve));
             return;
         }
         static LOGGED: AtomicBool = AtomicBool::new(false);
@@ -6719,6 +7086,7 @@ mod tests {
         let mut rec = Recording {
             list_type: 0,
             segments: Vec::new(),
+            retired_replay_segments: Vec::new(),
             scratch_buffers: Vec::new(),
             closed: false,
             submitted_since_reset: false,
@@ -6836,5 +7204,619 @@ mod tests {
             formatted,
             "[nyxia-d3d12] cmdlist_draw ordinal=7 kind=indexed count=36 instances=4 first=12 base_vertex=-3 pso=false root_sig=true rtvs=2 dsv=true vbs=0x23 ib=true vp=1 sc=2 roots={const=1,desc=2,tbl=1} rtv0=3840x2160"
         );
+    }
+
+    struct ReplayTestHost {
+        inner: gantry_host_api::mock::MockHost,
+        ops: Mutex<HashMap<CommandListId, Vec<&'static str>>>,
+        live_lists: Mutex<HashSet<CommandListId>>,
+        fail_draw_after_create: AtomicUsize,
+        fail_next_draw: AtomicBool,
+        wait_idle_calls: AtomicUsize,
+        created_count: AtomicUsize,
+        destroyed_count: AtomicUsize,
+    }
+
+    impl ReplayTestHost {
+        fn new() -> Self {
+            Self {
+                inner: gantry_host_api::mock::MockHost::new(),
+                ops: Mutex::new(HashMap::new()),
+                live_lists: Mutex::new(HashSet::new()),
+                fail_draw_after_create: AtomicUsize::new(0),
+                fail_next_draw: AtomicBool::new(false),
+                wait_idle_calls: AtomicUsize::new(0),
+                created_count: AtomicUsize::new(0),
+                destroyed_count: AtomicUsize::new(0),
+            }
+        }
+
+        fn record(&self, list: CommandListId, op: &'static str) {
+            self.ops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(list)
+                .or_default()
+                .push(op);
+        }
+
+        fn ops_for(&self, list: CommandListId) -> Vec<&'static str> {
+            self.ops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&list)
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn live_count(&self) -> usize {
+            self.live_lists
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len()
+        }
+    }
+
+    impl HostGpu for ReplayTestHost {
+        fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &gantry_host_api::device::Features {
+            self.inner.features()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(
+            &self,
+            buffer: BufferId,
+        ) -> GpuResult<gantry_host_api::resource::GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(
+            &self,
+            desc: &gantry_host_api::resource::TextureDesc,
+        ) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(
+            &self,
+            texture: TextureId,
+        ) -> GpuResult<gantry_host_api::resource::TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(
+            &self,
+            desc: &gantry_host_api::resource::TextureViewDesc,
+        ) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(
+            &self,
+            desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+        ) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn copy_descriptors(
+            &self,
+            copies: &[gantry_host_api::descriptor::DescriptorCopy],
+        ) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+        ) -> GpuResult<gantry_host_api::RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, signature: gantry_host_api::RootSignatureId) {
+            self.inner.destroy_root_signature(signature);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            let id = self.inner.create_command_list(kind)?;
+            self.created_count.fetch_add(1, Ordering::Relaxed);
+            self.live_lists
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id);
+            Ok(id)
+        }
+        fn destroy_command_list(&self, list: CommandListId) {
+            if self
+                .live_lists
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&list)
+            {
+                self.destroyed_count.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.ops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&list);
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.ops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&list);
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)?;
+            self.record(list, "barriers");
+            Ok(())
+        }
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(list, copy)?;
+            self.record(list, "copy_buffer");
+            Ok(())
+        }
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)?;
+            self.record(list, "copy_texture");
+            Ok(())
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)?;
+            self.record(list, "copy_buffer_to_texture");
+            Ok(())
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)?;
+            self.record(list, "copy_texture_to_buffer");
+            Ok(())
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)?;
+            self.record(list, "clear_render_target");
+            Ok(())
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)?;
+            self.record(list, "clear_depth_stencil");
+            Ok(())
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)?;
+            self.record(list, "begin_render_pass");
+            Ok(())
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)?;
+            self.record(list, "end_render_pass");
+            Ok(())
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)?;
+            self.record(list, "set_viewports");
+            Ok(())
+        }
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)?;
+            self.record(list, "set_scissors");
+            Ok(())
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)?;
+            self.record(list, "bind_graphics_pipeline");
+            Ok(())
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)?;
+            self.record(list, "bind_compute_pipeline");
+            Ok(())
+        }
+        fn set_root_constants(
+            &self,
+            list: CommandListId,
+            constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_root_constants(list, constants)?;
+            self.record(list, "set_root_constants");
+            Ok(())
+        }
+        fn set_root_descriptor(
+            &self,
+            list: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)?;
+            self.record(list, "set_root_descriptor");
+            Ok(())
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)?;
+            self.record(list, "set_descriptor_table");
+            Ok(())
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)?;
+            self.record(list, "set_vertex_buffers");
+            Ok(())
+        }
+        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(list, view)?;
+            self.record(list, "set_index_buffer");
+            Ok(())
+        }
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            let _ = self.fail_draw_after_create.load(Ordering::Relaxed);
+            if self.fail_next_draw.swap(false, Ordering::Relaxed) {
+                return Err(GpuError::InvalidArgument("injected replay draw failure"));
+            }
+            self.inner.draw(list, args)?;
+            self.record(list, "draw");
+            Ok(())
+        }
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)?;
+            self.record(list, "draw_indexed");
+            Ok(())
+        }
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)?;
+            self.record(list, "dispatch");
+            Ok(())
+        }
+        fn create_fence(&self, initial_value: u64) -> GpuResult<gantry_host_api::FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: gantry_host_api::FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: gantry_host_api::FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_fence(
+            &self,
+            fence: gantry_host_api::FenceId,
+            value: u64,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.wait_idle_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(
+            &self,
+            desc: &gantry_host_api::swapchain::SwapchainDesc,
+        ) -> GpuResult<gantry_host_api::SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+        ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            image: gantry_host_api::swapchain::AcquiredImage,
+        ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+    }
+
+    #[test]
+    fn materialize_replay_empty_and_unclosed_command_list() {
+        let host = Arc::new(ReplayTestHost::new());
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let cl = new_command_list(
+            host_dyn,
+            Arc::new(DescriptorRegistry::new()),
+            Arc::new(BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("create command list");
+        assert_eq!(host.created_count.load(Ordering::Relaxed), 1);
+
+        // Unclosed list fails replay cleanly without allocating a new handle.
+        assert!(matches!(
+            cl.state.materialize_replay_segments(),
+            Err(GpuError::InvalidArgument("command list is not closed"))
+        ));
+        assert_eq!(host.created_count.load(Ordering::Relaxed), 1);
+
+        // Closed empty list materializes a fresh empty one-shot command list (never aliases orig).
+        assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+        let orig = cl.state.collect_closed_segments().expect("closed")[0];
+        let replay = cl
+            .state
+            .materialize_replay_segments()
+            .expect("empty replay succeeds");
+        assert_eq!(replay.len(), 1);
+        assert_ne!(replay[0], orig);
+        assert!(host.ops_for(replay[0]).is_empty());
+        assert_eq!(host.created_count.load(Ordering::Relaxed), 2);
+        cl.state.retain_replay_segments(replay);
+
+        drop(cl);
+        assert_eq!(host.live_count(), 0);
+    }
+
+    #[test]
+    fn materialize_replay_copies_ops_and_cleans_up_on_error_and_reset() {
+        let host = Arc::new(ReplayTestHost::new());
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let descriptors = Arc::new(DescriptorRegistry::new());
+        let cl = new_command_list(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            Arc::new(BufferAddressRegistry::default()),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("create command list");
+
+        // Record a draw via a real pipeline + RTV so host validates every op.
+        let rt_tex = host
+            .create_texture(&gantry_host_api::resource::TextureDesc::texture_2d(
+                16,
+                16,
+                Format::R8G8B8A8Unorm,
+                gantry_host_api::resource::TextureUsage {
+                    render_target: true,
+                    ..gantry_host_api::resource::TextureUsage::NONE
+                },
+            ))
+            .expect("rt tex");
+        let rt_view = host
+            .create_texture_view(&gantry_host_api::resource::TextureViewDesc::level_zero(
+                rt_tex,
+                Format::R8G8B8A8Unorm,
+            ))
+            .expect("rt view");
+        let (rtv_storage, _) = crate::heap::try_alloc_descriptor_heap_storage(1).expect("storage");
+        let rtv_heap = crate::heap::new_descriptor_heap(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            crate::types::D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                num_descriptors: 1,
+                flags: 0,
+                node_mask: 0,
+            },
+            None,
+            crate::heap::HeapCpuBacking::Owned(rtv_storage),
+            vec![CpuDescriptorSlot::Rtv {
+                view: rt_view,
+                texture: rt_tex,
+                format: Format::R8G8B8A8Unorm,
+                width: 16,
+                height: 16,
+                mip: 0,
+            }],
+        )
+        .expect("rtv heap");
+        let rtv_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: rtv_heap.state.entry.cpu_base(),
+        };
+        let rs_id = host
+            .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let vs_words = Arc::new(vec![0u32; 1]);
+        let ps_words = Arc::new(vec![0u32; 1]);
+        let tmpl = GraphicsPipelineTemplate {
+            root_signature: rs_id,
+            vs_words,
+            ps_words,
+            vertices: Vec::new(),
+            render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
+                Format::R8G8B8A8Unorm,
+            )],
+            depth_format: None,
+            depth: gantry_host_api::pipeline::DepthState::default(),
+            raster: gantry_host_api::pipeline::RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            variants: Mutex::new(HashMap::new()),
+        };
+        let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
+
+        let clear = [0.25f32, 0.5, 0.75, 1.0];
+        let vp = D3D12_VIEWPORT {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: 16.0,
+            height: 16.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let sc = D3D12_RECT {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 16,
+        };
+        unsafe {
+            cmd_clear_render_target_view(cl.as_void_ptr(), rtv_cpu, &clear, 0, std::ptr::null());
+            cmd_set_pipeline_state(cl.as_void_ptr(), pso.as_void_ptr());
+            cmd_rs_set_viewports(cl.as_void_ptr(), 1, &vp);
+            cmd_rs_set_scissor_rects(cl.as_void_ptr(), 1, &sc);
+            cmd_om_set_render_targets(cl.as_void_ptr(), 1, &rtv_cpu, 0, std::ptr::null());
+            cmd_draw_instanced(cl.as_void_ptr(), 3, 1, 0, 0);
+            assert_eq!(cmd_close(cl.as_void_ptr()), S_OK);
+        }
+
+        let orig = cl.state.collect_closed_segments().expect("closed")[0];
+        let orig_ops = host.ops_for(orig);
+        assert!(orig_ops.contains(&"clear_render_target"));
+        assert!(orig_ops.contains(&"bind_graphics_pipeline"));
+        assert!(orig_ops.contains(&"begin_render_pass"));
+        assert!(orig_ops.contains(&"draw"));
+        assert!(orig_ops.contains(&"end_render_pass"));
+
+        // Replay failure destroys the freshly created replay handle cleanly.
+        host.fail_next_draw.store(true, Ordering::Relaxed);
+        let err = cl
+            .state
+            .materialize_replay_segments()
+            .expect_err("injected draw failure must abort replay");
+        assert!(matches!(err, GpuError::InvalidArgument(_)));
+        assert_eq!(host.live_count(), 1, "failed replay must not leak handles");
+
+        // Successful replay creates a distinct handle with the exact same op sequence.
+        let replay = cl
+            .state
+            .materialize_replay_segments()
+            .expect("replay succeeds");
+        assert_eq!(replay.len(), 1);
+        assert_ne!(replay[0], orig);
+        assert_eq!(host.ops_for(replay[0]), orig_ops);
+        assert_eq!(host.live_count(), 2);
+
+        cl.state.retain_replay_segments(replay);
+        // Reset waits idle, destroys retired replay segments, and clears replay_ops.
+        let wait_before = host.wait_idle_calls.load(Ordering::Relaxed);
+        assert_eq!(
+            unsafe { cmd_reset(cl.as_void_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) },
+            S_OK
+        );
+        assert!(host.wait_idle_calls.load(Ordering::Relaxed) > wait_before);
+        assert_eq!(host.live_count(), 1);
+        assert_eq!(unsafe { cmd_close(cl.as_void_ptr()) }, S_OK);
+        let orig_after_reset = cl.state.collect_closed_segments().expect("closed")[0];
+        let post_reset_replay = cl
+            .state
+            .materialize_replay_segments()
+            .expect("post-reset empty replay");
+        assert_eq!(post_reset_replay.len(), 1);
+        assert_ne!(post_reset_replay[0], orig_after_reset);
+        assert!(host.ops_for(post_reset_replay[0]).is_empty());
+        cl.state.retain_replay_segments(post_reset_replay);
+
+        drop(cl);
+        assert_eq!(host.live_count(), 0);
     }
 }
