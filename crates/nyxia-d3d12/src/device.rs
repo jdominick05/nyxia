@@ -87,16 +87,16 @@ use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature
 use crate::shader::ShaderCache;
 use crate::shader_cache::new_shader_cache_session;
 use crate::trace::{
-    PsoDiagEvent, PsoFailureCategory, PsoTraceStage, classify_host_pipeline_error,
-    classify_shader_bridge_error, d3d12_trace_enabled, next_pso_ordinal,
-    record_successful_compute_pso, record_successful_graphics_pso,
-    snapshot_gpu_execution_milestones, trace_create_command_signature,
-    trace_create_descriptor_heap, trace_create_pipeline_state, trace_create_pipeline_state_slot,
-    trace_create_query_heap, trace_create_reserved_resource2, trace_create_root_signature_failure,
-    trace_create_sampler2, trace_create_shader_cache_session, trace_device_slot,
-    trace_open_existing_heap_from_address, trace_pso_diag, trace_pso_slow_compile,
-    trace_pso_spirv_budget_exceeded, trace_rtv_dsv_create, trace_va_translate_miss,
-    trace_xbox_create_command_list, trace_xbox_create_command_queue,
+    CreateResourceFailureDiag, PsoDiagEvent, PsoFailureCategory, PsoTraceStage, ResourceHeapDiag,
+    ResourceInitialSpecDiag, classify_host_pipeline_error, classify_shader_bridge_error,
+    d3d12_trace_enabled, next_pso_ordinal, record_successful_compute_pso,
+    record_successful_graphics_pso, snapshot_gpu_execution_milestones,
+    trace_create_command_signature, trace_create_descriptor_heap, trace_create_pipeline_state,
+    trace_create_pipeline_state_slot, trace_create_query_heap, trace_create_reserved_resource2,
+    trace_create_resource_failure, trace_create_root_signature_failure, trace_create_sampler2,
+    trace_create_shader_cache_session, trace_device_slot, trace_open_existing_heap_from_address,
+    trace_pso_diag, trace_pso_slow_compile, trace_pso_spirv_budget_exceeded, trace_rtv_dsv_create,
+    trace_va_translate_miss, trace_xbox_create_command_list, trace_xbox_create_command_queue,
     trace_xbox_create_committed_resource3, trace_xbox_create_compute_pipeline_state_x,
     trace_xbox_create_placed_resource_x, trace_xbox_create_sampler_x,
     trace_xbox_create_shader_resource_view_x, trace_xbox_create_unordered_access_view_x,
@@ -4967,6 +4967,29 @@ fn map_resource_host_error(error: GpuError) -> HRESULT {
     }
 }
 
+#[inline]
+fn fail_resource_create(
+    diag: &mut CreateResourceFailureDiag,
+    stage: &'static str,
+    hr: HRESULT,
+) -> HRESULT {
+    diag.stage = stage;
+    diag.hr = hr;
+    trace_create_resource_failure(diag);
+    hr
+}
+
+#[inline]
+fn fail_resource_create_host(
+    diag: &mut CreateResourceFailureDiag,
+    stage: &'static str,
+    error: GpuError,
+    hr: HRESULT,
+) -> HRESULT {
+    diag.host_error = Some(error);
+    fail_resource_create(diag, stage, hr)
+}
+
 /// Failure of committed-resource host/guest backing before any `ResourceInner` exists.
 enum CommittedBackingError {
     /// Guest allocator failed or returned an unusable zero address.
@@ -5444,22 +5467,28 @@ unsafe fn create_reserved_resource2_inner(
     trace: &mut CreateReservedResource2Trace,
 ) -> HRESULT {
     trace_device_slot(78, "CreateReservedResource2", this);
+    let mut diag = CreateResourceFailureDiag::new("CreateReservedResource2", 78, "", S_OK);
+    diag.initial = Some(ResourceInitialSpecDiag::Layout(initial_layout));
+    diag.clear_present = !p_optimized_clear_value.is_null();
+    diag.protected_present = !p_protected_session.is_null();
+    diag.castable_formats = num_castable_formats;
+    diag.memory_class = Some(MemoryClass::Device);
     if !ppv_resource.is_null() {
         if (ppv_resource as usize) % align_of::<*mut c_void>() != 0 {
-            return E_INVALIDARG;
+            return fail_resource_create(&mut diag, "invalid_out_ptr", E_INVALIDARG);
         }
         // SAFETY: Non-null, aligned out pointer; zeroed once before any validation.
         unsafe { *ppv_resource = std::ptr::null_mut() };
     }
     if !is_active_device(this) {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_device", E_INVALIDARG);
     }
     // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_device", E_INVALIDARG);
     };
     if p_desc.is_null() {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "null_arg", E_INVALIDARG);
     }
     // SAFETY: Non-null guest descriptor pointer; copied once with an unaligned 56-byte read.
     let rd = unsafe { std::ptr::read_unaligned(p_desc) };
@@ -5467,37 +5496,42 @@ unsafe fn create_reserved_resource2_inner(
     trace.layout = initial_layout;
     trace.clear_present = !p_optimized_clear_value.is_null();
     trace.protected_present = !p_protected_session.is_null();
+    diag.desc = Some(rd);
     let initial_state = match validate_resource_barrier_layout(&rd, initial_layout) {
         Ok(state) => state,
-        Err(hr) => return hr,
+        Err(hr) => return fail_resource_create(&mut diag, "invalid_barrier_layout", hr),
     };
     if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !p_optimized_clear_value.is_null() {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "buffer_clear_value", E_INVALIDARG);
     }
     if !p_protected_session.is_null() {
-        return E_NOTIMPL;
+        return fail_resource_create(&mut diag, "protected_session_notimpl", E_NOTIMPL);
     }
     trace.num_castable_formats = num_castable_formats;
     if num_castable_formats != 0 {
         if p_castable_formats.is_null() {
-            return E_INVALIDARG;
+            return fail_resource_create(&mut diag, "castable_formats_null", E_INVALIDARG);
         }
-        return E_NOTIMPL;
+        return fail_resource_create(&mut diag, "castable_formats_notimpl", E_NOTIMPL);
     }
     if let Err(hr) = validate_reserved_resource_shape(&rd) {
-        return hr;
+        return fail_resource_create(&mut diag, "invalid_resource_shape", hr);
     }
     let gantry_desc =
         match d3d12_resource_desc_to_gantry_with_state(&rd, MemoryClass::Device, initial_state) {
             Ok(desc) => desc,
-            Err(hr) => return hr,
+            Err(hr) => return fail_resource_create(&mut diag, "desc_to_gantry_failed", hr),
         };
     let sparse = dev.state.host.features().sparse_resources;
     let backing = if sparse { "sparse" } else { "none" };
     if ppv_resource.is_null() {
         trace.capability_probe = true;
         trace.backing = backing;
-        return if sparse { S_FALSE } else { E_NOTIMPL };
+        return if sparse {
+            S_FALSE
+        } else {
+            fail_resource_create(&mut diag, "sparse_not_supported", E_NOTIMPL)
+        };
     }
     // Read `riid` exactly once after all pointer arguments have been validated.
     let riid_copy: Option<GUID> = if riid.is_null() {
@@ -5509,14 +5543,21 @@ unsafe fn create_reserved_resource2_inner(
     trace.riid = riid_copy;
     if !sparse {
         trace.backing = "none";
-        return E_NOTIMPL;
+        return fail_resource_create(&mut diag, "sparse_not_supported", E_NOTIMPL);
     }
     trace.backing = "sparse";
     let (handle, gpu_address) = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => {
             let buf_id = match dev.state.host.create_reserved_buffer(&buf_desc) {
                 Ok(id) => id,
-                Err(error) => return map_resource_host_error(error),
+                Err(error) => {
+                    return fail_resource_create_host(
+                        &mut diag,
+                        "host_create_reserved_buffer_failed",
+                        error,
+                        map_resource_host_error(error),
+                    );
+                }
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
             dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
@@ -5525,7 +5566,14 @@ unsafe fn create_reserved_resource2_inner(
         GantryResourceDesc::Texture(tex_desc, format) => {
             let tex_id = match dev.state.host.create_reserved_texture(&tex_desc) {
                 Ok(id) => id,
-                Err(error) => return map_resource_host_error(error),
+                Err(error) => {
+                    return fail_resource_create_host(
+                        &mut diag,
+                        "host_create_reserved_texture_failed",
+                        error,
+                        map_resource_host_error(error),
+                    );
+                }
             };
             (ResourceHandle::Texture { id: tex_id, format }, 0)
         }
@@ -5544,49 +5592,63 @@ unsafe fn create_reserved_resource2_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    return_com_interface(res, riid_ptr, ppv_resource)
+    let hr = return_com_interface(res, riid_ptr, ppv_resource);
+    if hr < 0 {
+        return fail_resource_create(&mut diag, "com_qi_failed", hr);
+    }
+    hr
 }
 
 nyxia_guest_fn! {
 unsafe extern "win64" fn dev_create_committed_resource(
     this: *mut c_void,
     heap_properties: *const D3D12_HEAP_PROPERTIES,
-    _heap_flags: D3D12_HEAP_FLAGS,
+    heap_flags: D3D12_HEAP_FLAGS,
     desc: *const D3D12_RESOURCE_DESC,
     initial_resource_state: D3D12_RESOURCE_STATES,
-    _optimized_clear_value: *const c_void,
+    optimized_clear_value: *const c_void,
     riid: *const GUID,
     pp_resource: *mut *mut c_void,
 ) -> HRESULT {
     trace_device_slot(27, "CreateCommittedResource", this);
+    let mut diag = CreateResourceFailureDiag::new("CreateCommittedResource", 27, "", S_OK);
+    diag.initial = Some(ResourceInitialSpecDiag::State(initial_resource_state));
+    diag.clear_present = !optimized_clear_value.is_null();
     if pp_resource.is_null() {
-        return E_POINTER;
+        return fail_resource_create(&mut diag, "invalid_out_ptr", E_POINTER);
     }
     // SAFETY: Checked non-null.
     unsafe { *pp_resource = std::ptr::null_mut() };
     // SAFETY: Valid `ID3D12Device`.
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_device", E_INVALIDARG);
     };
     if heap_properties.is_null() || desc.is_null() {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "null_arg", E_INVALIDARG);
     }
     // SAFETY: Checked non-null.
     let hp = unsafe { *heap_properties };
     // SAFETY: Checked non-null.
     let rd = unsafe { *desc };
+    diag.heap = Some(ResourceHeapDiag::Committed {
+        props: hp,
+        flags: heap_flags,
+    });
+    diag.desc = Some(rd);
     let Some(memory_class) = hp.to_memory_class() else {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_heap_properties", E_INVALIDARG);
     };
+    diag.memory_class = Some(memory_class);
 
     let gantry_desc = match d3d12_resource_desc_to_gantry(&rd, memory_class, initial_resource_state)
     {
         Ok(d) => d,
-        Err(hr) => return hr,
+        Err(hr) => return fail_resource_create(&mut diag, "desc_to_gantry_failed", hr),
     };
     let Some(footprint) = d3d12_committed_resource_footprint(&rd) else {
-        return E_OUTOFMEMORY;
+        return fail_resource_create(&mut diag, "footprint_overflow", E_OUTOFMEMORY);
     };
+    diag.footprint_bytes = Some(footprint);
     let attributes = d3d12_guest_committed_resource_attributes(footprint);
     let allocator = dev.state.resource_allocator.as_ref();
 
@@ -5608,8 +5670,17 @@ unsafe extern "win64" fn dev_create_committed_resource(
                         guest,
                     )
                 }
-                Err(CommittedBackingError::OutOfMemory) => return E_OUTOFMEMORY,
-                Err(CommittedBackingError::Host(_)) => return E_FAIL,
+                Err(CommittedBackingError::OutOfMemory) => {
+                    return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
+                }
+                Err(CommittedBackingError::Host(error)) => {
+                    return fail_resource_create_host(
+                        &mut diag,
+                        "host_create_buffer_failed",
+                        error,
+                        E_FAIL,
+                    );
+                }
             }
         }
         GantryResourceDesc::Texture(tex_desc, format) => {
@@ -5626,8 +5697,17 @@ unsafe extern "win64" fn dev_create_committed_resource(
                     None,
                     guest,
                 ),
-                Err(CommittedBackingError::OutOfMemory) => return E_OUTOFMEMORY,
-                Err(CommittedBackingError::Host(_)) => return E_FAIL,
+                Err(CommittedBackingError::OutOfMemory) => {
+                    return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
+                }
+                Err(CommittedBackingError::Host(error)) => {
+                    return fail_resource_create_host(
+                        &mut diag,
+                        "host_create_texture_failed",
+                        error,
+                        E_FAIL,
+                    );
+                }
             }
         }
     };
@@ -5649,6 +5729,8 @@ unsafe extern "win64" fn dev_create_committed_resource(
         && let Some((addr, width, buf_id)) = buffer_registration
     {
         dev.state.buffer_addrs.insert(addr, width, buf_id);
+    } else if hr < 0 {
+        return fail_resource_create(&mut diag, "com_qi_failed", hr);
     }
     hr
 }
@@ -5893,37 +5975,49 @@ unsafe extern "win64" fn dev_create_placed_resource(
     heap_offset: u64,
     desc: *const D3D12_RESOURCE_DESC,
     initial_resource_state: D3D12_RESOURCE_STATES,
-    _optimized_clear_value: *const c_void,
+    optimized_clear_value: *const c_void,
     riid: *const GUID,
     ppv_resource: *mut *mut c_void,
 ) -> HRESULT {
     trace_device_slot(29, "CreatePlacedResource", this);
+    let mut diag = CreateResourceFailureDiag::new("CreatePlacedResource", 29, "", S_OK);
+    diag.initial = Some(ResourceInitialSpecDiag::State(initial_resource_state));
+    diag.clear_present = !optimized_clear_value.is_null();
     if ppv_resource.is_null() {
-        return E_POINTER;
+        return fail_resource_create(&mut diag, "invalid_out_ptr", E_POINTER);
     }
     // SAFETY: Checked non-null.
     unsafe { *ppv_resource = std::ptr::null_mut() };
     // SAFETY: Valid `ID3D12Device`.
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_device", E_INVALIDARG);
     };
     // SAFETY: Valid `ID3D12Heap`.
     let Some(heap) = (unsafe { ID3D12Heap::from_raw(p_heap) }) else {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "heap_invalid", E_INVALIDARG);
     };
+    let memory_class = heap.state.memory_class;
+    diag.memory_class = Some(memory_class);
+    diag.heap = Some(ResourceHeapDiag::Placed {
+        heap_type: heap.state.desc.properties.ty,
+        heap_flags: heap.state.desc.flags,
+        heap_size: heap.state.desc.size_in_bytes,
+        heap_offset,
+        memory_class,
+    });
     if desc.is_null() {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "null_arg", E_INVALIDARG);
     }
     if !dev.state.host.features().placed_resources {
-        return E_NOTIMPL;
+        return fail_resource_create(&mut diag, "placed_not_supported", E_NOTIMPL);
     }
     // SAFETY: Checked non-null.
     let rd = unsafe { *desc };
-    let memory_class = heap.state.memory_class;
+    diag.desc = Some(rd);
     let gantry_desc = match d3d12_resource_desc_to_gantry(&rd, memory_class, initial_resource_state)
     {
         Ok(d) => d,
-        Err(hr) => return hr,
+        Err(hr) => return fail_resource_create(&mut diag, "desc_to_gantry_failed", hr),
     };
 
     let (handle, gpu_address) = match gantry_desc {
@@ -5934,8 +6028,19 @@ unsafe extern "win64" fn dev_create_placed_resource(
                 &buf_desc,
             ) {
                 Ok(id) => id,
-                Err(GpuError::Unsupported(_)) => return E_NOTIMPL,
-                Err(_) => return E_FAIL,
+                Err(error) => {
+                    let hr = if matches!(error, GpuError::Unsupported(_)) {
+                        E_NOTIMPL
+                    } else {
+                        E_FAIL
+                    };
+                    return fail_resource_create_host(
+                        &mut diag,
+                        "host_create_placed_buffer_failed",
+                        error,
+                        hr,
+                    );
+                }
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
             dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
@@ -5948,8 +6053,19 @@ unsafe extern "win64" fn dev_create_placed_resource(
                 &tex_desc,
             ) {
                 Ok(id) => id,
-                Err(GpuError::Unsupported(_)) => return E_NOTIMPL,
-                Err(_) => return E_FAIL,
+                Err(error) => {
+                    let hr = if matches!(error, GpuError::Unsupported(_)) {
+                        E_NOTIMPL
+                    } else {
+                        E_FAIL
+                    };
+                    return fail_resource_create_host(
+                        &mut diag,
+                        "host_create_placed_texture_failed",
+                        error,
+                        hr,
+                    );
+                }
             };
             (ResourceHandle::Texture { id: tex_id, format }, 0)
         }
@@ -5965,7 +6081,11 @@ unsafe extern "win64" fn dev_create_placed_resource(
         gpu_address,
         &dev.state.upload_tracker,
     );
-    return_com_interface(res, riid, ppv_resource)
+    let hr = return_com_interface(res, riid, ppv_resource);
+    if hr < 0 {
+        return fail_resource_create(&mut diag, "com_qi_failed", hr);
+    }
+    hr
 }
 }
 
@@ -5985,14 +6105,17 @@ enum InitialResourceSpec {
 /// `p_desc` must point to readable storage covering the full 64-byte `D3D12_RESOURCE_DESC1`.
 unsafe fn read_and_validate_desc1(
     p_desc: *const D3D12_RESOURCE_DESC1,
+    diag: &mut CreateResourceFailureDiag,
 ) -> Result<D3D12_RESOURCE_DESC, HRESULT> {
     // SAFETY: Caller guarantees `p_desc` is non-null and readable for `size_of::<D3D12_RESOURCE_DESC1>()`.
     let desc1 = unsafe { std::ptr::read_unaligned(p_desc) };
+    let prefix = desc1.prefix();
+    diag.desc = Some(prefix);
     let region = desc1.sampler_feedback_mip_region;
     if region.width != 0 || region.height != 0 || region.depth != 0 {
         return Err(E_NOTIMPL);
     }
-    Ok(desc1.prefix())
+    Ok(prefix)
 }
 
 nyxia_guest_fn! {
@@ -6058,6 +6181,8 @@ unsafe extern "win64" fn dev_create_committed_resource2(
     // SAFETY: Caller passes public Win64 `CreateCommittedResource2` arguments.
     unsafe {
         create_committed_resource_public_inner(
+            "CreateCommittedResource2",
+            69,
             this,
             p_heap_properties,
             heap_flags,
@@ -6093,6 +6218,8 @@ unsafe extern "win64" fn dev_create_committed_resource3(
     // SAFETY: Caller passes public Win64 `CreateCommittedResource3` arguments.
     unsafe {
         create_committed_resource_public_inner(
+            "CreateCommittedResource3",
+            76,
             this,
             p_heap_properties,
             heap_flags,
@@ -6111,6 +6238,8 @@ unsafe extern "win64" fn dev_create_committed_resource3(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn create_committed_resource_public_inner(
+    method: &'static str,
+    slot: u32,
     this: *mut c_void,
     p_heap_properties: *const D3D12_HEAP_PROPERTIES,
     heap_flags: D3D12_HEAP_FLAGS,
@@ -6123,68 +6252,81 @@ unsafe fn create_committed_resource_public_inner(
     riid: *const GUID,
     ppv_resource: *mut *mut c_void,
 ) -> HRESULT {
+    let mut diag = CreateResourceFailureDiag::new(method, slot, "", S_OK);
+    diag.initial = Some(match initial {
+        InitialResourceSpec::State(state) => ResourceInitialSpecDiag::State(state),
+        InitialResourceSpec::Layout(layout) => ResourceInitialSpecDiag::Layout(layout),
+    });
+    diag.clear_present = !p_optimized_clear_value.is_null();
+    diag.protected_present = !p_protected_session.is_null();
+    diag.castable_formats = num_castable_formats;
     if !ppv_resource.is_null() {
         if !(ppv_resource as usize).is_multiple_of(align_of::<*mut c_void>()) {
-            return E_INVALIDARG;
+            return fail_resource_create(&mut diag, "invalid_out_ptr", E_INVALIDARG);
         }
         // SAFETY: Non-null, aligned out pointer; zeroed once before any fallible validation.
         unsafe { *ppv_resource = std::ptr::null_mut() };
     }
     if !is_active_device(this) {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_device", E_INVALIDARG);
     }
     // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_device", E_INVALIDARG);
     };
     if p_heap_properties.is_null() || p_desc.is_null() {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "null_arg", E_INVALIDARG);
     }
     // SAFETY: Non-null guest heap-properties pointer; copied once with an unaligned read.
     let hp = unsafe { std::ptr::read_unaligned(p_heap_properties) };
+    diag.heap = Some(ResourceHeapDiag::Committed {
+        props: hp,
+        flags: heap_flags,
+    });
     // SAFETY: Non-null public `D3D12_RESOURCE_DESC1` pointer.
-    let rd = match unsafe { read_and_validate_desc1(p_desc) } {
+    let rd = match unsafe { read_and_validate_desc1(p_desc, &mut diag) } {
         Ok(desc) => desc,
-        Err(hr) => return hr,
+        Err(hr) => return fail_resource_create(&mut diag, "invalid_desc1", hr),
     };
     let memory_class = match validate_committed_heap_properties(&hp) {
         Ok(class) => class,
-        Err(hr) => return hr,
+        Err(hr) => return fail_resource_create(&mut diag, "invalid_heap_properties", hr),
     };
+    diag.memory_class = Some(memory_class);
     if let Err(hr) = classify_committed_heap_flags(heap_flags) {
-        return hr;
+        return fail_resource_create(&mut diag, "invalid_heap_flags", hr);
     }
     // Public slots 69 and 76 strictly forbid console-only resource flag bits.
     if let Err(hr) =
         validate_committed_resource_shape(&rd, heap_flags, memory_class, D3D12_RESOURCE_FLAG_NONE)
     {
-        return hr;
+        return fail_resource_create(&mut diag, "invalid_resource_shape", hr);
     }
     let initial_state = match initial {
         InitialResourceSpec::State(state) => d3d12_state_to_gantry(state),
         InitialResourceSpec::Layout(layout) => {
             match validate_resource_barrier_layout(&rd, layout) {
                 Ok(state) => state,
-                Err(hr) => return hr,
+                Err(hr) => return fail_resource_create(&mut diag, "invalid_barrier_layout", hr),
             }
         }
     };
     if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !p_optimized_clear_value.is_null() {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "buffer_clear_value", E_INVALIDARG);
     }
     if !p_protected_session.is_null() {
-        return E_NOTIMPL;
+        return fail_resource_create(&mut diag, "protected_session_notimpl", E_NOTIMPL);
     }
     if num_castable_formats != 0 {
         if p_castable_formats.is_null() {
-            return E_INVALIDARG;
+            return fail_resource_create(&mut diag, "castable_formats_null", E_INVALIDARG);
         }
-        return E_NOTIMPL;
+        return fail_resource_create(&mut diag, "castable_formats_notimpl", E_NOTIMPL);
     }
     let gantry_desc =
         match d3d12_resource_desc_to_gantry_with_state(&rd, memory_class, initial_state) {
             Ok(desc) => desc,
-            Err(hr) => return hr,
+            Err(hr) => return fail_resource_create(&mut diag, "desc_to_gantry_failed", hr),
         };
     if ppv_resource.is_null() {
         return S_FALSE;
@@ -6200,8 +6342,9 @@ unsafe fn create_committed_resource_public_inner(
         None => std::ptr::null(),
     };
     let Some(footprint) = d3d12_committed_resource_footprint(&rd) else {
-        return E_OUTOFMEMORY;
+        return fail_resource_create(&mut diag, "footprint_overflow", E_OUTOFMEMORY);
     };
+    diag.footprint_bytes = Some(footprint);
     let attributes = d3d12_guest_committed_resource_attributes(footprint);
     let allocator = dev.state.resource_allocator.as_ref();
     let (handle, gpu_address, buffer_registration, guest_allocation) = match gantry_desc {
@@ -6221,8 +6364,17 @@ unsafe fn create_committed_resource_public_inner(
                     guest,
                 )
             }
-            Err(CommittedBackingError::OutOfMemory) => return E_OUTOFMEMORY,
-            Err(CommittedBackingError::Host(error)) => return map_resource_host_error(error),
+            Err(CommittedBackingError::OutOfMemory) => {
+                return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
+            }
+            Err(CommittedBackingError::Host(error)) => {
+                return fail_resource_create_host(
+                    &mut diag,
+                    "host_create_buffer_failed",
+                    error,
+                    map_resource_host_error(error),
+                );
+            }
         },
         GantryResourceDesc::Texture(tex_desc, format) => match create_committed_texture_with_guest(
             &dev.state.host,
@@ -6237,8 +6389,17 @@ unsafe fn create_committed_resource_public_inner(
                 None,
                 guest,
             ),
-            Err(CommittedBackingError::OutOfMemory) => return E_OUTOFMEMORY,
-            Err(CommittedBackingError::Host(error)) => return map_resource_host_error(error),
+            Err(CommittedBackingError::OutOfMemory) => {
+                return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
+            }
+            Err(CommittedBackingError::Host(error)) => {
+                return fail_resource_create_host(
+                    &mut diag,
+                    "host_create_texture_failed",
+                    error,
+                    map_resource_host_error(error),
+                );
+            }
         },
     };
     let res = new_resource_with_guest_allocation(
@@ -6258,6 +6419,8 @@ unsafe fn create_committed_resource_public_inner(
         && let Some((addr, size, buf_id)) = buffer_registration
     {
         dev.state.buffer_addrs.insert(addr, size, buf_id);
+    } else if hr < 0 {
+        return fail_resource_create(&mut diag, "com_qi_failed", hr);
     }
     hr
 }
@@ -6278,6 +6441,8 @@ unsafe extern "win64" fn dev_create_placed_resource1(
     // SAFETY: Caller passes public Win64 `CreatePlacedResource1` arguments.
     unsafe {
         create_placed_resource_public_inner(
+            "CreatePlacedResource1",
+            70,
             this,
             p_heap,
             heap_offset,
@@ -6311,6 +6476,8 @@ unsafe extern "win64" fn dev_create_placed_resource2(
     // SAFETY: Caller passes public Win64 `CreatePlacedResource2` arguments.
     unsafe {
         create_placed_resource_public_inner(
+            "CreatePlacedResource2",
+            77,
             this,
             p_heap,
             heap_offset,
@@ -6328,6 +6495,8 @@ unsafe extern "win64" fn dev_create_placed_resource2(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn create_placed_resource_public_inner(
+    method: &'static str,
+    slot: u32,
     this: *mut c_void,
     p_heap: *mut c_void,
     heap_offset: u64,
@@ -6339,37 +6508,52 @@ unsafe fn create_placed_resource_public_inner(
     riid: *const GUID,
     ppv_resource: *mut *mut c_void,
 ) -> HRESULT {
+    let mut diag = CreateResourceFailureDiag::new(method, slot, "", S_OK);
+    diag.initial = Some(match initial {
+        InitialResourceSpec::State(state) => ResourceInitialSpecDiag::State(state),
+        InitialResourceSpec::Layout(layout) => ResourceInitialSpecDiag::Layout(layout),
+    });
+    diag.clear_present = !p_optimized_clear_value.is_null();
+    diag.castable_formats = num_castable_formats;
     if !ppv_resource.is_null() {
         if !(ppv_resource as usize).is_multiple_of(align_of::<*mut c_void>()) {
-            return E_INVALIDARG;
+            return fail_resource_create(&mut diag, "invalid_out_ptr", E_INVALIDARG);
         }
         // SAFETY: Non-null, aligned out pointer; zeroed once before any fallible validation.
         unsafe { *ppv_resource = std::ptr::null_mut() };
     }
     if !is_active_device(this) {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_device", E_INVALIDARG);
     }
     // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_device", E_INVALIDARG);
     };
     if p_heap.is_null() || !(p_heap as usize).is_multiple_of(align_of::<ID3D12Heap>()) {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "heap_invalid", E_INVALIDARG);
     }
     // SAFETY: `p_heap` is non-null and aligned to `ID3D12Heap`.
     let Some(heap) = (unsafe { ID3D12Heap::from_raw(p_heap) }) else {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "heap_invalid", E_INVALIDARG);
     };
+    diag.memory_class = Some(heap.state.memory_class);
+    diag.heap = Some(ResourceHeapDiag::Placed {
+        heap_type: heap.state.desc.properties.ty,
+        heap_flags: heap.state.desc.flags,
+        heap_size: heap.state.desc.size_in_bytes,
+        heap_offset,
+        memory_class: heap.state.memory_class,
+    });
     if p_desc.is_null() {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "null_arg", E_INVALIDARG);
     }
     if !dev.state.host.features().placed_resources {
-        return E_NOTIMPL;
+        return fail_resource_create(&mut diag, "placed_not_supported", E_NOTIMPL);
     }
     // SAFETY: Non-null public `D3D12_RESOURCE_DESC1` pointer.
-    let rd = match unsafe { read_and_validate_desc1(p_desc) } {
+    let rd = match unsafe { read_and_validate_desc1(p_desc, &mut diag) } {
         Ok(desc) => desc,
-        Err(hr) => return hr,
+        Err(hr) => return fail_resource_create(&mut diag, "invalid_desc1", hr),
     };
     // Public slots 70 and 77 strictly forbid console-only resource flag bits.
     if let Err(hr) = validate_committed_resource_shape(
@@ -6378,31 +6562,31 @@ unsafe fn create_placed_resource_public_inner(
         heap.state.memory_class,
         D3D12_RESOURCE_FLAG_NONE,
     ) {
-        return hr;
+        return fail_resource_create(&mut diag, "invalid_resource_shape", hr);
     }
     let initial_state = match initial {
         InitialResourceSpec::State(state) => d3d12_state_to_gantry(state),
         InitialResourceSpec::Layout(layout) => {
             match validate_resource_barrier_layout(&rd, layout) {
                 Ok(state) => state,
-                Err(hr) => return hr,
+                Err(hr) => return fail_resource_create(&mut diag, "invalid_barrier_layout", hr),
             }
         }
     };
     if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !p_optimized_clear_value.is_null() {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "buffer_clear_value", E_INVALIDARG);
     }
     if num_castable_formats != 0 {
         if p_castable_formats.is_null() {
-            return E_INVALIDARG;
+            return fail_resource_create(&mut diag, "castable_formats_null", E_INVALIDARG);
         }
-        return E_NOTIMPL;
+        return fail_resource_create(&mut diag, "castable_formats_notimpl", E_NOTIMPL);
     }
     let gantry_desc =
         match d3d12_resource_desc_to_gantry_with_state(&rd, heap.state.memory_class, initial_state)
         {
             Ok(desc) => desc,
-            Err(hr) => return hr,
+            Err(hr) => return fail_resource_create(&mut diag, "desc_to_gantry_failed", hr),
         };
     if ppv_resource.is_null() {
         let req = match &gantry_desc {
@@ -6415,15 +6599,24 @@ unsafe fn create_placed_resource_public_inner(
         };
         let req = match req {
             Ok(r) => r,
-            Err(error) => return map_resource_host_error(error),
+            Err(error) => {
+                return fail_resource_create_host(
+                    &mut diag,
+                    "memory_requirements_failed",
+                    error,
+                    map_resource_host_error(error),
+                );
+            }
         };
+        diag.footprint_bytes = Some(req.size);
+        diag.alloc_align = Some(req.alignment);
         if req.alignment == 0
             || !heap_offset.is_multiple_of(req.alignment)
             || heap_offset
                 .checked_add(req.size)
                 .is_none_or(|end| end > heap.state.desc.size_in_bytes)
         {
-            return E_INVALIDARG;
+            return fail_resource_create(&mut diag, "heap_offset_invalid", E_INVALIDARG);
         }
         return S_FALSE;
     }
@@ -6445,7 +6638,14 @@ unsafe fn create_placed_resource_public_inner(
                 &buf_desc,
             ) {
                 Ok(id) => id,
-                Err(error) => return map_resource_host_error(error),
+                Err(error) => {
+                    return fail_resource_create_host(
+                        &mut diag,
+                        "host_create_placed_buffer_failed",
+                        error,
+                        map_resource_host_error(error),
+                    );
+                }
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
             (
@@ -6461,7 +6661,14 @@ unsafe fn create_placed_resource_public_inner(
                 &tex_desc,
             ) {
                 Ok(id) => id,
-                Err(error) => return map_resource_host_error(error),
+                Err(error) => {
+                    return fail_resource_create_host(
+                        &mut diag,
+                        "host_create_placed_texture_failed",
+                        error,
+                        map_resource_host_error(error),
+                    );
+                }
             };
             (ResourceHandle::Texture { id: tex_id, format }, 0, None)
         }
@@ -6481,6 +6688,8 @@ unsafe fn create_placed_resource_public_inner(
         && let Some((addr, size, buf_id)) = buffer_registration
     {
         dev.state.buffer_addrs.insert(addr, size, buf_id);
+    } else if hr < 0 {
+        return fail_resource_create(&mut diag, "com_qi_failed", hr);
     }
     hr
 }
@@ -8138,42 +8347,51 @@ unsafe fn xbox_create_placed_resource_x_inner(
     resource_location: u64,
     p_desc: *const D3D12_RESOURCE_DESC,
     initial_layout: D3D12_BARRIER_LAYOUT,
-    _p_optimized_clear_value: *const c_void,
+    p_optimized_clear_value: *const c_void,
     riid: *const GUID,
     ppv_resource: *mut *mut c_void,
     trace: &mut XboxCreatePlacedResourceXTrace,
 ) -> HRESULT {
+    let mut diag = CreateResourceFailureDiag::new("XboxCreatePlacedResourceX", 133, "", S_OK);
+    diag.initial = Some(ResourceInitialSpecDiag::Layout(initial_layout));
+    diag.clear_present = !p_optimized_clear_value.is_null();
+    diag.memory_class = Some(MemoryClass::Device);
+    diag.heap = Some(ResourceHeapDiag::XboxPlacedX {
+        memory_class: MemoryClass::Device,
+        location_present: resource_location != 0,
+    });
     if !ppv_resource.is_null() {
         if (ppv_resource as usize) % align_of::<*mut c_void>() != 0 {
-            return E_INVALIDARG;
+            return fail_resource_create(&mut diag, "invalid_out_ptr", E_INVALIDARG);
         }
         // SAFETY: Non-null, aligned out pointer; zeroed once before validation.
         unsafe { *ppv_resource = std::ptr::null_mut() };
     }
     if !is_active_device(this) {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_device", E_INVALIDARG);
     }
     // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_device", E_INVALIDARG);
     };
     if dev.state.device_origin != DeviceOrigin::Xbox {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_origin", E_INVALIDARG);
     }
     if resource_location == 0 || p_desc.is_null() {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "null_arg", E_INVALIDARG);
     }
     // SAFETY: Non-null guest descriptor pointer; copied once with an unaligned read.
     let rd = unsafe { std::ptr::read_unaligned(p_desc) };
     trace.desc = Some(rd);
+    diag.desc = Some(rd);
     let initial_state = match validate_resource_barrier_layout(&rd, initial_layout) {
         Ok(state) => state,
-        Err(hr) => return hr,
+        Err(hr) => return fail_resource_create(&mut diag, "invalid_barrier_layout", hr),
     };
     let gantry_desc =
         match d3d12_resource_desc_to_gantry_with_state(&rd, MemoryClass::Device, initial_state) {
             Ok(desc) => desc,
-            Err(hr) => return hr,
+            Err(hr) => return fail_resource_create(&mut diag, "desc_to_gantry_failed", hr),
         };
     if ppv_resource.is_null() {
         trace.capability_probe = true;
@@ -8199,6 +8417,11 @@ unsafe fn xbox_create_placed_resource_x_inner(
                 .cloned()
                 .filter(|q| is_committed_readable_guest_range(q, resource_location, rd.width))
             {
+                diag.memory_class = Some(MemoryClass::Upload);
+                diag.heap = Some(ResourceHeapDiag::XboxPlacedX {
+                    memory_class: MemoryClass::Upload,
+                    location_present: true,
+                });
                 let upload_buf_desc = BufferDesc {
                     memory: MemoryClass::Upload,
                     ..buf_desc
@@ -8260,7 +8483,12 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         Ok(id) => id,
                         Err(error) => {
                             trace.backing = "none";
-                            return map_resource_host_error(error);
+                            return fail_resource_create_host(
+                                &mut diag,
+                                "host_create_buffer_failed",
+                                error,
+                                map_resource_host_error(error),
+                            );
                         }
                     };
                     if is_committed_readable_guest_range(&query, resource_location, rd.width) {
@@ -8269,7 +8497,12 @@ unsafe fn xbox_create_placed_resource_x_inner(
                             Err(error) => {
                                 dev.state.host.destroy_buffer(buf_id);
                                 trace.backing = "none";
-                                return map_resource_host_error(error);
+                                return fail_resource_create_host(
+                                    &mut diag,
+                                    "host_map_failed",
+                                    error,
+                                    map_resource_host_error(error),
+                                );
                             }
                         };
                         // SAFETY: `is_committed_readable_guest_range` verified that
@@ -8286,7 +8519,12 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         if let Err(error) = write_res {
                             dev.state.host.destroy_buffer(buf_id);
                             trace.backing = "none";
-                            return map_resource_host_error(error);
+                            return fail_resource_create_host(
+                                &mut diag,
+                                "host_write_failed",
+                                error,
+                                map_resource_host_error(error),
+                            );
                         }
                     }
                     dev.state
@@ -8310,7 +8548,12 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     Ok(id) => id,
                     Err(error) => {
                         trace.backing = "none";
-                        return map_resource_host_error(error);
+                        return fail_resource_create_host(
+                            &mut diag,
+                            "host_create_buffer_failed",
+                            error,
+                            map_resource_host_error(error),
+                        );
                     }
                 };
                 dev.state
@@ -8334,7 +8577,12 @@ unsafe fn xbox_create_placed_resource_x_inner(
                 Ok(id) => id,
                 Err(error) => {
                     trace.backing = "none";
-                    return map_resource_host_error(error);
+                    return fail_resource_create_host(
+                        &mut diag,
+                        "host_create_texture_failed",
+                        error,
+                        map_resource_host_error(error),
+                    );
                 }
             };
             let entry = TextureVaEntry {
@@ -8369,7 +8617,11 @@ unsafe fn xbox_create_placed_resource_x_inner(
             )
         }
     };
-    return_com_interface(res, riid_ptr, ppv_resource)
+    let hr = return_com_interface(res, riid_ptr, ppv_resource);
+    if hr < 0 {
+        return fail_resource_create(&mut diag, "com_qi_failed", hr);
+    }
+    hr
 }
 
 struct XboxCreateCommittedResource3Trace {
@@ -8474,38 +8726,49 @@ unsafe fn xbox_create_committed_resource3_inner(
     ppv_resource: *mut *mut c_void,
     trace: &mut XboxCreateCommittedResource3Trace,
 ) -> HRESULT {
+    let mut diag = CreateResourceFailureDiag::new("XboxCreateCommittedResource3", 127, "", S_OK);
+    diag.initial = Some(ResourceInitialSpecDiag::Layout(initial_layout));
+    diag.clear_present = !p_optimized_clear_value.is_null();
+    diag.protected_present = !p_protected_session.is_null();
+    diag.castable_formats = num_castable_formats;
     if !ppv_resource.is_null() {
         if (ppv_resource as usize) % align_of::<*mut c_void>() != 0 {
-            return E_INVALIDARG;
+            return fail_resource_create(&mut diag, "invalid_out_ptr", E_INVALIDARG);
         }
         // SAFETY: Non-null, aligned out pointer; zeroed once before any other validation.
         unsafe { *ppv_resource = std::ptr::null_mut() };
     }
     if !is_active_device(this) {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_device", E_INVALIDARG);
     }
     // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_device", E_INVALIDARG);
     };
     if dev.state.device_origin != DeviceOrigin::Xbox {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "invalid_origin", E_INVALIDARG);
     }
     if p_heap_properties.is_null() || p_desc.is_null() {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "null_arg", E_INVALIDARG);
     }
     // SAFETY: Non-null guest heap-properties pointer; copied once with an unaligned 20-byte read.
     let hp = unsafe { std::ptr::read_unaligned(p_heap_properties) };
     trace.heap_properties = Some(hp);
+    diag.heap = Some(ResourceHeapDiag::Committed {
+        props: hp,
+        flags: heap_flags,
+    });
     // SAFETY: Non-null guest descriptor pointer; only the common 52-byte prefix is read.
     let rd = unsafe { read_resource_desc_prefix(p_desc) };
     trace.desc = Some(rd);
+    diag.desc = Some(rd);
     let memory_class = match validate_committed_heap_properties(&hp) {
         Ok(class) => class,
-        Err(hr) => return hr,
+        Err(hr) => return fail_resource_create(&mut diag, "invalid_heap_properties", hr),
     };
+    diag.memory_class = Some(memory_class);
     if let Err(hr) = classify_committed_heap_flags(heap_flags) {
-        return hr;
+        return fail_resource_create(&mut diag, "invalid_heap_flags", hr);
     }
     let allowed_console_resource_flags = if dev.state.device_origin == DeviceOrigin::Xbox {
         XBOX_CONSOLE_RESOURCE_FLAGS_MASK
@@ -8518,28 +8781,28 @@ unsafe fn xbox_create_committed_resource3_inner(
         memory_class,
         allowed_console_resource_flags,
     ) {
-        return hr;
+        return fail_resource_create(&mut diag, "invalid_resource_shape", hr);
     }
     let initial_state = match validate_resource_barrier_layout(&rd, initial_layout) {
         Ok(state) => state,
-        Err(hr) => return hr,
+        Err(hr) => return fail_resource_create(&mut diag, "invalid_barrier_layout", hr),
     };
     if rd.dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !p_optimized_clear_value.is_null() {
-        return E_INVALIDARG;
+        return fail_resource_create(&mut diag, "buffer_clear_value", E_INVALIDARG);
     }
     if !p_protected_session.is_null() {
-        return E_NOTIMPL;
+        return fail_resource_create(&mut diag, "protected_session_notimpl", E_NOTIMPL);
     }
     if num_castable_formats != 0 {
         if p_castable_formats.is_null() {
-            return E_INVALIDARG;
+            return fail_resource_create(&mut diag, "castable_formats_null", E_INVALIDARG);
         }
-        return E_NOTIMPL;
+        return fail_resource_create(&mut diag, "castable_formats_notimpl", E_NOTIMPL);
     }
     let gantry_desc =
         match d3d12_resource_desc_to_gantry_with_state(&rd, memory_class, initial_state) {
             Ok(desc) => desc,
-            Err(hr) => return hr,
+            Err(hr) => return fail_resource_create(&mut diag, "desc_to_gantry_failed", hr),
         };
     if ppv_resource.is_null() {
         trace.capability_probe = true;
@@ -8558,8 +8821,9 @@ unsafe fn xbox_create_committed_resource3_inner(
         None => std::ptr::null(),
     };
     let Some(footprint) = d3d12_committed_resource_footprint(&rd) else {
-        return E_OUTOFMEMORY;
+        return fail_resource_create(&mut diag, "footprint_overflow", E_OUTOFMEMORY);
     };
+    diag.footprint_bytes = Some(footprint);
     let attributes = d3d12_guest_committed_resource_attributes(footprint);
     let allocator = dev.state.resource_allocator.as_ref();
     let (handle, gpu_address, buffer_registration, guest_allocation) = match gantry_desc {
@@ -8580,8 +8844,17 @@ unsafe fn xbox_create_committed_resource3_inner(
                     guest,
                 )
             }
-            Err(CommittedBackingError::OutOfMemory) => return E_OUTOFMEMORY,
-            Err(CommittedBackingError::Host(error)) => return map_resource_host_error(error),
+            Err(CommittedBackingError::OutOfMemory) => {
+                return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
+            }
+            Err(CommittedBackingError::Host(error)) => {
+                return fail_resource_create_host(
+                    &mut diag,
+                    "host_create_buffer_failed",
+                    error,
+                    map_resource_host_error(error),
+                );
+            }
         },
         GantryResourceDesc::Texture(tex_desc, format) => {
             match create_committed_texture_with_guest(
@@ -8600,8 +8873,17 @@ unsafe fn xbox_create_committed_resource3_inner(
                         guest,
                     )
                 }
-                Err(CommittedBackingError::OutOfMemory) => return E_OUTOFMEMORY,
-                Err(CommittedBackingError::Host(error)) => return map_resource_host_error(error),
+                Err(CommittedBackingError::OutOfMemory) => {
+                    return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
+                }
+                Err(CommittedBackingError::Host(error)) => {
+                    return fail_resource_create_host(
+                        &mut diag,
+                        "host_create_texture_failed",
+                        error,
+                        map_resource_host_error(error),
+                    );
+                }
             }
         }
     };
@@ -8622,6 +8904,8 @@ unsafe fn xbox_create_committed_resource3_inner(
         if let Some((addr, size, buf_id)) = buffer_registration {
             dev.state.buffer_addrs.insert(addr, size, buf_id);
         }
+    } else if hr < 0 {
+        return fail_resource_create(&mut diag, "com_qi_failed", hr);
     }
     hr
 }
@@ -13509,5 +13793,541 @@ mod tests {
         };
         assert_eq!(hr_com, E_NOINTERFACE);
         assert!(out.is_null());
+    }
+
+    #[test]
+    fn create_resource_failure_diagnostics_capture_all_entry_points() {
+        use crate::com::IID_ID3D12RESOURCE;
+        use crate::trace::{
+            ResourceHeapDiag, ResourceInitialSpecDiag, format_create_resource_failure,
+            with_captured_create_resource_failures,
+        };
+        use crate::types::{
+            D3D12_RESOURCE_DESC1, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
+        struct ResourceDiagHost {
+            inner: MockHost,
+            features: Features,
+            fail_buffer: Mutex<Option<GpuError>>,
+            fail_placed_texture: Mutex<Option<GpuError>>,
+        }
+
+        impl ResourceDiagHost {
+            fn new(placed_resources: bool, sparse_resources: bool) -> Self {
+                let inner = MockHost::new();
+                let mut features = *inner.features();
+                features.placed_resources = placed_resources;
+                features.sparse_resources = sparse_resources;
+                Self {
+                    inner,
+                    features,
+                    fail_buffer: Mutex::new(None),
+                    fail_placed_texture: Mutex::new(None),
+                }
+            }
+        }
+
+        impl HostGpu for ResourceDiagHost {
+            forward_hostgpu_rest!();
+
+            fn features(&self) -> &Features {
+                &self.features
+            }
+
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                if let Some(err) = *self.fail_buffer.lock().unwrap() {
+                    return Err(err);
+                }
+                self.inner.create_buffer(desc)
+            }
+
+            fn destroy_buffer(&self, buffer: BufferId) {
+                self.inner.destroy_buffer(buffer);
+            }
+
+            fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+
+            fn destroy_texture(&self, texture: TextureId) {
+                self.inner.destroy_texture(texture);
+            }
+
+            fn create_placed_texture(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &TextureDesc,
+            ) -> GpuResult<TextureId> {
+                if let Some(err) = *self.fail_placed_texture.lock().unwrap() {
+                    return Err(err);
+                }
+                self.inner.create_placed_texture(heap, offset, desc)
+            }
+
+            fn buffer_memory_requirements(
+                &self,
+                _desc: &BufferDesc,
+            ) -> GpuResult<gantry_host_api::resource::MemoryRequirements> {
+                Ok(gantry_host_api::resource::MemoryRequirements {
+                    size: 4096,
+                    alignment: 65_536,
+                })
+            }
+
+            fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+
+            fn destroy_texture_view(&self, view: TextureViewId) {
+                self.inner.destroy_texture_view(view);
+            }
+
+            fn create_descriptor_heap(
+                &self,
+                desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+
+            fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(heap);
+            }
+
+            fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.inner.barriers(list, barriers)
+            }
+
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+
+            fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, viewports)
+            }
+
+            fn set_scissors(&self, list: CommandListId, scissor: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scissor)
+            }
+
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first_slot: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first_slot, views)
+            }
+
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                first_slot: u32,
+                descriptors: &[gantry_host_api::descriptor::Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, first_slot, descriptors)
+            }
+
+            fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+        }
+
+        let buf_desc = D3D12_RESOURCE_DESC::buffer(1024, D3D12_RESOURCE_FLAG_NONE);
+        let tex_desc = D3D12_RESOURCE_DESC::texture_2d(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+        let tex_desc1 = D3D12_RESOURCE_DESC1::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            64,
+            64,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        let mut tex_desc1_feedback = tex_desc1;
+        tex_desc1_feedback.sampler_feedback_mip_region.width = 1;
+        let buf_desc1 = D3D12_RESOURCE_DESC1::buffer(1024, D3D12_RESOURCE_FLAG_NONE);
+        let hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+
+        let win_host = Arc::new(ResourceDiagHost::new(true, false));
+        let win_dev = create_device(win_host.clone());
+        let win_this = win_dev.as_ptr() as *mut c_void;
+
+        // Create a synthetic heap for placed-resource tests.
+        let heap_desc = D3D12_HEAP_DESC {
+            size_in_bytes: 256 * 1024,
+            properties: hp,
+            alignment: 65_536,
+            flags: D3D12_HEAP_FLAG_NONE,
+        };
+        let heap_com = new_memory_heap(
+            win_host.clone(),
+            HeapId::new(1, 0),
+            heap_desc,
+            MemoryClass::Device,
+        );
+        let heap_ptr = heap_com.as_ptr() as *mut c_void;
+
+        let (_, win_diags) = with_captured_create_resource_failures(|| {
+            let mut out: *mut c_void = std::ptr::null_mut();
+
+            // Stubs: slots 30, 53, 55.
+            assert_eq!(
+                unsafe { ((*win_dev.vtbl).create_reserved_resource)(win_this, 0, 0, 0) },
+                E_NOTIMPL
+            );
+            assert_eq!(
+                unsafe { ((*win_dev.vtbl).create_committed_resource1)(win_this, 0, 0, 0) },
+                E_NOTIMPL
+            );
+            assert_eq!(
+                unsafe { ((*win_dev.vtbl).create_reserved_resource1)(win_this, 0, 0, 0) },
+                E_NOTIMPL
+            );
+
+            // Slot 27: CreateCommittedResource host buffer failure (preserves E_FAIL).
+            *win_host.fail_buffer.lock().unwrap() = Some(GpuError::OutOfMemory);
+            let hr27 = unsafe {
+                ((*win_dev.vtbl).create_committed_resource)(
+                    win_this,
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &buf_desc,
+                    0,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut out,
+                )
+            };
+            assert_eq!(hr27, E_FAIL);
+            *win_host.fail_buffer.lock().unwrap() = None;
+
+            // Slot 29: CreatePlacedResource host placed texture failure.
+            *win_host.fail_placed_texture.lock().unwrap() =
+                Some(GpuError::Unsupported("no placed tex"));
+            let hr29 = unsafe {
+                ((*win_dev.vtbl).create_placed_resource)(
+                    win_this,
+                    heap_ptr,
+                    0,
+                    &tex_desc,
+                    0,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut out,
+                )
+            };
+            assert_eq!(hr29, E_NOTIMPL);
+            *win_host.fail_placed_texture.lock().unwrap() = None;
+
+            // Slot 69: CreateCommittedResource2 invalid_desc1 (non-zero feedback region).
+            let hr69 = unsafe {
+                ((*win_dev.vtbl).create_committed_resource2)(
+                    win_this,
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex_desc1_feedback,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    &IID_ID3D12RESOURCE,
+                    &mut out,
+                )
+            };
+            assert_eq!(hr69, E_NOTIMPL);
+
+            // Slot 70: CreatePlacedResource1 probe with out-of-bounds offset.
+            let hr70 = unsafe {
+                ((*win_dev.vtbl).create_placed_resource1)(
+                    win_this,
+                    heap_ptr,
+                    heap_desc.size_in_bytes,
+                    &buf_desc1,
+                    0,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(hr70, E_INVALIDARG);
+
+            // Slot 76: CreateCommittedResource3 castable formats notimpl.
+            let cast_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+            let hr76 = unsafe {
+                ((*win_dev.vtbl).create_committed_resource3)(
+                    win_this,
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex_desc1,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    1,
+                    &cast_fmt,
+                    &IID_ID3D12RESOURCE,
+                    &mut out,
+                )
+            };
+            assert_eq!(hr76, E_NOTIMPL);
+
+            // Slot 77: CreatePlacedResource2 invalid barrier layout for buffer.
+            let hr77 = unsafe {
+                ((*win_dev.vtbl).create_placed_resource2)(
+                    win_this,
+                    heap_ptr,
+                    0,
+                    &buf_desc1,
+                    1,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut out,
+                )
+            };
+            assert_eq!(hr77, E_INVALIDARG);
+
+            // Slot 78: CreateReservedResource2 sparse not supported.
+            let reserved_tex = D3D12_RESOURCE_DESC {
+                layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+                ..tex_desc
+            };
+            let hr78 = unsafe {
+                ((*win_dev.vtbl).create_reserved_resource2)(
+                    win_this,
+                    &reserved_tex as *const D3D12_RESOURCE_DESC as usize,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &IID_ID3D12RESOURCE as *const GUID as usize,
+                    &mut out as *mut *mut c_void as usize,
+                )
+            };
+            assert_eq!(hr78, E_NOTIMPL);
+        });
+
+        drop(heap_com);
+
+        assert_eq!(win_diags.len(), 10);
+        assert_eq!(
+            (win_diags[0].method, win_diags[0].slot, win_diags[0].stage),
+            ("CreateReservedResource", 30, "stub_notimpl")
+        );
+        assert_eq!(
+            (win_diags[1].method, win_diags[1].slot, win_diags[1].stage),
+            ("CreateCommittedResource1", 53, "stub_notimpl")
+        );
+        assert_eq!(
+            (win_diags[2].method, win_diags[2].slot, win_diags[2].stage),
+            ("CreateReservedResource1", 55, "stub_notimpl")
+        );
+        assert_eq!(win_diags[3].slot, 27);
+        assert_eq!(win_diags[3].stage, "host_create_buffer_failed");
+        assert_eq!(win_diags[3].hr, E_FAIL);
+        assert_eq!(win_diags[3].host_error, Some(GpuError::OutOfMemory));
+        assert_eq!(win_diags[3].footprint_bytes, Some(65_536));
+        assert_eq!(win_diags[3].memory_class, Some(MemoryClass::Device));
+
+        assert_eq!(win_diags[4].slot, 29);
+        assert_eq!(win_diags[4].stage, "host_create_placed_texture_failed");
+        assert_eq!(
+            win_diags[4].host_error,
+            Some(GpuError::Unsupported("no placed tex"))
+        );
+        assert!(matches!(
+            win_diags[4].heap,
+            Some(ResourceHeapDiag::Placed { .. })
+        ));
+
+        assert_eq!(win_diags[5].slot, 69);
+        assert_eq!(win_diags[5].stage, "invalid_desc1");
+        assert!(win_diags[5].desc.is_some());
+
+        assert_eq!(win_diags[6].slot, 70);
+        assert_eq!(win_diags[6].stage, "heap_offset_invalid");
+        assert!(win_diags[6].footprint_bytes.is_some());
+        assert!(win_diags[6].alloc_align.is_some());
+
+        assert_eq!(win_diags[7].slot, 76);
+        assert_eq!(win_diags[7].stage, "castable_formats_notimpl");
+        assert_eq!(win_diags[7].castable_formats, 1);
+
+        assert_eq!(win_diags[8].slot, 77);
+        assert_eq!(win_diags[8].stage, "invalid_barrier_layout");
+        assert_eq!(
+            win_diags[8].initial,
+            Some(ResourceInitialSpecDiag::Layout(1))
+        );
+
+        assert_eq!(win_diags[9].slot, 78);
+        assert_eq!(win_diags[9].stage, "sparse_not_supported");
+
+        // Xbox slots 127 & 133.
+        let xbox_host = Arc::new(ResourceDiagHost::new(true, true));
+        let xbox_dev = create_device_with_callbacks_and_origin(
+            xbox_host.clone(),
+            None,
+            None,
+            None,
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let xbox_this = xbox_dev.as_ptr() as *mut c_void;
+        let sentinel_location: usize = 0x1234_5678_9abc_0000;
+
+        let (_, xbox_diags) = with_captured_create_resource_failures(|| {
+            let mut out: *mut c_void = std::ptr::null_mut();
+
+            // Slot 127: host_create_buffer_failed with DeviceLost.
+            *xbox_host.fail_buffer.lock().unwrap() = Some(GpuError::DeviceLost);
+            let hr127 = unsafe {
+                dev_xbox_create_committed_resource3(
+                    xbox_this,
+                    &hp as *const D3D12_HEAP_PROPERTIES as usize,
+                    D3D12_HEAP_FLAG_NONE as usize,
+                    &buf_desc as *const D3D12_RESOURCE_DESC as usize,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &IID_ID3D12RESOURCE as *const GUID as usize,
+                    &mut out as *mut *mut c_void as usize,
+                )
+            };
+            assert_eq!(hr127, E_FAIL);
+
+            // Slot 133: null ResourceLocation -> null_arg, locationPresent=false.
+            let hr133_null = unsafe {
+                dev_xbox_create_placed_resource_x(
+                    xbox_this,
+                    0,
+                    &buf_desc as *const D3D12_RESOURCE_DESC as usize,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                    0,
+                    &IID_ID3D12RESOURCE as *const GUID as usize,
+                    &mut out as *mut *mut c_void as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(hr133_null, E_INVALIDARG);
+
+            // Slot 133: host_create_buffer_failed with DeviceLost; raw location must never appear.
+            let hr133_host = unsafe {
+                dev_xbox_create_placed_resource_x(
+                    xbox_this,
+                    sentinel_location,
+                    &buf_desc as *const D3D12_RESOURCE_DESC as usize,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                    0,
+                    &IID_ID3D12RESOURCE as *const GUID as usize,
+                    &mut out as *mut *mut c_void as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(hr133_host, E_FAIL);
+        });
+
+        assert_eq!(xbox_diags.len(), 3);
+        assert_eq!(xbox_diags[0].slot, 127);
+        assert_eq!(xbox_diags[0].stage, "host_create_buffer_failed");
+        assert_eq!(xbox_diags[0].host_error, Some(GpuError::DeviceLost));
+
+        assert_eq!(xbox_diags[1].slot, 133);
+        assert_eq!(xbox_diags[1].stage, "null_arg");
+        assert_eq!(
+            xbox_diags[1].heap,
+            Some(ResourceHeapDiag::XboxPlacedX {
+                memory_class: MemoryClass::Device,
+                location_present: false,
+            })
+        );
+
+        assert_eq!(xbox_diags[2].slot, 133);
+        assert_eq!(xbox_diags[2].stage, "host_create_buffer_failed");
+        assert_eq!(xbox_diags[2].host_error, Some(GpuError::DeviceLost));
+        assert_eq!(
+            xbox_diags[2].heap,
+            Some(ResourceHeapDiag::XboxPlacedX {
+                memory_class: MemoryClass::Device,
+                location_present: true,
+            })
+        );
+        let formatted_x = format_create_resource_failure(&xbox_diags[2]);
+        assert!(
+            formatted_x.contains("locationPresent=true"),
+            "{formatted_x}"
+        );
+        assert!(!formatted_x.contains("12345678"), "{formatted_x}");
+        assert!(!formatted_x.contains("9abc"), "{formatted_x}");
     }
 }

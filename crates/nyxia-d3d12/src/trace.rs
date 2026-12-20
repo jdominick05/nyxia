@@ -25,7 +25,9 @@ use crate::com::{
     IID_IDXGI_OBJECT, IID_IDXGI_SWAP_CHAIN, IID_IDXGI_SWAP_CHAIN1, IID_IDXGI_SWAP_CHAIN2,
     IID_IDXGI_SWAP_CHAIN3, IID_IUNKNOWN, S_FALSE, S_OK,
 };
+use gantry_host_api::GpuError;
 use gantry_host_api::descriptor::DescriptorKind;
+use gantry_host_api::resource::MemoryClass;
 
 use crate::dxgi::DXGI_ERROR_NOT_FOUND;
 use crate::exports::GuestVirtualAllocation;
@@ -34,9 +36,9 @@ use crate::types::{
     D3D12_BARRIER_LAYOUT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
     D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_DESC, D3D12_HEAP_FLAGS,
-    D3D12_HEAP_PROPERTIES, D3D12_QUERY_HEAP_DESC, D3D12_RESOURCE_DESC, D3D12_SAMPLER_DESC_X,
-    D3D12_SAMPLER_DESC2, D3D12_SHADER_CACHE_SESSION_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_X,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC_X,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_QUERY_HEAP_DESC, D3D12_RESOURCE_DESC,
+    D3D12_SAMPLER_DESC_X, D3D12_SAMPLER_DESC2, D3D12_SHADER_CACHE_SESSION_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_X, D3D12_UNORDERED_ACCESS_VIEW_DESC_X,
 };
 
 /// Number of public `ID3D12Device11` vtable slots (0..=79).
@@ -2097,6 +2099,291 @@ pub fn trace_create_root_signature_failure(
         "{}",
         format_create_root_signature_failure(stage, hr, detail, nyrs)
     );
+}
+
+/// Process-wide cap for `create_resource_error` trace lines (separate from success trace caps).
+pub const CREATE_RESOURCE_ERROR_TRACE_CAP: u32 = 256;
+
+/// Initial resource state or enhanced-barrier layout recorded for a failed resource creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceInitialSpecDiag {
+    /// Legacy `D3D12_RESOURCE_STATES` bitfield.
+    State(u32),
+    /// Enhanced-barrier `D3D12_BARRIER_LAYOUT` discriminant.
+    Layout(u32),
+}
+
+/// Pointer- and address-free heap context recorded for a failed resource creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceHeapDiag {
+    /// Committed-resource heap properties and flags.
+    Committed {
+        /// Copied `D3D12_HEAP_PROPERTIES`.
+        props: D3D12_HEAP_PROPERTIES,
+        /// Caller-supplied `D3D12_HEAP_FLAGS`.
+        flags: D3D12_HEAP_FLAGS,
+    },
+    /// Placed-resource backing heap scalar metadata (no heap pointer or virtual address).
+    Placed {
+        /// Heap's `D3D12_HEAP_TYPE`.
+        heap_type: D3D12_HEAP_TYPE,
+        /// Heap's `D3D12_HEAP_FLAGS`.
+        heap_flags: D3D12_HEAP_FLAGS,
+        /// Heap's total byte size.
+        heap_size: u64,
+        /// Caller-supplied byte offset within the heap.
+        heap_offset: u64,
+        /// Classified gantry memory class for the heap.
+        memory_class: MemoryClass,
+    },
+    /// Console-origin `CreatePlacedResourceX` placement metadata (raw address never recorded).
+    XboxPlacedX {
+        /// Effective gantry memory class at the point of failure.
+        memory_class: MemoryClass,
+        /// Whether the caller passed a non-zero `ResourceLocation`.
+        location_present: bool,
+    },
+}
+
+/// Structured, pointer- and address-free failure context for D3D12 resource-creation calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreateResourceFailureDiag {
+    /// Static COM method name (e.g. `CreateCommittedResource3`).
+    pub method: &'static str,
+    /// Vtable slot index of `method`.
+    pub slot: u32,
+    /// Static failure reason label describing the exact failing branch.
+    pub stage: &'static str,
+    /// Returned failing `HRESULT` (`< 0`).
+    pub hr: HRESULT,
+    /// Copied resource descriptor prefix, when read before failing.
+    pub desc: Option<D3D12_RESOURCE_DESC>,
+    /// Legacy initial resource state or enhanced-barrier initial layout, when known.
+    pub initial: Option<ResourceInitialSpecDiag>,
+    /// Whether `pOptimizedClearValue` was non-null.
+    pub clear_present: bool,
+    /// Whether `pProtectedSession` was non-null.
+    pub protected_present: bool,
+    /// Caller-supplied `NumCastableFormats` count.
+    pub castable_formats: u32,
+    /// Pointer-free heap context, when available.
+    pub heap: Option<ResourceHeapDiag>,
+    /// Computed footprint or host memory requirement size in bytes, when available.
+    pub footprint_bytes: Option<u64>,
+    /// Host memory requirement alignment in bytes, when available.
+    pub alloc_align: Option<u64>,
+    /// Effective gantry memory class, when classified.
+    pub memory_class: Option<MemoryClass>,
+    /// Underlying gantry host error, when a host call failed.
+    pub host_error: Option<GpuError>,
+}
+
+impl CreateResourceFailureDiag {
+    /// Build a minimal failure diagnostic record with all optional fields unset.
+    #[must_use]
+    pub const fn new(method: &'static str, slot: u32, stage: &'static str, hr: HRESULT) -> Self {
+        Self {
+            method,
+            slot,
+            stage,
+            hr,
+            desc: None,
+            initial: None,
+            clear_present: false,
+            protected_present: false,
+            castable_formats: 0,
+            heap: None,
+            footprint_bytes: None,
+            alloc_align: None,
+            memory_class: None,
+            host_error: None,
+        }
+    }
+}
+
+const fn memory_class_label(class: MemoryClass) -> &'static str {
+    match class {
+        MemoryClass::Device => "Device",
+        MemoryClass::Upload => "Upload",
+        MemoryClass::Readback => "Readback",
+    }
+}
+
+fn format_gpu_error_summary(err: GpuError) -> String {
+    match err {
+        GpuError::OutOfMemory => "OutOfMemory".to_string(),
+        GpuError::DeviceLost => "DeviceLost".to_string(),
+        GpuError::InvalidHandle => "InvalidHandle".to_string(),
+        GpuError::OutOfRange => "OutOfRange".to_string(),
+        GpuError::Timeout => "Timeout".to_string(),
+        GpuError::SurfaceLost => "SurfaceLost".to_string(),
+        GpuError::OutOfDate => "OutOfDate".to_string(),
+        GpuError::InvalidArgument(msg) => {
+            let clean = sanitize_root_sig_error_detail(msg).replace('"', "'");
+            format!("InvalidArgument(\"{clean}\")")
+        }
+        GpuError::Unsupported(msg) => {
+            let clean = sanitize_root_sig_error_detail(msg).replace('"', "'");
+            format!("Unsupported(\"{clean}\")")
+        }
+        other => {
+            let clean = sanitize_root_sig_error_detail(other.message()).replace('"', "'");
+            format!("Other(\"{clean}\")")
+        }
+    }
+}
+
+/// Pure single-line formatter for failed D3D12 resource-creation diagnostics.
+///
+/// Emits only method name, slot, static stage label, formatted `HRESULT`, scalar descriptor /
+/// heap / allocation metadata, and sanitized `GpuError` variant + static message. Never emits
+/// raw pointers, guest addresses, or `this` values.
+#[must_use]
+pub fn format_create_resource_failure(diag: &CreateResourceFailureDiag) -> String {
+    let mut out = format!(
+        "[nyxia-d3d12] create_resource_error method={} slot={} stage={} hr={}",
+        diag.method,
+        diag.slot,
+        diag.stage,
+        format_hr(diag.hr),
+    );
+    if let Some(rd) = diag.desc {
+        let _ = write!(
+            &mut out,
+            " desc={{dim={}, width={}, height={}, depthOrArray={}, mips={}, format={}, sampleCount={}, sampleQuality={}, layout={}, flags={:#x}, align={:#x}}}",
+            rd.dimension,
+            rd.width,
+            rd.height,
+            rd.depth_or_array_size,
+            rd.mip_levels,
+            rd.format,
+            rd.sample_desc.count,
+            rd.sample_desc.quality,
+            rd.layout,
+            rd.flags,
+            rd.alignment,
+        );
+    }
+    match diag.initial {
+        Some(ResourceInitialSpecDiag::State(state)) => {
+            let _ = write!(&mut out, " initialState={state:#x}");
+        }
+        Some(ResourceInitialSpecDiag::Layout(layout)) => {
+            let _ = write!(&mut out, " initialLayout={layout}");
+        }
+        None => {}
+    }
+    let _ = write!(
+        &mut out,
+        " clear={} protected={} castableFormats={}",
+        if diag.clear_present {
+            "present"
+        } else {
+            "null"
+        },
+        if diag.protected_present {
+            "present"
+        } else {
+            "null"
+        },
+        diag.castable_formats,
+    );
+    match diag.heap {
+        Some(ResourceHeapDiag::Committed { props, flags }) => {
+            let _ = write!(
+                &mut out,
+                " heap={{type={}, cpuPage={}, pool={}, creationMask={:#x}, visibleMask={:#x}, heapFlags={flags:#x}}}",
+                props.ty,
+                props.cpu_page_property,
+                props.memory_pool_preference,
+                props.creation_node_mask,
+                props.visible_node_mask,
+            );
+        }
+        Some(ResourceHeapDiag::Placed {
+            heap_type,
+            heap_flags,
+            heap_size,
+            heap_offset,
+            memory_class,
+        }) => {
+            let _ = write!(
+                &mut out,
+                " heap={{heapType={heap_type}, heapFlags={heap_flags:#x}, heapSize={heap_size:#x}, heapOffset={heap_offset:#x}, memoryClass={}}}",
+                memory_class_label(memory_class),
+            );
+        }
+        Some(ResourceHeapDiag::XboxPlacedX {
+            memory_class,
+            location_present,
+        }) => {
+            let _ = write!(
+                &mut out,
+                " heap={{memoryClass={}, locationPresent={location_present}}}",
+                memory_class_label(memory_class),
+            );
+        }
+        None => {}
+    }
+    if let Some(footprint) = diag.footprint_bytes {
+        let _ = write!(&mut out, " footprintBytes={footprint}");
+    }
+    if let Some(align) = diag.alloc_align {
+        let _ = write!(&mut out, " allocAlign={align}");
+    }
+    if let Some(class) = diag.memory_class {
+        let _ = write!(&mut out, " memoryClass={}", memory_class_label(class));
+    }
+    if let Some(err) = diag.host_error {
+        let _ = write!(&mut out, " hostError={}", format_gpu_error_summary(err));
+    }
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    static CAPTURED_CREATE_RESOURCE_FAILURES: std::cell::RefCell<Option<Vec<CreateResourceFailureDiag>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_captured_create_resource_failures<R>(
+    f: impl FnOnce() -> R,
+) -> (R, Vec<CreateResourceFailureDiag>) {
+    let prev = CAPTURED_CREATE_RESOURCE_FAILURES.with(|slot| slot.borrow_mut().replace(Vec::new()));
+    let result = f();
+    let captured = CAPTURED_CREATE_RESOURCE_FAILURES.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let out = guard.take().unwrap_or_default();
+        *guard = prev;
+        out
+    });
+    (result, captured)
+}
+
+/// Emit one rate-limited `create_resource_error` line when `NYXIA_TRACE_D3D12` is enabled
+/// and `diag.hr < 0`.
+///
+/// Uses a dedicated saturating budget ([`CREATE_RESOURCE_ERROR_TRACE_CAP`]) independent of
+/// all 64-call success-path trace caps. When disabled or `hr >= 0`, returns immediately with
+/// zero allocations and zero atomic writes.
+pub fn trace_create_resource_failure(diag: &CreateResourceFailureDiag) {
+    #[cfg(test)]
+    if diag.hr < 0 {
+        CAPTURED_CREATE_RESOURCE_FAILURES.with(|slot| {
+            if let Some(buf) = slot.borrow_mut().as_mut() {
+                buf.push(*diag);
+            }
+        });
+    }
+    if !d3d12_trace_enabled() || diag.hr >= 0 {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, CREATE_RESOURCE_ERROR_TRACE_CAP) {
+        return;
+    }
+    eprintln!("{}", format_create_resource_failure(diag));
 }
 
 /// Classify a [`crate::shader::ShaderBridgeError`] into a privacy-safe category and static label.
@@ -4841,5 +5128,169 @@ mod tests {
 
         // Disabled emitter must be a safe zero-work no-op.
         trace_create_root_signature_failure("host", E_FAIL, "ignored", Some(&nyrs));
+    }
+
+    #[test]
+    fn format_create_resource_failure_covers_all_fields_and_omits_raw_addresses() {
+        use gantry_host_api::GpuError;
+        use gantry_host_api::resource::MemoryClass;
+
+        let rd = D3D12_RESOURCE_DESC {
+            dimension: 3,
+            alignment: 0x10000,
+            width: 512,
+            height: 256,
+            depth_or_array_size: 4,
+            mip_levels: 3,
+            format: 28,
+            sample_desc: crate::types::DXGI_SAMPLE_DESC {
+                count: 4,
+                quality: 2,
+            },
+            layout: 0,
+            flags: 0x5,
+        };
+        let hp = D3D12_HEAP_PROPERTIES {
+            ty: 1,
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        };
+
+        let committed_diag = CreateResourceFailureDiag {
+            method: "CreateCommittedResource3",
+            slot: 76,
+            stage: "host_create_texture_failed",
+            hr: E_OUTOFMEMORY,
+            desc: Some(rd),
+            initial: Some(ResourceInitialSpecDiag::Layout(3)),
+            clear_present: true,
+            protected_present: false,
+            castable_formats: 2,
+            heap: Some(ResourceHeapDiag::Committed {
+                props: hp,
+                flags: 0x40,
+            }),
+            footprint_bytes: Some(1_048_576),
+            alloc_align: Some(65_536),
+            memory_class: Some(MemoryClass::Device),
+            host_error: Some(GpuError::InvalidArgument("bad \"extent\"\nnext")),
+        };
+        let committed_line = format_create_resource_failure(&committed_diag);
+        assert_eq!(
+            committed_line,
+            "[nyxia-d3d12] create_resource_error method=CreateCommittedResource3 slot=76 stage=host_create_texture_failed hr=0x8007000e (E_OUTOFMEMORY) desc={dim=3, width=512, height=256, depthOrArray=4, mips=3, format=28, sampleCount=4, sampleQuality=2, layout=0, flags=0x5, align=0x10000} initialLayout=3 clear=present protected=null castableFormats=2 heap={type=1, cpuPage=0, pool=0, creationMask=0x1, visibleMask=0x1, heapFlags=0x40} footprintBytes=1048576 allocAlign=65536 memoryClass=Device hostError=InvalidArgument(\"bad 'extent' next\")"
+        );
+
+        let placed_diag = CreateResourceFailureDiag {
+            method: "CreatePlacedResource2",
+            slot: 77,
+            stage: "heap_offset_invalid",
+            hr: E_INVALIDARG,
+            desc: Some(rd),
+            initial: Some(ResourceInitialSpecDiag::State(0x8)),
+            clear_present: false,
+            protected_present: false,
+            castable_formats: 0,
+            heap: Some(ResourceHeapDiag::Placed {
+                heap_type: 1,
+                heap_flags: 0x40,
+                heap_size: 0x20_0000,
+                heap_offset: 0x1_0000,
+                memory_class: MemoryClass::Device,
+            }),
+            footprint_bytes: Some(0x10_0000),
+            alloc_align: Some(0x1_0000),
+            memory_class: Some(MemoryClass::Device),
+            host_error: Some(GpuError::Unsupported("placed aliasing")),
+        };
+        let placed_line = format_create_resource_failure(&placed_diag);
+        assert!(placed_line.contains("initialState=0x8"), "{placed_line}");
+        assert!(
+            placed_line.contains(
+                "heap={heapType=1, heapFlags=0x40, heapSize=0x200000, heapOffset=0x10000, memoryClass=Device}"
+            ),
+            "{placed_line}"
+        );
+        assert!(
+            placed_line.contains("hostError=Unsupported(\"placed aliasing\")"),
+            "{placed_line}"
+        );
+
+        let xbox_diag = CreateResourceFailureDiag {
+            method: "XboxCreatePlacedResourceX",
+            slot: 133,
+            stage: "host_map_failed",
+            hr: E_FAIL,
+            desc: Some(rd),
+            initial: Some(ResourceInitialSpecDiag::Layout(0)),
+            clear_present: false,
+            protected_present: false,
+            castable_formats: 0,
+            heap: Some(ResourceHeapDiag::XboxPlacedX {
+                memory_class: MemoryClass::Upload,
+                location_present: true,
+            }),
+            footprint_bytes: None,
+            alloc_align: None,
+            memory_class: Some(MemoryClass::Upload),
+            host_error: Some(GpuError::DeviceLost),
+        };
+        let xbox_line = format_create_resource_failure(&xbox_diag);
+        assert!(
+            xbox_line.contains("heap={memoryClass=Upload, locationPresent=true}"),
+            "{xbox_line}"
+        );
+        assert!(xbox_line.contains("hostError=DeviceLost"), "{xbox_line}");
+        assert!(!xbox_line.contains("this="), "{xbox_line}");
+        assert!(!xbox_line.contains("location=0x"), "{xbox_line}");
+
+        // Verify all fixed GpuError variants format cleanly.
+        assert_eq!(
+            format_gpu_error_summary(GpuError::OutOfMemory),
+            "OutOfMemory"
+        );
+        assert_eq!(
+            format_gpu_error_summary(GpuError::InvalidHandle),
+            "InvalidHandle"
+        );
+        assert_eq!(format_gpu_error_summary(GpuError::OutOfRange), "OutOfRange");
+        assert_eq!(format_gpu_error_summary(GpuError::Timeout), "Timeout");
+        assert_eq!(
+            format_gpu_error_summary(GpuError::SurfaceLost),
+            "SurfaceLost"
+        );
+        assert_eq!(format_gpu_error_summary(GpuError::OutOfDate), "OutOfDate");
+    }
+
+    #[test]
+    fn create_resource_error_trace_budget_and_disabled_noop() {
+        assert_eq!(CREATE_RESOURCE_ERROR_TRACE_CAP, 256);
+        let cap = AtomicU32::new(0);
+        for _ in 0..CREATE_RESOURCE_ERROR_TRACE_CAP {
+            assert!(take_saturating_trace_budget(
+                &cap,
+                CREATE_RESOURCE_ERROR_TRACE_CAP
+            ));
+        }
+        assert!(!take_saturating_trace_budget(
+            &cap,
+            CREATE_RESOURCE_ERROR_TRACE_CAP
+        ));
+        assert_eq!(cap.load(Ordering::Relaxed), CREATE_RESOURCE_ERROR_TRACE_CAP);
+
+        let success = CreateResourceFailureDiag::new("CreateCommittedResource", 27, "ok", S_OK);
+        let probe = CreateResourceFailureDiag::new("CreateReservedResource2", 78, "probe", S_FALSE);
+        let failure =
+            CreateResourceFailureDiag::new("CreateReservedResource", 30, "stub_notimpl", E_NOTIMPL);
+        let (_, captured) = with_captured_create_resource_failures(|| {
+            trace_create_resource_failure(&success);
+            trace_create_resource_failure(&probe);
+            trace_create_resource_failure(&failure);
+        });
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].stage, "stub_notimpl");
+        assert_eq!(captured[0].slot, 30);
     }
 }
