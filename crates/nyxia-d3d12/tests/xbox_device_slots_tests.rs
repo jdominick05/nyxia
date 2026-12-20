@@ -2699,6 +2699,9 @@ mod uma_placed_sync_tests {
         create_calls: Mutex<Vec<BufferDesc>>,
         import_calls: Mutex<Vec<(BufferDesc, usize)>>,
         events: Mutex<Vec<String>>,
+        tex_creates: Mutex<Vec<(TextureId, TextureDesc)>>,
+        tex_view_creates: Mutex<Vec<(TextureViewId, TextureViewDesc)>>,
+        tex_events: Mutex<Vec<String>>,
     }
 
     impl UmaRecordingHost {
@@ -2713,6 +2716,9 @@ mod uma_placed_sync_tests {
                 create_calls: Mutex::new(Vec::new()),
                 import_calls: Mutex::new(Vec::new()),
                 events: Mutex::new(Vec::new()),
+                tex_creates: Mutex::new(Vec::new()),
+                tex_view_creates: Mutex::new(Vec::new()),
+                tex_events: Mutex::new(Vec::new()),
             }
         }
 
@@ -2826,18 +2832,42 @@ mod uma_placed_sync_tests {
         }
         fn unmap_buffer(&self, _range: MappedRange<'_>) {}
         fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
-            self.inner.create_texture(desc)
+            let id = self.inner.create_texture(desc)?;
+            self.tex_creates.lock().unwrap().push((id, *desc));
+            self.tex_events.lock().unwrap().push(format!(
+                "create_tex:{}:{}",
+                id.index(),
+                id.generation()
+            ));
+            Ok(id)
         }
         fn destroy_texture(&self, texture: TextureId) {
+            self.tex_events.lock().unwrap().push(format!(
+                "destroy_tex:{}:{}",
+                texture.index(),
+                texture.generation()
+            ));
             self.inner.destroy_texture(texture);
         }
         fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
             self.inner.texture_desc(texture)
         }
         fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
-            self.inner.create_texture_view(desc)
+            let id = self.inner.create_texture_view(desc)?;
+            self.tex_view_creates.lock().unwrap().push((id, *desc));
+            self.tex_events.lock().unwrap().push(format!(
+                "create_view:{}:{}",
+                id.index(),
+                id.generation()
+            ));
+            Ok(id)
         }
         fn destroy_texture_view(&self, view: TextureViewId) {
+            self.tex_events.lock().unwrap().push(format!(
+                "destroy_view:{}:{}",
+                view.index(),
+                view.generation()
+            ));
             self.inner.destroy_texture_view(view);
         }
         fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
@@ -3461,6 +3491,542 @@ mod uma_placed_sync_tests {
             MemoryClass::Device
         );
         assert_eq!(unsafe { release_com(res_ptr) }, 0);
+        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+    }
+
+    unsafe fn call_slot70_tex(
+        dev_ptr: *mut c_void,
+        rdesc: &D3D12_RESOURCE_DESC,
+        sdesc: &super::D3D12_SHADER_RESOURCE_VIEW_DESC_X,
+        dest: super::D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> super::HRESULT {
+        let vtbl = unsafe { *(dev_ptr as *const *const usize) };
+        let slot70 = unsafe { transmute::<usize, super::Slot70Fn>(*vtbl.add(70)) };
+        unsafe {
+            slot70(
+                dev_ptr,
+                std::ptr::from_ref(rdesc).cast_mut().cast(),
+                std::ptr::from_ref(sdesc) as u64,
+                dest.ptr as *const _,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    fn create_heap(
+        dev_ptr: *mut c_void,
+        ty: u32,
+        count: u32,
+    ) -> (*mut c_void, super::D3D12_CPU_DESCRIPTOR_HANDLE) {
+        let heap = super::create_descriptor_heap(dev_ptr, ty, count);
+        let base = super::heap_cpu_start(heap);
+        (heap, base)
+    }
+
+    #[test]
+    fn create_srv_x_placed_2d_reuses_texture_unpacks_mips_and_unregisters_on_release() {
+        use super::{
+            CpuDescriptorSlot, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_X, DXGI_FORMAT_R8G8B8A8_UNORM, Format, read_heap_slot,
+        };
+        use gantry_host_api::resource::TextureViewDimension;
+        use nyxia_d3d12::types::D3D12_SRV_DIMENSION_TEXTURE2D;
+
+        const GUEST_VA: u64 = 0x0000_0500_0000_0000;
+        let host = Arc::new(UmaRecordingHost::new(None));
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), None, None);
+        let (heap, base) = create_heap(dev_ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8);
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+
+        let mut rd = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            64,
+            64,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        rd.mip_levels = 4;
+
+        let res_ptr = unsafe { call_slot133(dev_ptr, GUEST_VA, &rd) };
+        let res = unsafe { &*(res_ptr as *const ID3D12Resource) };
+        let ResourceHandle::Texture {
+            id: placed_id,
+            format: placed_fmt,
+        } = res.state.inner.handle
+        else {
+            panic!("expected placed texture handle");
+        };
+        assert_eq!(placed_fmt, Format::R8G8B8A8Unorm);
+        assert_eq!(res.state.inner.gpu_address, 0);
+        assert_eq!(host.tex_creates.lock().unwrap().len(), 1);
+
+        let reg_entry = dev
+            .state
+            .texture_addrs
+            .resolve(GUEST_VA)
+            .expect("placed texture registered by guest VA");
+        assert_eq!(reg_entry.texture_id, placed_id);
+        assert_eq!(reg_entry.mip_levels, 4);
+        assert_eq!(reg_entry.width, 64);
+        assert_eq!(reg_entry.height, 64);
+        assert_eq!(reg_entry.depth_or_array, 1);
+
+        // Slot 0: packed MostDetailedMip=1, MipLevels=2.
+        let srv_sub = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            first_element_or_mip: (2u64 << 32) | 1u64,
+            gpu_virtual_address: GUEST_VA,
+            ..Default::default()
+        };
+        let slot0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base.ptr };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd, &srv_sub, slot0) },
+            S_OK
+        );
+        assert_eq!(host.tex_creates.lock().unwrap().len(), 1);
+        let (view0_id, view0_desc) = host.tex_view_creates.lock().unwrap()[0];
+        assert_eq!(view0_desc.texture, placed_id);
+        assert_eq!(view0_desc.dimension, TextureViewDimension::D2);
+        assert_eq!(view0_desc.format, Format::R8G8B8A8Unorm);
+        assert_eq!(view0_desc.base_mip, 1);
+        assert_eq!(view0_desc.mip_count, 2);
+        assert_eq!(
+            read_heap_slot(heap, 0),
+            CpuDescriptorSlot::Shader(Descriptor::Texture(view0_id))
+        );
+
+        // Slot 1: MostDetailedMip=1, MipLevels=u32::MAX (-1 -> all 3 remaining mips).
+        let srv_all_rem = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            first_element_or_mip: (u64::from(u32::MAX) << 32) | 1u64,
+            ..srv_sub
+        };
+        let slot1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base.ptr + 32 };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd, &srv_all_rem, slot1) },
+            S_OK
+        );
+        assert_eq!(host.tex_creates.lock().unwrap().len(), 1);
+        let (view1_id, view1_desc) = host.tex_view_creates.lock().unwrap()[1];
+        assert_eq!(view1_desc.texture, placed_id);
+        assert_eq!(view1_desc.base_mip, 1);
+        assert_eq!(view1_desc.mip_count, 3);
+        assert_eq!(
+            read_heap_slot(heap, 1),
+            CpuDescriptorSlot::Shader(Descriptor::Texture(view1_id))
+        );
+
+        // Slot 2: live-probe value 4294967296 (0x1_0000_0000 -> MostDetailedMip=0, MipLevels=1).
+        let srv_probe = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            first_element_or_mip: 4_294_967_296,
+            ..srv_sub
+        };
+        let slot2 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base.ptr + 64 };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd, &srv_probe, slot2) },
+            S_OK
+        );
+        let (_, view2_desc) = host.tex_view_creates.lock().unwrap()[2];
+        assert_eq!(view2_desc.base_mip, 0);
+        assert_eq!(view2_desc.mip_count, 1);
+
+        // Releasing the placed resource unregisters its VA before destroying the host texture.
+        assert_eq!(unsafe { release_com(res_ptr) }, 0);
+        assert!(dev.state.texture_addrs.resolve(GUEST_VA).is_none());
+        let tex_events = host.tex_events.lock().unwrap().clone();
+        assert!(tex_events.contains(&format!(
+            "destroy_tex:{}:{}",
+            placed_id.index(),
+            placed_id.generation()
+        )));
+
+        assert_eq!(unsafe { release_com(heap) }, 0);
+        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+    }
+
+    #[test]
+    fn create_srv_x_inline_dimensions_typeless_cache_and_drop() {
+        use super::{
+            CpuDescriptorSlot, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_SHADER_RESOURCE_VIEW_DESC_X,
+            DXGI_FORMAT_R8G8B8A8_UNORM, Format, read_heap_slot,
+        };
+        use gantry_host_api::resource::TextureViewDimension;
+        use nyxia_d3d12::types::{
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE,
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        };
+
+        let host = Arc::new(UmaRecordingHost::new(None));
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), None, None);
+        let (heap, base) = create_heap(dev_ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16);
+        let slot = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: base.ptr + i * 32,
+        };
+
+        // 0: Inline Texture2D with typeless resource format + sRGB SRV format + mip_levels=0 (full chain).
+        let mut rd_2d = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            32,
+            16,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        rd_2d.mip_levels = 0; // expands to 6 mips for max(32, 16) = 32
+        let srv_2d = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            first_element_or_mip: u64::from(u32::MAX) << 32,
+            gpu_virtual_address: 0x0000_0600_0000_1000,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_2d, &srv_2d, slot(0)) },
+            S_OK
+        );
+        let (tex2d_id, tex2d_desc) = host.tex_creates.lock().unwrap()[0];
+        assert_eq!(tex2d_desc.format, Format::R8G8B8A8UnormSrgb);
+        assert_eq!(tex2d_desc.mip_levels, 6);
+        let (view2d_id, view2d_desc) = host.tex_view_creates.lock().unwrap()[0];
+        assert_eq!(view2d_desc.texture, tex2d_id);
+        assert_eq!(view2d_desc.dimension, TextureViewDimension::D2);
+        assert_eq!(view2d_desc.format, Format::R8G8B8A8UnormSrgb);
+        assert_eq!(view2d_desc.base_mip, 0);
+        assert_eq!(view2d_desc.mip_count, 6);
+        assert_eq!(
+            read_heap_slot(heap, 0),
+            CpuDescriptorSlot::Shader(Descriptor::Texture(view2d_id))
+        );
+
+        // 1: Repeated call with same VA/desc reuses cached inline texture.
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_2d, &srv_2d, slot(1)) },
+            S_OK
+        );
+        assert_eq!(host.tex_creates.lock().unwrap().len(), 1);
+        let (_, view2d_repeat) = host.tex_view_creates.lock().unwrap()[1];
+        assert_eq!(view2d_repeat.texture, tex2d_id);
+
+        // 2: Inline Texture3D.
+        let mut rd_3d = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            8,
+            8,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        rd_3d.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        rd_3d.depth_or_array_size = 4;
+        rd_3d.mip_levels = 1;
+        let srv_3d = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+            first_element_or_mip: 1u64 << 32,
+            gpu_virtual_address: 0x0000_0600_0000_2000,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_3d, &srv_3d, slot(2)) },
+            S_OK
+        );
+        let (tex3d_id, tex3d_desc) = host.tex_creates.lock().unwrap()[1];
+        assert_eq!(tex3d_desc.depth, 4);
+        assert_eq!(tex3d_desc.array_layers, 1);
+        let (view3d_id, view3d_desc) = host.tex_view_creates.lock().unwrap()[2];
+        assert_eq!(view3d_desc.texture, tex3d_id);
+        assert_eq!(view3d_desc.dimension, TextureViewDimension::D3);
+        assert_eq!(view3d_desc.layer_count, 1);
+        assert_eq!(
+            read_heap_slot(heap, 2),
+            CpuDescriptorSlot::Shader(Descriptor::Texture(view3d_id))
+        );
+
+        // 3: Inline TextureCube.
+        let mut rd_cube = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            32,
+            32,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        rd_cube.depth_or_array_size = 6;
+        let srv_cube = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            first_element_or_mip: 1u64 << 32,
+            gpu_virtual_address: 0x0000_0600_0000_3000,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_cube, &srv_cube, slot(3)) },
+            S_OK
+        );
+        let (tex_cube_id, _) = host.tex_creates.lock().unwrap()[2];
+        let (_, view_cube_desc) = host.tex_view_creates.lock().unwrap()[3];
+        assert_eq!(view_cube_desc.texture, tex_cube_id);
+        assert_eq!(view_cube_desc.dimension, TextureViewDimension::Cube);
+        assert_eq!(view_cube_desc.base_layer, 0);
+        assert_eq!(view_cube_desc.layer_count, 6);
+
+        // 4: Inline Texture2DArray (slice range 2..6 of 8 layers).
+        let mut rd_arr = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            16,
+            16,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        rd_arr.depth_or_array_size = 8;
+        let srv_arr = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            first_element_or_mip: 1u64 << 32,
+            num_elements_or_mips: 2,  // FirstArraySlice
+            structure_byte_stride: 4, // ArraySize
+            gpu_virtual_address: 0x0000_0600_0000_4000,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_arr, &srv_arr, slot(4)) },
+            S_OK
+        );
+        let (tex_arr_id, _) = host.tex_creates.lock().unwrap()[3];
+        let (_, view_arr_desc) = host.tex_view_creates.lock().unwrap()[4];
+        assert_eq!(view_arr_desc.texture, tex_arr_id);
+        assert_eq!(view_arr_desc.dimension, TextureViewDimension::D2Array);
+        assert_eq!(view_arr_desc.base_layer, 2);
+        assert_eq!(view_arr_desc.layer_count, 4);
+
+        // 5: Inline Texture1D.
+        let mut rd_1d = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            64,
+            1,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        rd_1d.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+        rd_1d.depth_or_array_size = 1;
+        rd_1d.mip_levels = 1;
+        let srv_1d = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE1D,
+            first_element_or_mip: 1u64 << 32,
+            gpu_virtual_address: 0x0000_0600_0000_5000,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_1d, &srv_1d, slot(5)) },
+            S_OK
+        );
+        let (_, view_1d_desc) = host.tex_view_creates.lock().unwrap()[5];
+        assert_eq!(view_1d_desc.dimension, TextureViewDimension::D1);
+        assert_eq!(view_1d_desc.layer_count, 1);
+
+        // 6: Inline TextureCubeArray (2 cubes = 12 layers).
+        let mut rd_ca = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            16,
+            16,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        rd_ca.depth_or_array_size = 12;
+        let srv_ca = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+            first_element_or_mip: 1u64 << 32,
+            num_elements_or_mips: 0,  // First2DArrayFace
+            structure_byte_stride: 2, // NumCubes
+            gpu_virtual_address: 0x0000_0600_0000_6000,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_ca, &srv_ca, slot(6)) },
+            S_OK
+        );
+        let (_, view_ca_desc) = host.tex_view_creates.lock().unwrap()[6];
+        assert_eq!(view_ca_desc.dimension, TextureViewDimension::CubeArray);
+        assert_eq!(view_ca_desc.base_layer, 0);
+        assert_eq!(view_ca_desc.layer_count, 12);
+
+        let created_tex_count = host.tex_creates.lock().unwrap().len();
+        let created_view_count = host.tex_view_creates.lock().unwrap().len();
+        assert_eq!(created_tex_count, 6);
+        assert_eq!(created_view_count, 7);
+
+        // Dropping device destroys all inline views BEFORE destroying inline textures.
+        assert_eq!(unsafe { release_com(heap) }, 0);
+        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+
+        let events = host.tex_events.lock().unwrap().clone();
+        let last_view_destroy = events
+            .iter()
+            .rposition(|e| e.starts_with("destroy_view:"))
+            .expect("inline views destroyed on device drop");
+        let first_tex_destroy = events
+            .iter()
+            .position(|e| e.starts_with("destroy_tex:"))
+            .expect("inline textures destroyed on device drop");
+        assert!(last_view_destroy < first_tex_destroy);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.starts_with("destroy_view:"))
+                .count(),
+            created_view_count
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.starts_with("destroy_tex:"))
+                .count(),
+            created_tex_count
+        );
+    }
+
+    #[test]
+    fn create_srv_x_texture_negative_cases_fail_closed() {
+        use super::{
+            CpuDescriptorSlot, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_X, DXGI_FORMAT_R8G8B8A8_UNORM, read_heap_slot,
+        };
+        use nyxia_d3d12::types::{
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+        };
+
+        let host = Arc::new(UmaRecordingHost::new(None));
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), None, None);
+        let (heap, base) = create_heap(dev_ptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8);
+        let slot = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: base.ptr + i * 32,
+        };
+
+        let mut rd_2d = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            32,
+            16,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        rd_2d.mip_levels = 2;
+
+        // 0: Zero GPU VA -> unmapped-va, no texture created.
+        let srv_zero_va = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            gpu_virtual_address: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_2d, &srv_zero_va, slot(0)) },
+            S_OK
+        );
+        assert_eq!(read_heap_slot(heap, 0), CpuDescriptorSlot::Empty);
+
+        // 1: Mismatched resource vs view dimension (2D resource, 3D SRV).
+        let srv_mismatch_3d = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+            gpu_virtual_address: 0x0000_0700_0000_1000,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_2d, &srv_mismatch_3d, slot(1)) },
+            S_OK
+        );
+        assert_eq!(read_heap_slot(heap, 1), CpuDescriptorSlot::Empty);
+
+        // 2: Mismatched resource vs view dimension (1D resource, Cube SRV).
+        let mut rd_1d = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            32,
+            1,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        rd_1d.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+        rd_1d.depth_or_array_size = 6;
+        rd_1d.mip_levels = 1;
+        let srv_mismatch_cube = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            gpu_virtual_address: 0x0000_0700_0000_2000,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_1d, &srv_mismatch_cube, slot(2)) },
+            S_OK
+        );
+        assert_eq!(read_heap_slot(heap, 2), CpuDescriptorSlot::Empty);
+
+        // 3: Out-of-range MostDetailedMip (2 >= mip_levels 2).
+        let srv_oob_mip = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            first_element_or_mip: (1u64 << 32) | 2u64,
+            gpu_virtual_address: 0x0000_0700_0000_3000,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_2d, &srv_oob_mip, slot(3)) },
+            S_OK
+        );
+        assert_eq!(read_heap_slot(heap, 3), CpuDescriptorSlot::Empty);
+
+        // 4: Out-of-range FirstArraySlice for Texture2DArray.
+        let srv_oob_slice = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            num_elements_or_mips: 4,
+            structure_byte_stride: 1,
+            gpu_virtual_address: 0x0000_0700_0000_3000,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_2d, &srv_oob_slice, slot(4)) },
+            S_OK
+        );
+        assert_eq!(read_heap_slot(heap, 4), CpuDescriptorSlot::Empty);
+
+        // 5: Non-square TextureCube fails closed.
+        let mut rd_rect_6 = rd_2d;
+        rd_rect_6.depth_or_array_size = 6;
+        let srv_rect_cube = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            gpu_virtual_address: 0x0000_0700_0000_4000,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_rect_6, &srv_rect_cube, slot(5)) },
+            S_OK
+        );
+        assert_eq!(read_heap_slot(heap, 5), CpuDescriptorSlot::Empty);
+
+        // 6: Unaligned First2DArrayFace for TextureCubeArray fails closed.
+        let mut rd_ca = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            16,
+            16,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        rd_ca.depth_or_array_size = 12;
+        let srv_bad_ca = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+            num_elements_or_mips: 3, // not a multiple of 6
+            structure_byte_stride: 1,
+            gpu_virtual_address: 0x0000_0700_0000_5000,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { call_slot70_tex(dev_ptr, &rd_ca, &srv_bad_ca, slot(6)) },
+            S_OK
+        );
+        assert_eq!(read_heap_slot(heap, 6), CpuDescriptorSlot::Empty);
+
+        assert!(host.tex_view_creates.lock().unwrap().is_empty());
+        assert_eq!(unsafe { release_com(heap) }, 0);
         assert_eq!(unsafe { release_com(dev_ptr) }, 0);
     }
 }

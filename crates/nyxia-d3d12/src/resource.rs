@@ -181,6 +181,8 @@ pub struct ResourceInner {
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     /// Optional guest-VA sync source for unaligned console placed upload buffers.
     guest_va_sync: Option<GuestVaSync>,
+    /// Optional cleanup hook invoked before the host resource handle is destroyed on drop.
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl ResourceInner {
@@ -377,6 +379,9 @@ impl Drop for ResourceInner {
                 }
             }
             ResourceHandle::Texture { id, .. } => {
+                if let Some(on_drop) = self.on_drop.take() {
+                    on_drop();
+                }
                 self.host.destroy_texture(id);
                 if let Some(allocation) = self.guest_allocation.take() {
                     allocation.free();
@@ -579,6 +584,38 @@ pub fn new_resource(
         None,
         None,
         None,
+        None,
+    )
+}
+
+/// Create an `ID3D12Resource` COM object with a drop hook invoked before host teardown.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_resource_with_drop_hook(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    on_drop: Box<dyn FnOnce() + Send + Sync>,
+) -> ComPtr<ID3D12Resource> {
+    new_resource_inner(
+        host,
+        handle,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        false,
+        None,
+        None,
+        None,
+        None,
+        Some(on_drop),
     )
 }
 
@@ -606,6 +643,7 @@ pub fn new_reserved_resource(
         gpu_address,
         upload_tracker,
         true,
+        None,
         None,
         None,
         None,
@@ -641,6 +679,7 @@ pub(crate) fn new_resource_with_guest_allocation(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -673,6 +712,7 @@ pub(crate) fn new_resource_with_external_host_import(
         Some(host_import_addr),
         Some(host_import_pin),
         None,
+        None,
     )
 }
 
@@ -704,6 +744,7 @@ pub(crate) fn new_resource_with_guest_va_sync(
         None,
         None,
         Some(guest_va_sync),
+        None,
     )
 }
 
@@ -722,6 +763,7 @@ fn new_resource_inner(
     external_host_import_addr: Option<usize>,
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     guest_va_sync: Option<GuestVaSync>,
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 ) -> ComPtr<ID3D12Resource> {
     let inner = Arc::new(ResourceInner {
         host,
@@ -738,6 +780,7 @@ fn new_resource_inner(
         external_host_import_addr,
         external_host_import_pin,
         guest_va_sync,
+        on_drop,
     });
     upload_tracker.register(&inner);
     let ptr = ComObject::new(

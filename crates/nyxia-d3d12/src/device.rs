@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use gantry_host_api::descriptor::{
     BufferView, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
@@ -79,8 +79,8 @@ use crate::queue::new_command_queue_for_origin;
 use crate::resource::{
     GuestAllocation, GuestVaSync, ID3D12Resource, ResourceHandle, UploadTracker,
     is_committed_readable_guest_range, is_readable_page_protection, new_reserved_resource,
-    new_resource, new_resource_with_external_host_import, new_resource_with_guest_allocation,
-    new_resource_with_guest_va_sync,
+    new_resource, new_resource_with_drop_hook, new_resource_with_external_host_import,
+    new_resource_with_guest_allocation, new_resource_with_guest_va_sync,
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::ShaderCache;
@@ -189,19 +189,22 @@ use crate::types::{
     D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR, D3D12_SHADER_CACHE_MODE_DISK,
     D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
     D3D12_SHADER_CACHE_SUPPORT_SHADER_SESSION_DELETE, D3D12_SHADER_RESOURCE_VIEW_DESC,
-    D3D12_SHADER_RESOURCE_VIEW_DESC_X, D3D12_SRV_DIMENSION_BUFFER,
-    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
-    D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_UAV_DIMENSION_BUFFER,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_X, DXGI_FORMAT,
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_BC1_UNORM,
-    DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB,
-    DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC4_SNORM,
-    DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_SF16,
-    DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB,
-    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
-    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_X, D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE1D,
+    D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE,
+    D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+    D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE,
+    D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC_X, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB,
+    DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM,
+    DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC4_UNORM,
+    DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_SF16, DXGI_FORMAT_BC6H_UF16,
+    DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D24_UNORM_S8_UINT,
+    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT,
+    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
     XBOX_CONSOLE_RESOURCE_FLAGS_MASK, d3d12_barrier_layout_to_gantry,
     d3d12_committed_resource_footprint, d3d12_depth_to_gantry,
     d3d12_guest_committed_resource_attributes, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
@@ -738,6 +741,82 @@ pub struct XboxVirtualMemoryMapping {
     pub byte_len: u64,
 }
 
+/// Registered placed-texture entry indexed by guest GPU virtual address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureVaEntry {
+    /// Backing Gantry texture handle.
+    pub texture_id: TextureId,
+    /// Backing Gantry texture format.
+    pub format: Format,
+    /// D3D12 resource dimension (`D3D12_RESOURCE_DIMENSION_TEXTURE1D/2D/3D`).
+    pub dimension: u32,
+    /// Texture width in texels.
+    pub width: u64,
+    /// Texture height in texels.
+    pub height: u32,
+    /// Depth (for 3D textures) or array layer count (for 1D/2D textures).
+    pub depth_or_array: u16,
+    /// Expanded mip level count (always `>= 1`).
+    pub mip_levels: u16,
+}
+
+/// Device-scoped registry of live placed textures keyed by guest GPU virtual address.
+///
+/// Placed textures registered by Xbox-origin `CreatePlacedResourceX` are removed before their
+/// backing host handle is destroyed on `ID3D12Resource::Release`, preventing stale `TextureId`
+/// lookups.
+#[derive(Default)]
+pub struct TextureAddressRegistry {
+    entries: RwLock<Vec<(u64, TextureVaEntry)>>,
+}
+
+impl TextureAddressRegistry {
+    /// Register a live placed texture at `gpu_va`.
+    pub fn insert(&self, gpu_va: u64, entry: TextureVaEntry) {
+        if gpu_va != 0 {
+            self.entries
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((gpu_va, entry));
+        }
+    }
+
+    /// Unregister the entry matching `(gpu_va, texture_id)`.
+    pub fn remove(&self, gpu_va: u64, texture_id: TextureId) {
+        let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = guard
+            .iter()
+            .rposition(|&(va, entry)| va == gpu_va && entry.texture_id == texture_id)
+        {
+            guard.remove(pos);
+        }
+    }
+
+    /// Look up the most recently registered placed texture at `gpu_va`.
+    pub fn resolve(&self, gpu_va: u64) -> Option<TextureVaEntry> {
+        let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .iter()
+            .rev()
+            .find(|&&(va, _)| va == gpu_va)
+            .map(|&(_, entry)| entry)
+    }
+}
+
+/// Cache key for device-owned textures synthesized inline by Xbox-origin
+/// `CreateShaderResourceViewX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct InlineTextureKey {
+    guest_va: u64,
+    dimension: u32,
+    width: u64,
+    height: u32,
+    depth_or_array: u16,
+    mip_levels: u16,
+    format: Format,
+    layout: u32,
+}
+
 /// Inner state of `ID3D12Device`.
 pub struct DeviceState {
     /// Backing Gantry `HostGpu`.
@@ -750,6 +829,12 @@ pub struct DeviceState {
     pub upload_tracker: Arc<UploadTracker>,
     /// Buffer GPU VA registry.
     pub buffer_addrs: Arc<BufferAddressRegistry>,
+    /// Placed texture GPU VA registry.
+    pub texture_addrs: Arc<TextureAddressRegistry>,
+    /// Device-owned textures synthesized inline by Xbox-origin `CreateShaderResourceViewX`.
+    pub(crate) xbox_inline_textures: Mutex<HashMap<InlineTextureKey, TextureVaEntry>>,
+    /// Device-owned texture views created over `xbox_inline_textures`, destroyed before them on drop.
+    pub(crate) xbox_inline_texture_views: Mutex<Vec<TextureViewId>>,
     /// Optional host event signaler for `ID3D12Fence::SetEventOnCompletion`.
     pub event_signaler: Option<FenceEventSignaler>,
     /// Optional guest virtual-allocation query for `ID3D12Device3::OpenExistingHeapFromAddress`.
@@ -792,13 +877,29 @@ impl Drop for DeviceState {
             .uma_imported_regions
             .get_mut()
             .unwrap_or_else(|p| p.into_inner());
-        if !imported.is_empty() {
+        let inline_views = self
+            .xbox_inline_texture_views
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
+        let inline_textures = self
+            .xbox_inline_textures
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
+        if !imported.is_empty() || !inline_views.is_empty() || !inline_textures.is_empty() {
             if self.host.wait_idle().is_ok() {
+                for view in inline_views.drain(..) {
+                    self.host.destroy_texture_view(view);
+                }
+                for (_, entry) in inline_textures.drain() {
+                    self.host.destroy_texture(entry.texture_id);
+                }
                 for (id, pin) in imported.drain(..) {
                     self.host.destroy_buffer(id);
                     drop(pin);
                 }
             } else {
+                inline_views.clear();
+                inline_textures.clear();
                 for (_id, pin) in imported.drain(..) {
                     std::mem::forget(pin);
                 }
@@ -998,6 +1099,9 @@ pub(crate) fn create_device_with_callbacks_and_origin(
             descriptors: Arc::new(DescriptorRegistry::new()),
             upload_tracker: Arc::new(UploadTracker::default()),
             buffer_addrs: Arc::new(BufferAddressRegistry::default()),
+            texture_addrs: Arc::new(TextureAddressRegistry::default()),
+            xbox_inline_textures: Mutex::new(HashMap::new()),
+            xbox_inline_texture_views: Mutex::new(Vec::new()),
             event_signaler,
             virtual_allocation_query,
             resource_allocator,
@@ -6914,10 +7018,294 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
             trace.status = "host-write-failed";
             E_FAIL
         }
+    } else if let Some(view_dimension) = match (res_desc.dimension, srv_desc.view_dimension) {
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE1D) => {
+            Some(TextureViewDimension::D1)
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2D) => {
+            Some(TextureViewDimension::D2)
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY) => {
+            Some(TextureViewDimension::D2Array)
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURE3D) => {
+            Some(TextureViewDimension::D3)
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURECUBE) => {
+            Some(TextureViewDimension::Cube)
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY) => {
+            Some(TextureViewDimension::CubeArray)
+        }
+        _ => None,
+    } {
+        if srv_desc.gpu_virtual_address == 0 {
+            trace_va_translate_miss("CreateShaderResourceViewX", "zero_va");
+            trace.status = "unmapped-va";
+            return S_OK;
+        }
+        let Some((entry, is_inline)) =
+            resolve_or_create_xbox_srv_texture(&dev.state, &res_desc, &srv_desc, trace)
+        else {
+            return S_OK;
+        };
+        let view_fmt = if srv_desc.format == DXGI_FORMAT_UNKNOWN {
+            entry.format
+        } else if let Some(fmt) = dxgi_to_format(srv_desc.format) {
+            fmt
+        } else {
+            trace.status = "unsupported_format";
+            return S_OK;
+        };
+        let tex_mips = u32::from(entry.mip_levels).max(1);
+        let tex_layers = if entry.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(entry.depth_or_array).max(1)
+        };
+        let base_mip = (srv_desc.first_element_or_mip & 0xFFFF_FFFF) as u32;
+        let raw_mip_levels = (srv_desc.first_element_or_mip >> 32) as u32;
+        if base_mip >= tex_mips {
+            trace.status = "invalid-subresource";
+            return S_OK;
+        }
+        let remaining_mips = tex_mips - base_mip;
+        let mip_count = if raw_mip_levels == u32::MAX {
+            remaining_mips
+        } else if raw_mip_levels == 0 {
+            1
+        } else {
+            raw_mip_levels.min(remaining_mips)
+        };
+        let (base_layer, layer_count) = match view_dimension {
+            TextureViewDimension::D1 | TextureViewDimension::D2 | TextureViewDimension::D3 => {
+                (0u32, 1u32)
+            }
+            TextureViewDimension::D2Array => {
+                let first = srv_desc.num_elements_or_mips;
+                if first >= tex_layers {
+                    trace.status = "invalid-subresource";
+                    return S_OK;
+                }
+                let rem = tex_layers - first;
+                let raw_count = srv_desc.structure_byte_stride;
+                let count = if raw_count == 0 || raw_count == u32::MAX {
+                    rem
+                } else {
+                    raw_count.min(rem)
+                };
+                if count == 0 {
+                    trace.status = "invalid-subresource";
+                    return S_OK;
+                }
+                (first, count)
+            }
+            TextureViewDimension::Cube => {
+                if tex_layers < 6 || entry.width != u64::from(entry.height) {
+                    trace.status = "invalid-subresource";
+                    return S_OK;
+                }
+                (0, 6)
+            }
+            TextureViewDimension::CubeArray => {
+                let first = srv_desc.num_elements_or_mips;
+                if first % 6 != 0 || first >= tex_layers || entry.width != u64::from(entry.height) {
+                    trace.status = "invalid-subresource";
+                    return S_OK;
+                }
+                let rem = tex_layers - first;
+                if rem < 6 {
+                    trace.status = "invalid-subresource";
+                    return S_OK;
+                }
+                let raw_cubes = srv_desc.structure_byte_stride;
+                let count = if raw_cubes == 0 || raw_cubes == u32::MAX {
+                    (rem / 6) * 6
+                } else {
+                    match raw_cubes.checked_mul(6) {
+                        Some(n) if n <= rem => n,
+                        _ => {
+                            trace.status = "invalid-subresource";
+                            return S_OK;
+                        }
+                    }
+                };
+                if count == 0 {
+                    trace.status = "invalid-subresource";
+                    return S_OK;
+                }
+                (first, count)
+            }
+            _ => {
+                trace.status = "unsupported_dimension";
+                return S_OK;
+            }
+        };
+        let view_desc = TextureViewDesc {
+            texture: entry.texture_id,
+            dimension: view_dimension,
+            format: view_fmt,
+            aspect: view_fmt.aspect(),
+            base_mip,
+            mip_count,
+            base_layer,
+            layer_count,
+        };
+        let view_id = match dev.state.host.create_texture_view(&view_desc) {
+            Ok(id) => id,
+            Err(_) => {
+                trace.status = "host-view-failed";
+                return S_OK;
+            }
+        };
+        if write_shader_descriptor(
+            &*dev.state.host,
+            &resolved.entry,
+            resolved.slot,
+            Descriptor::Texture(view_id),
+        ) {
+            if is_inline {
+                dev.state
+                    .xbox_inline_texture_views
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(view_id);
+            }
+            trace.status = "written";
+            S_OK
+        } else {
+            dev.state.host.destroy_texture_view(view_id);
+            trace.status = "host-write-failed";
+            E_FAIL
+        }
     } else {
         trace.status = "unsupported_dimension";
         S_OK
     }
+}
+
+fn texture_va_entry_matches(entry: &TextureVaEntry, res_desc: &D3D12_RESOURCE_DESC) -> bool {
+    let expected_depth_or_array = res_desc.depth_or_array_size.max(1);
+    let expected_height = if res_desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+        1
+    } else {
+        res_desc.height
+    };
+    let expected_mips = if res_desc.mip_levels == 0 {
+        entry.mip_levels
+    } else {
+        res_desc.mip_levels
+    };
+    entry.dimension == res_desc.dimension
+        && entry.width == res_desc.width
+        && entry.height == expected_height
+        && entry.depth_or_array == expected_depth_or_array
+        && entry.mip_levels >= expected_mips
+}
+
+fn expanded_texture_mip_levels(res_desc: &D3D12_RESOURCE_DESC) -> Option<u16> {
+    if res_desc.width == 0 || res_desc.width > u64::from(u32::MAX) {
+        return None;
+    }
+    let width = res_desc.width as u32;
+    let height = match res_desc.dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => 1,
+        _ if res_desc.height == 0 => return None,
+        _ => res_desc.height,
+    };
+    let depth = if res_desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        u32::from(res_desc.depth_or_array_size.max(1))
+    } else {
+        1
+    };
+    let sample_count = res_desc.sample_desc.count.max(1);
+    if res_desc.mip_levels == 0 {
+        if sample_count > 1 {
+            Some(1)
+        } else {
+            let largest = width.max(height).max(depth);
+            let mips = u32::BITS - largest.leading_zeros();
+            u16::try_from(mips).ok()
+        }
+    } else {
+        Some(res_desc.mip_levels)
+    }
+}
+
+fn resolve_or_create_xbox_srv_texture(
+    state: &DeviceState,
+    res_desc: &D3D12_RESOURCE_DESC,
+    srv_desc: &D3D12_SHADER_RESOURCE_VIEW_DESC_X,
+    trace: &mut XboxCreateSrvXTrace,
+) -> Option<(TextureVaEntry, bool)> {
+    if let Some(entry) = state.texture_addrs.resolve(srv_desc.gpu_virtual_address) {
+        if texture_va_entry_matches(&entry, res_desc) {
+            return Some((entry, false));
+        }
+    }
+    let Some(expanded_mips) = expanded_texture_mip_levels(res_desc) else {
+        trace.status = "invalid-subresource";
+        return None;
+    };
+    let mut gantry_rd = *res_desc;
+    gantry_rd.mip_levels = expanded_mips;
+    if dxgi_to_format(res_desc.format).is_none()
+        && srv_desc.format != DXGI_FORMAT_UNKNOWN
+        && dxgi_to_format(srv_desc.format).is_some()
+    {
+        gantry_rd.format = srv_desc.format;
+    }
+    let Ok(GantryResourceDesc::Texture(mut tex_desc, format)) =
+        d3d12_resource_desc_to_gantry(&gantry_rd, MemoryClass::Device, 0)
+    else {
+        trace.status = "unsupported_format";
+        return None;
+    };
+    tex_desc.usage.sampled = true;
+    if !tex_desc.format.is_depth() {
+        tex_desc.usage.depth_stencil = false;
+    }
+    if tex_desc.format.is_block_compressed() {
+        tex_desc.usage.render_target = false;
+        tex_desc.usage.depth_stencil = false;
+        tex_desc.usage.unordered_access = false;
+    }
+    let key = InlineTextureKey {
+        guest_va: srv_desc.gpu_virtual_address,
+        dimension: res_desc.dimension,
+        width: res_desc.width,
+        height: tex_desc.height,
+        depth_or_array: if res_desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            tex_desc.depth as u16
+        } else {
+            tex_desc.array_layers as u16
+        },
+        mip_levels: tex_desc.mip_levels as u16,
+        format,
+        layout: res_desc.layout,
+    };
+    let mut cache = state
+        .xbox_inline_textures
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(&cached) = cache.get(&key) {
+        return Some((cached, true));
+    }
+    let Ok(tex_id) = state.host.create_texture(&tex_desc) else {
+        trace.status = "host-create-failed";
+        return None;
+    };
+    let entry = TextureVaEntry {
+        texture_id: tex_id,
+        format,
+        dimension: res_desc.dimension,
+        width: u64::from(tex_desc.width),
+        height: tex_desc.height,
+        depth_or_array: key.depth_or_array,
+        mip_levels: key.mip_levels,
+    };
+    cache.insert(key, entry);
+    Some((entry, true))
 }
 
 struct XboxCreateUavXTrace {
@@ -7337,8 +7725,26 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     return map_resource_host_error(error);
                 }
             };
+            let entry = TextureVaEntry {
+                texture_id: tex_id,
+                format,
+                dimension: rd.dimension,
+                width: u64::from(tex_desc.width),
+                height: tex_desc.height,
+                depth_or_array: if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                    tex_desc.depth as u16
+                } else {
+                    tex_desc.array_layers as u16
+                },
+                mip_levels: tex_desc.mip_levels as u16,
+            };
+            let texture_addrs = Arc::clone(&dev.state.texture_addrs);
+            texture_addrs.insert(resource_location, entry);
+            let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                texture_addrs.remove(resource_location, tex_id);
+            });
             trace.backing = "texture";
-            new_resource(
+            new_resource_with_drop_hook(
                 Arc::clone(&dev.state.host),
                 ResourceHandle::Texture { id: tex_id, format },
                 rd,
@@ -7347,6 +7753,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                 MemoryClass::Device,
                 0,
                 &dev.state.upload_tracker,
+                on_drop,
             )
         }
     };
@@ -10687,6 +11094,9 @@ mod tests {
                 descriptors: Arc::new(DescriptorRegistry::default()),
                 upload_tracker: Arc::new(UploadTracker::default()),
                 buffer_addrs: Arc::new(BufferAddressRegistry::default()),
+                texture_addrs: Arc::new(TextureAddressRegistry::default()),
+                xbox_inline_textures: Mutex::new(HashMap::new()),
+                xbox_inline_texture_views: Mutex::new(Vec::new()),
                 event_signaler: None,
                 virtual_allocation_query: query,
                 resource_allocator: None,
