@@ -1662,7 +1662,8 @@ unsafe extern "win64" fn win64_get_file_information_by_handle(
     };
     match ctx
         .handles()
-        .with_file_mut(HleHandle::from_raw(h_file), |state| Ok(state.size))
+        .get_file(HleHandle::from_raw(h_file))
+        .map(|state| state.size)
     {
         Ok(size) => {
             let ft = u64_to_filetime(current_filetime_u64());
@@ -1864,7 +1865,7 @@ unsafe extern "win64" fn win64_duplicate_handle(
         Some(handles.insert_mutex(mtx).raw())
     } else if let Ok(th) = handles.get_thread(h) {
         Some(handles.insert_thread(th).raw())
-    } else if let Ok(file) = handles.with_file_mut(h, |f| Ok(f.clone())) {
+    } else if let Ok(file) = handles.get_file(h) {
         Some(handles.insert_file(file).raw())
     } else {
         None
