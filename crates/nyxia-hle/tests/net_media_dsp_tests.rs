@@ -634,7 +634,7 @@ fn audio_dsp_apu_heap_and_honest_notimpl() {
             S_OK
         );
         assert!(!out.is_null());
-        assert_eq!(win64_xapu_enqueue_command(out, ptr::null(), 0), S_OK);
+        assert_eq!(win64_xapu_enqueue_command(out, ptr::null(), 0), E_NOTIMPL);
         assert_eq!(win64_xapu_dequeue_result(out, ptr::null_mut(), 0), 1);
         let mut count = 7u32;
         assert_eq!(win64_xapu_get_result_count(out, &mut count), S_OK);
