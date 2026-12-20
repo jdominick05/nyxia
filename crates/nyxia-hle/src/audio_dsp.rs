@@ -12,6 +12,9 @@
 //! `xapu` provides a clean-room opaque session lifecycle (`XApuConnect`,
 //! `XApuDisconnect`, `XApuEnqueueCommand`, `XApuGetResultCount`,
 //! `XApuDequeueResult`).
+//! `chad` provides a clean-room headless silent-DSP session lifecycle
+//! (`XDspConnectWithMaximumStreamLimit`, `XDspDisconnect`, `XDspActivate`,
+//! `XDspDeactivate`, `XDspSubmitCommand`).
 //!
 //! `IAcpHal` models the Audio Coprocessor as a **headless silent DSP sink**:
 //! `SubmitCommand` validates `this`, connection state, and non-zero command
@@ -20,8 +23,11 @@
 //! immediately so long-running titles never stall waiting for hardware DMA,
 //! and returns `S_OK`. `GetNumMessages` and `PopMessage` expose a bounded
 //! software message queue that remains empty in silent-sink mode (leaving
-//! caller output buffers untouched). Unmodeled hardware execution
-//! (`XApuEnqueueCommand`, `chad`) returns honest `E_NOTIMPL` (`0x8000_4001`).
+//! caller output buffers untouched). `chad.dll` similarly tracks live opaque
+//! session handles and accepts activation, deactivation, and command submission
+//! without touching caller buffer payloads or hardware state. Unmodeled
+//! hardware execution (`XApuEnqueueCommand`) returns honest `E_NOTIMPL`
+//! (`0x8000_4001`).
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{HashMap, VecDeque};
@@ -67,6 +73,15 @@ pub const SHAPE_CONTEXT_STRIDE_BYTES: usize = 256;
 pub const SHAPE_CONTEXT_ALIGN_BYTES: usize = 64;
 /// Maximum allowed `base_data_length` accepted by `XApuConnect`.
 pub const MAX_XAPU_BASE_DATA_BYTES: u32 = 64 * 1024 * 1024;
+/// Maximum allowed `base_buffer_length` accepted by `XDspConnectWithMaximumStreamLimit`.
+pub const MAX_XDSP_BASE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of `XDspActivate` calls traced per process.
+const XDSP_ACTIVATE_TRACE_LIMIT: u32 = 64;
+/// Maximum number of `XDspSubmitCommand` calls traced per process.
+const XDSP_SUBMIT_TRACE_LIMIT: u32 = 64;
+
+static XDSP_ACTIVATE_TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
+static XDSP_SUBMIT_TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Option bit corresponding to the documented `EnableResultReadyEvent` enum
 /// member in `xapu.h` (the numeric bit position `0x8` is clean-room assumed).
 pub const XAPU_CONNECT_OPTION_ENABLE_RESULT_READY_EVENT: u32 = 0x8;
@@ -147,6 +162,53 @@ static SHAPE_CONTEXT_ALLOCS: LazyLock<Mutex<HashMap<usize, Layout>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static XAPU_SESSIONS: LazyLock<Mutex<XApuSessionRegistry>> =
     LazyLock::new(|| Mutex::new(XApuSessionRegistry::new()));
+
+struct XDspSessionState {
+    max_stream_limit: u32,
+    flags: u32,
+    active: bool,
+    submitted_commands: u64,
+}
+
+struct XDspSessionRegistry {
+    next_id: usize,
+    sessions: HashMap<usize, XDspSessionState>,
+}
+
+impl XDspSessionRegistry {
+    fn new() -> Self {
+        Self {
+            next_id: 0x2000_0001,
+            sessions: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, state: XDspSessionState) -> usize {
+        let mut id = self.next_id;
+        while id == 0 || self.sessions.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        self.next_id = id.wrapping_add(1);
+        self.sessions.insert(id, state);
+        id
+    }
+}
+
+static XDSP_SESSIONS: LazyLock<Mutex<XDspSessionRegistry>> =
+    LazyLock::new(|| Mutex::new(XDspSessionRegistry::new()));
+
+fn should_trace_limited(counter: &AtomicU32, limit: u32) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        if cur >= limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
 
 struct ApuAllocation {
     ptr: usize,
@@ -1164,92 +1226,227 @@ pub unsafe extern "win64" fn win64_xapu_get_result_count(
 }
 
 // ============================================================================
-// chad.dll — Xbox DSP HLE (honest E_NOTIMPL)
+// chad.dll — Xbox DSP HLE (headless silent-DSP session lifecycle)
 // ============================================================================
 
-/// `XDspConnectWithMaximumStreamLimit(baseBuffer, baseBufferLength, arg3, maxStreamLimit, flags, ppDsp)`
-/// — honest `E_NOTIMPL`.
+/// `XDspConnectWithMaximumStreamLimit(baseBuffer, baseBufferLength, arg3, maxStreamLimit, flags, ppDsp)`.
 ///
-/// Accepts the 6-argument Win64 ABI without ever dereferencing `_base_buffer`
-/// or `base_buffer_length`. If `pp_dsp` is non-null and aligned for
-/// `*mut c_void`, writes a null handle to `*pp_dsp`.
+/// Registers an opaque silent-DSP session handle in the global session table
+/// and writes it to `*pp_dsp`. Accepts the 6-argument Win64 ABI without ever
+/// dereferencing `base_buffer`.
+///
+/// Returns `E_POINTER` if `pp_dsp` is null or unaligned, `E_INVALIDARG` if
+/// `base_buffer_length` exceeds [`MAX_XDSP_BASE_BUFFER_BYTES`] or is non-zero
+/// with a null `base_buffer`, and `S_OK` on success.
 ///
 /// # Safety
 ///
 /// If `pp_dsp` is non-null and aligned to `align_of::<*mut c_void>()`, it must
-/// be valid for writing a single `*mut c_void`. `_base_buffer` and
-/// `base_buffer_length` are never dereferenced.
+/// be valid for writing a single `*mut c_void`. `base_buffer` contents are
+/// never dereferenced.
 pub unsafe extern "win64" fn win64_xdsp_connect_with_max_stream_limit(
-    _base_buffer: *mut c_void,
+    base_buffer: *mut c_void,
     base_buffer_length: usize,
     arg3: u32,
     max_stream_limit: u32,
     flags: u32,
     pp_dsp: *mut *mut c_void,
 ) -> i32 {
-    let pp_dsp_present = !pp_dsp.is_null();
-    if pp_dsp_present && pp_dsp.is_aligned() {
-        // SAFETY: Non-null, aligned output pointer checked above.
-        unsafe { *pp_dsp = ptr::null_mut() };
+    if pp_dsp.is_null() || !pp_dsp.is_aligned() {
+        crate::trace::record_hle_call(format!(
+            "XDspConnectWithMaximumStreamLimit(baseBufferLen={base_buffer_length:#x}, arg3={arg3}, maxStreamLimit={max_stream_limit}, flags={flags:#x}, ppDspValid=false) -> {E_POINTER:#x}"
+        ));
+        return E_POINTER;
+    }
+    // SAFETY: Non-null, aligned output pointer checked above.
+    unsafe { *pp_dsp = ptr::null_mut() };
+
+    if base_buffer_length > MAX_XDSP_BASE_BUFFER_BYTES
+        || (base_buffer_length > 0 && base_buffer.is_null())
+    {
+        crate::trace::record_hle_call(format!(
+            "XDspConnectWithMaximumStreamLimit(baseBufferLen={base_buffer_length:#x}, baseBufferNull={}, arg3={arg3}, maxStreamLimit={max_stream_limit}, flags={flags:#x}) -> {E_INVALIDARG:#x}",
+            base_buffer.is_null()
+        ));
+        return E_INVALIDARG;
+    }
+
+    let handle_id = {
+        let mut reg = XDSP_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        reg.insert(XDspSessionState {
+            max_stream_limit,
+            flags,
+            active: false,
+            submitted_commands: 0,
+        })
+    };
+    // SAFETY: Non-null, aligned output pointer checked above.
+    unsafe { *pp_dsp = handle_id as *mut c_void };
+    crate::trace::record_hle_call(format!(
+        "XDspConnectWithMaximumStreamLimit(baseBufferLen={base_buffer_length:#x}, arg3={arg3}, maxStreamLimit={max_stream_limit}, flags={flags:#x}, handle={handle_id:#x}) -> {S_OK:#x} (silent-sink)"
+    ));
+    S_OK
+}
+
+/// `XDspDisconnect(pDsp)`.
+///
+/// Validates and removes a live silent-DSP session handle. Returns
+/// `E_INVALIDARG` if `p_dsp` is null, unknown, or already disconnected.
+///
+/// # Safety
+///
+/// Always safe with respect to `p_dsp`; the handle is never dereferenced.
+pub unsafe extern "win64" fn win64_xdsp_disconnect(p_dsp: *mut c_void) -> i32 {
+    if p_dsp.is_null() {
+        crate::trace::record_hle_call(format!("XDspDisconnect(handle=0x0) -> {E_INVALIDARG:#x}"));
+        return E_INVALIDARG;
+    }
+    let id = p_dsp as usize;
+    let session = {
+        let mut reg = XDSP_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        reg.sessions.remove(&id)
+    };
+    let Some(session) = session else {
+        crate::trace::record_hle_call(format!(
+            "XDspDisconnect(handle={id:#x}) -> {E_INVALIDARG:#x}"
+        ));
+        return E_INVALIDARG;
+    };
+    crate::trace::record_hle_call(format!(
+        "XDspDisconnect(handle={id:#x}, maxStreamLimit={}, flags={:#x}, active={}, submitted={}) -> {S_OK:#x}",
+        session.max_stream_limit, session.flags, session.active, session.submitted_commands
+    ));
+    S_OK
+}
+
+/// `XDspActivate(pDsp, ...)`.
+///
+/// Accepts up to 4 Win64 register parameters (`rcx`, `rdx`, `r8`, `r9`) without
+/// touching stack arguments or dereferencing `_arg2.._arg4`, safely serving
+/// both 1-argument and 4-argument callers. Marks the session active and returns
+/// `S_OK`, or `E_INVALIDARG` if `p_dsp` is null or unknown.
+///
+/// # Safety
+///
+/// Always safe with respect to all parameters; none are dereferenced.
+pub unsafe extern "win64" fn win64_xdsp_activate(
+    p_dsp: *mut c_void,
+    _arg2: usize,
+    _arg3: usize,
+    _arg4: usize,
+) -> i32 {
+    if p_dsp.is_null() {
+        if should_trace_limited(&XDSP_ACTIVATE_TRACE_COUNT, XDSP_ACTIVATE_TRACE_LIMIT) {
+            crate::trace::record_hle_call(format!("XDspActivate(handle=0x0) -> {E_INVALIDARG:#x}"));
+        }
+        return E_INVALIDARG;
+    }
+    let id = p_dsp as usize;
+    let found = {
+        let mut reg = XDSP_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = reg.sessions.get_mut(&id) {
+            session.active = true;
+            true
+        } else {
+            false
+        }
+    };
+    if !found {
+        if should_trace_limited(&XDSP_ACTIVATE_TRACE_COUNT, XDSP_ACTIVATE_TRACE_LIMIT) {
+            crate::trace::record_hle_call(format!(
+                "XDspActivate(handle={id:#x}) -> {E_INVALIDARG:#x}"
+            ));
+        }
+        return E_INVALIDARG;
+    }
+    if should_trace_limited(&XDSP_ACTIVATE_TRACE_COUNT, XDSP_ACTIVATE_TRACE_LIMIT) {
+        crate::trace::record_hle_call(format!(
+            "XDspActivate(handle={id:#x}) -> {S_OK:#x} (silent-sink)"
+        ));
+    }
+    S_OK
+}
+
+/// `XDspDeactivate(pDsp)`.
+///
+/// Marks a live silent-DSP session inactive and returns `S_OK`, or
+/// `E_INVALIDARG` if `p_dsp` is null or unknown.
+///
+/// # Safety
+///
+/// Always safe with respect to `p_dsp`; the handle is never dereferenced.
+pub unsafe extern "win64" fn win64_xdsp_deactivate(p_dsp: *mut c_void) -> i32 {
+    if p_dsp.is_null() {
+        crate::trace::record_hle_call(format!("XDspDeactivate(handle=0x0) -> {E_INVALIDARG:#x}"));
+        return E_INVALIDARG;
+    }
+    let id = p_dsp as usize;
+    let found = {
+        let mut reg = XDSP_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = reg.sessions.get_mut(&id) {
+            session.active = false;
+            true
+        } else {
+            false
+        }
+    };
+    if !found {
+        crate::trace::record_hle_call(format!(
+            "XDspDeactivate(handle={id:#x}) -> {E_INVALIDARG:#x}"
+        ));
+        return E_INVALIDARG;
     }
     crate::trace::record_hle_call(format!(
-        "XDspConnectWithMaximumStreamLimit(baseBufferLen={base_buffer_length:#x}, arg3={arg3}, maxStreamLimit={max_stream_limit}, flags={flags:#x}, ppDspPresent={pp_dsp_present}) -> {E_NOTIMPL:#x}"
+        "XDspDeactivate(handle={id:#x}) -> {S_OK:#x} (silent-sink)"
     ));
-    E_NOTIMPL
+    S_OK
 }
 
-/// `XDspDisconnect(pDsp)` — honest `E_NOTIMPL` (never dereferences `_p_dsp`).
+/// `XDspSubmitCommand(pDsp, pCommand)`.
+///
+/// Uses the 2-argument Win64 register ABI and never dereferences `p_command`.
+/// Validates that `p_dsp` refers to a live silent-DSP session, increments the
+/// session command counter via saturating addition, and returns `S_OK` (or
+/// `E_INVALIDARG` if `p_dsp` is null or unknown).
 ///
 /// # Safety
 ///
-/// Always safe with respect to `_p_dsp`; the pointer is never dereferenced.
-pub unsafe extern "win64" fn win64_xdsp_disconnect(_p_dsp: *mut c_void) -> i32 {
-    let dsp_present = !_p_dsp.is_null();
-    crate::trace::record_hle_call(format!(
-        "XDspDisconnect(dspPresent={dsp_present}) -> {E_NOTIMPL:#x}"
-    ));
-    E_NOTIMPL
-}
-
-/// `XDspActivate(pDsp)` — honest `E_NOTIMPL` (never dereferences `_p_dsp`).
-///
-/// # Safety
-///
-/// Always safe with respect to `_p_dsp`; the pointer is never dereferenced.
-pub unsafe extern "win64" fn win64_xdsp_activate(_p_dsp: *mut c_void) -> i32 {
-    let dsp_present = !_p_dsp.is_null();
-    crate::trace::record_hle_call(format!(
-        "XDspActivate(dspPresent={dsp_present}) -> {E_NOTIMPL:#x}"
-    ));
-    E_NOTIMPL
-}
-
-/// `XDspDeactivate(pDsp)` — honest `E_NOTIMPL` (never dereferences `_p_dsp`).
-///
-/// # Safety
-///
-/// Always safe with respect to `_p_dsp`; the pointer is never dereferenced.
-pub unsafe extern "win64" fn win64_xdsp_deactivate(_p_dsp: *mut c_void) -> i32 {
-    let dsp_present = !_p_dsp.is_null();
-    crate::trace::record_hle_call(format!(
-        "XDspDeactivate(dspPresent={dsp_present}) -> {E_NOTIMPL:#x}"
-    ));
-    E_NOTIMPL
-}
-
-/// `XDspSubmitCommand(pDsp, pCommand, sizeInBytes)` — honest `E_NOTIMPL`
-/// (never dereferences any parameter).
-///
-/// # Safety
-///
-/// Always safe with respect to `_p_dsp` and `_p_command`; neither pointer is
+/// Always safe with respect to `p_dsp` and `p_command`; neither pointer is
 /// dereferenced.
 pub unsafe extern "win64" fn win64_xdsp_submit_command(
-    _p_dsp: *mut c_void,
-    _p_command: *const c_void,
-    _size_in_bytes: u32,
+    p_dsp: *mut c_void,
+    p_command: *const c_void,
 ) -> i32 {
-    E_NOTIMPL
+    if p_dsp.is_null() {
+        if should_trace_limited(&XDSP_SUBMIT_TRACE_COUNT, XDSP_SUBMIT_TRACE_LIMIT) {
+            crate::trace::record_hle_call(format!(
+                "XDspSubmitCommand(handle=0x0) -> {E_INVALIDARG:#x}"
+            ));
+        }
+        return E_INVALIDARG;
+    }
+    let id = p_dsp as usize;
+    let seq = {
+        let mut reg = XDSP_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = reg.sessions.get_mut(&id) else {
+            drop(reg);
+            if should_trace_limited(&XDSP_SUBMIT_TRACE_COUNT, XDSP_SUBMIT_TRACE_LIMIT) {
+                crate::trace::record_hle_call(format!(
+                    "XDspSubmitCommand(handle={id:#x}) -> {E_INVALIDARG:#x}"
+                ));
+            }
+            return E_INVALIDARG;
+        };
+        session.submitted_commands = session.submitted_commands.saturating_add(1);
+        session.submitted_commands
+    };
+    if should_trace_limited(&XDSP_SUBMIT_TRACE_COUNT, XDSP_SUBMIT_TRACE_LIMIT) {
+        let cmd_present = !p_command.is_null();
+        crate::trace::record_hle_call(format!(
+            "XDspSubmitCommand(handle={id:#x}, seq={seq}, cmdPresent={cmd_present}) -> {S_OK:#x} (silent-sink)"
+        ));
+    }
+    S_OK
 }
 
 /// Register all `acphal.dll`, `xapu.dll`, and `chad.dll` exports.

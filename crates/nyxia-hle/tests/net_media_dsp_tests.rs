@@ -614,8 +614,9 @@ fn audio_dsp_apu_heap_and_honest_notimpl() {
         assert_eq!(win64_apu_map_virtual_address(virt), 0);
         assert!(win64_apu_map_apu_address(apu_addr).is_null());
 
-        // Clean-room IAcpHal lifecycle for AcpHalCreate; honest E_NOTIMPL for CHAD DSP;
-        // clean-room validation for ACP shape contexts and XAPU session lifecycle.
+        // Clean-room IAcpHal lifecycle for AcpHalCreate; clean-room silent-DSP
+        // session lifecycle for CHAD DSP; clean-room validation for ACP shape
+        // contexts and XAPU session lifecycle.
         let mut out: *mut c_void = 0x1234usize as *mut c_void;
         assert_eq!(win64_acp_hal_create(&mut out), S_OK);
         assert!(!out.is_null());
@@ -647,18 +648,33 @@ fn audio_dsp_apu_heap_and_honest_notimpl() {
             nyxia_hle::gdk::E_INVALIDARG
         );
 
+        let base_sentinel = 0x1000usize as *mut c_void;
         out = 0x1234usize as *mut c_void;
         assert_eq!(
-            win64_xdsp_connect_with_max_stream_limit(ptr::null_mut(), 0x60000, 30, 8, 1, &mut out),
-            E_NOTIMPL
+            win64_xdsp_connect_with_max_stream_limit(base_sentinel, 0x60000, 30, 8, 1, &mut out),
+            S_OK
         );
-        assert!(out.is_null());
-        assert_eq!(win64_xdsp_disconnect(ptr::null_mut()), E_NOTIMPL);
-        assert_eq!(win64_xdsp_activate(ptr::null_mut()), E_NOTIMPL);
-        assert_eq!(win64_xdsp_deactivate(ptr::null_mut()), E_NOTIMPL);
+        assert!(!out.is_null());
+        assert_eq!(win64_xdsp_activate(out, 0, 0, 0), S_OK);
+        assert_eq!(win64_xdsp_submit_command(out, ptr::null()), S_OK);
+        assert_eq!(win64_xdsp_deactivate(out), S_OK);
+        assert_eq!(win64_xdsp_disconnect(out), S_OK);
+        assert_eq!(win64_xdsp_disconnect(out), nyxia_hle::gdk::E_INVALIDARG);
         assert_eq!(
-            win64_xdsp_submit_command(ptr::null_mut(), ptr::null(), 0),
-            E_NOTIMPL
+            win64_xdsp_disconnect(ptr::null_mut()),
+            nyxia_hle::gdk::E_INVALIDARG
+        );
+        assert_eq!(
+            win64_xdsp_activate(ptr::null_mut(), 0, 0, 0),
+            nyxia_hle::gdk::E_INVALIDARG
+        );
+        assert_eq!(
+            win64_xdsp_deactivate(ptr::null_mut()),
+            nyxia_hle::gdk::E_INVALIDARG
+        );
+        assert_eq!(
+            win64_xdsp_submit_command(ptr::null_mut(), ptr::null()),
+            nyxia_hle::gdk::E_INVALIDARG
         );
     }
 }

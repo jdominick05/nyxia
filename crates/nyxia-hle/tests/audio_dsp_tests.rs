@@ -1,5 +1,6 @@
-//! Clean-room unit tests for `acphal.dll` shape context allocation and
-//! `xapu.dll` session lifecycle.
+//! Clean-room unit tests for `acphal.dll` shape context allocation,
+//! `xapu.dll` session lifecycle, and `chad.dll` headless silent-DSP session
+//! lifecycle.
 
 use std::ffi::c_void;
 use std::fs;
@@ -12,8 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use nyxia_hle::audio_dsp::{
     ACP_E_ALREADY_ALLOCATED, ACP_HAL_MESSAGE_BYTES, AcpHalObject, AcpHalShapeContexts,
     AcpHalSubmittedCommand, IAcpHalVtbl, MAX_ACP_HAL_QUEUE_LENGTH, MAX_ACP_HAL_RECENT_COMMANDS,
-    MAX_SHAPE_CONTEXT_COUNT, MAX_XAPU_BASE_DATA_BYTES, SHAPE_CONTEXT_ALIGN_BYTES,
-    SHAPE_CONTEXT_STRIDE_BYTES, SHAPE_CONTEXT_TYPE_COUNT,
+    MAX_SHAPE_CONTEXT_COUNT, MAX_XAPU_BASE_DATA_BYTES, MAX_XDSP_BASE_BUFFER_BYTES,
+    SHAPE_CONTEXT_ALIGN_BYTES, SHAPE_CONTEXT_STRIDE_BYTES, SHAPE_CONTEXT_TYPE_COUNT,
     XAPU_CONNECT_OPTION_ENABLE_RESULT_READY_EVENT, XApuConnectInputParameters,
     XApuConnectOutputParameters, win64_acp_hal_allocate_shape_contexts, win64_acp_hal_create,
     win64_acp_hal_release_shape_contexts, win64_xapu_connect, win64_xapu_dequeue_result,
@@ -581,40 +582,9 @@ fn acp_hal_create_lifecycle_and_validation() {
 }
 
 #[test]
-fn xdsp_connect_uses_six_arg_win64_abi_without_dereferencing_length() {
+fn xdsp_connect_uses_six_arg_win64_abi_and_validates_inputs() {
     unsafe {
-        // Passing a non-pointer byte length in arg2 (previously mistaken for pp_dsp)
-        // must never fault; a valid aligned pp_dsp in arg6 is zeroed and E_NOTIMPL returned.
-        let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
-        assert_eq!(
-            win64_xdsp_connect_with_max_stream_limit(
-                ptr::null_mut(),
-                0x60000,
-                30,
-                128,
-                1,
-                &mut out
-            ),
-            E_NOTIMPL
-        );
-        assert!(out.is_null());
-
-        // Non-null unmapped sentinel in arg1 and byte length in arg2 must not be dereferenced.
-        out = 0xCAFE_BABEusize as *mut c_void;
-        assert_eq!(
-            win64_xdsp_connect_with_max_stream_limit(
-                0x1000usize as *mut c_void,
-                0x60000,
-                30,
-                128,
-                1,
-                &mut out,
-            ),
-            E_NOTIMPL
-        );
-        assert!(out.is_null());
-
-        // Null pp_dsp returns honest E_NOTIMPL cleanly.
+        // Null pp_dsp returns E_POINTER cleanly.
         assert_eq!(
             win64_xdsp_connect_with_max_stream_limit(
                 ptr::null_mut(),
@@ -624,10 +594,10 @@ fn xdsp_connect_uses_six_arg_win64_abi_without_dereferencing_length() {
                 1,
                 ptr::null_mut(),
             ),
-            E_NOTIMPL
+            E_POINTER
         );
 
-        // Misaligned non-null pp_dsp is not written and still returns honest E_NOTIMPL cleanly.
+        // Misaligned non-null pp_dsp is not written and returns E_POINTER cleanly.
         #[repr(align(8))]
         struct AlignedBuf([u8; 16]);
         let mut aligned_buf = AlignedBuf([0xAAu8; 16]);
@@ -642,15 +612,115 @@ fn xdsp_connect_uses_six_arg_win64_abi_without_dereferencing_length() {
                 1,
                 misaligned,
             ),
-            E_NOTIMPL
+            E_POINTER
         );
         assert!(aligned_buf.0.iter().all(|&b| b == 0xAA));
 
-        // Companion entry points never dereference sentinel pointers.
+        // Non-zero base_buffer_length with null base_buffer zeroes *pp_dsp and returns E_INVALIDARG.
+        let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        assert_eq!(
+            win64_xdsp_connect_with_max_stream_limit(
+                ptr::null_mut(),
+                0x60000,
+                30,
+                128,
+                1,
+                &mut out,
+            ),
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+
+        // Oversized base_buffer_length zeroes *pp_dsp and returns E_INVALIDARG even with non-null base_buffer.
+        out = 0xDEAD_BEEFusize as *mut c_void;
+        let sentinel_buf = 0x1000usize as *mut c_void;
+        assert_eq!(
+            win64_xdsp_connect_with_max_stream_limit(
+                sentinel_buf,
+                MAX_XDSP_BASE_BUFFER_BYTES + 1,
+                30,
+                128,
+                1,
+                &mut out,
+            ),
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+
+        // Boundary base_buffer_length with unmapped sentinel base_buffer succeeds without dereferencing it.
+        out = 0xCAFE_BABEusize as *mut c_void;
+        assert_eq!(
+            win64_xdsp_connect_with_max_stream_limit(
+                sentinel_buf,
+                MAX_XDSP_BASE_BUFFER_BYTES,
+                30,
+                128,
+                1,
+                &mut out,
+            ),
+            S_OK
+        );
+        assert!(!out.is_null());
+        assert_eq!(win64_xdsp_disconnect(out), S_OK);
+    }
+}
+
+#[test]
+fn xdsp_silent_dsp_session_lifecycle_and_validation() {
+    unsafe {
+        let bogus = 0xDEAD_BEEFusize as *mut c_void;
         let sentinel = 0x1000usize as *mut c_void;
-        assert_eq!(win64_xdsp_disconnect(sentinel), E_NOTIMPL);
-        assert_eq!(win64_xdsp_activate(sentinel), E_NOTIMPL);
-        assert_eq!(win64_xdsp_deactivate(sentinel), E_NOTIMPL);
-        assert_eq!(win64_xdsp_submit_command(sentinel, sentinel, 64), E_NOTIMPL);
+
+        // Null and unknown handles are rejected across all lifecycle entry points.
+        for bad in [ptr::null_mut(), bogus] {
+            assert_eq!(win64_xdsp_activate(bad, 0, 0, 0), E_INVALIDARG);
+            assert_eq!(win64_xdsp_deactivate(bad), E_INVALIDARG);
+            assert_eq!(win64_xdsp_submit_command(bad, sentinel), E_INVALIDARG);
+            assert_eq!(win64_xdsp_disconnect(bad), E_INVALIDARG);
+        }
+
+        // Two concurrent sessions yield distinct opaque non-null handles.
+        let mut h1: *mut c_void = 0x1234usize as *mut c_void;
+        let mut h2: *mut c_void = 0x5678usize as *mut c_void;
+        assert_eq!(
+            win64_xdsp_connect_with_max_stream_limit(ptr::null_mut(), 0, 0, 16, 0, &mut h1),
+            S_OK
+        );
+        assert_eq!(
+            win64_xdsp_connect_with_max_stream_limit(sentinel, 0x60000, 30, 128, 1, &mut h2),
+            S_OK
+        );
+        assert!(!h1.is_null());
+        assert!(!h2.is_null());
+        assert_ne!(h1, h2);
+
+        // Activate accepts up to 4 register args without dereferencing extra args.
+        assert_eq!(win64_xdsp_activate(h1, 0x2000, 0x3000, 0x4000), S_OK);
+        assert_eq!(win64_xdsp_activate(h2, 0, 0, 0), S_OK);
+
+        // SubmitCommand uses the 2-arg ABI and never dereferences p_command.
+        assert_eq!(win64_xdsp_submit_command(h1, ptr::null()), S_OK);
+        assert_eq!(win64_xdsp_submit_command(h1, sentinel), S_OK);
+
+        // Exercise past the per-process trace limit (64) without failing.
+        for _ in 0..70 {
+            assert_eq!(win64_xdsp_activate(h1, 0, 0, 0), S_OK);
+            assert_eq!(win64_xdsp_submit_command(h1, sentinel), S_OK);
+        }
+
+        assert_eq!(win64_xdsp_deactivate(h1), S_OK);
+
+        // Disconnecting h1 invalidates only h1; double-disconnect and post-disconnect calls fail.
+        assert_eq!(win64_xdsp_disconnect(h1), S_OK);
+        assert_eq!(win64_xdsp_disconnect(h1), E_INVALIDARG);
+        assert_eq!(win64_xdsp_activate(h1, 0, 0, 0), E_INVALIDARG);
+        assert_eq!(win64_xdsp_deactivate(h1), E_INVALIDARG);
+        assert_eq!(win64_xdsp_submit_command(h1, sentinel), E_INVALIDARG);
+
+        // h2 remains live and usable until disconnected.
+        assert_eq!(win64_xdsp_submit_command(h2, sentinel), S_OK);
+        assert_eq!(win64_xdsp_deactivate(h2), S_OK);
+        assert_eq!(win64_xdsp_disconnect(h2), S_OK);
+        assert_eq!(win64_xdsp_disconnect(h2), E_INVALIDARG);
     }
 }
