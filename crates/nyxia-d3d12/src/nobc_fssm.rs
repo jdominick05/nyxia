@@ -261,6 +261,7 @@ type SgprDiagKey = (
     String,
     String,
     Option<&'static str>,
+    Option<String>,
     Option<&'static str>,
 );
 type HdrDiagKey = (
@@ -283,7 +284,19 @@ struct FssmSgprDiagCtx<'a> {
     program: &'a ir::Program,
     unpacked: &'a UnpackedFssm,
     swappc_skip: Option<&'static str>,
+    prim_skips: HashMap<u8, String>,
     m0_other: Option<&'static str>,
+}
+
+impl FssmSgprDiagCtx<'_> {
+    fn prim_skip_for_uncovered(&self, uncovered: &[u8]) -> Option<String> {
+        if self.stage != ShaderStage::Fragment || self.prim_skips.is_empty() {
+            return None;
+        }
+        uncovered
+            .iter()
+            .find_map(|sgpr| self.prim_skips.get(sgpr).cloned())
+    }
 }
 
 fn stage_label(stage: Option<ShaderStage>) -> &'static str {
@@ -901,6 +914,7 @@ pub fn format_fssm_sgpr_diag(
         raw,
         swappc_skip,
         None,
+        None,
     )
 }
 
@@ -917,6 +931,7 @@ fn format_fssm_sgpr_diag_with_table1(
     hdr: FssmDiagHeader,
     raw: &[u8],
     swappc_skip: Option<&str>,
+    prim_skip: Option<&str>,
     m0_other: Option<&str>,
 ) -> String {
     let read_vec: Vec<u8> = read.iter().copied().collect();
@@ -949,6 +964,9 @@ fn format_fssm_sgpr_diag_with_table1(
     }
     if let Some(skip) = swappc_skip {
         let _ = write!(line, " swappc_skip={skip}");
+    }
+    if let Some(skip) = prim_skip {
+        let _ = write!(line, " prim_skip={skip}");
     }
     if let Some(m0) = m0_other {
         let _ = write!(line, " m0_other={m0}");
@@ -1042,6 +1060,7 @@ fn maybe_emit_fssm_sgpr_diag(
         format_user_data_summary(user_data)
     };
     let root_sig_summary = format_root_sig_summary(root_sig);
+    let prim_skip = ctx.prim_skip_for_uncovered(uncovered);
     let key = (
         stage,
         reason,
@@ -1049,6 +1068,7 @@ fn maybe_emit_fssm_sgpr_diag(
         covered_summary,
         root_sig_summary,
         ctx.swappc_skip,
+        prim_skip.clone(),
         ctx.m0_other,
     );
     if !SGPR_DIAG_DEDUPER.try_acquire(key) {
@@ -1075,6 +1095,7 @@ fn maybe_emit_fssm_sgpr_diag(
             hdr,
             &ctx.unpacked.raw,
             ctx.swappc_skip,
+            prim_skip.as_deref(),
             ctx.m0_other,
         )
     );
@@ -2065,13 +2086,20 @@ pub fn compile_nobc_fssm_to_spirv(
 
     let (elided_swappcs, swappc_skip) =
         collect_elidable_vs_prolog_swappcs(&program, &decoded, unpacked.isa.len(), expected_stage);
-    let (real_vgpr_reads, real_sgpr_reads, prim_mask_m0_inits, m0_other) =
-        collect_real_source_reads(&program, expected_stage, &elided_swappcs);
+    let (real_vgpr_reads, real_sgpr_reads, prim_mask_m0_inits, m0_other, prim_skips) =
+        collect_real_source_reads(
+            &program,
+            &decoded,
+            unpacked.isa.len(),
+            expected_stage,
+            &elided_swappcs,
+        );
     let diag_ctx = FssmSgprDiagCtx {
         stage: expected_stage,
         program: &program,
         unpacked: &unpacked,
         swappc_skip,
+        prim_skips,
         m0_other,
     };
     let (root_block, bindings) = build_root_layout_and_bindings(
@@ -2955,6 +2983,9 @@ fn derive_stage_inputs(
                     let is_pos = el.system_value_type == 1
                         || el.semantic_name.eq_ignore_ascii_case("SV_POSITION");
                     if !is_pos {
+                        if el.read_write_mask == 0 {
+                            continue;
+                        }
                         maybe_emit_fssm_vgpr_diag(
                             stage,
                             "fragment_sv_unsupported",
@@ -3284,21 +3315,98 @@ fn is_wave32_lane_mask_b64_op(name: &str) -> bool {
     )
 }
 
+struct RealSourceReads {
+    vgprs: BTreeSet<u8>,
+    sgprs: BTreeSet<u8>,
+    prim_mask_m0_inits: Vec<usize>,
+    m0_other: Option<&'static str>,
+    prim_skips: HashMap<u8, String>,
+}
+
 /// Identify entry input VGPRs and user SGPRs (`s0..s105`) that are actually read
 /// as source operands before being overwritten. This avoids rejecting registers
 /// that appear in `program.inputs` solely as inactive-lane old values of a
 /// destination write (e.g. `v_mov_b32 v0, 1.0`).
 fn collect_real_source_reads(
     program: &ir::Program,
+    decoded: &[gfx10::Instruction],
+    isa_len: usize,
     stage: ShaderStage,
     elided_swappcs: &[usize],
-) -> (BTreeSet<u8>, BTreeSet<u8>, Vec<usize>, Option<&'static str>) {
-    use std::collections::HashMap;
+) -> (
+    BTreeSet<u8>,
+    BTreeSet<u8>,
+    Vec<usize>,
+    Option<&'static str>,
+    HashMap<u8, String>,
+) {
+    let reads = collect_real_source_reads_inner(program, decoded, isa_len, stage, elided_swappcs);
+    (
+        reads.vgprs,
+        reads.sgprs,
+        reads.prim_mask_m0_inits,
+        reads.m0_other,
+        reads.prim_skips,
+    )
+}
 
-    const MAX_PRIM_MASK_COPY_HOPS: usize = 4;
-    struct CopyDef {
+fn collect_real_source_reads_inner(
+    program: &ir::Program,
+    decoded: &[gfx10::Instruction],
+    isa_len: usize,
+    stage: ShaderStage,
+    elided_swappcs: &[usize],
+) -> RealSourceReads {
+    const MAX_PRIM_MASK_FIXPOINT_ITERS: usize = 16;
+
+    #[derive(Clone, Copy)]
+    enum PrimConsumer {
+        M0Init(Value),
+        Copy(Value),
+        Phi(Value),
+        Other(&'static str),
+    }
+
+    struct PrimCopyDef {
         offset: usize,
         src_val: Value,
+    }
+
+    struct PrimM0Init {
+        offset: usize,
+        src_val: Value,
+    }
+
+    let mut decoded_by_off: HashMap<usize, &gfx10::Instruction> = HashMap::new();
+    for d in decoded {
+        decoded_by_off.insert(d.offset, d);
+    }
+    // Verify the IR instruction matches an original 4-byte `s_mov_b32` in the
+    // decoded machine stream (rejects synthetic unspill moves with mismatched offsets/words).
+    let is_verified_4byte_s_mov = |inst: &ir::Inst| -> bool {
+        let off = inst.machine.offset;
+        inst.name() == "s_mov_b32"
+            && inst.machine.words.len() == 1
+            && off % 4 == 0
+            && off.checked_add(4).is_some_and(|end| end <= isa_len)
+            && decoded_by_off
+                .get(&off)
+                .is_some_and(|d| d.name() == Some("s_mov_b32") && d.words.len() == 1)
+    };
+
+    // Count all SSA value uses across every instruction read and phi argument.
+    let mut use_counts: HashMap<Value, usize> = HashMap::new();
+    for block in &program.blocks {
+        for phi in &block.phis {
+            for &arg in &phi.args {
+                *use_counts.entry(arg).or_insert(0) += 1;
+            }
+        }
+        for inst in &block.insts {
+            for &(_, val) in &inst.reads {
+                *use_counts.entry(val).or_insert(0) += 1;
+            }
+        }
     }
 
     // In GFX10.3 fragment shaders, the hardware passes `PRIM_MASK` in an entry
@@ -3341,108 +3449,276 @@ fn collect_real_source_reads(
 
     let mut prim_mask_m0_inits = Vec::new();
     let mut prim_mask_m0_inits_set: HashSet<usize> = HashSet::new();
-    if m0_only_for_vintrp {
-        let mut use_counts: HashMap<Value, usize> = HashMap::new();
-        let mut s_mov_b32_defs: HashMap<Value, CopyDef> = HashMap::new();
+    let mut prim_skips: HashMap<u8, String> = HashMap::new();
+    if stage == ShaderStage::Fragment {
+        let mut consumers: HashMap<Value, Vec<PrimConsumer>> = HashMap::new();
+        let mut copy_defs: HashMap<Value, PrimCopyDef> = HashMap::new();
+        let mut gp_sgpr_phis: HashMap<Value, &[Value]> = HashMap::new();
+        let mut m0_inits: Vec<PrimM0Init> = Vec::new();
+        let mut unverified_entry_s_movs: Vec<(u8, usize)> = Vec::new();
+        let mut entry_copy_candidates: Vec<(u8, usize, Value)> = Vec::new();
+        let mut entry_m0_candidates: Vec<(u8, usize, Value)> = Vec::new();
+
         for block in &program.blocks {
             for phi in &block.phis {
-                for &arg in &phi.args {
-                    *use_counts.entry(arg).or_insert(0) += 1;
+                if matches!(phi.reg, Reg::S(c) if c < FIRST_SPECIAL_SGPR) {
+                    gp_sgpr_phis.insert(phi.value, &phi.args);
+                    for &arg in &phi.args {
+                        consumers
+                            .entry(arg)
+                            .or_default()
+                            .push(PrimConsumer::Phi(phi.value));
+                    }
+                } else {
+                    for &arg in &phi.args {
+                        consumers
+                            .entry(arg)
+                            .or_default()
+                            .push(PrimConsumer::Other("phi_non_sgpr"));
+                    }
                 }
             }
             for inst in &block.insts {
-                for &(_, val) in &inst.reads {
-                    *use_counts.entry(val).or_insert(0) += 1;
+                if inst.name() == "s_swappc_b64" && elided_swappcs.contains(&inst.machine.offset) {
+                    continue;
                 }
-                if inst.name() == "s_mov_b32"
-                    && inst.machine.words.len() == 1
-                    && inst.reads.len() == 1
-                    && inst.writes.len() == 1
-                    && let Fields::Sop {
-                        dst: Some(Operand::Scalar { code: d, dwords: 1 }),
-                        src,
-                        imm: None,
-                    } = &inst.fields
-                    && *d < FIRST_SPECIAL_SGPR
-                    && let [Operand::Scalar { code: s, dwords: 1 }] = src.as_slice()
-                    && *s < FIRST_SPECIAL_SGPR
-                    && let (Some(dst_val), Some(src_val)) =
-                        (inst.write(Reg::S(*d)), inst.read(Reg::S(*s)))
-                {
-                    s_mov_b32_defs.insert(
-                        dst_val,
-                        CopyDef {
-                            offset: inst.machine.offset,
-                            src_val,
-                        },
-                    );
+                if inst.name() == "s_mov_b32" {
+                    let verified = is_verified_4byte_s_mov(inst)
+                        && inst.reads.len() == 1
+                        && inst.writes.len() == 1;
+                    if verified
+                        && let Fields::Sop {
+                            dst: Some(Operand::Scalar { code: d, dwords: 1 }),
+                            src,
+                            imm: None,
+                        } = &inst.fields
+                        && let [Operand::Scalar { code: s, dwords: 1 }] = src.as_slice()
+                        && *s < FIRST_SPECIAL_SGPR
+                        && let Some(src_val) = inst.read(Reg::S(*s))
+                    {
+                        if *d == M0_SGPR {
+                            m0_inits.push(PrimM0Init {
+                                offset: inst.machine.offset,
+                                src_val,
+                            });
+                            consumers
+                                .entry(src_val)
+                                .or_default()
+                                .push(PrimConsumer::M0Init(src_val));
+                            if let Some(&entry_sgpr) = entry_sgprs.get(&src_val) {
+                                entry_m0_candidates.push((
+                                    entry_sgpr,
+                                    inst.machine.offset,
+                                    src_val,
+                                ));
+                            }
+                            continue;
+                        }
+                        if *d < FIRST_SPECIAL_SGPR
+                            && let Some(dst_val) = inst.write(Reg::S(*d))
+                        {
+                            copy_defs.insert(
+                                dst_val,
+                                PrimCopyDef {
+                                    offset: inst.machine.offset,
+                                    src_val,
+                                },
+                            );
+                            consumers
+                                .entry(src_val)
+                                .or_default()
+                                .push(PrimConsumer::Copy(dst_val));
+                            if let Some(&entry_sgpr) = entry_sgprs.get(&src_val) {
+                                entry_copy_candidates.push((
+                                    entry_sgpr,
+                                    inst.machine.offset,
+                                    dst_val,
+                                ));
+                            }
+                            continue;
+                        }
+                    }
+                    // Unverified `s_mov_b32` (non-4-byte, mismatched decoded word, or
+                    // non-GP scalar operand) fails closed and blocks upstream elision.
+                    let is_word_mismatch = !is_verified_4byte_s_mov(inst);
+                    for &(_, val) in &inst.reads {
+                        consumers.entry(val).or_default().push(PrimConsumer::Other(
+                            if is_word_mismatch {
+                                "unverified_word"
+                            } else {
+                                "s_mov_b32"
+                            },
+                        ));
+                        if is_word_mismatch && let Some(&entry_sgpr) = entry_sgprs.get(&val) {
+                            unverified_entry_s_movs.push((entry_sgpr, inst.machine.offset));
+                        }
+                    }
+                    continue;
+                }
+                for &(_, val) in &inst.reads {
+                    consumers
+                        .entry(val)
+                        .or_default()
+                        .push(PrimConsumer::Other(inst.name()));
                 }
             }
         }
 
-        for block in &program.blocks {
-            for inst in &block.insts {
-                if inst.name() != "s_mov_b32" || inst.machine.words.len() != 1 {
-                    continue;
+        // Forward acyclic proof: values derived solely from entry SGPRs through
+        // validated 4-byte GP-to-GP `s_mov_b32` copies and GP-SGPR phis.
+        let mut from_entry_sgpr: HashSet<Value> = entry_sgprs.keys().copied().collect();
+        for _ in 0..MAX_PRIM_MASK_FIXPOINT_ITERS {
+            let mut changed = false;
+            for (&dst_val, def) in &copy_defs {
+                if !from_entry_sgpr.contains(&dst_val) && from_entry_sgpr.contains(&def.src_val) {
+                    changed |= from_entry_sgpr.insert(dst_val);
                 }
-                let Fields::Sop {
-                    dst:
-                        Some(Operand::Scalar {
-                            code: M0_SGPR,
-                            dwords: 1,
-                        }),
-                    src,
-                    imm: None,
-                } = &inst.fields
-                else {
-                    continue;
-                };
-                let [Operand::Scalar { code, dwords: 1 }] = src.as_slice() else {
-                    continue;
-                };
-                if *code >= FIRST_SPECIAL_SGPR {
-                    continue;
+            }
+            for (&phi_val, args) in &gp_sgpr_phis {
+                if !from_entry_sgpr.contains(&phi_val)
+                    && !args.is_empty()
+                    && args.iter().all(|a| from_entry_sgpr.contains(a))
+                {
+                    changed |= from_entry_sgpr.insert(phi_val);
                 }
-                let Some(src_val) = inst.read(Reg::S(*code)) else {
-                    continue;
-                };
-                if entry_sgprs.contains_key(&src_val) {
-                    if prim_mask_m0_inits_set.insert(inst.machine.offset) {
-                        prim_mask_m0_inits.push(inst.machine.offset);
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Backward acyclic proof: a GP-to-GP copy or GP-SGPR phi is `m0_only` iff
+        // it has at least one consumer and EVERY consumer is either a direct
+        // elidable `s_mov_b32 m0, s<src>` (rooted in `from_entry_sgpr`) or
+        // another copy/phi already proved `m0_only`. Requiring membership before
+        // insertion ensures cycles can never falsely qualify.
+        let mut m0_only_values: HashSet<Value> = HashSet::new();
+        if m0_only_for_vintrp {
+            for _ in 0..MAX_PRIM_MASK_FIXPOINT_ITERS {
+                let mut changed = false;
+                let candidate_iter = copy_defs.keys().chain(gp_sgpr_phis.keys()).copied();
+                for val in candidate_iter {
+                    if m0_only_values.contains(&val) {
+                        continue;
                     }
-                    continue;
-                }
-                // Indirect copy chain: trace up to MAX_PRIM_MASK_COPY_HOPS
-                // single-use 4-byte `s_mov_b32 s_tmp, s_prev` copies back to an
-                // entry SGPR. Any extra use (instruction or phi) fails closed.
-                let mut chain = vec![inst.machine.offset];
-                let mut cur_val = src_val;
-                let mut visited_vals = HashSet::new();
-                let mut reached_entry = false;
-                for _ in 0..MAX_PRIM_MASK_COPY_HOPS {
-                    if !visited_vals.insert(cur_val) {
-                        break;
-                    }
-                    if use_counts.get(&cur_val).copied().unwrap_or(0) != 1 {
-                        break;
-                    }
-                    let Some(def) = s_mov_b32_defs.get(&cur_val) else {
-                        break;
+                    let Some(cons) = consumers.get(&val) else {
+                        continue;
                     };
-                    chain.push(def.offset);
-                    if entry_sgprs.contains_key(&def.src_val) {
-                        reached_entry = true;
-                        break;
+                    if cons.is_empty() {
+                        continue;
                     }
-                    cur_val = def.src_val;
+                    let all_m0_only = cons.iter().all(|c| match *c {
+                        PrimConsumer::M0Init(src_val) => from_entry_sgpr.contains(&src_val),
+                        PrimConsumer::Copy(dst_val) | PrimConsumer::Phi(dst_val) => {
+                            m0_only_values.contains(&dst_val)
+                        }
+                        PrimConsumer::Other(_) => false,
+                    });
+                    if all_m0_only {
+                        changed |= m0_only_values.insert(val);
+                    }
                 }
-                if reached_entry {
-                    for off in chain {
-                        if prim_mask_m0_inits_set.insert(off) {
-                            prim_mask_m0_inits.push(off);
+                if !changed {
+                    break;
+                }
+            }
+
+            for init in &m0_inits {
+                if (entry_sgprs.contains_key(&init.src_val)
+                    || m0_only_values.contains(&init.src_val))
+                    && prim_mask_m0_inits_set.insert(init.offset)
+                {
+                    prim_mask_m0_inits.push(init.offset);
+                }
+            }
+            for (&dst_val, def) in &copy_defs {
+                if m0_only_values.contains(&dst_val)
+                    && from_entry_sgpr.contains(&dst_val)
+                    && prim_mask_m0_inits_set.insert(def.offset)
+                {
+                    prim_mask_m0_inits.push(def.offset);
+                }
+            }
+        }
+
+        let classify_copy_skip = |start_val: Value| -> String {
+            if !m0_only_for_vintrp {
+                return "m0_not_vintrp_only".to_string();
+            }
+            let Some(start_cons) = consumers.get(&start_val) else {
+                return "no_m0_consumer".to_string();
+            };
+            if start_cons.is_empty() {
+                return "no_m0_consumer".to_string();
+            }
+            let mut visited_vals = HashSet::new();
+            let mut stack = vec![start_val];
+            let mut saw_m0 = false;
+            let mut saw_phi_cycle = false;
+            let mut saw_non_entry = false;
+            while let Some(v) = stack.pop() {
+                if !visited_vals.insert(v) {
+                    saw_phi_cycle = true;
+                    continue;
+                }
+                let Some(cons) = consumers.get(&v) else {
+                    continue;
+                };
+                for &c in cons {
+                    match c {
+                        PrimConsumer::M0Init(src_val) => {
+                            saw_m0 = true;
+                            if !from_entry_sgpr.contains(&src_val) {
+                                saw_non_entry = true;
+                            }
+                        }
+                        PrimConsumer::Copy(dst_val) | PrimConsumer::Phi(dst_val) => {
+                            if !m0_only_values.contains(&dst_val) {
+                                stack.push(dst_val);
+                            }
+                        }
+                        PrimConsumer::Other("unverified_word") => {
+                            return "unverified_word".to_string();
+                        }
+                        PrimConsumer::Other(name) => {
+                            return format!("non_m0_consumer({name})");
                         }
                     }
                 }
+            }
+            if saw_phi_cycle {
+                "phi_cycle".to_string()
+            } else if saw_non_entry {
+                "non_entry_src".to_string()
+            } else if !saw_m0 {
+                "no_m0_consumer".to_string()
+            } else {
+                "copy_depth_limit".to_string()
+            }
+        };
+
+        for (sgpr, off) in unverified_entry_s_movs {
+            if !prim_mask_m0_inits_set.contains(&off) {
+                prim_skips
+                    .entry(sgpr)
+                    .or_insert_with(|| "unverified_word".to_string());
+            }
+        }
+        for (sgpr, off, _src_val) in entry_m0_candidates {
+            if !prim_mask_m0_inits_set.contains(&off) {
+                let reason = if !m0_only_for_vintrp {
+                    "m0_not_vintrp_only"
+                } else {
+                    "non_entry_src"
+                };
+                prim_skips.entry(sgpr).or_insert_with(|| reason.to_string());
+            }
+        }
+        for (sgpr, off, dst_val) in entry_copy_candidates {
+            if !prim_mask_m0_inits_set.contains(&off) {
+                prim_skips
+                    .entry(sgpr)
+                    .or_insert_with(|| classify_copy_skip(dst_val));
             }
         }
     }
@@ -3503,22 +3779,34 @@ fn collect_real_source_reads(
                     {
                         continue;
                     }
-                    // In Wave32, `*_b64` lane-mask ops targeting `vcc` or `exec`
-                    // only consume the low 32-bit half (lanes 0..31); skip the
-                    // dead upper half when the low half is defined locally.
+                    // In Wave32, `*_b64` lane-mask ops targeting `vcc`/`exec` or an
+                    // even-aligned GP SGPR pair only consume the low 32-bit half
+                    // (lanes 0..31) when `scc` is dead; skip the unwritten upper
+                    // entry half when the low half is defined locally.
+                    // `gfx10-spv` still fails closed during SPIR-V emission if it
+                    // ever needs to materialize an unbound SGPR.
+                    let scc_is_dead = inst
+                        .write(Reg::Scc)
+                        .is_none_or(|scc_val| use_counts.get(&scc_val).copied().unwrap_or(0) == 0);
                     let is_wave32_mask_dst = !program.wave64
+                        && scc_is_dead
                         && is_wave32_lane_mask_b64_op(name)
                         && matches!(
                             dst,
-                            Some(Operand::Scalar { code: d, dwords: 2 })
-                                if *d == 106 || *d == 126
+                            Some(Operand::Scalar { code: d, dwords })
+                                if (*d == 106 || *d == 126)
+                                    || (*d < FIRST_SPECIAL_SGPR && *d % 2 == 0 && *dwords == 2)
                         );
                     for &op in src {
                         if is_wave32_mask_dst
                             && let Operand::Scalar { code, dwords: 2 } = op
                             && code < FIRST_SPECIAL_SGPR
-                            && let Some(lo_val) = inst.read(Reg::S(code))
+                            && let (Some(lo_val), Some(hi_val)) = (
+                                inst.read(Reg::S(code)),
+                                inst.read(Reg::S(code.saturating_add(1))),
+                            )
                             && !entry_sgprs.contains_key(&lo_val)
+                            && entry_sgprs.contains_key(&hi_val)
                         {
                             worklist.push(lo_val);
                         } else {
@@ -3675,7 +3963,13 @@ fn collect_real_source_reads(
         }
     }
 
-    (read_vgprs, read_sgprs, prim_mask_m0_inits, m0_other)
+    RealSourceReads {
+        vgprs: read_vgprs,
+        sgprs: read_sgprs,
+        prim_mask_m0_inits,
+        m0_other,
+        prim_skips,
+    }
 }
 
 #[cfg(test)]
@@ -4128,6 +4422,92 @@ mod tests {
                 ShaderStage::Vertex
             ),
             (Vec::new(), Some("dup_dst"))
+        );
+    }
+
+    #[test]
+    fn prim_mask_rejects_unverified_decoded_word_and_reports_prim_skip() {
+        let to_bytes = |words: &[u32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(words.len() * 4);
+            for &w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+        let s_mov = |dst: u32, src: u32| -> u32 { 0xBE80_0300 | (dst << 16) | src };
+
+        // 1. Valid `s_mov_b32 m0, s9` elided when `decoded` matches at offset 0.
+        let isa_direct = to_bytes(&[s_mov(M0_SGPR as u32, 9), S_ENDPGM]);
+        let dec_direct = gfx10::decode(&isa_direct).expect("decode direct");
+        let prog_direct = ir::build(&isa_direct, false, 256).expect("ir direct");
+        let reads_ok = collect_real_source_reads_inner(
+            &prog_direct,
+            &dec_direct,
+            isa_direct.len(),
+            ShaderStage::Fragment,
+            &[],
+        );
+        assert_eq!(reads_ok.prim_mask_m0_inits, vec![0]);
+        assert!(reads_ok.sgprs.is_empty());
+        assert!(reads_ok.prim_skips.is_empty());
+
+        // 2. Same IR but empty `decoded` slice (simulating a synthetic unspill move)
+        //    must fail closed and report `prim_skip=unverified_word`.
+        let reads_unverified = collect_real_source_reads_inner(
+            &prog_direct,
+            &[],
+            isa_direct.len(),
+            ShaderStage::Fragment,
+            &[],
+        );
+        assert!(reads_unverified.prim_mask_m0_inits.is_empty());
+        assert!(reads_unverified.sgprs.contains(&9));
+        assert_eq!(
+            reads_unverified.prim_skips.get(&9).map(String::as_str),
+            Some("unverified_word")
+        );
+
+        // 3. Dead `s_mov_b32 s2, s9` with no consumers reports `no_m0_consumer`.
+        let isa_dead = to_bytes(&[s_mov(2, 9), S_ENDPGM]);
+        let dec_dead = gfx10::decode(&isa_dead).expect("decode dead");
+        let prog_dead = ir::build(&isa_dead, false, 256).expect("ir dead");
+        let reads_dead = collect_real_source_reads_inner(
+            &prog_dead,
+            &dec_dead,
+            isa_dead.len(),
+            ShaderStage::Fragment,
+            &[],
+        );
+        assert!(reads_dead.prim_mask_m0_inits.is_empty());
+        assert!(reads_dead.sgprs.contains(&9));
+        assert_eq!(
+            reads_dead.prim_skips.get(&9).map(String::as_str),
+            Some("no_m0_consumer")
+        );
+
+        // 4. Phi-cycle copy chain (`s2` cycles through `s3 -> s2` in a loop
+        //    while also feeding `m0`) must fail closed and report `prim_skip=phi_cycle`.
+        let isa_loop = to_bytes(&[
+            s_mov(2, 9),   // [0] entry s9 -> s2
+            s_mov(124, 2), // [1] loop header: s_mov_b32 m0, s2
+            s_mov(3, 2),   // [2] s_mov_b32 s3, s2
+            s_mov(2, 3),   // [3] s_mov_b32 s2, s3 (back-edge value for s2 phi)
+            0xBF89_FFFC,   // [4] s_cbranch_execnz -4 -> [1]
+            S_ENDPGM,      // [5]
+        ]);
+        let dec_loop = gfx10::decode(&isa_loop).expect("decode loop");
+        let prog_loop = ir::build(&isa_loop, false, 256).expect("ir loop");
+        let reads_loop = collect_real_source_reads_inner(
+            &prog_loop,
+            &dec_loop,
+            isa_loop.len(),
+            ShaderStage::Fragment,
+            &[],
+        );
+        assert!(reads_loop.sgprs.contains(&9));
+        assert_eq!(
+            reads_loop.prim_skips.get(&9).map(String::as_str),
+            Some("phi_cycle")
         );
     }
 }

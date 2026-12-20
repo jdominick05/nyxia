@@ -5492,7 +5492,8 @@ fn fragment_indirect_prim_mask_copy_compiles_and_reused_copy_fails_closed() {
         "unexpected error for reused indirect copy: {err:?}"
     );
 
-    // Negative: s2 copied once from s11 but loaded into m0 twice (use_counts[s2] == 2).
+    // Multi-use in same block: s2 copied once from s11 and loaded into m0 twice
+    // now compiles cleanly under dead-m0-only copy-chain elision.
     let mut isa_dup_m0 = vec![
         s_mov_b32(2, 11),
         s_mov_b32(124, 2),
@@ -5509,12 +5510,14 @@ fn fragment_indirect_prim_mask_copy_compiles_and_reused_copy_fails_closed() {
     let dxbc_dup =
         build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil_dup)]);
     let c_dup = parse_dxbc_container(&dxbc_dup).unwrap();
-    assert!(matches!(
-        compile_nobc_fssm_to_spirv(&c_dup, &dxil_dup, ShaderStage::Fragment, None),
-        Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read"
-        ))
-    ));
+    let spv_dup = compile_nobc_fssm_to_spirv(&c_dup, &dxil_dup, ShaderStage::Fragment, None)
+        .expect("multi-use PRIM_MASK copy feeding only m0 must compile");
+    assert_eq!(spv_dup[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_dup),
+        None,
+        "multi-use same-block PRIM_MASK copy spirv-val"
+    );
 }
 
 #[test]
@@ -5545,7 +5548,10 @@ fn wave32_lane_mask_b64_ignores_dead_high_half_and_fails_closed_otherwise() {
         "Wave32 s_and_b64 vcc spirv-val"
     );
 
-    // Negative 1: non-vcc/exec destination s_and_b64 s[4:5], s[0:1], s[2:3].
+    // Negative 1: non-mask GP-pair destination s_and_b64 s[4:5], s[0:1], s[2:3]
+    // with U32 inputs (s0 = -1, s2 = -1). `collect_real_source_reads` skips the
+    // unwritten upper halves only under the Wave32 lane-mask rule; `gfx10-spv`
+    // still fails closed when it has to emit a 64-bit op on unbound SGPRs.
     let mut isa_non_mask_dst = vec![
         s_mov_b32(0, 0xC1),
         s_mov_b32(2, 0xC1),
@@ -5562,12 +5568,12 @@ fn wave32_lane_mask_b64_ignores_dead_high_half_and_fails_closed_otherwise() {
     let dxbc_nm =
         build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil_nm)]);
     let c_nm = parse_dxbc_container(&dxbc_nm).unwrap();
-    assert!(matches!(
-        compile_nobc_fssm_to_spirv(&c_nm, &dxil_nm, ShaderStage::Fragment, None),
-        Err(ShaderBridgeError::Unsupported(
-            "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read"
-        ))
-    ));
+    let nm_err = compile_nobc_fssm_to_spirv(&c_nm, &dxil_nm, ShaderStage::Fragment, None)
+        .expect_err("s_and_b64 s[4:5], s[0:1], s[2:3] with unbound s1/s3 must fail closed");
+    assert!(
+        matches!(nm_err, ShaderBridgeError::Gfx10Spv(_)),
+        "expected gfx10-spv fail-closed error for s_and_b64 s[4:5], s[0:1], s[2:3]: {nm_err:?}"
+    );
 
     // Negative 2: s_and_b64 vcc, s[0:1], exec where s0 IS an uncovered entry SGPR.
     let mut isa_entry_s0 = vec![
@@ -5591,4 +5597,182 @@ fn wave32_lane_mask_b64_ignores_dead_high_half_and_fails_closed_otherwise() {
             "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read"
         ))
     ));
+}
+
+// --- Issue #342: Multi-use PRIM_MASK copy chains, GP-pair Wave32 masks, unread fragment SV ---
+
+#[test]
+fn fragment_multi_use_prim_mask_copy_across_blocks_compiles_and_validates() {
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let t1_records = [[0, 0, 1, 0, 0]]; // covers s0 only; s9 (PRIM_MASK) is uncovered
+
+    // B0: s_mov_b32 s2, s9 ; s_cbranch_execz +4 (-> B2)
+    // B1: s_mov_b32 m0, s2 ; v_interp_p1_f32 v2, v0, attr0.x ; v_interp_p2_f32 v2, v1, attr0.x ; s_branch +3 (-> B3)
+    // B2: s_mov_b32 m0, s2 ; v_interp_p1_f32 v2, v0, attr0.y ; v_interp_p2_f32 v2, v1, attr0.y
+    // B3: exp mrt0 v2 ; s_endpgm
+    let mut isa = vec![
+        s_mov_b32(2, 9),       // [0] save PRIM_MASK s9 -> s2
+        0xBF88_0004,           // [1] s_cbranch_execz +4 -> [6]
+        s_mov_b32(124, 2),     // [2] B1: s_mov_b32 m0, s2
+        vintrp(0, 2, 0, 0, 0), // [3]
+        vintrp(1, 2, 0, 0, 1), // [4]
+        0xBF82_0003,           // [5] s_branch +3 -> [9]
+        s_mov_b32(124, 2),     // [6] B2: s_mov_b32 m0, s2
+        vintrp(0, 2, 0, 1, 0), // [7]
+        vintrp(1, 2, 0, 1, 1), // [8]
+    ];
+    isa.extend_from_slice(&exp_inst(0, 0x1, 2, 0, 0, 0, false, true, false)); // [9..=10]
+    isa.push(S_ENDPGM);
+    let dxil = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_table1(&isa, 3, &t1_records, None, None, None),
+    );
+    let dxbc = build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+    let c = parse_dxbc_container(&dxbc).unwrap();
+    let spv = compile_nobc_fssm_to_spirv(&c, &dxil, ShaderStage::Fragment, None)
+        .expect("multi-block multi-use PRIM_MASK copy compiles");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "multi-block multi-use PRIM_MASK spirv-val"
+    );
+}
+
+#[test]
+fn fragment_prim_mask_non_m0_consumer_diag_child_runner() {
+    if std::env::var_os(FSSM_DIAG_CHILD_ENV).is_none() {
+        return;
+    }
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let t1_records = [[0, 0, 1, 0, 0]]; // covers s0 only; s9 uncovered
+    let mut isa = vec![
+        s_mov_b32(2, 9),
+        s_mov_b32(124, 2),
+        sop2(0, 3, 2, 0x81), // s_add_u32 s3, s2, 1
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+        vop1(1, 3, 3),
+    ];
+    isa.extend_from_slice(&exp_inst(0, 0x3, 2, 3, 0, 0, false, true, false));
+    isa.push(S_ENDPGM);
+    let dxil = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_table1(&isa, 3, &t1_records, None, None, None),
+    );
+    let dxbc = build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+    let c = parse_dxbc_container(&dxbc).unwrap();
+    let err = compile_nobc_fssm_to_spirv(&c, &dxil, ShaderStage::Fragment, None)
+        .expect_err("reused s2 must fail closed");
+    assert!(matches!(
+        err,
+        ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read"
+        )
+    ));
+}
+
+#[test]
+fn fragment_prim_mask_non_m0_consumer_fails_closed_with_prim_skip_diag() {
+    let stderr = run_fssm_diag_child(
+        "fragment_prim_mask_non_m0_consumer_diag_child_runner",
+        Some("1"),
+    );
+    let sgpr_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("[nyxia-d3d12] fssm_sgpr_diag "))
+        .collect();
+    assert_eq!(sgpr_lines.len(), 1, "expected 1 diag line, got:\n{stderr}");
+    let line = sgpr_lines[0];
+    assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_sgpr_diag ");
+    assert!(
+        line.contains("prim_skip=non_m0_consumer(s_add_u32)"),
+        "missing prim_skip=non_m0_consumer(s_add_u32) in diag line:\n{line}"
+    );
+}
+
+#[test]
+fn wave32_gp_pair_lane_mask_b64_compiles_and_live_scc_fails_closed() {
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let v_cndmask = |vdst: u32, src0: u32, vsrc1: u32| -> u32 {
+        0x0200_0000 | (vdst << 17) | (vsrc1 << 9) | src0
+    };
+
+    // Positive: s0 defined locally, s1 unwritten, s_andn2_b64 s[0:1], exec, s[0:1]
+    // followed by s_and_b64 vcc, s[0:1], exec with dead scc.
+    let mut isa_ok = vec![
+        0xBE80_3C7E,             // s_and_saveexec_b32 s0, exec_lo (local Bool; s1 unwritten)
+        sop2(0x13, 0, 126, 0),   // s_andn2_b64 s[0:1], exec, s[0:1] (scc dead)
+        sop2(0x0F, 106, 0, 126), // s_and_b64 vcc, s[0:1], exec (scc dead)
+        vop1(1, 2, 0x80),
+        vop1(1, 3, 0xF2),
+        v_cndmask(4, 0x100 + 2, 3),
+    ];
+    isa_ok.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    isa_ok.push(S_ENDPGM);
+    let spv_ok = compile_ps_with_isg(&ps_isg, &isa_ok)
+        .expect("Wave32 GP-pair s_andn2_b64 + s_and_b64 vcc with dead scc compiles");
+    assert_eq!(spv_ok[0], SPIRV_MAGIC);
+    assert_eq!(
+        validate_with_spirv_val(&spv_ok),
+        None,
+        "Wave32 GP-pair s_andn2_b64 spirv-val"
+    );
+
+    // Negative: s_and_b64 vcc, s[0:1], exec where scc IS live (s_cbranch_scc1).
+    let mut isa_live_scc = vec![
+        0xBE80_3C7E,             // s_and_saveexec_b32 s0, exec_lo (s1 unwritten)
+        sop2(0x0F, 106, 0, 126), // s_and_b64 vcc, s[0:1], exec (scc LIVE!)
+        0xBF85_0001,             // s_cbranch_scc1 +1
+        vop1(1, 4, 0x80),
+        vop1(1, 4, 0xF2),
+    ];
+    isa_live_scc.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    isa_live_scc.push(S_ENDPGM);
+    let t1_records = [[0, 0, 1, 0, 8]]; // covers s8 only, leaving s1 uncovered
+    let dxil_live = wrap_fssm_in_nobc_dxil(
+        0,
+        &build_fssm_image_with_table1(&isa_live_scc, 3, &t1_records, None, None, None),
+    );
+    let dxbc_live = build_dxbc_container(&[
+        (b"ISG1", &ps_isg),
+        (b"OSG1", &ps_osg),
+        (b"DXIL", &dxil_live),
+    ]);
+    let c_live = parse_dxbc_container(&dxbc_live).unwrap();
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv(&c_live, &dxil_live, ShaderStage::Fragment, None),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM user SGPR binding layout unavailable: uncovered SGPR read"
+        ))
+    ));
+}
+
+#[test]
+fn fragment_unread_sv_is_front_face_with_sv_position_compiles() {
+    const BUILTIN_FRAG_COORD: u32 = 15;
+    let isg = build_sig1_chunk_rw(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF, 0x3),
+        ("SV_IsFrontFace", 0, 9, 1, 1, 0x1, 0x0),
+    ]);
+    let mut isa = vec![
+        vintrp(0, 4, 0, 0, 0),
+        vintrp(1, 4, 0, 0, 1),
+        vop1(1, 5, 0x100 + 2),
+        vop1(1, 6, 0x100 + 3),
+    ];
+    isa.extend_from_slice(&exp_inst(0, 0x7, 4, 5, 6, 0, false, true, false));
+    isa.push(S_ENDPGM);
+    let spv = compile_ps_with_isg(&isg, &isa)
+        .expect("fragment with SV_Position (rw=0x3) and unread SV_IsFrontFace (rw=0x0) compiles");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    assert!(has_builtin_decoration(&spv, BUILTIN_FRAG_COORD));
+    assert_eq!(
+        validate_with_spirv_val(&spv),
+        None,
+        "unread SV_IsFrontFace spirv-val"
+    );
 }
