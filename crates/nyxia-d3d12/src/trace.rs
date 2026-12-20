@@ -2542,6 +2542,8 @@ pub struct DepthUavViewDiag {
     pub layer_count: u32,
     /// Static status token (`"ok"` or exact failure reason).
     pub status: &'static str,
+    /// Optional dual depth+UAV backing tag (`"depth"` or `"storage"`).
+    pub backing: Option<&'static str>,
 }
 
 /// Pure single-line, pointer-free formatter for `depth_uav_view` diagnostics.
@@ -2550,7 +2552,7 @@ pub struct DepthUavViewDiag {
 /// pointers, guest virtual addresses, or descriptor handles.
 #[must_use]
 pub fn format_depth_uav_view(diag: &DepthUavViewDiag) -> String {
-    format!(
+    let mut out = format!(
         "[nyxia-d3d12] depth_uav_view slot={} method={} res_dxgi_fmt={} res_flags={} res_dims={}x{}x{} mips={} view_dim={} view_dxgi_fmt={} resolved_fmt={} base_mip={} mip_count={} base_layer={} layer_count={} status={}",
         diag.slot,
         diag.method,
@@ -2568,7 +2570,11 @@ pub fn format_depth_uav_view(diag: &DepthUavViewDiag) -> String {
         diag.base_layer,
         diag.layer_count,
         diag.status,
-    )
+    );
+    if let Some(backing) = diag.backing {
+        let _ = write!(&mut out, " backing={backing}");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -5670,6 +5676,7 @@ mod tests {
             base_layer: 0,
             layer_count: 1,
             status: "ok",
+            backing: None,
         };
         let line = format_depth_uav_view(&diag);
         assert_eq!(
@@ -5903,6 +5910,7 @@ mod tests {
             base_layer: 0,
             layer_count: 1,
             status: "ok",
+            backing: None,
         };
         let sample_sync = DepthUavSyncDiag {
             op: "ResourceBarrierUav",

@@ -215,6 +215,10 @@ pub enum CpuDescriptorSlot {
         format: Format,
         /// Base mip slice used to create the view.
         mip: u32,
+        /// First array slice used to create the view.
+        base_layer: u32,
+        /// Number of array slices covered by the view.
+        layer_count: u32,
         /// Backing resource `DXGI_FORMAT` (for diagnostics).
         res_dxgi_fmt: u32,
         /// Backing resource `D3D12_RESOURCE_FLAGS` (for diagnostics).
