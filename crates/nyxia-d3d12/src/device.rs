@@ -3786,18 +3786,17 @@ fn write_shader_descriptor(
     let Some(host_heap) = heap.host_heap else {
         return false;
     };
+    let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
+    let Some(target) = slots.get_mut(slot as usize) else {
+        return false;
+    };
     if host.write_descriptors(host_heap, slot, &[desc]).is_err() {
         return false;
     }
     host.descriptors_written(DescriptorRange::new(host_heap, slot, 1));
-    let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
-    if let Some(target) = slots.get_mut(slot as usize) {
-        *target = CpuDescriptorSlot::Shader(desc);
-        heap.set_uav_subresource(slot, None);
-        true
-    } else {
-        false
-    }
+    *target = CpuDescriptorSlot::Shader(desc);
+    heap.set_uav_subresource(slot, None);
+    true
 }
 
 /// Maximum descriptor-copy ranges accepted per call.
@@ -7294,6 +7293,18 @@ fn resolve_or_create_xbox_texture(
 ) -> Result<(TextureVaEntry, bool), &'static str> {
     if let Some(entry) = state.texture_addrs.resolve(guest_va) {
         if texture_va_entry_matches(&entry, res_desc) {
+            if require_uav {
+                if entry.format.is_block_compressed() {
+                    return Err("unsupported_format");
+                }
+                if !state
+                    .host
+                    .texture_desc(entry.texture_id)
+                    .is_ok_and(|d| d.usage.unordered_access)
+                {
+                    return Err("unsupported_usage");
+                }
+            }
             return Ok((entry, false));
         }
     }

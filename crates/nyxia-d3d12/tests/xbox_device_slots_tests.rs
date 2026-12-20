@@ -890,7 +890,7 @@ fn xbox_slot70_creates_buffer_srvs_copies_and_ignores_stack_garbage() {
             }))
         );
 
-        // 5. Non-buffer dimension succeeds safely without faulting or writing.
+        // 5. Non-buffer dimension with zero VA writes a valid null descriptor.
         let tex_desc = D3D12_RESOURCE_DESC::texture_2d(
             DXGI_FORMAT_R8G8B8A8_UNORM,
             64,
@@ -906,7 +906,10 @@ fn xbox_slot70_creates_buffer_srvs_copies_and_ignores_stack_garbage() {
             ptr: src0.ptr + 128,
         };
         assert_eq!(call_slot70(&tex_desc, &tex_srv, slot4_handle), S_OK);
-        assert_eq!(read_heap_slot(src_heap, 4), CpuDescriptorSlot::Empty);
+        assert_eq!(
+            read_heap_slot(src_heap, 4),
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0, 0)))
+        );
 
         // CopyDescriptorsSimple round-trip.
         let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
@@ -1133,7 +1136,10 @@ fn xbox_slot71_creates_buffer_uavs_and_validates_inputs() {
                 slot4,
             );
         }
-        assert_eq!(read_heap_slot(src_heap, 4), CpuDescriptorSlot::Empty);
+        assert_eq!(
+            read_heap_slot(src_heap, 4),
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0, 0)))
+        );
 
         // CopyDescriptorsSimple round-trip.
         let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };

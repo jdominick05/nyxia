@@ -679,7 +679,7 @@ fn xbox_uav_x_texture_dimensions_subresources_and_failure_cleanup() {
     let host = Arc::new(TrackingHost::new());
     let (ctx, dp) = create_xbox_device(Arc::clone(&host) as Arc<dyn HostGpu>);
     let _g = ctx.enter();
-    let (hp, cpu, _) = create_heap(dp, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 12, false);
+    let (hp, cpu, _) = create_heap(dp, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 13, false);
 
     let vtbl_raw = unsafe { *(dp as *const *const usize) };
     let slot70: Slot70Fn = unsafe { transmute::<usize, Slot70Fn>(*vtbl_raw.add(70)) };
@@ -984,7 +984,56 @@ fn xbox_uav_x_texture_dimensions_subresources_and_failure_cleanup() {
     let created_v = host.view_creates.lock().unwrap()[views_before].0;
     assert!(host.destroyed_views.lock().unwrap().contains(&created_v));
 
+    // Slot 11: Placed texture created without ALLOW_UNORDERED_ACCESS is rejected by UAV-X.
+    const NON_UAV_PLACED_VA: u64 = 0x0000_0500_0005_0000;
+    let rd_non_uav_placed = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        16,
+        16,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    let mut non_uav_placed_res: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            slot133(
+                dp,
+                NON_UAV_PLACED_VA as usize,
+                std::ptr::from_ref(&rd_non_uav_placed) as usize,
+                D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                0,
+                std::ptr::from_ref(&IID_ID3D12RESOURCE) as usize,
+                std::ptr::from_mut(&mut non_uav_placed_res) as usize,
+                0,
+                0,
+                0,
+                0,
+            )
+        },
+        S_OK
+    );
+    let uav_on_non_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC_X {
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        view_dimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        gpu_virtual_address: NON_UAV_PLACED_VA,
+        ..Default::default()
+    };
+    let views_before_non_uav = host.view_creates.lock().unwrap().len();
     unsafe {
+        slot71(
+            dp,
+            std::ptr::from_ref(&rd_non_uav_placed).cast(),
+            std::ptr::from_ref(&uav_on_non_uav).cast(),
+            cpu_at(cpu, 11),
+        );
+    }
+    assert_eq!(read_slot(hp, 11), CpuDescriptorSlot::Empty);
+    assert_eq!(
+        host.view_creates.lock().unwrap().len(),
+        views_before_non_uav
+    );
+
+    unsafe {
+        assert_eq!(com_release(non_uav_placed_res), 0);
         assert_eq!(com_release(placed_res), 0);
         assert_eq!(com_release(hp), 0);
         assert_eq!(com_release(dp), 0);
