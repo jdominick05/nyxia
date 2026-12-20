@@ -485,10 +485,11 @@ fn open_unique_temp(
 
 /// Atomically write `bytes` to `path` via a same-directory temp sibling and rename.
 ///
-/// Validates that `path` names a file (not empty, no trailing separator, non-empty `file_name`),
-/// creates missing non-empty parent directories, exclusively creates a unique temp sibling
-/// (`create_new`), optionally calls `sync_all` before renaming, and removes the temp file
-/// best-effort on any failure.
+/// Validates that `path` names a file (not empty, no trailing separator, non-empty `file_name`,
+/// and not an existing directory), creates missing non-empty parent directories, exclusively
+/// creates a unique temp sibling (`create_new`), optionally calls `sync_all`, verifies the temp
+/// file length matches `bytes.len()` before renaming, and removes the temp file best-effort on
+/// any failure.
 pub(crate) fn write_bytes_atomic(
     path: &Path,
     bytes: &[u8],
@@ -501,6 +502,13 @@ pub(crate) fn write_bytes_atomic(
     let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
         bail!("{flag_name} path must name a file");
     };
+    if matches!(fs::metadata(path), Ok(meta) if meta.is_dir()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            "destination path is a directory",
+        ))
+        .with_context(|| format!("{flag_name} path '{}' is a directory", path.display()));
+    }
     let parent = path.parent();
     if let Some(parent) = parent
         && !parent.as_os_str().is_empty()
@@ -525,6 +533,25 @@ pub(crate) fn write_bytes_atomic(
         let _ = fs::remove_file(&tmp_path);
         return Err(err)
             .with_context(|| format!("sync {flag_name} temp file '{}'", tmp_path.display()));
+    }
+    let expected_len = bytes.len() as u64;
+    let actual_len = match tmp_file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(err) => {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err)
+                .with_context(|| format!("stat {flag_name} temp file '{}'", tmp_path.display()));
+        }
+    };
+    if actual_len != expected_len {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            format!("size mismatch (expected {expected_len}, got {actual_len})"),
+        ))
+        .with_context(|| format!("verify {flag_name} temp file '{}'", tmp_path.display()));
     }
     drop(tmp_file);
     if let Err(err) = fs::rename(&tmp_path, path) {

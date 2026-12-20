@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{ErrorKind, Read as _};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,10 +10,28 @@ use anyhow::Result;
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::GpuResult;
 
-use crate::boot_summary::write_bytes_atomic;
+use crate::boot_summary::{ends_with_path_separator, write_bytes_atomic};
 
-/// Maximum serialized `VkPipelineCache` size accepted on load and save (1 GiB).
-pub(crate) const MAX_PIPELINE_CACHE_BYTES: usize = 1024 * 1024 * 1024;
+/// Target maximum serialized `VkPipelineCache` size in bytes (4 GiB).
+const MAX_PIPELINE_CACHE_BYTES_U64: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Maximum scratch buffer size used when reading a serialized `VkPipelineCache` in chunks.
+const READ_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Privacy-safe warning returned when memory reservation fails while loading a cache.
+const OOM_LOAD_WARNING: &str = "insufficient memory to load pipeline cache; starting empty";
+
+const fn max_pipeline_cache_bytes_usize() -> usize {
+    if MAX_PIPELINE_CACHE_BYTES_U64 > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        MAX_PIPELINE_CACHE_BYTES_U64 as usize
+    }
+}
+
+/// Maximum serialized `VkPipelineCache` size accepted on load and save (4 GiB on 64-bit targets,
+/// clamped to `usize::MAX` on narrower pointer widths).
+pub(crate) const MAX_PIPELINE_CACHE_BYTES: usize = max_pipeline_cache_bytes_usize();
 
 /// Environment variable overriding (or disabling) the default GUI pipeline cache path.
 pub(crate) const PIPELINE_CACHE_ENV: &str = "NYXIA_PIPELINE_CACHE";
@@ -28,8 +46,8 @@ type PipelineCacheWarnFn = Box<dyn FnMut(&str) + Send>;
 /// Load serialized `VkPipelineCache` bytes from `path`, capped at [`MAX_PIPELINE_CACHE_BYTES`].
 ///
 /// - If `path` does not exist, returns `Ok(Vec::new())` silently.
-/// - On I/O, directory, or oversize errors, returns a privacy-safe warning string without raw
-///   host paths so callers can warn and fall back cleanly to an empty cache.
+/// - On I/O, directory, allocation, or oversize errors, returns a privacy-safe warning string
+///   without raw host paths so callers can warn and fall back cleanly to an empty cache.
 pub(crate) fn load_pipeline_cache_bytes(path: &Path) -> std::result::Result<Vec<u8>, String> {
     load_pipeline_cache_bytes_with_cap(path, MAX_PIPELINE_CACHE_BYTES)
 }
@@ -38,7 +56,7 @@ fn load_pipeline_cache_bytes_with_cap(
     path: &Path,
     max_bytes: usize,
 ) -> std::result::Result<Vec<u8>, String> {
-    if path.as_os_str().is_empty() {
+    if path.as_os_str().is_empty() || ends_with_path_separator(path) {
         return Err("pipeline cache path is invalid; starting empty".to_string());
     }
     let pre_meta = match std::fs::metadata(path) {
@@ -53,7 +71,7 @@ fn load_pipeline_cache_bytes_with_cap(
     if pre_meta.len() > max_u64 {
         return Err(oversize_warning(max_bytes));
     }
-    let file = match File::open(path) {
+    let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err("failed to open pipeline cache; starting empty".to_string()),
@@ -68,15 +86,85 @@ fn load_pipeline_cache_bytes_with_cap(
     if meta.len() > max_u64 {
         return Err(oversize_warning(max_bytes));
     }
-    let read_cap = max_u64.saturating_add(1);
-    let mut bytes = Vec::new();
-    if file.take(read_cap).read_to_end(&mut bytes).is_err() {
-        return Err("failed to read pipeline cache; starting empty".to_string());
-    }
-    if bytes.len() > max_bytes {
+    let initial_cap = usize::try_from(meta.len()).map_err(|_| oversize_warning(max_bytes))?;
+    if initial_cap > max_bytes {
         return Err(oversize_warning(max_bytes));
     }
-    Ok(bytes)
+    read_pipeline_cache_bounded(
+        &mut file,
+        initial_cap,
+        max_bytes,
+        READ_CHUNK_BYTES,
+        |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+        |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+    )
+}
+
+fn read_pipeline_cache_bounded<R, ReserveExact, Reserve>(
+    reader: &mut R,
+    initial_cap: usize,
+    max_bytes: usize,
+    chunk_bytes: usize,
+    mut reserve_exact: ReserveExact,
+    mut reserve: Reserve,
+) -> std::result::Result<Vec<u8>, String>
+where
+    R: std::io::Read,
+    ReserveExact: FnMut(&mut Vec<u8>, usize) -> bool,
+    Reserve: FnMut(&mut Vec<u8>, usize) -> bool,
+{
+    let clamped_initial_cap = initial_cap.min(max_bytes);
+    let mut bytes = Vec::new();
+    if clamped_initial_cap > 0 && !reserve_exact(&mut bytes, clamped_initial_cap) {
+        return Err(OOM_LOAD_WARNING.to_string());
+    }
+
+    let max_chunk = chunk_bytes.max(1).min(max_bytes.saturating_add(1));
+    let initial_chunk_len = initial_cap.saturating_add(1).min(max_chunk).max(1);
+    let mut chunk = Vec::new();
+    if chunk.try_reserve_exact(initial_chunk_len).is_err() {
+        return Err(OOM_LOAD_WARNING.to_string());
+    }
+    chunk.resize(initial_chunk_len, 0);
+
+    loop {
+        let remaining_plus_one = max_bytes
+            .checked_sub(bytes.len())
+            .map(|remaining| remaining.saturating_add(1))
+            .unwrap_or(0);
+        if remaining_plus_one == 0 {
+            return Err(oversize_warning(max_bytes));
+        }
+        let to_read = chunk.len().min(remaining_plus_one);
+        let n = match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err("failed to read pipeline cache; starting empty".to_string()),
+        };
+        let new_len = match bytes.len().checked_add(n) {
+            Some(len) if len <= max_bytes => len,
+            _ => return Err(oversize_warning(max_bytes)),
+        };
+        if bytes.capacity() - bytes.len() < n {
+            // Avoid unbounded geometric doubling near `max_bytes`: try a bounded growth step
+            // capped at `max_bytes - bytes.len()`, falling back to `n` exact.
+            let remaining = max_bytes - bytes.len();
+            let capped_grow = bytes.len().max(n).min(remaining);
+            if !reserve(&mut bytes, capped_grow) && (capped_grow == n || !reserve(&mut bytes, n)) {
+                return Err(OOM_LOAD_WARNING.to_string());
+            }
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        debug_assert_eq!(bytes.len(), new_len);
+        if n == to_read && chunk.len() < max_chunk {
+            let grown_len = chunk.len().saturating_mul(2).min(max_chunk);
+            let extra = grown_len - chunk.len();
+            if chunk.try_reserve_exact(extra).is_ok() {
+                chunk.resize(grown_len, 0);
+            }
+        }
+    }
 }
 
 fn cap_limit_label(max_bytes: usize) -> String {
@@ -120,6 +208,15 @@ fn save_pipeline_cache_atomic_with_cap(path: &Path, bytes: &[u8], max_bytes: usi
     }
     if bytes.len() > max_bytes {
         anyhow::bail!("{}", oversize_save_warning(max_bytes));
+    }
+    if path.as_os_str().is_empty()
+        || ends_with_path_separator(path)
+        || path.file_name().is_none_or(|name| name.is_empty())
+    {
+        anyhow::bail!("pipeline cache path must name a file");
+    }
+    if matches!(std::fs::metadata(path), Ok(meta) if meta.is_dir()) {
+        anyhow::bail!("pipeline cache path is a directory");
     }
     write_bytes_atomic(path, bytes, "--pipeline-cache", true)
 }
@@ -301,6 +398,7 @@ impl PipelineCacheSaver {
         } else {
             save_pipeline_cache_atomic_with_cap(&self.path, &bytes, self.max_bytes)
         };
+        drop(bytes);
         if save_res.is_err() {
             (self.warn_fn)("failed to save pipeline cache");
         }
@@ -330,16 +428,23 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_cache_cap_is_one_gib() {
-        assert_eq!(MAX_PIPELINE_CACHE_BYTES, 1024 * 1024 * 1024);
-        assert_eq!(
-            oversize_warning(MAX_PIPELINE_CACHE_BYTES),
-            "pipeline cache exceeds 1 GiB limit; starting empty"
-        );
-        assert_eq!(
-            oversize_save_warning(MAX_PIPELINE_CACHE_BYTES),
-            "pipeline cache exceeds 1 GiB limit; skipping save"
-        );
+    fn pipeline_cache_cap_is_four_gib() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(MAX_PIPELINE_CACHE_BYTES, 4 * 1024 * 1024 * 1024);
+            assert_eq!(
+                oversize_warning(MAX_PIPELINE_CACHE_BYTES),
+                "pipeline cache exceeds 4 GiB limit; starting empty"
+            );
+            assert_eq!(
+                oversize_save_warning(MAX_PIPELINE_CACHE_BYTES),
+                "pipeline cache exceeds 4 GiB limit; skipping save"
+            );
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            assert_eq!(MAX_PIPELINE_CACHE_BYTES, usize::MAX);
+        }
     }
 
     #[test]
@@ -491,6 +596,9 @@ mod tests {
             Ok(b"second-longer-payload".to_vec())
         );
 
+        save_pipeline_cache_atomic(&path, b"short").unwrap();
+        assert_eq!(load_pipeline_cache_bytes(&path), Ok(b"short".to_vec()));
+
         let entries: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -498,6 +606,229 @@ mod tests {
         assert_eq!(entries, vec!["vk_cache.bin"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_rejects_directory_and_invalid_paths_without_temp_leftovers() {
+        let dir = unique_temp_dir("save-invalid-paths");
+        let existing = dir.join("vk_cache.bin");
+        save_pipeline_cache_atomic(&existing, b"keep-existing").unwrap();
+
+        for bad in ["", "nested/", "nested\\", ".", "..", "/"] {
+            let err = save_pipeline_cache_atomic(Path::new(bad), b"payload")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("must name a file"), "for {bad:?}: {err}");
+        }
+
+        let dir_err = save_pipeline_cache_atomic(&dir, b"payload")
+            .unwrap_err()
+            .to_string();
+        assert!(dir_err.contains("directory"), "{dir_err}");
+        assert!(
+            !dir_err.contains(&dir.to_string_lossy().to_string()),
+            "{dir_err}"
+        );
+
+        let parent_dir = dir.parent().unwrap();
+        let dir_name = dir.file_name().unwrap().to_string_lossy();
+        let temp_prefix = format!(".{dir_name}.tmp-");
+        assert!(fs::read_dir(parent_dir).unwrap().all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&temp_prefix)
+        }));
+        assert_eq!(
+            load_pipeline_cache_bytes(&existing),
+            Ok(b"keep-existing".to_vec())
+        );
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["vk_cache.bin"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_multi_chunk_exact_growth_truncation_and_oversize() {
+        let payload: Vec<u8> = (0u8..19).collect();
+
+        // Exact cap across multiple small chunks (chunk_bytes = 7).
+        let exact = read_pipeline_cache_bounded(
+            &mut std::io::Cursor::new(&payload),
+            payload.len(),
+            payload.len(),
+            7,
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+        );
+        assert_eq!(exact, Ok(payload.clone()));
+
+        // Concurrent growth past initial stat length, still within max_bytes.
+        let mut max_growth_request = 0usize;
+        let grown = read_pipeline_cache_bounded(
+            &mut std::io::Cursor::new(&payload),
+            5,
+            payload.len(),
+            7,
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+            |buf, additional| {
+                max_growth_request = max_growth_request.max(additional);
+                assert!(buf.len() + additional <= payload.len());
+                buf.try_reserve_exact(additional).is_ok()
+            },
+        );
+        assert_eq!(grown, Ok(payload.clone()));
+        assert!(max_growth_request > 0);
+
+        // Empty at stat, grew concurrently up to exact cap.
+        let grown_from_zero = read_pipeline_cache_bounded(
+            &mut std::io::Cursor::new(&payload),
+            0,
+            payload.len(),
+            7,
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+            |buf, additional| {
+                assert!(buf.len() + additional <= payload.len());
+                buf.try_reserve_exact(additional).is_ok()
+            },
+        );
+        assert_eq!(grown_from_zero, Ok(payload.clone()));
+
+        // Concurrent truncation after stat succeeds with actual bytes.
+        let truncated = read_pipeline_cache_bounded(
+            &mut std::io::Cursor::new(&payload),
+            32,
+            32,
+            7,
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+        );
+        assert_eq!(truncated, Ok(payload.clone()));
+
+        // Concurrent growth past max_bytes (cap + 1) rejects with oversize warning.
+        let oversize = read_pipeline_cache_bounded(
+            &mut std::io::Cursor::new(&payload),
+            18,
+            18,
+            7,
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+        );
+        assert_eq!(oversize, Err(oversize_warning(18)));
+    }
+
+    #[test]
+    fn load_multi_mib_file_round_trip() {
+        let dir = unique_temp_dir("multi-mib");
+        let path = dir.join("vk_cache.bin");
+        let len = READ_CHUNK_BYTES * 2 + 137;
+        let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        save_pipeline_cache_atomic_with_cap(&path, &payload, len).unwrap();
+
+        assert_eq!(load_pipeline_cache_bytes_with_cap(&path, len), Ok(payload));
+        assert_eq!(
+            load_pipeline_cache_bytes_with_cap(&path, len - 1),
+            Err(oversize_warning(len - 1))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_fallible_reserve_failure_returns_privacy_safe_error() {
+        let payload = vec![0x5Au8; 32];
+
+        // Failure during initial pre-allocation.
+        let initial_oom = read_pipeline_cache_bounded(
+            &mut std::io::Cursor::new(&payload),
+            payload.len(),
+            payload.len(),
+            8,
+            |_buf, _additional| false,
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+        );
+        assert_eq!(
+            initial_oom,
+            Err("insufficient memory to load pipeline cache; starting empty".to_string())
+        );
+
+        // Failure during concurrent-growth reserve.
+        let growth_oom = read_pipeline_cache_bounded(
+            &mut std::io::Cursor::new(&payload),
+            4,
+            payload.len(),
+            8,
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+            |_buf, _additional| false,
+        );
+        assert_eq!(
+            growth_oom,
+            Err("insufficient memory to load pipeline cache; starting empty".to_string())
+        );
+    }
+
+    #[test]
+    fn load_handles_interrupted_and_read_errors() {
+        struct FlakyReader {
+            data: Vec<u8>,
+            pos: usize,
+            interrupted_once: bool,
+            fail_after_interrupt: bool,
+        }
+
+        impl std::io::Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted_once {
+                    self.interrupted_once = true;
+                    return Err(std::io::Error::from(ErrorKind::Interrupted));
+                }
+                if self.fail_after_interrupt {
+                    return Err(std::io::Error::from(ErrorKind::Other));
+                }
+                let remaining = &self.data[self.pos..];
+                let n = remaining.len().min(buf.len());
+                buf[..n].copy_from_slice(&remaining[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let ok_res = read_pipeline_cache_bounded(
+            &mut FlakyReader {
+                data: b"retry-ok".to_vec(),
+                pos: 0,
+                interrupted_once: false,
+                fail_after_interrupt: false,
+            },
+            8,
+            8,
+            4,
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+        );
+        assert_eq!(ok_res, Ok(b"retry-ok".to_vec()));
+
+        let err_res = read_pipeline_cache_bounded(
+            &mut FlakyReader {
+                data: b"boom".to_vec(),
+                pos: 0,
+                interrupted_once: false,
+                fail_after_interrupt: true,
+            },
+            4,
+            4,
+            4,
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+            |buf, additional| buf.try_reserve_exact(additional).is_ok(),
+        );
+        assert_eq!(
+            err_res,
+            Err("failed to read pipeline cache; starting empty".to_string())
+        );
     }
 
     #[test]
