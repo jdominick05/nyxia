@@ -13,9 +13,9 @@ use nyxia_d3d12::dxil_scan::{DxilScanOptions, DxilScanner};
 use nyxia_d3d12::nobc_fssm::{
     FSSM_MAGIC, FSSM_MIN_HEADER_BYTES, FSSM_VERSION, FssmDiagHeader, FssmTable1Entry,
     FssmUserDataEntry, MAX_FSSM_HDR_DIAG_LINES, MAX_FSSM_SGPR_DIAG_LINES,
-    MAX_FSSM_SPV_ERR_DIAG_LINES, MAX_FSSM_UNCOMPRESSED_BYTES, MAX_FSSM_VGPR_DIAG_LINES, NOBC_MAGIC,
-    S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC, XBCH_VERSION,
-    collect_uncovered_sgpr_insts_from_isa, compile_nobc_fssm_to_spirv,
+    MAX_FSSM_SPV_ERR_DIAG_LINES, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG, MAX_FSSM_UNCOMPRESSED_BYTES,
+    MAX_FSSM_VGPR_DIAG_LINES, NOBC_MAGIC, S_CODE_END, S_ENDPGM, XBCH_HEADER_BYTES, XBCH_MAGIC,
+    XBCH_VERSION, collect_uncovered_sgpr_insts_from_isa, compile_nobc_fssm_to_spirv,
     compile_nobc_fssm_to_spirv_with_meta, format_fssm_compute_hdr_diag,
     format_fssm_compute_spv_err_diag, format_fssm_hdr_diag, format_fssm_sgpr_diag,
     format_fssm_spv_err_diag, format_fssm_vgpr_diag, has_xbch_tail, is_nobc_dxil, unpack_nobc_fssm,
@@ -4149,6 +4149,25 @@ fn fssm_vgpr_diag_child_runner() {
     }
 }
 
+fn assert_spv_err_diag_line_with_sample(line: &str) -> (u32, u32) {
+    let (prefix, sample_str) = line
+        .rsplit_once(" sig_sample=")
+        .unwrap_or_else(|| panic!("missing sig_sample=<k>/<max> suffix: {line}"));
+    assert_diag_privacy_invariants(prefix, "[nyxia-d3d12] fssm_spv_err_diag ");
+    let (k_str, max_str) = sample_str
+        .split_once('/')
+        .unwrap_or_else(|| panic!("malformed sig_sample value: {sample_str:?} in {line}"));
+    let k: u32 = k_str
+        .parse()
+        .unwrap_or_else(|_| panic!("non-numeric sig_sample index: {k_str:?} in {line}"));
+    let max: u32 = max_str
+        .parse()
+        .unwrap_or_else(|_| panic!("non-numeric sig_sample max: {max_str:?} in {line}"));
+    assert_eq!(max, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG);
+    assert!((1..=max).contains(&k), "sig_sample out of range: {line}");
+    (k, max)
+}
+
 #[test]
 fn fssm_vgpr_diag_trace_enabled_dedups_and_caps_and_disabled_emits_nothing() {
     let disabled_stderr = run_fssm_diag_child("fssm_vgpr_diag_child_runner", None);
@@ -4162,11 +4181,29 @@ fn fssm_vgpr_diag_trace_enabled_dedups_and_caps_and_disabled_emits_nothing() {
         .lines()
         .filter(|l| l.starts_with("[nyxia-d3d12] fssm_vgpr_diag "))
         .collect();
+    let vertex_lines: Vec<&&str> = vgpr_lines
+        .iter()
+        .filter(|l| l.contains("stage=vertex "))
+        .collect();
+    let fragment_lines: Vec<&&str> = vgpr_lines
+        .iter()
+        .filter(|l| l.contains("stage=fragment "))
+        .collect();
+    assert_eq!(
+        vertex_lines.len(),
+        MAX_FSSM_VGPR_DIAG_LINES as usize,
+        "expected exactly {MAX_FSSM_VGPR_DIAG_LINES} unique vertex vgpr diag lines, got {}:\n{enabled_stderr}",
+        vertex_lines.len()
+    );
+    assert_eq!(
+        fragment_lines.len(),
+        1,
+        "expected fragment vgpr diag line to have its own per-stage budget:\n{enabled_stderr}"
+    );
     assert_eq!(
         vgpr_lines.len(),
-        MAX_FSSM_VGPR_DIAG_LINES as usize,
-        "expected exactly {MAX_FSSM_VGPR_DIAG_LINES} unique vgpr diag lines, got {}:\n{enabled_stderr}",
-        vgpr_lines.len()
+        MAX_FSSM_VGPR_DIAG_LINES as usize + 1,
+        "unexpected total vgpr diag lines:\n{enabled_stderr}"
     );
     for line in &vgpr_lines {
         assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_vgpr_diag ");
@@ -6522,7 +6559,10 @@ fn fssm_spv_err_diag_trace_emits_deduped_sanitized_lines() {
         "expected exactly 2 deduplicated fssm_spv_err_diag lines:\n{stderr}"
     );
     for line in &err_lines {
-        assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_spv_err_diag ");
+        assert_eq!(
+            assert_spv_err_diag_line_with_sample(line),
+            (1, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG)
+        );
     }
     assert!(
         err_lines[0].contains("stage=fragment phase=ir_build err=GFX10 code at 0x0: s_movrels_b32 is not supported hdr={"),
@@ -7220,7 +7260,7 @@ fn fssm_compute_spv_err_diag_trace_emits_w64_probe_and_no_isa_dwords() {
         "expected exactly 3 deduplicated compute fssm_spv_err_diag lines:\n{stderr}"
     );
     for line in &err_lines {
-        assert_diag_privacy_invariants(line, "[nyxia-d3d12] fssm_spv_err_diag ");
+        assert_spv_err_diag_line_with_sample(line);
         assert!(!line.contains("be802e01") && !line.contains("bf810000"));
         assert!(!line.contains("4a060201") && !line.contains("be80106a"));
     }
@@ -7543,4 +7583,52 @@ fn fragment_direct_read_of_unwritten_high_vgpr_fails_closed() {
             "NOBC FSSM fragment VGPR input mapping unavailable"
         ))
     ));
+}
+
+#[test]
+fn fragment_movrel_indirect_write_tightened_fails_closed() {
+    let ps_isg = build_sig1_chunk_rw(&[("TEXCOORD", 0, 0, 3, 0, 0x3, 0x3)]);
+
+    // 1. Lone v_movreld_b32 v8, v6 with no direct write to v8 must not self-prove v8.
+    let mut isa_lone_movreld = vec![
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+        vop1(1, 0, 0x80),
+        sop1(0x03, 124, 0x80), // s_mov_b32 m0, 0
+        vop1(1, 6, 0xF2),      // v_mov_b32 v6, 1.0
+        vop1(0x42, 8, 0x106),  // v_movreld_b32 v8, v6 (no prior write to v8!)
+    ];
+    isa_lone_movreld.extend_from_slice(&exp_inst(0, 0x1, 8, 0, 0, 0, false, true, false));
+    isa_lone_movreld.push(S_ENDPGM);
+    assert!(matches!(
+        compile_ps_with_isg(&ps_isg, &isa_lone_movreld),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM fragment VGPR input mapping unavailable"
+        ))
+    ));
+
+    // 2. Indirect write at lower base v6 must not prove uninitialized v8 window.
+    //    Ordered after `v_movrels_b32 v4, v8` so `gfx10-spv` exposes entry `v8`
+    //    on the read (under the old `d <= reg` check, `v6 <= v8` falsely passed).
+    let mut isa_lower_base = vec![
+        vintrp(0, 2, 0, 0, 0),
+        vintrp(1, 2, 0, 0, 1),
+        vop1(1, 0, 0x80),
+        sop1(0x03, 124, 0x80), // s_mov_b32 m0, 0
+        vop1(0x43, 4, 0x108),  // v_movrels_b32 v4, v8 (unwritten base 8)
+        vop1(1, 6, 0x80),      // v_mov_b32 v6, 0
+        vop1(0x42, 6, 0x102),  // v_movreld_b32 v6, v2 (base 6 < 8)
+    ];
+    isa_lower_base.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    isa_lower_base.push(S_ENDPGM);
+    let res_lower = compile_ps_with_isg(&ps_isg, &isa_lower_base);
+    assert!(
+        matches!(
+            res_lower,
+            Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM fragment VGPR input mapping unavailable"
+            ))
+        ),
+        "unexpected result for isa_lower_base: {res_lower:?}"
+    );
 }

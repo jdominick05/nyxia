@@ -151,17 +151,21 @@ const COMPUTE_LDS_FALLBACK_BYTES: u32 = 32_768;
 /// Maximum per-workgroup LDS allocation supported by `gfx10-spv` (64 KiB).
 const MAX_COMPUTE_LDS_BYTES: u32 = 65_536;
 
-/// Maximum number of unique `fssm_sgpr_diag` lines emitted per process.
+/// Maximum number of unique `fssm_sgpr_diag` lines emitted per stage per process.
 pub const MAX_FSSM_SGPR_DIAG_LINES: u32 = 64;
 
-/// Maximum number of unique `fssm_hdr_diag` lines emitted per process.
+/// Maximum number of unique `fssm_hdr_diag` lines emitted per stage per process.
 pub const MAX_FSSM_HDR_DIAG_LINES: u32 = 48;
 
-/// Maximum number of unique `fssm_vgpr_diag` lines emitted per process.
-pub const MAX_FSSM_VGPR_DIAG_LINES: u32 = 16;
+/// Maximum number of unique `fssm_vgpr_diag` lines emitted per stage per process.
+pub const MAX_FSSM_VGPR_DIAG_LINES: u32 = 32;
 
-/// Maximum number of unique `fssm_spv_err_diag` lines emitted per process.
+/// Maximum number of unique `fssm_spv_err_diag` lines emitted per stage per process.
 pub const MAX_FSSM_SPV_ERR_DIAG_LINES: u32 = 64;
+
+/// Maximum number of `fssm_spv_err_diag` samples emitted per normalized
+/// `(stage, phase, normalized_err)` signature within each stage's budget.
+pub const MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG: u32 = 4;
 
 /// Maximum number of `FssmUserDataEntry` items formatted in `fssm_sgpr_diag`.
 const MAX_FSSM_DIAG_UD_ENTRIES: usize = 16;
@@ -314,6 +318,198 @@ impl<K: Eq + Hash> DiagDeduper<K> {
     }
 }
 
+const STAGE_DIAG_BUCKETS: usize = 4; // Vertex, Fragment, Compute, Unknown
+
+#[inline]
+const fn stage_diag_bucket(stage: Option<ShaderStage>) -> usize {
+    match stage {
+        Some(ShaderStage::Vertex) => 0,
+        Some(ShaderStage::Fragment) => 1,
+        Some(ShaderStage::Compute) => 2,
+        _ => 3,
+    }
+}
+
+struct StagedDiagDeduper<K> {
+    per_stage: [DiagDeduper<K>; STAGE_DIAG_BUCKETS],
+}
+
+impl<K: Eq + Hash> StagedDiagDeduper<K> {
+    const fn new(cap_per_stage: u32) -> Self {
+        Self {
+            per_stage: [
+                DiagDeduper::new(cap_per_stage),
+                DiagDeduper::new(cap_per_stage),
+                DiagDeduper::new(cap_per_stage),
+                DiagDeduper::new(cap_per_stage),
+            ],
+        }
+    }
+
+    #[inline]
+    fn is_full(&self, stage: Option<ShaderStage>) -> bool {
+        self.per_stage[stage_diag_bucket(stage)].is_full()
+    }
+
+    fn try_acquire(&self, stage: Option<ShaderStage>, key: K) -> bool {
+        self.per_stage[stage_diag_bucket(stage)].try_acquire(key)
+    }
+
+    #[cfg(test)]
+    fn emitted_count(&self, stage: Option<ShaderStage>) -> u32 {
+        self.per_stage[stage_diag_bucket(stage)].emitted_count()
+    }
+}
+
+/// Normalize hex PC offsets (`at 0x[0-9a-fA-F]+:`) in a `gfx10-spv` error
+/// message to `at 0x<pc>:` so repeated error classes at different PCs group
+/// under a single deduplication signature.
+#[must_use]
+pub fn normalize_spv_err_for_dedup(err: &str) -> String {
+    const PREFIX: &str = "at 0x";
+    let mut out = String::with_capacity(err.len());
+    let mut rest = err;
+    while let Some(pos) = rest.find(PREFIX) {
+        out.push_str(&rest[..pos]);
+        let after_prefix = &rest[pos + PREFIX.len()..];
+        let hex_len = after_prefix
+            .bytes()
+            .take_while(|b| b.is_ascii_hexdigit())
+            .count();
+        if hex_len > 0 && after_prefix.as_bytes().get(hex_len) == Some(&b':') {
+            out.push_str("at 0x<pc>:");
+            rest = &after_prefix[hex_len + 1..];
+        } else {
+            out.push_str(PREFIX);
+            rest = after_prefix;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+type SpvErrSigKey = (&'static str, &'static str, String);
+type SpvErrHdrFingerprint = (u32, usize, usize, u32, u32, Option<([u32; 3], u32)>);
+type SpvErrExactKey = (&'static str, &'static str, String, SpvErrHdrFingerprint);
+
+struct SpvErrStageState {
+    cap: u32,
+    max_per_sig: u32,
+    emitted: u32,
+    exact_seen: HashSet<SpvErrExactKey>,
+    sig_counts: HashMap<SpvErrSigKey, u32>,
+}
+
+impl SpvErrStageState {
+    fn new(cap: u32, max_per_sig: u32) -> Self {
+        Self {
+            cap,
+            max_per_sig,
+            emitted: 0,
+            exact_seen: HashSet::new(),
+            sig_counts: HashMap::new(),
+        }
+    }
+
+    fn try_acquire(
+        &mut self,
+        exact_key: SpvErrExactKey,
+        sig_key: SpvErrSigKey,
+    ) -> Option<(u32, u32)> {
+        if self.emitted >= self.cap {
+            return None;
+        }
+        if self.exact_seen.contains(&exact_key) {
+            return None;
+        }
+        let count = self.sig_counts.get(&sig_key).copied().unwrap_or(0);
+        if count >= self.max_per_sig {
+            return None;
+        }
+        let sample = count + 1;
+        self.exact_seen.insert(exact_key);
+        self.sig_counts.insert(sig_key, sample);
+        self.emitted += 1;
+        Some((sample, self.max_per_sig))
+    }
+}
+
+struct SpvErrStageSlot {
+    cap: u32,
+    max_per_sig: u32,
+    emitted: AtomicU32,
+    state: OnceLock<Mutex<SpvErrStageState>>,
+}
+
+impl SpvErrStageSlot {
+    const fn new(cap: u32, max_per_sig: u32) -> Self {
+        Self {
+            cap,
+            max_per_sig,
+            emitted: AtomicU32::new(0),
+            state: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.emitted.load(Ordering::Relaxed) >= self.cap
+    }
+
+    fn try_acquire(&self, exact_key: SpvErrExactKey, sig_key: SpvErrSigKey) -> Option<(u32, u32)> {
+        if self.is_full() {
+            return None;
+        }
+        let state = self
+            .state
+            .get_or_init(|| Mutex::new(SpvErrStageState::new(self.cap, self.max_per_sig)));
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let res = guard.try_acquire(exact_key, sig_key);
+        if guard.emitted >= self.cap || res.is_some() {
+            self.emitted.store(guard.emitted, Ordering::Release);
+        }
+        res
+    }
+}
+
+struct SpvErrDiagDeduper {
+    per_stage: [SpvErrStageSlot; STAGE_DIAG_BUCKETS],
+}
+
+impl SpvErrDiagDeduper {
+    const fn new(cap_per_stage: u32, max_per_sig: u32) -> Self {
+        Self {
+            per_stage: [
+                SpvErrStageSlot::new(cap_per_stage, max_per_sig),
+                SpvErrStageSlot::new(cap_per_stage, max_per_sig),
+                SpvErrStageSlot::new(cap_per_stage, max_per_sig),
+                SpvErrStageSlot::new(cap_per_stage, max_per_sig),
+            ],
+        }
+    }
+
+    #[inline]
+    fn is_full(&self, stage: Option<ShaderStage>) -> bool {
+        self.per_stage[stage_diag_bucket(stage)].is_full()
+    }
+
+    fn try_acquire(
+        &self,
+        stage: Option<ShaderStage>,
+        exact_key: SpvErrExactKey,
+        sig_key: SpvErrSigKey,
+    ) -> Option<(u32, u32)> {
+        self.per_stage[stage_diag_bucket(stage)].try_acquire(exact_key, sig_key)
+    }
+
+    #[cfg(test)]
+    fn emitted_count(&self, stage: Option<ShaderStage>) -> u32 {
+        self.per_stage[stage_diag_bucket(stage)]
+            .emitted
+            .load(Ordering::Relaxed)
+    }
+}
+
 type SgprDiagKey = (
     &'static str,
     &'static str,
@@ -338,13 +534,17 @@ type HdrDiagKey = (
     String,
 );
 type VgprDiagKey = (&'static str, &'static str, Vec<u8>, String, u32, usize);
-type SpvErrDiagKey = (&'static str, &'static str, String, Option<([u32; 3], u32)>);
 
-static SGPR_DIAG_DEDUPER: DiagDeduper<SgprDiagKey> = DiagDeduper::new(MAX_FSSM_SGPR_DIAG_LINES);
-static HDR_DIAG_DEDUPER: DiagDeduper<HdrDiagKey> = DiagDeduper::new(MAX_FSSM_HDR_DIAG_LINES);
-static VGPR_DIAG_DEDUPER: DiagDeduper<VgprDiagKey> = DiagDeduper::new(MAX_FSSM_VGPR_DIAG_LINES);
-static SPV_ERR_DIAG_DEDUPER: DiagDeduper<SpvErrDiagKey> =
-    DiagDeduper::new(MAX_FSSM_SPV_ERR_DIAG_LINES);
+static SGPR_DIAG_DEDUPER: StagedDiagDeduper<SgprDiagKey> =
+    StagedDiagDeduper::new(MAX_FSSM_SGPR_DIAG_LINES);
+static HDR_DIAG_DEDUPER: StagedDiagDeduper<HdrDiagKey> =
+    StagedDiagDeduper::new(MAX_FSSM_HDR_DIAG_LINES);
+static VGPR_DIAG_DEDUPER: StagedDiagDeduper<VgprDiagKey> =
+    StagedDiagDeduper::new(MAX_FSSM_VGPR_DIAG_LINES);
+static SPV_ERR_DIAG_DEDUPER: SpvErrDiagDeduper = SpvErrDiagDeduper::new(
+    MAX_FSSM_SPV_ERR_DIAG_LINES,
+    MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG,
+);
 
 struct FssmSgprDiagCtx<'a> {
     stage: ShaderStage,
@@ -1570,7 +1770,10 @@ fn maybe_emit_fssm_sgpr_diag(
     user_data: &[FssmUserDataEntry],
     root_sig: Option<&NyrsRootSignature>,
 ) {
-    if ctx.suppress_diag || !crate::trace::d3d12_trace_enabled() || SGPR_DIAG_DEDUPER.is_full() {
+    if ctx.suppress_diag
+        || !crate::trace::d3d12_trace_enabled()
+        || SGPR_DIAG_DEDUPER.is_full(Some(ctx.stage))
+    {
         return;
     }
     let stage = stage_label(Some(ctx.stage));
@@ -1591,7 +1794,7 @@ fn maybe_emit_fssm_sgpr_diag(
         prim_skip.clone(),
         ctx.m0_other,
     );
-    if !SGPR_DIAG_DEDUPER.try_acquire(key) {
+    if !SGPR_DIAG_DEDUPER.try_acquire(Some(ctx.stage), key) {
         return;
     }
     let insts = collect_uncovered_sgpr_insts(ctx.program, uncovered);
@@ -1630,7 +1833,7 @@ fn maybe_emit_fssm_hdr_diag(
     code_end: usize,
     root_sig: Option<&NyrsRootSignature>,
 ) {
-    if !crate::trace::d3d12_trace_enabled() || HDR_DIAG_DEDUPER.is_full() {
+    if !crate::trace::d3d12_trace_enabled() || HDR_DIAG_DEDUPER.is_full(stage) {
         return;
     }
     let hdr = FssmDiagHeader::from_raw(raw, section_count, code_off, code_end);
@@ -1648,7 +1851,7 @@ fn maybe_emit_fssm_hdr_diag(
         String::new(),
         String::new(),
     );
-    if !HDR_DIAG_DEDUPER.try_acquire(key) {
+    if !HDR_DIAG_DEDUPER.try_acquire(stage, key) {
         return;
     }
     eprintln!(
@@ -1662,7 +1865,8 @@ fn maybe_emit_fssm_compute_hdr_diag(
     unpacked: &UnpackedFssm,
     root_sig: Option<&NyrsRootSignature>,
 ) {
-    if !crate::trace::d3d12_trace_enabled() || HDR_DIAG_DEDUPER.is_full() {
+    if !crate::trace::d3d12_trace_enabled() || HDR_DIAG_DEDUPER.is_full(Some(ShaderStage::Compute))
+    {
         return;
     }
     let hdr = FssmDiagHeader::from_raw(
@@ -1699,7 +1903,7 @@ fn maybe_emit_fssm_compute_hdr_diag(
         dedup_sig,
         t1_summary.clone(),
     );
-    if !HDR_DIAG_DEDUPER.try_acquire(key) {
+    if !HDR_DIAG_DEDUPER.try_acquire(Some(ShaderStage::Compute), key) {
         return;
     }
     eprintln!(
@@ -1815,60 +2019,42 @@ fn maybe_emit_fssm_spv_err_diag(
     compiled_wave64: bool,
     w64_emit_ctx: Option<&FssmComputeW64EmitCtx<'_>>,
 ) {
-    if !crate::trace::d3d12_trace_enabled() || SPV_ERR_DIAG_DEDUPER.is_full() {
+    if !crate::trace::d3d12_trace_enabled() || SPV_ERR_DIAG_DEDUPER.is_full(Some(stage)) {
         return;
     }
     let err_str = err.to_string();
     let sanitized_err = sanitize_diag_error_with_cap(&err_str, MAX_FSSM_SPV_ERR_CHARS);
-    let meta_key = compute_meta.map(|m| (m.local_size, m.rsrc2));
-    let key = (stage_label(Some(stage)), phase, sanitized_err, meta_key);
-    if !SPV_ERR_DIAG_DEDUPER.try_acquire(key) {
-        return;
-    }
+    let normalized_err = normalize_spv_err_for_dedup(&sanitized_err);
     let hdr = FssmDiagHeader::from_raw(
         &unpacked.raw,
         unpacked.section_count,
         unpacked.code_off,
         unpacked.code_end,
     );
-    if stage == ShaderStage::Compute {
+    let t1_cnt = read_fssm_t1_count(hdr, &unpacked.raw);
+    let meta_key = compute_meta.map(|m| (m.local_size, m.rsrc2));
+    let hdr_fingerprint = (
+        hdr.section_count,
+        hdr.code_off,
+        hdr.code_end,
+        hdr.user_data_count,
+        t1_cnt,
+        meta_key,
+    );
+    let stage_str = stage_label(Some(stage));
+    let exact_key = (stage_str, phase, sanitized_err, hdr_fingerprint);
+    let sig_key = (stage_str, phase, normalized_err);
+    let Some((sample, max_samples)) =
+        SPV_ERR_DIAG_DEDUPER.try_acquire(Some(stage), exact_key, sig_key)
+    else {
+        return;
+    };
+    let mut line = if stage == ShaderStage::Compute {
         if compiled_wave64 {
             let (w64_ir_status, w64_emit_status) = match phase {
                 "emit_compute" => (Ok(()), Some(Err(err_str.as_str()))),
                 _ => (Err(err_str.as_str()), None),
             };
-            eprintln!(
-                "{}",
-                format_fssm_compute_spv_err_diag(
-                    phase,
-                    &err_str,
-                    hdr,
-                    &unpacked.raw,
-                    compute_meta.map(|m| m.local_size),
-                    compute_meta.map(|m| m.rsrc2),
-                    w64_ir_status,
-                    w64_emit_status,
-                )
-            );
-            return;
-        }
-        let w64_ir_res = ir::build(&unpacked.isa, true, 256);
-        let w64_emit_owned = match (&w64_ir_res, compute_meta, w64_emit_ctx) {
-            (Ok(w64_prog), Some(meta), Some(ctx)) if phase == "emit_compute" => {
-                Some(probe_compute_w64_emit(w64_prog, meta, unpacked, ctx))
-            }
-            _ => None,
-        };
-        let w64_ir_err = w64_ir_res.as_ref().err().map(ToString::to_string);
-        let w64_ir_status = match w64_ir_err.as_deref() {
-            None => Ok(()),
-            Some(e) => Err(e),
-        };
-        let w64_emit_status = w64_emit_owned
-            .as_ref()
-            .map(|r| r.as_ref().map(|_| ()).map_err(String::as_str));
-        eprintln!(
-            "{}",
             format_fssm_compute_spv_err_diag(
                 phase,
                 &err_str,
@@ -1879,13 +2065,38 @@ fn maybe_emit_fssm_spv_err_diag(
                 w64_ir_status,
                 w64_emit_status,
             )
-        );
+        } else {
+            let w64_ir_res = ir::build(&unpacked.isa, true, 256);
+            let w64_emit_owned = match (&w64_ir_res, compute_meta, w64_emit_ctx) {
+                (Ok(w64_prog), Some(meta), Some(ctx)) if phase == "emit_compute" => {
+                    Some(probe_compute_w64_emit(w64_prog, meta, unpacked, ctx))
+                }
+                _ => None,
+            };
+            let w64_ir_err = w64_ir_res.as_ref().err().map(ToString::to_string);
+            let w64_ir_status = match w64_ir_err.as_deref() {
+                None => Ok(()),
+                Some(e) => Err(e),
+            };
+            let w64_emit_status = w64_emit_owned
+                .as_ref()
+                .map(|r| r.as_ref().map(|_| ()).map_err(String::as_str));
+            format_fssm_compute_spv_err_diag(
+                phase,
+                &err_str,
+                hdr,
+                &unpacked.raw,
+                compute_meta.map(|m| m.local_size),
+                compute_meta.map(|m| m.rsrc2),
+                w64_ir_status,
+                w64_emit_status,
+            )
+        }
     } else {
-        eprintln!(
-            "{}",
-            format_fssm_spv_err_diag(stage, phase, &err_str, hdr, &unpacked.raw)
-        );
-    }
+        format_fssm_spv_err_diag(stage, phase, &err_str, hdr, &unpacked.raw)
+    };
+    let _ = write!(line, " sig_sample={sample}/{max_samples}");
+    eprintln!("{line}");
 }
 
 fn maybe_emit_fssm_vgpr_diag(
@@ -1895,7 +2106,7 @@ fn maybe_emit_fssm_vgpr_diag(
     inputs: &[DxbcSignatureElement],
     unpacked: &UnpackedFssm,
 ) {
-    if !crate::trace::d3d12_trace_enabled() || VGPR_DIAG_DEDUPER.is_full() {
+    if !crate::trace::d3d12_trace_enabled() || VGPR_DIAG_DEDUPER.is_full(Some(stage)) {
         return;
     }
     let read_vec: Vec<u8> = read_vgprs.iter().copied().collect();
@@ -1908,7 +2119,7 @@ fn maybe_emit_fssm_vgpr_diag(
         unpacked.section_count,
         unpacked.code_off,
     );
-    if !VGPR_DIAG_DEDUPER.try_acquire(key) {
+    if !VGPR_DIAG_DEDUPER.try_acquire(Some(stage), key) {
         return;
     }
     let hdr = FssmDiagHeader::from_raw(
@@ -3469,7 +3680,7 @@ fn build_root_layout_and_bindings(
         return build_root_layout_and_bindings_table1(real_sgpr_reads, table1, root_sig, diag_ctx);
     }
     if user_data.is_empty() {
-        if crate::trace::d3d12_trace_enabled() && !SGPR_DIAG_DEDUPER.is_full() {
+        if crate::trace::d3d12_trace_enabled() && !SGPR_DIAG_DEDUPER.is_full(Some(diag_ctx.stage)) {
             let uncovered: Vec<u8> = real_sgpr_reads.iter().copied().collect();
             maybe_emit_fssm_sgpr_diag(
                 diag_ctx,
@@ -3493,7 +3704,7 @@ fn build_root_layout_and_bindings(
         }
     }
     if real_sgpr_reads.iter().any(|&sgpr| !covered[sgpr as usize]) {
-        if crate::trace::d3d12_trace_enabled() && !SGPR_DIAG_DEDUPER.is_full() {
+        if crate::trace::d3d12_trace_enabled() && !SGPR_DIAG_DEDUPER.is_full(Some(diag_ctx.stage)) {
             let uncovered: Vec<u8> = real_sgpr_reads
                 .iter()
                 .copied()
@@ -3677,7 +3888,7 @@ fn build_root_layout_and_bindings_table1(
         }
     }
     if !any_sgpr_entry {
-        if crate::trace::d3d12_trace_enabled() && !SGPR_DIAG_DEDUPER.is_full() {
+        if crate::trace::d3d12_trace_enabled() && !SGPR_DIAG_DEDUPER.is_full(Some(diag_ctx.stage)) {
             let uncovered: Vec<u8> = real_sgpr_reads.iter().copied().collect();
             maybe_emit_fssm_sgpr_diag(
                 diag_ctx,
@@ -3693,7 +3904,7 @@ fn build_root_layout_and_bindings_table1(
         ));
     }
     if real_sgpr_reads.iter().any(|&sgpr| !covered[sgpr as usize]) {
-        if crate::trace::d3d12_trace_enabled() && !SGPR_DIAG_DEDUPER.is_full() {
+        if crate::trace::d3d12_trace_enabled() && !SGPR_DIAG_DEDUPER.is_full(Some(diag_ctx.stage)) {
             let uncovered: Vec<u8> = real_sgpr_reads
                 .iter()
                 .copied()
@@ -4290,25 +4501,29 @@ fn derive_stage_inputs(
             }
 
             let mut local_written_vgprs: HashSet<u8> = HashSet::new();
-            let mut movrel_write_bases: Vec<u8> = Vec::new();
+            let mut movrel_write_bases: Vec<((usize, usize), u8)> = Vec::new();
             let mut saw_valid_use: HashSet<Value> = HashSet::new();
             let mut has_disallowed_use: HashSet<Value> = HashSet::new();
             if has_unmapped {
-                for block in &program.blocks {
-                    for inst in &block.insts {
+                for (block_idx, block) in program.blocks.iter().enumerate() {
+                    for (inst_idx, inst) in block.insts.iter().enumerate() {
                         let name = inst.name();
-                        if matches!(
+                        let is_movrel_write = matches!(
                             name,
                             "v_movreld_b32"
                                 | "v_movrelsd_b32"
                                 | "v_movrelsd_2_b32"
                                 | "v_swaprel_b32"
-                        ) && let Fields::Valu(v) = &inst.fields
+                        );
+                        if is_movrel_write
+                            && let Fields::Valu(v) = &inst.fields
                             && let Some(Operand::Vector { reg: base_d, .. }) = v.dst
                         {
-                            movrel_write_bases.push(base_d);
+                            movrel_write_bases.push(((block_idx, inst_idx), base_d));
                         }
-                        if name != "v_swap_b32" {
+                        // Indirect `v_movreld*` / `v_swaprel_b32` writes only touch `v[base + m0]`,
+                        // not unconditionally `base`; track them solely in `movrel_write_bases`.
+                        if name != "v_swap_b32" && !is_movrel_write {
                             for &(wreg, _) in &inst.writes {
                                 if let Reg::V(r) = wreg {
                                     local_written_vgprs.insert(r);
@@ -4317,12 +4532,8 @@ fn derive_stage_inputs(
                         }
                     }
                 }
-                let window_has_write = |base: u8, reg: u8| -> bool {
-                    local_written_vgprs.contains(&base)
-                        || movrel_write_bases.iter().any(|&d| d <= reg)
-                };
 
-                for block in &program.blocks {
+                for (block_idx, block) in program.blocks.iter().enumerate() {
                     for phi in &block.phis {
                         for &arg in &phi.args {
                             let Some(&entry_r) = entry_vgprs.get(&arg) else {
@@ -4339,7 +4550,8 @@ fn derive_stage_inputs(
                             }
                         }
                     }
-                    for inst in &block.insts {
+                    for (inst_idx, inst) in block.insts.iter().enumerate() {
+                        let read_loc = (block_idx, inst_idx);
                         let name = inst.name();
                         let movrel_info = match (&inst.fields, name) {
                             (
@@ -4412,21 +4624,34 @@ fn derive_stage_inputs(
                             if is_inactive_lane_dst_old_val {
                                 continue;
                             }
-                            let allowed = if let Some((src_idx, dst_idx, direct_src_range)) =
-                                movrel_info
-                            {
-                                let hits_direct_src = direct_src_range
-                                    .is_some_and(|(lo, hi)| entry_r >= lo && entry_r < hi);
-                                let in_src_win = src_idx
-                                    .is_some_and(|b| entry_r >= b && window_has_write(b, entry_r));
-                                let in_dst_win = dst_idx
-                                    .is_some_and(|b| entry_r >= b && window_has_write(b, entry_r));
-                                !hits_direct_src
-                                    && rreg == Reg::V(entry_r)
-                                    && (in_src_win || in_dst_win)
-                            } else {
-                                false
-                            };
+                            let allowed =
+                                if let Some((src_idx, dst_idx, direct_src_range)) = movrel_info {
+                                    let hits_direct_src = direct_src_range
+                                        .is_some_and(|(lo, hi)| entry_r >= lo && entry_r < hi);
+                                    let in_src_win = src_idx.is_some_and(|b| {
+                                        entry_r >= b
+                                            && movrel_window_has_write(
+                                                &local_written_vgprs,
+                                                &movrel_write_bases,
+                                                read_loc,
+                                                b,
+                                            )
+                                    });
+                                    let in_dst_win = dst_idx.is_some_and(|b| {
+                                        entry_r >= b
+                                            && movrel_window_has_write(
+                                                &local_written_vgprs,
+                                                &movrel_write_bases,
+                                                read_loc,
+                                                b,
+                                            )
+                                    });
+                                    !hits_direct_src
+                                        && rreg == Reg::V(entry_r)
+                                        && (in_src_win || in_dst_win)
+                                } else {
+                                    false
+                                };
                             if allowed {
                                 saw_valid_use.insert(val);
                             } else {
@@ -4442,7 +4667,8 @@ fn derive_stage_inputs(
             // 1. a phi arm on the same VGPR with at least one non-entry sibling arm, or
             // 2. an indexed `v_movrel*`/`v_swaprel_b32` window element (`reg >= base`,
             //    never the implicit `v0` lane index or a direct source operand) whose
-            //    window has at least one local write in `program`.
+            //    window satisfies `movrel_window_has_write` (direct local write to `base`,
+            //    or a distinct indirect-write instruction targeting exact base `base`).
             for &reg in real_vgpr_reads {
                 if let Some(&input) = mapped_vgprs.get(&reg) {
                     if let Some(val) = find_input(Reg::V(reg)) {
@@ -5543,9 +5769,280 @@ fn collect_real_source_reads_inner(
     }
 }
 
+/// Check whether an indexed `v_movrel*`/`v_swaprel_b32` window rooted at `base`
+/// has a proving local write for a read at `read_loc = (block_idx, inst_idx)`.
+///
+/// Invariant:
+/// - Either `base` itself has a direct non-swap, non-indexed local VGPR write in
+///   the program (`local_written_vgprs.contains(&base)`), OR
+/// - A *different* indirect-write instruction (`write_loc != read_loc`) writes
+///   the exact same base register (`write_base == base`).
+///
+/// Excluding `write_loc == read_loc` prevents a lone `v_movreld*`/`v_swaprel_b32`
+/// instruction from self-proving its own uninitialized destination window.
+/// Matching `write_base == base` (rather than `write_base <= reg`) prevents an
+/// unrelated indirect write at a lower VGPR window from falsely proving a higher
+/// uninitialized window.
+fn movrel_window_has_write(
+    local_written_vgprs: &HashSet<u8>,
+    movrel_write_bases: &[((usize, usize), u8)],
+    read_loc: (usize, usize),
+    base: u8,
+) -> bool {
+    local_written_vgprs.contains(&base)
+        || movrel_write_bases
+            .iter()
+            .any(|&(write_loc, write_base)| write_loc != read_loc && write_base == base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_diag_deduper_budgets_are_independent_per_stage() {
+        let sgpr: StagedDiagDeduper<u32> = StagedDiagDeduper::new(MAX_FSSM_SGPR_DIAG_LINES);
+        for i in 0..MAX_FSSM_SGPR_DIAG_LINES {
+            assert!(sgpr.try_acquire(Some(ShaderStage::Compute), i));
+        }
+        assert!(sgpr.is_full(Some(ShaderStage::Compute)));
+        assert!(!sgpr.try_acquire(Some(ShaderStage::Compute), 999));
+        for stage in [ShaderStage::Fragment, ShaderStage::Vertex] {
+            assert!(!sgpr.is_full(Some(stage)));
+            for i in 0..MAX_FSSM_SGPR_DIAG_LINES {
+                assert!(sgpr.try_acquire(Some(stage), i));
+            }
+            assert_eq!(sgpr.emitted_count(Some(stage)), MAX_FSSM_SGPR_DIAG_LINES);
+            assert!(!sgpr.try_acquire(Some(stage), 999));
+        }
+        assert!(!sgpr.is_full(None));
+        assert!(sgpr.try_acquire(None, 0));
+        assert_eq!(sgpr.emitted_count(None), 1);
+
+        let hdr: StagedDiagDeduper<u32> = StagedDiagDeduper::new(MAX_FSSM_HDR_DIAG_LINES);
+        for stage in [
+            ShaderStage::Compute,
+            ShaderStage::Fragment,
+            ShaderStage::Vertex,
+        ] {
+            for i in 0..MAX_FSSM_HDR_DIAG_LINES {
+                assert!(hdr.try_acquire(Some(stage), i));
+            }
+            assert!(hdr.is_full(Some(stage)));
+            assert_eq!(hdr.emitted_count(Some(stage)), MAX_FSSM_HDR_DIAG_LINES);
+        }
+
+        let vgpr: StagedDiagDeduper<u32> = StagedDiagDeduper::new(MAX_FSSM_VGPR_DIAG_LINES);
+        assert_eq!(MAX_FSSM_VGPR_DIAG_LINES, 32);
+        for stage in [
+            ShaderStage::Compute,
+            ShaderStage::Fragment,
+            ShaderStage::Vertex,
+        ] {
+            for i in 0..MAX_FSSM_VGPR_DIAG_LINES {
+                assert!(vgpr.try_acquire(Some(stage), i));
+            }
+            assert!(vgpr.is_full(Some(stage)));
+            assert_eq!(vgpr.emitted_count(Some(stage)), MAX_FSSM_VGPR_DIAG_LINES);
+        }
+    }
+
+    #[test]
+    fn normalize_spv_err_for_dedup_replaces_hex_pc_offsets() {
+        assert_eq!(
+            normalize_spv_err_for_dedup("GFX10 code at 0x0: s_movrels_b32 is not supported"),
+            "GFX10 code at 0x<pc>: s_movrels_b32 is not supported"
+        );
+        assert_eq!(
+            normalize_spv_err_for_dedup("GFX10 code at 0x1aF0: pc pointer read as data"),
+            "GFX10 code at 0x<pc>: pc pointer read as data"
+        );
+        assert_eq!(
+            normalize_spv_err_for_dedup("at 0xDEAD: first; at 0x09bf: second"),
+            "at 0x<pc>: first; at 0x<pc>: second"
+        );
+        assert_eq!(normalize_spv_err_for_dedup("at 0x10:"), "at 0x<pc>:");
+        // Non-matching strings remain unchanged.
+        for unchanged in [
+            "bad op without pc offset",
+            "GFX10 code at 0x: empty hex",
+            "GFX10 code at 0x12g: non-hex",
+            "value 0x1234: not preceded by at",
+        ] {
+            assert_eq!(normalize_spv_err_for_dedup(unchanged), unchanged);
+        }
+    }
+
+    #[test]
+    fn spv_err_diag_deduper_isolates_stages_and_caps_samples_per_sig() {
+        let deduper = SpvErrDiagDeduper::new(
+            MAX_FSSM_SPV_ERR_DIAG_LINES,
+            MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG,
+        );
+        assert_eq!(MAX_FSSM_SPV_ERR_DIAG_LINES, 64);
+        assert_eq!(MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG, 4);
+
+        let mk = |stage: ShaderStage, phase: &'static str, err: &str, sec: u32| {
+            let norm = normalize_spv_err_for_dedup(err);
+            let s = stage_label(Some(stage));
+            (
+                (s, phase, err.to_string(), (sec, 0x100, 0x120, 0, 0, None)),
+                (s, phase, norm),
+            )
+        };
+
+        // Exhaust Compute budget (16 distinct signatures x 4 samples = 64).
+        for sig in 0..16u32 {
+            for sample in 1..=MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG {
+                let err = format!("GFX10 code at 0x{:x}: cs_err_{sig}", sample * 0x10);
+                let (exact, sig_key) = mk(ShaderStage::Compute, "emit_compute", &err, sample);
+                assert_eq!(
+                    deduper.try_acquire(Some(ShaderStage::Compute), exact, sig_key),
+                    Some((sample, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG))
+                );
+            }
+        }
+        assert!(deduper.is_full(Some(ShaderStage::Compute)));
+        assert_eq!(
+            deduper.emitted_count(Some(ShaderStage::Compute)),
+            MAX_FSSM_SPV_ERR_DIAG_LINES
+        );
+        let (extra_cs_exact, extra_cs_sig) = mk(
+            ShaderStage::Compute,
+            "emit_compute",
+            "GFX10 code at 0x8: overflow",
+            1,
+        );
+        assert_eq!(
+            deduper.try_acquire(Some(ShaderStage::Compute), extra_cs_exact, extra_cs_sig),
+            None
+        );
+
+        // Fragment still gets its full 64-line budget; 10 errors with the same
+        // normalized signature at different PCs cap at 4, leaving room for others.
+        assert!(!deduper.is_full(Some(ShaderStage::Fragment)));
+        let mut emitted_same_sig = 0u32;
+        for i in 1..=10u32 {
+            let err = format!("GFX10 code at 0x{:x}: pc pointer read as data", i * 0x10);
+            let (exact, sig_key) = mk(ShaderStage::Fragment, "ir_build", &err, i);
+            let res =
+                deduper.try_acquire(Some(ShaderStage::Fragment), exact.clone(), sig_key.clone());
+            if i <= MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG {
+                assert_eq!(res, Some((i, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG)));
+                emitted_same_sig += 1;
+                // Exact duplicate (same err + hdr_fingerprint) never logs twice.
+                assert_eq!(
+                    deduper.try_acquire(Some(ShaderStage::Fragment), exact, sig_key),
+                    None
+                );
+            } else {
+                assert_eq!(res, None);
+            }
+        }
+        assert_eq!(emitted_same_sig, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG);
+        assert_eq!(
+            deduper.emitted_count(Some(ShaderStage::Fragment)),
+            MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG
+        );
+
+        // A distinct signature in Fragment emits cleanly with sample 1/4.
+        let (distinct_exact, distinct_sig) = mk(
+            ShaderStage::Fragment,
+            "emit_fragment",
+            "GFX10 code at 0x200: distinct fragment failure",
+            99,
+        );
+        assert_eq!(
+            deduper.try_acquire(Some(ShaderStage::Fragment), distinct_exact, distinct_sig),
+            Some((1, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG))
+        );
+
+        // Fill remaining Fragment budget and verify Vertex still has full 64 lines.
+        let mut frag_total = deduper.emitted_count(Some(ShaderStage::Fragment));
+        for sig in 0..80u32 {
+            if frag_total >= MAX_FSSM_SPV_ERR_DIAG_LINES {
+                break;
+            }
+            let err = format!("GFX10 code at 0x4: frag_other_{sig}");
+            let (exact, sig_key) = mk(ShaderStage::Fragment, "emit_fragment", &err, sig);
+            if deduper
+                .try_acquire(Some(ShaderStage::Fragment), exact, sig_key)
+                .is_some()
+            {
+                frag_total += 1;
+            }
+        }
+        assert_eq!(frag_total, MAX_FSSM_SPV_ERR_DIAG_LINES);
+        assert!(deduper.is_full(Some(ShaderStage::Fragment)));
+
+        for i in 0..MAX_FSSM_SPV_ERR_DIAG_LINES {
+            let err = format!("GFX10 code at 0x4: vert_err_{i}");
+            let (exact, sig_key) = mk(ShaderStage::Vertex, "emit_vertex", &err, i);
+            assert_eq!(
+                deduper.try_acquire(Some(ShaderStage::Vertex), exact, sig_key),
+                Some((1, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG))
+            );
+        }
+        assert!(deduper.is_full(Some(ShaderStage::Vertex)));
+        assert_eq!(
+            deduper.emitted_count(Some(ShaderStage::Vertex)),
+            MAX_FSSM_SPV_ERR_DIAG_LINES
+        );
+    }
+
+    #[test]
+    fn movrel_window_has_write_requires_distinct_inst_and_matching_base() {
+        let mut local_written = HashSet::new();
+        local_written.insert(6u8);
+        let movrel_writes = vec![((0usize, 2usize), 8u8)];
+
+        // Positive: direct local write to base.
+        assert!(movrel_window_has_write(&local_written, &[], (0, 0), 6));
+        // Positive: indirect write to same base from a different instruction in same block.
+        assert!(movrel_window_has_write(
+            &local_written,
+            &movrel_writes,
+            (0, 3),
+            8
+        ));
+        // Positive: indirect write to same base from a different block (even same inst index).
+        assert!(movrel_window_has_write(
+            &local_written,
+            &movrel_writes,
+            (1, 2),
+            8
+        ));
+
+        // Negative: same instruction cannot self-prove its own destination window.
+        assert!(!movrel_window_has_write(
+            &local_written,
+            &movrel_writes,
+            (0, 2),
+            8
+        ));
+        // Negative: indirect write at a lower base (v8) does not prove v9 or v10.
+        assert!(!movrel_window_has_write(
+            &local_written,
+            &movrel_writes,
+            (0, 3),
+            9
+        ));
+        assert!(!movrel_window_has_write(
+            &local_written,
+            &movrel_writes,
+            (0, 3),
+            10
+        ));
+        // Negative: indirect write at a higher base (v8) does not prove v7.
+        assert!(!movrel_window_has_write(
+            &local_written,
+            &movrel_writes,
+            (0, 3),
+            7
+        ));
+        // Negative: direct write to a lower register (v6) does not prove v8.
+        assert!(!movrel_window_has_write(&local_written, &[], (0, 3), 8));
+    }
 
     #[test]
     fn diag_deduper_deduplicates_and_enforces_exact_cap() {
