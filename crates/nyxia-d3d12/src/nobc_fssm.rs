@@ -337,7 +337,7 @@ type HdrDiagKey = (
     String,
 );
 type VgprDiagKey = (&'static str, &'static str, Vec<u8>, String, u32, usize);
-type SpvErrDiagKey = (&'static str, &'static str, String);
+type SpvErrDiagKey = (&'static str, &'static str, String, Option<([u32; 3], u32)>);
 
 static SGPR_DIAG_DEDUPER: DiagDeduper<SgprDiagKey> = DiagDeduper::new(MAX_FSSM_SGPR_DIAG_LINES);
 static HDR_DIAG_DEDUPER: DiagDeduper<HdrDiagKey> = DiagDeduper::new(MAX_FSSM_HDR_DIAG_LINES);
@@ -1491,6 +1491,46 @@ pub fn format_fssm_spv_err_diag(
     )
 }
 
+fn format_w64_probe_status(res: Result<(), &str>) -> String {
+    match res {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!(
+            "err({})",
+            sanitize_diag_error_with_cap(e, MAX_FSSM_SPV_ERR_CHARS)
+        ),
+    }
+}
+
+/// Format a single-line, privacy-safe `fssm_spv_err_diag` trace record for a
+/// compute shader, including structural metadata and Wave64 probe outcomes.
+///
+/// Emits zero raw ISA dwords.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn format_fssm_compute_spv_err_diag(
+    phase: &str,
+    err: &str,
+    hdr: FssmDiagHeader,
+    raw: &[u8],
+    local_size: Option<[u32; 3]>,
+    rsrc2: Option<u32>,
+    w64_ir: Result<(), &str>,
+    w64_emit: Option<Result<(), &str>>,
+) -> String {
+    let mut line = format_fssm_spv_err_diag(ShaderStage::Compute, phase, err, hdr, raw);
+    if let Some([x, y, z]) = local_size {
+        let _ = write!(line, " local=[{x},{y},{z}]");
+    }
+    if let Some(r2) = rsrc2 {
+        let _ = write!(line, " rsrc2=0x{r2:08x}");
+    }
+    let _ = write!(line, " w64_ir={}", format_w64_probe_status(w64_ir));
+    if let Some(emit) = w64_emit {
+        let _ = write!(line, " w64_emit={}", format_w64_probe_status(emit));
+    }
+    line
+}
+
 /// Format a single-line, privacy-safe `fssm_vgpr_diag` trace record.
 #[must_use]
 pub fn format_fssm_vgpr_diag(
@@ -1681,18 +1721,74 @@ fn maybe_emit_fssm_compute_hdr_diag(
     );
 }
 
+struct FssmComputeW64EmitCtx<'a> {
+    container: &'a DxbcContainer<'a>,
+    decoded: &'a [gfx10::Instruction],
+    covered_sgprs: &'a [bool; FIRST_SPECIAL_SGPR as usize],
+    root_block: &'a RootBlock,
+    bindings: &'a [(u8, SgprBinding)],
+}
+
+fn probe_compute_w64_emit(
+    w64_program: &ir::Program,
+    meta: FssmComputeMeta,
+    unpacked: &UnpackedFssm,
+    ctx: &FssmComputeW64EmitCtx<'_>,
+) -> Result<(), String> {
+    let (real_vgpr_reads, real_sgpr_reads, _, _, _) = collect_real_source_reads(
+        w64_program,
+        ctx.decoded,
+        unpacked.isa.len(),
+        ShaderStage::Compute,
+        &[],
+        ctx.covered_sgprs,
+    );
+    let io_inputs = derive_stage_inputs(
+        w64_program,
+        ctx.container,
+        ShaderStage::Compute,
+        &real_vgpr_reads,
+        &real_sgpr_reads,
+        Some(meta),
+        unpacked,
+    )
+    .map_err(|e| e.to_string())?;
+    let io = Io {
+        inputs: io_inputs,
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let lds_bytes =
+        compute_lds_bytes(w64_program, meta.rsrc2_lds_bytes).map_err(|e| e.to_string())?;
+    emit_compute_root_with(
+        w64_program,
+        &io,
+        ctx.root_block,
+        ctx.bindings,
+        meta.local_size,
+        lds_bytes,
+        EmitOptions::default(),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
 fn maybe_emit_fssm_spv_err_diag(
     stage: ShaderStage,
     phase: &'static str,
     err: &gfx10_spv::ShaderError,
     unpacked: &UnpackedFssm,
+    compute_meta: Option<FssmComputeMeta>,
+    w64_emit_ctx: Option<&FssmComputeW64EmitCtx<'_>>,
 ) {
     if !crate::trace::d3d12_trace_enabled() || SPV_ERR_DIAG_DEDUPER.is_full() {
         return;
     }
     let err_str = err.to_string();
     let sanitized_err = sanitize_diag_error_with_cap(&err_str, MAX_FSSM_SPV_ERR_CHARS);
-    let key = (stage_label(Some(stage)), phase, sanitized_err);
+    let meta_key = compute_meta.map(|m| (m.local_size, m.rsrc2));
+    let key = (stage_label(Some(stage)), phase, sanitized_err, meta_key);
     if !SPV_ERR_DIAG_DEDUPER.try_acquire(key) {
         return;
     }
@@ -1702,10 +1798,41 @@ fn maybe_emit_fssm_spv_err_diag(
         unpacked.code_off,
         unpacked.code_end,
     );
-    eprintln!(
-        "{}",
-        format_fssm_spv_err_diag(stage, phase, &err_str, hdr, &unpacked.raw)
-    );
+    if stage == ShaderStage::Compute {
+        let w64_ir_res = ir::build(&unpacked.isa, true, 256);
+        let w64_emit_owned = match (&w64_ir_res, compute_meta, w64_emit_ctx) {
+            (Ok(w64_prog), Some(meta), Some(ctx)) if phase == "emit_compute" => {
+                Some(probe_compute_w64_emit(w64_prog, meta, unpacked, ctx))
+            }
+            _ => None,
+        };
+        let w64_ir_err = w64_ir_res.as_ref().err().map(ToString::to_string);
+        let w64_ir_status = match w64_ir_err.as_deref() {
+            None => Ok(()),
+            Some(e) => Err(e),
+        };
+        let w64_emit_status = w64_emit_owned
+            .as_ref()
+            .map(|r| r.as_ref().map(|_| ()).map_err(String::as_str));
+        eprintln!(
+            "{}",
+            format_fssm_compute_spv_err_diag(
+                phase,
+                &err_str,
+                hdr,
+                &unpacked.raw,
+                compute_meta.map(|m| m.local_size),
+                compute_meta.map(|m| m.rsrc2),
+                w64_ir_status,
+                w64_emit_status,
+            )
+        );
+    } else {
+        eprintln!(
+            "{}",
+            format_fssm_spv_err_diag(stage, phase, &err_str, hdr, &unpacked.raw)
+        );
+    }
 }
 
 fn maybe_emit_fssm_vgpr_diag(
@@ -2626,6 +2753,7 @@ struct FssmComputeMeta {
     tgid_z_sgpr: Option<u8>,
     tg_size_sgpr: Option<u8>,
     tidig_comp_cnt: u8,
+    rsrc2: u32,
     rsrc2_lds_bytes: u32,
     local_size: [u32; 3],
     system_sgpr_end: u8,
@@ -2730,6 +2858,7 @@ fn parse_fssm_compute_meta(
         tgid_z_sgpr,
         tg_size_sgpr,
         tidig_comp_cnt,
+        rsrc2,
         rsrc2_lds_bytes,
         local_size: [num_thread_x, num_thread_y, num_thread_z],
         system_sgpr_end: next_sgpr,
@@ -2828,7 +2957,7 @@ pub fn compile_nobc_fssm_to_spirv(
     };
 
     let spv_err = |phase: &'static str, err: gfx10_spv::ShaderError| -> ShaderBridgeError {
-        maybe_emit_fssm_spv_err_diag(expected_stage, phase, &err, &unpacked);
+        maybe_emit_fssm_spv_err_diag(expected_stage, phase, &err, &unpacked, compute_meta, None);
         ShaderBridgeError::Gfx10Spv(err)
     };
 
@@ -2966,7 +3095,24 @@ pub fn compile_nobc_fssm_to_spirv(
                 lds_bytes,
                 EmitOptions::default(),
             )
-            .map_err(|e| spv_err("emit_compute", e))?
+            .map_err(|e| {
+                let probe_ctx = FssmComputeW64EmitCtx {
+                    container,
+                    decoded: &decoded,
+                    covered_sgprs: &covered_sgprs,
+                    root_block: &root_block,
+                    bindings: &bindings,
+                };
+                maybe_emit_fssm_spv_err_diag(
+                    expected_stage,
+                    "emit_compute",
+                    &e,
+                    &unpacked,
+                    compute_meta,
+                    Some(&probe_ctx),
+                );
+                ShaderBridgeError::Gfx10Spv(e)
+            })?
         }
         _ => unreachable!("guarded above"),
     };
@@ -3882,20 +4028,14 @@ fn derive_stage_inputs(
             if meta.tidig_comp_cnt >= 2 {
                 vgpr_map.insert(2, Input::ThreadIdInGroup(2));
             }
+            // Hardware supplies only v0..=v(tidig_comp_cnt). Higher entry VGPRs
+            // appear for uninitialized scratch/temp registers (v_movrel* windows
+            // or branch/loop phis merging entry with written values); leave them
+            // unmapped so `gfx10-spv` lowers them as OpUndef/0u or fails closed.
             for &reg in real_vgpr_reads {
-                let Some(&input) = vgpr_map.get(&reg) else {
-                    maybe_emit_fssm_vgpr_diag(
-                        stage,
-                        "compute_vgpr_unmapped",
-                        real_vgpr_reads,
-                        &container.inputs,
-                        unpacked,
-                    );
-                    return Err(ShaderBridgeError::Unsupported(
-                        "NOBC FSSM compute VGPR input mapping unavailable",
-                    ));
-                };
-                if let Some(val) = find_input(Reg::V(reg)) {
+                if let Some(&input) = vgpr_map.get(&reg)
+                    && let Some(val) = find_input(Reg::V(reg))
+                {
                     io_inputs.push((val, input));
                 }
             }
@@ -4159,6 +4299,18 @@ fn is_wave32_lane_mask_b64_op(name: &str) -> bool {
             | "s_nor_b64"
             | "s_xnor_b64"
             | "s_cselect_b64"
+            | "s_and_saveexec_b64"
+            | "s_or_saveexec_b64"
+            | "s_xor_saveexec_b64"
+            | "s_andn2_saveexec_b64"
+            | "s_orn2_saveexec_b64"
+            | "s_nand_saveexec_b64"
+            | "s_nor_saveexec_b64"
+            | "s_xnor_saveexec_b64"
+            | "s_andn1_saveexec_b64"
+            | "s_orn1_saveexec_b64"
+            | "s_andn1_wrexec_b64"
+            | "s_andn2_wrexec_b64"
     )
 }
 
