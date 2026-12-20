@@ -1,23 +1,127 @@
 //! Clean-room Xbox hardware audio / DSP HLE (`acphal.dll`, `xapu.dll`, `chad.dll`).
 //!
 //! Implemented strictly from public Xbox GDK audio/APU documentation.
-//! `acphal` provides a real clean-room APU heap manager (`ApuCreateHeap`,
+//! `acphal` provides a clean-room APU heap manager (`ApuCreateHeap`,
 //! `ApuAlloc`, `ApuFree`, `ApuIsVirtualAddressValid`, `ApuMapVirtualAddress`,
-//! `ApuMapApuAddress`), while unmodeled hardware/COM interfaces (`AcpHalCreate`,
-//! `xapu`, `chad`) return honest `E_NOTIMPL` (`0x8000_4001`) and zero out-ptrs.
+//! `ApuMapApuAddress`) and shape context allocation
+//! (`AcpHalAllocateShapeContexts`, `AcpHalReleaseShapeContexts`). `xapu`
+//! provides a clean-room opaque session lifecycle (`XApuConnect`,
+//! `XApuDisconnect`, `XApuEnqueueCommand`, `XApuGetResultCount`,
+//! `XApuDequeueResult`). Unmodeled hardware/COM interfaces (`AcpHalCreate`,
+//! `chad`) return honest `E_NOTIMPL` (`0x8000_4001`) and zero out-ptrs.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::dstorage::E_NOTIMPL;
 use crate::exports::ExportRegistry;
 use crate::gdk::{E_INVALIDARG, E_POINTER, S_OK};
+use crate::kernel::KernelContext;
 
+const S_FALSE: i32 = 1;
 const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
 const APU_BASE_ADDR: u32 = 0x4000_0000;
+
+/// Returned by `AcpHalAllocateShapeContexts` when any slot already references a
+/// live allocation in the registry (`ACP_E_ALREADY_ALLOCATED`).
+pub const ACP_E_ALREADY_ALLOCATED: i32 = 0x8AC8_0007u32 as i32;
+
+/// Number of ACP shape context slots in [`AcpHalShapeContexts`].
+pub const SHAPE_CONTEXT_TYPE_COUNT: usize = 6;
+/// Conservative clean-room upper bound per shape slot (not a hardware constant).
+pub const MAX_SHAPE_CONTEXT_COUNT: u32 = 65_536;
+/// Conservative clean-room byte stride allocated per ACP shape context entry.
+/// Per-shape context sizes vary across DMA/SRC/EQComp/FiltVol/XMA/PCM shapes,
+/// so this fixed stride is chosen to safely cover common public context sizes
+/// rather than represent an exact hardware constant.
+pub const SHAPE_CONTEXT_STRIDE_BYTES: usize = 256;
+/// Alignment in bytes for each ACP shape context array and synthetic `APU_ADDRESS`.
+pub const SHAPE_CONTEXT_ALIGN_BYTES: usize = 64;
+/// Maximum allowed `base_data_length` accepted by `XApuConnect`.
+pub const MAX_XAPU_BASE_DATA_BYTES: u32 = 64 * 1024 * 1024;
+/// Option bit corresponding to the documented `EnableResultReadyEvent` enum
+/// member in `xapu.h` (the numeric bit position `0x8` is clean-room assumed).
+pub const XAPU_CONNECT_OPTION_ENABLE_RESULT_READY_EVENT: u32 = 0x8;
+
+/// Public Xbox GDK `SHAPE_CONTEXTS` layout (`acphal.h`, 18 fields / `0x60` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AcpHalShapeContexts {
+    /// Requested context counts for each of the 6 shape types:
+    /// DMA, SRC, EQComp, FiltVol, XMA, PCM (`+0x00..+0x18`).
+    pub counts: [u32; SHAPE_CONTEXT_TYPE_COUNT],
+    /// Output CPU pointers to 64-byte-aligned zeroed context arrays (`+0x18..+0x48`).
+    pub contexts: [*mut c_void; SHAPE_CONTEXT_TYPE_COUNT],
+    /// Output `APU_ADDRESS` values corresponding to each allocated slot (`+0x48..+0x60`).
+    pub apu_contexts: [u32; SHAPE_CONTEXT_TYPE_COUNT],
+}
+
+/// Public Xbox GDK `XApuConnectInputParameters` layout (`xapu.h`, 24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct XApuConnectInputParameters {
+    /// Target XAPU process type (`+0x00`).
+    pub process_type: u32,
+    /// Maximum number of concurrent streams (`+0x04`).
+    pub max_stream_count: u32,
+    /// Maximum queued commands per stream (`+0x08`).
+    pub max_queued_commands_per_stream: u32,
+    /// Requested shared base data buffer length in bytes (`+0x0C`).
+    pub base_data_length: u32,
+    /// Maximum frame count per output buffer (`+0x10`).
+    pub max_frame_count_per_output: u32,
+    /// Connection option flags (`+0x14`); see
+    /// [`XAPU_CONNECT_OPTION_ENABLE_RESULT_READY_EVENT`].
+    pub options: u32,
+}
+
+/// Public Xbox GDK `XApuConnectOutputParameters` layout (`xapu.h`, 16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct XApuConnectOutputParameters {
+    /// Allocated zeroed base data buffer when `base_data_length > 0` (`+0x00`).
+    pub base_data: *mut c_void,
+    /// Optional guest event `HANDLE` populated when `EnableResultReadyEvent` is set (`+0x08`).
+    pub result_ready_event: usize,
+}
+
+struct XApuSessionState {
+    _options: u32,
+    base_data: Option<(usize, Layout)>,
+    result_ready_event: Option<(Arc<KernelContext>, u64)>,
+}
+
+struct XApuSessionRegistry {
+    next_id: usize,
+    sessions: HashMap<usize, XApuSessionState>,
+}
+
+impl XApuSessionRegistry {
+    fn new() -> Self {
+        Self {
+            next_id: 0x1000_0001,
+            sessions: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, state: XApuSessionState) -> usize {
+        let mut id = self.next_id;
+        while id == 0 || self.sessions.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        self.next_id = id.wrapping_add(1);
+        self.sessions.insert(id, state);
+        id
+    }
+}
+
+static SHAPE_CONTEXT_ALLOCS: LazyLock<Mutex<HashMap<usize, Layout>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static XAPU_SESSIONS: LazyLock<Mutex<XApuSessionRegistry>> =
+    LazyLock::new(|| Mutex::new(XApuSessionRegistry::new()));
 
 struct ApuAllocation {
     ptr: usize,
@@ -212,63 +316,423 @@ pub unsafe extern "win64" fn win64_acp_hal_create(pp_acp_hal: *mut *mut c_void) 
     E_NOTIMPL
 }
 
-/// `AcpHalAllocateShapeContexts(...)` — honest `E_NOTIMPL`.
+/// `AcpHalAllocateShapeContexts(pShapeContexts)`.
+///
+/// Allocates 64-byte-aligned zeroed shape context buffers and unique
+/// 64-byte-aligned synthetic `APU_ADDRESS` values for each non-zero count in
+/// `p_shape_contexts->counts`, using [`SHAPE_CONTEXT_STRIDE_BYTES`] bytes per
+/// context. Callers may pass `0` for unused shape types (including allocating
+/// XMA-only contexts with `counts[1] == 0`). If any non-null slot pointer is
+/// already tracked as live, returns [`ACP_E_ALREADY_ALLOCATED`] without
+/// modifying or leaking existing allocations. On failure, any allocations
+/// created by this call are rolled back before returning.
 pub unsafe extern "win64" fn win64_acp_hal_allocate_shape_contexts(
-    _p_acp_hal: *mut c_void,
-    _p_context_counts: *const c_void,
+    p_shape_contexts: *mut AcpHalShapeContexts,
 ) -> i32 {
-    E_NOTIMPL
-}
-
-/// `AcpHalReleaseShapeContexts(...)` — honest `E_NOTIMPL`.
-pub unsafe extern "win64" fn win64_acp_hal_release_shape_contexts(_p_acp_hal: *mut c_void) -> i32 {
-    E_NOTIMPL
-}
-
-// ============================================================================
-// xapu.dll — XAPU Command Queue HLE (honest E_NOTIMPL)
-// ============================================================================
-
-/// `XApuConnect(flags, ppSession)` — honest `E_NOTIMPL`.
-pub unsafe extern "win64" fn win64_xapu_connect(_flags: u32, pp_session: *mut *mut c_void) -> i32 {
-    if !pp_session.is_null() {
-        unsafe { *pp_session = ptr::null_mut() };
+    if p_shape_contexts.is_null() {
+        crate::trace::record_hle_call(format!(
+            "AcpHalAllocateShapeContexts(pShapeContexts=0x0) -> {E_POINTER:#x}"
+        ));
+        return E_POINTER;
     }
-    E_NOTIMPL
+
+    // SAFETY: Non-null caller-supplied `AcpHalShapeContexts` pointer checked above.
+    let counts = unsafe { ptr::addr_of!((*p_shape_contexts).counts).read() };
+    let existing_ptrs = unsafe { ptr::addr_of!((*p_shape_contexts).contexts).read() };
+
+    {
+        let allocs = SHAPE_CONTEXT_ALLOCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for p in existing_ptrs {
+            if !p.is_null() && allocs.contains_key(&(p as usize)) {
+                crate::trace::record_hle_call(format!(
+                    "AcpHalAllocateShapeContexts(counts={counts:?}) -> {ACP_E_ALREADY_ALLOCATED:#x}"
+                ));
+                return ACP_E_ALREADY_ALLOCATED;
+            }
+        }
+    }
+
+    for &count in &counts {
+        if count > MAX_SHAPE_CONTEXT_COUNT {
+            crate::trace::record_hle_call(format!(
+                "AcpHalAllocateShapeContexts(counts={counts:?}) -> {E_INVALIDARG:#x}"
+            ));
+            return E_INVALIDARG;
+        }
+    }
+
+    let mut new_ptrs = [ptr::null_mut(); SHAPE_CONTEXT_TYPE_COUNT];
+    let mut new_apu_addrs = [0u32; SHAPE_CONTEXT_TYPE_COUNT];
+    let mut new_entries: Vec<(usize, Layout)> = Vec::new();
+
+    let rollback = |entries: Vec<(usize, Layout)>| {
+        for (addr, layout) in entries {
+            // SAFETY: Every entry was allocated with `alloc_zeroed(layout)` in this call.
+            unsafe { dealloc(addr as *mut u8, layout) };
+        }
+    };
+
+    for (i, &count) in counts.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let Some(byte_len) = (count as usize).checked_mul(SHAPE_CONTEXT_STRIDE_BYTES) else {
+            rollback(new_entries);
+            crate::trace::record_hle_call(format!(
+                "AcpHalAllocateShapeContexts(counts={counts:?}) -> {E_INVALIDARG:#x}"
+            ));
+            return E_INVALIDARG;
+        };
+        let Ok(layout) = Layout::from_size_align(byte_len, SHAPE_CONTEXT_ALIGN_BYTES) else {
+            rollback(new_entries);
+            crate::trace::record_hle_call(format!(
+                "AcpHalAllocateShapeContexts(counts={counts:?}) -> {E_INVALIDARG:#x}"
+            ));
+            return E_INVALIDARG;
+        };
+        // SAFETY: `byte_len > 0` and `layout` is valid.
+        let raw = unsafe { alloc_zeroed(layout) };
+        if raw.is_null() {
+            rollback(new_entries);
+            crate::trace::record_hle_call(format!(
+                "AcpHalAllocateShapeContexts(counts={counts:?}) -> {E_OUTOFMEMORY:#x}"
+            ));
+            return E_OUTOFMEMORY;
+        }
+        new_ptrs[i] = raw as *mut c_void;
+        new_entries.push((raw as usize, layout));
+    }
+
+    // Reserve unique 64-byte-aligned synthetic APU addresses from the shared APU address cursor.
+    let apu_reserved = {
+        let mut heap = APU_HEAP.lock().unwrap_or_else(|e| e.into_inner());
+        let align_mask = (SHAPE_CONTEXT_ALIGN_BYTES as u32) - 1;
+        let mut cursor = heap.next_apu_offset;
+        let mut ok = true;
+        for (i, &count) in counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let Some(byte_len) = count.checked_mul(SHAPE_CONTEXT_STRIDE_BYTES as u32) else {
+                ok = false;
+                break;
+            };
+            let Some(aligned_off) = cursor.checked_add(align_mask).map(|v| v & !align_mask) else {
+                ok = false;
+                break;
+            };
+            let Some(apu_addr) = APU_BASE_ADDR.checked_add(aligned_off) else {
+                ok = false;
+                break;
+            };
+            let Some(next_off) = aligned_off.checked_add(byte_len) else {
+                ok = false;
+                break;
+            };
+            new_apu_addrs[i] = apu_addr;
+            cursor = next_off;
+        }
+        if ok {
+            heap.next_apu_offset = cursor;
+        }
+        ok
+    };
+    if !apu_reserved {
+        rollback(new_entries);
+        crate::trace::record_hle_call(format!(
+            "AcpHalAllocateShapeContexts(counts={counts:?}) -> {E_OUTOFMEMORY:#x}"
+        ));
+        return E_OUTOFMEMORY;
+    }
+
+    {
+        let mut allocs = SHAPE_CONTEXT_ALLOCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (addr, layout) in new_entries {
+            allocs.insert(addr, layout);
+        }
+    }
+
+    // SAFETY: Non-null caller-supplied `AcpHalShapeContexts` pointer checked above.
+    unsafe {
+        ptr::addr_of_mut!((*p_shape_contexts).contexts).write(new_ptrs);
+        ptr::addr_of_mut!((*p_shape_contexts).apu_contexts).write(new_apu_addrs);
+    }
+    crate::trace::record_hle_call(format!(
+        "AcpHalAllocateShapeContexts(counts={counts:?}) -> {S_OK:#x}"
+    ));
+    S_OK
 }
 
-/// `XApuDisconnect(pSession)` — honest `E_NOTIMPL`.
-pub unsafe extern "win64" fn win64_xapu_disconnect(_p_session: *mut c_void) -> i32 {
-    E_NOTIMPL
+/// `AcpHalReleaseShapeContexts(pShapeContexts)`.
+///
+/// Frees all tracked context buffers referenced by `p_shape_contexts->contexts`
+/// using their exact allocation layouts and zeroes both `contexts` and
+/// `apu_contexts`.
+pub unsafe extern "win64" fn win64_acp_hal_release_shape_contexts(
+    p_shape_contexts: *mut AcpHalShapeContexts,
+) -> i32 {
+    if p_shape_contexts.is_null() {
+        crate::trace::record_hle_call(format!(
+            "AcpHalReleaseShapeContexts(pShapeContexts=0x0) -> {E_POINTER:#x}"
+        ));
+        return E_POINTER;
+    }
+
+    // SAFETY: Non-null caller-supplied `AcpHalShapeContexts` pointer checked above.
+    let contexts = unsafe { ptr::addr_of!((*p_shape_contexts).contexts).read() };
+    let mut released = 0usize;
+    let to_free: Vec<(usize, Layout)> = {
+        let mut allocs = SHAPE_CONTEXT_ALLOCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut freed = Vec::new();
+        for p in contexts {
+            if !p.is_null()
+                && let Some(layout) = allocs.remove(&(p as usize))
+            {
+                freed.push((p as usize, layout));
+            }
+        }
+        freed
+    };
+
+    for (addr, layout) in to_free {
+        // SAFETY: `addr` was allocated with `alloc_zeroed(layout)` and removed from the registry.
+        unsafe { dealloc(addr as *mut u8, layout) };
+        released += 1;
+    }
+
+    // SAFETY: Non-null caller-supplied `AcpHalShapeContexts` pointer checked above.
+    unsafe {
+        ptr::addr_of_mut!((*p_shape_contexts).contexts)
+            .write([ptr::null_mut(); SHAPE_CONTEXT_TYPE_COUNT]);
+        ptr::addr_of_mut!((*p_shape_contexts).apu_contexts).write([0u32; SHAPE_CONTEXT_TYPE_COUNT]);
+    };
+    crate::trace::record_hle_call(format!(
+        "AcpHalReleaseShapeContexts(released={released}) -> {S_OK:#x}"
+    ));
+    S_OK
 }
 
-/// `XApuEnqueueCommand(pSession, pCommand, sizeInBytes)` — honest `E_NOTIMPL`.
+// ============================================================================
+// xapu.dll — XAPU Command Queue HLE (clean-room session lifecycle)
+// ============================================================================
+
+/// `XApuConnect(pInput, pOutput, pHandle)`.
+///
+/// Creates a tracked opaque session handle. When `p_output` is non-null:
+/// - Allocates a zeroed `base_data` buffer of `p_input->base_data_length` bytes
+///   (up to [`MAX_XAPU_BASE_DATA_BYTES`]) and frees it on `XApuDisconnect`.
+/// - When `EnableResultReadyEvent` (`options & 0x8`, clean-room assumed) is set,
+///   creates an auto-reset unsignaled guest event handle via
+///   [`KernelContext::current`] if active (else `0`). The owning
+///   [`KernelContext`] is retained so `XApuDisconnect` closes the handle on the
+///   exact kernel that created it.
+pub unsafe extern "win64" fn win64_xapu_connect(
+    p_input: *const XApuConnectInputParameters,
+    p_output: *mut XApuConnectOutputParameters,
+    p_handle: *mut *mut c_void,
+) -> i32 {
+    if p_handle.is_null() {
+        crate::trace::record_hle_call(format!("XApuConnect(pHandle=0x0) -> {E_POINTER:#x}"));
+        return E_POINTER;
+    }
+    // SAFETY: Non-null output pointer checked above.
+    unsafe { *p_handle = ptr::null_mut() };
+
+    if !p_output.is_null() {
+        // SAFETY: Non-null caller-supplied `XApuConnectOutputParameters` pointer checked above.
+        unsafe {
+            ptr::addr_of_mut!((*p_output).base_data).write(ptr::null_mut());
+            ptr::addr_of_mut!((*p_output).result_ready_event).write(0);
+        }
+    }
+
+    let (base_data_length, options) = if !p_input.is_null() {
+        // SAFETY: Non-null caller-supplied `XApuConnectInputParameters` pointer checked above.
+        let len = unsafe { ptr::addr_of!((*p_input).base_data_length).read() };
+        let opts = unsafe { ptr::addr_of!((*p_input).options).read() };
+        (len, opts)
+    } else {
+        (0, 0)
+    };
+
+    if base_data_length > MAX_XAPU_BASE_DATA_BYTES {
+        crate::trace::record_hle_call(format!(
+            "XApuConnect(baseDataLength={base_data_length}, options={options:#x}) -> {E_INVALIDARG:#x}"
+        ));
+        return E_INVALIDARG;
+    }
+
+    let mut base_data: Option<(usize, Layout)> = None;
+    let mut created_event: Option<(Arc<KernelContext>, u64)> = None;
+
+    if !p_output.is_null() {
+        if base_data_length > 0 {
+            let Ok(layout) =
+                Layout::from_size_align(base_data_length as usize, SHAPE_CONTEXT_ALIGN_BYTES)
+            else {
+                crate::trace::record_hle_call(format!(
+                    "XApuConnect(baseDataLength={base_data_length}, options={options:#x}) -> {E_INVALIDARG:#x}"
+                ));
+                return E_INVALIDARG;
+            };
+            // SAFETY: `base_data_length > 0` and `layout` is valid.
+            let raw = unsafe { alloc_zeroed(layout) };
+            if raw.is_null() {
+                crate::trace::record_hle_call(format!(
+                    "XApuConnect(baseDataLength={base_data_length}, options={options:#x}) -> {E_OUTOFMEMORY:#x}"
+                ));
+                return E_OUTOFMEMORY;
+            }
+            base_data = Some((raw as usize, layout));
+            // SAFETY: Non-null `p_output` checked above.
+            unsafe { ptr::addr_of_mut!((*p_output).base_data).write(raw as *mut c_void) };
+        }
+
+        if (options & XAPU_CONNECT_OPTION_ENABLE_RESULT_READY_EVENT) != 0
+            && let Some(ctx) = KernelContext::current()
+        {
+            let h = ctx.create_event(false, false);
+            created_event = Some((ctx, h));
+            // SAFETY: Non-null `p_output` checked above.
+            unsafe { ptr::addr_of_mut!((*p_output).result_ready_event).write(h as usize) };
+        }
+    }
+
+    let handle_id = {
+        let mut reg = XAPU_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        reg.insert(XApuSessionState {
+            _options: options,
+            base_data,
+            result_ready_event: created_event,
+        })
+    };
+
+    // SAFETY: Non-null output pointer checked above.
+    unsafe { *p_handle = handle_id as *mut c_void };
+    crate::trace::record_hle_call(format!(
+        "XApuConnect(baseDataLength={base_data_length}, options={options:#x}, handle={handle_id:#x}) -> {S_OK:#x}"
+    ));
+    S_OK
+}
+
+/// `XApuDisconnect(handle)`.
+///
+/// Validates and removes a tracked session handle, freeing any tracked
+/// `base_data` allocation and closing any created event handle on its owning
+/// [`KernelContext`].
+pub unsafe extern "win64" fn win64_xapu_disconnect(handle: *mut c_void) -> i32 {
+    if handle.is_null() {
+        crate::trace::record_hle_call(format!("XApuDisconnect(handle=0x0) -> {E_INVALIDARG:#x}"));
+        return E_INVALIDARG;
+    }
+    let id = handle as usize;
+    let session = {
+        let mut reg = XAPU_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        reg.sessions.remove(&id)
+    };
+    let Some(session) = session else {
+        crate::trace::record_hle_call(format!(
+            "XApuDisconnect(handle={id:#x}) -> {E_INVALIDARG:#x}"
+        ));
+        return E_INVALIDARG;
+    };
+    if let Some((addr, layout)) = session.base_data {
+        // SAFETY: `addr` was allocated with `alloc_zeroed(layout)` for this session.
+        unsafe { dealloc(addr as *mut u8, layout) };
+    }
+    if let Some((ctx, ev)) = session.result_ready_event {
+        let _ = ctx.close_handle(ev);
+    }
+    crate::trace::record_hle_call(format!("XApuDisconnect(handle={id:#x}) -> {S_OK:#x}"));
+    S_OK
+}
+
+/// `XApuEnqueueCommand(handle, pCommand, sizeInBytes)`.
+///
+/// Validates the active session handle and non-null command buffer when
+/// `size_in_bytes > 0`, then returns honest `E_NOTIMPL` since XAPU command
+/// execution is not modeled.
 pub unsafe extern "win64" fn win64_xapu_enqueue_command(
-    _p_session: *mut c_void,
-    _p_command: *const c_void,
-    _size_in_bytes: u32,
+    handle: *mut c_void,
+    p_command: *const c_void,
+    size_in_bytes: u32,
 ) -> i32 {
+    if handle.is_null() {
+        return E_INVALIDARG;
+    }
+    let valid = {
+        let reg = XAPU_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        reg.sessions.contains_key(&(handle as usize))
+    };
+    if !valid {
+        return E_INVALIDARG;
+    }
+    if size_in_bytes > 0 && p_command.is_null() {
+        return E_POINTER;
+    }
+    crate::trace::record_hle_call(format!(
+        "XApuEnqueueCommand(handle={:#x}, size={size_in_bytes}) -> {E_NOTIMPL:#x}",
+        handle as usize
+    ));
     E_NOTIMPL
 }
 
-/// `XApuDequeueResult(pSession, pResult, sizeInBytes)` — honest `E_NOTIMPL`.
+/// `XApuDequeueResult(handle, pResult, sizeInBytes)`.
+///
+/// Validates the active session handle and non-null output buffer when
+/// `size_in_bytes > 0`, leaves `p_result` untouched, and returns `S_FALSE`
+/// (`1`, a non-negative `SUCCEEDED` value) to indicate no result is pending
+/// without causing callers checking `FAILED(hr)` to abort.
 pub unsafe extern "win64" fn win64_xapu_dequeue_result(
-    _p_session: *mut c_void,
-    _p_result: *mut c_void,
-    _size_in_bytes: u32,
+    handle: *mut c_void,
+    p_result: *mut c_void,
+    size_in_bytes: u32,
 ) -> i32 {
-    E_NOTIMPL
+    if handle.is_null() {
+        return E_INVALIDARG;
+    }
+    let valid = {
+        let reg = XAPU_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        reg.sessions.contains_key(&(handle as usize))
+    };
+    if !valid {
+        return E_INVALIDARG;
+    }
+    if size_in_bytes > 0 && p_result.is_null() {
+        return E_POINTER;
+    }
+    S_FALSE
 }
 
-/// `XApuGetResultCount(pSession, pCount)` — honest `E_NOTIMPL`.
+/// `XApuGetResultCount(handle, pCount)`.
+///
+/// Validates the active session handle and `p_count` before writing `0`.
 pub unsafe extern "win64" fn win64_xapu_get_result_count(
-    _p_session: *mut c_void,
+    handle: *mut c_void,
     p_count: *mut u32,
 ) -> i32 {
-    if !p_count.is_null() {
-        unsafe { *p_count = 0 };
+    if handle.is_null() {
+        return E_INVALIDARG;
     }
-    E_NOTIMPL
+    let valid = {
+        let reg = XAPU_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        reg.sessions.contains_key(&(handle as usize))
+    };
+    if !valid {
+        return E_INVALIDARG;
+    }
+    if p_count.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: Non-null output pointer checked above.
+    unsafe { *p_count = 0 };
+    S_OK
 }
 
 // ============================================================================
