@@ -1377,6 +1377,7 @@ const fn align_up_u32_checked(val: u32, align: u32) -> Option<u32> {
 /// Preserves existing swapchain support (4 for 32bpp, 8 for RGBA16, 16 for RGBA32F).
 const fn readback_bytes_per_pixel(format: Format) -> u32 {
     match format {
+        Format::B5G6R5Unorm | Format::B5G5R5A1Unorm => 2,
         Format::R16G16B16A16Float | Format::R16G16B16A16Unorm => 8,
         Format::R32G32B32A32Float => 16,
         _ => 4,
@@ -1439,6 +1440,31 @@ fn unpack_rows_to_rgba8(
         let start = y * row_pitch;
         let row = &raw[start..start + row_bytes];
         match format {
+            Format::B5G6R5Unorm => {
+                for px in row.chunks_exact(2) {
+                    let word = u16::from_le_bytes([px[0], px[1]]);
+                    let r5 = u32::from((word >> 11) & 0x1F);
+                    let g6 = u32::from((word >> 5) & 0x3F);
+                    let b5 = u32::from(word & 0x1F);
+                    let r8 = ((r5 * 255 + 15) / 31) as u8;
+                    let g8 = ((g6 * 255 + 31) / 63) as u8;
+                    let b8 = ((b5 * 255 + 15) / 31) as u8;
+                    rgba8.extend_from_slice(&[r8, g8, b8, 255]);
+                }
+            }
+            Format::B5G5R5A1Unorm => {
+                for px in row.chunks_exact(2) {
+                    let word = u16::from_le_bytes([px[0], px[1]]);
+                    let r5 = u32::from((word >> 10) & 0x1F);
+                    let g5 = u32::from((word >> 5) & 0x1F);
+                    let b5 = u32::from(word & 0x1F);
+                    let a8 = if (word & 0x8000) != 0 { 255 } else { 0 };
+                    let r8 = ((r5 * 255 + 15) / 31) as u8;
+                    let g8 = ((g5 * 255 + 15) / 31) as u8;
+                    let b8 = ((b5 * 255 + 15) / 31) as u8;
+                    rgba8.extend_from_slice(&[r8, g8, b8, a8]);
+                }
+            }
             Format::B8G8R8A8Unorm | Format::B8G8R8A8UnormSrgb => {
                 for px in row.chunks_exact(4) {
                     rgba8.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
@@ -2248,6 +2274,29 @@ mod tests {
             disabled
                 .wait_for_first_nonblack_frame(Duration::from_millis(10))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn readback_unpack_packed16_formats() {
+        assert_eq!(readback_bytes_per_pixel(Format::B5G6R5Unorm), 2);
+        assert_eq!(readback_bytes_per_pixel(Format::B5G5R5A1Unorm), 2);
+
+        // B5G6R5: pixel 0 = max R (0xF800), pixel 1 = max G (0x07E0), pixel 2 = max B (0x001F).
+        let b5g6r5_raw: [u8; 6] = [0x00, 0xF8, 0xE0, 0x07, 0x1F, 0x00];
+        let b5g6r5_rgba = unpack_rows_to_rgba8(&b5g6r5_raw, 3, 1, Format::B5G6R5Unorm, 2, 6, 6);
+        assert_eq!(
+            b5g6r5_rgba,
+            vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
+        );
+
+        // B5G5R5A1: pixel 0 = R=31,A=1 (0xFC00), pixel 1 = G=31,A=0 (0x03E0), pixel 2 = B=31,A=1 (0x801F).
+        let b5g5r5a1_raw: [u8; 6] = [0x00, 0xFC, 0xE0, 0x03, 0x1F, 0x80];
+        let b5g5r5a1_rgba =
+            unpack_rows_to_rgba8(&b5g5r5a1_raw, 3, 1, Format::B5G5R5A1Unorm, 2, 6, 6);
+        assert_eq!(
+            b5g5r5a1_rgba,
+            vec![255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 255]
         );
     }
 }
