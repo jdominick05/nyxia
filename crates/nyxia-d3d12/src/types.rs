@@ -948,7 +948,7 @@ pub const XBOX_CONSOLE_RESOURCE_FLAGS_MASK: D3D12_RESOURCE_FLAGS = 0x0030_0000;
 
 /// `D3D12_RESOURCE_DESC`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct D3D12_RESOURCE_DESC {
     /// Resource dimension.
     pub dimension: D3D12_RESOURCE_DIMENSION,
@@ -1568,18 +1568,37 @@ pub struct D3D12_RENDER_TARGET_VIEW_DESC {
     pub plane_slice: u32,
 }
 
+/// `D3D12_DSV_DIMENSION_UNKNOWN` (`0`).
+pub const D3D12_DSV_DIMENSION_UNKNOWN: u32 = 0;
+/// `D3D12_DSV_DIMENSION_TEXTURE1D` (`1`).
+pub const D3D12_DSV_DIMENSION_TEXTURE1D: u32 = 1;
+/// `D3D12_DSV_DIMENSION_TEXTURE1DARRAY` (`2`).
+pub const D3D12_DSV_DIMENSION_TEXTURE1DARRAY: u32 = 2;
+/// `D3D12_DSV_DIMENSION_TEXTURE2D` (`3`).
+pub const D3D12_DSV_DIMENSION_TEXTURE2D: u32 = 3;
+/// `D3D12_DSV_DIMENSION_TEXTURE2DARRAY` (`4`).
+pub const D3D12_DSV_DIMENSION_TEXTURE2DARRAY: u32 = 4;
+/// `D3D12_DSV_DIMENSION_TEXTURE2DMS` (`5`).
+pub const D3D12_DSV_DIMENSION_TEXTURE2DMS: u32 = 5;
+/// `D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY` (`6`).
+pub const D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY: u32 = 6;
+
 /// `D3D12_DEPTH_STENCIL_VIEW_DESC`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct D3D12_DEPTH_STENCIL_VIEW_DESC {
     /// Format.
     pub format: DXGI_FORMAT,
-    /// View dimension (`4` = Texture2D).
+    /// View dimension (`3` = Texture2D, `4` = Texture2DArray).
     pub view_dimension: u32,
     /// Flags.
     pub flags: u32,
-    /// Mip slice.
+    /// Mip slice (or `FirstArraySlice` for `Texture2DMSArray`).
     pub mip_slice: u32,
+    /// First array slice (or `ArraySize` for `Texture2DMSArray`).
+    pub first_array_slice: u32,
+    /// Array size for `Texture1DArray` / `Texture2DArray`.
+    pub array_size: u32,
 }
 
 /// `D3D12_CLEAR_FLAGS` for `ClearDepthStencilView`.
