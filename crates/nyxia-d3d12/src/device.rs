@@ -209,14 +209,14 @@ use crate::types::{
     DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB,
     DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM,
     DXGI_FORMAT_BC6H_SF16, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM,
-    DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D16_UNORM_S8_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT,
-    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
-    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_FLOAT,
-    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G8X24_TYPELESS,
-    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_X16_TYPELESS_G8_UINT,
-    DXGI_SAMPLE_DESC, XBOX_CONSOLE_RESOURCE_FLAGS_MASK, d3d12_barrier_layout_to_gantry,
-    d3d12_committed_resource_footprint, d3d12_depth_to_gantry,
+    DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D16_UNORM_S8_UINT,
+    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16_TYPELESS,
+    DXGI_FORMAT_R16_UNORM_X8_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R24G8_TYPELESS,
+    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT,
+    DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN,
+    DXGI_FORMAT_X16_TYPELESS_G8_UINT, DXGI_SAMPLE_DESC, XBOX_CONSOLE_RESOURCE_FLAGS_MASK,
+    d3d12_barrier_layout_to_gantry, d3d12_committed_resource_footprint, d3d12_depth_to_gantry,
     d3d12_guest_committed_resource_attributes, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
     d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry, d3d12_sampler_x_to_gantry,
     d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_format_block_info,
@@ -3593,6 +3593,36 @@ fn depth_stencil_plane_srv_format(
     }
 }
 
+/// Resolves the storage companion format requested for a dual depth+UAV resource view.
+///
+/// Maps depth/stencil plane alias formats to their bit-compatible color companion formats
+/// (`R32Float` for depth aliases on `D32FloatS8Uint`, `R8Uint` for stencil aliases on combined
+/// depth-stencil formats).
+fn resolve_dual_uav_storage_format(
+    dual: &DualDepthUavState,
+    view_dxgi_fmt: DXGI_FORMAT,
+) -> Result<Format, &'static str> {
+    if view_dxgi_fmt == DXGI_FORMAT_UNKNOWN {
+        return dual
+            .storage_id()
+            .map(|(_, f)| f)
+            .ok_or("unknown_uav_format");
+    }
+    let mapped = match (dual.depth_format, view_dxgi_fmt) {
+        (
+            Format::D32FloatS8Uint,
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS | DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
+        ) => Some(Format::R32Float),
+        (
+            Format::D32FloatS8Uint,
+            DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X16_TYPELESS_G8_UINT,
+        )
+        | (Format::D24UnormS8Uint, DXGI_FORMAT_X24_TYPELESS_G8_UINT) => Some(Format::R8Uint),
+        _ => dxgi_to_format(view_dxgi_fmt),
+    };
+    mapped.ok_or("unsupported_format")
+}
+
 /// Maps D3D12 depth-aliasing SRV formats (`R16_UNORM` on `D16Unorm`, `R32_FLOAT` on
 /// `D32Float`) to the backing depth format for non-dual depth textures.
 ///
@@ -4114,22 +4144,9 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
             let should_trace =
                 dual.is_some() || is_depth_or_typeless_texture(rd.format, rd.flags) || format.is_depth();
             let (target_id, target_fmt, backing, route_err) = if let Some(dual) = dual {
-                let req_fmt = if view_dxgi_fmt == DXGI_FORMAT_UNKNOWN {
-                    dual.storage_id().map(|(_, f)| f)
-                } else {
-                    dxgi_to_format(view_dxgi_fmt)
-                };
-                match req_fmt {
-                    None if view_dxgi_fmt == DXGI_FORMAT_UNKNOWN => {
-                        (dual.depth_id, view_fmt, Some("storage"), Some("unknown_uav_format"))
-                    }
-                    None => (
-                        dual.depth_id,
-                        view_fmt,
-                        Some("storage"),
-                        Some("unsupported_format"),
-                    ),
-                    Some(rf) => match dual.ensure_storage(&*dev.state.host, rf) {
+                match resolve_dual_uav_storage_format(dual, view_dxgi_fmt) {
+                    Err(e) => (dual.depth_id, view_fmt, Some("storage"), Some(e)),
+                    Ok(rf) => match dual.ensure_storage(&*dev.state.host, rf) {
                         Ok((sid, _)) => (sid, rf, Some("storage"), None),
                         Err(e) => (dual.depth_id, rf, Some("storage"), Some(e)),
                     },
@@ -9181,11 +9198,10 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             .get(&entry.texture_id)
             .cloned();
         let entry_is_depth = entry.format.is_depth() || dual.is_some();
-        let view_fmt = if uav_desc.format == DXGI_FORMAT_UNKNOWN {
-            if let Some(ref dual) = dual {
-                if let Some((_, locked_fmt)) = dual.storage_id() {
-                    locked_fmt
-                } else {
+        let view_fmt = if let Some(ref dual) = dual {
+            match resolve_dual_uav_storage_format(dual, uav_desc.format) {
+                Ok(fmt) => fmt,
+                Err(status) => {
                     emit_trace(
                         entry_is_depth,
                         entry.depth_or_array,
@@ -9195,15 +9211,15 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                         0,
                         0,
                         0,
-                        "unknown_uav_format",
+                        status,
                         Some("storage"),
                     );
-                    trace.status = "unknown_uav_format";
+                    trace.status = status;
                     return;
                 }
-            } else {
-                entry.format
             }
+        } else if uav_desc.format == DXGI_FORMAT_UNKNOWN {
+            entry.format
         } else if let Some(fmt) = dxgi_to_format(uav_desc.format) {
             fmt
         } else {
@@ -9217,7 +9233,7 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                 0,
                 0,
                 "unsupported_format",
-                dual.as_ref().map(|_| "storage"),
+                None,
             );
             trace.status = "unsupported_format";
             return;
@@ -9524,8 +9540,8 @@ fn clamp_dual_depth_initial_state(state: ResourceState) -> ResourceState {
     }
 }
 
-/// Xbox-origin slot-133 opt-in descriptor translation for single-sample typeless depth+UAV
-/// textures (`R16_TYPELESS` -> `D16Unorm`, `R32_TYPELESS` -> `D32Float`).
+/// Xbox-origin slot-133 opt-in descriptor translation for single-sample depth+UAV textures
+/// (single-aspect depth and combined depth-stencil formats).
 ///
 /// Public PC paths MUST keep calling [`d3d12_resource_desc_to_gantry_with_state`] directly so
 /// depth+RT/UAV continues returning `E_INVALIDARG`.
@@ -9541,19 +9557,13 @@ fn xbox_slot133_dual_depth_uav_desc(
     if (rd.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 {
         return Some(Err(E_INVALIDARG));
     }
-    if matches!(
-        rd.format,
-        DXGI_FORMAT_D16_UNORM_S8_UINT
-            | DXGI_FORMAT_D24_UNORM_S8_UINT
-            | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
-            | DXGI_FORMAT_R24G8_TYPELESS
-            | DXGI_FORMAT_R32G8X24_TYPELESS
-    ) {
-        return Some(Err(E_INVALIDARG));
-    }
     let depth_format = match rd.format {
-        DXGI_FORMAT_R16_TYPELESS => Format::D16Unorm,
-        DXGI_FORMAT_R32_TYPELESS => Format::D32Float,
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM => Format::D16Unorm,
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT => Format::D32Float,
+        DXGI_FORMAT_R32G8X24_TYPELESS
+        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+        | DXGI_FORMAT_D16_UNORM_S8_UINT => Format::D32FloatS8Uint,
+        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => Format::D24UnormS8Uint,
         _ => return None,
     };
     if rd.sample_desc.count > 1 {
@@ -16817,32 +16827,71 @@ mod tests {
         assert_eq!(pc_placed_hr, E_INVALIDARG);
         assert!(out.is_null());
 
-        // 2. Slot 133 rejects combined depth-stencil + UAV and MSAA + UAV.
-        for bad_fmt in [
-            DXGI_FORMAT_R24G8_TYPELESS,
-            DXGI_FORMAT_D24_UNORM_S8_UINT,
-            DXGI_FORMAT_R32G8X24_TYPELESS,
-            DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-            DXGI_FORMAT_D16_UNORM_S8_UINT,
+        // 2. Slot 133 accepts combined depth-stencil + UAV while PC paths reject them,
+        //    and still rejects ALLOW_RENDER_TARGET, non-1D/2D, and MSAA + UAV.
+        for (fmt, expected_fmt) in [
+            (DXGI_FORMAT_R24G8_TYPELESS, Format::D24UnormS8Uint),
+            (DXGI_FORMAT_D24_UNORM_S8_UINT, Format::D24UnormS8Uint),
+            (DXGI_FORMAT_R32G8X24_TYPELESS, Format::D32FloatS8Uint),
+            (DXGI_FORMAT_D32_FLOAT_S8X24_UINT, Format::D32FloatS8Uint),
+            (DXGI_FORMAT_D16_UNORM_S8_UINT, Format::D32FloatS8Uint),
+            (DXGI_FORMAT_D16_UNORM, Format::D16Unorm),
+            (DXGI_FORMAT_D32_FLOAT, Format::D32Float),
         ] {
-            let bad = make_desc(bad_fmt, 1, 1, 1, dual_flags);
-            let hr = unsafe {
-                dev_xbox_create_placed_resource_x(
-                    xbox_this,
-                    0x4000_0000,
-                    &bad as *const D3D12_RESOURCE_DESC as usize,
-                    D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
-                    0,
-                    &IID_ID3D12RESOURCE as *const GUID as usize,
-                    &mut out as *mut *mut c_void as usize,
-                    0,
-                    0,
-                    0,
-                    0,
+            let desc = make_desc(fmt, 1, 1, 1, dual_flags);
+            assert!(matches!(
+                xbox_slot133_dual_depth_uav_desc(&desc, ResourceState::Undefined),
+                Some(Ok(GantryResourceDesc::Texture(_, actual))) if actual == expected_fmt
+            ));
+            let mut pc_out: *mut c_void = std::ptr::null_mut();
+            let pc_hr = unsafe {
+                ((*pc_dev.vtbl).create_committed_resource)(
+                    pc_this,
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut pc_out,
                 )
             };
-            assert_eq!(hr, E_INVALIDARG, "combined DS fmt {bad_fmt} must fail");
+            assert_eq!(pc_hr, E_INVALIDARG, "PC committed fmt {fmt} must fail");
+            assert!(pc_out.is_null());
+            let pc_placed = unsafe {
+                ((*pc_dev.vtbl).create_placed_resource)(
+                    pc_this,
+                    pc_heap_ptr,
+                    0,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut pc_out,
+                )
+            };
+            assert_eq!(pc_placed, E_INVALIDARG, "PC placed fmt {fmt} must fail");
+            assert!(pc_out.is_null());
         }
+        let rt_bad = make_desc(
+            DXGI_FORMAT_R32G8X24_TYPELESS,
+            1,
+            1,
+            1,
+            dual_flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        );
+        assert!(matches!(
+            xbox_slot133_dual_depth_uav_desc(&rt_bad, ResourceState::Undefined),
+            Some(Err(E_INVALIDARG))
+        ));
+        let dim3d_bad = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            ..make_desc(DXGI_FORMAT_R32G8X24_TYPELESS, 1, 1, 1, dual_flags)
+        };
+        assert!(matches!(
+            xbox_slot133_dual_depth_uav_desc(&dim3d_bad, ResourceState::Undefined),
+            Some(Err(E_INVALIDARG))
+        ));
         let msaa_bad = make_desc(DXGI_FORMAT_R16_TYPELESS, 1, 1, 4, dual_flags);
         assert_eq!(
             unsafe {
@@ -18118,7 +18167,7 @@ mod tests {
         };
         assert!(matches!(
             xbox_slot133_dual_depth_uav_desc(&d16s8_dual_desc, ResourceState::Undefined),
-            Some(Err(E_INVALIDARG))
+            Some(Ok(GantryResourceDesc::Texture(_, Format::D32FloatS8Uint)))
         ));
         assert_eq!(
             srv_aspect_for_format(DXGI_FORMAT_R32_FLOAT, Format::R32Float),
@@ -18752,5 +18801,1177 @@ mod tests {
         release_com(r32g8_ptr);
         release_com(r24g8_ptr);
         release_com(heap_ptr);
+    }
+
+    #[test]
+    fn dual_depth_stencil_uav_routing_staging_sync_and_drop() {
+        use std::sync::Mutex as StdMutex;
+
+        use crate::com::IID_ID3D12RESOURCE;
+        use crate::resource::DirtyState;
+        use crate::trace::with_captured_depth_uav_views;
+        use crate::types::{
+            D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_RESOURCE_BARRIER,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R32_SINT,
+        };
+        use gantry_host_api::command::{
+            Barrier, BarrierTarget, BufferCopy, BufferTextureCopy, ClearColor, CommandListKind,
+            DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView,
+            RenderPassDesc, RootConstants, RootDescriptor, SubmitDesc, TextureCopy,
+            VertexBufferView,
+        };
+        use gantry_host_api::mock::MockHost;
+        use gantry_host_api::pipeline::{
+            ComputePipelineDesc, GraphicsPipelineDesc, GraphicsPipelineDescEx, RootSignatureDesc,
+        };
+        use gantry_host_api::resource::SubresourceRange;
+        use gantry_host_api::swapchain::{
+            AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo,
+        };
+
+        #[derive(Clone, Debug)]
+        enum HostOp {
+            Barrier(Barrier),
+            CopyTexToBuf(BufferTextureCopy),
+            CopyBufToTex(BufferTextureCopy),
+            CopyTex,
+        }
+
+        #[derive(Default)]
+        struct Recorded {
+            created_buffers: Vec<(BufferId, BufferDesc)>,
+            destroyed_buffers: Vec<BufferId>,
+            destroyed_textures: Vec<TextureId>,
+            created_views: Vec<(TextureViewId, TextureViewDesc)>,
+            ops: Vec<HostOp>,
+        }
+
+        struct StagedSyncHost {
+            inner: MockHost,
+            features: Features,
+            rec: StdMutex<Recorded>,
+        }
+
+        impl StagedSyncHost {
+            fn new() -> Arc<Self> {
+                let inner = MockHost::new();
+                let mut features = *inner.features();
+                features.placed_resources = true;
+                features.transfer_clears_and_resolve = true;
+                Arc::new(Self {
+                    inner,
+                    features,
+                    rec: StdMutex::new(Recorded::default()),
+                })
+            }
+
+            fn rec(&self) -> std::sync::MutexGuard<'_, Recorded> {
+                self.rec.lock().unwrap_or_else(|p| p.into_inner())
+            }
+        }
+
+        impl HostGpu for StagedSyncHost {
+            fn adapter_info(&self) -> &AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &Features {
+                &self.features
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                let id = self.inner.create_buffer(desc)?;
+                self.rec().created_buffers.push((id, *desc));
+                Ok(id)
+            }
+            fn destroy_buffer(&self, buffer: BufferId) {
+                self.rec().destroyed_buffers.push(buffer);
+                self.inner.destroy_buffer(buffer);
+            }
+            fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(buffer)
+            }
+            fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+                self.inner.buffer_address(buffer)
+            }
+            fn map_buffer(
+                &self,
+                buffer: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<MappedRange<'_>> {
+                self.inner.map_buffer(buffer, offset, size)
+            }
+            fn unmap_buffer(&self, range: MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(
+                &self,
+                desc: &gantry_host_api::resource::TextureDesc,
+            ) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, texture: TextureId) {
+                self.rec().destroyed_textures.push(texture);
+                self.inner.destroy_texture(texture);
+            }
+            fn texture_desc(
+                &self,
+                texture: TextureId,
+            ) -> GpuResult<gantry_host_api::resource::TextureDesc> {
+                self.inner.texture_desc(texture)
+            }
+            fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                let id = self.inner.create_texture_view(desc)?;
+                self.rec().created_views.push((id, *desc));
+                Ok(id)
+            }
+            fn destroy_texture_view(&self, view: TextureViewId) {
+                self.inner.destroy_texture_view(view);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(heap);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                first: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, first, descriptors)
+            }
+            fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, signature: RootSignatureId) {
+                self.inner.destroy_root_signature(signature);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn create_graphics_pipeline_ex(
+                &self,
+                desc: &GraphicsPipelineDescEx<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline_ex(desc)
+            }
+            fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(pipeline);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(pipeline);
+            }
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.inner.destroy_command_list(list);
+            }
+            fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+            fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+            fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+            fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.inner.barriers(list, barriers)?;
+                for b in barriers {
+                    self.rec().ops.push(HostOp::Barrier(*b));
+                }
+                Ok(())
+            }
+            fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+            fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(list, copy)?;
+                self.rec().ops.push(HostOp::CopyTex);
+                Ok(())
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                _list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                let src_desc = self.inner.buffer_desc(copy.buffer)?;
+                let dst_desc = self.inner.texture_desc(copy.texture.texture)?;
+                assert!(src_desc.usage.copy_source);
+                assert!(dst_desc.usage.copy_dest);
+                self.rec().ops.push(HostOp::CopyBufToTex(*copy));
+                Ok(())
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                _list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                let src_desc = self.inner.texture_desc(copy.texture.texture)?;
+                let dst_desc = self.inner.buffer_desc(copy.buffer)?;
+                assert!(src_desc.usage.copy_source);
+                assert!(dst_desc.usage.copy_dest);
+                self.rec().ops.push(HostOp::CopyTexToBuf(*copy));
+                Ok(())
+            }
+            fn clear_color_texture(
+                &self,
+                list: CommandListId,
+                texture: TextureId,
+                subresource: SubresourceRange,
+                color: ClearColor,
+            ) -> GpuResult<()> {
+                self.inner
+                    .clear_color_texture(list, texture, subresource, color)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, pipeline)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, pipeline)
+            }
+            fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, viewports)
+            }
+            fn set_scissors(&self, list: CommandListId, scissor: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scissor)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first_slot: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first_slot, views)
+            }
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+            fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+            fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+            fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+            fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(initial_value)
+            }
+            fn destroy_fence(&self, fence: FenceId) {
+                self.inner.destroy_fence(fence);
+            }
+            fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(fence)
+            }
+            fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(desc)
+            }
+            fn wait_fence(
+                &self,
+                fence: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(fence, value, timeout_ns)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, swapchain: SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+            fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+            fn acquire_next_image(
+                &self,
+                swapchain: SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+            fn present(
+                &self,
+                swapchain: SwapchainId,
+                image: AcquiredImage,
+            ) -> GpuResult<PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+            fn resize_swapchain(
+                &self,
+                swapchain: SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+            fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+                self.inner.create_heap(desc)
+            }
+            fn destroy_heap(&self, heap: HeapId) {
+                self.inner.destroy_heap(heap);
+            }
+            fn create_placed_buffer(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &BufferDesc,
+            ) -> GpuResult<BufferId> {
+                self.inner.create_placed_buffer(heap, offset, desc)
+            }
+        }
+
+        // 1. Storage sync aspect matrix.
+        for (depth, storage, expected) in [
+            (
+                Format::D16Unorm,
+                Format::R16Unorm,
+                Some(TextureAspect::Depth),
+            ),
+            (
+                Format::D16Unorm,
+                Format::R16Uint,
+                Some(TextureAspect::Depth),
+            ),
+            (
+                Format::D16Unorm,
+                Format::R16Float,
+                Some(TextureAspect::Depth),
+            ),
+            (Format::D16Unorm, Format::R32Float, None),
+            (
+                Format::D32Float,
+                Format::R32Float,
+                Some(TextureAspect::Depth),
+            ),
+            (
+                Format::D32Float,
+                Format::R32Uint,
+                Some(TextureAspect::Depth),
+            ),
+            (
+                Format::D32Float,
+                Format::R32Sint,
+                Some(TextureAspect::Depth),
+            ),
+            (Format::D32Float, Format::R16Unorm, None),
+            (
+                Format::D32FloatS8Uint,
+                Format::R32Float,
+                Some(TextureAspect::Depth),
+            ),
+            (
+                Format::D32FloatS8Uint,
+                Format::R32Uint,
+                Some(TextureAspect::Depth),
+            ),
+            (
+                Format::D32FloatS8Uint,
+                Format::R32Sint,
+                Some(TextureAspect::Depth),
+            ),
+            (
+                Format::D32FloatS8Uint,
+                Format::R8Uint,
+                Some(TextureAspect::Stencil),
+            ),
+            (
+                Format::D32FloatS8Uint,
+                Format::R8Unorm,
+                Some(TextureAspect::Stencil),
+            ),
+            (
+                Format::D32FloatS8Uint,
+                Format::R8Sint,
+                Some(TextureAspect::Stencil),
+            ),
+            (Format::D32FloatS8Uint, Format::R16Unorm, None),
+            (
+                Format::D24UnormS8Uint,
+                Format::R32Uint,
+                Some(TextureAspect::Depth),
+            ),
+            (Format::D24UnormS8Uint, Format::R32Float, None),
+            (
+                Format::D24UnormS8Uint,
+                Format::R8Uint,
+                Some(TextureAspect::Stencil),
+            ),
+            (
+                Format::D24UnormS8Uint,
+                Format::R8Unorm,
+                Some(TextureAspect::Stencil),
+            ),
+            (
+                Format::D24UnormS8Uint,
+                Format::R8Sint,
+                Some(TextureAspect::Stencil),
+            ),
+        ] {
+            assert_eq!(
+                DualDepthUavState::storage_sync_aspect(depth, storage),
+                expected,
+                "aspect({depth:?}, {storage:?})"
+            );
+            assert_eq!(
+                DualDepthUavState::compatible_storage_format(depth, storage),
+                expected.is_some()
+            );
+        }
+
+        let host = StagedSyncHost::new();
+        let dyn_host: Arc<dyn HostGpu> = host.clone();
+        let dev = create_device_with_callbacks_and_origin(
+            dyn_host,
+            None,
+            None,
+            None,
+            None,
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let dev_ptr = dev.as_ptr() as *mut c_void;
+        let release_com = |p: *mut c_void| unsafe {
+            let vtbl = *(p as *const *const IUnknownVtbl);
+            ((*vtbl).release)(p);
+        };
+
+        let make_heap = |ty: u32,
+                         count: u32,
+                         flags: u32|
+         -> (*mut c_void, D3D12_CPU_DESCRIPTOR_HANDLE, usize) {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                ty,
+                num_descriptors: count,
+                flags,
+                node_mask: 0,
+            };
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                ((*dev.vtbl).create_descriptor_heap)(
+                    dev_ptr,
+                    &desc,
+                    &crate::com::IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut ptr,
+                )
+            };
+            assert_eq!(hr, S_OK);
+            let heap = unsafe { ID3D12DescriptorHeap::from_raw(ptr) }.unwrap();
+            let cpu0 = unsafe { ((*heap.vtbl).get_cpu_handle)(ptr) };
+            let inc =
+                unsafe { ((*dev.vtbl).get_descriptor_handle_increment_size)(dev_ptr, ty) } as usize;
+            (ptr, cpu0, inc)
+        };
+        let (srv_heap, srv_cpu0, srv_inc) = make_heap(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            32,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        );
+        let (dsv_heap, dsv_cpu0, dsv_inc) = make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 8, 0);
+
+        let dual_flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+            | crate::types::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let make_dual = |va: u64,
+                         fmt: DXGI_FORMAT,
+                         w: u64,
+                         h: u32,
+                         layers: u16,
+                         mips: u16|
+         -> (*mut c_void, D3D12_RESOURCE_DESC) {
+            let rd = D3D12_RESOURCE_DESC {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                alignment: 0,
+                width: w,
+                height: h,
+                depth_or_array_size: layers,
+                mip_levels: mips,
+                format: fmt,
+                sample_desc: DXGI_SAMPLE_DESC {
+                    count: 1,
+                    quality: 0,
+                },
+                layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                flags: dual_flags,
+            };
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                dev_xbox_create_placed_resource_x(
+                    dev_ptr,
+                    va as usize,
+                    &rd as *const D3D12_RESOURCE_DESC as usize,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                    0,
+                    &IID_ID3D12RESOURCE as *const GUID as usize,
+                    &mut ptr as *mut *mut c_void as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(hr, S_OK);
+            (ptr, rd)
+        };
+
+        let make_srv_x = |va: u64, fmt: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: fmt,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            shader_4_component_mapping: 0x1688,
+            first_element_or_mip: 1u64 << 32,
+            num_elements_or_mips: 0,
+            structure_byte_stride: 0,
+            gpu_virtual_address: va,
+            ..Default::default()
+        };
+        let make_uav_x = |va: u64, fmt: DXGI_FORMAT| D3D12_UNORDERED_ACCESS_VIEW_DESC_X {
+            format: fmt,
+            view_dimension: 4,
+            first_element_or_mip: 0,
+            num_elements_or_plane: 0,
+            gpu_virtual_address: va,
+            ..Default::default()
+        };
+
+        // 2. DSV (slot 21) + depth/stencil SRVs (slots 18 & 70) route to depth_id with ZERO
+        //    storage or staging allocation.
+        let va_d32s8_depth = 0x6000_0000u64;
+        let (res_d32s8_depth, rd_d32s8_depth) =
+            make_dual(va_d32s8_depth, DXGI_FORMAT_R32G8X24_TYPELESS, 16, 16, 2, 2);
+        let dual_d32s8_depth = unsafe { ID3D12Resource::from_raw(res_d32s8_depth) }
+            .unwrap()
+            .state
+            .inner
+            .dual_depth_uav
+            .clone()
+            .unwrap();
+
+        let va_d16s8_stencil = 0x6100_0000u64;
+        let (res_d16s8_stencil, rd_d16s8_stencil) =
+            make_dual(va_d16s8_stencil, DXGI_FORMAT_D16_UNORM_S8_UINT, 8, 8, 1, 1);
+        let dual_d16s8_stencil = unsafe { ID3D12Resource::from_raw(res_d16s8_stencil) }
+            .unwrap()
+            .state
+            .inner
+            .dual_depth_uav
+            .clone()
+            .unwrap();
+
+        let va_d24s8 = 0x6200_0000u64;
+        let (res_d24s8, rd_d24s8) = make_dual(va_d24s8, DXGI_FORMAT_R24G8_TYPELESS, 8, 8, 1, 1);
+        let dual_d24s8 = unsafe { ID3D12Resource::from_raw(res_d24s8) }
+            .unwrap()
+            .state
+            .inner
+            .dual_depth_uav
+            .clone()
+            .unwrap();
+
+        let (_, dsv_views) = with_captured_depth_uav_views(|| {
+            for (slot, res_ptr, fmt) in [
+                (0usize, res_d32s8_depth, DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
+                (1usize, res_d16s8_stencil, DXGI_FORMAT_D16_UNORM_S8_UINT),
+                (2usize, res_d24s8, DXGI_FORMAT_D24_UNORM_S8_UINT),
+            ] {
+                let dsv = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    format: fmt,
+                    view_dimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                    flags: 0,
+                    mip_slice: 0,
+                    first_array_slice: 0,
+                    array_size: 1,
+                };
+                unsafe {
+                    ((*dev.vtbl).create_depth_stencil_view)(
+                        dev_ptr,
+                        res_ptr,
+                        &dsv,
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: dsv_cpu0.ptr + dsv_inc * slot,
+                        },
+                    );
+                }
+            }
+        });
+        assert_eq!(dsv_views.len(), 3);
+        for v in &dsv_views {
+            assert_eq!(v.status, "ok");
+            assert_eq!(v.backing, Some("depth"));
+        }
+
+        host.rec().created_views.clear();
+        let (_, srv_views) = with_captured_depth_uav_views(|| {
+            for (slot, res_ptr, fmt) in [
+                (0usize, res_d32s8_depth, DXGI_FORMAT_UNKNOWN),
+                (
+                    1usize,
+                    res_d32s8_depth,
+                    DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+                ),
+                (2usize, res_d32s8_depth, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+                (3usize, res_d16s8_stencil, DXGI_FORMAT_R16_UNORM_X8_TYPELESS),
+                (4usize, res_d16s8_stencil, DXGI_FORMAT_X16_TYPELESS_G8_UINT),
+                (5usize, res_d24s8, DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
+                (6usize, res_d24s8, DXGI_FORMAT_X24_TYPELESS_G8_UINT),
+            ] {
+                let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    format: fmt,
+                    view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    shader_4_component_mapping: 0x1688,
+                    first_element_or_mip: 1u64 << 32,
+                    num_elements_or_mips: 0,
+                    structure_byte_stride: 0,
+                };
+                unsafe {
+                    ((*dev.vtbl).create_shader_resource_view)(
+                        dev_ptr,
+                        res_ptr,
+                        &srv,
+                        D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: srv_cpu0.ptr + srv_inc * slot,
+                        },
+                    );
+                }
+            }
+            for (slot, rd, va, fmt) in [
+                (7usize, &rd_d32s8_depth, va_d32s8_depth, DXGI_FORMAT_UNKNOWN),
+                (
+                    8usize,
+                    &rd_d32s8_depth,
+                    va_d32s8_depth,
+                    DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+                ),
+                (
+                    9usize,
+                    &rd_d32s8_depth,
+                    va_d32s8_depth,
+                    DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+                ),
+                (
+                    10usize,
+                    &rd_d16s8_stencil,
+                    va_d16s8_stencil,
+                    DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
+                ),
+                (
+                    11usize,
+                    &rd_d16s8_stencil,
+                    va_d16s8_stencil,
+                    DXGI_FORMAT_X16_TYPELESS_G8_UINT,
+                ),
+                (
+                    12usize,
+                    &rd_d24s8,
+                    va_d24s8,
+                    DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+                ),
+                (
+                    13usize,
+                    &rd_d24s8,
+                    va_d24s8,
+                    DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+                ),
+            ] {
+                let srv_x = make_srv_x(va, fmt);
+                let hr = unsafe {
+                    dev_xbox_create_shader_resource_view_x(
+                        dev_ptr,
+                        rd as *const D3D12_RESOURCE_DESC as *mut c_void,
+                        &srv_x as *const D3D12_SHADER_RESOURCE_VIEW_DESC_X as u64,
+                        (srv_cpu0.ptr + srv_inc * slot) as *const D3D12_RESOURCE_DESC1,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                assert_eq!(hr, S_OK);
+            }
+        });
+        assert_eq!(srv_views.len(), 14);
+        for v in &srv_views {
+            assert_eq!(v.status, "ok");
+            assert_eq!(v.backing, Some("depth"));
+        }
+        assert!(dual_d32s8_depth.storage_id().is_none());
+        assert!(dual_d32s8_depth.staging_buffer.lock().unwrap().is_none());
+        assert!(dual_d16s8_stencil.storage_id().is_none());
+        assert!(dual_d16s8_stencil.staging_buffer.lock().unwrap().is_none());
+        assert!(dual_d24s8.storage_id().is_none());
+        assert!(dual_d24s8.staging_buffer.lock().unwrap().is_none());
+        let expected_aspects = [
+            TextureAspect::Depth,
+            TextureAspect::Depth,
+            TextureAspect::Stencil,
+            TextureAspect::Depth,
+            TextureAspect::Stencil,
+            TextureAspect::Depth,
+            TextureAspect::Stencil,
+        ];
+        {
+            let created = &host.rec().created_views;
+            assert_eq!(created.len(), 14);
+            for (i, (_, vd)) in created.iter().enumerate() {
+                assert_eq!(vd.aspect, expected_aspects[i % 7], "srv view {i}");
+            }
+        }
+
+        // 3. UAV routing on slots 19 & 71 (alias mapping + UNKNOWN before/after lock).
+        let (_, uav_views) = with_captured_depth_uav_views(|| {
+            let uav_unknown = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                format: DXGI_FORMAT_UNKNOWN,
+                view_dimension: 4,
+                first_element_or_mip: 0,
+                num_elements_or_plane: 0,
+                structure_byte_stride: 0,
+            };
+            unsafe {
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_d32s8_depth,
+                    std::ptr::null_mut(),
+                    &uav_unknown,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc * 14,
+                    },
+                );
+            }
+            let uav_unknown_x = make_uav_x(va_d32s8_depth, DXGI_FORMAT_UNKNOWN);
+            unsafe {
+                dev_xbox_create_unordered_access_view_x(
+                    dev_ptr,
+                    &rd_d32s8_depth as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &uav_unknown_x as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X as *mut c_void,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc * 15,
+                    },
+                );
+            }
+            // Slot 19: R32_FLOAT_X8X24_TYPELESS -> R32Float on D32FloatS8Uint.
+            let uav_d32_alias = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                format: DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+                view_dimension: 4,
+                first_element_or_mip: 0,
+                num_elements_or_plane: 0,
+                structure_byte_stride: 0,
+            };
+            unsafe {
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_d32s8_depth,
+                    std::ptr::null_mut(),
+                    &uav_d32_alias,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc * 16,
+                    },
+                );
+            }
+            // Slot 71: UNKNOWN after lock resolves to R32Float.
+            unsafe {
+                dev_xbox_create_unordered_access_view_x(
+                    dev_ptr,
+                    &rd_d32s8_depth as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &uav_unknown_x as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X as *mut c_void,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc * 17,
+                    },
+                );
+            }
+            // Slot 71: X16_TYPELESS_G8_UINT -> R8Uint on D32FloatS8Uint.
+            let uav_d16s8_stencil_alias =
+                make_uav_x(va_d16s8_stencil, DXGI_FORMAT_X16_TYPELESS_G8_UINT);
+            unsafe {
+                dev_xbox_create_unordered_access_view_x(
+                    dev_ptr,
+                    &rd_d16s8_stencil as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &uav_d16s8_stencil_alias as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X
+                        as *mut c_void,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc * 18,
+                    },
+                );
+            }
+            // Slot 19: X24_TYPELESS_G8_UINT -> R8Uint on D24UnormS8Uint.
+            let uav_d24_stencil_alias = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                format: DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+                view_dimension: 4,
+                first_element_or_mip: 0,
+                num_elements_or_plane: 0,
+                structure_byte_stride: 0,
+            };
+            unsafe {
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_d24s8,
+                    std::ptr::null_mut(),
+                    &uav_d24_stencil_alias,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc * 19,
+                    },
+                );
+            }
+            // Slot 71: conflicting format on locked D24UnormS8Uint fails.
+            let uav_conflict = make_uav_x(va_d24s8, DXGI_FORMAT_R32_UINT);
+            unsafe {
+                dev_xbox_create_unordered_access_view_x(
+                    dev_ptr,
+                    &rd_d24s8 as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &uav_conflict as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X as *mut c_void,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc * 20,
+                    },
+                );
+            }
+        });
+        assert_eq!(uav_views.len(), 7);
+        assert_eq!(uav_views[0].status, "unknown_uav_format");
+        assert_eq!(uav_views[1].status, "unknown_uav_format");
+        assert_eq!(uav_views[2].status, "ok");
+        assert_eq!(uav_views[2].resolved_fmt, "R32Float");
+        assert_eq!(uav_views[3].status, "ok");
+        assert_eq!(uav_views[3].resolved_fmt, "R32Float");
+        assert_eq!(uav_views[4].status, "ok");
+        assert_eq!(uav_views[4].resolved_fmt, "R8Uint");
+        assert_eq!(uav_views[5].status, "ok");
+        assert_eq!(uav_views[5].resolved_fmt, "R8Uint");
+        assert_eq!(uav_views[6].status, "storage_format_conflict");
+        assert_eq!(
+            resolve_dual_uav_storage_format(&dual_d32s8_depth, DXGI_FORMAT_R16_UNORM_X8_TYPELESS),
+            Ok(Format::R32Float)
+        );
+        assert_eq!(
+            resolve_dual_uav_storage_format(&dual_d32s8_depth, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+            Ok(Format::R8Uint)
+        );
+        assert_eq!(
+            resolve_dual_uav_storage_format(&dual_d32s8_depth, DXGI_FORMAT_R32_SINT),
+            Ok(Format::R32Sint)
+        );
+        assert_eq!(
+            resolve_dual_uav_storage_format(&dual_d16s8_stencil, DXGI_FORMAT_R8_UINT),
+            Ok(Format::R8Uint)
+        );
+        // Staging buffer stays unallocated until first dirty sync.
+        assert!(dual_d32s8_depth.staging_buffer.lock().unwrap().is_none());
+        assert!(dual_d16s8_stencil.staging_buffer.lock().unwrap().is_none());
+        assert!(dual_d24s8.staging_buffer.lock().unwrap().is_none());
+
+        let (d32s8_storage_id, _) = dual_d32s8_depth.storage_id().unwrap();
+        let (d16s8_storage_id, _) = dual_d16s8_stencil.storage_id().unwrap();
+        let (d24s8_storage_id, _) = dual_d24s8.storage_id().unwrap();
+
+        // 4. Bidirectional staging-buffer sync + replay + drop cleanup.
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_command_allocator)(
+                    dev_ptr,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &crate::com::IID_ID3D12COMMAND_ALLOCATOR,
+                    &mut alloc_ptr,
+                )
+            },
+            S_OK
+        );
+        let mut list_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_command_list)(
+                    dev_ptr,
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    alloc_ptr,
+                    std::ptr::null_mut(),
+                    &crate::com::IID_ID3D12GRAPHICS_COMMAND_LIST,
+                    &mut list_ptr,
+                )
+            },
+            S_OK
+        );
+        let list =
+            unsafe { crate::cmdlist::ID3D12GraphicsCommandList::from_raw(list_ptr) }.unwrap();
+
+        // Clean transition must NOT allocate staging buffer.
+        let clean_b = D3D12_RESOURCE_BARRIER::transition(
+            res_d32s8_depth,
+            0,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        unsafe { ((*list.vtbl).resource_barrier)(list_ptr, 1, &clean_b) };
+        assert!(dual_d32s8_depth.staging_buffer.lock().unwrap().is_none());
+
+        // Depth-dirty -> storage (D32FloatS8Uint, Depth aspect, 16x16x4 = 1024 bytes).
+        host.rec().ops.clear();
+        host.rec().created_buffers.clear();
+        {
+            let mut coh = dual_d32s8_depth.coherence.lock().unwrap();
+            coh[0].dirty = DirtyState::DepthDirty;
+            coh[0].depth_state = ResourceState::DepthStencilWrite;
+            coh[0].storage_state = ResourceState::Common;
+        }
+        let dw_to_uav = D3D12_RESOURCE_BARRIER::transition(
+            res_d32s8_depth,
+            0,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        unsafe { ((*list.vtbl).resource_barrier)(list_ptr, 1, &dw_to_uav) };
+        let staging_depth_id = dual_d32s8_depth.staging_buffer.lock().unwrap().unwrap();
+        {
+            let rec = host.rec();
+            assert_eq!(rec.created_buffers.len(), 1);
+            assert_eq!(rec.created_buffers[0].0, staging_depth_id);
+            assert_eq!(rec.created_buffers[0].1.size, 16 * 16 * 4);
+            assert_eq!(rec.created_buffers[0].1.memory, MemoryClass::Device);
+            assert!(rec.created_buffers[0].1.usage.copy_source);
+            assert!(rec.created_buffers[0].1.usage.copy_dest);
+            assert_eq!(
+                rec.created_buffers[0].1.initial_state,
+                ResourceState::Common
+            );
+            assert!(!rec.ops.iter().any(|op| matches!(op, HostOp::CopyTex)));
+            // Verify texture pre-barrier uses DepthStencil on depth_id and Color on storage_id.
+            assert!(matches!(
+                rec.ops[0],
+                HostOp::Barrier(Barrier {
+                    target: BarrierTarget::Texture { texture, subresource },
+                    before: ResourceState::DepthStencilWrite,
+                    after: ResourceState::CopySource,
+                }) if texture == dual_d32s8_depth.depth_id && subresource.aspect == TextureAspect::DepthStencil
+            ));
+            assert!(matches!(
+                rec.ops[1],
+                HostOp::Barrier(Barrier {
+                    target: BarrierTarget::Texture { texture, subresource },
+                    before: ResourceState::Common,
+                    after: ResourceState::CopyDest,
+                }) if texture == d32s8_storage_id && subresource.aspect == TextureAspect::Color
+            ));
+            // Verify staging buffer sequence: Common->CopyDest, CopyTexToBuf, CopyDest->CopySource, CopyBufToTex, CopySource->Common.
+            assert!(matches!(
+                rec.ops[2],
+                HostOp::Barrier(Barrier {
+                    target: BarrierTarget::Buffer(buffer),
+                    before: ResourceState::Common,
+                    after: ResourceState::CopyDest,
+                }) if buffer == staging_depth_id
+            ));
+            assert!(matches!(
+                rec.ops[3],
+                HostOp::CopyTexToBuf(c) if c.buffer == staging_depth_id
+                    && c.texture.texture == dual_d32s8_depth.depth_id
+                    && c.texture.subresource.aspect == TextureAspect::Depth
+                    && c.row_pitch == 16 * 4
+                    && c.slice_pitch == 16 * 16 * 4
+            ));
+            assert!(matches!(
+                rec.ops[4],
+                HostOp::Barrier(Barrier {
+                    target: BarrierTarget::Buffer(buffer),
+                    before: ResourceState::CopyDest,
+                    after: ResourceState::CopySource,
+                }) if buffer == staging_depth_id
+            ));
+            assert!(matches!(
+                rec.ops[5],
+                HostOp::CopyBufToTex(c) if c.buffer == staging_depth_id
+                    && c.texture.texture == d32s8_storage_id
+                    && c.texture.subresource.aspect == TextureAspect::Color
+                    && c.row_pitch == 16 * 4
+                    && c.slice_pitch == 16 * 16 * 4
+            ));
+            assert!(matches!(
+                rec.ops[6],
+                HostOp::Barrier(Barrier {
+                    target: BarrierTarget::Buffer(buffer),
+                    before: ResourceState::CopySource,
+                    after: ResourceState::Common,
+                }) if buffer == staging_depth_id
+            ));
+        }
+
+        // Storage-dirty -> depth (D16_UNORM_S8_UINT, Stencil aspect, 8x8x1 = 64 bytes).
+        host.rec().ops.clear();
+        host.rec().created_buffers.clear();
+        {
+            let mut coh = dual_d16s8_stencil.coherence.lock().unwrap();
+            coh[0].dirty = DirtyState::StorageDirty;
+            coh[0].depth_state = ResourceState::Common;
+            coh[0].storage_state = ResourceState::UnorderedAccess;
+        }
+        let uav_to_dw = D3D12_RESOURCE_BARRIER::transition(
+            res_d16s8_stencil,
+            0,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        );
+        unsafe { ((*list.vtbl).resource_barrier)(list_ptr, 1, &uav_to_dw) };
+        let staging_stencil_id = dual_d16s8_stencil.staging_buffer.lock().unwrap().unwrap();
+        {
+            let rec = host.rec();
+            assert_eq!(rec.created_buffers.len(), 1);
+            assert_eq!(rec.created_buffers[0].1.size, 8 * 8);
+            assert!(matches!(
+                rec.ops[3],
+                HostOp::CopyTexToBuf(c) if c.buffer == staging_stencil_id
+                    && c.texture.texture == d16s8_storage_id
+                    && c.texture.subresource.aspect == TextureAspect::Color
+                    && c.row_pitch == 8
+                    && c.slice_pitch == 64
+            ));
+            assert!(matches!(
+                rec.ops[5],
+                HostOp::CopyBufToTex(c) if c.buffer == staging_stencil_id
+                    && c.texture.texture == dual_d16s8_stencil.depth_id
+                    && c.texture.subresource.aspect == TextureAspect::Stencil
+                    && c.row_pitch == 8
+                    && c.slice_pitch == 64
+            ));
+        }
+
+        // Verify command-list replay reproduces both staging copy sequences
+        // (CopyTextureToBuffer + CopyBufferToTexture + staging buffer barriers).
+        assert_eq!(unsafe { ((*list.vtbl).close)(list_ptr) }, S_OK);
+        host.rec().ops.clear();
+        let replayed = list
+            .state
+            .materialize_replay_segments()
+            .expect("replay staged dual sync");
+        assert!(!replayed.is_empty());
+        {
+            let rec = host.rec();
+            let replay_to_buf = rec
+                .ops
+                .iter()
+                .filter(|op| matches!(op, HostOp::CopyTexToBuf(_)))
+                .count();
+            let replay_to_tex = rec
+                .ops
+                .iter()
+                .filter(|op| matches!(op, HostOp::CopyBufToTex(_)))
+                .count();
+            assert_eq!(replay_to_buf, 2);
+            assert_eq!(replay_to_tex, 2);
+        }
+        for cmd_id in replayed {
+            host.destroy_command_list(cmd_id);
+        }
+
+        // Drop destroys depth_id, storage_id, and staging_buffer.
+        release_com(res_d32s8_depth);
+        release_com(res_d16s8_stencil);
+        release_com(res_d24s8);
+        {
+            let rec = host.rec();
+            assert!(rec.destroyed_textures.contains(&dual_d32s8_depth.depth_id));
+            assert!(rec.destroyed_textures.contains(&d32s8_storage_id));
+            assert!(rec.destroyed_buffers.contains(&staging_depth_id));
+            assert!(
+                rec.destroyed_textures
+                    .contains(&dual_d16s8_stencil.depth_id)
+            );
+            assert!(rec.destroyed_textures.contains(&d16s8_storage_id));
+            assert!(rec.destroyed_buffers.contains(&staging_stencil_id));
+            assert!(rec.destroyed_textures.contains(&dual_d24s8.depth_id));
+            assert!(rec.destroyed_textures.contains(&d24s8_storage_id));
+        }
+
+        release_com(list_ptr);
+        release_com(alloc_ptr);
+        release_com(dsv_heap);
+        release_com(srv_heap);
     }
 }

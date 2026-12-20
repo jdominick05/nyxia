@@ -2406,9 +2406,14 @@ unsafe extern "win64" fn cmd_copy_buffer_region(
 fn decode_d3d12_subresource(subresource: u32, mip_levels: u32, array_layers: u32) -> (u32, u32) {
     let mips = mip_levels.max(1);
     let layers = array_layers.max(1);
-    let mip = (subresource % mips).min(mips - 1);
-    let layer = (subresource / mips).min(layers - 1);
+    let mip = subresource % mips;
+    let layer = (subresource / mips) % layers;
     (mip, layer)
+}
+
+fn decode_d3d12_plane(subresource: u32, mip_levels: u32, array_layers: u32) -> u32 {
+    let plane_size = u64::from(mip_levels.max(1)).saturating_mul(u64::from(array_layers.max(1)));
+    (u64::from(subresource) / plane_size) as u32
 }
 
 fn single_texture_subresource(
@@ -2416,6 +2421,7 @@ fn single_texture_subresource(
     format: Format,
     rd: &D3D12_RESOURCE_DESC,
     subresource_index: u32,
+    buffer_copy: bool,
 ) -> TextureSubresource {
     let mips = u32::from(rd.mip_levels).max(1);
     let layers = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -2424,10 +2430,19 @@ fn single_texture_subresource(
         u32::from(rd.depth_or_array_size).max(1)
     };
     let (mip, layer) = decode_d3d12_subresource(subresource_index, mips, layers);
+    let aspect = if buffer_copy && format.has_stencil() {
+        if decode_d3d12_plane(subresource_index, mips, layers) == 0 {
+            TextureAspect::Depth
+        } else {
+            TextureAspect::Stencil
+        }
+    } else {
+        format.aspect()
+    };
     TextureSubresource {
         texture,
         subresource: SubresourceRange {
-            aspect: format.aspect(),
+            aspect,
             base_mip: mip,
             mip_count: 1,
             base_layer: layer,
@@ -2465,6 +2480,77 @@ fn emit_barriers_op(
     rec.record_op(r, ReplayOp::Barriers(barriers));
 }
 
+struct StagedSubresourceCopy {
+    to_buf: BufferTextureCopy,
+    to_tex: BufferTextureCopy,
+}
+
+fn emit_staged_dual_copies(
+    host: &dyn HostGpu,
+    rec: &mut Recording,
+    cmd: CommandListId,
+    staging_id: BufferId,
+    copies: Vec<StagedSubresourceCopy>,
+) {
+    for copy in copies {
+        emit_barriers_op(
+            host,
+            rec,
+            cmd,
+            vec![Barrier::buffer(
+                staging_id,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            )],
+        );
+        let r = host.copy_texture_to_buffer(cmd, &copy.to_buf);
+        rec.record_op(r, ReplayOp::CopyTextureToBuffer(copy.to_buf));
+        emit_barriers_op(
+            host,
+            rec,
+            cmd,
+            vec![Barrier::buffer(
+                staging_id,
+                ResourceState::CopyDest,
+                ResourceState::CopySource,
+            )],
+        );
+        let r = host.copy_buffer_to_texture(cmd, &copy.to_tex);
+        rec.record_op(r, ReplayOp::CopyBufferToTexture(copy.to_tex));
+        emit_barriers_op(
+            host,
+            rec,
+            cmd,
+            vec![Barrier::buffer(
+                staging_id,
+                ResourceState::CopySource,
+                ResourceState::Common,
+            )],
+        );
+    }
+}
+
+fn has_dirty_dual_subresource(
+    dual: &DualDepthUavState,
+    base_mip: u32,
+    mip_count: u32,
+    base_layer: u32,
+    layer_count: u32,
+    expected: DirtyState,
+) -> bool {
+    let coherence = dual.coherence.lock().unwrap_or_else(|p| p.into_inner());
+    for layer in base_layer..base_layer.saturating_add(layer_count) {
+        for mip in base_mip..base_mip.saturating_add(mip_count) {
+            if let Some(idx) = dual.subresource_index(mip, layer)
+                && coherence[idx].dirty == expected
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_dual_range_depth_to_storage(
     host: &dyn HostGpu,
@@ -2483,8 +2569,35 @@ fn sync_dual_range_depth_to_storage(
     let Some((storage_id, storage_fmt)) = dual.storage_id() else {
         return false;
     };
+    let staged = if dual.depth_format.has_stencil() {
+        let Some(copy_aspect) =
+            DualDepthUavState::storage_sync_aspect(dual.depth_format, storage_fmt)
+        else {
+            return false;
+        };
+        let Some(unit) = dual.depth_format.texel_size(copy_aspect) else {
+            return false;
+        };
+        if !has_dirty_dual_subresource(
+            dual,
+            base_mip,
+            mip_count,
+            base_layer,
+            layer_count,
+            DirtyState::DepthDirty,
+        ) {
+            return false;
+        }
+        let Ok(staging_id) = dual.ensure_staging_buffer(host, copy_aspect) else {
+            return false;
+        };
+        Some((staging_id, copy_aspect, unit))
+    } else {
+        None
+    };
     let mut pre = Vec::new();
     let mut copies = Vec::new();
+    let mut staged_copies = Vec::new();
     let mut post = Vec::new();
     let mut traces = Vec::new();
     {
@@ -2530,19 +2643,55 @@ fn sync_dual_range_depth_to_storage(
                         ResourceState::CopyDest,
                     ));
                 }
-                copies.push(TextureCopy {
-                    src: TextureSubresource {
-                        texture: dual.depth_id,
-                        subresource: d_range,
-                        offset: Offset3::ZERO,
-                    },
-                    dst: TextureSubresource {
-                        texture: storage_id,
-                        subresource: s_range,
-                        offset: Offset3::ZERO,
-                    },
-                    extent: dual.mip_extent(mip),
-                });
+                let extent = dual.mip_extent(mip);
+                if let Some((staging_id, copy_aspect, unit)) = staged {
+                    let row_pitch = extent.width.saturating_mul(unit);
+                    let slice_pitch = row_pitch.saturating_mul(extent.height);
+                    let d_copy_range = SubresourceRange {
+                        aspect: copy_aspect,
+                        ..d_range
+                    };
+                    staged_copies.push(StagedSubresourceCopy {
+                        to_buf: BufferTextureCopy {
+                            buffer: staging_id,
+                            buffer_offset: 0,
+                            row_pitch,
+                            slice_pitch,
+                            texture: TextureSubresource {
+                                texture: dual.depth_id,
+                                subresource: d_copy_range,
+                                offset: Offset3::ZERO,
+                            },
+                            extent,
+                        },
+                        to_tex: BufferTextureCopy {
+                            buffer: staging_id,
+                            buffer_offset: 0,
+                            row_pitch,
+                            slice_pitch,
+                            texture: TextureSubresource {
+                                texture: storage_id,
+                                subresource: s_range,
+                                offset: Offset3::ZERO,
+                            },
+                            extent,
+                        },
+                    });
+                } else {
+                    copies.push(TextureCopy {
+                        src: TextureSubresource {
+                            texture: dual.depth_id,
+                            subresource: d_range,
+                            offset: Offset3::ZERO,
+                        },
+                        dst: TextureSubresource {
+                            texture: storage_id,
+                            subresource: s_range,
+                            offset: Offset3::ZERO,
+                        },
+                        extent,
+                    });
+                }
                 let d_after = after_depth_state.unwrap_or(d_before);
                 let s_after = after_storage_state.unwrap_or(s_before);
                 if d_after != ResourceState::CopySource {
@@ -2578,13 +2727,17 @@ fn sync_dual_range_depth_to_storage(
             }
         }
     }
-    if copies.is_empty() {
+    if copies.is_empty() && staged_copies.is_empty() {
         return false;
     }
     emit_barriers_op(host, rec, cmd, pre);
-    for copy in copies {
-        let r = host.copy_texture(cmd, &copy);
-        rec.record_op(r, ReplayOp::CopyTexture(copy));
+    if let Some((staging_id, _, _)) = staged {
+        emit_staged_dual_copies(host, rec, cmd, staging_id, staged_copies);
+    } else {
+        for copy in copies {
+            let r = host.copy_texture(cmd, &copy);
+            rec.record_op(r, ReplayOp::CopyTexture(copy));
+        }
     }
     emit_barriers_op(host, rec, cmd, post);
     for diag in traces {
@@ -2611,8 +2764,35 @@ fn sync_dual_range_storage_to_depth(
     let Some((storage_id, storage_fmt)) = dual.storage_id() else {
         return false;
     };
+    let staged = if dual.depth_format.has_stencil() {
+        let Some(copy_aspect) =
+            DualDepthUavState::storage_sync_aspect(dual.depth_format, storage_fmt)
+        else {
+            return false;
+        };
+        let Some(unit) = dual.depth_format.texel_size(copy_aspect) else {
+            return false;
+        };
+        if !has_dirty_dual_subresource(
+            dual,
+            base_mip,
+            mip_count,
+            base_layer,
+            layer_count,
+            DirtyState::StorageDirty,
+        ) {
+            return false;
+        }
+        let Ok(staging_id) = dual.ensure_staging_buffer(host, copy_aspect) else {
+            return false;
+        };
+        Some((staging_id, copy_aspect, unit))
+    } else {
+        None
+    };
     let mut pre = Vec::new();
     let mut copies = Vec::new();
+    let mut staged_copies = Vec::new();
     let mut post = Vec::new();
     let mut traces = Vec::new();
     {
@@ -2658,19 +2838,55 @@ fn sync_dual_range_storage_to_depth(
                         ResourceState::CopyDest,
                     ));
                 }
-                copies.push(TextureCopy {
-                    src: TextureSubresource {
-                        texture: storage_id,
-                        subresource: s_range,
-                        offset: Offset3::ZERO,
-                    },
-                    dst: TextureSubresource {
-                        texture: dual.depth_id,
-                        subresource: d_range,
-                        offset: Offset3::ZERO,
-                    },
-                    extent: dual.mip_extent(mip),
-                });
+                let extent = dual.mip_extent(mip);
+                if let Some((staging_id, copy_aspect, unit)) = staged {
+                    let row_pitch = extent.width.saturating_mul(unit);
+                    let slice_pitch = row_pitch.saturating_mul(extent.height);
+                    let d_copy_range = SubresourceRange {
+                        aspect: copy_aspect,
+                        ..d_range
+                    };
+                    staged_copies.push(StagedSubresourceCopy {
+                        to_buf: BufferTextureCopy {
+                            buffer: staging_id,
+                            buffer_offset: 0,
+                            row_pitch,
+                            slice_pitch,
+                            texture: TextureSubresource {
+                                texture: storage_id,
+                                subresource: s_range,
+                                offset: Offset3::ZERO,
+                            },
+                            extent,
+                        },
+                        to_tex: BufferTextureCopy {
+                            buffer: staging_id,
+                            buffer_offset: 0,
+                            row_pitch,
+                            slice_pitch,
+                            texture: TextureSubresource {
+                                texture: dual.depth_id,
+                                subresource: d_copy_range,
+                                offset: Offset3::ZERO,
+                            },
+                            extent,
+                        },
+                    });
+                } else {
+                    copies.push(TextureCopy {
+                        src: TextureSubresource {
+                            texture: storage_id,
+                            subresource: s_range,
+                            offset: Offset3::ZERO,
+                        },
+                        dst: TextureSubresource {
+                            texture: dual.depth_id,
+                            subresource: d_range,
+                            offset: Offset3::ZERO,
+                        },
+                        extent,
+                    });
+                }
                 let d_after = after_depth_state.unwrap_or(d_before);
                 let s_after = after_storage_state.unwrap_or(s_before);
                 if s_after != ResourceState::CopySource {
@@ -2706,13 +2922,17 @@ fn sync_dual_range_storage_to_depth(
             }
         }
     }
-    if copies.is_empty() {
+    if copies.is_empty() && staged_copies.is_empty() {
         return false;
     }
     emit_barriers_op(host, rec, cmd, pre);
-    for copy in copies {
-        let r = host.copy_texture(cmd, &copy);
-        rec.record_op(r, ReplayOp::CopyTexture(copy));
+    if let Some((staging_id, _, _)) = staged {
+        emit_staged_dual_copies(host, rec, cmd, staging_id, staged_copies);
+    } else {
+        for copy in copies {
+            let r = host.copy_texture(cmd, &copy);
+            rec.record_op(r, ReplayOp::CopyTexture(copy));
+        }
     }
     emit_barriers_op(host, rec, cmd, post);
     for diag in traces {
@@ -3184,6 +3404,7 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                 format,
                 &src_res.state.inner.desc,
                 src_sub_index,
+                true,
             );
             if let Some(dual) = src_res.state.inner.dual_depth_uav.as_ref() {
                 sync_dual_range_storage_to_depth(
@@ -3234,6 +3455,7 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                 format,
                 &dst_res.state.inner.desc,
                 dst_sub_index,
+                true,
             );
             emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
             emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
@@ -3287,12 +3509,14 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                 dst_fmt,
                 &dst_res.state.inner.desc,
                 dst_sub_index,
+                false,
             );
             let src_sub = single_texture_subresource(
                 src_tex,
                 src_fmt,
                 &src_res.state.inner.desc,
                 src_sub_index,
+                false,
             );
             if let Some(dual) = src_res.state.inner.dual_depth_uav.as_ref() {
                 sync_dual_range_storage_to_depth(
@@ -9597,5 +9821,63 @@ mod tests {
         drop(cl);
         drop(rs_obj);
         drop(srv_heap);
+    }
+
+    #[test]
+    fn decode_subresource_multi_plane_and_buffer_copy_aspect() {
+        // 2 mips * 4 layers = 8 subresources per plane.
+        for layer in 0..4u32 {
+            for mip in 0..2u32 {
+                let p0 = mip + layer * 2;
+                let p1 = p0 + 8;
+                assert_eq!(decode_d3d12_subresource(p0, 2, 4), (mip, layer));
+                assert_eq!(decode_d3d12_subresource(p1, 2, 4), (mip, layer));
+                assert_eq!(decode_d3d12_plane(p0, 2, 4), 0);
+                assert_eq!(decode_d3d12_plane(p1, 2, 4), 1);
+            }
+        }
+        let rd = crate::types::D3D12_RESOURCE_DESC {
+            dimension: crate::types::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 32,
+            height: 32,
+            depth_or_array_size: 4,
+            mip_levels: 2,
+            format: crate::types::DXGI_FORMAT_R32G8X24_TYPELESS,
+            sample_desc: crate::types::DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: crate::types::D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            flags: crate::types::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        };
+        let tex_id = TextureId::new(7, 0);
+        for fmt in [Format::D32FloatS8Uint, Format::D24UnormS8Uint] {
+            let p0_buf = single_texture_subresource(tex_id, fmt, &rd, 5, true);
+            assert_eq!(p0_buf.subresource.aspect, TextureAspect::Depth);
+            assert_eq!(
+                (p0_buf.subresource.base_mip, p0_buf.subresource.base_layer),
+                (1, 2)
+            );
+            let p1_buf = single_texture_subresource(tex_id, fmt, &rd, 11, true);
+            assert_eq!(p1_buf.subresource.aspect, TextureAspect::Stencil);
+            assert_eq!(
+                (p1_buf.subresource.base_mip, p1_buf.subresource.base_layer),
+                (1, 1)
+            );
+            let p1_tex = single_texture_subresource(tex_id, fmt, &rd, 11, false);
+            assert_eq!(p1_tex.subresource.aspect, TextureAspect::DepthStencil);
+            assert_eq!(
+                (p1_tex.subresource.base_mip, p1_tex.subresource.base_layer),
+                (1, 1)
+            );
+        }
+        // Single-aspect depth keeps Depth even for buffer copies.
+        let d32_buf = single_texture_subresource(tex_id, Format::D32Float, &rd, 3, true);
+        assert_eq!(d32_buf.subresource.aspect, TextureAspect::Depth);
+        assert_eq!(
+            (d32_buf.subresource.base_mip, d32_buf.subresource.base_layer),
+            (1, 1)
+        );
     }
 }
