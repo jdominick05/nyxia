@@ -7675,17 +7675,24 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
         CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(HOST_BDA + 32, 48)))
     );
 
-    // Fail-closed descriptor writes on Xbox for unmapped and zero guest VAs.
+    // Unmapped guest VAs fail closed; explicit zero VAs write a valid null descriptor.
+    let null_cbv_slot = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0, 0)));
     let writes_before_fail = host.write_calls().len();
-    for (slot_idx, bad_va) in [(7, UNMAPPED_GUEST_VA), (8, 0)] {
+    for (slot_idx, bad_va, expected) in [
+        (7, UNMAPPED_GUEST_VA, CpuDescriptorSlot::Empty),
+        (8, 0, null_cbv_slot),
+    ] {
         let bad_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             buffer_location: bad_va,
             size_in_bytes: 256,
         };
         unsafe { (dvt.create_constant_buffer_view)(dp, &bad_cbv, cpu_at(cpu0, slot_idx)) };
-        assert_eq!(read_slot(heap, slot_idx), CpuDescriptorSlot::Empty);
+        assert_eq!(read_slot(heap, slot_idx), expected);
     }
-    for (slot_idx, bad_va) in [(9, UNMAPPED_GUEST_VA), (10, 0)] {
+    for (slot_idx, bad_va, expected) in [
+        (9, UNMAPPED_GUEST_VA, CpuDescriptorSlot::Empty),
+        (10, 0, null_cbv_slot),
+    ] {
         let bad_srv = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
             gpu_virtual_address: bad_va,
             ..srv_x
@@ -7705,9 +7712,12 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
             },
             S_OK
         );
-        assert_eq!(read_slot(heap, slot_idx), CpuDescriptorSlot::Empty);
+        assert_eq!(read_slot(heap, slot_idx), expected);
     }
-    for (slot_idx, bad_va) in [(11, UNMAPPED_GUEST_VA), (12, 0)] {
+    for (slot_idx, bad_va, expected) in [
+        (11, UNMAPPED_GUEST_VA, CpuDescriptorSlot::Empty),
+        (12, 0, null_cbv_slot),
+    ] {
         let bad_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC_X {
             gpu_virtual_address: bad_va,
             ..uav_x
@@ -7720,9 +7730,9 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
                 cpu_at(cpu0, slot_idx),
             );
         }
-        assert_eq!(read_slot(heap, slot_idx), CpuDescriptorSlot::Empty);
+        assert_eq!(read_slot(heap, slot_idx), expected);
     }
-    assert_eq!(host.write_calls().len(), writes_before_fail);
+    assert_eq!(host.write_calls().len(), writes_before_fail + 3);
 
     // (6) Xbox command-list root descriptor setters (all 6 variants) translate GUEST_VA -> HOST_BDA
     // and fail closed on unmapped/zero guest VAs.
@@ -8111,9 +8121,18 @@ fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
     );
     assert_eq!(host.import_calls().len(), 1);
 
-    // Uncommitted, guarded, no-access, unaligned, and zero VAs still fail closed.
+    // Zero VA writes a null CBV descriptor; uncommitted, guarded, no-access, and unaligned VAs
+    // still fail closed without importing.
+    let null_cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: 0,
+        size_in_bytes: 256,
+    };
+    unsafe { (dvt.create_constant_buffer_view)(dp, &null_cbv, cpu_at(cpu0, 3)) };
+    assert_eq!(
+        read_slot(3),
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0, 0)))
+    );
     for (idx, bad_va) in [
-        (3, 0),
         (4, UNCOMMITTED_VA),
         (5, GUARDED_VA),
         (6, NOACCESS_VA),

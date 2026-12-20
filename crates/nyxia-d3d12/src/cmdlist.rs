@@ -13,7 +13,9 @@ use gantry_host_api::command::{
     ScissorRect, StoreOp, TextureCopy, TextureResolve, TextureSubresource, VertexBufferView,
     Viewport,
 };
-use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorKind, DescriptorRange};
+use gantry_host_api::descriptor::{
+    BufferView, Descriptor, DescriptorKind, DescriptorRange, SamplerDesc,
+};
 use gantry_host_api::pipeline::PrimitiveTopology;
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect,
@@ -30,7 +32,7 @@ use crate::com::{
     IID_ID3D12OBJECT, IUnknownVtbl, S_OK, unknown_vtbl,
 };
 use crate::heap::{
-    CpuDescriptorSlot, DescriptorRegistry, UavTextureSubresource, decode_gpu_handle,
+    CpuDescriptorSlot, DescriptorRegistry, HeapEntry, UavTextureSubresource, decode_gpu_handle,
 };
 use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState, PipelineKind};
 use crate::resource::{ID3D12Resource, ResourceHandle};
@@ -768,13 +770,110 @@ struct Segment {
     replay_ops: Vec<ReplayOp>,
 }
 
+const SPARSE_NULL_WRITE_CHUNK: usize = 4096;
+
+struct BoundTable {
+    heap: Arc<HeapEntry>,
+    ranges: Vec<DescriptorRange>,
+}
+
+/// Lazily populate any still-`Empty` slots in `ranges` with a heap-type-appropriate null
+/// descriptor before passing the ranges to `host.set_descriptor_table`.
+///
+/// The read-locked fast path allocates nothing and issues no host calls when every slot in
+/// `ranges` is already populated. On the slow path the write lock is acquired and each slot is
+/// re-checked so concurrently populated descriptors are never overwritten.
+fn ensure_table_ranges_written(
+    host: &dyn HostGpu,
+    heap: &HeapEntry,
+    ranges: &[DescriptorRange],
+) -> GpuResult<()> {
+    let Some(host_heap) = heap.host_heap else {
+        return Ok(());
+    };
+    let null_desc = match heap.desc.ty {
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => Descriptor::Buffer(BufferView::raw(0, 0)),
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => Descriptor::Sampler(SamplerDesc::default()),
+        _ => return Ok(()),
+    };
+    let has_empty = {
+        let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+        let cap = (heap.desc.num_descriptors as usize).min(slots.len());
+        let mut found = false;
+        'scan: for range in ranges {
+            let start = range.first as usize;
+            let Some(end) = start.checked_add(range.count as usize) else {
+                continue;
+            };
+            if end > cap {
+                continue;
+            }
+            if slots[start..end]
+                .iter()
+                .any(|slot| matches!(slot, CpuDescriptorSlot::Empty))
+            {
+                found = true;
+                break 'scan;
+            }
+        }
+        found
+    };
+    if !has_empty {
+        return Ok(());
+    }
+
+    let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
+    let cap = (heap.desc.num_descriptors as usize).min(slots.len());
+    let mut nulls: Vec<Descriptor> = Vec::new();
+    for range in ranges {
+        let start = range.first as usize;
+        let Some(end) = start.checked_add(range.count as usize) else {
+            continue;
+        };
+        if end > cap {
+            continue;
+        }
+        let mut idx = start;
+        while idx < end {
+            if !matches!(slots[idx], CpuDescriptorSlot::Empty) {
+                idx += 1;
+                continue;
+            }
+            let run_start = idx;
+            while idx < end && matches!(slots[idx], CpuDescriptorSlot::Empty) {
+                idx += 1;
+            }
+            let mut cursor = run_start;
+            while cursor < idx {
+                let chunk_len = (idx - cursor).min(SPARSE_NULL_WRITE_CHUNK);
+                if nulls.len() < chunk_len {
+                    nulls.resize(chunk_len, null_desc);
+                }
+                let chunk_start_u32 = cursor as u32;
+                let chunk_len_u32 = chunk_len as u32;
+                host.write_descriptors(host_heap, chunk_start_u32, &nulls[..chunk_len])?;
+                host.descriptors_written(DescriptorRange::new(
+                    host_heap,
+                    chunk_start_u32,
+                    chunk_len_u32,
+                ));
+                for slot in &mut slots[cursor..cursor + chunk_len] {
+                    *slot = CpuDescriptorSlot::Shader(null_desc);
+                }
+                cursor += chunk_len;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct PhaseRootState {
     bound: bool,
     params: Vec<RootParamMeta>,
     constants: HashMap<u32, Vec<u32>>,
     descriptors: HashMap<u32, (u64, u64)>,
-    tables: HashMap<u32, Vec<DescriptorRange>>,
+    tables: HashMap<u32, BoundTable>,
     dirty: bool,
 }
 
@@ -836,11 +935,23 @@ impl PhaseRootState {
                 }
             }
         }
-        for (&param, ranges) in &self.tables {
-            match host.set_descriptor_table(cmd, DescriptorTable::new(param, ranges)) {
+        for (&param, bound) in &self.tables {
+            if let Err(e) = ensure_table_ranges_written(host, &bound.heap, &bound.ranges) {
+                crate::trace::trace_cmdlist_root_flush_err(
+                    phase_name,
+                    "table",
+                    param,
+                    crate::trace::classify_host_pipeline_error(&e),
+                );
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                continue;
+            }
+            match host.set_descriptor_table(cmd, DescriptorTable::new(param, &bound.ranges)) {
                 Ok(()) => replay_ops.push(ReplayOp::SetDescriptorTable {
                     parameter: param,
-                    ranges: ranges.clone(),
+                    ranges: bound.ranges.clone(),
                 }),
                 Err(e) => {
                     crate::trace::trace_cmdlist_root_flush_err(
@@ -2901,7 +3012,13 @@ fn record_root_table(
         desc_ranges.push(DescriptorRange::new(host_heap, cursor, r.count));
         cursor = next;
     }
-    phase.tables.insert(param_index, desc_ranges);
+    phase.tables.insert(
+        param_index,
+        BoundTable {
+            heap: Arc::clone(&heap),
+            ranges: desc_ranges,
+        },
+    );
     phase.dirty = true;
 }
 
@@ -7138,7 +7255,13 @@ mod tests {
         rec.graphics_root.constants.insert(0, vec![1, 2]);
         rec.graphics_root.descriptors.insert(1, (0x1000, 64));
         rec.graphics_root.descriptors.insert(2, (0x2000, 128));
-        rec.graphics_root.tables.insert(3, Vec::new());
+        rec.graphics_root.tables.insert(
+            3,
+            BoundTable {
+                heap: Arc::new(HeapEntry::empty_for_test()),
+                ranges: Vec::new(),
+            },
+        );
         rec.bound_rtvs.push(TextureViewId::new(1, 0));
         rec.bound_rtvs.push(TextureViewId::new(2, 0));
         rec.bound_rtv0_dims = Some((3840, 2160));

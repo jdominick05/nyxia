@@ -815,6 +815,7 @@ pub(crate) struct InlineTextureKey {
     mip_levels: u16,
     format: Format,
     layout: u32,
+    unordered_access: bool,
 }
 
 /// Inner state of `ID3D12Device`.
@@ -3168,16 +3169,24 @@ unsafe extern "win64" fn dev_create_constant_buffer_view(
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
         return;
     };
-    if desc.is_null() {
-        return;
-    }
     let Some(resolved) =
         resolve_descriptor_destination(dev, dest, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
     else {
         return;
     };
+    let null_view = Descriptor::Buffer(BufferView::raw(0, 0));
+    if desc.is_null() {
+        let _ =
+            write_shader_descriptor(&*dev.state.host, &resolved.entry, resolved.slot, null_view);
+        return;
+    }
     // SAFETY: Checked non-null.
     let d = unsafe { *desc };
+    if d.buffer_location == 0 || d.size_in_bytes == 0 {
+        let _ =
+            write_shader_descriptor(&*dev.state.host, &resolved.entry, resolved.slot, null_view);
+        return;
+    }
     let (address, size) = match resolve_or_auto_import_xbox_host_address(
         &dev.state,
         d.buffer_location,
@@ -3211,13 +3220,22 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
         return;
     };
-    // SAFETY: Valid `ID3D12Resource`.
-    let Some(res) = (unsafe { ID3D12Resource::from_raw(resource) }) else {
-        return;
-    };
     let Some(resolved) =
         resolve_descriptor_destination(dev, dest, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
     else {
+        return;
+    };
+    if resource.is_null() {
+        let _ = write_shader_descriptor(
+            &*dev.state.host,
+            &resolved.entry,
+            resolved.slot,
+            Descriptor::Buffer(BufferView::raw(0, 0)),
+        );
+        return;
+    }
+    // SAFETY: Valid `ID3D12Resource`.
+    let Some(res) = (unsafe { ID3D12Resource::from_raw(resource) }) else {
         return;
     };
     match res.state.inner.handle {
@@ -3319,13 +3337,22 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
         return;
     };
-    // SAFETY: Valid `ID3D12Resource`.
-    let Some(res) = (unsafe { ID3D12Resource::from_raw(resource) }) else {
-        return;
-    };
     let Some(resolved) =
         resolve_descriptor_destination(dev, dest, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
     else {
+        return;
+    };
+    if resource.is_null() {
+        let _ = write_shader_descriptor(
+            &*dev.state.host,
+            &resolved.entry,
+            resolved.slot,
+            Descriptor::Buffer(BufferView::raw(0, 0)),
+        );
+        return;
+    }
+    // SAFETY: Valid `ID3D12Resource`.
+    let Some(res) = (unsafe { ID3D12Resource::from_raw(resource) }) else {
         return;
     };
     match res.state.inner.handle {
@@ -3759,18 +3786,17 @@ fn write_shader_descriptor(
     let Some(host_heap) = heap.host_heap else {
         return false;
     };
+    let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
+    let Some(target) = slots.get_mut(slot as usize) else {
+        return false;
+    };
     if host.write_descriptors(host_heap, slot, &[desc]).is_err() {
         return false;
     }
     host.descriptors_written(DescriptorRange::new(host_heap, slot, 1));
-    let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
-    if let Some(target) = slots.get_mut(slot as usize) {
-        *target = CpuDescriptorSlot::Shader(desc);
-        heap.set_uav_subresource(slot, None);
-        true
-    } else {
-        false
-    }
+    *target = CpuDescriptorSlot::Shader(desc);
+    heap.set_uav_subresource(slot, None);
+    true
 }
 
 /// Maximum descriptor-copy ranges accepted per call.
@@ -6973,9 +6999,18 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
             res_desc.width
         };
         if srv_desc.gpu_virtual_address == 0 {
-            trace_va_translate_miss("CreateShaderResourceViewX", "zero_va");
-            trace.status = "unmapped-va";
-            return S_OK;
+            return if write_shader_descriptor(
+                &*dev.state.host,
+                &resolved.entry,
+                resolved.slot,
+                Descriptor::Buffer(BufferView::raw(0, 0)),
+            ) {
+                trace.status = "null-written";
+                S_OK
+            } else {
+                trace.status = "host-write-failed";
+                E_FAIL
+            };
         }
         let Some(guest_addr) = srv_desc.gpu_virtual_address.checked_add(offset) else {
             trace_va_translate_miss("CreateShaderResourceViewX", "overflow");
@@ -7040,14 +7075,31 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
         _ => None,
     } {
         if srv_desc.gpu_virtual_address == 0 {
-            trace_va_translate_miss("CreateShaderResourceViewX", "zero_va");
-            trace.status = "unmapped-va";
-            return S_OK;
+            return if write_shader_descriptor(
+                &*dev.state.host,
+                &resolved.entry,
+                resolved.slot,
+                Descriptor::Buffer(BufferView::raw(0, 0)),
+            ) {
+                trace.status = "null-written";
+                S_OK
+            } else {
+                trace.status = "host-write-failed";
+                E_FAIL
+            };
         }
-        let Some((entry, is_inline)) =
-            resolve_or_create_xbox_srv_texture(&dev.state, &res_desc, &srv_desc, trace)
-        else {
-            return S_OK;
+        let (entry, is_inline) = match resolve_or_create_xbox_texture(
+            &dev.state,
+            &res_desc,
+            srv_desc.gpu_virtual_address,
+            srv_desc.format,
+            false,
+        ) {
+            Ok(resolved_tex) => resolved_tex,
+            Err(status) => {
+                trace.status = status;
+                return S_OK;
+            }
         };
         let view_fmt = if srv_desc.format == DXGI_FORMAT_UNKNOWN {
             entry.format
@@ -7232,36 +7284,54 @@ fn expanded_texture_mip_levels(res_desc: &D3D12_RESOURCE_DESC) -> Option<u16> {
     }
 }
 
-fn resolve_or_create_xbox_srv_texture(
+fn resolve_or_create_xbox_texture(
     state: &DeviceState,
     res_desc: &D3D12_RESOURCE_DESC,
-    srv_desc: &D3D12_SHADER_RESOURCE_VIEW_DESC_X,
-    trace: &mut XboxCreateSrvXTrace,
-) -> Option<(TextureVaEntry, bool)> {
-    if let Some(entry) = state.texture_addrs.resolve(srv_desc.gpu_virtual_address) {
+    guest_va: u64,
+    desc_format: DXGI_FORMAT,
+    require_uav: bool,
+) -> Result<(TextureVaEntry, bool), &'static str> {
+    if let Some(entry) = state.texture_addrs.resolve(guest_va) {
         if texture_va_entry_matches(&entry, res_desc) {
-            return Some((entry, false));
+            if require_uav {
+                if entry.format.is_block_compressed() {
+                    return Err("unsupported_format");
+                }
+                if !state
+                    .host
+                    .texture_desc(entry.texture_id)
+                    .is_ok_and(|d| d.usage.unordered_access)
+                {
+                    return Err("unsupported_usage");
+                }
+            }
+            return Ok((entry, false));
         }
     }
     let Some(expanded_mips) = expanded_texture_mip_levels(res_desc) else {
-        trace.status = "invalid-subresource";
-        return None;
+        return Err("invalid-subresource");
     };
     let mut gantry_rd = *res_desc;
     gantry_rd.mip_levels = expanded_mips;
     if dxgi_to_format(res_desc.format).is_none()
-        && srv_desc.format != DXGI_FORMAT_UNKNOWN
-        && dxgi_to_format(srv_desc.format).is_some()
+        && desc_format != DXGI_FORMAT_UNKNOWN
+        && dxgi_to_format(desc_format).is_some()
     {
-        gantry_rd.format = srv_desc.format;
+        gantry_rd.format = desc_format;
     }
     let Ok(GantryResourceDesc::Texture(mut tex_desc, format)) =
         d3d12_resource_desc_to_gantry(&gantry_rd, MemoryClass::Device, 0)
     else {
-        trace.status = "unsupported_format";
-        return None;
+        return Err("unsupported_format");
     };
-    tex_desc.usage.sampled = true;
+    if require_uav {
+        if tex_desc.format.is_block_compressed() {
+            return Err("unsupported_format");
+        }
+        tex_desc.usage.unordered_access = true;
+    } else {
+        tex_desc.usage.sampled = true;
+    }
     if !tex_desc.format.is_depth() {
         tex_desc.usage.depth_stencil = false;
     }
@@ -7271,7 +7341,7 @@ fn resolve_or_create_xbox_srv_texture(
         tex_desc.usage.unordered_access = false;
     }
     let key = InlineTextureKey {
-        guest_va: srv_desc.gpu_virtual_address,
+        guest_va,
         dimension: res_desc.dimension,
         width: res_desc.width,
         height: tex_desc.height,
@@ -7283,17 +7353,17 @@ fn resolve_or_create_xbox_srv_texture(
         mip_levels: tex_desc.mip_levels as u16,
         format,
         layout: res_desc.layout,
+        unordered_access: tex_desc.usage.unordered_access,
     };
     let mut cache = state
         .xbox_inline_textures
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if let Some(&cached) = cache.get(&key) {
-        return Some((cached, true));
+        return Ok((cached, true));
     }
     let Ok(tex_id) = state.host.create_texture(&tex_desc) else {
-        trace.status = "host-create-failed";
-        return None;
+        return Err("host-create-failed");
     };
     let entry = TextureVaEntry {
         texture_id: tex_id,
@@ -7305,7 +7375,7 @@ fn resolve_or_create_xbox_srv_texture(
         mip_levels: key.mip_levels,
     };
     cache.insert(key, entry);
-    Some((entry, true))
+    Ok((entry, true))
 }
 
 struct XboxCreateUavXTrace {
@@ -7409,8 +7479,16 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             res_desc.width
         };
         if uav_desc.gpu_virtual_address == 0 {
-            trace_va_translate_miss("CreateUnorderedAccessViewX", "zero_va");
-            trace.status = "unmapped-va";
+            if write_shader_descriptor(
+                &*dev.state.host,
+                &resolved.entry,
+                resolved.slot,
+                Descriptor::Buffer(BufferView::raw(0, 0)),
+            ) {
+                trace.status = "null-written";
+            } else {
+                trace.status = "host-write-failed";
+            }
             return;
         }
         let Some(guest_addr) = uav_desc.gpu_virtual_address.checked_add(offset) else {
@@ -7450,6 +7528,137 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
         ) {
             trace.status = "written";
         } else {
+            trace.status = "host-write-failed";
+        }
+    } else if let Some(view_dimension) = match (res_desc.dimension, uav_desc.view_dimension) {
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 2) => Some(TextureViewDimension::D1),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 4) => Some(TextureViewDimension::D2),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 5) => Some(TextureViewDimension::D2Array),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 8) => Some(TextureViewDimension::D3),
+        _ => None,
+    } {
+        if uav_desc.gpu_virtual_address == 0 {
+            if write_shader_descriptor(
+                &*dev.state.host,
+                &resolved.entry,
+                resolved.slot,
+                Descriptor::Buffer(BufferView::raw(0, 0)),
+            ) {
+                trace.status = "null-written";
+            } else {
+                trace.status = "host-write-failed";
+            }
+            return;
+        }
+        let (entry, is_inline) = match resolve_or_create_xbox_texture(
+            &dev.state,
+            &res_desc,
+            uav_desc.gpu_virtual_address,
+            uav_desc.format,
+            true,
+        ) {
+            Ok(resolved_tex) => resolved_tex,
+            Err(status) => {
+                trace.status = status;
+                return;
+            }
+        };
+        let view_fmt = if uav_desc.format == DXGI_FORMAT_UNKNOWN {
+            entry.format
+        } else if let Some(fmt) = dxgi_to_format(uav_desc.format) {
+            fmt
+        } else {
+            trace.status = "unsupported_format";
+            return;
+        };
+        let tex_mips = u32::from(entry.mip_levels).max(1);
+        let tex_layers = if entry.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(entry.depth_or_array).max(1)
+        };
+        let mip_slice = (uav_desc.first_element_or_mip & 0xFFFF_FFFF) as u32;
+        if mip_slice >= tex_mips {
+            trace.status = "invalid-subresource";
+            return;
+        }
+        let (base_layer, layer_count, uav_sub) = match view_dimension {
+            TextureViewDimension::D1 | TextureViewDimension::D3 => (0u32, 1u32, None),
+            TextureViewDimension::D2 => (
+                0u32,
+                1u32,
+                Some(UavTextureSubresource {
+                    base_mip: mip_slice,
+                    base_layer: 0,
+                    layer_count: 1,
+                }),
+            ),
+            TextureViewDimension::D2Array => {
+                let first_layer = (uav_desc.first_element_or_mip >> 32) as u32;
+                if first_layer >= tex_layers {
+                    trace.status = "invalid-subresource";
+                    return;
+                }
+                let rem = tex_layers - first_layer;
+                let raw_count = uav_desc.num_elements_or_plane;
+                let count = if raw_count == 0 || raw_count == u32::MAX {
+                    rem
+                } else {
+                    raw_count.min(rem)
+                };
+                if count == 0 {
+                    trace.status = "invalid-subresource";
+                    return;
+                }
+                (
+                    first_layer,
+                    count,
+                    Some(UavTextureSubresource {
+                        base_mip: mip_slice,
+                        base_layer: first_layer,
+                        layer_count: count,
+                    }),
+                )
+            }
+            _ => {
+                trace.status = "unsupported_dimension";
+                return;
+            }
+        };
+        let view_desc = TextureViewDesc {
+            texture: entry.texture_id,
+            dimension: view_dimension,
+            format: view_fmt,
+            aspect: view_fmt.aspect(),
+            base_mip: mip_slice,
+            mip_count: 1,
+            base_layer,
+            layer_count,
+        };
+        let view_id = match dev.state.host.create_texture_view(&view_desc) {
+            Ok(id) => id,
+            Err(_) => {
+                trace.status = "host-view-failed";
+                return;
+            }
+        };
+        if write_shader_descriptor(
+            &*dev.state.host,
+            &resolved.entry,
+            resolved.slot,
+            Descriptor::StorageTexture(view_id),
+        ) {
+            resolved.entry.set_uav_subresource(resolved.slot, uav_sub);
+            if is_inline {
+                dev.state
+                    .xbox_inline_texture_views
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(view_id);
+            }
+            trace.status = "written";
+        } else {
+            dev.state.host.destroy_texture_view(view_id);
             trace.status = "host-write-failed";
         }
     } else {
