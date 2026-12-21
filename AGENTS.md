@@ -21,7 +21,7 @@ Nyxia is strictly **clean-room `AGPL-3.0-or-later`**. It consumes the public MIT
 
 - `nyxia-vfs`: Title virtual filesystem (`TitleVfs`, read-only), `.szvd` v1 container reader/writer (`SzvdReader`), `LooseDirVfs`, `LayeredVfs`, and raw image adapter traits.
 - `nyxia-pack`: Thin CLI tool (`pack`, `delta`, `verify`, `info`, `extract`) over `nyxia-vfs`.
-- `nyxia-os`: Cross-platform neutral host OS traits (`HostMemory`, `PageWatch`, `HostClock`, `HostThread`, `HostAudio`, `HostInput`) with zero Win32 or POSIX types in public signatures, backed by Windows (`windows-sys`), Linux (`libc`), and macOS stubs.
+- `nyxia-os`: Cross-platform neutral host OS traits (`HostMemory`, `PageWatch`, `HostClock`, `HostThread`, `HostAudio`, `HostInput`) with zero Win32 or POSIX types in public signatures, backed by Windows (`windows-sys`), Linux (`libc`), and macOS (`libc`; `PageWatch` stub).
 - `nyxia-hle`: PE32+ loader, export registry, VFS module resolution/audit, `KernelContext`, guest TLS/SEH/exception dispatch, UCRT, Win32, GDK, XMem, DirectStorage, XAudio2, WASAPI, and audio DSP shims.
 - `nyxia-d3d12`: D3D12/DXGI COM layer (Windows and Xbox origins), descriptor heaps, upload/readback, DXBC/DXIL/NOBC-FSSM shader bridge to SPIR-V, `ShaderCache` (+ zstd disk cache v2), and `SessionHostGpu`.
 - `nyxia-app`: Runtime runner, CLI probes, benchmarks, updater, and `eframe`/`egui` GUI integrating `nyxia-vfs`, `nyxia-os`, `nyxia-hle`, `nyxia-d3d12`, `gfx10-spv`, and `gantry-host` (`Arc<dyn HostGpu>` / `Arc<VkHost>`).
