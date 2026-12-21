@@ -18,7 +18,7 @@ const TRANSLATOR_FILES: &[&str] = &[
     "src/dxil_ops.rs",
     "src/dxil_scan.rs",
     "src/root_sig.rs",
-    "src/types.rs",
+    "src/types",
     "../../Cargo.lock",
 ];
 
