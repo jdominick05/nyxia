@@ -24,7 +24,9 @@ use nyxia_hle::pe::{
 };
 use nyxia_hle::{KernelContext, nyxia_guest_fn};
 use nyxia_os::{HostClock, HostMemory, default_clock, default_memory};
-use nyxia_vfs::{LayeredVfs, LooseDirVfs, SzvdOptions, SzvdReader, SzvdWriter, TitleVfs};
+use nyxia_vfs::{LayeredVfs, LooseDirVfs, SzvdReader, TitleVfs};
+#[cfg(all(windows, target_arch = "x86_64"))]
+use nyxia_vfs::{SzvdOptions, SzvdWriter};
 
 #[test]
 fn homebrew_nyxs_compiles_to_spirv_cleanly() {
