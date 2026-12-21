@@ -37,7 +37,8 @@ use crate::heap::{
 use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState, PipelineKind};
 use crate::resource::{
     DirtyState, DualDepthUavRegistry, DualDepthUavState, ID3D12Resource, ResourceHandle,
-    ResourceInner, is_committed_readable_guest_range, is_readable_page_protection,
+    ResourceInner, XboxTextureGuestBacking, is_committed_readable_guest_range,
+    is_readable_page_protection,
 };
 use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
 use crate::trace::{
@@ -1687,6 +1688,10 @@ struct Recording {
     /// Retained until `Reset` or `Drop` (matching `scratch_buffers`) so closed command-list
     /// resubmission repacks consistently after each execution.
     pending_b4g4r4a4_readbacks: Vec<PendingB4g4r4a4Readback>,
+    /// Xbox placed texture state transitions recorded on this command list, applied only after
+    /// `HostGpu::submit` succeeds so unsubmitted or reset barriers never corrupt tracked state.
+    pending_xbox_texture_transitions:
+        Vec<(Arc<XboxTextureGuestBacking>, Option<u32>, ResourceState)>,
     closed: bool,
     submitted_since_reset: bool,
     in_pass: bool,
@@ -2143,6 +2148,14 @@ impl CommandListState {
         guard.pending_b4g4r4a4_readbacks.clone()
     }
 
+    /// Apply recorded Xbox placed texture state transitions after `HostGpu::submit` succeeds.
+    pub(crate) fn apply_xbox_texture_state_transitions(&self) {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        for (backing, sub_opt, after) in &guard.pending_xbox_texture_transitions {
+            backing.update_tracked_state_range(*sub_opt, *after);
+        }
+    }
+
     /// Materialize fresh one-shot [`CommandListId`] segments by replaying the recorded host
     /// command stream onto newly created command lists.
     ///
@@ -2246,6 +2259,7 @@ impl Drop for CommandListState {
             let segs: Vec<Segment> = guard.segments.drain(..).collect();
             let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
             guard.pending_b4g4r4a4_readbacks.clear();
+            guard.pending_xbox_texture_transitions.clear();
             (segs, pending, guard.closed)
         };
         let quiesced = if was_closed && !pending.is_empty() {
@@ -2538,6 +2552,7 @@ fn new_command_list_with_vtbl(
         }],
         scratch_buffers: Vec::new(),
         pending_b4g4r4a4_readbacks: Vec::new(),
+        pending_xbox_texture_transitions: Vec::new(),
         closed: false,
         submitted_since_reset: false,
         in_pass: false,
@@ -2701,6 +2716,7 @@ unsafe fn cmd_reset_inner(
         };
         let drained: Vec<BufferId> = rec.scratch_buffers.drain(..).collect();
         rec.pending_b4g4r4a4_readbacks.clear();
+        rec.pending_xbox_texture_transitions.clear();
         flush_b4g4r4a4_readbacks_for_staging(&obj.state.host, &drained);
         for buf_id in drained {
             obj.state.host.destroy_buffer(buf_id);
@@ -3117,6 +3133,24 @@ fn emit_barriers_op(
     }
     let r = host.barriers(cmd, &barriers);
     rec.record_op(r, ReplayOp::Barriers(barriers));
+}
+
+fn emit_barriers_with_tex_transitions(
+    host: &dyn HostGpu,
+    rec: &mut Recording,
+    cmd: CommandListId,
+    barriers: Vec<Barrier>,
+    tex_transitions: Vec<(Arc<XboxTextureGuestBacking>, Option<u32>, ResourceState)>,
+) {
+    if barriers.is_empty() {
+        return;
+    }
+    let r = host.barriers(cmd, &barriers);
+    let ok = r.is_ok();
+    rec.record_op(r, ReplayOp::Barriers(barriers));
+    if ok {
+        rec.pending_xbox_texture_transitions.extend(tex_transitions);
+    }
 }
 
 struct StagedSubresourceCopy {
@@ -5036,6 +5070,11 @@ unsafe extern "win64" fn cmd_resource_barrier(
     };
     // Grow only as barriers translate; never pre-size from an unvalidated guest count.
     let mut translated = Vec::new();
+    let mut pending_tex_transitions: Vec<(
+        Arc<XboxTextureGuestBacking>,
+        Option<u32>,
+        ResourceState,
+    )> = Vec::new();
     let has_dual = slice.iter().any(|b| match b.ty {
         D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
             // SAFETY: `b.ty == TRANSITION`.
@@ -5109,6 +5148,16 @@ unsafe extern "win64" fn cmd_resource_barrier(
                                     layer_count: 1,
                                 }
                             };
+                            if let Some(backing) = res.state.inner.xbox_texture_backing.as_ref() {
+                                let sub_opt = (t.subresource
+                                    != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+                                    .then_some(t.subresource);
+                                pending_tex_transitions.push((
+                                    Arc::clone(backing),
+                                    sub_opt,
+                                    after,
+                                ));
+                            }
                             translated.push(Barrier::texture(tex_id, range, before, after));
                         }
                     }
@@ -5173,8 +5222,13 @@ unsafe extern "win64" fn cmd_resource_barrier(
         rec.end_pass_if_active(&*obj.state.host);
         if let Some(seg) = rec.active_segment() {
             let cmd = seg.id;
-            let r = obj.state.host.barriers(cmd, &translated);
-            rec.record_op(r, ReplayOp::Barriers(translated));
+            emit_barriers_with_tex_transitions(
+                &*obj.state.host,
+                &mut rec,
+                cmd,
+                translated,
+                pending_tex_transitions,
+            );
         }
         return;
     }
@@ -5203,7 +5257,14 @@ unsafe extern "win64" fn cmd_resource_barrier(
                 let after = d3d12_state_to_gantry(t.state_after);
                 if let Some(dual) = res.state.inner.dual_depth_uav.as_ref() {
                     let pending = std::mem::take(&mut translated);
-                    emit_barriers_op(&*obj.state.host, &mut rec, cmd, pending);
+                    let pending_tx = std::mem::take(&mut pending_tex_transitions);
+                    emit_barriers_with_tex_transitions(
+                        &*obj.state.host,
+                        &mut rec,
+                        cmd,
+                        pending,
+                        pending_tx,
+                    );
                     apply_dual_transition(
                         &*obj.state.host,
                         &mut rec,
@@ -5260,6 +5321,16 @@ unsafe extern "win64" fn cmd_resource_barrier(
                                 layer_count: 1,
                             }
                         };
+                        if let Some(backing) = res.state.inner.xbox_texture_backing.as_ref() {
+                            let sub_opt = (t.subresource
+                                != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+                                .then_some(t.subresource);
+                            pending_tex_transitions.push((
+                                Arc::clone(backing),
+                                sub_opt,
+                                after,
+                            ));
+                        }
                         translated.push(Barrier::texture(tex_id, range, before, after));
                     }
                 }
@@ -5270,7 +5341,14 @@ unsafe extern "win64" fn cmd_resource_barrier(
                 if let Some(res) = unsafe { ID3D12Resource::from_raw(u.resource) } {
                     if let Some(dual) = res.state.inner.dual_depth_uav.as_ref() {
                         let pending = std::mem::take(&mut translated);
-                        emit_barriers_op(&*obj.state.host, &mut rec, cmd, pending);
+                        let pending_tx = std::mem::take(&mut pending_tex_transitions);
+                        emit_barriers_with_tex_transitions(
+                            &*obj.state.host,
+                            &mut rec,
+                            cmd,
+                            pending,
+                            pending_tx,
+                        );
                         let companions = dual.storage_companions();
                         let mut any_companion = false;
                         for (aspect, storage_id, storage_fmt) in companions.into_iter().flatten() {
@@ -5368,7 +5446,13 @@ unsafe extern "win64" fn cmd_resource_barrier(
         }
     }
 
-    emit_barriers_op(&*obj.state.host, &mut rec, cmd, translated);
+    emit_barriers_with_tex_transitions(
+        &*obj.state.host,
+        &mut rec,
+        cmd,
+        translated,
+        pending_tex_transitions,
+    );
 }
 }
 
@@ -10238,6 +10322,7 @@ mod tests {
             segments: Vec::new(),
             scratch_buffers: Vec::new(),
             pending_b4g4r4a4_readbacks: Vec::new(),
+            pending_xbox_texture_transitions: Vec::new(),
             closed: false,
             submitted_since_reset: false,
             in_pass: false,

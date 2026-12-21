@@ -1427,6 +1427,12 @@ unsafe extern "win64" fn queue_execute_command_lists(
         destroy_pending_replays(pending_replays);
         match submit_res {
             Ok(()) => {
+                // Advance Xbox placed texture tracked states only after the submission is
+                // accepted by the host, in batch order, so unsubmitted/reset/failed command lists
+                // never corrupt the state observed by `Unmap` or `flush_all_mapped`.
+                for cl in &validated_lists {
+                    cl.state.apply_xbox_texture_state_transitions();
+                }
                 // Never call `wait_idle()` inside `ExecuteCommandLists` (could deadlock against
                 // a pre-enqueued cross-queue `Wait`). Ready `B4G4R4A4` readbacks are repacked
                 // lazily on fence completion or destination buffer `Map()`.

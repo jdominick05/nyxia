@@ -977,6 +977,15 @@ pub const D3D12_TEXTURE_LAYOUT_ROW_MAJOR: D3D12_TEXTURE_LAYOUT = 1;
 pub const D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE: D3D12_TEXTURE_LAYOUT = 2;
 /// 64 KiB standard swizzle.
 pub const D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE: D3D12_TEXTURE_LAYOUT = 3;
+/// Console-specific linear texture layout (256-byte row-pitch aligned per mip).
+pub const D3D12_TEXTURE_LAYOUT_XBOX_LINEAR: D3D12_TEXTURE_LAYOUT = 0x100;
+
+/// Return `true` when `layout` stores texels in linear row-major order requiring 256-byte
+/// row-pitch alignment per mip level (`ROW_MAJOR` or [`D3D12_TEXTURE_LAYOUT_XBOX_LINEAR`]).
+#[must_use]
+pub const fn is_linear_texture_layout(layout: D3D12_TEXTURE_LAYOUT) -> bool {
+    layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR || layout == D3D12_TEXTURE_LAYOUT_XBOX_LINEAR
+}
 
 /// `D3D12_RESOURCE_FLAGS`.
 pub type D3D12_RESOURCE_FLAGS = u32;
