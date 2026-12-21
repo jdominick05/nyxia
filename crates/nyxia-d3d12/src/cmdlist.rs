@@ -245,9 +245,17 @@ pub struct UmaAutoImporter {
     memory_pinner: Option<Arc<dyn crate::exports::GuestMemoryPinner>>,
     is_xbox: bool,
     max_window: u64,
+    active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
     /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss, paired
-    /// with their lifetime pins. Also serializes concurrent auto-imports.
-    imported_regions: Mutex<Vec<(BufferId, Box<dyn crate::exports::GuestMemoryPin>)>>,
+    /// with their lifetime pins and non-overlap range reservations. Also serializes concurrent
+    /// auto-imports.
+    imported_regions: Mutex<
+        Vec<(
+            BufferId,
+            Box<dyn crate::exports::GuestMemoryPin>,
+            crate::resource::HostImportRangeGuard,
+        )>,
+    >,
 }
 
 impl UmaAutoImporter {
@@ -266,8 +274,19 @@ impl UmaAutoImporter {
             memory_pinner,
             is_xbox,
             max_window: MAX_UMA_AUTO_IMPORT_WINDOW,
+            active_host_imports: Arc::new(crate::resource::ActiveHostImportRegistry::default()),
             imported_regions: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Share a device-level [`crate::resource::ActiveHostImportRegistry`] so auto-imported
+    /// windows never overlap committed or placed host buffer imports.
+    pub(crate) fn with_active_host_imports(
+        mut self,
+        active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
+    ) -> Self {
+        self.active_host_imports = active_host_imports;
+        self
     }
 
     #[cfg(test)]
@@ -376,6 +395,12 @@ impl UmaAutoImporter {
         if let Some(res) = resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span) {
             return Ok(res);
         }
+        let Some(range_guard) = self
+            .active_host_imports
+            .try_reserve(win_start_usize, win_size_usize)
+        else {
+            return fallback_existing("import_overlap");
+        };
         let Some(pin) = pinner.pin_readable(win_start_usize, win_size_usize) else {
             return fallback_existing("pin_failed");
         };
@@ -393,20 +418,22 @@ impl UmaAutoImporter {
             },
         )
         .in_memory(MemoryClass::Upload);
-        // SAFETY: `is_committed_readable_guest_range` verified coverage and `pin` guarantees that
-        // `[win_start .. win_start + win_size)` stays committed and CPU-readable against release,
+        // SAFETY: `is_committed_readable_guest_range` verified coverage, `range_guard` reserves
+        // `[win_start .. win_start + win_size)` against overlapping live host imports across the
+        // device, `pin` guarantees that the range stays committed and CPU-readable against release,
         // decommit, and unreadable protection changes until after `wait_idle()` and
-        // `destroy_buffer()` in `UmaAutoImporter::drop` (or is leaked via `mem::forget` if
+        // `destroy_buffer()` in `UmaAutoImporter::drop` (both are leaked via `mem::forget` if
         // `wait_idle()` fails), and both base and size are multiples of
         // `host_memory_import_alignment()`.
         let buf_id = match unsafe { self.host.import_host_buffer(&desc, win_start_usize) } {
             Ok(id) => id,
             Err(_) => {
                 drop(pin);
+                drop(range_guard);
                 return fallback_existing("import_failed");
             }
         };
-        imported.push((buf_id, pin));
+        imported.push((buf_id, pin, range_guard));
         self.buffer_addrs.insert(win_start, win_size, buf_id);
         drop(imported);
         if require_full_span {
@@ -465,13 +492,15 @@ impl Drop for UmaAutoImporter {
             .unwrap_or_else(|p| p.into_inner());
         if !imported.is_empty() {
             if self.host.wait_idle().is_ok() {
-                for (id, pin) in imported.drain(..) {
+                for (id, pin, range_guard) in imported.drain(..) {
                     self.host.destroy_buffer(id);
                     drop(pin);
+                    drop(range_guard);
                 }
             } else {
-                for (_id, pin) in imported.drain(..) {
+                for (_id, pin, range_guard) in imported.drain(..) {
                     std::mem::forget(pin);
+                    std::mem::forget(range_guard);
                 }
             }
         }
@@ -12399,8 +12428,8 @@ mod tests {
             }
         }
 
-        let backing = vec![0u8; REGION_SIZE + PAGE];
-        let base_va = (backing.as_ptr() as usize + PAGE - 1) & !(PAGE - 1);
+        let backing = vec![0u8; REGION_SIZE + CAP as usize];
+        let base_va = (backing.as_ptr() as usize + CAP as usize - 1) & !(CAP as usize - 1);
         let base_va_u64 = base_va as u64;
         let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
             let va = addr as u64;
@@ -12425,7 +12454,7 @@ mod tests {
             UmaAutoImporter::new(
                 Arc::clone(&host_dyn),
                 Arc::clone(&buffer_addrs),
-                Some(query),
+                Some(query.clone()),
                 Some(pinner.clone()),
                 true,
             )
@@ -12487,8 +12516,10 @@ mod tests {
         assert_eq!(first_desc.size, CAP);
         let first_end = base_va_u64 + first_desc.size;
 
-        // 2. Second bind straddles the end of the first capped window (last 32 bytes + 96 bytes
-        // into the next page of the committed region) for IB, VB, and root CBV.
+        // 2a. While the capped 64 KiB window is live, a straddling bind at `first_end - 32` would
+        //     require an overlapping import [base, base + 68 KiB); `ActiveHostImportRegistry`
+        //     rejects the overlapping reservation and `ensure_imported` fails closed instead of
+        //     issuing a second overlapping `import_host_buffer`.
         let straddle_va = first_end - 32;
         let ib2 = D3D12_INDEX_BUFFER_VIEW {
             buffer_location: straddle_va,
@@ -12500,14 +12531,66 @@ mod tests {
             size_in_bytes: 128,
             stride_in_bytes: 16,
         };
+        assert!(
+            uma.active_host_imports
+                .try_reserve(base_va, CAP as usize)
+                .is_none(),
+            "live capped window must remain reserved in ActiveHostImportRegistry"
+        );
+        assert_eq!(
+            uma.resolve_or_auto_import_buffer(straddle_va, 128),
+            Err("span_exceeds_buffer")
+        );
         unsafe {
+            (xvt.ia_set_index_buffer)(cl_ptr, &ib2);
+        }
+        assert_eq!(
+            pinner.0.load(Ordering::Relaxed),
+            1,
+            "overlapping straddle bind must not issue a second import_host_buffer"
+        );
+        assert_eq!(
+            cl.state.recording.lock().unwrap().index_buffer,
+            Some(first_ib)
+        );
+
+        // 2b. After releasing the first importer (freeing its reservation), a fresh importer
+        //     binding at `straddle_va` imports the extended covering window and enforces bounds.
+        drop(cl);
+        drop(uma);
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let uma = Arc::new(
+            UmaAutoImporter::new(
+                Arc::clone(&host_dyn),
+                Arc::clone(&buffer_addrs),
+                Some(query.clone()),
+                Some(pinner.clone()),
+                true,
+            )
+            .with_max_window_for_test(CAP),
+        );
+        let cl = new_xbox_command_list_with_uma(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            Arc::clone(&buffer_addrs),
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(Arc::clone(&uma)),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("xbox cmdlist 2");
+        let cl_ptr = cl.as_void_ptr();
+        let xvt = unsafe { &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+        unsafe {
+            (xvt.set_graphics_root_signature)(cl_ptr, rs.as_void_ptr());
             (xvt.ia_set_index_buffer)(cl_ptr, &ib2);
             (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &vb2);
             (xvt.set_graphics_root_constant_buffer_view)(cl_ptr, 0, straddle_va);
         }
-        assert!(
-            pinner.0.load(Ordering::Relaxed) >= 2,
-            "straddling bind must import a covering window"
+        assert_eq!(
+            pinner.0.load(Ordering::Relaxed),
+            2,
+            "fresh straddling bind must import a covering extended window"
         );
         let (ib2_bound, vb2_bound, root_bound) = {
             let rec = cl.state.recording.lock().unwrap();
@@ -12518,12 +12601,13 @@ mod tests {
             (ib, vb, root)
         };
         let ib2_desc = host_dyn.buffer_desc(ib2_bound.buffer).expect("ib2 desc");
+        assert!(ib2_desc.size > CAP, "extended window must exceed cap");
         assert!(ib2_bound.offset + ib2_bound.size <= ib2_desc.size);
         let vb2_desc = host_dyn.buffer_desc(vb2_bound.buffer).expect("vb2 desc");
         assert!(vb2_bound.offset + vb2_bound.size <= vb2_desc.size);
         assert!(root_bound.1 >= 256, "root descriptor must expand past cap");
 
-        // 3. Binding back at the start of the first window still succeeds cleanly.
+        // 3. Binding back at the start of the extended window still succeeds without re-importing.
         let pins_before_back = pinner.0.load(Ordering::Relaxed);
         unsafe {
             (xvt.ia_set_index_buffer)(cl_ptr, &ib1);

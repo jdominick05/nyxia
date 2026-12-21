@@ -968,6 +968,9 @@ pub struct DeviceState {
     /// Shared Xbox UMA guest-VA auto-importer retaining pins until after `wait_idle()` and
     /// `destroy_buffer()` across both this device and any live Xbox command lists.
     pub(crate) uma_importer: Arc<UmaAutoImporter>,
+    /// Device-wide active imported host-buffer range tracker enforcing non-overlap across
+    /// committed, placed, and auto-imported host buffers.
+    pub(crate) active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -1213,13 +1216,17 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         DeviceOrigin::Xbox => &XBOX_DEVICE_VTBL,
     };
     let buffer_addrs = Arc::new(BufferAddressRegistry::default());
-    let uma_importer = Arc::new(UmaAutoImporter::new(
-        Arc::clone(&host),
-        Arc::clone(&buffer_addrs),
-        virtual_allocation_query.clone(),
-        memory_pinner.clone(),
-        device_origin == DeviceOrigin::Xbox,
-    ));
+    let active_host_imports = Arc::new(crate::resource::ActiveHostImportRegistry::default());
+    let uma_importer = Arc::new(
+        UmaAutoImporter::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            virtual_allocation_query.clone(),
+            memory_pinner.clone(),
+            device_origin == DeviceOrigin::Xbox,
+        )
+        .with_active_host_imports(Arc::clone(&active_host_imports)),
+    );
     let dev = ComObject::new(
         vtbl,
         DeviceState {
@@ -1243,6 +1250,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             frame_pipeline_token: AtomicU64::new(0),
             xbox_virtual_mappings: Mutex::new(Vec::new()),
             uma_importer,
+            active_host_imports,
             com_this: AtomicUsize::new(0),
         },
     );
@@ -5553,6 +5561,7 @@ fn committed_buffer_import_eligible(
 fn create_committed_buffer_with_guest(
     host: &Arc<dyn HostGpu>,
     allocator: Option<&Arc<dyn GuestResourceAllocator>>,
+    active_host_imports: &crate::resource::ActiveHostImportRegistry,
     buf_desc: &BufferDesc,
     footprint: u64,
     attributes: u64,
@@ -5571,38 +5580,50 @@ fn create_committed_buffer_with_guest(
             .map_err(CommittedBackingError::Host),
         GuestAllocationOutcome::Failed => Err(CommittedBackingError::OutOfMemory),
         GuestAllocationOutcome::Allocated(address) if address != 0 => {
-            let (host_result, imported) =
-                if committed_buffer_import_eligible(host, buf_desc, address, footprint) {
+            let (host_result, import_range) =
+                if committed_buffer_import_eligible(host, buf_desc, address, footprint)
+                    && let Some(range_guard) = active_host_imports.try_reserve(address, size)
+                {
                     let import_desc = BufferDesc {
                         size: footprint,
                         ..*buf_desc
                     };
                     // SAFETY: `address` was returned by the guest resource allocator for this
                     // footprint-sized committed guest allocation and stays valid through the
-                    // paired free after `destroy_buffer` and device quiescence; the title
-                    // allocator hands out disjoint live ranges, `address` and `footprint` are
-                    // multiples of the host import alignment, host/device access is externally
-                    // synchronized through the resource's Map/submit lifecycle, and only
-                    // CPU-visible Upload/Readback heaps reach this import path (DEFAULT stays
-                    // on device-local host allocations).
+                    // paired free after `destroy_buffer` and device quiescence; `range_guard`
+                    // reserves `[address .. address + size)` against overlapping live host
+                    // imports across the device (leaked via `mem::forget` if `wait_idle()` fails),
+                    // `address` and `footprint` are multiples of the host import alignment,
+                    // host/device access is externally synchronized through the resource's
+                    // Map/submit lifecycle, and only CPU-visible Upload/Readback heaps reach this
+                    // import path (DEFAULT stays on device-local host allocations).
                     match unsafe { host.import_host_buffer(&import_desc, address) } {
-                        Ok(id) => (Ok(id), true),
-                        Err(_) => (host.create_buffer(buf_desc), false),
+                        Ok(id) => (Ok(id), Some(range_guard)),
+                        Err(_) => {
+                            drop(range_guard);
+                            (host.create_buffer(buf_desc), None)
+                        }
                     }
                 } else {
-                    (host.create_buffer(buf_desc), false)
+                    (host.create_buffer(buf_desc), None)
                 };
             match host_result {
-                Ok(buf_id) => Ok((
-                    buf_id,
-                    Some(GuestAllocation::new(
-                        Arc::clone(allocator),
-                        address,
-                        attributes,
-                        imported,
-                    )),
-                )),
+                Ok(buf_id) => {
+                    let allocation = match import_range {
+                        Some(range_guard) => GuestAllocation::new_imported(
+                            Arc::clone(allocator),
+                            address,
+                            attributes,
+                            range_guard,
+                        ),
+                        None => {
+                            GuestAllocation::new(Arc::clone(allocator), address, attributes, false)
+                        }
+                    };
+                    Ok((buf_id, Some(allocation)))
+                }
                 Err(error) => {
+                    drop(import_range);
                     allocator.free(address, attributes);
                     Err(CommittedBackingError::Host(error))
                 }
@@ -6184,6 +6205,7 @@ unsafe extern "win64" fn dev_create_committed_resource(
             match create_committed_buffer_with_guest(
                 &dev.state.host,
                 allocator,
+                &dev.state.active_host_imports,
                 &buf_desc,
                 footprint,
                 attributes,
@@ -6878,6 +6900,7 @@ unsafe fn create_committed_resource_public_inner(
         GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
             &dev.state.host,
             allocator,
+            &dev.state.active_host_imports,
             &buf_desc,
             footprint,
             attributes,
@@ -9631,31 +9654,45 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     dev.state.host.host_memory_import_alignment(),
                 )
                 .filter(|&size| is_committed_readable_guest_range(&query, resource_location, size));
-                let imported_pair = if let Some(import_size) = import_size {
-                    if let Some(pin) = dev.state.memory_pinner.as_ref().and_then(|p| {
-                        p.pin_readable(resource_location as usize, import_size as usize)
-                    }) {
-                        let import_buf_desc = BufferDesc {
-                            size: import_size,
-                            ..upload_buf_desc
-                        };
-                        // SAFETY: `is_committed_readable_guest_range` verified coverage for the
-                        // full rounded `[resource_location .. resource_location + import_size)`
-                        // range, and `pin` prevents release, decommit, or readability revocation
-                        // until after `wait_idle()` and `destroy_buffer()` in
-                        // `ResourceInner::drop` (or is leaked via `mem::forget` if `wait_idle()`
-                        // fails); base and `import_size` are multiples of
-                        // `host_memory_import_alignment()`.
-                        match unsafe {
-                            dev.state
-                                .host
-                                .import_host_buffer(&import_buf_desc, resource_location as usize)
-                        } {
-                            Ok(buf_id) => Some((buf_id, pin)),
-                            Err(_) => {
-                                drop(pin);
-                                None
+                let imported_tuple = if let Some(import_size) = import_size {
+                    if let Some(range_guard) = dev
+                        .state
+                        .active_host_imports
+                        .try_reserve(resource_location as usize, import_size as usize)
+                    {
+                        // Tail pages past `rd.width` up to the rounded `import_size` stay pinned
+                        // for the lifetime of the imported buffer.
+                        if let Some(pin) = dev.state.memory_pinner.as_ref().and_then(|p| {
+                            p.pin_readable(resource_location as usize, import_size as usize)
+                        }) {
+                            let import_buf_desc = BufferDesc {
+                                size: import_size,
+                                ..upload_buf_desc
+                            };
+                            // SAFETY: `is_committed_readable_guest_range` verified coverage for the
+                            // full rounded `[resource_location .. resource_location + import_size)`
+                            // range, `range_guard` reserves that range against overlapping live
+                            // host imports across the device, and `pin` prevents release, decommit,
+                            // or readability revocation until after `wait_idle()` and
+                            // `destroy_buffer()` in `ResourceInner::drop` (both are leaked via
+                            // `mem::forget` if `wait_idle()` fails); base and `import_size` are
+                            // multiples of `host_memory_import_alignment()`.
+                            match unsafe {
+                                dev.state.host.import_host_buffer(
+                                    &import_buf_desc,
+                                    resource_location as usize,
+                                )
+                            } {
+                                Ok(buf_id) => Some((buf_id, pin, range_guard)),
+                                Err(_) => {
+                                    drop(pin);
+                                    drop(range_guard);
+                                    None
+                                }
                             }
+                        } else {
+                            drop(range_guard);
+                            None
                         }
                     } else {
                         None
@@ -9663,7 +9700,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                 } else {
                     None
                 };
-                if let Some((buf_id, pin)) = imported_pair {
+                if let Some((buf_id, pin, range_guard)) = imported_tuple {
                     dev.state
                         .buffer_addrs
                         .insert(resource_location, rd.width, buf_id);
@@ -9679,6 +9716,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         &dev.state.upload_tracker,
                         resource_location as usize,
                         pin,
+                        range_guard,
                     )
                 } else {
                     let buf_id = match dev.state.host.create_buffer(&upload_buf_desc) {
@@ -10162,6 +10200,7 @@ unsafe fn xbox_create_committed_resource3_inner(
         GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
             &dev.state.host,
             allocator,
+            &dev.state.active_host_imports,
             &buf_desc,
             footprint,
             attributes,
@@ -13402,13 +13441,18 @@ mod tests {
                           query: Option<crate::exports::VirtualAllocationQueryCallback>,
                           pinner: Option<Arc<dyn GuestMemoryPinner>>| {
             let buffer_addrs = Arc::new(BufferAddressRegistry::default());
-            let uma_importer = Arc::new(UmaAutoImporter::new(
-                Arc::clone(&host),
-                Arc::clone(&buffer_addrs),
-                query.clone(),
-                pinner.clone(),
-                true,
-            ));
+            let active_host_imports =
+                Arc::new(crate::resource::ActiveHostImportRegistry::default());
+            let uma_importer = Arc::new(
+                UmaAutoImporter::new(
+                    Arc::clone(&host),
+                    Arc::clone(&buffer_addrs),
+                    query.clone(),
+                    pinner.clone(),
+                    true,
+                )
+                .with_active_host_imports(Arc::clone(&active_host_imports)),
+            );
             DeviceState {
                 host,
                 shader_cache: Arc::new(ShaderCache::new()),
@@ -13430,6 +13474,7 @@ mod tests {
                 frame_pipeline_token: AtomicU64::new(0),
                 xbox_virtual_mappings: Mutex::new(Vec::new()),
                 uma_importer,
+                active_host_imports,
                 com_this: AtomicUsize::new(0),
             }
         };
@@ -22873,7 +22918,157 @@ mod tests {
         assert_eq!(*create_calls.lock().unwrap(), vec![SMALL_WIDTH as u64]);
         release_com(unaligned_ptr);
 
+        // 6. Placed 16 B buffer reserves [base, base + 4096) on a fresh device (no stale
+        //    BufferAddressRegistry entry) so a subsequent UmaAutoImporter bind at base + 16
+        //    refuses to issue a second overlapping host import; dropping the placed resource
+        //    releases the reservation so a later import succeeds.
         drop(dev);
+        let query_overlap_len = Arc::clone(&committed_len);
+        let query_overlap: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            let len = query_overlap_len.load(Ordering::Acquire);
+            (addr >= base_addr && addr < base_addr + len).then_some(GuestVirtualAllocation {
+                allocation_base: base_addr,
+                allocation_size: len,
+                region_base: base_addr,
+                region_size: len,
+                committed: true,
+                protection: PAGE_READWRITE,
+            })
+        });
+        let pinner_overlap: Arc<dyn GuestMemoryPinner> = Arc::new(RecordingPinner {
+            allow: Arc::clone(&allow_pin),
+            pin_calls: Arc::clone(&pin_calls),
+            events: Arc::clone(&events),
+        });
+        let dev_overlap = create_device_with_callbacks_and_origin(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            None,
+            Some(query_overlap),
+            None,
+            Some(pinner_overlap),
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let dev_overlap_ptr = dev_overlap.as_void_ptr();
+        let create_placed_on = |dev_p: *mut c_void, addr: u64, width: u64| -> *mut c_void {
+            let desc = make_buf_desc(width);
+            let mut out: *mut c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                dev_xbox_create_placed_resource_x(
+                    dev_p,
+                    addr as usize,
+                    &desc as *const D3D12_RESOURCE_DESC as usize,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                    0,
+                    &IID_ID3D12RESOURCE as *const GUID as usize,
+                    &mut out as *mut *mut c_void as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(hr, S_OK);
+            assert!(!out.is_null());
+            out
+        };
+        import_calls.lock().unwrap().clear();
+        pin_calls.lock().unwrap().clear();
+        create_calls.lock().unwrap().clear();
+        let overlap_guard_res =
+            create_placed_on(dev_overlap_ptr, base_addr as u64, SMALL_WIDTH as u64);
+        assert_eq!(
+            *import_calls.lock().unwrap(),
+            vec![(ALIGN as u64, base_addr)]
+        );
+        assert_eq!(
+            dev_overlap
+                .state
+                .uma_importer
+                .resolve_or_auto_import_buffer(base_addr as u64 + 16, 128),
+            Err("import_overlap")
+        );
+        assert_eq!(
+            import_calls.lock().unwrap().len(),
+            1,
+            "overlapping UmaAutoImporter bind must not issue a second import_host_buffer"
+        );
+        release_com(overlap_guard_res);
+
+        // Reservation was released on drop, so a fresh placed import on [base, base + 4096)
+        // succeeds again.
+        import_calls.lock().unwrap().clear();
+        let reimport_ptr = create_placed_on(dev_overlap_ptr, base_addr as u64, SMALL_WIDTH as u64);
+        assert_eq!(
+            *import_calls.lock().unwrap(),
+            vec![(ALIGN as u64, base_addr)]
+        );
+        release_com(reimport_ptr);
+
+        drop(dev_overlap);
+
+        // 7. Placed import whose rounded range overlaps an already-live UmaAutoImporter window
+        //    cleanly falls back to GuestVaSync without calling import_host_buffer again.
+        let query2_len = Arc::clone(&committed_len);
+        let query2: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            let len = query2_len.load(Ordering::Acquire);
+            (addr >= base_addr && addr < base_addr + len).then_some(GuestVirtualAllocation {
+                allocation_base: base_addr,
+                allocation_size: len,
+                region_base: base_addr,
+                region_size: len,
+                committed: true,
+                protection: PAGE_READWRITE,
+            })
+        });
+        let pinner2: Arc<dyn GuestMemoryPinner> = Arc::new(RecordingPinner {
+            allow: Arc::clone(&allow_pin),
+            pin_calls: Arc::clone(&pin_calls),
+            events: Arc::clone(&events),
+        });
+        let dev2 = create_device_with_callbacks_and_origin(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            None,
+            Some(query2),
+            None,
+            Some(pinner2),
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let dev2_ptr = dev2.as_void_ptr();
+        import_calls.lock().unwrap().clear();
+        pin_calls.lock().unwrap().clear();
+        create_calls.lock().unwrap().clear();
+        assert!(
+            dev2.state
+                .uma_importer
+                .resolve_or_auto_import_buffer(base_addr as u64 + 128, 64)
+                .is_ok()
+        );
+        let uma_import_count = import_calls.lock().unwrap().len();
+        assert_eq!(uma_import_count, 1);
+        let desc = make_buf_desc(SMALL_WIDTH as u64);
+        let mut fallback_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            dev_xbox_create_placed_resource_x(
+                dev2_ptr,
+                base_addr,
+                &desc as *const D3D12_RESOURCE_DESC as usize,
+                D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                0,
+                &IID_ID3D12RESOURCE as *const GUID as usize,
+                &mut fallback_ptr as *mut *mut c_void as usize,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert_eq!(import_calls.lock().unwrap().len(), uma_import_count);
+        assert_eq!(*create_calls.lock().unwrap(), vec![SMALL_WIDTH as u64]);
+        release_com(fallback_ptr);
+        drop(dev2);
         // SAFETY: all COM objects and host imports referencing `backing` have been dropped.
         unsafe { dealloc(backing, layout) };
     }

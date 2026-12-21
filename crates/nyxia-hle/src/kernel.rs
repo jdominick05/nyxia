@@ -7866,6 +7866,7 @@ mod stack_floor_tests {
                         assert!(committed);
                         assert!(k.allocation_count() >= 1);
                         seen += 1;
+                        std::thread::yield_now();
                     }
                     seen
                 }));
