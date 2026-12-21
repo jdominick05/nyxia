@@ -48,14 +48,14 @@ use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
 use gfx10_spv::spirv::{
     BvhMode, EmitOptions, HeapBinding, HeapKind, HelperLanePolicy, ParamWidths, RootBlock,
-    RootShape, SgprBinding, SpirvModule, VertexOptions, emit_compute_root_with,
-    emit_fragment_root_with_options, emit_vertex_root_with,
+    RootField, RootShape, SgprBinding, SpirvModule, StaticSamplerSite, VertexOptions,
+    emit_compute_root_with, emit_fragment_root_with_options, emit_vertex_root_with_options,
 };
 
 use crate::dxbc::{DxbcContainer, DxbcSignatureElement};
 use crate::dxil::parse_dxil_program_header_raw;
 use crate::root_sig::{NyrsRootSignature, RootParamMeta};
-use crate::shader::{CompiledSpirv, ShaderBridgeError};
+use crate::shader::{CompiledSpirv, InlineStaticSampler, ShaderBridgeError, ShaderCompileOptions};
 
 /// 4-byte sentinel indicating stripped DXIL bitcode (`b"NOBC"`).
 pub const NOBC_MAGIC: [u8; 4] = *b"NOBC";
@@ -1995,6 +1995,17 @@ fn probe_compute_w64_emit(
         exports: Vec::new(),
         initialized_sgprs: None,
     };
+    let base_offset = ctx
+        .root_sig
+        .and_then(|rs| u32::try_from(rs.static_samplers.len()).ok())
+        .unwrap_or(0);
+    let (inline_static_samplers, static_sampler_sites) =
+        resolve_inline_static_samplers(w64_program, base_offset).map_err(|e| e.to_string())?;
+    let root_block = if !inline_static_samplers.is_empty() {
+        root_block_with_sampler_table(&root_block).map_err(|e| e.to_string())?
+    } else {
+        root_block
+    };
     let lds_bytes =
         compute_lds_bytes(w64_program, meta.rsrc2_lds_bytes).map_err(|e| e.to_string())?;
     emit_compute_with_fallback(
@@ -2004,6 +2015,7 @@ fn probe_compute_w64_emit(
         &bindings,
         meta.local_size,
         lds_bytes,
+        &static_sampler_sites,
     )
     .map(|_| ())
     .map_err(|e| e.to_string())
@@ -2140,8 +2152,10 @@ fn emit_compute_with_fallback(
     bindings: &[(u8, SgprBinding)],
     local_size: [u32; 3],
     lds_bytes: u32,
+    static_sampler_sites: &[StaticSamplerSite],
 ) -> Result<(SpirvModule, FssmEmitMode, Option<String>), gfx10_spv::ShaderError> {
-    let mut opts = EmitOptions::default();
+    let mut opts =
+        EmitOptions::default().with_static_sampler_sites(static_sampler_sites.iter().copied());
     let mut first_strict_err: Option<String> = None;
     loop {
         match emit_compute_root_with(
@@ -3509,12 +3523,31 @@ pub fn compile_nobc_fssm_to_spirv(
 
 /// Unpack a stripped `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 shader and
 /// compile its GFX10.3 machine code to Vulkan 1.3 SPIR-V plus required subgroup
-/// size metadata via `gfx10-spv`.
+/// size and inline static sampler metadata via `gfx10-spv`.
 pub fn compile_nobc_fssm_to_spirv_with_meta(
     container: &DxbcContainer<'_>,
     dxil_bytes: &[u8],
     expected_stage: ShaderStage,
     root_sig: Option<&NyrsRootSignature>,
+) -> Result<CompiledSpirv, ShaderBridgeError> {
+    compile_nobc_fssm_to_spirv_with_options_meta(
+        container,
+        dxil_bytes,
+        expected_stage,
+        root_sig,
+        ShaderCompileOptions::default(),
+    )
+}
+
+/// Unpack a stripped `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 shader and
+/// compile its GFX10.3 machine code to Vulkan 1.3 SPIR-V with explicit
+/// [`ShaderCompileOptions`] for paired VS/PS root-layout coordination.
+pub fn compile_nobc_fssm_to_spirv_with_options_meta(
+    container: &DxbcContainer<'_>,
+    dxil_bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&NyrsRootSignature>,
+    options: ShaderCompileOptions,
 ) -> Result<CompiledSpirv, ShaderBridgeError> {
     let unpacked =
         unpack_nobc_fssm_with_diag_ctx(dxil_bytes, MAX_FSSM_UNCOMPRESSED_BYTES, root_sig)?;
@@ -3686,6 +3719,26 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
         initialized_sgprs: None,
     };
 
+    // Resolve compile-time inline GFX10 `SQ_IMG_SAMP` descriptors against the
+    // final (post-patch) IR so `(block, inst)` site indices match emission.
+    let inline_base_offset = match options.inline_sampler_base_offset {
+        Some(base) => base,
+        None => root_sig
+            .map(|rs| u32::try_from(rs.static_samplers.len()))
+            .transpose()
+            .map_err(|_| {
+                ShaderBridgeError::Unsupported("NOBC FSSM static sampler table count exceeds u32")
+            })?
+            .unwrap_or(0),
+    };
+    let (inline_static_samplers, static_sampler_sites) =
+        resolve_inline_static_samplers(&program, inline_base_offset)?;
+    let root_block = if options.force_sampler_table || !inline_static_samplers.is_empty() {
+        root_block_with_sampler_table(&root_block)?
+    } else {
+        root_block
+    };
+
     let widths = ParamWidths::default();
 
     let module = match expected_stage {
@@ -3694,13 +3747,16 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
             // Vulkan viewport height (`NDC y = -1` top) and maps D3D12
             // `FrontFace::Clockwise` directly. Negate `pos0.y` to preserve
             // clockwise front-face winding and `SV_Position` / scissor alignment.
-            let module = emit_vertex_root_with(
+            let vs_opts = EmitOptions::default()
+                .with_static_sampler_sites(static_sampler_sites.iter().copied());
+            let module = emit_vertex_root_with_options(
                 &program,
                 &io,
                 &root_block,
                 &bindings,
                 VertexOptions { flip_y: true },
                 &widths,
+                vs_opts,
             )
             .map_err(|e| spv_err("emit_vertex", e))?;
             record_fssm_emit_success(expected_stage, FssmEmitMode::Strict, None);
@@ -3720,14 +3776,16 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
                 })
             });
             let frag_widths = ParamWidths::default().with_raw_barycentrics(true);
+            let base_opts = EmitOptions::default()
+                .with_static_sampler_sites(static_sampler_sites.iter().copied());
             let opts = if has_movrel {
                 // `gfx10-spv` refuses `v_movrel*` in Fragment under `Strict`
                 // because preserved window registers aren't tracked as
                 // explicit operand reads; `Approximate` lowers them cleanly
                 // through a function-scope register array.
-                EmitOptions::default().with_helper_lane_policy(HelperLanePolicy::Approximate)
+                base_opts.with_helper_lane_policy(HelperLanePolicy::Approximate)
             } else {
-                EmitOptions::default()
+                base_opts
             };
             match emit_fragment_root_with_options(
                 &program,
@@ -3752,7 +3810,8 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
                 Err(err) if !has_movrel && is_helper_lane_approx_refusal(&err) => {
                     let strict_err_str = err.to_string();
                     let approx_opts = EmitOptions::default()
-                        .with_helper_lane_policy(HelperLanePolicy::Approximate);
+                        .with_helper_lane_policy(HelperLanePolicy::Approximate)
+                        .with_static_sampler_sites(static_sampler_sites.iter().copied());
                     let module = emit_fragment_root_with_options(
                         &program,
                         &io,
@@ -3782,6 +3841,7 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
                 &bindings,
                 meta.local_size,
                 lds_bytes,
+                &static_sampler_sites,
             )
             .map_err(|e| {
                 let probe_ctx = FssmComputeW64EmitCtx {
@@ -3810,7 +3870,588 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
     Ok(CompiledSpirv {
         words: module.words,
         required_subgroup_size: module.required_subgroup_size,
+        inline_static_samplers,
     })
+}
+
+fn root_block_with_sampler_table(block: &RootBlock) -> Result<RootBlock, ShaderBridgeError> {
+    if block.sampler_table.is_some() {
+        return Ok(block.clone());
+    }
+    let mut shapes = Vec::with_capacity(block.fields.len());
+    for f in &block.fields {
+        let shape = match *f {
+            RootField::Constants { count, .. } => RootShape::Constants(count),
+            RootField::Descriptor { .. } => RootShape::Descriptor,
+            RootField::Table { ranges, .. } => RootShape::Table(ranges),
+            RootField::Heap { kind, .. } => RootShape::Heap(kind),
+            _ => {
+                return Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM unsupported root field kind",
+                ));
+            }
+        };
+        shapes.push(shape);
+    }
+    Ok(RootBlock::layout(&shapes, true)?)
+}
+
+/// Match `gfx10-spv`'s supported sampling opcodes (`Sample`, `Gather4`, `GetLod`),
+/// returning `Some(is_compare)` where only the exact `_c` token sets `true`
+/// (distinguishing `_cl` clamp from `_c` compare).
+fn parse_inline_sampler_mimg(name: &str) -> Option<bool> {
+    if name == "image_get_lod" {
+        return Some(false);
+    }
+    let (is_gather, rest) = if let Some(rest) = name.strip_prefix("image_sample") {
+        (false, rest)
+    } else if let Some(rest) = name.strip_prefix("image_gather4") {
+        (true, rest)
+    } else {
+        return None;
+    };
+    if !rest.is_empty() && !rest.starts_with('_') {
+        return None;
+    }
+    let mut is_compare = false;
+    for token in rest.split('_').filter(|t| !t.is_empty()) {
+        match token {
+            "c" => is_compare = true,
+            "d" if !is_gather => {}
+            "b" | "l" | "lz" | "cl" | "o" => {}
+            _ => return None,
+        }
+    }
+    Some(is_compare)
+}
+
+fn inline_scalar_const_u32(code: u8) -> Option<u32> {
+    match code {
+        128..=192 => Some(u32::from(code - 128)),
+        193..=208 => Some((-i32::from(code - 192)) as u32),
+        240 => Some(0x3F00_0000),
+        241 => Some(0xBF00_0000),
+        242 => Some(0x3F80_0000),
+        243 => Some(0xBF80_0000),
+        244 => Some(0x4000_0000),
+        245 => Some(0xC000_0000),
+        246 => Some(0x4080_0000),
+        247 => Some(0xC080_0000),
+        248 => Some(0x3E22_F983),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScalarConstVal {
+    Top,
+    Const(u32),
+    /// Exact low 32 bits of an intra-shader PC-relative address inside `program.code`.
+    PcRelLo(u32),
+    /// High 32 bits of an `s_getpc_b64` address pair with zero carry/high bits.
+    PcRelHi,
+    Bottom,
+}
+
+impl ScalarConstVal {
+    fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Top, x) | (x, Self::Top) => x,
+            (a, b) if a == b => a,
+            _ => Self::Bottom,
+        }
+    }
+}
+
+fn resolve_inline_static_samplers(
+    program: &ir::Program,
+    base_offset: u32,
+) -> Result<(Vec<InlineStaticSampler>, Vec<StaticSamplerSite>), ShaderBridgeError> {
+    // Quick exit when no eligible sampling instruction carries a 4-dword scalar sampler.
+    let has_candidate = program.blocks.iter().any(|b| {
+        b.insts.iter().any(|inst| {
+            parse_inline_sampler_mimg(inst.name()).is_some()
+                && matches!(
+                    inst.fields,
+                    Fields::Image {
+                        sampler: Some(Operand::Scalar { dwords: 4, .. }),
+                        ..
+                    }
+                )
+        })
+    });
+    if !has_candidate {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut state: HashMap<Value, ScalarConstVal> = HashMap::new();
+    let mut scc_zero: HashMap<Value, bool> = HashMap::new();
+    for &(_, val) in &program.inputs {
+        state.insert(val, ScalarConstVal::Bottom);
+    }
+
+    let read_val = |state: &HashMap<Value, ScalarConstVal>, v: Value| -> ScalarConstVal {
+        state.get(&v).copied().unwrap_or(ScalarConstVal::Top)
+    };
+    let read_op_u32 =
+        |state: &HashMap<Value, ScalarConstVal>, inst: &ir::Inst, op: Operand| -> ScalarConstVal {
+            match op {
+                Operand::Const(c) => inline_scalar_const_u32(c)
+                    .map(ScalarConstVal::Const)
+                    .unwrap_or(ScalarConstVal::Bottom),
+                Operand::Literal(lit) => ScalarConstVal::Const(lit),
+                Operand::Scalar {
+                    code: gfx10::NULL, ..
+                } => ScalarConstVal::Const(0),
+                Operand::Scalar { code, dwords: 1 } => inst
+                    .read(Reg::S(code))
+                    .map(|v| read_val(state, v))
+                    .unwrap_or(ScalarConstVal::Bottom),
+                _ => ScalarConstVal::Bottom,
+            }
+        };
+    let update = |state: &mut HashMap<Value, ScalarConstVal>, v: Value, next: ScalarConstVal| {
+        let cur = state.get(&v).copied().unwrap_or(ScalarConstVal::Top);
+        if cur != next {
+            state.insert(v, next);
+            true
+        } else {
+            false
+        }
+    };
+
+    const MAX_CONST_ITERS: usize = 64;
+    for _ in 0..MAX_CONST_ITERS {
+        let mut changed = false;
+        for block in &program.blocks {
+            for phi in &block.phis {
+                if !matches!(phi.reg, Reg::S(_)) {
+                    continue;
+                }
+                let mut merged = ScalarConstVal::Top;
+                for &arg in &phi.args {
+                    merged = merged.meet(read_val(&state, arg));
+                    if merged == ScalarConstVal::Bottom {
+                        break;
+                    }
+                }
+                changed |= update(&mut state, phi.value, merged);
+            }
+            for inst in &block.insts {
+                let name = inst.name();
+                match name {
+                    "s_mov_b32" => {
+                        let Some((_, dst_val)) =
+                            inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
+                        else {
+                            continue;
+                        };
+                        let next = match &inst.fields {
+                            Fields::Sop { src, .. } if src.len() == 1 => {
+                                read_op_u32(&state, inst, src[0])
+                            }
+                            _ => ScalarConstVal::Bottom,
+                        };
+                        changed |= update(&mut state, *dst_val, next);
+                    }
+                    "s_movk_i32" => {
+                        let Some((_, dst_val)) =
+                            inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
+                        else {
+                            continue;
+                        };
+                        let next = match &inst.fields {
+                            Fields::Sop { imm: Some(imm), .. } => {
+                                ScalarConstVal::Const(i32::from(*imm as i16) as u32)
+                            }
+                            _ => ScalarConstVal::Bottom,
+                        };
+                        changed |= update(&mut state, *dst_val, next);
+                    }
+                    "s_mov_b64" => {
+                        let s_writes: Vec<Value> = inst
+                            .writes
+                            .iter()
+                            .filter_map(|&(r, v)| matches!(r, Reg::S(_)).then_some(v))
+                            .collect();
+                        if s_writes.len() != 2 {
+                            for v in s_writes {
+                                changed |= update(&mut state, v, ScalarConstVal::Bottom);
+                            }
+                            continue;
+                        }
+                        let (lo_next, hi_next) = match &inst.fields {
+                            Fields::Sop { src, .. } if src.len() == 1 => match src[0] {
+                                Operand::Const(c @ 128..=192) => (
+                                    ScalarConstVal::Const(u32::from(c - 128)),
+                                    ScalarConstVal::Const(0),
+                                ),
+                                Operand::Const(c @ 193..=208) => {
+                                    let val = -i64::from(c - 192);
+                                    (
+                                        ScalarConstVal::Const(val as u32),
+                                        ScalarConstVal::Const((val >> 32) as u32),
+                                    )
+                                }
+                                Operand::Literal(lit) => {
+                                    (ScalarConstVal::Const(lit), ScalarConstVal::Const(0))
+                                }
+                                Operand::Scalar {
+                                    code: gfx10::NULL, ..
+                                } => (ScalarConstVal::Const(0), ScalarConstVal::Const(0)),
+                                Operand::Scalar { code, dwords: 2 } => {
+                                    let lo = inst
+                                        .read(Reg::S(code))
+                                        .map(|v| read_val(&state, v))
+                                        .unwrap_or(ScalarConstVal::Bottom);
+                                    let hi = code
+                                        .checked_add(1)
+                                        .and_then(|c| inst.read(Reg::S(c)))
+                                        .map(|v| read_val(&state, v))
+                                        .unwrap_or(ScalarConstVal::Bottom);
+                                    (lo, hi)
+                                }
+                                _ => (ScalarConstVal::Bottom, ScalarConstVal::Bottom),
+                            },
+                            _ => (ScalarConstVal::Bottom, ScalarConstVal::Bottom),
+                        };
+                        changed |= update(&mut state, s_writes[0], lo_next);
+                        changed |= update(&mut state, s_writes[1], hi_next);
+                    }
+                    "s_getpc_b64" => {
+                        let s_writes: Vec<Value> = inst
+                            .writes
+                            .iter()
+                            .filter_map(|&(r, v)| matches!(r, Reg::S(_)).then_some(v))
+                            .collect();
+                        if s_writes.len() == 2 {
+                            let (lo, hi) = inst
+                                .machine
+                                .offset
+                                .checked_add(4)
+                                .and_then(|pc4| u32::try_from(pc4).ok())
+                                .map_or((ScalarConstVal::Bottom, ScalarConstVal::Bottom), |pc4| {
+                                    (ScalarConstVal::PcRelLo(pc4), ScalarConstVal::PcRelHi)
+                                });
+                            changed |= update(&mut state, s_writes[0], lo);
+                            changed |= update(&mut state, s_writes[1], hi);
+                        }
+                    }
+                    "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32" | "s_or_b32"
+                    | "s_and_b32" | "s_xor_b32" => {
+                        let Some((_, dst_val)) =
+                            inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
+                        else {
+                            continue;
+                        };
+                        let scc_write = inst
+                            .writes
+                            .iter()
+                            .find(|&&(r, _)| r == Reg::Scc)
+                            .map(|&(_, v)| v);
+                        let (next, zero_carry) = match &inst.fields {
+                            Fields::Sop { src, .. } if src.len() == 2 => {
+                                let a = read_op_u32(&state, inst, src[0]);
+                                let b = read_op_u32(&state, inst, src[1]);
+                                match (name, a, b) {
+                                    (_, ScalarConstVal::Top, _) | (_, _, ScalarConstVal::Top) => {
+                                        (ScalarConstVal::Top, None)
+                                    }
+                                    (
+                                        "s_add_u32" | "s_add_i32",
+                                        ScalarConstVal::Const(x),
+                                        ScalarConstVal::Const(y),
+                                    ) => {
+                                        let (sum, carry) = x.overflowing_add(y);
+                                        (ScalarConstVal::Const(sum), Some(!carry))
+                                    }
+                                    (
+                                        "s_sub_u32" | "s_sub_i32",
+                                        ScalarConstVal::Const(x),
+                                        ScalarConstVal::Const(y),
+                                    ) => {
+                                        let (diff, borrow) = x.overflowing_sub(y);
+                                        (ScalarConstVal::Const(diff), Some(!borrow))
+                                    }
+                                    (
+                                        "s_or_b32",
+                                        ScalarConstVal::Const(x),
+                                        ScalarConstVal::Const(y),
+                                    ) => (ScalarConstVal::Const(x | y), None),
+                                    (
+                                        "s_and_b32",
+                                        ScalarConstVal::Const(x),
+                                        ScalarConstVal::Const(y),
+                                    ) => (ScalarConstVal::Const(x & y), None),
+                                    (
+                                        "s_xor_b32",
+                                        ScalarConstVal::Const(x),
+                                        ScalarConstVal::Const(y),
+                                    ) => (ScalarConstVal::Const(x ^ y), None),
+                                    (
+                                        "s_add_u32" | "s_add_i32",
+                                        ScalarConstVal::PcRelLo(base),
+                                        ScalarConstVal::Const(delta),
+                                    )
+                                    | (
+                                        "s_add_u32" | "s_add_i32",
+                                        ScalarConstVal::Const(delta),
+                                        ScalarConstVal::PcRelLo(base),
+                                    ) => match base.checked_add(delta) {
+                                        Some(sum) => (ScalarConstVal::PcRelLo(sum), Some(true)),
+                                        None => (ScalarConstVal::Bottom, None),
+                                    },
+                                    (
+                                        "s_sub_u32" | "s_sub_i32",
+                                        ScalarConstVal::PcRelLo(base),
+                                        ScalarConstVal::Const(delta),
+                                    ) => match base.checked_sub(delta) {
+                                        Some(diff) => (ScalarConstVal::PcRelLo(diff), Some(true)),
+                                        None => (ScalarConstVal::Bottom, None),
+                                    },
+                                    _ => (ScalarConstVal::Bottom, None),
+                                }
+                            }
+                            _ => (ScalarConstVal::Bottom, None),
+                        };
+                        changed |= update(&mut state, *dst_val, next);
+                        if let Some(scc_v) = scc_write {
+                            match zero_carry {
+                                Some(is_zero) => {
+                                    if scc_zero.get(&scc_v).copied() != Some(is_zero) {
+                                        scc_zero.insert(scc_v, is_zero);
+                                        changed = true;
+                                    }
+                                }
+                                None => {
+                                    if scc_zero.remove(&scc_v).is_some() {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "s_addc_u32" | "s_subb_u32" => {
+                        let Some((_, dst_val)) =
+                            inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
+                        else {
+                            continue;
+                        };
+                        let carry_is_zero = inst
+                            .read(Reg::Scc)
+                            .and_then(|v| scc_zero.get(&v).copied())
+                            .unwrap_or(false);
+                        let next = match &inst.fields {
+                            Fields::Sop { src, .. } if src.len() == 2 && carry_is_zero => {
+                                let a = read_op_u32(&state, inst, src[0]);
+                                let b = read_op_u32(&state, inst, src[1]);
+                                match (name, a, b) {
+                                    (
+                                        "s_addc_u32",
+                                        ScalarConstVal::PcRelHi,
+                                        ScalarConstVal::Const(0),
+                                    )
+                                    | (
+                                        "s_addc_u32",
+                                        ScalarConstVal::Const(0),
+                                        ScalarConstVal::PcRelHi,
+                                    )
+                                    | (
+                                        "s_subb_u32",
+                                        ScalarConstVal::PcRelHi,
+                                        ScalarConstVal::Const(0),
+                                    ) => ScalarConstVal::PcRelHi,
+                                    (_, ScalarConstVal::Top, _) | (_, _, ScalarConstVal::Top) => {
+                                        ScalarConstVal::Top
+                                    }
+                                    _ => ScalarConstVal::Bottom,
+                                }
+                            }
+                            _ => ScalarConstVal::Bottom,
+                        };
+                        changed |= update(&mut state, *dst_val, next);
+                    }
+                    "s_load_dword" | "s_load_dwordx2" | "s_load_dwordx4" => {
+                        let dwords = match name {
+                            "s_load_dword" => 1usize,
+                            "s_load_dwordx2" => 2usize,
+                            _ => 4usize,
+                        };
+                        let s_writes: Vec<Value> = inst
+                            .writes
+                            .iter()
+                            .filter_map(|&(r, v)| matches!(r, Reg::S(_)).then_some(v))
+                            .collect();
+                        let loaded = (|| -> Option<Vec<u32>> {
+                            if s_writes.len() != dwords {
+                                return None;
+                            }
+                            let Fields::Smem {
+                                base:
+                                    Operand::Scalar {
+                                        code: base_code,
+                                        dwords: 2,
+                                    },
+                                offset,
+                                soffset,
+                                ..
+                            } = inst.fields
+                            else {
+                                return None;
+                            };
+                            let lo_val = read_val(&state, inst.read(Reg::S(base_code))?);
+                            let hi_val =
+                                read_val(&state, inst.read(Reg::S(base_code.checked_add(1)?))?);
+                            let (ScalarConstVal::PcRelLo(base_addr), ScalarConstVal::PcRelHi) =
+                                (lo_val, hi_val)
+                            else {
+                                return None;
+                            };
+                            let soff = match read_op_u32(&state, inst, soffset) {
+                                ScalarConstVal::Const(v) => v,
+                                _ => return None,
+                            };
+                            let addr_i64 =
+                                i64::from(base_addr) + i64::from(soff) + i64::from(offset);
+                            if addr_i64 < 0 {
+                                return None;
+                            }
+                            let addr = usize::try_from(addr_i64).ok()?;
+                            let byte_len = dwords.checked_mul(4)?;
+                            let end = addr.checked_add(byte_len)?;
+                            if addr % 4 != 0 || end > program.code.len() {
+                                return None;
+                            }
+                            // Only fold verified non-code `.rodata` bytes after/outside decoded code.
+                            if program
+                                .code_intervals
+                                .iter()
+                                .any(|&(cs, ce)| addr < ce && cs < end)
+                            {
+                                return None;
+                            }
+                            let mut words = Vec::with_capacity(dwords);
+                            for i in 0..dwords {
+                                let off = addr + i * 4;
+                                words.push(u32::from_le_bytes([
+                                    program.code[off],
+                                    program.code[off + 1],
+                                    program.code[off + 2],
+                                    program.code[off + 3],
+                                ]));
+                            }
+                            Some(words)
+                        })();
+                        match loaded {
+                            Some(words) => {
+                                for (v, w) in s_writes.into_iter().zip(words) {
+                                    changed |= update(&mut state, v, ScalarConstVal::Const(w));
+                                }
+                            }
+                            None => {
+                                for v in s_writes {
+                                    changed |= update(&mut state, v, ScalarConstVal::Bottom);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for &(reg, val) in &inst.writes {
+                            if matches!(reg, Reg::S(_)) {
+                                changed |= update(&mut state, val, ScalarConstVal::Bottom);
+                            } else if reg == Reg::Scc {
+                                scc_zero.remove(&val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut dedup: HashMap<InlineStaticSampler, u32> = HashMap::new();
+    let mut inline_samplers: Vec<InlineStaticSampler> = Vec::new();
+    let mut sites: Vec<StaticSamplerSite> = Vec::new();
+
+    for (block_idx, block) in program.blocks.iter().enumerate() {
+        for (inst_idx, inst) in block.insts.iter().enumerate() {
+            let Some(is_compare) = parse_inline_sampler_mimg(inst.name()) else {
+                continue;
+            };
+            let Fields::Image {
+                sampler: Some(Operand::Scalar { code, dwords: 4 }),
+                ..
+            } = inst.fields
+            else {
+                continue;
+            };
+            let mut words = [0u32; 4];
+            let mut all_const = true;
+            for (i, word_slot) in words.iter_mut().enumerate() {
+                let Some(reg_code) = code.checked_add(i as u8) else {
+                    all_const = false;
+                    break;
+                };
+                let Some(val) = inst.read(Reg::S(reg_code)) else {
+                    all_const = false;
+                    break;
+                };
+                match read_val(&state, val) {
+                    ScalarConstVal::Const(w) => *word_slot = w,
+                    _ => {
+                        all_const = false;
+                        break;
+                    }
+                }
+            }
+            if !all_const {
+                continue;
+            }
+            let key = InlineStaticSampler { words, is_compare };
+            let index = if let Some(&existing) = dedup.get(&key) {
+                existing
+            } else {
+                let offset_idx = u32::try_from(inline_samplers.len()).map_err(|_| {
+                    ShaderBridgeError::Unsupported("NOBC FSSM inline static sampler overflow")
+                })?;
+                let index =
+                    base_offset
+                        .checked_add(offset_idx)
+                        .ok_or(ShaderBridgeError::Unsupported(
+                            "NOBC FSSM inline static sampler index overflow",
+                        ))?;
+                dedup.insert(key, index);
+                inline_samplers.push(key);
+                index
+            };
+            sites.push(StaticSamplerSite {
+                block: block_idx,
+                inst: inst_idx,
+                index,
+                count: 0,
+            });
+        }
+    }
+
+    if !sites.is_empty() {
+        let len_u32 = u32::try_from(inline_samplers.len()).map_err(|_| {
+            ShaderBridgeError::Unsupported("NOBC FSSM inline static sampler overflow")
+        })?;
+        let total_count =
+            base_offset
+                .checked_add(len_u32)
+                .ok_or(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM inline static sampler count overflow",
+                ))?;
+        for site in &mut sites {
+            site.count = total_count;
+        }
+    }
+
+    Ok((inline_samplers, sites))
 }
 
 fn root_block_from_nyrs(rs: &NyrsRootSignature) -> Result<RootBlock, ShaderBridgeError> {

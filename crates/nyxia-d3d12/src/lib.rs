@@ -72,9 +72,10 @@ pub use nobc_fssm::{FssmEmitCounters, fssm_emit_counters};
 pub use renderdoc::init_renderdoc_capture_hook;
 pub use session_host::{ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats};
 pub use shader::{
-    CachedShaderErrorKind, NYXS_MAGIC, NYXS_VERSION, NyxsExport, NyxsExportTarget, NyxsInput,
-    NyxsInputKind, NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage, SPIRV_MAGIC,
-    ShaderBridgeError, ShaderCache, ShaderCacheKey, ShaderCacheStats, ShaderCompileResult,
+    CachedShaderErrorKind, InlineStaticSampler, NYXS_MAGIC, NYXS_VERSION, NyxsExport,
+    NyxsExportTarget, NyxsInput, NyxsInputKind, NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage,
+    SPIRV_MAGIC, ShaderBridgeError, ShaderCache, ShaderCacheKey, ShaderCacheStats,
+    ShaderCompileOptions, ShaderCompileResult, decode_sq_img_samp,
 };
 pub use shader_disk_cache::{
     MAX_SHADER_CACHE_BYTES, MAX_SHADER_CACHE_UNCOMPRESSED_BYTES, SHADER_CACHE_FORMAT_VERSION,

@@ -8283,3 +8283,496 @@ fn vertex_wave32_fssm_keeps_wave32_and_mixed_masks_fail_closed() {
         ))
     ));
 }
+
+// --- Issue #515: Inline constant GFX10 SQ_IMG_SAMP lowering via StaticSamplerSite ---
+
+const fn sopk(op: u32, sdst: u32, simm16: i16) -> u32 {
+    0xB000_0000 | (op << 23) | (sdst << 16) | (simm16 as u16 as u32)
+}
+
+fn s_mov_lit(sdst: u32, lit: u32) -> [u32; 2] {
+    [sop1(0x03, sdst, 0xFF), lit]
+}
+
+const fn s_getpc_b64(sdst: u32) -> u32 {
+    sop1(0x1F, sdst, 0)
+}
+
+const fn smem_load_x4_imm(sdata: u32, sbase: u32, offset: u32) -> [u32; 2] {
+    // SMEM op 0x02 = s_load_dwordx4, sbase is SGPR index / 2, soffset = NULL (0x7D).
+    let w0 = 0xF400_0000 | (0x02 << 18) | (sdata << 6) | (sbase >> 1);
+    let w1 = (0x7D << 25) | (offset & 0x001F_FFFF);
+    [w0, w1]
+}
+
+fn spirv_push_block_member_count(words: &[u32]) -> Option<usize> {
+    let mut ptr_to_pointee = std::collections::HashMap::new();
+    let mut struct_member_counts = std::collections::HashMap::new();
+    let mut push_var_ty = None;
+    let mut i = 5;
+    while i < words.len() {
+        let count = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if count == 0 || i + count > words.len() {
+            break;
+        }
+        let insn = &words[i..i + count];
+        match op {
+            30 if count >= 2 => {
+                // OpTypeStruct id member0 ...
+                struct_member_counts.insert(insn[1], count - 2);
+            }
+            32 if count == 4 => {
+                // OpTypePointer id storage_class type
+                ptr_to_pointee.insert(insn[1], insn[3]);
+            }
+            59 if count >= 4 && insn[3] == 9 => {
+                // OpVariable result_type id PushConstant
+                push_var_ty = Some(insn[1]);
+            }
+            _ => {}
+        }
+        i += count;
+    }
+    let struct_ty = ptr_to_pointee.get(&push_var_ty?)?;
+    struct_member_counts.get(struct_ty).copied()
+}
+
+#[test]
+fn compute_inline_sq_img_samp_four_immediates_lowers_via_static_sampler_site() {
+    // Root sig has only an 8-dword T# (s[4:11]) and NO static samplers.
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let t1_records = [[0, 0, 8, 0, 4]];
+    let s_words = [0x0000_0092u32, 0x00F0_0000, 0x0850_0000, 0x4000_0000];
+    let mut isa = vec![
+        vop1(1, 4, 0x80), // v_mov_b32 v4, 0
+        vop1(1, 5, 0x80), // v_mov_b32 v5, 0
+    ];
+    for (i, &w) in s_words.iter().enumerate() {
+        isa.extend_from_slice(&s_mov_lit(16 + i as u32, w));
+    }
+    isa.extend_from_slice(&[
+        0xF080_0F08, // image_sample v[6:9], v[4:5], s[4:11], s[16:19] dmask:0xf dim:2D
+        0x0081_0604,
+        S_ENDPGM,
+        S_CODE_END,
+    ]);
+    let fssm = build_compute_fssm_image(0x0000, 32, &isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse inline sampler CS DXBC");
+
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("compute inline SQ_IMG_SAMP compiles via StaticSamplerSite");
+    assert_eq!(compiled.words[0], SPIRV_MAGIC);
+    assert_eq!(compiled.inline_static_samplers.len(), 1);
+    assert_eq!(compiled.inline_static_samplers[0].words, s_words);
+    assert!(!compiled.inline_static_samplers[0].is_compare);
+    assert_eq!(
+        spirv_push_block_member_count(&compiled.words),
+        Some(9),
+        "expected 8 root constant u32 members + 1 trailing sampler_table uvec2"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&compiled.words),
+        None,
+        "compute inline SQ_IMG_SAMP spirv-val"
+    );
+}
+
+#[test]
+fn compute_inline_sq_img_samp_movk_copy_phi_and_dedup() {
+    // Same descriptor built in two branches with s_movk_i32 + copies + phi merge
+    // and sampled twice (image_sample + image_get_lod) -> 1 deduplicated entry.
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let t1_records = [[0, 0, 8, 0, 4]];
+    let isa = vec![
+        vop1(1, 4, 0x80),       // v_mov_b32 v4, 0
+        vop1(1, 5, 0x80),       // v_mov_b32 v5, 0
+        sopk(0x00, 16, 0x0092), // s_movk_i32 s16, 0x92
+        sop1(0x03, 17, 0x80),   // s_mov_b32 s17, 0
+        sopk(0x00, 18, 0x0000), // s_movk_i32 s18, 0
+        sop1(0x03, 19, 0x80),   // s_mov_b32 s19, 0
+        0xBF06_8004,            // s_cmp_eq_u32 s4, 0 (defines SCC)
+        0xBF84_0003,            // s_cbranch_scc0 +3 (skip copy block)
+        sop1(0x03, 20, 16),     // s_mov_b32 s20, s16
+        sop1(0x03, 16, 20),     // s_mov_b32 s16, s20 (phi merge with same const 0x92)
+        0xBF80_0000,            // s_nop 0
+        0xF080_0F08,            // image_sample v[6:9], v[4:5], s[4:11], s[16:19] dim:2D
+        0x0081_0604,
+        0xF080_0F08, // image_sample v[10:13], v[4:5], s[4:11], s[16:19] dim:2D
+        0x0081_0A04,
+        S_ENDPGM,
+        S_CODE_END,
+    ];
+    let fssm = build_compute_fssm_image(0x0000, 32, &isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse phi/movk CS DXBC");
+
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("movk/copy/phi inline samplers compile");
+    assert_eq!(compiled.inline_static_samplers.len(), 1);
+    assert_eq!(
+        compiled.inline_static_samplers[0].words,
+        [0x0000_0092, 0, 0, 0]
+    );
+    assert!(!compiled.inline_static_samplers[0].is_compare);
+    assert_eq!(
+        validate_with_spirv_val(&compiled.words),
+        None,
+        "movk/copy/phi spirv-val"
+    );
+}
+
+#[test]
+fn compute_inline_sq_img_samp_pc_rel_rodata_s_load_dwordx4() {
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let t1_records = [[0, 0, 8, 0, 4]];
+    let rodata_words = [0x0000_0092u32, 0x00C0_0000, 0x0840_0000, 0x8000_0000];
+    // Layout:
+    // [0]     v_mov_b32 v4, 0
+    // [1]     v_mov_b32 v5, 0
+    // [2]     s_getpc_b64 s[12:13]  (pc+4 = 12)
+    // [3..4]  s_add_u32 s12, s12, delta (offset 12..20)
+    // [5]     s_addc_u32 s13, s13, 0
+    // [6..7]  s_load_dwordx4 s[16:19], s[12:13], 0x0
+    // [8..9]  image_sample v[6:9], v[4:5], s[4:11], s[16:19] dim:2D
+    // [10]    s_endpgm
+    // [11]    s_nop 0 (pad to 16-byte aligned .rodata at byte 48)
+    // [12..15] rodata S# (bytes 48..64) -> delta from pc+4 (12) = 36
+    let mut isa = vec![
+        vop1(1, 4, 0x80),
+        vop1(1, 5, 0x80),
+        s_getpc_b64(12),
+        sop2(0x00, 12, 12, 0xFF), // s_add_u32 s12, s12, lit(36)
+        36,
+        sop2(0x04, 13, 13, 0x80), // s_addc_u32 s13, s13, 0
+    ];
+    isa.extend_from_slice(&smem_load_x4_imm(16, 12, 0));
+    isa.extend_from_slice(&[
+        0xF080_0F08, // image_sample v[6:9], v[4:5], s[4:11], s[16:19] dim:2D
+        0x0081_0604,
+        S_ENDPGM,
+        0xBF80_0000, // pad to byte 48
+    ]);
+    assert_eq!(isa.len() * 4, 48);
+    isa.extend_from_slice(&rodata_words);
+
+    let fssm = build_compute_fssm_image(0x0000, 32, &isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse rodata S# CS DXBC");
+
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("PC-relative .rodata s_load_dwordx4 inline sampler compiles");
+    assert_eq!(compiled.inline_static_samplers.len(), 1);
+    assert_eq!(compiled.inline_static_samplers[0].words, rodata_words);
+    assert!(!compiled.inline_static_samplers[0].is_compare);
+    assert_eq!(
+        validate_with_spirv_val(&compiled.words),
+        None,
+        "PC-relative .rodata S# spirv-val"
+    );
+}
+
+#[test]
+fn vertex_fragment_compare_clamp_and_approx_retry_preserve_inline_static_samplers() {
+    // 1. Vertex shader with inline SQ_IMG_SAMP + image_sample_lz compiles via
+    //    `emit_vertex_root_with_options`.
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let ud_entries = [FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 8,
+        root_dword_offset: 0,
+        sgpr_start: 0,
+        flags: 0,
+    }];
+    let vs_s_words = [0x0000_0092u32, 0x00F0_0000, 0x0850_0000, 0];
+    let mut vs_isa = vec![vop1(1, 4, 0x80), vop1(1, 5, 0x80)];
+    for (i, &w) in vs_s_words.iter().enumerate() {
+        vs_isa.extend_from_slice(&s_mov_lit(8 + i as u32, w));
+    }
+    // image_sample_lz (opcode 0x27) v[6:9], v[4:5], s[0:7], s[8:11] dmask:0xf dim:2D
+    vs_isa.extend_from_slice(&[0xF09C_0F08, 0x0040_0604]);
+    vs_isa.extend_from_slice(&exp_inst(12, 0xF, 6, 7, 8, 9, false, true, false));
+    vs_isa.push(S_ENDPGM);
+    let vs_fssm = build_fssm_image_with_user_data(&vs_isa, 3, None, None, &ud_entries);
+    let vs_dxil = wrap_fssm_in_nobc_dxil(1, &vs_fssm);
+    let vs_dxbc =
+        build_dxbc_container(&[(b"ISG1", &vs_isg), (b"OSG1", &vs_osg), (b"DXIL", &vs_dxil)]);
+    let vs_container = parse_dxbc_container(&vs_dxbc).expect("parse VS inline sampler DXBC");
+    let vs_compiled = compile_nobc_fssm_to_spirv_with_meta(
+        &vs_container,
+        &vs_dxil,
+        ShaderStage::Vertex,
+        Some(&rs),
+    )
+    .expect("VS inline sampler compiles via emit_vertex_root_with_options");
+    assert_eq!(vs_compiled.inline_static_samplers.len(), 1);
+    assert_eq!(vs_compiled.inline_static_samplers[0].words, vs_s_words);
+    assert!(!vs_compiled.inline_static_samplers[0].is_compare);
+    assert_eq!(
+        validate_with_spirv_val(&vs_compiled.words),
+        None,
+        "VS inline sampler spirv-val"
+    );
+
+    // 2. Fragment shader with `image_sample_cl` (clamp, NOT compare!) vs `image_gather4_c`
+    //    (compare = true) AND forced Approximate retry via unfaithful global_load/store.
+    let ps_isg = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x1)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let rs_ps = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 10,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let ud_ps = [FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 10,
+        root_dword_offset: 0,
+        sgpr_start: 0,
+        flags: 0,
+    }];
+    let ps_s_words = [0x0000_3092u32, 0x00F0_0000, 0x0850_0000, 0];
+    let mut ps_isa = vec![
+        sop1(0x04, 14, 126),  // s_mov_b64 s[14:15], exec
+        sop1(0x0A, 126, 126), // s_wqm_b64 exec, exec
+        vop1(0x01, 2, 0x80),  // v_mov_b32 v2, 0
+        0xDC30_8000,          // global_load_dword v4, v2, s[8:9]
+        0x0408_0002,
+        vop1(0x01, 5, 0xF0),      // v_mov_b32 v5, 0.5
+        vop1(0x01, 6, 0x80),      // v_mov_b32 v6, 0.0 (clamp / dref)
+        sop2(0x0F, 126, 126, 14), // s_and_b64 exec, exec, s[14:15]
+        0xDC70_8000,              // global_store_dword v2, v5, s[8:9]
+        0x0008_0502,
+        0x7C00_0000 | (0xD2 << 17) | (5 << 9) | 128, // v_cmpx_lt_f32 0, v5 (narrow EXEC)
+    ];
+    for (i, &w) in ps_s_words.iter().enumerate() {
+        ps_isa.extend_from_slice(&s_mov_lit(16 + i as u32, w));
+    }
+    // image_sample_cl (opcode 0x21) v[7:10], v[4:6], s[0:7], s[16:19] dmask:0xf dim:2D
+    ps_isa.extend_from_slice(&[0xF084_0F08, 0x0080_0704]);
+    ps_isa.extend_from_slice(&exp_inst(0, 0xF, 7, 8, 9, 10, false, true, true));
+    ps_isa.push(S_ENDPGM);
+    let ps_fssm = build_fssm_image_with_user_data(&ps_isa, 3, None, None, &ud_ps);
+    let ps_dxil = wrap_fssm_in_nobc_dxil(0, &ps_fssm);
+    let ps_dxbc =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &ps_dxil)]);
+    let ps_container = parse_dxbc_container(&ps_dxbc).expect("parse PS inline sample_cl DXBC");
+
+    let before = fssm_emit_counters();
+    let ps_compiled = compile_nobc_fssm_to_spirv_with_meta(
+        &ps_container,
+        &ps_dxil,
+        ShaderStage::Fragment,
+        Some(&rs_ps),
+    )
+    .expect("PS inline sample_cl compiles through Approximate retry");
+    let after = fssm_emit_counters();
+    assert!(after.approx_fallback_ok > before.approx_fallback_ok);
+    assert_eq!(ps_compiled.inline_static_samplers.len(), 1);
+    assert_eq!(ps_compiled.inline_static_samplers[0].words, ps_s_words);
+    assert!(
+        !ps_compiled.inline_static_samplers[0].is_compare,
+        "`_cl` clamp modifier must NOT be treated as `_c` compare"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&ps_compiled.words),
+        None,
+        "PS inline sample_cl Approximate retry spirv-val"
+    );
+
+    // 3. `image_gather4_c_lz` (opcode 0x4f) MUST set `is_compare = true`.
+    let mut g_isa = vec![vop1(1, 4, 0x80), vop1(1, 5, 0x80), vop1(1, 6, 0xF0)];
+    for (i, &w) in ps_s_words.iter().enumerate() {
+        g_isa.extend_from_slice(&s_mov_lit(8 + i as u32, w));
+    }
+    // image_gather4_c_lz v[7:10], v[4:6], s[0:7], s[8:11] dmask:0x1 dim:2D
+    g_isa.extend_from_slice(&[0xF13C_0108, 0x0040_0704]);
+    g_isa.extend_from_slice(&exp_inst(0, 0xF, 7, 8, 9, 10, false, true, true));
+    g_isa.push(S_ENDPGM);
+    let g_fssm = build_fssm_image_with_user_data(&g_isa, 3, None, None, &ud_entries);
+    let g_dxil = wrap_fssm_in_nobc_dxil(0, &g_fssm);
+    let g_dxbc =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &g_dxil)]);
+    let g_container = parse_dxbc_container(&g_dxbc).expect("parse PS gather4_c_lz DXBC");
+    let g_compiled = compile_nobc_fssm_to_spirv_with_meta(
+        &g_container,
+        &g_dxil,
+        ShaderStage::Fragment,
+        Some(&rs),
+    )
+    .expect("PS inline gather4_c_lz compiles");
+    assert_eq!(g_compiled.inline_static_samplers.len(), 1);
+    assert!(
+        g_compiled.inline_static_samplers[0].is_compare,
+        "`_c` token in image_gather4_c_lz must set is_compare = true"
+    );
+    assert_eq!(
+        validate_with_spirv_val(&g_compiled.words),
+        None,
+        "PS inline gather4_c_lz spirv-val"
+    );
+
+    // 3b. `image_get_lod` (opcode 0x60) lowers via StaticSamplerSite in Fragment.
+    let mut lod_isa = vec![vop1(1, 4, 0x80), vop1(1, 5, 0x80)];
+    for (i, &w) in ps_s_words.iter().enumerate() {
+        lod_isa.extend_from_slice(&s_mov_lit(8 + i as u32, w));
+    }
+    lod_isa.extend_from_slice(&[0xF180_0308, 0x0040_0704]); // image_get_lod v[7:8], v[4:5], s[0:7], s[8:11]
+    lod_isa.extend_from_slice(&exp_inst(0, 0xF, 7, 8, 7, 8, false, true, true));
+    lod_isa.push(S_ENDPGM);
+    let lod_fssm = build_fssm_image_with_user_data(&lod_isa, 3, None, None, &ud_entries);
+    let lod_dxil = wrap_fssm_in_nobc_dxil(0, &lod_fssm);
+    let lod_dxbc =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &lod_dxil)]);
+    let lod_container = parse_dxbc_container(&lod_dxbc).expect("parse PS image_get_lod DXBC");
+    let lod_compiled = compile_nobc_fssm_to_spirv_with_meta(
+        &lod_container,
+        &lod_dxil,
+        ShaderStage::Fragment,
+        Some(&rs),
+    )
+    .expect("PS inline image_get_lod compiles");
+    assert_eq!(lod_compiled.inline_static_samplers.len(), 1);
+    assert!(!lod_compiled.inline_static_samplers[0].is_compare);
+    assert_eq!(
+        validate_with_spirv_val(&lod_compiled.words),
+        None,
+        "PS inline image_get_lod spirv-val"
+    );
+
+    // 4. Entry-SGPR-bound (dynamic) sampler remains completely untouched.
+    let rs_dyn = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 12,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let ud_dyn = [FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 12,
+        root_dword_offset: 0,
+        sgpr_start: 0,
+        flags: 0,
+    }];
+    let mut dyn_isa = vec![
+        vop1(1, 4, 0x80),
+        vop1(1, 5, 0x80),
+        0xF080_0F08, // image_sample v[6:9], v[4:5], s[0:7], s[8:11] dim:2D
+        0x0040_0604,
+    ];
+    dyn_isa.extend_from_slice(&exp_inst(0, 0xF, 6, 7, 8, 9, false, true, true));
+    dyn_isa.push(S_ENDPGM);
+    let dyn_fssm = build_fssm_image_with_user_data(&dyn_isa, 3, None, None, &ud_dyn);
+    let dyn_dxil = wrap_fssm_in_nobc_dxil(0, &dyn_fssm);
+    let dyn_dxbc =
+        build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dyn_dxil)]);
+    let dyn_container = parse_dxbc_container(&dyn_dxbc).expect("parse dynamic sampler PS DXBC");
+    let dyn_compiled = compile_nobc_fssm_to_spirv_with_meta(
+        &dyn_container,
+        &dyn_dxil,
+        ShaderStage::Fragment,
+        Some(&rs_dyn),
+    )
+    .expect("dynamic sampler PS compiles");
+    assert!(dyn_compiled.inline_static_samplers.is_empty());
+
+    // 5. ShaderCache key isolation for `force_sampler_table` and `inline_sampler_base_offset`.
+    let cache = ShaderCache::new();
+    let base_res = cache
+        .get_or_compile_with_root_options_and_budget(
+            &vs_dxbc,
+            ShaderStage::Vertex,
+            Some(&rs),
+            nyxia_d3d12::shader::ShaderCompileOptions::default(),
+            0,
+        )
+        .expect("cache VS default");
+    let shifted_res = cache
+        .get_or_compile_with_root_options_and_budget(
+            &vs_dxbc,
+            ShaderStage::Vertex,
+            Some(&rs),
+            nyxia_d3d12::shader::ShaderCompileOptions {
+                force_sampler_table: false,
+                inline_sampler_base_offset: Some(3),
+            },
+            0,
+        )
+        .expect("cache VS shifted base offset");
+    assert!(!base_res.cache_hit);
+    assert!(!shifted_res.cache_hit);
+    assert_ne!(base_res.words, shifted_res.words);
+    assert_eq!(cache.len(), 2);
+
+    // Force-sampler-table on a PS with 0 inline samplers emits the trailing uvec2.
+    let ps_empty_res = cache
+        .get_or_compile_with_root_options_and_budget(
+            &dyn_dxbc,
+            ShaderStage::Fragment,
+            Some(&rs_dyn),
+            nyxia_d3d12::shader::ShaderCompileOptions::default(),
+            0,
+        )
+        .expect("cache PS default");
+    let ps_forced_res = cache
+        .get_or_compile_with_root_options_and_budget(
+            &dyn_dxbc,
+            ShaderStage::Fragment,
+            Some(&rs_dyn),
+            nyxia_d3d12::shader::ShaderCompileOptions {
+                force_sampler_table: true,
+                inline_sampler_base_offset: None,
+            },
+            0,
+        )
+        .expect("cache PS forced sampler table");
+    assert!(!ps_empty_res.cache_hit);
+    assert!(!ps_forced_res.cache_hit);
+    assert_eq!(spirv_push_block_member_count(&ps_empty_res.words), Some(12));
+    assert_eq!(
+        spirv_push_block_member_count(&ps_forced_res.words),
+        Some(13)
+    );
+    assert_eq!(cache.len(), 4);
+}

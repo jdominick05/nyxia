@@ -830,20 +830,39 @@ pub fn compile_dxbc_to_spirv_with_root(
 }
 
 /// Compile a DXBC (`b"DXBC"`) shader container into Vulkan 1.3 SPIR-V 1.6 words
-/// and optional required subgroup size metadata using an explicit [`NyrsRootSignature`].
+/// and optional required subgroup size / inline static sampler metadata using an
+/// explicit [`NyrsRootSignature`].
 pub fn compile_dxbc_to_spirv_with_root_meta(
     bytes: &[u8],
     expected_stage: ShaderStage,
     root_sig: Option<&NyrsRootSignature>,
 ) -> Result<CompiledSpirv, ShaderBridgeError> {
+    compile_dxbc_to_spirv_with_root_options_meta(
+        bytes,
+        expected_stage,
+        root_sig,
+        crate::shader::ShaderCompileOptions::default(),
+    )
+}
+
+/// Compile a DXBC (`b"DXBC"`) shader container into Vulkan 1.3 SPIR-V 1.6 words
+/// and optional required subgroup size / inline static sampler metadata using an
+/// explicit [`NyrsRootSignature`] and [`crate::shader::ShaderCompileOptions`].
+pub fn compile_dxbc_to_spirv_with_root_options_meta(
+    bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&NyrsRootSignature>,
+    options: crate::shader::ShaderCompileOptions,
+) -> Result<CompiledSpirv, ShaderBridgeError> {
     let container = parse_dxbc_container(bytes)?;
     if let Some(dxil_bytes) = container.dxil_bytes {
         if crate::nobc_fssm::is_nobc_dxil(dxil_bytes) {
-            return crate::nobc_fssm::compile_nobc_fssm_to_spirv_with_meta(
+            return crate::nobc_fssm::compile_nobc_fssm_to_spirv_with_options_meta(
                 &container,
                 dxil_bytes,
                 expected_stage,
                 root_sig,
+                options,
             );
         }
         return crate::dxil::compile_dxil_to_spirv_with_container(
