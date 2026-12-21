@@ -796,6 +796,22 @@ impl GuestVaSync {
     }
 }
 
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+const fn lcm_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 {
+        return None;
+    }
+    (a / gcd_u64(a, b)).checked_mul(b)
+}
+
 /// Return `true` if `bytes` contains at least one non-zero byte.
 pub(crate) fn has_any_nonzero_byte(bytes: &[u8]) -> bool {
     let mut chunks = bytes.chunks_exact(8);
@@ -1073,6 +1089,24 @@ impl XboxTextureGuestBacking {
 
         let unpack_b4g4r4a4 = self.guest_dxgi_format == DXGI_FORMAT_B4G4R4A4_UNORM
             && self.host_format == Format::B8G8R8A8Unorm;
+        let dst_block_bytes: u32 = if unpack_b4g4r4a4 {
+            4
+        } else {
+            dxgi_format_block_info(self.guest_dxgi_format).map_or(1, |(_, b)| b)
+        };
+        let dst_offset_align = lcm_u64(
+            D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+            u64::from(dst_block_bytes),
+        )
+        .ok_or(GpuError::OutOfMemory)?;
+        let dst_pitch_align = u32::try_from(
+            lcm_u64(
+                u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT),
+                u64::from(dst_block_bytes),
+            )
+            .ok_or(GpuError::OutOfMemory)?,
+        )
+        .map_err(|_| GpuError::OutOfMemory)?;
 
         struct StagingPlan {
             sub_idx: usize,
@@ -1087,7 +1121,7 @@ impl XboxTextureGuestBacking {
         for &sub_idx in &valid_subs {
             let sub = &self.layout.subresources[sub_idx];
             let buffer_offset = staging_total
-                .checked_next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)
+                .checked_next_multiple_of(dst_offset_align)
                 .ok_or(GpuError::OutOfMemory)?;
             let dst_row_bytes = if unpack_b4g4r4a4 {
                 sub.width.checked_mul(4).ok_or(GpuError::OutOfMemory)?
@@ -1095,7 +1129,7 @@ impl XboxTextureGuestBacking {
                 sub.row_bytes
             };
             let dst_row_pitch = dst_row_bytes
-                .checked_next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+                .checked_next_multiple_of(dst_pitch_align)
                 .ok_or(GpuError::OutOfMemory)?;
             let dst_slice_pitch = dst_row_pitch
                 .checked_mul(sub.rows)
@@ -2052,6 +2086,7 @@ impl Drop for ResourceInner {
                 if let Some(on_drop) = self.on_drop.take() {
                     on_drop();
                 }
+                let mut can_destroy_texture = true;
                 if let Some(backing) = self.xbox_texture_backing.take() {
                     let (fence, last_val, pending) = {
                         let mut st = backing
@@ -2075,12 +2110,17 @@ impl Drop for ResourceInner {
                                 self.host.destroy_buffer(buf_id);
                             }
                             self.host.destroy_fence(fence_id);
+                        } else {
+                            // If waiting failed, leave in-flight staging buffers, fence, and
+                            // texture alive.
+                            can_destroy_texture = false;
                         }
-                        // If waiting failed, leave in-flight staging buffers and fence alive.
                     } else if last_val == 0 {
                         for (_, buf_id) in pending {
                             self.host.destroy_buffer(buf_id);
                         }
+                    } else {
+                        can_destroy_texture = false;
                     }
                 }
                 if let Some(dual) = self.dual_depth_uav.take() {
@@ -2103,7 +2143,9 @@ impl Drop for ResourceInner {
                         self.host.destroy_buffer(staging_id);
                     }
                 }
-                self.host.destroy_texture(id);
+                if can_destroy_texture {
+                    self.host.destroy_texture(id);
+                }
                 if let Some(allocation) = self.guest_allocation.take() {
                     allocation.free();
                 }
@@ -3190,6 +3232,7 @@ mod tests {
         captured_copies: Vec<(BufferTextureCopy, Vec<u8>)>,
         created_buffers: Vec<BufferId>,
         destroyed_buffers: Vec<BufferId>,
+        destroyed_textures: Vec<TextureId>,
         destroyed_fences: Vec<FenceId>,
         barriers: Vec<Barrier>,
         submit_count: usize,
@@ -3270,6 +3313,7 @@ mod tests {
             self.inner.create_texture(desc)
         }
         fn destroy_texture(&self, texture: TextureId) {
+            self.state.lock().unwrap().destroyed_textures.push(texture);
             self.inner.destroy_texture(texture);
         }
         fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
@@ -5252,6 +5296,57 @@ mod tests {
         assert_eq!(fst.wait_idle_calls, 0);
         assert_eq!(fst.wait_fence_calls.len(), 1);
         assert!(fst.destroyed_buffers.is_empty());
+        assert!(fst.destroyed_textures.is_empty());
         assert!(fst.destroyed_fences.is_empty());
+    }
+
+    #[test]
+    fn xbox_texture_r32g32b32_float_staging_uses_lcm_pitch_and_offset() {
+        use crate::types::D3D12_TEXTURE_LAYOUT_XBOX_LINEAR;
+
+        const DXGI_FORMAT_R32G32B32_FLOAT: DXGI_FORMAT = 6;
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let rd = make_tex_desc(
+            4,
+            2,
+            1,
+            2,
+            DXGI_FORMAT_R32G32B32_FLOAT,
+            D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+        );
+        let layout = compute_xbox_texture_layout(&rd).unwrap();
+        // Guest linear layout stays 256-byte row-pitch aligned.
+        assert_eq!(layout.subresources[0].row_bytes, 48);
+        assert_eq!(layout.subresources[0].row_pitch, 256);
+        assert_eq!(layout.subresources[1].row_bytes, 24);
+        assert_eq!(layout.subresources[1].row_pitch, 256);
+
+        let mut guest = vec![0u8; layout.total_size];
+        guest[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+        let m1_off = layout.subresources[1].offset;
+        guest[m1_off..m1_off + 4].copy_from_slice(&2.0f32.to_le_bytes());
+
+        let (res, _) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            &guest,
+            rd,
+            Format::R32G32B32Float,
+            GpuResourceState::Common,
+        );
+        let backing = Arc::clone(res.state.inner.xbox_texture_backing.as_ref().unwrap());
+        backing.upload_subresources(&host, &[0, 1]).unwrap();
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 2);
+        // lcm(256, 12) = 768 for staging row_pitch; lcm(512, 12) = 1536 for staging buffer_offset.
+        assert_eq!(st.captured_copies[0].0.buffer_offset, 0);
+        assert_eq!(st.captured_copies[0].0.row_pitch, 768);
+        assert_eq!(st.captured_copies[1].0.buffer_offset, 1536);
+        assert_eq!(st.captured_copies[1].0.row_pitch, 768);
+        assert_eq!(&st.captured_copies[0].1[0..4], &1.0f32.to_le_bytes());
+        assert_eq!(&st.captured_copies[1].1[1536..1540], &2.0f32.to_le_bytes());
     }
 }

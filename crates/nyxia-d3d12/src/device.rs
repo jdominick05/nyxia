@@ -22294,8 +22294,8 @@ mod tests {
         assert_eq!(host.ops().barriers[2].after, ResourceState::Common);
         assert_eq!(host.ops().wait_idle_calls, 0);
 
-        // Record a ResourceBarrier transition Common -> ShaderResource and verify subsequent
-        // Map/Unmap transitions from ShaderResource -> CopyDest -> ShaderResource.
+        // Record a ResourceBarrier transition Common -> ShaderResource, then Reset WITHOUT
+        // executing: tracked state MUST stay at Common.
         let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -22338,6 +22338,7 @@ mod tests {
         };
         unsafe { ((*list.vtbl).resource_barrier)(list_ptr, 1, &barrier) };
 
+        // Unmap before ExecuteCommandLists MUST still see Common (not unsubmitted ShaderResource).
         host.ops().b2t_copies.clear();
         host.ops().barriers.clear();
         let live_res = unsafe { ID3D12Resource::from_raw(live_tex) }.unwrap();
@@ -22349,6 +22350,72 @@ mod tests {
         guest_nonzero[0..4].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
         unsafe { ((*live_res.vtbl).unmap)(live_tex, 0, std::ptr::null()) };
         assert_eq!(host.ops().b2t_copies.len(), 2);
+        assert_eq!(host.ops().barriers[0].before, ResourceState::Common);
+        assert_eq!(host.ops().barriers[0].after, ResourceState::CopyDest);
+        assert_eq!(host.ops().barriers[2].before, ResourceState::CopyDest);
+        assert_eq!(host.ops().barriers[2].after, ResourceState::Common);
+
+        // Close and Reset discards pending barrier transitions completely.
+        assert_eq!(unsafe { ((*list.vtbl).close)(list_ptr) }, S_OK);
+        assert_eq!(
+            unsafe { ((*list.vtbl).reset)(list_ptr, alloc_ptr, std::ptr::null_mut()) },
+            S_OK
+        );
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let queue_desc = crate::types::D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        };
+        assert_eq!(
+            unsafe {
+                ((*xbox_dev.vtbl).create_command_queue)(
+                    xbox_this,
+                    &queue_desc,
+                    &crate::com::IID_ID3D12COMMAND_QUEUE,
+                    &mut queue_ptr,
+                )
+            },
+            S_OK
+        );
+        let queue = unsafe { crate::queue::ID3D12CommandQueue::from_raw(queue_ptr) }.unwrap();
+
+        // Execute empty reset list: state must STILL be Common.
+        assert_eq!(unsafe { ((*list.vtbl).close)(list_ptr) }, S_OK);
+        let lists = [list_ptr];
+        unsafe { ((*queue.vtbl).execute_command_lists)(queue_ptr, 1, lists.as_ptr()) };
+        host.ops().b2t_copies.clear();
+        host.ops().barriers.clear();
+        assert_eq!(
+            unsafe { ((*live_res.vtbl).map)(live_tex, 0, std::ptr::null(), &mut mapped_ptr) },
+            S_OK
+        );
+        unsafe { ((*live_res.vtbl).unmap)(live_tex, 0, std::ptr::null()) };
+        assert_eq!(host.ops().barriers[0].before, ResourceState::Common);
+        assert_eq!(host.ops().barriers[0].after, ResourceState::CopyDest);
+        assert_eq!(host.ops().barriers[2].before, ResourceState::CopyDest);
+        assert_eq!(host.ops().barriers[2].after, ResourceState::Common);
+
+        // Now record Common -> ShaderResource, Close, and ExecuteCommandLists: subsequent
+        // Unmap MUST transition ShaderResource -> CopyDest -> ShaderResource.
+        assert_eq!(
+            unsafe { ((*list.vtbl).reset)(list_ptr, alloc_ptr, std::ptr::null_mut()) },
+            S_OK
+        );
+        unsafe { ((*list.vtbl).resource_barrier)(list_ptr, 1, &barrier) };
+        assert_eq!(unsafe { ((*list.vtbl).close)(list_ptr) }, S_OK);
+        unsafe { ((*queue.vtbl).execute_command_lists)(queue_ptr, 1, lists.as_ptr()) };
+
+        host.ops().b2t_copies.clear();
+        host.ops().barriers.clear();
+        assert_eq!(
+            unsafe { ((*live_res.vtbl).map)(live_tex, 0, std::ptr::null(), &mut mapped_ptr) },
+            S_OK
+        );
+        guest_nonzero[0..4].copy_from_slice(&[0x05, 0x06, 0x07, 0x08]);
+        unsafe { ((*live_res.vtbl).unmap)(live_tex, 0, std::ptr::null()) };
+        assert_eq!(host.ops().b2t_copies.len(), 2);
         assert_eq!(host.ops().barriers[0].before, ResourceState::ShaderResource);
         assert_eq!(host.ops().barriers[0].after, ResourceState::CopyDest);
         assert_eq!(host.ops().barriers[2].before, ResourceState::CopyDest);
@@ -22356,6 +22423,7 @@ mod tests {
         assert_eq!(host.ops().wait_idle_calls, 0);
 
         unsafe {
+            release_com(queue_ptr);
             release_com(list_ptr);
             release_com(alloc_ptr);
             release_com(live_tex);
