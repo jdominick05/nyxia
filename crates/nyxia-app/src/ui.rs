@@ -22,7 +22,10 @@ use crate::config::{
     default_thread_count, resolve_portable_config_path,
 };
 use crate::demo3d::Demo3dSettings;
-use crate::game_window::{GameWindowState, LaunchTarget, LaunchViewportEnv};
+use crate::game_window::{
+    CliLaunchState, GameWindowState, LaunchRequest, LaunchTarget, LaunchViewportEnv,
+    finalize_cli_launch_on_close,
+};
 use crate::jobs::{ActiveJobState, JobCompletion, JobManager};
 use crate::library::{
     self, EntryKind, LibraryEntry, LibraryKindFilter, VerifyStatus, format_iec_bytes,
@@ -76,6 +79,7 @@ pub struct TitleWindowSession {
     pub launch_target: LaunchTarget,
     pub session: LaunchSession,
     pub game_window: GameWindowState,
+    pub launch_cli: Option<CliLaunchState>,
     pub readback_guard: Option<nyxia_d3d12::dxgi::FrameSinkReadbackGuard>,
     pub native_surface: Option<NativePresentationSurface>,
     pub native_present_status: NativePresentStatus,
@@ -115,6 +119,7 @@ impl TitleWindowSession {
             launch_target,
             session,
             game_window: GameWindowState::from_config(cfg),
+            launch_cli: None,
             readback_guard,
             native_surface,
             native_present_status: initial_status,
@@ -245,6 +250,7 @@ pub struct NyxiaApp {
     applied_theme: Option<ThemeId>,
     pipeline_cache_path: Option<PathBuf>,
     shader_cache_path: Option<PathBuf>,
+    pending_launch: Option<LaunchRequest>,
     shader_cache_snapshot: crate::pipeline_cache::DiskCacheSnapshot,
     shader_cache_feedback: Option<String>,
     gamepad_poller: HostGamepadPoller,
@@ -258,6 +264,7 @@ impl NyxiaApp {
         cc: &eframe::CreationContext<'_>,
         pipeline_cache_path: Option<PathBuf>,
         shader_cache_path: Option<PathBuf>,
+        launch_request: Option<LaunchRequest>,
     ) -> Self {
         let config_path = resolve_portable_config_path();
         let (config, config_status) = config::load_config(&config_path);
@@ -349,6 +356,7 @@ impl NyxiaApp {
             deterministic: false,
             pipeline_cache_path,
             shader_cache_path,
+            pending_launch: launch_request,
             shader_cache_snapshot,
             shader_cache_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
@@ -465,6 +473,7 @@ impl NyxiaApp {
             applied_theme: None,
             pipeline_cache_path: None,
             shader_cache_path: None,
+            pending_launch: None,
             shader_cache_snapshot: crate::pipeline_cache::DiskCacheSnapshot::default(),
             shader_cache_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
@@ -502,6 +511,9 @@ impl NyxiaApp {
         if !self.deterministic {
             self.poll_background(ui.ctx());
             self.handle_drag_and_drop(ui.ctx());
+            if let Some(req) = self.pending_launch.take() {
+                self.start_launch_request(req);
+            }
         }
 
         let palette = self.palette();
@@ -3956,6 +3968,7 @@ impl NyxiaApp {
         let session = LaunchSession::start_title(
             entry.display_name.clone(),
             entry.path.clone(),
+            None,
             Some(self.config.selected_device),
             true,
             self.config.frame_cap_mode,
@@ -3971,6 +3984,88 @@ impl NyxiaApp {
             native_surface,
             &self.config.game_window,
         ));
+    }
+
+    fn start_launch_request(&mut self, req: LaunchRequest) {
+        let entry = synthesize_launch_entry(&req.path);
+        // Apply --fullscreen as a session-local override without mutating persisted config.
+        let mut session_win_cfg = self.config.game_window.clone();
+        if req.fullscreen {
+            session_win_cfg.borderless_fullscreen = true;
+        }
+        let device = Some(req.device.unwrap_or(self.config.selected_device));
+        let is_bench = crate::bench::is_bench_szvd_path(&entry.path)
+            || entry.display_name == crate::bench::BENCH_DISPLAY_TITLE;
+        if is_bench {
+            if self
+                .title_windows
+                .iter()
+                .any(|w| w.session.title_name == crate::bench::BENCH_DISPLAY_TITLE)
+            {
+                return;
+            }
+            let id = self.alloc_session_id();
+            let settings = Arc::new(std::sync::Mutex::new(BenchSessionSettings {
+                active_page: BenchPage::Compute,
+                backend: self.config.upscaler_backend,
+                quality: self.config.upscaler_quality,
+                sharpness: self.config.upscaler_sharpness,
+                frame_cap: self.config.frame_cap_mode,
+                workload_level: 4,
+            }));
+            let session = LaunchSession::start_bench(device, req.validation, settings);
+            let mut win =
+                TitleWindowSession::new(id, LaunchTarget::Bench, session, None, &session_win_cfg);
+            win.launch_cli = Some(CliLaunchState::from_request(
+                &req,
+                Arc::clone(&win.session.frame_sink),
+            ));
+            self.title_windows.push(win);
+            return;
+        }
+        if self
+            .title_windows
+            .iter()
+            .any(|w| w.session.title_name == entry.display_name)
+        {
+            return;
+        }
+        let id = self.alloc_session_id();
+        let native_surface = if self.deterministic {
+            None
+        } else {
+            NativePresentationSurface::create(
+                session_win_cfg.width.max(1.0) as u32,
+                session_win_cfg.height.max(1.0) as u32,
+            )
+        };
+        let native_target = native_surface
+            .as_ref()
+            .map(NativePresentationSurface::target);
+        let session = LaunchSession::start_title(
+            entry.display_name.clone(),
+            entry.path.clone(),
+            req.entry.clone(),
+            device,
+            req.validation,
+            self.config.frame_cap_mode,
+            self.pipeline_cache_path.clone(),
+            self.shader_cache_path.clone(),
+            self.config.shader_cache_enabled,
+            native_target,
+        );
+        let mut win = TitleWindowSession::new(
+            id,
+            LaunchTarget::Title(entry),
+            session,
+            native_surface,
+            &session_win_cfg,
+        );
+        win.launch_cli = Some(CliLaunchState::from_request(
+            &req,
+            Arc::clone(&win.session.frame_sink),
+        ));
+        self.title_windows.push(win);
     }
 
     fn show_launch_viewport(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
@@ -4008,6 +4103,13 @@ impl NyxiaApp {
         if outcome.config_dirty && !self.deterministic {
             self.persist_config();
         }
+        if outcome.exit_app {
+            for entry in self.pending_surface_destroys.drain(..) {
+                entry.wait_and_destroy(Duration::from_secs(2));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         for target in outcome.restart_targets {
             match target {
                 LaunchTarget::HomebrewDemo => self.start_homebrew_demo(),
@@ -4026,7 +4128,11 @@ impl Drop for NyxiaApp {
                 surface.detach_to_hidden_popup();
             }
             win.readback_guard = None;
-            win.session.stop();
+            if win.launch_cli.is_some() {
+                finalize_cli_launch_on_close(&mut win, false);
+            } else {
+                win.session.stop();
+            }
             if let Some(surface) = win.native_surface.take() {
                 self.pending_surface_destroys
                     .push(PendingSurfaceDestroy::new(
@@ -4038,6 +4144,47 @@ impl Drop for NyxiaApp {
         for entry in self.pending_surface_destroys.drain(..) {
             entry.wait_and_destroy(Duration::from_secs(2));
         }
+    }
+}
+
+fn synthesize_launch_entry(path: &Path) -> LibraryEntry {
+    let is_dir = path.is_dir();
+    let display_name = if is_dir {
+        path.file_name()
+    } else {
+        path.file_stem().or_else(|| path.file_name())
+    }
+    .and_then(|s| s.to_str())
+    .filter(|s| !s.is_empty())
+    .unwrap_or("Title")
+    .to_string();
+    LibraryEntry {
+        display_name,
+        path: path.to_path_buf(),
+        kind: if is_dir {
+            EntryKind::LooseDir
+        } else {
+            EntryKind::SzvdBase
+        },
+        logical_bytes: 0,
+        container_bytes: 0,
+        file_count: 0,
+        dir_count: 0,
+        whiteout_count: 0,
+        chunk_size: 0,
+        chunk_count: 0,
+        zero_chunks: 0,
+        raw_chunks: 0,
+        zstd_chunks: 0,
+        parent_ref_chunks: 0,
+        root_hash_hex: if is_dir {
+            "loose-dir".to_string()
+        } else {
+            String::new()
+        },
+        parent_root_hash_hex: String::new(),
+        verify_status: VerifyStatus::Unverified,
+        delta_overlays: Vec::new(),
     }
 }
 

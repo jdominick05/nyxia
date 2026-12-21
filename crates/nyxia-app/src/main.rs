@@ -77,7 +77,15 @@ struct Cli {
     #[arg(long = "export-bench", value_name = "PATH")]
     export_bench: Option<PathBuf>,
 
-    /// Vulkan physical device index to select for --smoke, --homebrew-demo, --homebrew-3d-demo, or --bench.
+    /// Launch a .szvd virtual disk or loose title directory directly into the pop-out game window.
+    #[arg(long = "launch", value_name = "PATH")]
+    launch: Option<PathBuf>,
+
+    /// Start the --launch pop-out game window directly in borderless fullscreen.
+    #[arg(long = "fullscreen")]
+    fullscreen: bool,
+
+    /// Vulkan physical device index to select for --smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --boot-probe, or --launch.
     #[arg(long)]
     device: Option<usize>,
 
@@ -109,7 +117,7 @@ struct Cli {
     #[arg(long = "dry-run-boot", value_name = "PATH")]
     dry_run_boot: Option<PathBuf>,
 
-    /// Override entry executable VFS path for --dry-run-boot or --boot-probe.
+    /// Override entry executable VFS path for --dry-run-boot, --boot-probe, or --launch.
     #[arg(long, value_name = "VFS_PATH")]
     entry: Option<String>,
 
@@ -121,7 +129,7 @@ struct Cli {
     #[arg(long, value_enum, value_name = "STAGE")]
     stage: Option<boot_cli::BootStage>,
 
-    /// Guest execution timeout in milliseconds for --boot-probe (defaults to 5000).
+    /// Guest execution timeout in milliseconds for --boot-probe (defaults to 5000) or --launch.
     #[arg(long = "timeout-ms", value_name = "N")]
     timeout_ms: Option<u64>,
 
@@ -296,7 +304,24 @@ fn main() -> Result<()> {
         );
     }
 
-    run_gui(cli.pipeline_cache, cli.shader_cache)
+    if let Some(path) = cli.launch {
+        let dump_frame_at = parse_dump_frame_at_args(&cli.dump_frame_at)?;
+        let launch_request = game_window::LaunchRequest {
+            path,
+            entry: cli.entry,
+            device: cli.device,
+            validation: cli.validation,
+            fullscreen: cli.fullscreen,
+            timeout_ms: cli.timeout_ms,
+            probe_summary_json: cli.probe_summary_json,
+            dump_first_nonblack_frame: cli.dump_first_nonblack_frame,
+            dump_last_frame: cli.dump_last_frame,
+            dump_frame_at,
+        };
+        return run_gui(cli.pipeline_cache, cli.shader_cache, Some(launch_request));
+    }
+
+    run_gui(cli.pipeline_cache, cli.shader_cache, None)
 }
 
 pub(crate) fn write_report_and_flush<W: std::io::Write>(
@@ -317,11 +342,22 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         + u8::from(cli.audit_imports.is_some())
         + u8::from(cli.dry_run_boot.is_some())
         + u8::from(cli.boot_probe.is_some())
-        + u8::from(cli.scan_dxil.is_some());
+        + u8::from(cli.scan_dxil.is_some())
+        + u8::from(cli.launch.is_some());
     if modes > 1 {
         bail!(
-            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, --dump-ui-png, --audit-imports, --dry-run-boot, --boot-probe, and --scan-dxil are mutually exclusive"
+            "--smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --export-bench, --dump-ui-png, --audit-imports, --dry-run-boot, --boot-probe, --scan-dxil, and --launch are mutually exclusive"
         );
+    }
+
+    if let Some(path) = &cli.launch
+        && path.as_os_str().is_empty()
+    {
+        bail!("--launch path must not be empty");
+    }
+
+    if cli.fullscreen && cli.launch.is_none() {
+        bail!("--fullscreen requires --launch");
     }
 
     if !cli.smoke
@@ -329,10 +365,11 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         && !cli.homebrew_3d_demo
         && !cli.bench
         && cli.boot_probe.is_none()
+        && cli.launch.is_none()
         && (cli.device.is_some() || cli.validation)
     {
         bail!(
-            "--device and --validation require --smoke, --homebrew-demo, --homebrew-3d-demo, --bench, or --boot-probe"
+            "--device and --validation require --smoke, --homebrew-demo, --homebrew-3d-demo, --bench, --boot-probe, or --launch"
         );
     }
 
@@ -379,8 +416,12 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         bail!("--fail-on-regression requires --baseline-json");
     }
 
-    if cli.entry.is_some() && cli.dry_run_boot.is_none() && cli.boot_probe.is_none() {
-        bail!("--entry requires --dry-run-boot or --boot-probe");
+    if cli.entry.is_some()
+        && cli.dry_run_boot.is_none()
+        && cli.boot_probe.is_none()
+        && cli.launch.is_none()
+    {
+        bail!("--entry requires --dry-run-boot, --boot-probe, or --launch");
     }
 
     if cli.stage.is_some() && cli.boot_probe.is_none() {
@@ -388,8 +429,8 @@ fn validate_cli(cli: &Cli) -> Result<()> {
     }
 
     if let Some(ms) = cli.timeout_ms {
-        if cli.boot_probe.is_none() {
-            bail!("--timeout-ms requires --boot-probe");
+        if cli.boot_probe.is_none() && cli.launch.is_none() {
+            bail!("--timeout-ms requires --boot-probe or --launch");
         }
         if ms == 0 {
             bail!("--timeout-ms must be greater than 0");
@@ -412,8 +453,8 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         bail!("--trace-d3d12 requires --boot-probe");
     }
 
-    if cli.probe_summary_json.is_some() && cli.boot_probe.is_none() {
-        bail!("--probe-summary-json requires --boot-probe");
+    if cli.probe_summary_json.is_some() && cli.boot_probe.is_none() && cli.launch.is_none() {
+        bail!("--probe-summary-json requires --boot-probe or --launch");
     }
 
     if let Some(path) = &cli.probe_summary_json
@@ -432,24 +473,24 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         validate_file_path(path, "--dump-first-frame")?;
     }
 
-    if cli.dump_first_nonblack_frame.is_some() && cli.boot_probe.is_none() {
-        bail!("--dump-first-nonblack-frame requires --boot-probe");
+    if cli.dump_first_nonblack_frame.is_some() && cli.boot_probe.is_none() && cli.launch.is_none() {
+        bail!("--dump-first-nonblack-frame requires --boot-probe or --launch");
     }
 
     if let Some(path) = &cli.dump_first_nonblack_frame {
         validate_file_path(path, "--dump-first-nonblack-frame")?;
     }
 
-    if cli.dump_last_frame.is_some() && cli.boot_probe.is_none() {
-        bail!("--dump-last-frame requires --boot-probe");
+    if cli.dump_last_frame.is_some() && cli.boot_probe.is_none() && cli.launch.is_none() {
+        bail!("--dump-last-frame requires --boot-probe or --launch");
     }
 
     if let Some(path) = &cli.dump_last_frame {
         validate_file_path(path, "--dump-last-frame")?;
     }
 
-    if !cli.dump_frame_at.is_empty() && cli.boot_probe.is_none() {
-        bail!("--dump-frame-at requires --boot-probe");
+    if !cli.dump_frame_at.is_empty() && cli.boot_probe.is_none() && cli.launch.is_none() {
+        bail!("--dump-frame-at requires --boot-probe or --launch");
     }
 
     if !cli.dump_frame_at.is_empty() {
@@ -465,16 +506,17 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         }
     }
 
-    if cli.pipeline_cache.is_some() && modes > 0 && cli.boot_probe.is_none() {
-        bail!("--pipeline-cache requires --boot-probe or GUI mode");
+    if cli.pipeline_cache.is_some() && modes > 0 && cli.boot_probe.is_none() && cli.launch.is_none()
+    {
+        bail!("--pipeline-cache requires --boot-probe, --launch, or GUI mode");
     }
 
     if let Some(path) = &cli.pipeline_cache {
         validate_file_path(path, "--pipeline-cache")?;
     }
 
-    if cli.shader_cache.is_some() && modes > 0 && cli.boot_probe.is_none() {
-        bail!("--shader-cache requires --boot-probe or GUI mode");
+    if cli.shader_cache.is_some() && modes > 0 && cli.boot_probe.is_none() && cli.launch.is_none() {
+        bail!("--shader-cache requires --boot-probe, --launch, or GUI mode");
     }
 
     if let Some(path) = &cli.shader_cache {
@@ -775,13 +817,13 @@ mod tests {
         ]);
         assert_eq!(
             validate_cli(&cli).unwrap_err().to_string(),
-            "--probe-summary-json requires --boot-probe"
+            "--probe-summary-json requires --boot-probe or --launch"
         );
 
         let cli = Cli::parse_from(["nyxia-app", "--bench", "--probe-summary-json", "out.json"]);
         assert_eq!(
             validate_cli(&cli).unwrap_err().to_string(),
-            "--probe-summary-json requires --boot-probe"
+            "--probe-summary-json requires --boot-probe or --launch"
         );
 
         let cli = Cli::parse_from([
@@ -843,7 +885,7 @@ mod tests {
         ]);
         assert_eq!(
             validate_cli(&cli).unwrap_err().to_string(),
-            "--probe-summary-json requires --boot-probe"
+            "--probe-summary-json requires --boot-probe or --launch"
         );
     }
 
@@ -853,6 +895,8 @@ mod tests {
             .expect_err("--help exits via clap DisplayHelp");
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
         let text = err.to_string();
+        assert!(text.contains("--launch"), "{text}");
+        assert!(text.contains("--fullscreen"), "{text}");
         assert!(text.contains("--trace-d3d12"), "{text}");
         assert!(text.contains("--verbose"), "{text}");
         assert!(text.contains("--quiet"), "{text}");
@@ -1103,7 +1147,7 @@ mod tests {
             let cli = Cli::parse_from(args);
             assert_eq!(
                 validate_cli(&cli).unwrap_err().to_string(),
-                "--dump-first-nonblack-frame requires --boot-probe"
+                "--dump-first-nonblack-frame requires --boot-probe or --launch"
             );
         }
 
@@ -1186,7 +1230,7 @@ mod tests {
             let cli = Cli::parse_from(args);
             assert_eq!(
                 validate_cli(&cli).unwrap_err().to_string(),
-                "--dump-last-frame requires --boot-probe"
+                "--dump-last-frame requires --boot-probe or --launch"
             );
         }
 
@@ -1261,7 +1305,7 @@ mod tests {
             let cli = Cli::parse_from(args);
             assert_eq!(
                 validate_cli(&cli).unwrap_err().to_string(),
-                "--dump-frame-at requires --boot-probe"
+                "--dump-frame-at requires --boot-probe or --launch"
             );
         }
 
@@ -1469,7 +1513,7 @@ mod tests {
             let cli = Cli::parse_from(args);
             assert_eq!(
                 validate_cli(&cli).unwrap_err().to_string(),
-                "--pipeline-cache requires --boot-probe or GUI mode"
+                "--pipeline-cache requires --boot-probe, --launch, or GUI mode"
             );
         }
 
@@ -1527,7 +1571,7 @@ mod tests {
             Cli::parse_from(["nyxia-app", "--smoke", "--shader-cache", "s.spvcache"]);
         assert_eq!(
             validate_cli(&cli_bad_mode).unwrap_err().to_string(),
-            "--shader-cache requires --boot-probe or GUI mode"
+            "--shader-cache requires --boot-probe, --launch, or GUI mode"
         );
 
         let mut cli_empty = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd"]);
@@ -1608,6 +1652,131 @@ mod tests {
     }
 
     #[test]
+    fn cli_validates_launch_flags_and_mutual_exclusion() {
+        // Basic --launch valid for both file and directory paths.
+        let cli = Cli::parse_from(["nyxia-app", "--launch", "title.szvd"]);
+        assert!(validate_cli(&cli).is_ok());
+        assert_eq!(cli.launch, Some(PathBuf::from("title.szvd")));
+
+        // Empty --launch rejected.
+        let mut cli_empty = Cli::parse_from(["nyxia-app", "--launch", "title.szvd"]);
+        cli_empty.launch = Some(PathBuf::from(""));
+        assert_eq!(
+            validate_cli(&cli_empty).unwrap_err().to_string(),
+            "--launch path must not be empty"
+        );
+
+        // --fullscreen requires --launch.
+        for args in [
+            vec!["nyxia-app", "--fullscreen"],
+            vec!["nyxia-app", "--boot-probe", "title.szvd", "--fullscreen"],
+            vec!["nyxia-app", "--smoke", "--fullscreen"],
+        ] {
+            let cli = Cli::parse_from(args);
+            assert_eq!(
+                validate_cli(&cli).unwrap_err().to_string(),
+                "--fullscreen requires --launch"
+            );
+        }
+
+        // Mutually exclusive with every other mode.
+        for other in [
+            vec!["--smoke"],
+            vec!["--homebrew-demo"],
+            vec!["--homebrew-3d-demo"],
+            vec!["--bench"],
+            vec!["--export-bench", "b.szvd"],
+            vec!["--dump-ui-png", "ui_out"],
+            vec!["--audit-imports", "t.szvd"],
+            vec!["--dry-run-boot", "t.szvd"],
+            vec!["--boot-probe", "t.szvd"],
+            vec!["--scan-dxil", "t.szvd"],
+        ] {
+            let mut args = vec!["nyxia-app", "--launch", "title.szvd"];
+            args.extend(other);
+            let cli = Cli::parse_from(&args);
+            assert!(
+                validate_cli(&cli).is_err(),
+                "expected mutual exclusion for {args:?}"
+            );
+        }
+
+        // Boot-probe-only flags remain rejected with --launch.
+        for bad in [
+            vec!["--stage", "entry"],
+            vec!["--trace-hle"],
+            vec!["--trace-d3d12"],
+            vec!["--verbose"],
+            vec!["--quiet"],
+            vec!["--dump-first-frame", "f0.png"],
+        ] {
+            let mut args = vec!["nyxia-app", "--launch", "title.szvd"];
+            args.extend(bad);
+            let cli = Cli::parse_from(&args);
+            assert!(
+                validate_cli(&cli).is_err(),
+                "expected rejection for {args:?}"
+            );
+        }
+
+        // --timeout-ms 0 rejected with --launch.
+        let cli_zero =
+            Cli::parse_from(["nyxia-app", "--launch", "title.szvd", "--timeout-ms", "0"]);
+        assert_eq!(
+            validate_cli(&cli_zero).unwrap_err().to_string(),
+            "--timeout-ms must be greater than 0"
+        );
+
+        // Full valid --launch combination.
+        let cli_full = Cli::parse_from([
+            "nyxia-app",
+            "--launch",
+            "title.szvd",
+            "--entry",
+            "bin/game.exe",
+            "--pipeline-cache",
+            "vk.bin",
+            "--shader-cache",
+            "spv.cache",
+            "--fullscreen",
+            "--timeout-ms",
+            "3000",
+            "--probe-summary-json",
+            "summary.json",
+            "--dump-first-nonblack-frame",
+            "nb.png",
+            "--dump-last-frame",
+            "last.png",
+            "--dump-frame-at",
+            "10=f10.png",
+            "--device",
+            "0",
+            "--validation",
+        ]);
+        assert!(validate_cli(&cli_full).is_ok());
+        assert!(cli_full.fullscreen);
+        assert!(cli_full.validation);
+        assert_eq!(cli_full.device, Some(0));
+        assert_eq!(cli_full.timeout_ms, Some(3000));
+        assert_eq!(cli_full.entry.as_deref(), Some("bin/game.exe"));
+        assert_eq!(cli_full.pipeline_cache, Some(PathBuf::from("vk.bin")));
+        assert_eq!(cli_full.shader_cache, Some(PathBuf::from("spv.cache")));
+        assert_eq!(
+            cli_full.probe_summary_json,
+            Some(PathBuf::from("summary.json"))
+        );
+        assert_eq!(
+            cli_full.dump_first_nonblack_frame,
+            Some(PathBuf::from("nb.png"))
+        );
+        assert_eq!(cli_full.dump_last_frame, Some(PathBuf::from("last.png")));
+        assert_eq!(
+            parse_dump_frame_at_args(&cli_full.dump_frame_at).unwrap(),
+            vec![(10, PathBuf::from("f10.png"))]
+        );
+    }
+
+    #[test]
     fn write_report_and_flush_writes_then_flushes() {
         use std::cell::RefCell;
         use std::io::{self, Write};
@@ -1664,7 +1833,11 @@ mod tests {
     }
 }
 
-fn run_gui(pipeline_cache: Option<PathBuf>, shader_cache: Option<PathBuf>) -> Result<()> {
+fn run_gui(
+    pipeline_cache: Option<PathBuf>,
+    shader_cache: Option<PathBuf>,
+    launch_request: Option<game_window::LaunchRequest>,
+) -> Result<()> {
     updater::cleanup_previous_update_artifacts();
     let config_path = config::resolve_portable_config_path();
     let (initial_cfg, _) = config::load_config(&config_path);
@@ -1689,6 +1862,7 @@ fn run_gui(pipeline_cache: Option<PathBuf>, shader_cache: Option<PathBuf>) -> Re
                 cc,
                 pipeline_cache,
                 shader_cache,
+                launch_request,
             )))
         }),
     )

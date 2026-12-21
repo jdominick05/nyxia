@@ -17,7 +17,17 @@ use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS, merge_gamepad_with_keyboard};
 
 use crate::artwork;
 use crate::bench::BenchPage;
-use crate::boot_summary::write_bytes_atomic;
+use crate::boot_cli::{
+    BootStage, FirstNonBlackFrameDumpOutcome, FirstNonBlackFrameDumper, LateFrameDumpOutcome,
+    LateFrameDumper, fssm_summary_delta, host_resources_summary_from_stats,
+    milestones_summary_from_snapshot, upload_flush_summary_from_snapshot,
+};
+use crate::boot_summary::{
+    BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootGpuMilestonesSummary,
+    BootHleSummary, BootProbeStatus, BootProbeSummary, FssmShaderCompilationSummary,
+    GpuRuntimeKind, HostResourcesSummary, UploadFlushSummary, write_bytes_atomic,
+    write_summary_json,
+};
 use crate::config::{GameWindowConfig, MouseReleaseShortcut};
 use crate::headless_png::encode_rgba_png;
 use crate::library::LibraryEntry;
@@ -32,11 +42,260 @@ use crate::overlay::{
 use crate::perf_hud::{
     FrameTimeHistory, PerfHudSnapshot, fssm_counters_delta, query_memory_snapshot, render_perf_hud,
 };
-use crate::runtime::{LaunchSession, RuntimeState};
+use crate::runtime::{LaunchSession, LaunchSessionTelemetry, RuntimeState};
 use crate::theme::{self, ThemePalette};
 use crate::ui::{TitleWindowSession, open_external_https_url};
 use crate::upscale::{FrameCapMode, UpscalerBackend, UpscalerQuality};
 use crate::version;
+
+/// CLI parameters for `--launch <PATH>` forwarded into the live GUI on startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchRequest {
+    pub path: PathBuf,
+    pub entry: Option<String>,
+    pub device: Option<usize>,
+    pub validation: bool,
+    pub fullscreen: bool,
+    pub timeout_ms: Option<u64>,
+    pub probe_summary_json: Option<PathBuf>,
+    pub dump_first_nonblack_frame: Option<PathBuf>,
+    pub dump_last_frame: Option<PathBuf>,
+    pub dump_frame_at: Vec<(u64, PathBuf)>,
+}
+
+/// Per-window capture, timeout, and summary state attached only to `--launch` sessions.
+pub struct CliLaunchState {
+    pub timeout_ms: Option<u64>,
+    pub probe_summary_json: Option<PathBuf>,
+    nonblack_dumper: Option<FirstNonBlackFrameDumper>,
+    nonblack_spawn_error: Option<String>,
+    late_dumper: Option<LateFrameDumper>,
+    late_spawn_error: Option<String>,
+    baseline_milestones: GpuExecutionMilestonesSnapshot,
+    baseline_fssm: FssmEmitCounters,
+    baseline_upload_flush: nyxia_d3d12::trace::UploadFlushSnapshot,
+    finalized: bool,
+}
+
+impl CliLaunchState {
+    /// Construct launch capture state, spawning frame-dump watchers only when requested so
+    /// native zero-readback presentation remains undisturbed by default.
+    #[must_use]
+    pub fn from_request(req: &LaunchRequest, frame_sink: Arc<nyxia_d3d12::FrameSink>) -> Self {
+        let mut nonblack_dumper = None;
+        let mut nonblack_spawn_error = None;
+        if let Some(path) = &req.dump_first_nonblack_frame {
+            match FirstNonBlackFrameDumper::spawn(Arc::clone(&frame_sink), path.clone()) {
+                Ok(dumper) => nonblack_dumper = Some(dumper),
+                Err(_) => {
+                    nonblack_spawn_error =
+                        Some("--dump-first-nonblack-frame watcher spawn failed".to_string());
+                }
+            }
+        }
+
+        let mut late_dumper = None;
+        let mut late_spawn_error = None;
+        if req.dump_last_frame.is_some() || !req.dump_frame_at.is_empty() {
+            match LateFrameDumper::spawn(
+                Arc::clone(&frame_sink),
+                req.dump_last_frame.clone(),
+                req.dump_frame_at.clone(),
+            ) {
+                Ok(dumper) => late_dumper = Some(dumper),
+                Err(_) => {
+                    late_spawn_error = Some("late-frame dump watcher spawn failed".to_string());
+                }
+            }
+        }
+
+        Self {
+            timeout_ms: req.timeout_ms,
+            probe_summary_json: req.probe_summary_json.clone(),
+            nonblack_dumper,
+            nonblack_spawn_error,
+            late_dumper,
+            late_spawn_error,
+            baseline_milestones: snapshot_gpu_execution_milestones(),
+            baseline_fssm: fssm_emit_counters(),
+            baseline_upload_flush: nyxia_d3d12::trace::snapshot_upload_flush_stats(),
+            finalized: false,
+        }
+    }
+}
+
+/// Build a privacy-safe [`BootProbeSummary`] from a completed `--launch` GUI session.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_launch_probe_summary(
+    timed_out: bool,
+    timeout_ms: Option<u64>,
+    elapsed_ms: u64,
+    runtime_state: &RuntimeState,
+    telemetry: &LaunchSessionTelemetry,
+    frames_presented: u64,
+    nonblack_outcome: &FirstNonBlackFrameDumpOutcome,
+    late_outcome: &LateFrameDumpOutcome,
+    gpu_milestones: BootGpuMilestonesSummary,
+    host_resources: Option<HostResourcesSummary>,
+    fssm_shader_compilation: FssmShaderCompilationSummary,
+    upload_flush: UploadFlushSummary,
+) -> BootProbeSummary {
+    let status = if timed_out {
+        BootProbeStatus::Timeout
+    } else if telemetry.faulted {
+        BootProbeStatus::Faulted
+    } else if matches!(
+        runtime_state,
+        RuntimeState::Failed(_) | RuntimeState::Diagnostics(_)
+    ) {
+        BootProbeStatus::Error
+    } else {
+        BootProbeStatus::Exited
+    };
+    let gpu_runtime = if telemetry.gpu_initialized {
+        GpuRuntimeKind::Vulkan13
+    } else {
+        GpuRuntimeKind::Unknown
+    };
+    BootProbeSummary {
+        schema_version: BOOT_SUMMARY_SCHEMA_VERSION,
+        stage: BootStage::Entry,
+        status,
+        exit_code: telemetry.exit_code,
+        timeout_ms: timeout_ms.unwrap_or(0),
+        elapsed_ms,
+        entry: telemetry.resolved_entry.clone(),
+        gpu_runtime,
+        faults: BootFaultSummary::default(),
+        hle: BootHleSummary {
+            trace_requested: false,
+            recent_calls_retained: 0,
+        },
+        d3d12: BootD3d12Summary {
+            trace_enabled: std::env::var_os(crate::boot_summary::D3D12_TRACE_ENV).is_some(),
+        },
+        frames_presented: frames_presented
+            .max(nonblack_outcome.frames_presented)
+            .max(late_outcome.frames_presented),
+        first_frame_dumped: false,
+        first_frame_dimensions: None,
+        first_nonblack_frame_dumped: nonblack_outcome.first_nonblack_frame_dumped,
+        first_nonblack_frame_dimensions: nonblack_outcome.first_nonblack_frame_dimensions,
+        first_nonblack_frame_index: nonblack_outcome.first_nonblack_frame_index,
+        last_frame_dumped: late_outcome.last_frame_dumped,
+        last_frame_dimensions: late_outcome.last_frame_dimensions,
+        last_frame_index: late_outcome.last_frame_index,
+        frame_at_dumps: late_outcome.summary_entries(),
+        gpu_milestones,
+        host_resources,
+        fssm_shader_compilation,
+        upload_flush,
+        pipeline_cache: telemetry.pipeline_cache_summary.clone(),
+        shader_cache: telemetry.shader_cache_summary.clone(),
+    }
+}
+
+/// Idempotently stop a `--launch` session, flush caches and readbacks, finalize requested PNG
+/// dumps, and write `--probe-summary-json` when configured.
+///
+/// Safe to invoke from window close, `Shift+Tab -> Return to library`, `--timeout-ms` expiry,
+/// or `NyxiaApp::drop`; subsequent calls on an already-finalized session are no-ops.
+pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_out: bool) {
+    let Some(cli_state) = win.launch_cli.as_mut() else {
+        win.session.stop();
+        return;
+    };
+    if cli_state.finalized {
+        return;
+    }
+    cli_state.finalized = true;
+
+    let runtime_state = win
+        .session
+        .state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let host_resources = win
+        .session
+        .resource_stats()
+        .map(host_resources_summary_from_stats);
+
+    // Stop new presents and drain completed async readbacks before revoking the host GPU.
+    win.session.frame_sink.request_stop();
+    win.session.frame_sink.flush_pending_readbacks();
+    win.session.stop();
+    let _ = win.session.wait_for_teardown(Duration::from_secs(5));
+
+    let nonblack_outcome = if let Some(mut dumper) = cli_state.nonblack_dumper.take() {
+        let mut res = dumper.finish();
+        if res.error.is_none() {
+            res.error = cli_state.nonblack_spawn_error.clone();
+        }
+        res
+    } else {
+        FirstNonBlackFrameDumpOutcome {
+            frames_presented: win.session.frame_sink.frame_count(),
+            error: cli_state.nonblack_spawn_error.clone(),
+            ..FirstNonBlackFrameDumpOutcome::default()
+        }
+    };
+    if let Some(err) = &nonblack_outcome.error {
+        eprintln!("[nyxia-launch] warning: {err}");
+    }
+
+    let late_outcome = if let Some(mut dumper) = cli_state.late_dumper.take() {
+        dumper.finish()
+    } else {
+        LateFrameDumpOutcome {
+            frames_presented: win.session.frame_sink.frame_count(),
+            last_frame_error: cli_state.late_spawn_error.clone(),
+            ..LateFrameDumpOutcome::default()
+        }
+    };
+    if let Some(err) = &late_outcome.last_frame_error {
+        eprintln!("[nyxia-launch] warning: {err}");
+    }
+    for entry in &late_outcome.frame_at {
+        if let Some(err) = &entry.error {
+            eprintln!(
+                "[nyxia-launch] warning: --dump-frame-at target={} failed: {err}",
+                entry.target_frame
+            );
+        }
+    }
+
+    if let Some(summary_path) = cli_state.probe_summary_json.as_deref() {
+        let elapsed_ms = u64::try_from(win.session.session_started_at().elapsed().as_millis())
+            .unwrap_or(u64::MAX);
+        let telemetry = win.session.telemetry_snapshot();
+        let milestones = milestones_summary_from_snapshot(
+            snapshot_gpu_execution_milestones().saturating_sub(cli_state.baseline_milestones),
+        );
+        let fssm = fssm_summary_delta(fssm_emit_counters(), cli_state.baseline_fssm);
+        let upload_flush = upload_flush_summary_from_snapshot(
+            nyxia_d3d12::trace::snapshot_upload_flush_stats()
+                .saturating_sub(cli_state.baseline_upload_flush),
+        );
+        let summary = build_launch_probe_summary(
+            timed_out,
+            cli_state.timeout_ms,
+            elapsed_ms,
+            &runtime_state,
+            &telemetry,
+            win.session.frame_sink.frame_count(),
+            &nonblack_outcome,
+            &late_outcome,
+            milestones,
+            host_resources,
+            fssm,
+            upload_flush,
+        );
+        if write_summary_json(summary_path, &summary).is_err() {
+            eprintln!("[nyxia-launch] warning: failed to write --probe-summary-json");
+        }
+    }
+}
 
 /// Target descriptor retained on [`TitleWindowSession`] so `Restart title` can relaunch cleanly.
 #[derive(Debug, Clone)]
@@ -218,6 +477,7 @@ pub struct LaunchViewportOutcome {
     pub restart_targets: Vec<LaunchTarget>,
     pub pending_destroys: Vec<PendingSurfaceDestroy>,
     pub config_dirty: bool,
+    pub exit_app: bool,
 }
 
 /// Shared config/context bundle passed to [`show_launch_viewports`].
@@ -253,6 +513,7 @@ pub fn show_launch_viewports(
 
     for (idx, win) in title_windows.iter_mut().enumerate() {
         let mut close_requested = false;
+        let mut timed_out = false;
         let mut return_to_library = false;
         let mut restart_title = false;
         let vp_title = format!("Nyxia — {}", win.session.title_name);
@@ -274,6 +535,16 @@ pub fn show_launch_viewports(
                 vp_ctx.request_repaint();
             } else {
                 vp_ctx.request_repaint_after(Duration::from_millis(8));
+            }
+            if let Some(ms) = win.launch_cli.as_ref().and_then(|c| c.timeout_ms) {
+                let remaining = Duration::from_millis(ms)
+                    .saturating_sub(win.session.session_started_at().elapsed());
+                if remaining.is_zero() {
+                    close_requested = true;
+                    timed_out = true;
+                } else {
+                    vp_ctx.request_repaint_after(remaining.min(Duration::from_millis(25)));
+                }
             }
 
             // Record window geometry while windowed (not fullscreen)
@@ -946,7 +1217,14 @@ pub fn show_launch_viewports(
                 surface.detach_to_hidden_popup();
             }
             win.readback_guard = None;
-            win.session.stop();
+            if win.launch_cli.is_some() {
+                finalize_cli_launch_on_close(win, timed_out);
+                if timed_out {
+                    outcome.exit_app = true;
+                }
+            } else {
+                win.session.stop();
+            }
             if let Some(surface) = win.native_surface.take() {
                 outcome.pending_destroys.push(PendingSurfaceDestroy::new(
                     surface,
@@ -1235,5 +1513,122 @@ mod tests {
             MouseReleaseShortcut::CtrlAlt,
             &input
         ));
+    }
+
+    #[test]
+    fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
+        let mut telemetry = LaunchSessionTelemetry {
+            resolved_entry: Some("bin/app.exe".to_string()),
+            exit_code: Some(0),
+            faulted: false,
+            gpu_initialized: true,
+            pipeline_cache_summary: None,
+            shader_cache_summary: None,
+        };
+        let nonblack = FirstNonBlackFrameDumpOutcome {
+            frames_presented: 4,
+            first_nonblack_frame_dumped: true,
+            first_nonblack_frame_dimensions: Some([1280, 720]),
+            first_nonblack_frame_index: Some(2),
+            error: None,
+        };
+        let late = LateFrameDumpOutcome {
+            frames_presented: 4,
+            last_frame_dumped: true,
+            last_frame_dimensions: Some([1280, 720]),
+            last_frame_index: Some(3),
+            last_frame_error: None,
+            frame_at: vec![crate::boot_cli::FrameAtDumpOutcome {
+                target_frame: 2,
+                dumped: true,
+                captured_frame_index: Some(2),
+                dimensions: Some([1280, 720]),
+                error: None,
+            }],
+        };
+
+        let ok = build_launch_probe_summary(
+            false,
+            Some(5000),
+            1234,
+            &RuntimeState::Running {
+                adapter_name: "Secret GPU Name".to_string(),
+            },
+            &telemetry,
+            4,
+            &nonblack,
+            &late,
+            BootGpuMilestonesSummary::default(),
+            None,
+            FssmShaderCompilationSummary::default(),
+            UploadFlushSummary::default(),
+        );
+        assert_eq!(ok.stage, BootStage::Entry);
+        assert_eq!(ok.status, BootProbeStatus::Exited);
+        assert_eq!(ok.gpu_runtime, GpuRuntimeKind::Vulkan13);
+        assert_eq!(ok.entry.as_deref(), Some("bin/app.exe"));
+        assert_eq!(ok.exit_code, Some(0));
+        assert_eq!(ok.timeout_ms, 5000);
+        assert_eq!(ok.elapsed_ms, 1234);
+        assert!(ok.first_nonblack_frame_dumped);
+        assert_eq!(ok.first_nonblack_frame_index, Some(2));
+        assert!(ok.last_frame_dumped);
+        assert_eq!(ok.last_frame_index, Some(3));
+        assert_eq!(ok.frame_at_dumps.len(), 1);
+        let serialized = serde_json::to_string(&ok).unwrap();
+        assert!(!serialized.contains("Secret GPU Name"));
+
+        let timed_out = build_launch_probe_summary(
+            true,
+            Some(250),
+            260,
+            &RuntimeState::Starting,
+            &telemetry,
+            0,
+            &FirstNonBlackFrameDumpOutcome::default(),
+            &LateFrameDumpOutcome::default(),
+            BootGpuMilestonesSummary::default(),
+            None,
+            FssmShaderCompilationSummary::default(),
+            UploadFlushSummary::default(),
+        );
+        assert_eq!(timed_out.status, BootProbeStatus::Timeout);
+
+        telemetry.faulted = true;
+        let faulted = build_launch_probe_summary(
+            false,
+            None,
+            40,
+            &RuntimeState::Failed("boom".to_string()),
+            &telemetry,
+            0,
+            &FirstNonBlackFrameDumpOutcome::default(),
+            &LateFrameDumpOutcome::default(),
+            BootGpuMilestonesSummary::default(),
+            None,
+            FssmShaderCompilationSummary::default(),
+            UploadFlushSummary::default(),
+        );
+        assert_eq!(faulted.status, BootProbeStatus::Faulted);
+        assert_eq!(faulted.timeout_ms, 0);
+
+        telemetry.faulted = false;
+        telemetry.gpu_initialized = false;
+        let errored = build_launch_probe_summary(
+            false,
+            None,
+            10,
+            &RuntimeState::Failed("boom".to_string()),
+            &telemetry,
+            0,
+            &FirstNonBlackFrameDumpOutcome::default(),
+            &LateFrameDumpOutcome::default(),
+            BootGpuMilestonesSummary::default(),
+            None,
+            FssmShaderCompilationSummary::default(),
+            UploadFlushSummary::default(),
+        );
+        assert_eq!(errored.status, BootProbeStatus::Error);
+        assert_eq!(errored.gpu_runtime, GpuRuntimeKind::Unknown);
     }
 }
