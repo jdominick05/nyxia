@@ -2045,16 +2045,25 @@ struct PendingB4g4r4a4Submission {
     host: Arc<dyn HostGpu>,
     fence: FenceId,
     value: u64,
-    destroy_fence_on_done: bool,
     readbacks: Vec<PendingB4g4r4a4Readback>,
 }
 
 static PENDING_B4G4R4A4_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PENDING_B4G4R4A4_SUBMISSIONS: OnceLock<Mutex<Vec<PendingB4g4r4a4Submission>>> =
     OnceLock::new();
+/// Serializes draining+repacking `B4G4R4A4` readbacks against destroying retired staging buffers
+/// so a concurrent `Map()` repack can never read a destroyed staging buffer.
+///
+/// Lock order: `B4G4R4A4_REPACK_LOCK` -> `PENDING_B4G4R4A4_SUBMISSIONS`. Never hold either lock
+/// while calling `HostGpu::wait_fence`.
+static B4G4R4A4_REPACK_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn pending_b4g4r4a4_submissions() -> &'static Mutex<Vec<PendingB4g4r4a4Submission>> {
     PENDING_B4G4R4A4_SUBMISSIONS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn b4g4r4a4_repack_lock() -> &'static Mutex<()> {
+    B4G4R4A4_REPACK_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn repack_b4g4r4a4_readbacks(
@@ -2102,29 +2111,10 @@ fn repack_b4g4r4a4_readbacks(
     Ok(())
 }
 
-/// Register a submitted batch of `DXGI_FORMAT_B4G4R4A4_UNORM` texture-to-buffer readbacks to be
-/// repacked once `fence` reaches `value`, without blocking `ExecuteCommandLists`.
-pub(crate) fn enqueue_b4g4r4a4_readbacks(
-    host: Arc<dyn HostGpu>,
-    fence: FenceId,
-    value: u64,
-    readbacks: Vec<PendingB4g4r4a4Readback>,
-) {
-    if readbacks.is_empty() {
-        host.destroy_fence(fence);
-        return;
-    }
-    let mut guard = pending_b4g4r4a4_submissions()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    guard.push(PendingB4g4r4a4Submission {
-        host,
-        fence,
-        value,
-        destroy_fence_on_done: true,
-        readbacks,
-    });
-    PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
+/// Return whether any deferred `DXGI_FORMAT_B4G4R4A4_UNORM` readback repacks are currently
+/// pending or actively repacking.
+pub(crate) fn has_pending_b4g4r4a4_readbacks() -> bool {
+    PENDING_B4G4R4A4_COUNT.load(Ordering::Acquire) != 0
 }
 
 /// Register a submitted batch of `DXGI_FORMAT_B4G4R4A4_UNORM` readbacks bound to a queue-owned
@@ -2145,22 +2135,16 @@ pub(crate) fn enqueue_b4g4r4a4_readbacks_shared(
         host,
         fence,
         value,
-        destroy_fence_on_done: false,
         readbacks,
     });
-    PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
+    PENDING_B4G4R4A4_COUNT.fetch_add(1, Ordering::Release);
 }
 
-/// Drain and repack any pending `B4G4R4A4` readbacks bound to `(host, fence)` with
-/// `sub.value <= completed_value` after the caller has already confirmed fence completion.
-pub(crate) fn flush_b4g4r4a4_readbacks_for_fence(
+fn flush_b4g4r4a4_readbacks_for_fence_locked(
     host: &Arc<dyn HostGpu>,
     fence: FenceId,
     completed_value: u64,
 ) {
-    if PENDING_B4G4R4A4_COUNT.load(Ordering::Acquire) == 0 {
-        return;
-    }
     let ready: Vec<PendingB4g4r4a4Submission> = {
         let mut guard = pending_b4g4r4a4_submissions()
             .lock()
@@ -2177,14 +2161,57 @@ pub(crate) fn flush_b4g4r4a4_readbacks_for_fence(
                 i += 1;
             }
         }
-        PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
         drained
     };
-    for sub in ready {
+    if ready.is_empty() {
+        return;
+    }
+    for sub in &ready {
         let _ = repack_b4g4r4a4_readbacks(sub.host.as_ref(), &sub.readbacks);
-        if sub.destroy_fence_on_done {
-            sub.host.destroy_fence(sub.fence);
+    }
+    PENDING_B4G4R4A4_COUNT.fetch_sub(ready.len(), Ordering::Release);
+}
+
+/// Drain and repack any pending `B4G4R4A4` readbacks bound to `(host, fence)` with
+/// `sub.value <= completed_value` after the caller has already confirmed fence completion.
+pub(crate) fn flush_b4g4r4a4_readbacks_for_fence(
+    host: &Arc<dyn HostGpu>,
+    fence: FenceId,
+    completed_value: u64,
+) {
+    if PENDING_B4G4R4A4_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let _repack_guard = b4g4r4a4_repack_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    flush_b4g4r4a4_readbacks_for_fence_locked(host, fence, completed_value);
+}
+
+/// Ensure any pending `B4G4R4A4` readbacks bound to `(host, fence)` with
+/// `sub.value <= completed_value` finish repacking before destroying retired scratch/staging
+/// buffers.
+pub(crate) fn destroy_retired_buffers_after_b4g4r4a4(
+    host: &Arc<dyn HostGpu>,
+    fence: FenceId,
+    completed_value: u64,
+    buffers: &[BufferId],
+) {
+    if buffers.is_empty() {
+        return;
+    }
+    if PENDING_B4G4R4A4_COUNT.load(Ordering::Acquire) == 0 {
+        for &buf_id in buffers {
+            host.destroy_buffer(buf_id);
         }
+        return;
+    }
+    let _repack_guard = b4g4r4a4_repack_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    flush_b4g4r4a4_readbacks_for_fence_locked(host, fence, completed_value);
+    for &buf_id in buffers {
+        host.destroy_buffer(buf_id);
     }
 }
 
@@ -2199,8 +2226,9 @@ pub(crate) fn drop_b4g4r4a4_readbacks_for_fence(host: &Arc<dyn HostGpu>, fence: 
         .unwrap_or_else(|p| p.into_inner());
     let before = guard.len();
     guard.retain(|sub| !(Arc::ptr_eq(&sub.host, host) && sub.fence == fence));
-    if guard.len() != before {
-        PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
+    let removed = before - guard.len();
+    if removed > 0 {
+        PENDING_B4G4R4A4_COUNT.fetch_sub(removed, Ordering::Release);
     }
 }
 
@@ -2210,6 +2238,9 @@ pub(crate) fn flush_ready_b4g4r4a4_readbacks(host: &Arc<dyn HostGpu>) {
     if PENDING_B4G4R4A4_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
+    let _repack_guard = b4g4r4a4_repack_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let ready: Vec<PendingB4g4r4a4Submission> = {
         let mut guard = pending_b4g4r4a4_submissions()
             .lock()
@@ -2228,15 +2259,15 @@ pub(crate) fn flush_ready_b4g4r4a4_readbacks(host: &Arc<dyn HostGpu>) {
                 i += 1;
             }
         }
-        PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
         drained
     };
-    for sub in ready {
-        let _ = repack_b4g4r4a4_readbacks(sub.host.as_ref(), &sub.readbacks);
-        if sub.destroy_fence_on_done {
-            sub.host.destroy_fence(sub.fence);
-        }
+    if ready.is_empty() {
+        return;
     }
+    for sub in &ready {
+        let _ = repack_b4g4r4a4_readbacks(sub.host.as_ref(), &sub.readbacks);
+    }
+    PENDING_B4G4R4A4_COUNT.fetch_sub(ready.len(), Ordering::Release);
 }
 
 /// Wait only on the submission fences of pending `B4G4R4A4` readbacks targeting `buf_id` and
@@ -2248,46 +2279,78 @@ pub(crate) fn flush_b4g4r4a4_readbacks_for_buffer(
     if PENDING_B4G4R4A4_COUNT.load(Ordering::Acquire) == 0 {
         return Ok(());
     }
-    let matching: Vec<PendingB4g4r4a4Submission> = {
-        let mut guard = pending_b4g4r4a4_submissions()
+    let targets: Vec<(FenceId, u64)> = {
+        let guard = pending_b4g4r4a4_submissions()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let mut i = 0;
-        let mut drained = Vec::new();
-        while i < guard.len() {
-            let hits = Arc::ptr_eq(&guard[i].host, host)
-                && guard[i].readbacks.iter().any(|rb| rb.dst_buf_id == buf_id);
-            if hits {
-                drained.push(guard.remove(i));
-            } else {
-                i += 1;
+        let mut out: Vec<(FenceId, u64)> = Vec::new();
+        for sub in guard.iter() {
+            if Arc::ptr_eq(&sub.host, host)
+                && sub.readbacks.iter().any(|rb| rb.dst_buf_id == buf_id)
+            {
+                if let Some((_, val)) = out.iter_mut().find(|(f, _)| *f == sub.fence) {
+                    *val = (*val).max(sub.value);
+                } else {
+                    out.push((sub.fence, sub.value));
+                }
             }
         }
-        PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
-        drained
+        out
     };
+    if targets.is_empty() {
+        // Wait for any in-flight repack that already drained a matching entry to finish writing.
+        if PENDING_B4G4R4A4_COUNT.load(Ordering::Acquire) != 0 {
+            let _repack_guard = b4g4r4a4_repack_lock()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+        }
+        return Ok(());
+    }
     let mut first_err = None;
-    for sub in matching {
-        let wait_res = sub.host.wait_fence(sub.fence, sub.value, None);
-        if let Err(e) = wait_res {
-            if first_err.is_none() {
-                first_err = Some(e);
+    let mut confirmed: Vec<(FenceId, u64)> = Vec::new();
+    for (fence, value) in targets {
+        match host.wait_fence(fence, value, None) {
+            Ok(()) => confirmed.push((fence, value)),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
             }
-            // Leave fence alive if completion could not be confirmed; re-enqueue entry.
+        }
+    }
+    if !confirmed.is_empty() {
+        let _repack_guard = b4g4r4a4_repack_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let matching: Vec<PendingB4g4r4a4Submission> = {
             let mut guard = pending_b4g4r4a4_submissions()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            guard.push(sub);
-            PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
-            continue;
-        }
-        if let Err(e) = repack_b4g4r4a4_readbacks(sub.host.as_ref(), &sub.readbacks)
-            && first_err.is_none()
-        {
-            first_err = Some(e);
-        }
-        if sub.destroy_fence_on_done {
-            sub.host.destroy_fence(sub.fence);
+            let mut i = 0;
+            let mut drained = Vec::new();
+            while i < guard.len() {
+                let hits = Arc::ptr_eq(&guard[i].host, host)
+                    && guard[i].readbacks.iter().any(|rb| rb.dst_buf_id == buf_id)
+                    && confirmed
+                        .iter()
+                        .any(|&(f, v)| guard[i].fence == f && guard[i].value <= v);
+                if hits {
+                    drained.push(guard.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            drained
+        };
+        if !matching.is_empty() {
+            for sub in &matching {
+                if let Err(e) = repack_b4g4r4a4_readbacks(sub.host.as_ref(), &sub.readbacks)
+                    && first_err.is_none()
+                {
+                    first_err = Some(e);
+                }
+            }
+            PENDING_B4G4R4A4_COUNT.fetch_sub(matching.len(), Ordering::Release);
         }
     }
     match first_err {
@@ -2302,6 +2365,9 @@ fn flush_b4g4r4a4_readbacks_for_staging(host: &Arc<dyn HostGpu>, staging_ids: &[
     if staging_ids.is_empty() || PENDING_B4G4R4A4_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
+    let _repack_guard = b4g4r4a4_repack_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let matching: Vec<PendingB4g4r4a4Submission> = {
         let mut guard = pending_b4g4r4a4_submissions()
             .lock()
@@ -2320,25 +2386,29 @@ fn flush_b4g4r4a4_readbacks_for_staging(host: &Arc<dyn HostGpu>, staging_ids: &[
                 i += 1;
             }
         }
-        PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
         drained
     };
-    for sub in matching {
-        let _ = repack_b4g4r4a4_readbacks(sub.host.as_ref(), &sub.readbacks);
-        if sub.destroy_fence_on_done {
-            sub.host.destroy_fence(sub.fence);
-        }
+    if matching.is_empty() {
+        return;
     }
+    for sub in &matching {
+        let _ = repack_b4g4r4a4_readbacks(sub.host.as_ref(), &sub.readbacks);
+    }
+    PENDING_B4G4R4A4_COUNT.fetch_sub(matching.len(), Ordering::Release);
 }
 
 struct Recording {
     list_type: D3D12_COMMAND_LIST_TYPE,
     segments: Vec<Segment>,
-    /// Temporary upload staging buffers referenced by recorded commands (e.g. `ClearUAV`).
+    /// Temporary upload staging buffers referenced by recorded commands (e.g. `ClearUAV`,
+    /// `RECTLIST`/`QUADLIST` draw lowering, and `CopyTextureRegion`).
     ///
-    /// Kept alive until `Reset` or `Drop` so `VkHost` never invalidates the command buffer
-    /// while a recorded copy still references the staging handle.
+    /// Kept alive until `Reset` or `Drop`, then retired non-blockingly on the submitting queue's
+    /// monotonic timeline fence (or destroyed immediately if never submitted).
     scratch_buffers: Vec<BufferId>,
+    /// Per-queue `(reaper, latest_ticket)` pairs for submissions that executed this recording
+    /// while `scratch_buffers` was non-empty.
+    scratch_retire_tickets: Vec<(Arc<crate::queue::ScratchBufferReaper>, u64)>,
     /// Deferred `B8G8R8A8_UNORM` -> `DXGI_FORMAT_B4G4R4A4_UNORM` texture-to-buffer repacks.
     ///
     /// Retained until `Reset` or `Drop` (matching `scratch_buffers`) so closed command-list
@@ -3743,6 +3813,83 @@ impl CommandListState {
         guard.submitted_since_reset = true;
     }
 
+    /// Return whether this command list holds temporary scratch buffers requiring timeline-fence
+    /// retirement after queue submission.
+    pub(crate) fn has_scratch_buffers(&self) -> bool {
+        !self
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .scratch_buffers
+            .is_empty()
+    }
+
+    /// Record that this command list's current scratch buffers were submitted on `reaper`'s queue
+    /// at monotonic timeline `ticket`. Repeated submissions on the same queue advance `ticket`
+    /// in place to the latest submission.
+    pub(crate) fn record_scratch_retire(
+        &self,
+        reaper: Arc<crate::queue::ScratchBufferReaper>,
+        ticket: u64,
+    ) {
+        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.scratch_buffers.is_empty() {
+            return;
+        }
+        if let Some((_, existing)) = guard
+            .scratch_retire_tickets
+            .iter_mut()
+            .find(|(r, _)| Arc::ptr_eq(r, &reaper))
+        {
+            *existing = (*existing).max(ticket);
+        } else {
+            guard.scratch_retire_tickets.push((reaper, ticket));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_scratch_buffer_for_test(&self, buf_id: BufferId) {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .scratch_buffers
+            .push(buf_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_b4g4r4a4_readback_for_test(
+        &self,
+        staging_id: BufferId,
+        dst_res: Arc<ResourceInner>,
+        dst_buf_id: BufferId,
+        width: u32,
+        height: u32,
+    ) {
+        let staging_row_pitch = width * 4;
+        let staging_slice_pitch = staging_row_pitch * height;
+        let dst_row_pitch = width * 2;
+        let dst_slice_pitch = u64::from(dst_row_pitch) * u64::from(height);
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending_b4g4r4a4_readbacks
+            .push(PendingB4g4r4a4Readback {
+                staging_id,
+                staging_row_pitch,
+                staging_slice_pitch,
+                dst_res,
+                dst_buf_id,
+                dst_base_off: 0,
+                dst_row_pitch,
+                dst_slice_pitch,
+                extent: Extent3 {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            });
+    }
+
     /// Snapshot any pending texture-to-buffer `DXGI_FORMAT_B4G4R4A4_UNORM` readback repacks
     /// recorded on this command list so resubmission enqueues them per submission without
     /// blocking `ExecuteCommandLists`.
@@ -3899,31 +4046,47 @@ impl Drop for CommandListState {
         if this != 0 {
             unregister_cmdlist(this as *mut c_void);
         }
-        let (segs, pending, was_closed) = {
+        let (segs, pending, was_submitted, mut retire_tickets) = {
             let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
             let segs: Vec<Segment> = guard.segments.drain(..).collect();
             let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
+            let retire_tickets = std::mem::take(&mut guard.scratch_retire_tickets);
             guard.pending_b4g4r4a4_readbacks.clear();
             guard.pending_xbox_texture_transitions.clear();
             guard.pending_texture_state_transitions.clear();
             guard.pending_bop_writes.clear();
-            (segs, pending, guard.closed)
-        };
-        let quiesced = if was_closed && !pending.is_empty() {
-            self.host.wait_idle().is_ok()
-        } else {
-            true
+            (segs, pending, guard.submitted_since_reset, retire_tickets)
         };
         for seg in segs {
             self.host.destroy_command_list(seg.id);
         }
-        // Only destroy scratch buffers once GPU quiescence is confirmed; on `wait_idle()`
-        // failure (e.g. device loss) intentionally skip destroying potentially in-flight
-        // buffer memory. Command-list handles defer destruction inside `HostGpu`.
-        if quiesced {
-            flush_b4g4r4a4_readbacks_for_staging(&self.host, &pending);
-            for buf_id in pending {
-                self.host.destroy_buffer(buf_id);
+        if !pending.is_empty() {
+            if let Some((last_reaper, last_ticket)) = retire_tickets.pop() {
+                let mut earlier_ok = true;
+                for (reaper, ticket) in retire_tickets {
+                    if reaper.wait_and_reap_ticket(ticket).is_err() {
+                        earlier_ok = false;
+                        break;
+                    }
+                }
+                if earlier_ok {
+                    last_reaper.retire(last_ticket, pending);
+                }
+            } else if was_submitted {
+                // Fallback for command lists submitted directly via raw `HostGpu::submit` outside
+                // `CommandQueue`: confirm GPU quiescence before destroying scratch buffers. On
+                // failure (e.g. device loss) skip destroying potentially in-flight handles.
+                if self.host.wait_idle().is_ok() {
+                    flush_b4g4r4a4_readbacks_for_staging(&self.host, &pending);
+                    for buf_id in pending {
+                        self.host.destroy_buffer(buf_id);
+                    }
+                }
+            } else {
+                // Never submitted: destroy scratch buffers immediately with zero `wait_idle()`.
+                for buf_id in pending {
+                    self.host.destroy_buffer(buf_id);
+                }
             }
         }
     }
@@ -4198,6 +4361,7 @@ fn new_command_list_with_vtbl(
             replay_ops: Vec::new(),
         }],
         scratch_buffers: Vec::new(),
+        scratch_retire_tickets: Vec::new(),
         pending_b4g4r4a4_readbacks: Vec::new(),
         pending_xbox_texture_transitions: Vec::new(),
         pending_texture_state_transitions: Vec::new(),
@@ -4323,25 +4487,49 @@ unsafe fn cmd_reset_inner(
         crate::trace::trace_cmdlist_lifecycle_error("Reset", "null_this");
         return E_INVALIDARG;
     };
-    let should_wait = {
+    let (has_scratch, was_submitted, earlier_tickets) = {
         let rec = obj
             .state
             .recording
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        rec.closed && !rec.scratch_buffers.is_empty()
+        let has_scratch = !rec.scratch_buffers.is_empty();
+        let earlier = if has_scratch && rec.scratch_retire_tickets.len() > 1 {
+            rec.scratch_retire_tickets[..rec.scratch_retire_tickets.len() - 1].to_vec()
+        } else {
+            Vec::new()
+        };
+        (
+            has_scratch,
+            rec.submitted_since_reset && rec.scratch_retire_tickets.is_empty(),
+            earlier,
+        )
     };
-    if should_wait {
-        // Wait for GPU quiescence before resetting/destroying scratch buffers referenced by a
-        // previously closed (and potentially submitted) command list. On failure, leave the list
-        // intact and fail the reset.
-        if obj.state.host.wait_idle().is_err() {
-            crate::trace::record_cmdlist_reset_error();
-            crate::trace::trace_cmdlist_lifecycle_error("Reset", "wait_idle_failed");
-            return E_FAIL;
+    if has_scratch {
+        if !earlier_tickets.is_empty() {
+            // Multi-queue resubmission: wait only on earlier queues' fences before retiring
+            // scratch buffers onto the last queue's reaper. On failure, leave the list intact.
+            for (reaper, ticket) in earlier_tickets {
+                if reaper.wait_and_reap_ticket(ticket).is_err() {
+                    crate::trace::record_cmdlist_reset_error();
+                    crate::trace::trace_cmdlist_lifecycle_error(
+                        "Reset",
+                        "scratch_fence_wait_failed",
+                    );
+                    return E_FAIL;
+                }
+            }
+        } else if was_submitted {
+            // Fallback for command lists submitted directly via raw `HostGpu::submit` outside
+            // `CommandQueue`: wait for GPU quiescence before resetting/destroying scratch buffers.
+            if obj.state.host.wait_idle().is_err() {
+                crate::trace::record_cmdlist_reset_error();
+                crate::trace::trace_cmdlist_lifecycle_error("Reset", "wait_idle_failed");
+                return E_FAIL;
+            }
         }
     }
-    {
+    let (drained, retire_tickets, submitted_without_tickets, begin_err) = {
         let mut rec = obj
             .state
             .recording
@@ -4371,49 +4559,71 @@ unsafe fn cmd_reset_inner(
             id
         };
         let drained: Vec<BufferId> = rec.scratch_buffers.drain(..).collect();
+        let retire_tickets = std::mem::take(&mut rec.scratch_retire_tickets);
+        let submitted_without_tickets = rec.submitted_since_reset && retire_tickets.is_empty();
         rec.pending_b4g4r4a4_readbacks.clear();
         rec.pending_xbox_texture_transitions.clear();
         rec.pending_texture_state_transitions.clear();
         rec.pending_bop_writes.clear();
-        flush_b4g4r4a4_readbacks_for_staging(&obj.state.host, &drained);
-        for buf_id in drained {
-            obj.state.host.destroy_buffer(buf_id);
+        let begin_err = obj.state.host.begin_command_list(seg_id).is_err();
+        if !begin_err {
+            rec.closed = false;
+            rec.submitted_since_reset = false;
+            rec.in_pass = false;
+            rec.bound_rtvs.clear();
+            rec.bound_rtv0_dims = None;
+            rec.bound_rtv0_tex_id = None;
+            rec.last_drawn_rtv0 = None;
+            rec.bound_dsv = None;
+            rec.compute_root.clear();
+            rec.graphics_root.clear();
+            rec.compute_pso = None;
+            rec.graphics_pso = None;
+            rec.bound_graphics_variant = None;
+            rec.topology = None;
+            rec.raw_topology = 0;
+            rec.descriptor_heaps.clear();
+            rec.viewports.clear();
+            rec.scissors.clear();
+            rec.stencil_ref = None;
+            rec.blend_factor = None;
+            rec.vertex_buffers.clear();
+            rec.guest_vertex_buffers.clear();
+            rec.index_buffer = None;
+            rec.guest_index_buffer = None;
+            rec.last_error = None;
+            rec.ext_slot_131 = None;
+            rec.ext_slot_132 = None;
+            rec.ext_slot_131_accepted = 0;
+            rec.ext_slot_132_accepted = 0;
+            obj.state.zero_inline_header_scratch();
         }
-        if obj.state.host.begin_command_list(seg_id).is_err() {
-            crate::trace::record_cmdlist_reset_error();
-            crate::trace::trace_cmdlist_lifecycle_error("Reset", "begin_failed");
-            return E_FAIL;
+        (
+            drained,
+            retire_tickets,
+            submitted_without_tickets,
+            begin_err,
+        )
+    };
+    if !drained.is_empty() {
+        let mut retire_tickets = retire_tickets;
+        if let Some((last_reaper, last_ticket)) = retire_tickets.pop() {
+            last_reaper.retire(last_ticket, drained);
+        } else if submitted_without_tickets {
+            flush_b4g4r4a4_readbacks_for_staging(&obj.state.host, &drained);
+            for buf_id in drained {
+                obj.state.host.destroy_buffer(buf_id);
+            }
+        } else {
+            for buf_id in drained {
+                obj.state.host.destroy_buffer(buf_id);
+            }
         }
-        rec.closed = false;
-        rec.submitted_since_reset = false;
-        rec.in_pass = false;
-        rec.bound_rtvs.clear();
-        rec.bound_rtv0_dims = None;
-        rec.bound_rtv0_tex_id = None;
-        rec.last_drawn_rtv0 = None;
-        rec.bound_dsv = None;
-        rec.compute_root.clear();
-        rec.graphics_root.clear();
-        rec.compute_pso = None;
-        rec.graphics_pso = None;
-        rec.bound_graphics_variant = None;
-        rec.topology = None;
-        rec.raw_topology = 0;
-        rec.descriptor_heaps.clear();
-        rec.viewports.clear();
-        rec.scissors.clear();
-        rec.stencil_ref = None;
-        rec.blend_factor = None;
-        rec.vertex_buffers.clear();
-        rec.guest_vertex_buffers.clear();
-        rec.index_buffer = None;
-        rec.guest_index_buffer = None;
-        rec.last_error = None;
-        rec.ext_slot_131 = None;
-        rec.ext_slot_132 = None;
-        rec.ext_slot_131_accepted = 0;
-        rec.ext_slot_132_accepted = 0;
-        obj.state.zero_inline_header_scratch();
+    }
+    if begin_err {
+        crate::trace::record_cmdlist_reset_error();
+        crate::trace::trace_cmdlist_lifecycle_error("Reset", "begin_failed");
+        return E_FAIL;
     }
     if !initial_pso.is_null() {
         // SAFETY: Valid `ID3D12PipelineState` or null.
@@ -13043,6 +13253,7 @@ mod tests {
             list_type: 0,
             segments: Vec::new(),
             scratch_buffers: Vec::new(),
+            scratch_retire_tickets: Vec::new(),
             pending_b4g4r4a4_readbacks: Vec::new(),
             pending_xbox_texture_transitions: Vec::new(),
             pending_texture_state_transitions: Vec::new(),
@@ -18526,7 +18737,8 @@ mod tests {
         assert_eq!(f32::from_le_bytes(data1[40..44].try_into().unwrap()), 0.0);
         assert_eq!(f32::from_le_bytes(data1[44..48].try_into().unwrap()), 1.0);
 
-        // Close + Reset waits for idle before destroying temp scratch buffers.
+        // Close + Reset of a never-submitted command list destroys temp scratch buffers
+        // immediately with zero `wait_idle()` calls.
         assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
         assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
         assert_eq!(
@@ -18535,7 +18747,7 @@ mod tests {
             },
             S_OK
         );
-        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
         assert_eq!(host.destroyed_buffers.lock().unwrap().len(), 2);
         assert_eq!(cl.state.recording.lock().unwrap().raw_topology, 0);
     }

@@ -1609,8 +1609,8 @@ fn clear_uav_buffer_writes_exact_pattern_chunks_and_defers_staging_destroy() {
     assert_eq!(barriers[1].before, ResourceState::CopyDest);
     assert_eq!(barriers[1].after, ResourceState::UnorderedAccess);
 
-    // Staging buffer must remain alive across Close, and Reset must call wait_idle before
-    // destroying it.
+    // Staging buffer must remain alive across Close. Because this command list was never
+    // submitted, Reset destroys it immediately with zero wait_idle() calls.
     assert_eq!(unsafe { (cvt.close)(cl) }, S_OK);
     assert!(!host.destroyed_buffers.lock().unwrap().contains(&staging_id));
     host.clear_logs();
@@ -1619,15 +1619,7 @@ fn clear_uav_buffer_writes_exact_pattern_chunks_and_defers_staging_destroy() {
         unsafe { (cvt.reset)(cl, std::ptr::null_mut(), std::ptr::null_mut()) },
         S_OK
     );
-    assert_eq!(
-        host.wait_idle_calls.load(Ordering::Relaxed),
-        waits_before + 1
-    );
-    let events = host.lifecycle_events.lock().unwrap().clone();
-    let wait_pos = events.iter().position(|e| e == "wait_idle").unwrap();
-    let destroy_tag = format!("destroy:{:?}", staging_id);
-    let destroy_pos = events.iter().position(|e| e == &destroy_tag).unwrap();
-    assert!(wait_pos < destroy_pos);
+    assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), waits_before);
     assert!(host.destroyed_buffers.lock().unwrap().contains(&staging_id));
 
     // Chunked clear (> 256 KiB) reuses a single staging buffer.
@@ -1670,8 +1662,14 @@ fn clear_uav_buffer_writes_exact_pattern_chunks_and_defers_staging_destroy() {
     assert_eq!(chunk_copies[1].src.buffer, chunk_staging);
     assert_eq!(chunk_copies[2].src.buffer, chunk_staging);
 
-    // Dropping a closed command list waits for GPU quiescence before destroying its scratch buffer.
+    // Dropping a command list submitted directly outside CommandQueue (no queue retire ticket)
+    // falls back to wait_idle before destroying its scratch buffer.
     assert_eq!(unsafe { (cvt.close)(cl) }, S_OK);
+    unsafe {
+        (*(cl as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList))
+            .state
+            .mark_submitted();
+    }
     host.clear_logs();
     let waits_before_drop = host.wait_idle_calls.load(Ordering::Relaxed);
     release_com(cl);
@@ -2256,6 +2254,13 @@ fn clear_uav_wait_idle_failure_preserves_scratch_buffers_on_reset_and_drop() {
     }
     let staging_id = host.buffer_copies.lock().unwrap()[0].src.buffer;
     assert_eq!(unsafe { (cvt.close)(cl) }, S_OK);
+    // Mark submitted directly outside CommandQueue (no queue retire ticket) so Reset/Drop must
+    // fall back to wait_idle().
+    unsafe {
+        (*(cl as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList))
+            .state
+            .mark_submitted();
+    }
 
     // Inject wait_idle() failure: Reset must return E_FAIL without destroying staging_id.
     *host.fail_wait_idle.lock().unwrap() = Some(GpuError::DeviceLost);
