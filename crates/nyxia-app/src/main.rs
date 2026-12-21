@@ -18,6 +18,7 @@ mod ffx_ffi;
 mod game_window;
 mod gpu_upscale;
 mod headless_png;
+mod input_mapping;
 mod jobs;
 mod library;
 mod native_surface;

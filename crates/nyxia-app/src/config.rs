@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::input_mapping::InputMapping;
 use crate::perf_hud::PerfOverlayLevel;
 use crate::theme::ThemeId;
 use crate::upscale::{FrameCapMode, UpscalerBackend, UpscalerQuality};
@@ -139,6 +140,9 @@ pub struct GameWindowConfig {
     /// Present directly via a GPU-resident native Vulkan swapchain on Windows when supported.
     #[serde(default = "default_true")]
     pub native_vulkan_present: bool,
+    /// Configurable title-neutral keyboard-to-gamepad input mapping and preset.
+    #[serde(default)]
+    pub input_mapping: InputMapping,
 }
 
 impl Default for GameWindowConfig {
@@ -158,6 +162,7 @@ impl Default for GameWindowConfig {
             mouse_release_shortcut: MouseReleaseShortcut::default(),
             screenshots_dir: None,
             native_vulkan_present: true,
+            input_mapping: InputMapping::default(),
         }
     }
 }
@@ -187,6 +192,7 @@ impl GameWindowConfig {
         {
             self.screenshots_dir = None;
         }
+        let _ = self.input_mapping.normalize(self.mouse_release_shortcut);
     }
 }
 
@@ -486,6 +492,7 @@ mod tests {
                 mouse_release_shortcut: MouseReleaseShortcut::F10,
                 screenshots_dir: Some(PathBuf::from("./shots")),
                 native_vulkan_present: false,
+                input_mapping: crate::input_mapping::InputMapping::pc_action(),
             },
             user_profile: UserProfileConfig {
                 gamertag: "Custom Tag".to_string(),
@@ -581,6 +588,39 @@ mod tests {
         let old: NyxiaConfig = serde_json::from_str(r#"{"version":1}"#).expect("parse old config");
         assert_eq!(old.game_window, GameWindowConfig::default());
         assert_eq!(old.user_profile, UserProfileConfig::default());
+
+        // Legacy `game_window` JSON without `input_mapping` defaults cleanly.
+        let legacy_gw: NyxiaConfig =
+            serde_json::from_str(r#"{"version":1,"game_window":{"width":1280.0}}"#)
+                .expect("parse legacy game_window");
+        assert_eq!(
+            legacy_gw.game_window.input_mapping,
+            InputMapping::standard_gamepad()
+        );
+    }
+
+    #[test]
+    fn game_window_normalize_clears_input_mapping_conflicts_with_release_shortcut() {
+        let raw = r#"{
+            "game_window": {
+                "mouse_release_shortcut": "F10",
+                "input_mapping": {
+                    "preset": "StandardGamepad",
+                    "a": "Space",
+                    "b": "Space",
+                    "x": "F3",
+                    "y": "F10"
+                }
+            }
+        }"#;
+        let mut cfg: NyxiaConfig = serde_json::from_str(raw).expect("parse conflict config");
+        cfg.normalize();
+        let m = &cfg.game_window.input_mapping;
+        assert_eq!(m.a, Some(crate::input_mapping::BindableKey::Space));
+        assert_eq!(m.b, None);
+        assert_eq!(m.x, None);
+        assert_eq!(m.y, None);
+        assert_eq!(m.preset, crate::input_mapping::InputPreset::Custom);
     }
 
     #[test]

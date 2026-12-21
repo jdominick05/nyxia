@@ -10,6 +10,7 @@ use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS};
 
 use crate::bench::{BenchPage, BenchSuiteReport};
 use crate::config::MouseReleaseShortcut;
+use crate::input_mapping::InputMapping;
 use crate::native_surface::NativePresentStatus;
 use crate::perf_hud::PerfOverlayLevel;
 use crate::theme::{self, AnimatedButton, ButtonVariant, ThemePalette};
@@ -130,6 +131,7 @@ pub struct OverlayParams<'a> {
     pub can_pause: bool,
     pub is_paused: bool,
     pub hw_slots: &'a [GamepadState; MAX_GAMEPAD_SLOTS],
+    pub input_mapping: &'a InputMapping,
     pub bench_active_page: Option<BenchPage>,
     pub bench_report_running: bool,
     pub bench_report_status: Option<&'a Result<String, String>>,
@@ -750,18 +752,6 @@ fn render_audio_page(
     }
 }
 
-/// Read-only keyboard-to-gamepad control reference shown in the Controller overlay page.
-pub(crate) const KEYBOARD_GAMEPAD_BINDINGS: &[(&str, &str)] = &[
-    ("A / B / X / Y", "Space or Enter / Backspace / X / Y"),
-    ("Menu / View", "Esc / Tab"),
-    ("D-Pad", "Arrow keys"),
-    ("Left Stick", "W / A / S / D"),
-    ("Right Stick", "I / J / K / L"),
-    ("LB / RB", "Q / E"),
-    ("LT / RT", "Z / C"),
-    ("LS / RS Click", "F / H"),
-];
-
 fn render_controller_page(ui: &mut egui::Ui, palette: &ThemePalette, params: &OverlayParams<'_>) {
     let connected_count = params.hw_slots.iter().filter(|s| s.connected).count();
     ui.label(
@@ -814,10 +804,13 @@ fn render_controller_page(ui: &mut egui::Ui, palette: &ThemePalette, params: &Ov
     ui.separator();
     ui.add_space(8.0);
     ui.label(
-        RichText::new("Keyboard Controls")
-            .size(12.5)
-            .strong()
-            .color(palette.text_primary),
+        RichText::new(format!(
+            "Keyboard Controls ({})",
+            params.input_mapping.preset.label()
+        ))
+        .size(12.5)
+        .strong()
+        .color(palette.text_primary),
     );
     ui.add_space(4.0);
     egui::Grid::new(("nyxia_overlay_kb_controls", params.session_id))
@@ -825,14 +818,14 @@ fn render_controller_page(ui: &mut egui::Ui, palette: &ThemePalette, params: &Ov
         .spacing([18.0, 4.0])
         .striped(true)
         .show(ui, |ui| {
-            for (control, keys) in KEYBOARD_GAMEPAD_BINDINGS {
+            for (control, keys) in params.input_mapping.overlay_binding_rows() {
                 ui.label(
-                    RichText::new(*control)
+                    RichText::new(control)
                         .size(11.5)
                         .color(palette.text_secondary),
                 );
                 ui.label(
-                    RichText::new(*keys)
+                    RichText::new(keys)
                         .size(11.5)
                         .monospace()
                         .color(palette.text_primary),
@@ -968,8 +961,9 @@ mod tests {
 
     #[test]
     fn controller_binding_table_covers_all_controls() {
-        let joined = KEYBOARD_GAMEPAD_BINDINGS
-            .iter()
+        let joined = InputMapping::default()
+            .overlay_binding_rows()
+            .into_iter()
             .map(|(c, k)| format!("{c}: {k}"))
             .collect::<Vec<_>>()
             .join("\n");

@@ -123,6 +123,8 @@ impl NyxiaApp {
             pending_launch: launch_request,
             shader_cache_snapshot,
             shader_cache_feedback: None,
+            capturing_control: None,
+            controls_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
         }
     }
@@ -240,6 +242,8 @@ impl NyxiaApp {
             pending_launch: None,
             shader_cache_snapshot: crate::pipeline_cache::DiskCacheSnapshot::default(),
             shader_cache_feedback: None,
+            capturing_control: None,
+            controls_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
         }
     }
@@ -292,8 +296,14 @@ impl NyxiaApp {
             .show(ui, |ui| {
                 self.render_update_banner(ui, &palette);
                 match self.active_tab {
-                    Tab::Library => self.render_library_tab(ui, &palette),
-                    Tab::Packer => self.render_packer_tab(ui, &palette),
+                    Tab::Library => {
+                        self.capturing_control = None;
+                        self.render_library_tab(ui, &palette);
+                    }
+                    Tab::Packer => {
+                        self.capturing_control = None;
+                        self.render_packer_tab(ui, &palette);
+                    }
                     Tab::Settings => self.render_settings_tab(ui, &palette),
                 }
             });
