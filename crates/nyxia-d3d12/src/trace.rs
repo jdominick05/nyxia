@@ -5,10 +5,12 @@
 //! `[nyxia-d3d12]` on stderr and contain only pointers, GUIDs, HRESULTs, and slot indices;
 //! guest memory is never read through opaque arguments.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fmt::Write as _;
-use std::sync::OnceLock;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::com::{
     DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY,
@@ -3683,8 +3685,22 @@ const CMDLIST_COPY_BARRIER_MAX_SAMPLE_ORDINAL: u64 = 508;
 /// Process-wide cap on `cmdlist_set_pso_null` trace lines.
 pub(crate) const MAX_CMDLIST_SET_PSO_NULL_TRACE_LINES: u32 = 16;
 
-/// Process-wide cap on `pso_host_err_detail` trace lines.
-pub(crate) const MAX_PSO_HOST_ERR_DETAIL_TRACE_LINES: u32 = 32;
+/// Process-wide cap on unique `pso_host_err_detail` signatures.
+pub(crate) const MAX_PSO_HOST_ERR_DETAIL_TRACE_SIGS: usize = 64;
+
+/// Process-wide cap on unique `pso_stream_reject` signatures.
+pub(crate) const MAX_PSO_STREAM_REJECT_TRACE_SIGS: usize = 64;
+
+/// Process-wide cap on per-stub command-list trace lines (`ExecuteBundle`, `SetPredication`).
+pub(crate) const MAX_CMDLIST_STUB_TRACE_LINES: u32 = 8;
+
+/// Insert `key` into `seen` if below `cap` and not already present.
+fn try_insert_dedup_key<K: Eq + Hash>(seen: &mut HashSet<K>, key: K, cap: usize) -> bool {
+    if seen.len() >= cap || seen.contains(&key) {
+        return false;
+    }
+    seen.insert(key)
+}
 
 /// Pure formatter for a privacy-safe `cmdlist_copy` trace line.
 #[must_use]
@@ -3831,26 +3847,197 @@ pub(crate) fn format_pso_host_err_detail_trace(detail: &PsoHostErrDetail<'_>) ->
     out
 }
 
+/// Dedup key for `pso_host_err_detail` covering `(err, vs_sg, ps_sg, rts_summary, dsv)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PsoHostErrDetailKey {
+    err: &'static str,
+    vs_sg: Option<u32>,
+    ps_sg: Option<u32>,
+    rt_count: u8,
+    rt_formats: [&'static str; 8],
+    dsv_format: Option<&'static str>,
+}
+
+impl PsoHostErrDetailKey {
+    fn from_detail(detail: &PsoHostErrDetail<'_>) -> Self {
+        let mut rt_formats = [""; 8];
+        let rt_len = detail.rt_formats.len().min(8);
+        rt_formats[..rt_len].copy_from_slice(&detail.rt_formats[..rt_len]);
+        Self {
+            err: detail.err,
+            vs_sg: detail.vs_sg,
+            ps_sg: detail.ps_sg,
+            rt_count: detail.rt_formats.len().min(u8::MAX as usize) as u8,
+            rt_formats,
+            dsv_format: detail.dsv_format,
+        }
+    }
+}
+
 fn emit_pso_host_err_detail_with(
-    counter: &AtomicU32,
+    seen: &Mutex<HashSet<PsoHostErrDetailKey>>,
     detail: &PsoHostErrDetail<'_>,
     emit: impl FnOnce(String),
 ) {
-    if !take_saturating_trace_budget(counter, MAX_PSO_HOST_ERR_DETAIL_TRACE_LINES) {
+    let key = PsoHostErrDetailKey::from_detail(detail);
+    let mut guard = seen.lock().unwrap_or_else(|p| p.into_inner());
+    if !try_insert_dedup_key(&mut guard, key, MAX_PSO_HOST_ERR_DETAIL_TRACE_SIGS) {
         return;
     }
+    drop(guard);
     emit(format_pso_host_err_detail_trace(detail));
 }
 
-/// Emit one `pso_host_err_detail` trace line (capped at 32 per process).
+/// Emit one `pso_host_err_detail` trace line, deduplicated up to 64 unique signatures.
 ///
-/// The disabled path returns before formatting, touching atomics, or allocating.
+/// The disabled path returns before formatting, touching locks, or allocating.
 pub(crate) fn trace_pso_host_err_detail(detail: &PsoHostErrDetail<'_>) {
     if !d3d12_trace_enabled() {
         return;
     }
+    static SEEN: OnceLock<Mutex<HashSet<PsoHostErrDetailKey>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    emit_pso_host_err_detail_with(seen, detail, |l| eprintln!("{l}"));
+}
+
+/// Privacy-safe scalar detail payload for a rejected PSO creation or stream parse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PsoStreamRejectDetail {
+    pub(crate) slot: u32,
+    pub(crate) reason: &'static str,
+    pub(crate) subobject_type: Option<u32>,
+    pub(crate) mask: u32,
+    pub(crate) ds1_bounds: bool,
+    pub(crate) ib_cut: u32,
+    pub(crate) rts_count: u32,
+    pub(crate) hr: HRESULT,
+}
+
+/// Dedup key for `pso_stream_reject` covering `(reason, subobject_type, mask, hr)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PsoStreamRejectKey {
+    reason: &'static str,
+    subobject_type: Option<u32>,
+    mask: u32,
+    hr: HRESULT,
+}
+
+impl PsoStreamRejectKey {
+    const fn from_detail(detail: &PsoStreamRejectDetail) -> Self {
+        Self {
+            reason: detail.reason,
+            subobject_type: detail.subobject_type,
+            mask: detail.mask,
+            hr: detail.hr,
+        }
+    }
+}
+
+/// Pure formatter for a privacy-safe `pso_stream_reject` trace line.
+#[must_use]
+pub(crate) fn format_pso_stream_reject_trace(detail: &PsoStreamRejectDetail) -> String {
+    let mut out = format!(
+        "[nyxia-d3d12] pso_stream_reject slot={} reason={} subobj=",
+        detail.slot, detail.reason
+    );
+    match detail.subobject_type {
+        Some(ty) => {
+            let _ = write!(&mut out, "{ty}");
+        }
+        None => out.push_str("none"),
+    }
+    let _ = write!(
+        &mut out,
+        " mask={:#x} ds1_bounds={} ib_cut={} rts={} hr={}",
+        detail.mask,
+        detail.ds1_bounds,
+        detail.ib_cut,
+        detail.rts_count,
+        format_hr(detail.hr)
+    );
+    out
+}
+
+fn emit_pso_stream_reject_with(
+    seen: &Mutex<HashSet<PsoStreamRejectKey>>,
+    detail: &PsoStreamRejectDetail,
+    emit: impl FnOnce(String),
+) {
+    let key = PsoStreamRejectKey::from_detail(detail);
+    let mut guard = seen.lock().unwrap_or_else(|p| p.into_inner());
+    if !try_insert_dedup_key(&mut guard, key, MAX_PSO_STREAM_REJECT_TRACE_SIGS) {
+        return;
+    }
+    drop(guard);
+    emit(format_pso_stream_reject_trace(detail));
+}
+
+/// Emit one `pso_stream_reject` trace line, deduplicated up to 64 unique signatures.
+///
+/// The disabled path returns before formatting, touching locks, or allocating.
+pub(crate) fn trace_pso_stream_reject(detail: &PsoStreamRejectDetail) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static SEEN: OnceLock<Mutex<HashSet<PsoStreamRejectKey>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    emit_pso_stream_reject_with(seen, detail, |l| eprintln!("{l}"));
+}
+
+/// Pure formatter for a privacy-safe `cmdlist_stub` trace line.
+#[must_use]
+pub(crate) fn format_cmdlist_stub_trace(op: &'static str) -> String {
+    format!("[nyxia-d3d12] cmdlist_stub op={op}")
+}
+
+fn emit_cmdlist_stub_with(counter: &AtomicU32, op: &'static str, emit: impl FnOnce(String)) {
+    if !take_saturating_trace_budget(counter, MAX_CMDLIST_STUB_TRACE_LINES) {
+        return;
+    }
+    emit(format_cmdlist_stub_trace(op));
+}
+
+/// Emit one `cmdlist_stub` trace line for `ExecuteBundle` (capped at 8 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_stub_execute_bundle() {
+    if !d3d12_trace_enabled() {
+        return;
+    }
     static EMITTED: AtomicU32 = AtomicU32::new(0);
-    emit_pso_host_err_detail_with(&EMITTED, detail, |l| eprintln!("{l}"));
+    emit_cmdlist_stub_with(&EMITTED, "ExecuteBundle", |l| eprintln!("{l}"));
+}
+
+/// Emit one `cmdlist_stub` trace line for `SetPredication` (capped at 8 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_stub_set_predication() {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_cmdlist_stub_with(&EMITTED, "SetPredication", |l| eprintln!("{l}"));
+}
+
+/// Pure formatter for a privacy-safe one-shot `diag_rtv_readback` trace line.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub(crate) fn format_diag_rtv_readback_trace(
+    frame: u64,
+    tex_id: gantry_host_api::TextureId,
+    width: u32,
+    height: u32,
+    format: gantry_host_api::resource::Format,
+    state: ResourceState,
+    max_rgb: u8,
+    max_alpha: u8,
+    nonzero_px: u64,
+) -> String {
+    format!(
+        "[nyxia-d3d12] diag_rtv_readback frame={frame} tex_id={} dims={width}x{height} fmt={format:?} state={} max_rgb={max_rgb} max_alpha={max_alpha} nonzero_px={nonzero_px}",
+        opaque_texture_id(tex_id),
+        resource_state_name(state)
+    )
 }
 
 /// Pure formatter for a privacy-safe `cmdlist_barrier_tex` trace line.
@@ -3933,7 +4120,7 @@ static CMDLIST_BIND_TOTAL_EMITTED: AtomicU32 = AtomicU32::new(0);
 /// Saturating bounded trace-budget claim.
 ///
 /// Stops modifying `counter` once `limit` is reached so it can never wrap.
-fn take_saturating_trace_budget(counter: &AtomicU32, limit: u32) -> bool {
+pub(crate) fn take_saturating_trace_budget(counter: &AtomicU32, limit: u32) -> bool {
     let mut current = counter.load(Ordering::Relaxed);
     loop {
         if current >= limit {
@@ -7388,12 +7575,169 @@ mod tests {
             empty_detail,
             "[nyxia-d3d12] pso_host_err_detail ordinal=8 vs_sg=none ps_sg=64 rts=0:[] dsv=none err=invalid_argument"
         );
-        let detail_counter = AtomicU32::new(0);
+        let detail_seen = Mutex::new(HashSet::new());
         let mut detail_emitted = 0usize;
+        // Repeated identical signatures emit only once and never starve distinct ones.
         for _ in 0..48 {
-            emit_pso_host_err_detail_with(&detail_counter, &detail, |_| detail_emitted += 1);
+            emit_pso_host_err_detail_with(&detail_seen, &detail, |_| detail_emitted += 1);
         }
-        assert_eq!(detail_emitted, MAX_PSO_HOST_ERR_DETAIL_TRACE_LINES as usize);
+        assert_eq!(detail_emitted, 1);
+        emit_pso_host_err_detail_with(
+            &detail_seen,
+            &PsoHostErrDetail {
+                ordinal: 8,
+                vs_sg: None,
+                ps_sg: Some(64),
+                rt_formats: &[],
+                dsv_format: None,
+                err: "invalid_argument",
+            },
+            |_| detail_emitted += 1,
+        );
+        assert_eq!(detail_emitted, 2);
+        // Distinct signatures cap at MAX_PSO_HOST_ERR_DETAIL_TRACE_SIGS (64).
+        let cap_seen = Mutex::new(HashSet::new());
+        let mut cap_emitted = 0usize;
+        for sg in 0..(MAX_PSO_HOST_ERR_DETAIL_TRACE_SIGS as u32 + 16) {
+            let d = PsoHostErrDetail {
+                ordinal: u64::from(sg),
+                vs_sg: Some(sg),
+                ps_sg: None,
+                rt_formats: &["R8G8B8A8Unorm"],
+                dsv_format: None,
+                err: "unsupported",
+            };
+            emit_pso_host_err_detail_with(&cap_seen, &d, |_| cap_emitted += 1);
+        }
+        assert_eq!(cap_emitted, MAX_PSO_HOST_ERR_DETAIL_TRACE_SIGS);
+
+        // pso_stream_reject: format + dedup by (reason, subobject_type, mask, hr) + cap 64.
+        let r_bounds = PsoStreamRejectDetail {
+            slot: 86,
+            reason: "unsupported_depth_bounds",
+            subobject_type: Some(20),
+            mask: 0x100001,
+            ds1_bounds: true,
+            ib_cut: 0,
+            rts_count: 1,
+            hr: E_NOTIMPL,
+        };
+        let r_bounds_line = format_pso_stream_reject_trace(&r_bounds);
+        assert_eq!(
+            r_bounds_line,
+            "[nyxia-d3d12] pso_stream_reject slot=86 reason=unsupported_depth_bounds subobj=20 mask=0x100001 ds1_bounds=true ib_cut=0 rts=1 hr=0x80004001 (E_NOTIMPL)"
+        );
+        let r_ib = PsoStreamRejectDetail {
+            slot: 47,
+            reason: "unsupported_ib_strip_cut",
+            subobject_type: Some(9),
+            mask: 0x201,
+            ds1_bounds: false,
+            ib_cut: 2,
+            rts_count: 2,
+            hr: E_NOTIMPL,
+        };
+        let r_ib_line = format_pso_stream_reject_trace(&r_ib);
+        assert_eq!(
+            r_ib_line,
+            "[nyxia-d3d12] pso_stream_reject slot=47 reason=unsupported_ib_strip_cut subobj=9 mask=0x201 ds1_bounds=false ib_cut=2 rts=2 hr=0x80004001 (E_NOTIMPL)"
+        );
+        let r_unk = PsoStreamRejectDetail {
+            slot: 86,
+            reason: "unknown_subobject",
+            subobject_type: Some(23),
+            mask: 0x1,
+            ds1_bounds: false,
+            ib_cut: 0,
+            rts_count: 0,
+            hr: E_INVALIDARG,
+        };
+        let r_unk_line = format_pso_stream_reject_trace(&r_unk);
+        assert_eq!(
+            r_unk_line,
+            "[nyxia-d3d12] pso_stream_reject slot=86 reason=unknown_subobject subobj=23 mask=0x1 ds1_bounds=false ib_cut=0 rts=0 hr=0x80070057 (E_INVALIDARG)"
+        );
+        let r_missing_ps = PsoStreamRejectDetail {
+            slot: 10,
+            reason: "missing_ps",
+            subobject_type: None,
+            mask: 0,
+            ds1_bounds: false,
+            ib_cut: 0,
+            rts_count: 1,
+            hr: E_INVALIDARG,
+        };
+        let r_missing_ps_line = format_pso_stream_reject_trace(&r_missing_ps);
+        assert_eq!(
+            r_missing_ps_line,
+            "[nyxia-d3d12] pso_stream_reject slot=10 reason=missing_ps subobj=none mask=0x0 ds1_bounds=false ib_cut=0 rts=1 hr=0x80070057 (E_INVALIDARG)"
+        );
+        let reject_seen = Mutex::new(HashSet::new());
+        let mut reject_emitted = 0usize;
+        for _ in 0..10 {
+            emit_pso_stream_reject_with(&reject_seen, &r_bounds, |_| reject_emitted += 1);
+        }
+        assert_eq!(reject_emitted, 1);
+        for d in [&r_ib, &r_unk, &r_missing_ps] {
+            emit_pso_stream_reject_with(&reject_seen, d, |_| reject_emitted += 1);
+        }
+        assert_eq!(reject_emitted, 4);
+        let reject_cap_seen = Mutex::new(HashSet::new());
+        let mut reject_cap_emitted = 0usize;
+        for mask in 0..(MAX_PSO_STREAM_REJECT_TRACE_SIGS as u32 + 16) {
+            let d = PsoStreamRejectDetail {
+                slot: 47,
+                reason: "unsupported_subobject",
+                subobject_type: Some(15),
+                mask,
+                ds1_bounds: false,
+                ib_cut: 0,
+                rts_count: 0,
+                hr: E_NOTIMPL,
+            };
+            emit_pso_stream_reject_with(&reject_cap_seen, &d, |_| reject_cap_emitted += 1);
+        }
+        assert_eq!(reject_cap_emitted, MAX_PSO_STREAM_REJECT_TRACE_SIGS);
+
+        // cmdlist_stub: format + cap 8.
+        assert_eq!(
+            format_cmdlist_stub_trace("ExecuteBundle"),
+            "[nyxia-d3d12] cmdlist_stub op=ExecuteBundle"
+        );
+        assert_eq!(
+            format_cmdlist_stub_trace("SetPredication"),
+            "[nyxia-d3d12] cmdlist_stub op=SetPredication"
+        );
+        let stub_counter = AtomicU32::new(0);
+        let mut stub_emitted = 0usize;
+        for _ in 0..20 {
+            emit_cmdlist_stub_with(&stub_counter, "ExecuteBundle", |_| stub_emitted += 1);
+        }
+        assert_eq!(stub_emitted, MAX_CMDLIST_STUB_TRACE_LINES as usize);
+
+        // diag_rtv_readback: format check.
+        let diag_line = format_diag_rtv_readback_trace(
+            500,
+            gantry_host_api::TextureId::new(42, 0),
+            1280,
+            720,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            ResourceState::ShaderResource,
+            255,
+            128,
+            42,
+        );
+        assert_eq!(
+            diag_line,
+            "[nyxia-d3d12] diag_rtv_readback frame=500 tex_id=42 dims=1280x720 fmt=R8G8B8A8Unorm state=ShaderResource max_rgb=255 max_alpha=128 nonzero_px=42"
+        );
+        assert!(
+            diag_line
+                .split_whitespace()
+                .all(|tok| !tok.contains("=0x") && !tok.starts_with("0x"))
+        );
+        assert!(!r_missing_ps_line.contains('\\'));
+        assert!(!r_bounds_line.contains('/'));
 
         // cmdlist_barrier_tex: format + sampled windows 0..16 and 500..=508 (25 total).
         let tex_id = gantry_host_api::TextureId::new(9, 3);
@@ -7450,6 +7794,9 @@ mod tests {
         trace_cmdlist_copy("CopyResource", "buf_to_buf", 1, 2, 16, 1, 1);
         trace_cmdlist_set_pso_null(true);
         trace_pso_host_err_detail(&detail);
+        trace_pso_stream_reject(&r_bounds);
+        trace_cmdlist_stub_execute_bundle();
+        trace_cmdlist_stub_set_predication();
         trace_cmdlist_barrier_tex(
             "ResourceBarrier",
             tex_id,

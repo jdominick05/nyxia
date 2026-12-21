@@ -2357,6 +2357,7 @@ struct Recording {
     bound_rtvs: Vec<TextureViewId>,
     bound_rtv0_dims: Option<(u32, u32)>,
     bound_rtv0_tex_id: Option<TextureId>,
+    last_drawn_rtv0: Option<Weak<ResourceInner>>,
     bound_dsv: Option<TextureViewId>,
     compute_root: PhaseRootState,
     graphics_root: PhaseRootState,
@@ -2941,6 +2942,18 @@ impl CommandListState {
         }
     }
 
+    /// Return a weak reference to the last RTV0 resource drawn on this command list (trace-only).
+    pub(crate) fn last_drawn_rtv0(&self) -> Option<Weak<ResourceInner>> {
+        if !crate::trace::d3d12_trace_enabled() {
+            return None;
+        }
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_drawn_rtv0
+            .clone()
+    }
+
     /// Snapshot pending bottom-of-pipe guest-memory writes so closed command-list resubmission
     /// re-triggers them after each execution completes on the GPU.
     pub(crate) fn snapshot_pending_bop_writes(&self) -> Vec<PendingBottomOfPipeWrite> {
@@ -3367,6 +3380,7 @@ fn new_command_list_with_vtbl(
         bound_rtvs: Vec::new(),
         bound_rtv0_dims: None,
         bound_rtv0_tex_id: None,
+        last_drawn_rtv0: None,
         bound_dsv: None,
         compute_root: PhaseRootState::default(),
         graphics_root: PhaseRootState::default(),
@@ -3545,6 +3559,7 @@ unsafe fn cmd_reset_inner(
         rec.bound_rtvs.clear();
         rec.bound_rtv0_dims = None;
         rec.bound_rtv0_tex_id = None;
+        rec.last_drawn_rtv0 = None;
         rec.bound_dsv = None;
         rec.compute_root.clear();
         rec.graphics_root.clear();
@@ -3600,6 +3615,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.bound_rtvs.clear();
         rec.bound_rtv0_dims = None;
         rec.bound_rtv0_tex_id = None;
+        rec.last_drawn_rtv0 = None;
         rec.bound_dsv = None;
         rec.compute_root.clear();
         rec.graphics_root.clear();
@@ -3679,6 +3695,10 @@ unsafe extern "win64" fn cmd_draw_instanced(
             rec.push_replay_op(ReplayOp::Draw(args));
             let ordinal = crate::trace::record_draw_call_with_ordinal();
             if crate::trace::d3d12_trace_enabled() {
+                if let Some(tex_id) = rec.bound_rtv0_tex_id {
+                    rec.last_drawn_rtv0 =
+                        crate::resource::lookup_trace_rtv_resource(&obj.state.host, tex_id);
+                }
                 let info = rec.draw_diag_info(
                     "instanced",
                     ordinal,
@@ -3759,6 +3779,10 @@ unsafe extern "win64" fn cmd_draw_indexed_instanced(
             rec.push_replay_op(ReplayOp::DrawIndexed(args));
             let ordinal = crate::trace::record_draw_call_with_ordinal();
             if crate::trace::d3d12_trace_enabled() {
+                if let Some(tex_id) = rec.bound_rtv0_tex_id {
+                    rec.last_drawn_rtv0 =
+                        crate::resource::lookup_trace_rtv_resource(&obj.state.host, tex_id);
+                }
                 let info = rec.draw_diag_info(
                     "indexed",
                     ordinal,
@@ -9467,7 +9491,9 @@ unsafe extern "win64" fn stub_copy_tiles(
 }
 
 nyxia_guest_fn! {
-unsafe extern "win64" fn stub_execute_bundle(_this: *mut c_void, _command_list: *mut c_void) {}
+unsafe extern "win64" fn stub_execute_bundle(_this: *mut c_void, _command_list: *mut c_void) {
+    crate::trace::trace_cmdlist_stub_execute_bundle();
+}
 }
 
 nyxia_guest_fn! {
@@ -9529,6 +9555,7 @@ unsafe extern "win64" fn stub_set_predication(
     _aligned_buffer_offset: u64,
     _operation: u32,
 ) {
+    crate::trace::trace_cmdlist_stub_set_predication();
 }
 }
 
@@ -12088,6 +12115,7 @@ mod tests {
             bound_rtvs: Vec::new(),
             bound_rtv0_dims: None,
             bound_rtv0_tex_id: None,
+            last_drawn_rtv0: None,
             bound_dsv: None,
             compute_root: PhaseRootState::default(),
             graphics_root: PhaseRootState::default(),
