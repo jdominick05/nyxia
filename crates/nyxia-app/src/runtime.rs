@@ -8,11 +8,14 @@ use std::fs;
 use std::mem::offset_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::boot_summary::PipelineCacheSummary;
+use crate::native_surface::{
+    NativePresentStatus, NativeWindowTarget, present_mode_candidates_for_cap, present_mode_label,
+};
 use crate::pipeline_cache::{
     PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
     format_pipeline_cache_init_diagnostic, format_shader_cache_load_diagnostic,
@@ -21,8 +24,9 @@ use crate::pipeline_cache::{
 use anyhow::{Context as AnyhowContext, Result, anyhow, ensure};
 use gantry_host::context::{Context as GantryContext, validation_errors};
 use gantry_host::vkhost::VkHost;
-use gantry_host_api::HostGpu;
 use gantry_host_api::pipeline::ShaderStage;
+use gantry_host_api::swapchain::PresentMode;
+use gantry_host_api::{GpuError, HostGpu};
 use nyxia_d3d12::com::{
     IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE, IID_ID3D12FENCE,
     IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE,
@@ -52,8 +56,8 @@ use nyxia_d3d12::types::{
 };
 use nyxia_d3d12::{
     D3D12RuntimeContext, EventSignalerCallback, FrameSink, GuestAllocationOutcome, GuestMemoryPin,
-    GuestMemoryPinner, GuestResourceAllocator, GuestVirtualAllocation, SessionHostGpu,
-    VirtualAllocationQueryCallback, d3d12_export_table,
+    GuestMemoryPinner, GuestResourceAllocator, GuestVirtualAllocation, NativeSwapchainPresenter,
+    SessionHostGpu, VirtualAllocationQueryCallback, d3d12_export_table,
 };
 use nyxia_d3d12::{allocator::ID3D12CommandAllocatorVtbl, cmdlist::ID3D12GraphicsCommandListVtbl};
 use nyxia_hle::pe::{
@@ -183,6 +187,10 @@ pub struct LaunchSession {
     pub audio_volume: Arc<AtomicU32>,
     session_host: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
     shader_cache: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
+    native_presenter: Arc<Mutex<Option<Weak<NativeSwapchainPresenter>>>>,
+    native_presenter_attached: Arc<AtomicBool>,
+    native_present_fallback: Arc<Mutex<Option<NativePresentStatus>>>,
+    native_teardown_done: Arc<AtomicBool>,
     session_started_at: Instant,
     audio_stream: Option<AudioPlaybackStream>,
     join_handle: Option<JoinHandle<()>>,
@@ -198,6 +206,7 @@ impl LaunchSession {
         pipeline_cache_override: Option<PathBuf>,
         shader_cache_override: Option<PathBuf>,
         shader_cache_enabled: bool,
+        native_window: Option<NativeWindowTarget>,
     ) -> Self {
         Self::spawn_session(
             "Nyxia D3D12 Homebrew Demo".to_string(),
@@ -208,6 +217,7 @@ impl LaunchSession {
             pipeline_cache_override,
             shader_cache_override,
             shader_cache_enabled,
+            native_window,
         )
     }
 
@@ -265,6 +275,12 @@ impl LaunchSession {
             audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host: Arc::new(Mutex::new(None)),
             shader_cache: Arc::new(Mutex::new(None)),
+            native_presenter: Arc::new(Mutex::new(None)),
+            native_presenter_attached: Arc::new(AtomicBool::new(false)),
+            native_present_fallback: Arc::new(Mutex::new(Some(
+                NativePresentStatus::FallbackNoWindowTarget,
+            ))),
+            native_teardown_done: Arc::new(AtomicBool::new(false)),
             session_started_at: Instant::now(),
             audio_stream: None,
             join_handle: Some(handle),
@@ -339,6 +355,12 @@ impl LaunchSession {
             audio_volume,
             session_host: Arc::new(Mutex::new(None)),
             shader_cache: Arc::new(Mutex::new(None)),
+            native_presenter: Arc::new(Mutex::new(None)),
+            native_presenter_attached: Arc::new(AtomicBool::new(false)),
+            native_present_fallback: Arc::new(Mutex::new(Some(
+                NativePresentStatus::FallbackNoWindowTarget,
+            ))),
+            native_teardown_done: Arc::new(AtomicBool::new(false)),
             session_started_at: Instant::now(),
             audio_stream,
             join_handle: Some(handle),
@@ -347,6 +369,7 @@ impl LaunchSession {
 
     /// Launch a library title (`.szvd` archive or loose directory) on a background thread.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn start_title(
         title_name: String,
         path: PathBuf,
@@ -356,6 +379,7 @@ impl LaunchSession {
         pipeline_cache_override: Option<PathBuf>,
         shader_cache_override: Option<PathBuf>,
         shader_cache_enabled: bool,
+        native_window: Option<NativeWindowTarget>,
     ) -> Self {
         Self::spawn_session(
             title_name,
@@ -366,6 +390,7 @@ impl LaunchSession {
             pipeline_cache_override,
             shader_cache_override,
             shader_cache_enabled,
+            native_window,
         )
     }
 
@@ -479,6 +504,56 @@ impl LaunchSession {
             .map(|sc| sc.stats())
     }
 
+    /// Return `true` while a GPU-resident [`NativeSwapchainPresenter`] is attached.
+    #[must_use]
+    pub fn has_native_presenter(&self) -> bool {
+        self.native_presenter_attached.load(Ordering::Acquire)
+    }
+
+    /// Queue a non-blocking swapchain resize on the attached native presenter, if any.
+    pub fn request_native_resize(&self, width: u32, height: u32) {
+        if let Some(weak) = self
+            .native_presenter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            && let Some(presenter) = weak.upgrade()
+        {
+            presenter.request_resize(width, height);
+        }
+    }
+
+    /// Return the reason why native swapchain presentation fell back to readback, if any.
+    #[must_use]
+    pub fn native_present_fallback(&self) -> Option<NativePresentStatus> {
+        *self
+            .native_present_fallback
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Return the completion flag flipped to `true` after the runtime thread exits and all
+    /// Vulkan surface/swapchain handles have been destroyed.
+    #[must_use]
+    pub fn native_teardown_done(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.native_teardown_done)
+    }
+
+    /// Return `true` if this session renders through a CPU/egui upscaler path rather than
+    /// direct guest backbuffer presentation.
+    #[must_use]
+    pub fn uses_cpu_upscaler(&self) -> bool {
+        use crate::upscale::UpscalerBackend;
+        if let Some(s) = &self.demo3d_settings {
+            return s.lock().unwrap_or_else(|p| p.into_inner()).backend != UpscalerBackend::Off;
+        }
+        if let Some(s) = &self.bench_settings {
+            return s.lock().unwrap_or_else(|p| p.into_inner()).backend != UpscalerBackend::Off;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn spawn_session(
         title_name: String,
         title_path: Option<PathBuf>,
@@ -488,6 +563,7 @@ impl LaunchSession {
         pipeline_cache_override: Option<PathBuf>,
         shader_cache_override: Option<PathBuf>,
         shader_cache_enabled: bool,
+        native_window: Option<NativeWindowTarget>,
     ) -> Self {
         let (pipeline_cache_path, shader_cache_path) = resolve_gui_cache_paths(
             shader_cache_enabled,
@@ -502,6 +578,19 @@ impl LaunchSession {
         let frame_cap = Arc::new(AtomicU8::new(frame_cap_to_u8(frame_cap_mode)));
         let session_host = Arc::new(Mutex::new(None));
         let shader_cache_slot = Arc::new(Mutex::new(None));
+        let native_presenter = Arc::new(Mutex::new(None));
+        let native_presenter_attached = Arc::new(AtomicBool::new(false));
+        let initial_fallback = native_window
+            .is_none()
+            .then_some(NativePresentStatus::FallbackNoWindowTarget);
+        let native_present_fallback = Arc::new(Mutex::new(initial_fallback));
+        let native_teardown_done = Arc::new(AtomicBool::new(false));
+        let native_wiring = Some(NativePresentWiring {
+            target: Arc::new(Mutex::new(native_window)),
+            presenter_slot: Arc::clone(&native_presenter),
+            attached_flag: Arc::clone(&native_presenter_attached),
+            fallback_slot: Arc::clone(&native_present_fallback),
+        });
 
         let sink_bg = Arc::clone(&frame_sink);
         let input_bg = Arc::clone(&input_target);
@@ -523,6 +612,7 @@ impl LaunchSession {
                     validation,
                     pipeline_cache_path,
                     shader_cache_path,
+                    native_wiring,
                     sink_bg,
                     input_bg,
                     logs_bg,
@@ -550,6 +640,10 @@ impl LaunchSession {
             audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host,
             shader_cache: shader_cache_slot,
+            native_presenter,
+            native_presenter_attached,
+            native_present_fallback,
+            native_teardown_done,
             session_started_at: Instant::now(),
             audio_stream: None,
             join_handle: Some(handle),
@@ -558,34 +652,63 @@ impl LaunchSession {
 
     /// Request a clean cooperative guest exit without blocking the UI thread.
     ///
-    /// Immediately revokes any active [`SessionHostGpu`] without waiting on the GPU
-    /// (`shutdown_quiesce(false)`), then spawns a lightweight reaper thread to drop
-    /// host audio and join the guest runtime thread once it exits.
+    /// When a [`NativeSwapchainPresenter`] is attached, detaches it from [`FrameSink`] first and
+    /// lets the reaper wait (bounded) for any in-flight `Present` clone to drop so
+    /// `destroy_swapchain` runs while [`SessionHostGpu`] is still live, then revokes the host,
+    /// joins the runtime thread, and flips `native_teardown_done` so the UI thread can safely
+    /// call `DestroyWindow`.
     pub fn stop(&mut self) {
         self.frame_sink.request_stop();
         self.audio_muted.store(true, Ordering::Release);
         if let Some(stream) = &self.audio_stream {
             stream.request_stop();
         }
+        let weak_presenter = self
+            .native_presenter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let had_native = self.native_presenter_attached.swap(false, Ordering::AcqRel)
+            || weak_presenter.is_some();
+        if had_native {
+            // Stop any new Present calls from cloning the presenter while existing clones drain.
+            self.frame_sink.set_native_presenter(None);
+        }
         let session_host = self
             .session_host
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        if let Some(host) = session_host {
+        if !had_native && let Some(ref host) = session_host {
             host.shutdown_quiesce(false);
         }
         let audio_stream = self.audio_stream.take();
         let join_handle = self.join_handle.take();
-        if audio_stream.is_some() || join_handle.is_some() {
+        let teardown_done = Arc::clone(&self.native_teardown_done);
+        if audio_stream.is_some() || join_handle.is_some() || (had_native && session_host.is_some())
+        {
             let _ = std::thread::Builder::new()
                 .name("nyxia-guest-reaper".to_string())
                 .spawn(move || {
+                    if had_native {
+                        if let Some(weak) = weak_presenter {
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            while weak.strong_count() > 0 && Instant::now() < deadline {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        }
+                        if let Some(host) = session_host {
+                            host.shutdown_quiesce(false);
+                        }
+                    }
                     drop(audio_stream);
                     if let Some(handle) = join_handle {
                         let _ = handle.join();
                     }
+                    teardown_done.store(true, Ordering::Release);
                 });
+        } else {
+            teardown_done.store(true, Ordering::Release);
         }
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if matches!(*st, RuntimeState::Running { .. } | RuntimeState::Starting) {
@@ -733,9 +856,41 @@ impl Drop for TempDir {
     }
 }
 
+struct NativePresentWiring {
+    target: Arc<Mutex<Option<NativeWindowTarget>>>,
+    presenter_slot: Arc<Mutex<Option<Weak<NativeSwapchainPresenter>>>>,
+    attached_flag: Arc<AtomicBool>,
+    fallback_slot: Arc<Mutex<Option<NativePresentStatus>>>,
+}
+
+/// Try creating a [`NativeSwapchainPresenter`] using the ordered `PresentMode` candidates for
+/// `frame_cap`, retrying only on `GpuError::Unsupported("present mode")`.
+fn try_create_native_presenter(
+    host: Arc<dyn HostGpu>,
+    target: NativeWindowTarget,
+    frame_cap: FrameCapMode,
+) -> std::result::Result<(Arc<NativeSwapchainPresenter>, PresentMode), GpuError> {
+    let mut last_err = GpuError::Unsupported("present mode");
+    let width = target.initial_width.max(1);
+    let height = target.initial_height.max(1);
+    let surface = target.to_surface_target();
+    for &mode in present_mode_candidates_for_cap(frame_cap) {
+        match NativeSwapchainPresenter::new(Arc::clone(&host), surface, width, height, mode) {
+            Ok(presenter) => return Ok((Arc::new(presenter), mode)),
+            Err(err @ GpuError::Unsupported("present mode")) => {
+                last_err = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
+}
+
 struct SessionHostShutdownGuard {
     host: Option<Arc<SessionHostGpu>>,
     slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    frame_sink: Option<Arc<FrameSink>>,
+    native_attached: Option<Arc<AtomicBool>>,
     pipeline_cache_saver: Option<PipelineCacheSaver>,
     shader_cache_saver: Option<ShaderCacheSaver>,
     quiesce: bool,
@@ -743,6 +898,16 @@ struct SessionHostShutdownGuard {
 
 impl SessionHostShutdownGuard {
     fn shutdown_now(&mut self, quiesce: bool) {
+        // Detach and drop any attached NativeSwapchainPresenter BEFORE revoking SessionHostGpu
+        // so `destroy_swapchain` executes against a live host instead of becoming a no-op.
+        if let Some(sink) = &self.frame_sink {
+            let presenter = sink.native_presenter();
+            sink.set_native_presenter(None);
+            drop(presenter);
+        }
+        if let Some(attached) = &self.native_attached {
+            attached.store(false, Ordering::Release);
+        }
         if let Some(host) = self.host.take() {
             host.shutdown_quiesce(quiesce);
             let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
@@ -814,6 +979,7 @@ pub fn run_homebrew_demo_cli(
                 None,
                 device,
                 validation,
+                None,
                 None,
                 None,
                 sink_bg,
@@ -891,6 +1057,7 @@ fn run_session_thread(
     validation: bool,
     pipeline_cache_path: Option<PathBuf>,
     shader_cache_path: Option<PathBuf>,
+    native_wiring: Option<NativePresentWiring>,
     frame_sink: Arc<FrameSink>,
     input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
     logs: Arc<Mutex<Vec<String>>>,
@@ -920,11 +1087,57 @@ fn run_session_thread(
         Some((cache, saver)) => (Some(cache), Some(saver)),
         None => (None, None),
     };
+    let wiring_target = native_wiring.as_ref().map(|w| Arc::clone(&w.target));
+    let wiring_fallback = native_wiring.as_ref().map(|w| Arc::clone(&w.fallback_slot));
     run_session_thread_with_init_and_shader_cache(
         title_path,
         move || {
-            let vk_ctx = GantryContext::new(validation, device, None)
-                .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
+            let requested_target = wiring_target
+                .as_ref()
+                .and_then(|slot| *slot.lock().unwrap_or_else(|p| p.into_inner()));
+            let vk_ctx = match requested_target {
+                #[cfg(windows)]
+                Some(target) => {
+                    match GantryContext::new(
+                        validation,
+                        device,
+                        Some(target.to_gantry_window_target()),
+                    ) {
+                        Ok(ctx) => ctx,
+                        Err(err) => {
+                            push_log(
+                                &logs_for_cache,
+                                format!(
+                                    "Native Vulkan surface init failed ({err}); falling back to readback."
+                                ),
+                            );
+                            if let Some(slot) = &wiring_target {
+                                *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                            }
+                            if let Some(slot) = &wiring_fallback {
+                                *slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(NativePresentStatus::FallbackCreateFailed);
+                            }
+                            GantryContext::new(validation, device, None)
+                                .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                Some(_) => {
+                    if let Some(slot) = &wiring_target {
+                        *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    }
+                    if let Some(slot) = &wiring_fallback {
+                        *slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(NativePresentStatus::FallbackNoWindowTarget);
+                    }
+                    GantryContext::new(validation, device, None)
+                        .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?
+                }
+                None => GantryContext::new(validation, device, None)
+                    .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?,
+            };
             if let Some(cache_path) = pipeline_cache_path {
                 let (initial_bytes, load_outcome, load_warn) =
                     load_pipeline_cache_bytes_with_outcome(&cache_path);
@@ -974,6 +1187,7 @@ fn run_session_thread(
         },
         shader_cache,
         shader_cache_saver,
+        native_wiring,
         frame_sink,
         input_target,
         logs,
@@ -1004,6 +1218,7 @@ fn run_session_with_host(
         move || Ok((raw_host, None)),
         None,
         None,
+        None,
         frame_sink,
         input_target,
         logs,
@@ -1021,6 +1236,7 @@ fn run_session_thread_with_init_and_shader_cache<F>(
     init_host: F,
     shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
     shader_cache_saver: Option<ShaderCacheSaver>,
+    native_wiring: Option<NativePresentWiring>,
     frame_sink: Arc<FrameSink>,
     input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
     logs: Arc<Mutex<Vec<String>>>,
@@ -1038,6 +1254,7 @@ fn run_session_thread_with_init_and_shader_cache<F>(
         init_host,
         shader_cache,
         shader_cache_saver,
+        native_wiring,
         &frame_sink,
         &input_target,
         &logs,
@@ -1112,6 +1329,7 @@ fn run_session_inner<F>(
     init_host: F,
     shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
     shader_cache_saver: Option<ShaderCacheSaver>,
+    native_wiring: Option<NativePresentWiring>,
     frame_sink: &Arc<FrameSink>,
     input_target: &Mutex<Option<Arc<VirtualInput>>>,
     logs: &Arc<Mutex<Vec<String>>>,
@@ -1180,13 +1398,80 @@ where
     let (raw_host, pipeline_cache_saver) = init_host()?;
     let session_host = Arc::new(SessionHostGpu::new(raw_host));
     *session_host_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&session_host));
+    let native_attached = native_wiring.as_ref().map(|w| Arc::clone(&w.attached_flag));
     let mut session_host_guard = SessionHostShutdownGuard {
         host: Some(Arc::clone(&session_host)),
         slot: Arc::clone(session_host_slot),
+        frame_sink: Some(Arc::clone(frame_sink)),
+        native_attached,
         pipeline_cache_saver,
         shader_cache_saver,
         quiesce: true,
     };
+
+    if let Some(wiring) = &native_wiring {
+        let maybe_target = *wiring.target.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(target) = maybe_target {
+            if !session_host.features().single_plane_swapchain {
+                *wiring
+                    .fallback_slot
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) =
+                    Some(NativePresentStatus::FallbackUnsupported);
+                push_log(
+                    logs,
+                    "Native swapchain unavailable (single_plane_swapchain=false); using readback.",
+                );
+            } else {
+                let cap_mode = frame_cap_from_u8(frame_cap.load(Ordering::Acquire));
+                match try_create_native_presenter(
+                    Arc::clone(&session_host) as Arc<dyn HostGpu>,
+                    target,
+                    cap_mode,
+                ) {
+                    Ok((presenter, mode)) => {
+                        *wiring
+                            .presenter_slot
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&presenter));
+                        *wiring
+                            .fallback_slot
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = None;
+                        wiring.attached_flag.store(true, Ordering::Release);
+                        frame_sink.set_native_presenter(Some(presenter));
+                        push_log(
+                            logs,
+                            format!(
+                                "Native GPU swapchain presenter ready ({}x{}, {})",
+                                target.initial_width,
+                                target.initial_height,
+                                present_mode_label(mode)
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        let status = if matches!(err, GpuError::Unsupported(_)) {
+                            NativePresentStatus::FallbackUnsupported
+                        } else {
+                            NativePresentStatus::FallbackCreateFailed
+                        };
+                        *wiring
+                            .fallback_slot
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = Some(status);
+                        push_log(
+                            logs,
+                            format!(
+                                "Native swapchain creation failed ({}); using readback.",
+                                err.message()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     let adapter_name = session_host.adapter_info().name.clone();
     push_log(logs, format!("GPU adapter ready: {adapter_name}"));
@@ -3122,7 +3407,9 @@ mod tests {
 
     struct CountingMockHost {
         inner: gantry_host_api::mock::MockHost,
+        features_override: Option<gantry_host_api::device::Features>,
         wait_idle_calls: Arc<AtomicUsize>,
+        events: Arc<Mutex<Vec<&'static str>>>,
         dropped: Arc<AtomicBool>,
     }
 
@@ -3132,10 +3419,38 @@ mod tests {
             let dropped = Arc::new(AtomicBool::new(false));
             let host: Arc<dyn HostGpu> = Arc::new(Self {
                 inner: gantry_host_api::mock::MockHost::new(),
+                features_override: None,
                 wait_idle_calls: Arc::clone(&wait_idle_calls),
+                events: Arc::new(Mutex::new(Vec::new())),
                 dropped: Arc::clone(&dropped),
             });
             (host, wait_idle_calls, dropped)
+        }
+
+        fn create_without_swapchain() -> Arc<dyn HostGpu> {
+            let mut features = gantry_host_api::device::Features::minimal();
+            features.single_plane_swapchain = false;
+            Arc::new(Self {
+                inner: gantry_host_api::mock::MockHost::new(),
+                features_override: Some(features),
+                wait_idle_calls: Arc::new(AtomicUsize::new(0)),
+                events: Arc::new(Mutex::new(Vec::new())),
+                dropped: Arc::new(AtomicBool::new(false)),
+            })
+        }
+
+        fn create_with_swapchain() -> (Arc<dyn HostGpu>, Arc<Mutex<Vec<&'static str>>>) {
+            let mut features = gantry_host_api::device::Features::minimal();
+            features.single_plane_swapchain = true;
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let host: Arc<dyn HostGpu> = Arc::new(Self {
+                inner: gantry_host_api::mock::MockHost::new(),
+                features_override: Some(features),
+                wait_idle_calls: Arc::new(AtomicUsize::new(0)),
+                events: Arc::clone(&events),
+                dropped: Arc::new(AtomicBool::new(false)),
+            });
+            (host, events)
         }
     }
 
@@ -3153,7 +3468,9 @@ mod tests {
             self.inner.device_info()
         }
         fn features(&self) -> &gantry_host_api::device::Features {
-            self.inner.features()
+            self.features_override
+                .as_ref()
+                .unwrap_or_else(|| self.inner.features())
         }
         fn create_buffer(
             &self,
@@ -3469,6 +3786,7 @@ mod tests {
         }
         fn wait_idle(&self) -> gantry_host_api::GpuResult<()> {
             self.wait_idle_calls.fetch_add(1, Ordering::Relaxed);
+            self.events.lock().unwrap().push("wait_idle");
             self.inner.wait_idle()
         }
         fn create_swapchain(
@@ -3478,6 +3796,7 @@ mod tests {
             self.inner.create_swapchain(desc)
         }
         fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+            self.events.lock().unwrap().push("destroy_swapchain");
             self.inner.destroy_swapchain(swapchain);
         }
         fn swapchain_info(
@@ -3870,6 +4189,10 @@ mod tests {
             audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host: Arc::clone(&slot),
             shader_cache: Arc::new(Mutex::new(None)),
+            native_presenter: Arc::new(Mutex::new(None)),
+            native_presenter_attached: Arc::new(AtomicBool::new(false)),
+            native_present_fallback: Arc::new(Mutex::new(None)),
+            native_teardown_done: Arc::new(AtomicBool::new(false)),
             session_started_at: Instant::now(),
             audio_stream: None,
             join_handle: Some(join_handle),
@@ -3905,6 +4228,10 @@ mod tests {
             audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host,
             shader_cache: Arc::new(Mutex::new(None)),
+            native_presenter: Arc::new(Mutex::new(None)),
+            native_presenter_attached: Arc::new(AtomicBool::new(false)),
+            native_present_fallback: Arc::new(Mutex::new(None)),
+            native_teardown_done: Arc::new(AtomicBool::new(false)),
             session_started_at: Instant::now(),
             audio_stream: None,
             join_handle: None,
@@ -4081,5 +4408,132 @@ mod tests {
         assert!(session_host_slot.lock().unwrap().is_none());
         assert_eq!(wait_idle_calls.load(Ordering::Relaxed), 1);
         assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn try_create_native_presenter_fails_closed_when_single_plane_swapchain_false() {
+        let host = CountingMockHost::create_without_swapchain();
+        let target = NativeWindowTarget {
+            hwnd: 0x1234,
+            hinstance: 0x5678,
+            initial_width: 1280,
+            initial_height: 720,
+        };
+        let err = try_create_native_presenter(host, target, FrameCapMode::Fps60)
+            .err()
+            .expect("host without single_plane_swapchain must fail closed");
+        assert!(matches!(
+            err,
+            GpuError::Unsupported("single_plane_swapchain")
+        ));
+    }
+
+    #[test]
+    fn session_host_shutdown_guard_detaches_presenter_before_revoking_host() {
+        let (raw_host, events) = CountingMockHost::create_with_swapchain();
+        let session_host = Arc::new(SessionHostGpu::new(raw_host));
+        let target = NativeWindowTarget {
+            hwnd: 0x1000,
+            hinstance: 0x2000,
+            initial_width: 640,
+            initial_height: 360,
+        };
+        let (presenter, mode) = try_create_native_presenter(
+            Arc::clone(&session_host) as Arc<dyn HostGpu>,
+            target,
+            FrameCapMode::Fps60,
+        )
+        .expect("presenter created");
+        assert_eq!(mode, PresentMode::Fifo);
+        let frame_sink = Arc::new(FrameSink::new());
+        frame_sink.set_native_presenter(Some(presenter));
+        let attached = Arc::new(AtomicBool::new(true));
+        let slot = Arc::new(Mutex::new(Some(Arc::clone(&session_host))));
+
+        let mut guard = SessionHostShutdownGuard {
+            host: Some(session_host),
+            slot: Arc::clone(&slot),
+            frame_sink: Some(Arc::clone(&frame_sink)),
+            native_attached: Some(Arc::clone(&attached)),
+            pipeline_cache_saver: None,
+            shader_cache_saver: None,
+            quiesce: true,
+        };
+        guard.shutdown_now(true);
+
+        assert!(!attached.load(Ordering::Acquire));
+        assert!(frame_sink.native_presenter().is_none());
+        assert!(slot.lock().unwrap().is_none());
+        let recorded = events.lock().unwrap().clone();
+        // `NativeSwapchainPresenter::drop` calls wait_idle + destroy_swapchain BEFORE
+        // `SessionHostGpu::shutdown_quiesce(true)` calls its own wait_idle.
+        assert_eq!(
+            recorded,
+            vec!["wait_idle", "destroy_swapchain", "wait_idle"]
+        );
+    }
+
+    #[test]
+    fn launch_session_stop_drops_native_presenter_before_host_revocation_and_signals_done() {
+        let (raw_host, events) = CountingMockHost::create_with_swapchain();
+        let session_host = Arc::new(SessionHostGpu::new(raw_host));
+        let target = NativeWindowTarget {
+            hwnd: 0x1000,
+            hinstance: 0x2000,
+            initial_width: 640,
+            initial_height: 360,
+        };
+        let (presenter, _) = try_create_native_presenter(
+            Arc::clone(&session_host) as Arc<dyn HostGpu>,
+            target,
+            FrameCapMode::Fps60,
+        )
+        .expect("presenter created");
+        let weak = Arc::downgrade(&presenter);
+        let frame_sink = Arc::new(FrameSink::new());
+        frame_sink.set_native_presenter(Some(presenter));
+
+        let slot = Arc::new(Mutex::new(Some(Arc::clone(&session_host))));
+        let teardown_done = Arc::new(AtomicBool::new(false));
+        let mut session = LaunchSession {
+            title_name: "Native Stop Test".to_string(),
+            frame_sink: Arc::clone(&frame_sink),
+            input_target: Arc::new(Mutex::new(None)),
+            logs: Arc::new(Mutex::new(Vec::new())),
+            state: Arc::new(Mutex::new(RuntimeState::Running {
+                adapter_name: "Mock".to_string(),
+            })),
+            validation_errors: Arc::new(AtomicUsize::new(0)),
+            frame_cap: Arc::new(AtomicU8::new(frame_cap_to_u8(FrameCapMode::Fps60))),
+            demo3d_settings: None,
+            bench_settings: None,
+            bench_paused: None,
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            session_host: Arc::clone(&slot),
+            shader_cache: Arc::new(Mutex::new(None)),
+            native_presenter: Arc::new(Mutex::new(Some(weak))),
+            native_presenter_attached: Arc::new(AtomicBool::new(true)),
+            native_present_fallback: Arc::new(Mutex::new(None)),
+            native_teardown_done: Arc::clone(&teardown_done),
+            session_started_at: Instant::now(),
+            audio_stream: None,
+            join_handle: None,
+        };
+
+        session.stop();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !teardown_done.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert!(teardown_done.load(Ordering::Acquire));
+        assert!(session_host.is_revoked());
+        assert!(frame_sink.native_presenter().is_none());
+        assert!(slot.lock().unwrap().is_none());
+        assert_eq!(
+            events.lock().unwrap().clone(),
+            vec!["wait_idle", "destroy_swapchain"]
+        );
     }
 }

@@ -97,6 +97,9 @@ pub struct GameWindowConfig {
     pub mouse_release_shortcut: MouseReleaseShortcut,
     /// Optional custom screenshot output directory (defaults to portable `screenshots/`).
     pub screenshots_dir: Option<PathBuf>,
+    /// Present directly via a GPU-resident native Vulkan swapchain on Windows when supported.
+    #[serde(default = "default_true")]
+    pub native_vulkan_present: bool,
 }
 
 impl Default for GameWindowConfig {
@@ -115,6 +118,7 @@ impl Default for GameWindowConfig {
             mouse_capture: false,
             mouse_release_shortcut: MouseReleaseShortcut::default(),
             screenshots_dir: None,
+            native_vulkan_present: true,
         }
     }
 }
@@ -437,6 +441,7 @@ mod tests {
                 mouse_capture: true,
                 mouse_release_shortcut: MouseReleaseShortcut::F10,
                 screenshots_dir: Some(PathBuf::from("./shots")),
+                native_vulkan_present: false,
             },
         };
         save_config(&path, &cfg).expect("save config");
@@ -521,6 +526,7 @@ mod tests {
         assert_eq!(cfg.game_window.pos_x, None);
         assert_eq!(cfg.game_window.screenshots_dir, None);
         assert!(cfg.game_window.preserve_aspect_ratio);
+        assert!(cfg.game_window.native_vulkan_present);
         assert_eq!(cfg.game_window.perf_overlay, PerfOverlayLevel::Off);
 
         // Old config JSON with no `game_window` key loads cleanly.

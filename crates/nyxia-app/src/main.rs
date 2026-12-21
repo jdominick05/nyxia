@@ -20,6 +20,7 @@ mod gpu_upscale;
 mod headless_png;
 mod jobs;
 mod library;
+mod native_surface;
 mod overlay;
 mod perf_hud;
 mod pipeline_cache;
