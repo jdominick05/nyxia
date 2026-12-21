@@ -815,12 +815,14 @@ pub fn show_launch_viewports(
                 win.game_window.applied_always_on_top = Some(win.game_window.always_on_top);
             }
             if win.game_window.applied_mouse_capture != Some(win.game_window.mouse_captured) {
-                let grab = if win.game_window.mouse_captured {
-                    CursorGrab::Locked
+                if win.game_window.mouse_captured {
+                    // Send Confined first so X11 (where Locked is unsupported) retains confinement
+                    // while macOS/Windows/Wayland upgrade to Locked.
+                    vp_ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::Confined));
+                    vp_ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::Locked));
                 } else {
-                    CursorGrab::None
-                };
-                vp_ctx.send_viewport_cmd(ViewportCommand::CursorGrab(grab));
+                    vp_ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
+                }
                 vp_ctx.send_viewport_cmd(ViewportCommand::CursorVisible(
                     !win.game_window.mouse_captured,
                 ));
