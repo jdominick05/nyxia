@@ -4224,6 +4224,46 @@ fn resolve_inline_static_samplers(
                         }
                         changed |= invalidate_scc(inst, &mut scc_zero);
                     }
+                    "s_brev_b32" | "s_abs_i32" | "s_bcnt1_i32_b32" | "s_ff1_i32_b32"
+                    | "s_flbit_i32_b32" => {
+                        if let Some((_, dst_val)) =
+                            inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
+                        {
+                            let next = match &inst.fields {
+                                Fields::Sop { src, .. } if src.len() == 1 => {
+                                    match read_op_u32(&state, inst, src[0]) {
+                                        ScalarConstVal::Top => ScalarConstVal::Top,
+                                        ScalarConstVal::Const(x) => {
+                                            let res = match name {
+                                                "s_brev_b32" => x.reverse_bits(),
+                                                "s_abs_i32" => (x as i32).wrapping_abs() as u32,
+                                                "s_bcnt1_i32_b32" => x.count_ones(),
+                                                "s_ff1_i32_b32" => {
+                                                    if x == 0 {
+                                                        u32::MAX
+                                                    } else {
+                                                        x.trailing_zeros()
+                                                    }
+                                                }
+                                                _ => {
+                                                    if x == 0 {
+                                                        u32::MAX
+                                                    } else {
+                                                        x.leading_zeros()
+                                                    }
+                                                }
+                                            };
+                                            ScalarConstVal::Const(res)
+                                        }
+                                        _ => ScalarConstVal::Bottom,
+                                    }
+                                }
+                                _ => ScalarConstVal::Bottom,
+                            };
+                            changed |= update(&mut state, *dst_val, next);
+                        }
+                        changed |= invalidate_scc(inst, &mut scc_zero);
+                    }
                     "s_bitset0_b32" | "s_bitset1_b32" => {
                         if let Some((_, dst_val)) =
                             inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
@@ -4281,6 +4321,76 @@ fn resolve_inline_static_samplers(
                             _ => (ScalarConstVal::Bottom, ScalarConstVal::Bottom),
                         };
                         changed |= update_pair(&mut state, inst, lo_next, hi_next);
+                        changed |= invalidate_scc(inst, &mut scc_zero);
+                    }
+                    "s_brev_b64" => {
+                        let (lo_next, hi_next) = match &inst.fields {
+                            Fields::Sop { src, .. } if src.len() == 1 => {
+                                let (lo, hi) = read_op_pair(&state, inst, src[0]);
+                                let rev = |v| match v {
+                                    ScalarConstVal::Top => ScalarConstVal::Top,
+                                    ScalarConstVal::Const(x) => {
+                                        ScalarConstVal::Const(x.reverse_bits())
+                                    }
+                                    _ => ScalarConstVal::Bottom,
+                                };
+                                (rev(hi), rev(lo))
+                            }
+                            _ => (ScalarConstVal::Bottom, ScalarConstVal::Bottom),
+                        };
+                        changed |= update_pair(&mut state, inst, lo_next, hi_next);
+                        changed |= invalidate_scc(inst, &mut scc_zero);
+                    }
+                    "s_bcnt1_i32_b64" | "s_ff1_i32_b64" | "s_flbit_i32_b64" | "s_flbit_i32_i64" => {
+                        if let Some((_, dst_val)) =
+                            inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
+                        {
+                            let next = match &inst.fields {
+                                Fields::Sop { src, .. } if src.len() == 1 => {
+                                    let (lo, hi) = read_op_pair(&state, inst, src[0]);
+                                    match (lo, hi) {
+                                        (ScalarConstVal::Const(l), ScalarConstVal::Const(h)) => {
+                                            let v = (u64::from(h) << 32) | u64::from(l);
+                                            let res = match name {
+                                                "s_bcnt1_i32_b64" => v.count_ones(),
+                                                "s_ff1_i32_b64" => {
+                                                    if v == 0 {
+                                                        u32::MAX
+                                                    } else {
+                                                        v.trailing_zeros()
+                                                    }
+                                                }
+                                                "s_flbit_i32_b64" => {
+                                                    if v == 0 {
+                                                        u32::MAX
+                                                    } else {
+                                                        v.leading_zeros()
+                                                    }
+                                                }
+                                                _ => {
+                                                    let flipped =
+                                                        if (v as i64) < 0 { !v } else { v };
+                                                    if flipped == 0 {
+                                                        u32::MAX
+                                                    } else {
+                                                        flipped.leading_zeros()
+                                                    }
+                                                }
+                                            };
+                                            ScalarConstVal::Const(res)
+                                        }
+                                        (ScalarConstVal::Top, ScalarConstVal::Top)
+                                        | (ScalarConstVal::Top, ScalarConstVal::Const(_))
+                                        | (ScalarConstVal::Const(_), ScalarConstVal::Top) => {
+                                            ScalarConstVal::Top
+                                        }
+                                        _ => ScalarConstVal::Bottom,
+                                    }
+                                }
+                                _ => ScalarConstVal::Bottom,
+                            };
+                            changed |= update(&mut state, *dst_val, next);
+                        }
                         changed |= invalidate_scc(inst, &mut scc_zero);
                     }
                     "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64" | "s_orn2_b64"
@@ -8529,5 +8639,188 @@ mod tests {
             samplers3.is_empty() && sites3.is_empty(),
             "SCC clobber by s_lshl_b32 must prevent s_addc_u32 from folding PcRelHi"
         );
+    }
+
+    #[test]
+    fn resolve_inline_static_samplers_folds_brev_and_unary_sop1_bit_ops() {
+        let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+        let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+            0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+        };
+        let s_lit = |sdst: u32, lit: u32| [sop1(0x03, sdst, 0xFF), lit];
+        let run = |words: &[u32]| {
+            let mut bytes = Vec::with_capacity(words.len() * 4);
+            for w in words {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            let prog = ir::build(&bytes, false, 16).expect("build synthetic IR");
+            resolve_inline_static_samplers(&prog, 0).expect("resolve inline static samplers")
+        };
+
+        // Case 1: s_brev_b32 for point-filtered SQ_IMG_SAMP_WORD2 patterns plus 0/1/MSB edges.
+        for (imm, expected) in [
+            (40u32, 0x1400_0000u32),
+            (24, 0x1800_0000),
+            (8, 0x1000_0000),
+            (0, 0x0000_0000),
+            (1, 0x8000_0000),
+        ] {
+            let mut isa = vec![
+                sop1(0x03, 17, 128),
+                sop1(0x0B, 18, 128 + imm), // s_brev_b32 s18, imm
+            ];
+            isa.extend_from_slice(&s_lit(16, 0x0000_0092));
+            isa.extend_from_slice(&s_lit(20, 0x8000_0000));
+            isa.push(sop1(0x0B, 19, 20)); // s_brev_b32 s19, 0x8000_0000 -> 1
+            isa.extend_from_slice(&[
+                0xF080_0F08, // image_sample v[6:9], v[4:5], s[4:11], s[16:19] dim:2D
+                0x0081_0604,
+                0xBF81_0000,
+            ]);
+            let (samplers, sites) = run(&isa);
+            assert_eq!(sites.len(), 1);
+            assert_eq!(samplers.len(), 1);
+            assert_eq!(samplers[0].words, [0x0000_0092, 0, expected, 1]);
+        }
+
+        // Case 2: s_brev_b64 splits reversed 64-bit value back into (lo, hi).
+        let mut isa_brev64 = Vec::new();
+        isa_brev64.extend_from_slice(&s_lit(20, 0x9ABC_DEF0));
+        isa_brev64.extend_from_slice(&s_lit(21, 0x1234_5678));
+        isa_brev64.push(sop1(0x0C, 16, 20)); // s_brev_b64 s[16:17], s[20:21]
+        isa_brev64.push(sop1(0x0C, 18, 128 + 40)); // s_brev_b64 s[18:19], 40 -> (0, 0x1400_0000)
+        isa_brev64.extend_from_slice(&[0xF080_0F08, 0x0081_0604, 0xBF81_0000]);
+        let rev64 = 0x1234_5678_9ABC_DEF0u64.reverse_bits();
+        let (samplers_brev64, _) = run(&isa_brev64);
+        assert_eq!(samplers_brev64.len(), 1);
+        assert_eq!(
+            samplers_brev64[0].words,
+            [rev64 as u32, (rev64 >> 32) as u32, 0, 0x1400_0000]
+        );
+
+        // Case 3: s_abs_i32 (including i32::MIN), s_bcnt1_i32_b32, s_bcnt1_i32_b64.
+        let mut isa_abs_bcnt = Vec::new();
+        isa_abs_bcnt.extend_from_slice(&s_lit(20, i32::MIN as u32));
+        isa_abs_bcnt.push(sop1(0x34, 16, 20)); // s_abs_i32(i32::MIN) -> 0x8000_0000
+        isa_abs_bcnt.push(sop1(0x34, 17, 192 + 16)); // s_abs_i32(-16) -> 16
+        isa_abs_bcnt.extend_from_slice(&s_lit(21, 0xA5A5_000F));
+        isa_abs_bcnt.push(sop1(0x0F, 18, 21)); // s_bcnt1_i32_b32 -> 12
+        isa_abs_bcnt.extend_from_slice(&s_lit(22, 0x0000_00F0));
+        isa_abs_bcnt.extend_from_slice(&s_lit(23, 0x0F00_0000));
+        isa_abs_bcnt.push(sop1(0x10, 19, 22)); // s_bcnt1_i32_b64 -> 8
+        isa_abs_bcnt.extend_from_slice(&[0xF080_0F08, 0x0081_0604, 0xBF81_0000]);
+        let (samplers_abs_bcnt, _) = run(&isa_abs_bcnt);
+        assert_eq!(samplers_abs_bcnt.len(), 1);
+        assert_eq!(samplers_abs_bcnt[0].words, [0x8000_0000, 16, 12, 8]);
+
+        // Case 4: s_bcnt1_i32_b64 edge cases (0 -> 0, -1 -> 64) + s_abs_i32(0) -> 0 + s_bcnt1_i32_b32(u32::MAX) -> 32.
+        let mut isa_bcnt_edges = Vec::new();
+        isa_bcnt_edges.push(sop1(0x34, 16, 128)); // s_abs_i32(0) -> 0
+        isa_bcnt_edges.push(sop1(0x0F, 17, 193)); // s_bcnt1_i32_b32(-1) -> 32
+        isa_bcnt_edges.push(sop1(0x10, 18, 128)); // s_bcnt1_i32_b64(0) -> 0
+        isa_bcnt_edges.push(sop1(0x10, 19, 193)); // s_bcnt1_i32_b64(-1) -> 64
+        isa_bcnt_edges.extend_from_slice(&[0xF080_0F08, 0x0081_0604, 0xBF81_0000]);
+        let (samplers_bcnt_edges, _) = run(&isa_bcnt_edges);
+        assert_eq!(samplers_bcnt_edges.len(), 1);
+        assert_eq!(samplers_bcnt_edges[0].words, [0, 32, 0, 64]);
+
+        // Case 5: s_ff1_i32_b32/b64 and s_flbit_i32_b32/b64/i64 (zero & non-zero).
+        let isa_scan0 = vec![
+            sop1(0x13, 16, 128), // s_ff1_i32_b32(0) -> u32::MAX
+            sop1(0x14, 17, 128), // s_ff1_i32_b64(0) -> u32::MAX
+            sop1(0x15, 18, 128), // s_flbit_i32_b32(0) -> u32::MAX
+            sop1(0x16, 19, 128), // s_flbit_i32_b64(0) -> u32::MAX
+            0xF080_0F08,
+            0x0081_0604,
+            0xBF81_0000,
+        ];
+        let (samplers_scan0, _) = run(&isa_scan0);
+        assert_eq!(samplers_scan0.len(), 1);
+        assert_eq!(
+            samplers_scan0[0].words,
+            [u32::MAX, u32::MAX, u32::MAX, u32::MAX]
+        );
+
+        let mut isa_scan_nz = Vec::new();
+        isa_scan_nz.extend_from_slice(&s_lit(20, 0x0010_0000));
+        isa_scan_nz.push(sop1(0x13, 16, 20)); // s_ff1_i32_b32 -> 20
+        isa_scan_nz.extend_from_slice(&s_lit(22, 0));
+        isa_scan_nz.extend_from_slice(&s_lit(23, 0x0800_0000));
+        isa_scan_nz.push(sop1(0x14, 17, 22)); // s_ff1_i32_b64 -> 59
+        isa_scan_nz.push(sop1(0x15, 18, 128 + 16)); // s_flbit_i32_b32(16) -> 27
+        isa_scan_nz.extend_from_slice(&s_lit(24, 0x8000_0000));
+        isa_scan_nz.extend_from_slice(&s_lit(25, 0));
+        isa_scan_nz.push(sop1(0x16, 19, 24)); // s_flbit_i32_b64(1 << 31) -> 32
+        isa_scan_nz.extend_from_slice(&[0xF080_0F08, 0x0081_0604, 0xBF81_0000]);
+        let (samplers_scan_nz, _) = run(&isa_scan_nz);
+        assert_eq!(samplers_scan_nz.len(), 1);
+        assert_eq!(samplers_scan_nz[0].words, [20, 59, 27, 32]);
+
+        let mut isa_flbit_i64 = Vec::new();
+        isa_flbit_i64.push(sop1(0x18, 16, 128)); // s_flbit_i32_i64(0) -> u32::MAX
+        isa_flbit_i64.push(sop1(0x18, 17, 193)); // s_flbit_i32_i64(-1) -> u32::MAX
+        isa_flbit_i64.push(sop1(0x18, 18, 194)); // s_flbit_i32_i64(-2) -> 63
+        isa_flbit_i64.extend_from_slice(&s_lit(20, 0));
+        isa_flbit_i64.extend_from_slice(&s_lit(21, 0x8000_0000));
+        isa_flbit_i64.push(sop1(0x18, 19, 20)); // s_flbit_i32_i64(i64::MIN) -> 1
+        isa_flbit_i64.extend_from_slice(&[0xF080_0F08, 0x0081_0604, 0xBF81_0000]);
+        let (samplers_flbit_i64, _) = run(&isa_flbit_i64);
+        assert_eq!(samplers_flbit_i64.len(), 1);
+        assert_eq!(samplers_flbit_i64[0].words, [u32::MAX, u32::MAX, 63, 1]);
+
+        // Case 6: SCC-clobber negative cases for every new SCC-writing op
+        // (s_abs_i32, s_bcnt1_i32_b32, s_bcnt1_i32_b64), and preservation for s_brev_b32.
+        let scc_case = |mid_inst: u32| {
+            vec![
+                sop1(0x1F, 12, 0),        // [0]    s_getpc_b64 s[12:13] (pc+4 = 4)
+                sop2(0x00, 12, 12, 0xFF), // [1..2] s_add_u32 s12, s12, 44 (sets scc_zero = true)
+                44,
+                mid_inst, // [3]    candidate op between s_add_u32 and s_addc_u32
+                sop2(0x04, 13, 13, 128), // [4]    s_addc_u32 s13, s13, 0
+                0xF400_0000 | (0x02 << 18) | (16 << 6) | (12 >> 1), // [5..6] s_load_dwordx4
+                0x7D << 25,
+                0xF080_0F08, // [7..8] image_sample
+                0x0081_0604,
+                0xBF81_0000, // [9]    s_endpgm
+                0xBF80_0000, // [10]   nop pad
+                0xBF80_0000, // [11]   nop pad to byte 48
+                0x0000_0092, // [12..15] rodata S# (16-byte aligned)
+                0x00C0_0000,
+                0x1400_0000,
+                0x8000_0000,
+            ]
+        };
+        for (label, clobber) in [
+            ("s_abs_i32", sop1(0x34, 14, 193)),
+            ("s_bcnt1_i32_b32", sop1(0x0F, 14, 128 + 3)),
+            ("s_bcnt1_i32_b64", sop1(0x10, 14, 128 + 3)),
+        ] {
+            let (samplers, sites) = run(&scc_case(clobber));
+            assert!(
+                samplers.is_empty() && sites.is_empty(),
+                "SCC clobber by {label} must prevent s_addc_u32 from folding PcRelHi"
+            );
+        }
+        // s_brev_b32 has no SCC write in GFX10 / gfx10-spv, so scc_zero must remain intact.
+        let (samplers_preserved, sites_preserved) = run(&scc_case(sop1(0x0B, 14, 128 + 40)));
+        assert_eq!(sites_preserved.len(), 1);
+        assert_eq!(samplers_preserved.len(), 1);
+        assert_eq!(
+            samplers_preserved[0].words,
+            [0x0000_0092, 0x00C0_0000, 0x1400_0000, 0x8000_0000]
+        );
+
+        // Case 7: Entry SGPR through s_brev_b32 stays Bottom -> unlowered.
+        let entry_brev = vec![
+            sop1(0x03, 16, 128),
+            sop1(0x03, 17, 128),
+            sop1(0x0B, 18, 4), // s_brev_b32 s18, s4 (entry!)
+            sop1(0x03, 19, 128),
+            0xF080_0F08,
+            0x0081_0604,
+            0xBF81_0000,
+        ];
+        let (samplers_entry, sites_entry) = run(&entry_brev);
+        assert!(samplers_entry.is_empty() && sites_entry.is_empty());
     }
 }
