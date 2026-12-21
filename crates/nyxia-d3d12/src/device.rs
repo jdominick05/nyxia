@@ -3631,7 +3631,9 @@ fn depth_stencil_plane_srv_format(
 ///
 /// Maps depth/stencil plane alias formats to their bit-compatible color companion formats
 /// (`R32Float` for depth aliases on `D32FloatS8Uint`, `R32Uint` for `R24_UNORM_X8_TYPELESS` on
-/// `D24UnormS8Uint`, and `R8Uint` for stencil aliases on combined depth-stencil formats).
+/// `D24UnormS8Uint`, and `R8Uint` for stencil aliases on combined depth-stencil formats), and
+/// applies lossless `R16_UNORM`/`R16_UNORM_X8_TYPELESS` -> `R32Float` promotion on Xbox
+/// `DXGI_FORMAT_D16_UNORM_S8_UINT` resources backed by `Format::D32FloatS8Uint`.
 fn resolve_dual_uav_storage_format(
     dual: &DualDepthUavState,
     view_dxgi_fmt: DXGI_FORMAT,
@@ -3655,7 +3657,16 @@ fn resolve_dual_uav_storage_format(
         | (Format::D24UnormS8Uint, DXGI_FORMAT_X24_TYPELESS_G8_UINT) => Some(Format::R8Uint),
         _ => dxgi_to_format(view_dxgi_fmt),
     };
-    mapped.ok_or("unsupported_format")
+    mapped
+        .map(|fmt| {
+            DualDepthUavState::resolve_storage_view_format(
+                dual.guest_dxgi_format,
+                dual.depth_format,
+                view_dxgi_fmt,
+                fmt,
+            )
+        })
+        .ok_or("unsupported_format")
 }
 
 /// Maps D3D12 depth-aliasing SRV formats (`R16_UNORM` on `D16Unorm`, `R32_FLOAT` on
@@ -3934,13 +3945,27 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
             let (target_id, target_fmt, backing, route_err) = if let Some(dual) = dual {
                 if view_dxgi_fmt == DXGI_FORMAT_UNKNOWN || view_fmt == dual.depth_format {
                     (dual.depth_id, dual.depth_format, Some("depth"), None)
-                } else if DualDepthUavState::compatible_storage_format(dual.depth_format, view_fmt) {
-                    match dual.ensure_storage(&*dev.state.host, view_fmt) {
-                        Ok((sid, _)) => (sid, view_fmt, Some("storage"), None),
-                        Err(e) => (dual.depth_id, view_fmt, Some("storage"), Some(e)),
-                    }
                 } else {
-                    (dual.depth_id, view_fmt, None, Some("incompatible_view_format"))
+                    let storage_fmt = DualDepthUavState::resolve_storage_view_format(
+                        dual.guest_dxgi_format,
+                        dual.depth_format,
+                        view_dxgi_fmt,
+                        view_fmt,
+                    );
+                    if DualDepthUavState::compatible_storage_format(dual.depth_format, storage_fmt)
+                    {
+                        match dual.ensure_storage(&*dev.state.host, storage_fmt) {
+                            Ok((sid, _)) => (sid, storage_fmt, Some("storage"), None),
+                            Err(e) => (dual.depth_id, storage_fmt, Some("storage"), Some(e)),
+                        }
+                    } else {
+                        (
+                            dual.depth_id,
+                            storage_fmt,
+                            None,
+                            Some("incompatible_view_format"),
+                        )
+                    }
                 }
             } else {
                 (id, resolve_non_dual_depth_srv_format(format, view_fmt), None, None)
@@ -8669,41 +8694,49 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
         let (target_id, target_fmt, backing) = if let Some(ref dual) = dual {
             if srv_desc.format == DXGI_FORMAT_UNKNOWN || view_fmt == dual.depth_format {
                 (dual.depth_id, dual.depth_format, Some("depth"))
-            } else if DualDepthUavState::compatible_storage_format(dual.depth_format, view_fmt) {
-                match dual.ensure_storage(&*dev.state.host, view_fmt) {
-                    Ok((sid, _)) => (sid, view_fmt, Some("storage")),
-                    Err(status) => {
-                        emit_trace(
-                            entry_is_depth,
-                            entry.depth_or_array,
-                            entry.mip_levels,
-                            view_fmt_name,
-                            base_mip,
-                            mip_count,
-                            base_layer,
-                            layer_count,
-                            status,
-                            Some("storage"),
-                        );
-                        trace.status = status;
-                        return S_OK;
-                    }
-                }
             } else {
-                emit_trace(
-                    entry_is_depth,
-                    entry.depth_or_array,
-                    entry.mip_levels,
-                    view_fmt_name,
-                    base_mip,
-                    mip_count,
-                    base_layer,
-                    layer_count,
-                    "incompatible_view_format",
-                    None,
+                let storage_fmt = DualDepthUavState::resolve_storage_view_format(
+                    dual.guest_dxgi_format,
+                    dual.depth_format,
+                    srv_desc.format,
+                    view_fmt,
                 );
-                trace.status = "incompatible_view_format";
-                return S_OK;
+                if DualDepthUavState::compatible_storage_format(dual.depth_format, storage_fmt) {
+                    match dual.ensure_storage(&*dev.state.host, storage_fmt) {
+                        Ok((sid, _)) => (sid, storage_fmt, Some("storage")),
+                        Err(status) => {
+                            emit_trace(
+                                entry_is_depth,
+                                entry.depth_or_array,
+                                entry.mip_levels,
+                                format_name(storage_fmt),
+                                base_mip,
+                                mip_count,
+                                base_layer,
+                                layer_count,
+                                status,
+                                Some("storage"),
+                            );
+                            trace.status = status;
+                            return S_OK;
+                        }
+                    }
+                } else {
+                    emit_trace(
+                        entry_is_depth,
+                        entry.depth_or_array,
+                        entry.mip_levels,
+                        format_name(storage_fmt),
+                        base_mip,
+                        mip_count,
+                        base_layer,
+                        layer_count,
+                        "incompatible_view_format",
+                        None,
+                    );
+                    trace.status = "incompatible_view_format";
+                    return S_OK;
+                }
             }
         } else {
             (
@@ -9918,6 +9951,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
             if is_dual_depth_uav {
                 let dual = Arc::new(DualDepthUavState::new(
                     tex_id,
+                    rd.format,
                     format,
                     rd.dimension,
                     tex_desc.width,
@@ -20062,6 +20096,473 @@ mod tests {
             assert!(rec.destroyed_buffers.contains(&staging_stencil_id));
             assert!(rec.destroyed_textures.contains(&dual_d24s8.depth_id));
             assert!(rec.destroyed_textures.contains(&d24s8_storage_id));
+        }
+
+        // 5. Lossless R16_UNORM / R16_UNORM_X8_TYPELESS -> R32Float promotion on D16_UNORM_S8_UINT.
+        {
+            use crate::types::{
+                DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_SINT,
+                DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_UNORM,
+            };
+
+            assert_eq!(
+                srv_aspect_for_format(DXGI_FORMAT_R16_UNORM, Format::R32Float),
+                TextureAspect::Color
+            );
+            assert_eq!(
+                srv_aspect_for_format(DXGI_FORMAT_R16_UNORM_X8_TYPELESS, Format::R32Float),
+                TextureAspect::Color
+            );
+
+            let (promo_heap, cpu0, inc) = make_heap(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                32,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            );
+            let make_promo_dual = |va: u64, fmt: DXGI_FORMAT| make_dual(va, fmt, 8, 8, 1, 1);
+            let make_srv = |fmt: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+                format: fmt,
+                view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                shader_4_component_mapping: 0x1688,
+                first_element_or_mip: 1u64 << 32,
+                num_elements_or_mips: 0,
+                structure_byte_stride: 0,
+            };
+            let make_uav = |fmt: DXGI_FORMAT| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                format: fmt,
+                view_dimension: 4,
+                first_element_or_mip: 0,
+                num_elements_or_plane: 0,
+                structure_byte_stride: 0,
+            };
+
+            let va_d16s8_uav_first = 0x6400_0000u64;
+            let (res_uav_first, rd_uav_first) =
+                make_promo_dual(va_d16s8_uav_first, DXGI_FORMAT_D16_UNORM_S8_UINT);
+            let dual_uav_first = unsafe { ID3D12Resource::from_raw(res_uav_first) }
+                .unwrap()
+                .state
+                .inner
+                .dual_depth_uav
+                .clone()
+                .unwrap();
+            assert_eq!(
+                dual_uav_first.guest_dxgi_format,
+                DXGI_FORMAT_D16_UNORM_S8_UINT
+            );
+
+            let va_d16s8_srv_first = 0x6500_0000u64;
+            let (res_srv_first, rd_srv_first) =
+                make_promo_dual(va_d16s8_srv_first, DXGI_FORMAT_D16_UNORM_S8_UINT);
+            let dual_srv_first = unsafe { ID3D12Resource::from_raw(res_srv_first) }
+                .unwrap()
+                .state
+                .inner
+                .dual_depth_uav
+                .clone()
+                .unwrap();
+
+            let va_d32s8 = 0x6600_0000u64;
+            let (res_d32s8, rd_d32s8) = make_promo_dual(va_d32s8, DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
+            let dual_d32s8 = unsafe { ID3D12Resource::from_raw(res_d32s8) }
+                .unwrap()
+                .state
+                .inner
+                .dual_depth_uav
+                .clone()
+                .unwrap();
+
+            let va_d16 = 0x6700_0000u64;
+            let (res_d16, rd_d16) = make_promo_dual(va_d16, DXGI_FORMAT_R16_TYPELESS);
+            let dual_d16 = unsafe { ID3D12Resource::from_raw(res_d16) }
+                .unwrap()
+                .state
+                .inner
+                .dual_depth_uav
+                .clone()
+                .unwrap();
+
+            host.rec().created_views.clear();
+            let (_, views) = with_captured_depth_uav_views(|| unsafe {
+                let slot_handle = |slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: cpu0.ptr + inc * slot,
+                };
+                // 0..=5: UAV-first D16_UNORM_S8_UINT shares one R32Float storage companion across
+                // slots 19/71 UAV(56), UAV(119), and slots 18/70 color-SRV(56).
+                let uav_r16 = make_uav(DXGI_FORMAT_R16_UNORM);
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_uav_first,
+                    std::ptr::null_mut(),
+                    &uav_r16,
+                    slot_handle(0),
+                );
+                let uav_r16_x = make_uav_x(va_d16s8_uav_first, DXGI_FORMAT_R16_UNORM);
+                dev_xbox_create_unordered_access_view_x(
+                    dev_ptr,
+                    &rd_uav_first as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &uav_r16_x as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X as *mut c_void,
+                    slot_handle(1),
+                );
+                let uav_119 = make_uav(DXGI_FORMAT_R16_UNORM_X8_TYPELESS);
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_uav_first,
+                    std::ptr::null_mut(),
+                    &uav_119,
+                    slot_handle(2),
+                );
+                let uav_119_x = make_uav_x(va_d16s8_uav_first, DXGI_FORMAT_R16_UNORM_X8_TYPELESS);
+                dev_xbox_create_unordered_access_view_x(
+                    dev_ptr,
+                    &rd_uav_first as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &uav_119_x as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X as *mut c_void,
+                    slot_handle(3),
+                );
+                let srv_r16 = make_srv(DXGI_FORMAT_R16_UNORM);
+                ((*dev.vtbl).create_shader_resource_view)(
+                    dev_ptr,
+                    res_uav_first,
+                    &srv_r16,
+                    slot_handle(4),
+                );
+                let srv_r16_x = make_srv_x(va_d16s8_uav_first, DXGI_FORMAT_R16_UNORM);
+                assert_eq!(
+                    dev_xbox_create_shader_resource_view_x(
+                        dev_ptr,
+                        &rd_uav_first as *const D3D12_RESOURCE_DESC as *mut c_void,
+                        &srv_r16_x as *const D3D12_SHADER_RESOURCE_VIEW_DESC_X as u64,
+                        slot_handle(5).ptr as *const D3D12_RESOURCE_DESC1,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    ),
+                    S_OK
+                );
+                // 6..=7: Depth-plane SRV(119) on slots 18 & 70 still views depth_id (Depth aspect).
+                let srv_119 = make_srv(DXGI_FORMAT_R16_UNORM_X8_TYPELESS);
+                ((*dev.vtbl).create_shader_resource_view)(
+                    dev_ptr,
+                    res_uav_first,
+                    &srv_119,
+                    slot_handle(6),
+                );
+                let srv_119_x = make_srv_x(va_d16s8_uav_first, DXGI_FORMAT_R16_UNORM_X8_TYPELESS);
+                assert_eq!(
+                    dev_xbox_create_shader_resource_view_x(
+                        dev_ptr,
+                        &rd_uav_first as *const D3D12_RESOURCE_DESC as *mut c_void,
+                        &srv_119_x as *const D3D12_SHADER_RESOURCE_VIEW_DESC_X as u64,
+                        slot_handle(7).ptr as *const D3D12_RESOURCE_DESC1,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    ),
+                    S_OK
+                );
+
+                // 8..=10: SRV-first D16_UNORM_S8_UINT locks R32Float via slot 70 SRV(56), then
+                // slots 19 & 71 UAV(56) reuse it with zero conflict.
+                let srv_first_x = make_srv_x(va_d16s8_srv_first, DXGI_FORMAT_R16_UNORM);
+                assert_eq!(
+                    dev_xbox_create_shader_resource_view_x(
+                        dev_ptr,
+                        &rd_srv_first as *const D3D12_RESOURCE_DESC as *mut c_void,
+                        &srv_first_x as *const D3D12_SHADER_RESOURCE_VIEW_DESC_X as u64,
+                        slot_handle(8).ptr as *const D3D12_RESOURCE_DESC1,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    ),
+                    S_OK
+                );
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_srv_first,
+                    std::ptr::null_mut(),
+                    &uav_r16,
+                    slot_handle(9),
+                );
+                let srv_first_uav_x = make_uav_x(va_d16s8_srv_first, DXGI_FORMAT_R16_UNORM);
+                dev_xbox_create_unordered_access_view_x(
+                    dev_ptr,
+                    &rd_srv_first as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &srv_first_uav_x as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X as *mut c_void,
+                    slot_handle(10),
+                );
+
+                // 11..=14: Non-regression rejects R16_UINT/R16_SINT/R16_FLOAT on D16_UNORM_S8_UINT.
+                let uav_uint = make_uav(DXGI_FORMAT_R16_UINT);
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_uav_first,
+                    std::ptr::null_mut(),
+                    &uav_uint,
+                    slot_handle(11),
+                );
+                let uav_sint_x = make_uav_x(va_d16s8_uav_first, DXGI_FORMAT_R16_SINT);
+                dev_xbox_create_unordered_access_view_x(
+                    dev_ptr,
+                    &rd_uav_first as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &uav_sint_x as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X as *mut c_void,
+                    slot_handle(12),
+                );
+                let uav_float = make_uav(DXGI_FORMAT_R16_FLOAT);
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_uav_first,
+                    std::ptr::null_mut(),
+                    &uav_float,
+                    slot_handle(13),
+                );
+                let srv_uint_x = make_srv_x(va_d16s8_uav_first, DXGI_FORMAT_R16_UINT);
+                assert_eq!(
+                    dev_xbox_create_shader_resource_view_x(
+                        dev_ptr,
+                        &rd_uav_first as *const D3D12_RESOURCE_DESC as *mut c_void,
+                        &srv_uint_x as *const D3D12_SHADER_RESOURCE_VIEW_DESC_X as u64,
+                        slot_handle(14).ptr as *const D3D12_RESOURCE_DESC1,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    ),
+                    S_OK
+                );
+
+                // 15..=18: Non-regression rejects R16_UNORM on D32_FLOAT_S8X24_UINT across all 4 slots.
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_d32s8,
+                    std::ptr::null_mut(),
+                    &uav_r16,
+                    slot_handle(15),
+                );
+                let uav_d32_r16_x = make_uav_x(va_d32s8, DXGI_FORMAT_R16_UNORM);
+                dev_xbox_create_unordered_access_view_x(
+                    dev_ptr,
+                    &rd_d32s8 as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &uav_d32_r16_x as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X as *mut c_void,
+                    slot_handle(16),
+                );
+                ((*dev.vtbl).create_shader_resource_view)(
+                    dev_ptr,
+                    res_d32s8,
+                    &srv_r16,
+                    slot_handle(17),
+                );
+                let srv_d32_r16_x = make_srv_x(va_d32s8, DXGI_FORMAT_R16_UNORM);
+                assert_eq!(
+                    dev_xbox_create_shader_resource_view_x(
+                        dev_ptr,
+                        &rd_d32s8 as *const D3D12_RESOURCE_DESC as *mut c_void,
+                        &srv_d32_r16_x as *const D3D12_SHADER_RESOURCE_VIEW_DESC_X as u64,
+                        slot_handle(18).ptr as *const D3D12_RESOURCE_DESC1,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    ),
+                    S_OK
+                );
+
+                // 19..=20: Non-regression keeps R16_TYPELESS (D16Unorm) on Format::R16Unorm directly.
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_d16,
+                    std::ptr::null_mut(),
+                    &uav_r16,
+                    slot_handle(19),
+                );
+                let srv_d16_x = make_srv_x(va_d16, DXGI_FORMAT_R16_UNORM);
+                assert_eq!(
+                    dev_xbox_create_shader_resource_view_x(
+                        dev_ptr,
+                        &rd_d16 as *const D3D12_RESOURCE_DESC as *mut c_void,
+                        &srv_d16_x as *const D3D12_SHADER_RESOURCE_VIEW_DESC_X as u64,
+                        slot_handle(20).ptr as *const D3D12_RESOURCE_DESC1,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    ),
+                    S_OK
+                );
+            });
+
+            assert_eq!(views.len(), 21);
+            for (i, v) in views[0..=5].iter().enumerate() {
+                assert_eq!(v.status, "ok", "view {i}");
+                assert_eq!(v.backing, Some("storage"), "view {i}");
+                assert_eq!(v.resolved_fmt, "R32Float", "view {i}");
+            }
+            for (i, v) in views[6..=7].iter().enumerate() {
+                assert_eq!(v.status, "ok", "view {}", i + 6);
+                assert_eq!(v.backing, Some("depth"), "view {}", i + 6);
+            }
+            for (i, v) in views[8..=10].iter().enumerate() {
+                assert_eq!(v.status, "ok", "view {}", i + 8);
+                assert_eq!(v.backing, Some("storage"), "view {}", i + 8);
+                assert_eq!(v.resolved_fmt, "R32Float", "view {}", i + 8);
+            }
+            assert_eq!(views[11].status, "incompatible_storage_format");
+            assert_eq!(views[12].status, "incompatible_storage_format");
+            assert_eq!(views[13].status, "incompatible_storage_format");
+            assert_eq!(views[14].status, "incompatible_view_format");
+            assert_eq!(views[15].status, "incompatible_storage_format");
+            assert_eq!(views[16].status, "incompatible_storage_format");
+            assert_eq!(views[17].status, "incompatible_view_format");
+            assert_eq!(views[18].status, "incompatible_view_format");
+            for (i, v) in views[19..=20].iter().enumerate() {
+                assert_eq!(v.status, "ok", "view {}", i + 19);
+                assert_eq!(v.backing, Some("storage"), "view {}", i + 19);
+                assert_eq!(v.resolved_fmt, "R16Unorm", "view {}", i + 19);
+            }
+
+            let (uav_first_sid, uav_first_fmt) = dual_uav_first.storage_id().unwrap();
+            assert_eq!(uav_first_fmt, Format::R32Float);
+            assert!(dual_uav_first.has_storage_srv.load(Ordering::Acquire));
+            assert!(dual_uav_first.has_depth_srv.load(Ordering::Acquire));
+            assert_eq!(
+                dual_srv_first.storage_id().map(|(_, f)| f),
+                Some(Format::R32Float)
+            );
+            assert!(dual_d32s8.storage_id().is_none());
+            assert_eq!(
+                dual_d16.storage_id().map(|(_, f)| f),
+                Some(Format::R16Unorm)
+            );
+
+            {
+                let created = &host.rec().created_views;
+                assert_eq!(created.len(), 13);
+                for (_, vd) in &created[0..=5] {
+                    assert_eq!(vd.texture, uav_first_sid);
+                    assert_eq!(vd.format, Format::R32Float);
+                    assert_eq!(vd.aspect, TextureAspect::Color);
+                }
+                for (_, vd) in &created[6..=7] {
+                    assert_eq!(vd.texture, dual_uav_first.depth_id);
+                    assert_eq!(vd.format, Format::D32FloatS8Uint);
+                    assert_eq!(vd.aspect, TextureAspect::Depth);
+                }
+                for (_, vd) in &created[8..=10] {
+                    assert_eq!(vd.format, Format::R32Float);
+                    assert_eq!(vd.aspect, TextureAspect::Color);
+                }
+                for (_, vd) in &created[11..=12] {
+                    assert_eq!(vd.format, Format::R16Unorm);
+                    assert_eq!(vd.aspect, TextureAspect::Color);
+                }
+            }
+
+            // DSV -> UAV and UAV -> DSV barrier sync via StagedSubresourceCopy (f32 Depth <-> Color).
+            let mut promo_list_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    ((*dev.vtbl).create_command_list)(
+                        dev_ptr,
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        alloc_ptr,
+                        std::ptr::null_mut(),
+                        &crate::com::IID_ID3D12GRAPHICS_COMMAND_LIST,
+                        &mut promo_list_ptr,
+                    )
+                },
+                S_OK
+            );
+            let promo_list =
+                unsafe { crate::cmdlist::ID3D12GraphicsCommandList::from_raw(promo_list_ptr) }
+                    .unwrap();
+
+            host.rec().ops.clear();
+            {
+                let mut coh = dual_uav_first.coherence.lock().unwrap();
+                coh[0].dirty = DirtyState::DepthDirty;
+                coh[0].depth_state = ResourceState::DepthStencilWrite;
+                coh[0].storage_state = ResourceState::Common;
+            }
+            let dw_to_uav = D3D12_RESOURCE_BARRIER::transition(
+                res_uav_first,
+                0,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            unsafe { ((*promo_list.vtbl).resource_barrier)(promo_list_ptr, 1, &dw_to_uav) };
+            let staging_id = dual_uav_first.staging_buffer.lock().unwrap().unwrap();
+            {
+                let rec = host.rec();
+                assert!(rec.ops.iter().any(|op| matches!(
+                    op,
+                    HostOp::CopyTexToBuf(c) if c.buffer == staging_id
+                        && c.texture.texture == dual_uav_first.depth_id
+                        && c.texture.subresource.aspect == TextureAspect::Depth
+                        && c.row_pitch == 8 * 4
+                        && c.slice_pitch == 8 * 8 * 4
+                )));
+                assert!(rec.ops.iter().any(|op| matches!(
+                    op,
+                    HostOp::CopyBufToTex(c) if c.buffer == staging_id
+                        && c.texture.texture == uav_first_sid
+                        && c.texture.subresource.aspect == TextureAspect::Color
+                        && c.row_pitch == 8 * 4
+                        && c.slice_pitch == 8 * 8 * 4
+                )));
+            }
+
+            host.rec().ops.clear();
+            {
+                let mut coh = dual_uav_first.coherence.lock().unwrap();
+                coh[0].dirty = DirtyState::StorageDirty;
+                coh[0].depth_state = ResourceState::DepthStencilWrite;
+                coh[0].storage_state = ResourceState::UnorderedAccess;
+            }
+            let uav_to_dw = D3D12_RESOURCE_BARRIER::transition(
+                res_uav_first,
+                0,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            );
+            unsafe { ((*promo_list.vtbl).resource_barrier)(promo_list_ptr, 1, &uav_to_dw) };
+            {
+                let rec = host.rec();
+                assert!(rec.ops.iter().any(|op| matches!(
+                    op,
+                    HostOp::Barrier(Barrier {
+                        target: BarrierTarget::Buffer(buffer),
+                        before: ResourceState::CopyDest,
+                        after: ResourceState::CopySource,
+                    }) if *buffer == staging_id
+                )));
+                assert!(rec.ops.iter().any(|op| matches!(
+                    op,
+                    HostOp::CopyTexToBuf(c) if c.buffer == staging_id
+                        && c.texture.texture == uav_first_sid
+                        && c.texture.subresource.aspect == TextureAspect::Color
+                        && c.row_pitch == 8 * 4
+                        && c.slice_pitch == 8 * 8 * 4
+                )));
+                assert!(rec.ops.iter().any(|op| matches!(
+                    op,
+                    HostOp::CopyBufToTex(c) if c.buffer == staging_id
+                        && c.texture.texture == dual_uav_first.depth_id
+                        && c.texture.subresource.aspect == TextureAspect::Depth
+                        && c.row_pitch == 8 * 4
+                        && c.slice_pitch == 8 * 8 * 4
+                )));
+            }
+
+            assert_eq!(unsafe { ((*promo_list.vtbl).close)(promo_list_ptr) }, S_OK);
+            release_com(res_d16);
+            release_com(res_d32s8);
+            release_com(res_srv_first);
+            release_com(res_uav_first);
+            release_com(promo_list_ptr);
+            release_com(promo_heap);
         }
 
         release_com(list_ptr);
