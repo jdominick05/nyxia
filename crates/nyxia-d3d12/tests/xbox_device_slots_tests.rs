@@ -2718,6 +2718,7 @@ mod uma_placed_sync_tests {
         tex_creates: Mutex<Vec<(TextureId, TextureDesc)>>,
         tex_view_creates: Mutex<Vec<(TextureViewId, TextureViewDesc)>>,
         tex_events: Mutex<Vec<String>>,
+        copied_b2t: Mutex<Vec<(BufferTextureCopy, Vec<u8>)>>,
     }
 
     impl UmaRecordingHost {
@@ -2735,6 +2736,7 @@ mod uma_placed_sync_tests {
                 tex_creates: Mutex::new(Vec::new()),
                 tex_view_creates: Mutex::new(Vec::new()),
                 tex_events: Mutex::new(Vec::new()),
+                copied_b2t: Mutex::new(Vec::new()),
             }
         }
 
@@ -2973,10 +2975,18 @@ mod uma_placed_sync_tests {
         }
         fn copy_buffer_to_texture(
             &self,
-            list: CommandListId,
+            _list: CommandListId,
             copy: &BufferTextureCopy,
         ) -> GpuResult<()> {
-            self.inner.copy_buffer_to_texture(list, copy)
+            let data = self
+                .buffers
+                .lock()
+                .unwrap()
+                .get(&copy.buffer)
+                .map(|b| b.data.clone())
+                .unwrap_or_default();
+            self.copied_b2t.lock().unwrap().push((*copy, data));
+            Ok(())
         }
         fn copy_texture_to_buffer(
             &self,
@@ -3545,6 +3555,71 @@ mod uma_placed_sync_tests {
             host.create_calls.lock().unwrap()[0].memory,
             MemoryClass::Device
         );
+        assert_eq!(unsafe { release_com(res_ptr) }, 0);
+        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+    }
+
+    #[test]
+    fn create_placed_resource_x_texture_deferred_commit_map_and_flush() {
+        use nyxia_d3d12::com::E_FAIL;
+        use nyxia_d3d12::types::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        let guest = AlignedGuestBuf::new(4096);
+        let committed = Arc::new(AtomicBool::new(false));
+        let query = single_region_query(
+            guest.addr(),
+            guest.len(),
+            Arc::clone(&committed),
+            PAGE_READWRITE,
+        );
+        let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(query), None);
+
+        let rd = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            4,
+            2,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        let res_ptr = unsafe { call_slot133(dev_ptr, guest.addr() as u64, &rd) };
+        let res = unsafe { &*(res_ptr as *const ID3D12Resource) };
+
+        // Initially uncommitted: backing is still attached, so Map returns E_FAIL (not E_INVALIDARG).
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res_ptr, 0, std::ptr::null(), &mut mapped) },
+            E_FAIL
+        );
+        assert!(host.copied_b2t.lock().unwrap().is_empty());
+
+        // Commit the backing VA (simulating XMemMapPhysicalPages) -> Map now succeeds.
+        committed.store(true, Ordering::Release);
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res_ptr, 0, std::ptr::null(), &mut mapped) },
+            S_OK
+        );
+        assert_eq!(mapped as usize, guest.addr());
+
+        let initial = [0x10u8, 0x20, 0x30, 0x40];
+        guest.write_bytes(0, &initial);
+        unsafe { ((*res.vtbl).unmap)(res_ptr, 0, std::ptr::null()) };
+        {
+            let copies = host.copied_b2t.lock().unwrap();
+            assert_eq!(copies.len(), 1);
+            assert_eq!(&copies[0].1[0..4], &initial);
+        }
+
+        // Write updated pixels after Unmap and flush via queue submission.
+        let updated = [0xFEu8, 0xED, 0xFA, 0xCE];
+        guest.write_bytes(0, &updated);
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        dev.state.upload_tracker.flush_all_mapped().unwrap();
+        {
+            let copies = host.copied_b2t.lock().unwrap();
+            assert_eq!(copies.len(), 2);
+            assert_eq!(&copies[1].1[0..4], &updated);
+        }
+
         assert_eq!(unsafe { release_com(res_ptr) }, 0);
         assert_eq!(unsafe { release_com(dev_ptr) }, 0);
     }

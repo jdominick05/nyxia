@@ -157,8 +157,8 @@ macro_rules! forward_hostgpu_rest {
             self.inner.reset_command_list(list)
         }
 
-        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
-            self.inner.barriers(list, barriers)
+        fn barriers(&self, _list: CommandListId, _barriers: &[Barrier]) -> GpuResult<()> {
+            Ok(())
         }
 
         fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
@@ -171,10 +171,18 @@ macro_rules! forward_hostgpu_rest {
 
         fn copy_buffer_to_texture(
             &self,
-            list: CommandListId,
+            _list: CommandListId,
             copy: &BufferTextureCopy,
         ) -> GpuResult<()> {
-            self.inner.copy_buffer_to_texture(list, copy)
+            let data = self
+                .buffers
+                .lock()
+                .unwrap()
+                .get(&copy.buffer)
+                .map(|b| b.data.clone())
+                .unwrap_or_default();
+            self.copied_b2t.lock().unwrap().push((*copy, data));
+            Ok(())
         }
 
         fn copy_texture_to_buffer(
@@ -385,6 +393,7 @@ struct RecordingHost {
     created_textures: Mutex<Vec<TextureDesc>>,
     destroyed_buffers: Mutex<Vec<BufferId>>,
     destroyed_textures: Mutex<Vec<TextureId>>,
+    copied_b2t: Mutex<Vec<(BufferTextureCopy, Vec<u8>)>>,
     import_calls: Mutex<Vec<(BufferDesc, usize)>>,
     import_alignment: Mutex<Option<u64>>,
     fail_import: Mutex<Option<GpuError>>,
@@ -413,6 +422,7 @@ impl RecordingHost {
             created_textures: Mutex::new(Vec::new()),
             destroyed_buffers: Mutex::new(Vec::new()),
             destroyed_textures: Mutex::new(Vec::new()),
+            copied_b2t: Mutex::new(Vec::new()),
             import_calls: Mutex::new(Vec::new()),
             import_alignment: Mutex::new(None),
             fail_import: Mutex::new(None),
@@ -2027,8 +2037,14 @@ fn textures_have_single_host_allocation_no_import_or_shadow_and_free_once() {
         assert!(host.created_buffers.lock().unwrap().is_empty());
         assert!(host.import_calls.lock().unwrap().is_empty());
         assert!(host.map_buffer_calls.load(Ordering::Relaxed) == 0);
-        let (map_hr, _) = resource_map(res);
-        assert_eq!(map_hr, E_INVALIDARG);
+        let (map_hr, mapped_ptr) = resource_map(res);
+        if xbox {
+            assert_eq!(map_hr, S_OK);
+            assert_eq!(mapped_ptr as usize, addr);
+        } else {
+            assert_eq!(map_hr, E_INVALIDARG);
+        }
+        assert!(host.copied_b2t.lock().unwrap().is_empty());
         assert_eq!(unsafe { com_release(res) }, 0);
         assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
         assert_eq!(allocator.frees(), vec![(addr, expected_attrs)]);
@@ -2241,6 +2257,222 @@ fn allocation_info_and_copyable_footprints_leave_guest_allocator_untouched() {
         assert!(allocator.frees().is_empty());
         assert!(host.created_buffers.lock().unwrap().is_empty());
         assert!(host.created_textures.lock().unwrap().is_empty());
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+    }
+}
+
+#[test]
+fn xbox_committed_texture_map_unmap_and_post_unmap_flush() {
+    use nyxia_d3d12::com::IID_ID3D12COMMAND_QUEUE;
+    use nyxia_d3d12::queue::ID3D12CommandQueue;
+    use nyxia_d3d12::types::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC};
+
+    let tdesc =
+        D3D12_RESOURCE_DESC::texture_2d(DXGI_FORMAT_R8G8B8A8_UNORM, 4, 2, D3D12_RESOURCE_FLAG_NONE);
+    let fp = d3d12_committed_resource_footprint(&tdesc).unwrap();
+    let expected_attrs = d3d12_guest_committed_resource_attributes(fp);
+
+    for (use_slot127, label) in [(false, "slot27"), (true, "slot127")] {
+        let backing = AlignedBacking::new(fp as usize, 65_536);
+        let addr = backing.as_ptr() as usize;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(RecordingHost::new(events.clone()));
+        let allocator =
+            RecordingAllocator::new([GuestAllocationOutcome::Allocated(addr)], events.clone());
+        let dev_ptr = create_device_ptr(host.clone(), Some(allocator.clone()), true);
+        let hp = heap_props(D3D12_HEAP_TYPE_DEFAULT);
+        let (hr, res) = if use_slot127 {
+            call_slot127(
+                dev_ptr,
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &tdesc,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                Some(&IID_ID3D12RESOURCE),
+            )
+        } else {
+            call_slot27(
+                dev_ptr,
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &tdesc,
+                D3D12_RESOURCE_STATE_COMMON,
+                Some(&IID_ID3D12RESOURCE),
+            )
+        };
+        assert_eq!(hr, S_OK, "{label}: create failed");
+        assert_eq!(allocator.allocations(), vec![(fp as usize, expected_attrs)]);
+
+        // Map returns exact guest backing pointer.
+        let (map_hr, mapped_ptr) = resource_map(res);
+        assert_eq!(
+            map_hr, S_OK,
+            "{label}: Map should succeed on Xbox committed color texture"
+        );
+        assert_eq!(mapped_ptr as usize, addr, "{label}: Map ptr mismatch");
+
+        // Write initial pixel bytes and Unmap -> uploads initial bytes.
+        let initial = [0x11u8, 0x22, 0x33, 0x44];
+        unsafe { std::ptr::copy_nonoverlapping(initial.as_ptr(), mapped_ptr.cast::<u8>(), 4) };
+        resource_unmap(res);
+        {
+            let copies = host.copied_b2t.lock().unwrap();
+            assert_eq!(copies.len(), 1, "{label}: Unmap must upload");
+            assert_eq!(
+                &copies[0].1[0..4],
+                &initial,
+                "{label}: initial upload mismatch"
+            );
+        }
+
+        // Write updated bytes AFTER Unmap and trigger ExecuteCommandLists -> auto-flushes.
+        let updated = [0xAAu8, 0xBB, 0xCC, 0xDD];
+        unsafe { std::ptr::copy_nonoverlapping(updated.as_ptr(), mapped_ptr.cast::<u8>(), 4) };
+
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        };
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let dev_vtbl = unsafe { *(dev_ptr as *const *const usize) };
+        let create_queue_fn: unsafe extern "win64" fn(
+            *mut c_void,
+            *const D3D12_COMMAND_QUEUE_DESC,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = unsafe { std::mem::transmute(*dev_vtbl.add(8)) };
+        assert_eq!(
+            unsafe { create_queue_fn(dev_ptr, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr) },
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        let create_alloc_fn: unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = unsafe { std::mem::transmute(*dev_vtbl.add(9)) };
+        assert_eq!(
+            unsafe {
+                create_alloc_fn(
+                    dev_ptr,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &nyxia_d3d12::com::IID_ID3D12COMMAND_ALLOCATOR,
+                    &mut alloc_ptr,
+                )
+            },
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        let create_cl_fn: unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            u32,
+            *mut c_void,
+            *mut c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = unsafe { std::mem::transmute(*dev_vtbl.add(12)) };
+        assert_eq!(
+            unsafe {
+                create_cl_fn(
+                    dev_ptr,
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    alloc_ptr,
+                    std::ptr::null_mut(),
+                    &nyxia_d3d12::com::IID_ID3D12GRAPHICS_COMMAND_LIST,
+                    &mut cl_ptr,
+                )
+            },
+            S_OK
+        );
+        let cl_obj =
+            unsafe { &*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList) };
+        assert_eq!(unsafe { ((*cl_obj.vtbl).close)(cl_ptr) }, S_OK);
+        let queue = unsafe { &*(queue_ptr as *const ID3D12CommandQueue) };
+        let lists = [cl_ptr];
+        unsafe { ((*queue.vtbl).execute_command_lists)(queue_ptr, 1, lists.as_ptr()) };
+        {
+            let copies = host.copied_b2t.lock().unwrap();
+            assert_eq!(
+                copies.len(),
+                2,
+                "{label}: submit must auto-flush post-Unmap writes"
+            );
+            assert_eq!(
+                &copies[1].1[0..4],
+                &updated,
+                "{label}: updated upload mismatch"
+            );
+        }
+
+        // Clean re-submit skips upload.
+        unsafe { ((*queue.vtbl).execute_command_lists)(queue_ptr, 1, lists.as_ptr()) };
+        assert_eq!(
+            host.copied_b2t.lock().unwrap().len(),
+            2,
+            "{label}: clean submit must skip"
+        );
+
+        // Drop destroys host texture before freeing guest allocation.
+        assert_eq!(unsafe { com_release(cl_ptr) }, 0);
+        assert_eq!(unsafe { com_release(alloc_ptr) }, 0);
+        assert_eq!(unsafe { com_release(queue_ptr) }, 0);
+        assert_eq!(unsafe { com_release(res) }, 0);
+        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
+        assert_eq!(allocator.frees(), vec![(addr, expected_attrs)]);
+        let evs = events.lock().unwrap().clone();
+        let destroy_pos = evs.iter().position(|e| e == "destroy_texture").unwrap();
+        let free_pos = evs.iter().position(|e| e == "free").unwrap();
+        assert!(
+            destroy_pos < free_pos,
+            "{label}: destroy_texture must precede free"
+        );
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+    }
+
+    // Skipped guest allocator keeps Map() returning E_INVALIDARG.
+    {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(RecordingHost::new(events.clone()));
+        let allocator = RecordingAllocator::new([GuestAllocationOutcome::Skipped], events);
+        let dev_ptr = create_device_ptr(host, Some(allocator), true);
+        let (hr, res) = call_slot27(
+            dev_ptr,
+            &heap_props(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            &tdesc,
+            D3D12_RESOURCE_STATE_COMMON,
+            Some(&IID_ID3D12RESOURCE),
+        );
+        assert_eq!(hr, S_OK);
+        assert_eq!(resource_map(res).0, E_INVALIDARG);
+        assert_eq!(unsafe { com_release(res) }, 0);
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+    }
+
+    // Windows-origin committed texture Map() still returns E_INVALIDARG even with guest allocation.
+    {
+        let backing = AlignedBacking::new(fp as usize, 65_536);
+        let addr = backing.as_ptr() as usize;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(RecordingHost::new(events.clone()));
+        let allocator = RecordingAllocator::new([GuestAllocationOutcome::Allocated(addr)], events);
+        let dev_ptr = create_device_ptr(host, Some(allocator), false);
+        let (hr, res) = call_slot27(
+            dev_ptr,
+            &heap_props(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            &tdesc,
+            D3D12_RESOURCE_STATE_COMMON,
+            Some(&IID_ID3D12RESOURCE),
+        );
+        assert_eq!(hr, S_OK);
+        assert_eq!(resource_map(res).0, E_INVALIDARG);
+        assert_eq!(unsafe { com_release(res) }, 0);
         assert_eq!(unsafe { com_release(dev_ptr) }, 0);
     }
 }

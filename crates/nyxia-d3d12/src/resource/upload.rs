@@ -318,7 +318,7 @@ impl Drop for HostImportRangeGuard {
 /// and freed exactly once when its owning [`ResourceInner`] drops.
 pub(crate) struct GuestAllocation {
     allocator: Arc<dyn GuestResourceAllocator>,
-    pub(super) address: usize,
+    pub(crate) address: usize,
     attributes: u64,
     pub(super) imported: bool,
     import_range: Option<HostImportRangeGuard>,

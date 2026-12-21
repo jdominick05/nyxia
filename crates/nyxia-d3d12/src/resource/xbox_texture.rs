@@ -220,7 +220,7 @@ impl Default for XboxTextureUploadState {
 }
 
 /// Guest UMA backing metadata and deadlock-free asynchronous staging-upload state for an Xbox
-/// placed color texture.
+/// placed or committed color texture.
 pub(crate) struct XboxTextureGuestBacking {
     pub(crate) base_addr: usize,
     pub(crate) layout: XboxTextureLayout,
@@ -229,6 +229,7 @@ pub(crate) struct XboxTextureGuestBacking {
     pub(crate) host_format: Format,
     pub(crate) tex_id: TextureId,
     pub(crate) map_count: AtomicU32,
+    pub(crate) ever_mapped: AtomicBool,
     destroyed: AtomicBool,
     tracked_states: Mutex<Vec<GpuResourceState>>,
     pub(super) upload_state: Mutex<XboxTextureUploadState>,
@@ -253,6 +254,7 @@ impl XboxTextureGuestBacking {
             host_format,
             tex_id,
             map_count: AtomicU32::new(0),
+            ever_mapped: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
             tracked_states: Mutex::new(vec![initial_state; count]),
             upload_state: Mutex::new(XboxTextureUploadState::default()),
