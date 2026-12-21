@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use gantry_host_api::command::{
@@ -244,6 +244,7 @@ struct FrameSinkInner {
     retain_first_nonblack_frame: bool,
     first_nonblack_frame: Option<(u64, Arc<PresentedFrame>)>,
     continuous_readers: usize,
+    readback_flushers: Vec<Weak<dyn Fn() + Send + Sync>>,
 }
 
 /// Thread-safe cross-platform frame sink receiving presented swapchain frames.
@@ -273,6 +274,7 @@ impl FrameSink {
                 retain_first_nonblack_frame: false,
                 first_nonblack_frame: None,
                 continuous_readers: 0,
+                readback_flushers: Vec::new(),
             }),
             cv: Condvar::new(),
             stop_requested: AtomicBool::new(false),
@@ -423,6 +425,42 @@ impl FrameSink {
             }
         }
         guard.first_nonblack_frame.clone()
+    }
+
+    /// Register a non-owning readback-flusher callback invoked by
+    /// [`Self::flush_pending_readbacks`].
+    ///
+    /// Dead weak entries from dropped queues or swapchains are pruned on registration and flush.
+    pub fn register_readback_flusher(&self, flusher: Weak<dyn Fn() + Send + Sync>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.readback_flushers.retain(|w| w.strong_count() > 0);
+        if flusher.strong_count() > 0 && !guard.readback_flushers.iter().any(|w| w.ptr_eq(&flusher))
+        {
+            guard.readback_flushers.push(flusher);
+        }
+    }
+
+    /// Drain all registered live async readback rings and publish harvested frames.
+    ///
+    /// Snapshots live flushers under the sink lock and releases it before invoking callbacks so
+    /// each flusher can publish harvested frames without deadlocking. Dead weak entries are pruned
+    /// automatically.
+    pub fn flush_pending_readbacks(&self) {
+        let flushers: Vec<Arc<dyn Fn() + Send + Sync>> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let mut live = Vec::with_capacity(guard.readback_flushers.len());
+            guard.readback_flushers.retain(|w| match w.upgrade() {
+                Some(f) => {
+                    live.push(f);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for flusher in flushers {
+            flusher();
+        }
     }
 
     /// Signal the swapchain to stop presenting (`Present` returns `DXGI_ERROR_DEVICE_REMOVED`).
@@ -1839,11 +1877,42 @@ struct BackBuffer {
     texture_id: TextureId,
 }
 
+/// Build a non-owning flusher callback that drains `ring` with `try_lock()` and publishes any
+/// harvested frames into `sink`.
+///
+/// Using `try_lock()` ensures timeout teardown cannot hang if a runaway worker thread is stuck
+/// inside `Present` while holding the ring lock, and errors (such as `DeviceLost` after host
+/// shutdown) are ignored cleanly.
+pub(crate) fn make_ring_flusher(
+    ring: &Arc<Mutex<Option<AsyncReadbackRing>>>,
+    sink: &Arc<FrameSink>,
+) -> Arc<dyn Fn() + Send + Sync> {
+    let weak_ring = Arc::downgrade(ring);
+    let weak_sink = Arc::downgrade(sink);
+    Arc::new(move || {
+        let (Some(ring_arc), Some(target_sink)) = (weak_ring.upgrade(), weak_sink.upgrade()) else {
+            return;
+        };
+        let Ok(mut guard) = ring_arc.try_lock() else {
+            return;
+        };
+        let Some(ring) = guard.as_mut() else {
+            return;
+        };
+        let drained = ring.drain().ok();
+        drop(guard);
+        if let Some(frames) = drained {
+            for frame in frames.into_iter().flatten() {
+                target_sink.publish(frame);
+            }
+        }
+    })
+}
+
 struct SwapChainBuffers {
     desc: DXGI_SWAP_CHAIN_DESC1,
     buffers: Vec<BackBuffer>,
     readback: Option<StagingReadback>,
-    readback_ring: Option<AsyncReadbackRing>,
 }
 
 /// Inner state of `IDXGISwapChain3`.
@@ -1852,6 +1921,8 @@ pub struct SwapChainState {
     frame_sink: Arc<FrameSink>,
     upload_tracker: Arc<UploadTracker>,
     inner: Mutex<SwapChainBuffers>,
+    readback_ring: Arc<Mutex<Option<AsyncReadbackRing>>>,
+    readback_flusher: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     has_async_readback: AtomicBool,
     current_index: AtomicU32,
     frame_counter: AtomicU64,
@@ -1859,15 +1930,41 @@ pub struct SwapChainState {
 }
 
 impl SwapChainState {
+    fn ensure_readback_flusher(&self) {
+        let flusher = {
+            let mut guard = self
+                .readback_flusher
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard.is_some() {
+                return;
+            }
+            let flusher = make_ring_flusher(&self.readback_ring, &self.frame_sink);
+            *guard = Some(Arc::clone(&flusher));
+            flusher
+        };
+        self.frame_sink
+            .register_readback_flusher(Arc::downgrade(&flusher));
+    }
+
+    fn clear_readback_flusher(&self) {
+        *self
+            .readback_flusher
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
     /// Wait for and publish any in-flight async ring-buffered readback frames in FIFO order.
     pub fn flush_readback(&self) -> GpuResult<()> {
         if !self.has_async_readback.load(Ordering::Acquire) {
             return Ok(());
         }
         let res = {
-            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(ring) = guard.readback_ring.as_mut() else {
+            let mut guard = self.readback_ring.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(ring) = guard.as_mut() else {
                 self.has_async_readback.store(false, Ordering::Release);
+                drop(guard);
+                self.clear_readback_flusher();
                 return Ok(());
             };
             ring.drain()
@@ -1880,9 +1977,11 @@ impl SwapChainState {
                 Ok(())
             }
             Err(err) => {
-                let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = guard.readback_ring.take();
+                let mut guard = self.readback_ring.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = guard.take();
                 self.has_async_readback.store(false, Ordering::Release);
+                drop(guard);
+                self.clear_readback_flusher();
                 Err(err)
             }
         }
@@ -1891,9 +1990,10 @@ impl SwapChainState {
 
 impl Drop for SwapChainState {
     fn drop(&mut self) {
+        self.clear_readback_flusher();
         let drained = {
-            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let ring = guard.readback_ring.take();
+            let mut guard = self.readback_ring.lock().unwrap_or_else(|p| p.into_inner());
+            let ring = guard.take();
             self.has_async_readback.store(false, Ordering::Release);
             if !self.frame_sink.is_stop_requested() {
                 ring.and_then(|mut r| r.drain().ok())
@@ -2036,8 +2136,9 @@ fn new_swap_chain(
                 desc,
                 buffers,
                 readback: None,
-                readback_ring: None,
             }),
+            readback_ring: Arc::new(Mutex::new(None)),
+            readback_flusher: Mutex::new(None),
             has_async_readback: AtomicBool::new(false),
             current_index: AtomicU32::new(0),
             frame_counter: AtomicU64::new(0),
@@ -2064,20 +2165,22 @@ unsafe extern "win64" fn swap_chain_present(
     // Zero-readback fast path: bypass StagingReadback, copy cmdlist, submit, wait_fence, and
     // CPU unpack completely whenever no readback consumer is active.
     if !sink.needs_readback() {
-        let (drained, idx, count) = {
-            let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let (idx, count) = {
+            let guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
             let count = guard.buffers.len() as u32;
             if count == 0 {
                 return DXGI_ERROR_DEVICE_REMOVED;
             }
             let idx = sc.state.current_index.load(Ordering::Acquire) % count;
-            let drained = if sc.state.has_async_readback.load(Ordering::Acquire) {
-                sc.state.has_async_readback.store(false, Ordering::Release);
-                guard.readback_ring.take().and_then(|mut r| r.drain().ok())
-            } else {
-                None
-            };
-            (drained, idx, count)
+            (idx, count)
+        };
+        let drained = if sc.state.has_async_readback.load(Ordering::Acquire) {
+            sc.state.clear_readback_flusher();
+            let mut ring_guard = sc.state.readback_ring.lock().unwrap_or_else(|p| p.into_inner());
+            sc.state.has_async_readback.store(false, Ordering::Release);
+            ring_guard.take().and_then(|mut r| r.drain().ok())
+        } else {
+            None
         };
         if let Some(frames) = drained {
             for frame in frames.into_iter().flatten() {
@@ -2094,18 +2197,20 @@ unsafe extern "win64" fn swap_chain_present(
     }
 
     if sink.needs_sync_readback() {
-        let (drained, rgba8, width, height, idx, count) = {
+        let drained = if sc.state.has_async_readback.load(Ordering::Acquire) {
+            sc.state.clear_readback_flusher();
+            let mut ring_guard = sc.state.readback_ring.lock().unwrap_or_else(|p| p.into_inner());
+            sc.state.has_async_readback.store(false, Ordering::Release);
+            ring_guard.take().and_then(|mut r| r.drain().ok())
+        } else {
+            None
+        };
+        let (rgba8, width, height, idx, count) = {
             let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
             let count = guard.buffers.len() as u32;
             if count == 0 {
                 return DXGI_ERROR_DEVICE_REMOVED;
             }
-            let drained = if sc.state.has_async_readback.load(Ordering::Acquire) {
-                sc.state.has_async_readback.store(false, Ordering::Release);
-                guard.readback_ring.take().and_then(|mut r| r.drain().ok())
-            } else {
-                None
-            };
             let idx = sc.state.current_index.load(Ordering::Acquire) % count;
             let tex_id = guard.buffers[idx as usize].texture_id;
             let width = guard.desc.width.max(1);
@@ -2131,7 +2236,7 @@ unsafe extern "win64" fn swap_chain_present(
                     return E_FAIL;
                 }
             };
-            (drained, rgba8, width, height, idx, count)
+            (rgba8, width, height, idx, count)
         };
 
         if let Some(frames) = drained {
@@ -2155,9 +2260,9 @@ unsafe extern "win64" fn swap_chain_present(
         return S_OK;
     }
 
-    // Continuous mode: non-blocking 2-slot ring-buffered readback.
-    let (harvested, idx, count) = {
-        let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+    // Async mode (FIRST_NONBLACK / continuous): non-blocking 2-slot ring-buffered readback.
+    let (tex_id, width, height, format, idx, count) = {
+        let guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
         let count = guard.buffers.len() as u32;
         if count == 0 {
             return DXGI_ERROR_DEVICE_REMOVED;
@@ -2167,36 +2272,56 @@ unsafe extern "win64" fn swap_chain_present(
         let width = guard.desc.width.max(1);
         let height = guard.desc.height.max(1);
         let format = format_from_dxgi(guard.desc.format);
-        if guard.readback_ring.is_none() {
+        (tex_id, width, height, format, idx, count)
+    };
+
+    // Ensure the ring and its non-owning sink flusher are registered before submitting work so
+    // `FrameSink::flush_pending_readbacks` can never miss even the very first async frame.
+    let needs_ring = {
+        let mut ring_guard = sc.state.readback_ring.lock().unwrap_or_else(|p| p.into_inner());
+        if ring_guard.is_none() {
             let ring = match AsyncReadbackRing::new(Arc::clone(&sc.state.host)) {
                 Ok(r) => r,
                 Err(_) => return E_FAIL,
             };
-            guard.readback_ring = Some(ring);
+            *ring_guard = Some(ring);
             sc.state.has_async_readback.store(true, Ordering::Release);
+            true
+        } else {
+            false
         }
+    };
+    if needs_ring {
+        sc.state.ensure_readback_flusher();
+    }
+
+    let harvested = {
         let frame_index = sc.state.frame_counter.load(Ordering::Acquire);
         let elapsed_ms = sc.state.created_at.elapsed().as_secs_f64() * 1000.0;
-        let Some(ring) = guard.readback_ring.as_mut() else {
+        let mut ring_guard = sc.state.readback_ring.lock().unwrap_or_else(|p| p.into_inner());
+        if ring_guard.is_none() {
+            let ring = match AsyncReadbackRing::new(Arc::clone(&sc.state.host)) {
+                Ok(r) => r,
+                Err(_) => return E_FAIL,
+            };
+            *ring_guard = Some(ring);
+            sc.state.has_async_readback.store(true, Ordering::Release);
+        }
+        let Some(ring) = ring_guard.as_mut() else {
             return E_FAIL;
         };
-        let harvested = match ring.submit_and_harvest(
-            tex_id,
-            width,
-            height,
-            format,
-            frame_index,
-            elapsed_ms,
-        ) {
+        match ring.submit_and_harvest(tex_id, width, height, format, frame_index, elapsed_ms) {
             Ok(frames) => frames,
             Err(_) => {
-                let _ = guard.readback_ring.take();
+                let _ = ring_guard.take();
                 sc.state.has_async_readback.store(false, Ordering::Release);
+                drop(ring_guard);
+                sc.state.clear_readback_flusher();
                 return E_FAIL;
             }
-        };
-        (harvested, idx, count)
+        }
     };
+    sc.state.ensure_readback_flusher();
 
     let _ = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
     crate::trace::record_presented_frame();
@@ -2293,12 +2418,15 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
     };
     // Drain pending async readback copies before destroying old back-buffer textures.
     let drained = {
-        let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let drained = if let Some(ring) = guard.readback_ring.as_mut() {
-            ring.drain().ok()
-        } else {
-            None
+        let drained = {
+            let mut ring_guard = sc.state.readback_ring.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(ring) = ring_guard.as_mut() {
+                ring.drain().ok()
+            } else {
+                None
+            }
         };
+        let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut next_desc = guard.desc;
         if buffer_count != 0 {
             next_desc.buffer_count = buffer_count;
@@ -2809,6 +2937,38 @@ mod tests {
         assert!(!sink.needs_readback());
         assert!(!sink.needs_sync_readback());
         assert_eq!(sink.readback_demand_bits(), 0);
+    }
+
+    #[test]
+    fn frame_sink_flush_pending_readbacks_invokes_live_and_prunes_dead_flushers() {
+        let sink = Arc::new(FrameSink::new());
+        let called = Arc::new(AtomicU32::new(0));
+        let called_live = Arc::clone(&called);
+        let sink_live = Arc::clone(&sink);
+        let live: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            called_live.fetch_add(1, Ordering::SeqCst);
+            // Re-acquiring FrameSink inside the flusher (publish) must never deadlock.
+            sink_live.publish(sample_frame(0, [3, 4, 5, 255]));
+        });
+        let dead: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        sink.register_readback_flusher(Arc::downgrade(&live));
+        sink.register_readback_flusher(Arc::downgrade(&dead));
+        // Duplicate registration is ignored.
+        sink.register_readback_flusher(Arc::downgrade(&live));
+        assert_eq!(sink.inner.lock().unwrap().readback_flushers.len(), 2);
+
+        drop(dead);
+        sink.flush_pending_readbacks();
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.frame_count(), 1);
+        // Dead weak entry was pruned during flush.
+        assert_eq!(sink.inner.lock().unwrap().readback_flushers.len(), 1);
+
+        drop(live);
+        sink.flush_pending_readbacks();
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.inner.lock().unwrap().readback_flushers.len(), 0);
     }
 
     #[test]
