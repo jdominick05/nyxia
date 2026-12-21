@@ -4,13 +4,13 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const TRANSLATOR_FILES: &[&str] = &[
     "src/shader.rs",
     "src/nobc_fssm.rs",
     "src/dxbc.rs",
-    "src/dxil.rs",
+    "src/dxil",
     "src/dxil_cfg.rs",
     "src/dxil_console_alu.rs",
     "src/dxil_console_mem.rs",
@@ -36,16 +36,40 @@ fn main() {
     hasher.update(b"\0");
 
     for &rel in TRANSLATOR_FILES {
-        println!("cargo:rerun-if-changed={rel}");
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        match fs::read(rel) {
-            Ok(bytes) => {
-                hasher.update(&(bytes.len() as u64).to_le_bytes());
-                hasher.update(&bytes);
+        let path = Path::new(rel);
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => {
+                let mut dirs = Vec::new();
+                let mut files = Vec::new();
+                collect_rs_files(path, &mut dirs, &mut files)
+                    .unwrap_or_else(|err| panic!("failed to walk translator dir {rel}: {err}"));
+                let mut norm_dirs: Vec<String> =
+                    dirs.into_iter().map(|d| normalize_rel_path(&d)).collect();
+                norm_dirs.sort();
+                for dir in norm_dirs {
+                    println!("cargo:rerun-if-changed={dir}");
+                }
+                hasher.update(rel.as_bytes());
+                hasher.update(b"\0<dir>\0");
+
+                let mut norm_files: Vec<(String, PathBuf)> = files
+                    .into_iter()
+                    .map(|f| (normalize_rel_path(&f), f))
+                    .collect();
+                norm_files.sort_by(|a, b| a.0.cmp(&b.0));
+                for (norm, file_path) in norm_files {
+                    println!("cargo:rerun-if-changed={norm}");
+                    hash_file(&mut hasher, &norm, &file_path);
+                }
+            }
+            Ok(_) => {
+                println!("cargo:rerun-if-changed={rel}");
+                hash_file(&mut hasher, rel, path);
             }
             Err(_) => {
-                hasher.update(b"<missing>\0");
+                println!("cargo:rerun-if-changed={rel}");
+                hasher.update(rel.as_bytes());
+                hasher.update(b"\0<missing>\0");
             }
         }
     }
@@ -65,6 +89,47 @@ fn main() {
     }
     source.push_str("\n];\n");
     fs::write(&out_path, source).expect("write shader_cache_fingerprint.rs");
+}
+
+fn collect_rs_files(
+    dir: &Path,
+    out_dirs: &mut Vec<PathBuf>,
+    out_files: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    out_dirs.push(dir.to_path_buf());
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_rs_files(&path, out_dirs, out_files)?;
+        } else if file_type.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+        {
+            out_files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn normalize_rel_path(path: &Path) -> String {
+    path.components()
+        .map(|comp| comp.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn hash_file(hasher: &mut Sha256, label: &str, path: &Path) {
+    hasher.update(label.as_bytes());
+    hasher.update(b"\0");
+    match fs::read(path) {
+        Ok(bytes) => {
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+        Err(_) => {
+            hasher.update(b"<missing>\0");
+        }
+    }
 }
 
 /// Minimal pure-std SHA-256 (FIPS 180-4) so `nyxia-d3d12` needs no extra build dependencies.
