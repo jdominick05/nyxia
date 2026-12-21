@@ -922,12 +922,18 @@ fn mapped_once_gpu_writable_xbox_texture_does_not_auto_flush() {
         assert_eq!(backing.map_count.load(Ordering::Acquire), 0);
         state.lock().unwrap().captured_copies.clear();
 
-        // After Unmap, a GPU-writable texture must NOT auto-flush CPU bytes over GPU output.
+        // After Unmap, a GPU-writable texture must NOT auto-flush CPU bytes over GPU output,
+        // and a redundant Unmap while map_count == 0 must also be ignored.
         guest[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
         tracker.flush_all_mapped().unwrap();
         assert!(
             state.lock().unwrap().captured_copies.is_empty(),
             "flags={flags:#x} must NOT auto-flush after Unmap when map_count == 0"
+        );
+        unsafe { ((*res.vtbl).unmap)(res.as_void_ptr(), 0, std::ptr::null()) };
+        assert!(
+            state.lock().unwrap().captured_copies.is_empty(),
+            "flags={flags:#x} redundant Unmap at map_count == 0 must NOT upload"
         );
     }
 }

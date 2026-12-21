@@ -626,12 +626,15 @@ impl ResourceInner {
                 let Some(backing) = self.xbox_texture_backing.as_ref() else {
                     return;
                 };
-                let _ =
+                let decremented =
                     backing
                         .map_count
                         .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                            Some(count.saturating_sub(1))
+                            count.checked_sub(1)
                         });
+                if decremented.is_err() {
+                    return;
+                }
                 if let Some(r) = written_range
                     && r.end <= r.begin
                 {

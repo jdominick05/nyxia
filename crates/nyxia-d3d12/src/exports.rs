@@ -87,6 +87,9 @@ pub enum GuestAllocationOutcome {
 /// paired with exactly one [`Self::free`] carrying the same address and attributes.
 pub trait GuestResourceAllocator: Send + Sync {
     /// Request a guest allocation of `size` bytes with guest XMem `attributes`.
+    ///
+    /// On [`GuestAllocationOutcome::Allocated`], the returned address must cover at least `size`
+    /// committed, CPU-readable bytes that remain valid until the paired [`Self::free`] call.
     fn allocate(&self, size: usize, attributes: u64) -> GuestAllocationOutcome;
     /// Release a previously allocated guest address with the same attributes.
     fn free(&self, address: usize, attributes: u64);
