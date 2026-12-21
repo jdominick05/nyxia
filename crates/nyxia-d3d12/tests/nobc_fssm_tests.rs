@@ -9051,3 +9051,109 @@ fn compute_inline_sq_img_samp_shift_bit_negative_cases() {
             .expect("conflicting phi + bitset compiles without inline lowering");
     assert!(compiled.inline_static_samplers.is_empty());
 }
+
+// --- Issue #526: Inline S# s_brev_b32/b64 and emit-supported unary SOP1 bit ops ---
+
+#[test]
+fn fragment_inline_sq_img_samp_s_brev_b32_builds_point_filtered_w2() {
+    use gantry_host_api::descriptor::Filter;
+    use nyxia_d3d12::shader::decode_sq_img_samp;
+
+    let ps_isg = build_sig1_chunk_rw(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x1)]);
+    let ps_osg = build_sig1_chunk(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let ud = [FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 8,
+        root_dword_offset: 0,
+        sgpr_start: 0,
+        flags: 0,
+    }];
+
+    // Build [0x92, 0xc00000, 0x14000000, 0] with `s_brev_b32 s18, 40`.
+    let mut isa = vec![
+        vop1(1, 4, 0x80),
+        vop1(1, 5, 0x80),
+        sopk(0x00, 16, 0x0092), // s_movk_i32 s16, 0x92
+    ];
+    isa.extend_from_slice(&s_mov_lit(17, 0x00C0_0000));
+    isa.push(sop1(0x0B, 18, 128 + 40)); // s_brev_b32 s18, 40 -> 0x1400_0000
+    isa.push(sop1(0x03, 19, 128)); // s_mov_b32 s19, 0
+    isa.extend_from_slice(&[
+        0xF080_0F08, // image_sample v[6:9], v[4:5], s[0:7], s[16:19] dim:2D
+        0x0080_0604,
+    ]);
+    isa.extend_from_slice(&exp_inst(0, 0xF, 6, 7, 8, 9, false, true, true));
+    isa.push(S_ENDPGM);
+
+    let fssm = build_fssm_image_with_user_data(&isa, 3, None, None, &ud);
+    let dxil = wrap_fssm_in_nobc_dxil(0, &fssm);
+    let dxbc = build_dxbc_container(&[(b"ISG1", &ps_isg), (b"OSG1", &ps_osg), (b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse s_brev_b32 PS DXBC");
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Fragment, Some(&rs))
+            .expect("s_brev_b32 inline SQ_IMG_SAMP fragment shader compiles");
+
+    assert_eq!(compiled.inline_static_samplers.len(), 1);
+    assert_eq!(
+        compiled.inline_static_samplers[0].words,
+        [0x0000_0092, 0x00C0_0000, 0x1400_0000, 0]
+    );
+    assert!(!compiled.inline_static_samplers[0].is_compare);
+    let desc = decode_sq_img_samp(compiled.inline_static_samplers[0].words, false);
+    assert_eq!(desc.min_filter, Filter::Nearest);
+    assert_eq!(desc.mag_filter, Filter::Nearest);
+    assert_eq!(desc.mip_filter, Filter::Nearest);
+    assert_eq!(
+        validate_with_spirv_val(&compiled.words),
+        None,
+        "s_brev_b32 inline SQ_IMG_SAMP PS spirv-val"
+    );
+
+    // Verify binding 1 (the sampler array) is NOT indexed with raw SQ_IMG_SAMP_WORD0 (0x92)
+    // and IS accessed through the lowered StaticSamplerSite (index 0).
+    let mut binding1_vars = std::collections::HashSet::new();
+    let mut const_u32: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut binding1_const_indices = Vec::new();
+    let mut i = 5;
+    while i < compiled.words.len() {
+        let header = compiled.words[i];
+        let wc = (header >> 16) as usize;
+        let op = header & 0xFFFF;
+        assert!(wc >= 1 && i + wc <= compiled.words.len());
+        let ops = &compiled.words[i + 1..i + wc];
+        match op {
+            // OpDecorate(target, Binding(33), binding)
+            71 if ops.len() >= 3 && ops[1] == 33 && ops[2] == 1 => {
+                binding1_vars.insert(ops[0]);
+            }
+            // OpConstant(type, id, value)
+            43 if ops.len() == 3 => {
+                const_u32.insert(ops[1], ops[2]);
+            }
+            // OpAccessChain / OpInBoundsAccessChain(type, id, base, index...)
+            65 | 66 if ops.len() >= 4 && binding1_vars.contains(&ops[2]) => {
+                if let Some(&val) = const_u32.get(&ops[3]) {
+                    binding1_const_indices.push(val);
+                }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    assert!(
+        !binding1_const_indices.contains(&0x92),
+        "binding 1 must not be indexed with raw SQ_IMG_SAMP_WORD0 (0x92): {binding1_const_indices:?}"
+    );
+    assert!(
+        !binding1_const_indices.iter().any(|&idx| idx != 0),
+        "single inline static sampler must only index binding 1 slot 0: {binding1_const_indices:?}"
+    );
+}
