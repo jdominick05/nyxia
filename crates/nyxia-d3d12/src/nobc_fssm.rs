@@ -3690,12 +3690,16 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
 
     let module = match expected_stage {
         ShaderStage::Vertex => {
+            // D3D12 clip-space is Y-up while Gantry `VkHost` enforces positive
+            // Vulkan viewport height (`NDC y = -1` top) and maps D3D12
+            // `FrontFace::Clockwise` directly. Negate `pos0.y` to preserve
+            // clockwise front-face winding and `SV_Position` / scissor alignment.
             let module = emit_vertex_root_with(
                 &program,
                 &io,
                 &root_block,
                 &bindings,
-                VertexOptions::default(),
+                VertexOptions { flip_y: true },
                 &widths,
             )
             .map_err(|e| spv_err("emit_vertex", e))?;
@@ -7072,5 +7076,254 @@ mod tests {
             ])),
             Ok(false)
         ));
+    }
+
+    #[test]
+    fn vertex_nobc_fssm_emits_op_fnegate_on_pos0_y() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+
+        use crate::dxbc::parse_dxbc_container;
+        use crate::shader::SPIRV_MAGIC;
+
+        let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+        let exp_pos0_done = |v0: u32, v1: u32, v2: u32, v3: u32| {
+            let w0 = 0xF800_0000 | (1 << 11) | (12 << 4) | 0xF;
+            let w1 = (v3 << 24) | (v2 << 16) | (v1 << 8) | v0;
+            [w0, w1]
+        };
+        let words_to_bytes = |words: &[u32]| {
+            let mut out = Vec::with_capacity(words.len() * 4);
+            for &w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+
+        // Four distinct inline float constants so pos0.y (0.5) is unambiguous.
+        let mut isa_words = vec![
+            vop1(1, 1, 0x80), // v_mov_b32 v1, 0.0
+            vop1(1, 2, 0xF0), // v_mov_b32 v2, 0.5
+            vop1(1, 3, 0xF2), // v_mov_b32 v3, 1.0
+            vop1(1, 4, 0xF4), // v_mov_b32 v4, 2.0
+        ];
+        isa_words.extend_from_slice(&exp_pos0_done(1, 2, 3, 4));
+        isa_words.push(S_ENDPGM);
+        isa_words.push(S_CODE_END);
+
+        let isa = words_to_bytes(&isa_words);
+        let code_off = FSSM_MIN_HEADER_BYTES;
+        let code_size = isa.len();
+        let code_end = code_off + code_size;
+        let mut fssm = vec![0u8; code_end];
+        fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+        fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+        fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
+        fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+        fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+        fssm[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+        fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+        fssm[code_off..code_end].copy_from_slice(&isa);
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&fssm).expect("zlib write");
+        let compressed = enc.finish().expect("zlib finish");
+
+        let mut xbch = vec![0u8; XBCH_HEADER_BYTES + compressed.len()];
+        xbch[0x00..0x04].copy_from_slice(&XBCH_MAGIC);
+        xbch[0x04..0x08].copy_from_slice(&XBCH_VERSION.to_le_bytes());
+        xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+        xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+        xbch[XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+        let program_version = (1u32 << 16) | (6u32 << 4); // VS 6.0
+        let total_dxil_len = 24 + NOBC_MAGIC.len() + xbch.len();
+        let mut dxil = Vec::with_capacity(total_dxil_len);
+        dxil.extend_from_slice(&program_version.to_le_bytes());
+        dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+        dxil.extend_from_slice(b"DXIL");
+        dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        dxil.extend_from_slice(&16u32.to_le_bytes());
+        dxil.extend_from_slice(&(NOBC_MAGIC.len() as u32).to_le_bytes());
+        dxil.extend_from_slice(&NOBC_MAGIC);
+        dxil.extend_from_slice(&xbch);
+
+        // Minimal OSG1 declaring SV_Position (sysval=1, float=3, reg=0, mask=0xF).
+        let name = b"SV_Position\0";
+        let mut osg1 = Vec::new();
+        osg1.extend_from_slice(&1u32.to_le_bytes());
+        osg1.extend_from_slice(&8u32.to_le_bytes());
+        let name_off = 8 + 32;
+        osg1.extend_from_slice(&0u32.to_le_bytes()); // stream
+        osg1.extend_from_slice(&(name_off as u32).to_le_bytes());
+        osg1.extend_from_slice(&0u32.to_le_bytes()); // semantic_index
+        osg1.extend_from_slice(&1u32.to_le_bytes()); // SV_Position
+        osg1.extend_from_slice(&3u32.to_le_bytes()); // float
+        osg1.extend_from_slice(&0u32.to_le_bytes()); // register
+        osg1.push(0xF); // mask
+        osg1.push(0xF); // rw_mask
+        osg1.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        osg1.extend_from_slice(name);
+        while osg1.len() % 4 != 0 {
+            osg1.push(0);
+        }
+
+        let chunks: [(&[u8; 4], &[u8]); 2] = [(b"OSG1", &osg1), (b"DXIL", &dxil)];
+        let header_len = 32 + 4 * chunks.len();
+        let mut body = Vec::new();
+        let mut offsets = Vec::new();
+        for (fourcc, payload) in chunks {
+            offsets.push((header_len + body.len()) as u32);
+            body.extend_from_slice(fourcc);
+            body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            body.extend_from_slice(payload);
+        }
+        let mut dxbc = Vec::with_capacity(header_len + body.len());
+        dxbc.extend_from_slice(b"DXBC");
+        dxbc.extend_from_slice(&[0u8; 16]);
+        dxbc.extend_from_slice(&1u32.to_le_bytes());
+        dxbc.extend_from_slice(&((header_len + body.len()) as u32).to_le_bytes());
+        dxbc.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        for off in offsets {
+            dxbc.extend_from_slice(&off.to_le_bytes());
+        }
+        dxbc.extend_from_slice(&body);
+
+        let container = parse_dxbc_container(&dxbc).expect("parse minimal VS DXBC");
+        let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Vertex, None)
+            .expect("compile minimal VS");
+        assert!(spv.len() >= 5, "SPIR-V header truncated");
+        assert_eq!(spv[0], SPIRV_MAGIC);
+
+        // Parse SPIR-V instructions to prove OpFNegate (127) negates pos0.y (0.5f32)
+        // and feeds constituent 1 of the OpCompositeConstruct (80) stored to the
+        // BuiltIn Position output variable, while x/z/w remain unnegated.
+        const OP_CONSTANT: u32 = 43;
+        const OP_STORE: u32 = 62;
+        const OP_DECORATE: u32 = 71;
+        const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+        const OP_COPY_OBJECT: u32 = 83;
+        const OP_BITCAST: u32 = 124;
+        const OP_FNEGATE: u32 = 127;
+        const DECORATION_BUILTIN: u32 = 11;
+        const BUILTIN_POSITION: u32 = 0;
+
+        let mut position_var: Option<u32> = None;
+        let mut scalar_consts: HashMap<u32, u32> = HashMap::new();
+        let mut passthrough_src: HashMap<u32, u32> = HashMap::new();
+        let mut fnegate_src: HashMap<u32, u32> = HashMap::new();
+        let mut composites: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut position_store_val: Option<u32> = None;
+
+        let mut idx = 5;
+        while idx < spv.len() {
+            let wc = (spv[idx] >> 16) as usize;
+            let op = spv[idx] & 0xFFFF;
+            assert!(wc >= 1 && idx + wc <= spv.len(), "malformed SPIR-V inst");
+            let ops = &spv[idx + 1..idx + wc];
+            match op {
+                OP_DECORATE if ops.len() >= 3 && ops[1] == DECORATION_BUILTIN => {
+                    if ops[2] == BUILTIN_POSITION {
+                        position_var = Some(ops[0]);
+                    }
+                }
+                OP_CONSTANT if ops.len() == 3 => {
+                    scalar_consts.insert(ops[1], ops[2]);
+                }
+                OP_COPY_OBJECT | OP_BITCAST if ops.len() == 3 => {
+                    passthrough_src.insert(ops[1], ops[2]);
+                }
+                OP_FNEGATE if ops.len() == 3 => {
+                    fnegate_src.insert(ops[1], ops[2]);
+                }
+                OP_COMPOSITE_CONSTRUCT if ops.len() >= 2 => {
+                    composites.insert(ops[1], ops[2..].to_vec());
+                }
+                OP_STORE if ops.len() >= 2 => {
+                    if Some(ops[0]) == position_var {
+                        position_store_val = Some(ops[1]);
+                    }
+                }
+                _ => {}
+            }
+            idx += wc;
+        }
+
+        let resolve_const = |mut id: u32| -> Option<u32> {
+            for _ in 0..8 {
+                if let Some(&bits) = scalar_consts.get(&id) {
+                    return Some(bits);
+                }
+                if let Some(&src) = passthrough_src.get(&id) {
+                    id = src;
+                } else {
+                    break;
+                }
+            }
+            None
+        };
+
+        let pos_var = position_var.expect("missing BuiltIn Position variable");
+        assert!(
+            position_store_val.is_some(),
+            "missing OpStore to Position ({pos_var})"
+        );
+        let pos_vec_id = position_store_val.unwrap();
+        let comps = composites
+            .get(&pos_vec_id)
+            .expect("Position store value must come from OpCompositeConstruct");
+        assert_eq!(comps.len(), 4, "gl_Position must have 4 components");
+
+        assert_eq!(
+            resolve_const(comps[0]),
+            Some(0.0f32.to_bits()),
+            "pos0.x must stay 0.0"
+        );
+        assert_eq!(
+            resolve_const(comps[2]),
+            Some(1.0f32.to_bits()),
+            "pos0.z must stay 1.0"
+        );
+        assert_eq!(
+            resolve_const(comps[3]),
+            Some(2.0f32.to_bits()),
+            "pos0.w must stay 2.0"
+        );
+
+        let y_src = fnegate_src
+            .get(&comps[1])
+            .copied()
+            .expect("pos0.y must come from OpFNegate (opcode 127)");
+        assert_eq!(
+            resolve_const(y_src),
+            Some(0.5f32.to_bits()),
+            "OpFNegate operand for pos0.y must be 0.5f32"
+        );
+
+        // Optional Khronos validator check when spirv-val is installed locally.
+        if let Ok(mut child) = Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            let bytes = words_to_bytes(&spv);
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(&bytes)
+                .expect("write spirv bytes");
+            let out = child.wait_with_output().expect("wait spirv-val");
+            assert!(
+                out.status.success(),
+                "spirv-val failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
