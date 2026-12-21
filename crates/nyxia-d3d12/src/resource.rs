@@ -29,7 +29,9 @@ use crate::exports::{
 use crate::types::{
     D3D12_BOX, D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE,
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, DXGI_FORMAT_B4G4R4A4_UNORM, unpack_b4g4r4a4_to_b8g8r8a8,
+    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, DXGI_FORMAT, DXGI_FORMAT_B4G4R4A4_UNORM,
+    DXGI_FORMAT_D16_UNORM_S8_UINT, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
+    unpack_b4g4r4a4_to_b8g8r8a8,
 };
 
 /// Coherence dirty state for one subresource of a dual depth+UAV texture pair.
@@ -62,6 +64,9 @@ pub type DualDepthUavRegistry = RwLock<HashMap<TextureId, Arc<DualDepthUavState>
 pub struct DualDepthUavState {
     /// Primary depth texture ID (created without `unordered_access`).
     pub depth_id: TextureId,
+    /// Original guest DXGI format (distinguishes `DXGI_FORMAT_D16_UNORM_S8_UINT` from
+    /// `DXGI_FORMAT_D32_FLOAT_S8X24_UINT` when both map to `Format::D32FloatS8Uint`).
+    pub guest_dxgi_format: DXGI_FORMAT,
     /// Primary depth format (`Format::D16Unorm`, `Format::D32Float`, `Format::D24UnormS8Uint`,
     /// or `Format::D32FloatS8Uint`).
     pub depth_format: Format,
@@ -92,6 +97,7 @@ impl DualDepthUavState {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         depth_id: TextureId,
+        guest_dxgi_format: DXGI_FORMAT,
         depth_format: Format,
         dimension: u32,
         width: u32,
@@ -113,6 +119,7 @@ impl DualDepthUavState {
         ];
         Self {
             depth_id,
+            guest_dxgi_format,
             depth_format,
             dimension,
             width: width.max(1),
@@ -154,6 +161,31 @@ impl DualDepthUavState {
     /// `depth_format`.
     pub const fn compatible_storage_format(depth_format: Format, requested: Format) -> bool {
         Self::storage_sync_aspect(depth_format, requested).is_some()
+    }
+
+    /// Promote normalized-float depth view formats on Xbox `D16_UNORM_S8_UINT` resources backed
+    /// by the lossless `Format::D32FloatS8Uint` superset to `Format::R32Float` for storage
+    /// companion allocation and view creation.
+    ///
+    /// Both `R16_UNORM` and `R32_FLOAT` represent `[0.0, 1.0]` floating-point depth values in
+    /// shaders, and `Format::R32Float` reuses the existing GPU-resident `StagedSubresourceCopy`
+    /// depth<->storage sync path without reinterpreting integer bits. Non-normalized
+    /// integer/float views (`R16_UINT`, `R16_SINT`, `R16_FLOAT`) and non-`D16_UNORM_S8_UINT`
+    /// resources (`D32_FLOAT_S8X24_UINT`, `R32G8X24_TYPELESS`, `D16_UNORM`) are left unchanged.
+    pub const fn resolve_storage_view_format(
+        res_dxgi_fmt: DXGI_FORMAT,
+        depth_format: Format,
+        view_dxgi_fmt: DXGI_FORMAT,
+        view_fmt: Format,
+    ) -> Format {
+        match (res_dxgi_fmt, depth_format, view_dxgi_fmt) {
+            (
+                DXGI_FORMAT_D16_UNORM_S8_UINT,
+                Format::D32FloatS8Uint,
+                DXGI_FORMAT_R16_UNORM | DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
+            ) => Format::R32Float,
+            _ => view_fmt,
+        }
     }
 
     /// Return the currently locked storage companion `(TextureId, Format)`, if allocated.
@@ -3437,5 +3469,131 @@ mod tests {
             )
         };
         assert_eq!(bad_hr, E_INVALIDARG);
+    }
+
+    #[test]
+    fn dual_depth_uav_resolve_storage_view_format_d16s8_promotion() {
+        use crate::types::{
+            DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R8_UINT,
+            DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_SINT, DXGI_FORMAT_R16_TYPELESS,
+            DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_X16_TYPELESS_G8_UINT,
+        };
+
+        // Lossless promotion only for D16_UNORM_S8_UINT backed by D32FloatS8Uint.
+        assert_eq!(
+            DualDepthUavState::resolve_storage_view_format(
+                DXGI_FORMAT_D16_UNORM_S8_UINT,
+                Format::D32FloatS8Uint,
+                DXGI_FORMAT_R16_UNORM,
+                Format::R16Unorm,
+            ),
+            Format::R32Float
+        );
+        assert_eq!(
+            DualDepthUavState::resolve_storage_view_format(
+                DXGI_FORMAT_D16_UNORM_S8_UINT,
+                Format::D32FloatS8Uint,
+                DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
+                Format::R16Unorm,
+            ),
+            Format::R32Float
+        );
+        assert_eq!(
+            DualDepthUavState::resolve_storage_view_format(
+                DXGI_FORMAT_D16_UNORM_S8_UINT,
+                Format::D32FloatS8Uint,
+                DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
+                Format::D32FloatS8Uint,
+            ),
+            Format::R32Float
+        );
+
+        // Non-normalized integer/float views and stencil views are untouched.
+        for (view_dxgi, view_fmt) in [
+            (DXGI_FORMAT_R16_UINT, Format::R16Uint),
+            (DXGI_FORMAT_R16_SINT, Format::R16Sint),
+            (DXGI_FORMAT_R16_FLOAT, Format::R16Float),
+            (DXGI_FORMAT_R8_UINT, Format::R8Uint),
+            (DXGI_FORMAT_X16_TYPELESS_G8_UINT, Format::R8Uint),
+        ] {
+            assert_eq!(
+                DualDepthUavState::resolve_storage_view_format(
+                    DXGI_FORMAT_D16_UNORM_S8_UINT,
+                    Format::D32FloatS8Uint,
+                    view_dxgi,
+                    view_fmt,
+                ),
+                view_fmt
+            );
+        }
+
+        // Other guest resource formats are never promoted.
+        for (res_dxgi, depth_fmt) in [
+            (DXGI_FORMAT_D32_FLOAT_S8X24_UINT, Format::D32FloatS8Uint),
+            (DXGI_FORMAT_R32G8X24_TYPELESS, Format::D32FloatS8Uint),
+            (DXGI_FORMAT_D16_UNORM, Format::D16Unorm),
+            (DXGI_FORMAT_R16_TYPELESS, Format::D16Unorm),
+        ] {
+            assert_eq!(
+                DualDepthUavState::resolve_storage_view_format(
+                    res_dxgi,
+                    depth_fmt,
+                    DXGI_FORMAT_R16_UNORM,
+                    Format::R16Unorm,
+                ),
+                Format::R16Unorm
+            );
+        }
+
+        // Raw ensure_storage stays strict: unpromoted R16Unorm on D32FloatS8Uint is rejected.
+        let host = MockHost::new();
+        let depth_id = host
+            .create_texture(&TextureDesc::texture_2d(
+                4,
+                4,
+                Format::D32FloatS8Uint,
+                TextureUsage {
+                    sampled: true,
+                    depth_stencil: true,
+                    copy_source: true,
+                    copy_dest: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let dual = DualDepthUavState::new(
+            depth_id,
+            DXGI_FORMAT_D16_UNORM_S8_UINT,
+            Format::D32FloatS8Uint,
+            crate::types::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            4,
+            4,
+            1,
+            1,
+            GpuResourceState::Common,
+        );
+        assert_eq!(
+            dual.ensure_storage(&host, Format::R16Unorm),
+            Err("incompatible_storage_format")
+        );
+        let promoted = DualDepthUavState::resolve_storage_view_format(
+            dual.guest_dxgi_format,
+            dual.depth_format,
+            DXGI_FORMAT_R16_UNORM,
+            Format::R16Unorm,
+        );
+        assert_eq!(promoted, Format::R32Float);
+        let (sid, sfmt) = dual.ensure_storage(&host, promoted).unwrap();
+        assert_eq!(sfmt, Format::R32Float);
+        assert_eq!(
+            dual.ensure_storage(&host, Format::R32Float),
+            Ok((sid, Format::R32Float))
+        );
+        assert_eq!(
+            dual.ensure_storage(&host, Format::R8Uint),
+            Err("storage_format_conflict")
+        );
+        host.destroy_texture(sid);
+        host.destroy_texture(depth_id);
     }
 }
