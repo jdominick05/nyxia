@@ -2509,25 +2509,74 @@ fn compute_host_rva(rip: usize, base: usize, size: usize) -> Option<usize> {
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 mod veh_sibling {
     use std::io::{Cursor, Write as _};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
+    pub(super) const MAX_SIBLING_DUMPS: u32 = 4;
     pub(super) const SIBLING_STACK_SCAN_QWORDS: usize = 128;
     pub(super) const MAX_SIBLING_FRAMES: usize = 6;
     pub(super) const MAX_SIBLING_THREADS: usize = 64;
     pub(super) const SIBLING_LINE_BUF_LEN: usize = 256;
+    pub(super) const STACK_SCAN_QWORDS: usize = 128;
+    pub(super) const MAX_STACK_SCAN_MATCHES: usize = 24;
+    pub(super) const STACK_SCAN_BUF_LEN: usize = 3072;
 
-    static VEH_SIBLING_DUMPED: AtomicBool = AtomicBool::new(false);
+    static VEH_SIBLING_DUMP_COUNT: AtomicU32 = AtomicU32::new(0);
 
-    /// Claim the one-shot sibling thread dump slot for the current boot-probe session.
+    /// Claim one bounded sibling thread dump slot for the current boot-probe session.
     pub(super) fn try_claim_dump() -> bool {
-        VEH_SIBLING_DUMPED
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        VEH_SIBLING_DUMP_COUNT
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_SIBLING_DUMPS).then_some(count + 1)
+            })
             .is_ok()
     }
 
-    /// Reset the one-shot sibling thread dump guard (called on VEH install and drop).
+    /// Reset the bounded sibling thread dump counter (called on VEH install and drop).
     pub(super) fn reset_dump_guard() {
-        VEH_SIBLING_DUMPED.store(false, Ordering::Release);
+        VEH_SIBLING_DUMP_COUNT.store(0, Ordering::Release);
+    }
+
+    /// Collect and format up to [`MAX_STACK_SCAN_MATCHES`] stack slots whose values
+    /// fall inside a registered guest module span, scanning at most
+    /// [`STACK_SCAN_QWORDS`] qwords starting at `rsp`.
+    ///
+    /// Stops early if `read_qword` returns `None` (unreadable or overflowing address)
+    /// or once [`MAX_STACK_SCAN_MATCHES`] matching entries have been written.
+    pub(super) fn format_stack_scan<R, L>(
+        rsp: usize,
+        buf: &mut [u8],
+        mut read_qword: R,
+        mut lookup_base: L,
+    ) -> usize
+    where
+        R: FnMut(usize) -> Option<u64>,
+        L: FnMut(usize) -> Option<usize>,
+    {
+        let mut cursor = Cursor::new(buf);
+        let mut matches = 0usize;
+        for i in 0..STACK_SCAN_QWORDS {
+            if matches >= MAX_STACK_SCAN_MATCHES {
+                break;
+            }
+            let Some(off) = i.checked_mul(std::mem::size_of::<u64>()) else {
+                break;
+            };
+            let Some(slot_addr) = rsp.checked_add(off) else {
+                break;
+            };
+            let Some(val) = read_qword(slot_addr) else {
+                break;
+            };
+            if let Some(mod_base) = lookup_base(val as usize) {
+                let mod_rva = (val as usize).saturating_sub(mod_base);
+                let _ = writeln!(
+                    cursor,
+                    "  stack[+0x{off:02X}]=0x{val:016X} (base=0x{mod_base:016X} rva=0x{mod_rva:X})"
+                );
+                matches += 1;
+            }
+        }
+        cursor.position() as usize
     }
 
     /// Compact, allocation-free snapshot of a sibling thread that references guest code.
@@ -2668,7 +2717,6 @@ mod veh {
     const PAGE_GUARD: u32 = 0x100;
     const READABLE_PROTECT_MASK: u32 =
         PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
-    const STACK_SCAN_QWORDS: usize = 32;
 
     const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
     const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
@@ -2703,7 +2751,10 @@ mod veh {
         r9: u64,
         r10: u64,
         r11: u64,
-        _r12_r15: [u64; 4],
+        r12: u64,
+        r13: u64,
+        r14: u64,
+        r15: u64,
         rip: u64,
     }
 
@@ -2720,6 +2771,10 @@ mod veh {
         assert!(offset_of!(Win64Context, r9) == 0xC0);
         assert!(offset_of!(Win64Context, r10) == 0xC8);
         assert!(offset_of!(Win64Context, r11) == 0xD0);
+        assert!(offset_of!(Win64Context, r12) == 0xD8);
+        assert!(offset_of!(Win64Context, r13) == 0xE0);
+        assert!(offset_of!(Win64Context, r14) == 0xE8);
+        assert!(offset_of!(Win64Context, r15) == 0xF0);
         assert!(offset_of!(Win64Context, rip) == 0xF8);
     };
 
@@ -3008,28 +3063,14 @@ mod veh {
 
     #[inline(never)]
     unsafe fn emit_stack_scan(rsp: usize) {
-        let mut scan_buf = [0u8; 3072];
-        let len = {
-            let mut cursor = Cursor::new(&mut scan_buf[..]);
-            for i in 0..STACK_SCAN_QWORDS {
-                let off = i * size_of::<u64>();
-                let Some(slot_addr) = rsp.checked_add(off) else {
-                    break;
-                };
-                // SAFETY: `try_read_u64_safe` validates each 8-byte read with `VirtualQuery`.
-                let Some(val) = (unsafe { try_read_u64_safe(slot_addr) }) else {
-                    break;
-                };
-                if let Some(mod_base) = lookup_module_base_for_pc(val as usize) {
-                    let mod_rva = (val as usize).saturating_sub(mod_base);
-                    let _ = writeln!(
-                        cursor,
-                        "  stack[+0x{off:02X}]=0x{val:016X} (base=0x{mod_base:016X} rva=0x{mod_rva:X})"
-                    );
-                }
-            }
-            cursor.position() as usize
-        };
+        let mut scan_buf = [0u8; super::veh_sibling::STACK_SCAN_BUF_LEN];
+        let len = super::veh_sibling::format_stack_scan(
+            rsp,
+            &mut scan_buf,
+            // SAFETY: `try_read_u64_safe` validates each 8-byte read with `VirtualQuery`.
+            |slot_addr| unsafe { try_read_u64_safe(slot_addr) },
+            lookup_module_base_for_pc,
+        );
         // SAFETY: `scan_buf[..len]` is valid formatted output on the stack.
         unsafe { write_stderr(&scan_buf[..len]) };
     }
@@ -3163,8 +3204,10 @@ mod veh {
         }
         let num_params =
             (record.number_parameters as usize).min(record.exception_information.len());
+        // SAFETY: `GetCurrentThreadId` is always safe and lock-free.
+        let tid = unsafe { GetCurrentThreadId() };
 
-        let mut header_buf = [0u8; 768];
+        let mut header_buf = [0u8; 1024];
         let header_len = {
             let mut cursor = Cursor::new(&mut header_buf[..]);
             if let Some(base) = module_base {
@@ -3191,6 +3234,7 @@ mod veh {
                     );
                 }
             }
+            let _ = write!(cursor, " tid={tid}");
             if code == EXCEPTION_ACCESS_VIOLATION && num_params >= 2 {
                 let op = match record.exception_information[0] {
                     0 => "read",
@@ -3213,6 +3257,11 @@ mod veh {
                 cursor,
                 "  rbp=0x{:016X} rsp=0x{:016X} r8=0x{:016X} r9=0x{:016X} r10=0x{:016X} r11=0x{:016X}",
                 ctx.rbp, ctx.rsp, ctx.r8, ctx.r9, ctx.r10, ctx.r11
+            );
+            let _ = writeln!(
+                cursor,
+                "  r12=0x{:016X} r13=0x{:016X} r14=0x{:016X} r15=0x{:016X}",
+                ctx.r12, ctx.r13, ctx.r14, ctx.r15
             );
             let host_slot0 = VEH_HOST_TLS_SLOT0.load(Ordering::Acquire);
             let guest_block = VEH_GUEST_TLS_BLOCK.load(Ordering::Acquire);
@@ -3237,8 +3286,8 @@ mod veh {
         // SAFETY: Stack scan validates every qword address via `VirtualQuery` before reading.
         unsafe { emit_stack_scan(ctx.rsp as usize) };
         if module_base.is_some() && super::veh_sibling::try_claim_dump() {
-            // SAFETY: Runs at most once per session, skips the faulting thread, resumes each
-            // sibling before resolving spans or writing stderr, and uses stack buffers only.
+            // SAFETY: Bounded to `MAX_SIBLING_DUMPS` dumps per session, skips the faulting thread,
+            // resumes each sibling before resolving spans or writing stderr, and uses stack buffers only.
             unsafe { emit_sibling_thread_snapshots() };
         }
 
@@ -4927,36 +4976,149 @@ mod tests {
     }
 
     #[test]
-    fn veh_sibling_dump_once_guard_and_reset() {
+    fn veh_sibling_dump_bounded_guard_and_reset() {
         #[cfg(target_arch = "x86_64")]
         let _trace_lock = TRACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         veh_sibling::reset_dump_guard();
-        assert!(veh_sibling::try_claim_dump(), "first claim must succeed");
-        assert!(!veh_sibling::try_claim_dump(), "second claim must fail");
-        assert!(!veh_sibling::try_claim_dump(), "third claim must fail");
+        for i in 0..veh_sibling::MAX_SIBLING_DUMPS {
+            assert!(
+                veh_sibling::try_claim_dump(),
+                "claim {i} within MAX_SIBLING_DUMPS must succeed"
+            );
+        }
+        assert!(
+            !veh_sibling::try_claim_dump(),
+            "claim past MAX_SIBLING_DUMPS must fail"
+        );
+        assert!(
+            !veh_sibling::try_claim_dump(),
+            "subsequent claim past MAX_SIBLING_DUMPS must keep failing"
+        );
 
         veh_sibling::reset_dump_guard();
+        for i in 0..veh_sibling::MAX_SIBLING_DUMPS {
+            assert!(
+                veh_sibling::try_claim_dump(),
+                "claim {i} must succeed after reset"
+            );
+        }
         assert!(
-            veh_sibling::try_claim_dump(),
-            "claim must succeed after reset"
+            !veh_sibling::try_claim_dump(),
+            "claim past MAX_SIBLING_DUMPS after reset must fail"
         );
 
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
             let guard = DiagnosticVehGuard::install();
-            assert!(
-                veh_sibling::try_claim_dump(),
-                "DiagnosticVehGuard::install() must reset sibling dump guard"
-            );
+            for i in 0..veh_sibling::MAX_SIBLING_DUMPS {
+                assert!(
+                    veh_sibling::try_claim_dump(),
+                    "DiagnosticVehGuard::install() must reset sibling dump counter (claim {i})"
+                );
+            }
+            assert!(!veh_sibling::try_claim_dump());
             drop(guard);
-            assert!(
-                veh_sibling::try_claim_dump(),
-                "dropping DiagnosticVehGuard must reset sibling dump guard"
-            );
+            for i in 0..veh_sibling::MAX_SIBLING_DUMPS {
+                assert!(
+                    veh_sibling::try_claim_dump(),
+                    "dropping DiagnosticVehGuard must reset sibling dump counter (claim {i})"
+                );
+            }
+            assert!(!veh_sibling::try_claim_dump());
         }
 
         veh_sibling::reset_dump_guard();
+    }
+
+    #[test]
+    fn veh_stack_scan_depth_match_cap_and_unreadable_stop() {
+        let mod_base: usize = 0x0001_0000_0000;
+        let mod_size: usize = 0x0002_0000;
+        let rsp: usize = 0x0000_0050_0000;
+        let lookup = |addr: usize| -> Option<usize> {
+            (addr >= mod_base && addr < mod_base.saturating_add(mod_size)).then_some(mod_base)
+        };
+
+        assert_eq!(veh_sibling::STACK_SCAN_QWORDS, 128);
+        assert_eq!(veh_sibling::MAX_STACK_SCAN_MATCHES, 24);
+
+        // A match at qword index 127 (offset 0x3F8) is included; index 128 (0x400) is excluded.
+        let mut deep_stack = vec![0x7FF8_0000_0001u64; veh_sibling::STACK_SCAN_QWORDS + 2];
+        deep_stack[127] = (mod_base + 0x1234) as u64;
+        deep_stack[128] = (mod_base + 0x5678) as u64;
+        let mut buf = [0u8; veh_sibling::STACK_SCAN_BUF_LEN];
+        let len = veh_sibling::format_stack_scan(
+            rsp,
+            &mut buf,
+            |addr| {
+                let idx = addr.checked_sub(rsp)? / std::mem::size_of::<u64>();
+                deep_stack.get(idx).copied()
+            },
+            lookup,
+        );
+        let text = std::str::from_utf8(&buf[..len]).unwrap();
+        assert_eq!(
+            text,
+            "  stack[+0x3F8]=0x0000000100001234 (base=0x0000000100000000 rva=0x1234)\n"
+        );
+
+        // More than MAX_STACK_SCAN_MATCHES matching slots must cap output at 24 lines.
+        let many_matches =
+            vec![(mod_base + 0x0400) as u64; veh_sibling::MAX_STACK_SCAN_MATCHES + 8];
+        let len = veh_sibling::format_stack_scan(
+            rsp,
+            &mut buf,
+            |addr| {
+                let idx = addr.checked_sub(rsp)? / std::mem::size_of::<u64>();
+                many_matches.get(idx).copied()
+            },
+            lookup,
+        );
+        let text = std::str::from_utf8(&buf[..len]).unwrap();
+        assert_eq!(text.lines().count(), veh_sibling::MAX_STACK_SCAN_MATCHES);
+        assert!(text.contains("stack[+0x00]="));
+        assert!(text.contains("stack[+0xB8]="));
+        assert!(!text.contains("stack[+0xC0]="));
+
+        // Worst-case 64-bit formatting for MAX_STACK_SCAN_MATCHES must fit without truncation.
+        let max_base = usize::MAX - 0x100;
+        let len = veh_sibling::format_stack_scan(
+            rsp,
+            &mut buf,
+            |addr| {
+                let idx = addr.checked_sub(rsp)? / std::mem::size_of::<u64>();
+                (idx < veh_sibling::MAX_STACK_SCAN_MATCHES + 2).then_some(u64::MAX)
+            },
+            |_| Some(max_base),
+        );
+        assert!(
+            len < buf.len(),
+            "worst-case stack scan must fit in STACK_SCAN_BUF_LEN"
+        );
+        let text = std::str::from_utf8(&buf[..len]).unwrap();
+        assert_eq!(text.lines().count(), veh_sibling::MAX_STACK_SCAN_MATCHES);
+        assert!(text.ends_with(")\n"));
+
+        // Stop early when read_qword returns None.
+        let mut read_calls = 0usize;
+        let len = veh_sibling::format_stack_scan(
+            rsp,
+            &mut buf,
+            |addr| {
+                read_calls += 1;
+                let idx = addr.checked_sub(rsp)? / std::mem::size_of::<u64>();
+                if idx == 2 {
+                    None
+                } else {
+                    Some((mod_base + 0x0100 + idx * 4) as u64)
+                }
+            },
+            lookup,
+        );
+        let text = std::str::from_utf8(&buf[..len]).unwrap();
+        assert_eq!(read_calls, 3);
+        assert_eq!(text.lines().count(), 2);
     }
 
     #[test]
