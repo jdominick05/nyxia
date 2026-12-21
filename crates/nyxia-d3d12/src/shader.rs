@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use gantry_host_api::pipeline::ShaderStage;
@@ -900,7 +900,8 @@ pub struct ShaderCache {
     loaded_compiled: u64,
     loaded_exceeded_budget: u64,
     loaded_failed: u64,
-    dirty: AtomicBool,
+    dirty_gen: AtomicU64,
+    saved_gen: AtomicU64,
 }
 
 impl Default for ShaderCache {
@@ -921,7 +922,8 @@ impl ShaderCache {
             loaded_compiled: 0,
             loaded_exceeded_budget: 0,
             loaded_failed: 0,
-            dirty: AtomicBool::new(false),
+            dirty_gen: AtomicU64::new(0),
+            saved_gen: AtomicU64::new(0),
         }
     }
 
@@ -940,7 +942,8 @@ impl ShaderCache {
             loaded_compiled,
             loaded_exceeded_budget,
             loaded_failed,
-            dirty: AtomicBool::new(false),
+            dirty_gen: AtomicU64::new(0),
+            saved_gen: AtomicU64::new(0),
         }
     }
 
@@ -973,16 +976,20 @@ impl ShaderCache {
 
     /// Whether new entries have been added since creation or the last successful save.
     pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
+        self.dirty_gen.load(Ordering::Acquire) > self.saved_gen.load(Ordering::Acquire)
     }
 
-    pub(crate) fn clear_dirty(&self) {
-        self.dirty.store(false, Ordering::Release);
+    pub(crate) fn mark_saved(&self, generation: u64) {
+        self.saved_gen.fetch_max(generation, Ordering::AcqRel);
     }
 
-    pub(crate) fn snapshot_entries(&self) -> Vec<(ShaderCacheKey, CachedShaderEntry)> {
+    pub(crate) fn snapshot_entries_with_gen(
+        &self,
+    ) -> (u64, Vec<(ShaderCacheKey, CachedShaderEntry)>) {
         let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
-        guard.iter().map(|(&k, v)| (k, v.clone())).collect()
+        let generation = self.dirty_gen.load(Ordering::Acquire);
+        let entries = guard.iter().map(|(&k, v)| (k, v.clone())).collect();
+        (generation, entries)
     }
 
     /// Total cache hits recorded (compiled + budget-exceeded + failed).
@@ -1132,7 +1139,7 @@ impl ShaderCache {
                     matches!(existing, CachedShaderEntry::ExceededBudget { .. })
                 }) {
                     guard.insert(key, entry);
-                    self.dirty.store(true, Ordering::Release);
+                    self.dirty_gen.fetch_add(1, Ordering::AcqRel);
                 }
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 return Err(err);
@@ -1152,7 +1159,7 @@ impl ShaderCache {
             };
             if should_store {
                 guard.insert(key, CachedShaderEntry::ExceededBudget { word_count });
-                self.dirty.store(true, Ordering::Release);
+                self.dirty_gen.fetch_add(1, Ordering::AcqRel);
             }
             self.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(ShaderCompileResult {
@@ -1170,7 +1177,7 @@ impl ShaderCache {
         let replaced = match guard.get(&key) {
             None | Some(CachedShaderEntry::ExceededBudget { .. }) => {
                 guard.insert(key, cached.clone());
-                self.dirty.store(true, Ordering::Release);
+                self.dirty_gen.fetch_add(1, Ordering::AcqRel);
                 true
             }
             Some(CachedShaderEntry::Compiled { .. } | CachedShaderEntry::Failed { .. }) => false,

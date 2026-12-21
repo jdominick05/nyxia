@@ -22,6 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::shader::{CachedShaderEntry, CachedShaderErrorKind, ShaderCache, ShaderCacheKey};
 
@@ -670,10 +671,10 @@ pub(crate) fn save_shader_cache_to_path_with_cap_and_fp(
             "shader cache path is a directory",
         ));
     }
-    let mut snapshot = cache.snapshot_entries();
+    let (generation, mut snapshot) = cache.snapshot_entries_with_gen();
     snapshot.sort_unstable_by_key(|(k, _)| *k);
     if snapshot.is_empty() {
-        cache.clear_dirty();
+        cache.mark_saved(generation);
         return Ok(ShaderDiskCacheSaveOutcome {
             saved: false,
             saved_entries: 0,
@@ -684,7 +685,7 @@ pub(crate) fn save_shader_cache_to_path_with_cap_and_fp(
 
     let (bytes, outcome) = encode_shader_cache_entries(&snapshot, fingerprint, max_bytes);
     write_file_atomic(path, &bytes)?;
-    cache.clear_dirty();
+    cache.mark_saved(generation);
     Ok(outcome)
 }
 
@@ -731,15 +732,13 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn open_temp_sibling(path: &Path) -> std::io::Result<(File, PathBuf)> {
+    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     let base = path.as_os_str();
-    for attempt in 0..16u32 {
+    for _ in 0..16u32 {
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut tmp_os = base.to_os_string();
-        if attempt == 0 {
-            tmp_os.push(format!(".tmp.{pid}"));
-        } else {
-            tmp_os.push(format!(".tmp.{pid}.{attempt}"));
-        }
+        tmp_os.push(format!(".tmp.{pid}.{seq}"));
         let tmp_path = PathBuf::from(tmp_os);
         match OpenOptions::new()
             .write(true)
@@ -1034,6 +1033,47 @@ mod tests {
             sibling_shader_cache_path(pc),
             PathBuf::from("vk_pipeline_cache.bin.spvcache")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generation_dirty_tracking_preserves_concurrent_inserts() {
+        let dir = unique_temp_dir("gen-dirty");
+        let path = dir.join("gen.spvcache");
+
+        let cache = ShaderCache::new();
+        assert!(!cache.is_dirty());
+
+        let blob1 = spirv_bytes(6);
+        let blob2 = spirv_bytes(7);
+        cache
+            .get_or_compile_with_root_info(&blob1, ShaderStage::Compute, None)
+            .expect("compile blob1");
+        assert!(cache.is_dirty());
+
+        // Simulate snapshot captured before a concurrent insert.
+        let (gen1, entries1) = cache.snapshot_entries_with_gen();
+        assert_eq!(entries1.len(), 1);
+
+        // Concurrent insert bumps dirty_gen past gen1.
+        cache
+            .get_or_compile_with_root_info(&blob2, ShaderStage::Vertex, None)
+            .expect("compile blob2");
+
+        // Marking gen1 saved must NOT clear dirty because blob2 is unsaved.
+        cache.mark_saved(gen1);
+        assert!(cache.is_dirty());
+
+        // Subsequent save persists both entries and clears dirty.
+        let outcome = cache.save_to_path(&path).expect("save both entries");
+        assert!(outcome.saved);
+        assert_eq!(outcome.saved_entries, 2);
+        assert!(!cache.is_dirty());
+
+        let (reloaded, load_outcome) = ShaderCache::load_from_path(&path);
+        assert_eq!(load_outcome.status, ShaderDiskCacheLoadStatus::Loaded);
+        assert_eq!(reloaded.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
