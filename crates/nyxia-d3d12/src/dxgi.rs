@@ -477,11 +477,24 @@ impl FrameSink {
 
     /// Publish a newly presented frame and wake any waiting consumers.
     pub fn publish(&self, frame: PresentedFrame) {
-        crate::trace::trace_present_readback_sample(
+        self.publish_with_meta(frame, None, None);
+    }
+
+    /// Publish a newly presented frame with optional opaque host texture ID and tracked state
+    /// metadata used only for bounded `present_readback` trace lines.
+    pub(crate) fn publish_with_meta(
+        &self,
+        frame: PresentedFrame,
+        tex_id: Option<TextureId>,
+        tex_state: Option<ResourceState>,
+    ) {
+        crate::trace::trace_present_readback_sample_with_meta(
             frame.frame_index,
             frame.width,
             frame.height,
             &frame.rgba8,
+            tex_id.map(crate::trace::opaque_texture_id),
+            tex_state.map(crate::trace::resource_state_name),
         );
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let prev_count = guard.count;
@@ -1423,6 +1436,16 @@ struct PendingReadback {
     layout: ReadbackLayout,
     frame_index: u64,
     elapsed_ms: f64,
+    tex_id: TextureId,
+    tex_state: ResourceState,
+}
+
+/// Completed async readback frame paired with the opaque host texture ID and tracked state
+/// observed when the readback copy was submitted.
+pub(crate) struct HarvestedReadbackFrame {
+    pub(crate) frame: PresentedFrame,
+    pub(crate) tex_id: TextureId,
+    pub(crate) tex_state: ResourceState,
 }
 
 struct ReadbackSlot {
@@ -1494,6 +1517,7 @@ impl ReadbackSlot {
         host: &Arc<dyn HostGpu>,
         tex_id: TextureId,
         layout: &ReadbackLayout,
+        current_state: ResourceState,
     ) -> GpuResult<u64> {
         let staging_buf_id = self.ensure_staging(host, layout.slice_pitch)?;
         let next_val = self
@@ -1513,25 +1537,35 @@ impl ReadbackSlot {
         let range = SubresourceRange::whole(TextureAspect::Color, 1, 1);
 
         host.begin_command_list(self.cmd)?;
-        host.barriers(
-            self.cmd,
-            &[Barrier::texture(
-                tex_id,
-                range,
-                ResourceState::Common,
-                ResourceState::CopySource,
-            )],
-        )?;
+        if current_state != ResourceState::CopySource {
+            host.barriers(
+                self.cmd,
+                &[Barrier::texture(
+                    tex_id,
+                    range,
+                    current_state,
+                    ResourceState::CopySource,
+                )],
+            )?;
+        }
         host.copy_texture_to_buffer(self.cmd, &copy)?;
-        host.barriers(
-            self.cmd,
-            &[Barrier::texture(
-                tex_id,
-                range,
-                ResourceState::CopySource,
-                ResourceState::Common,
-            )],
-        )?;
+        if current_state != ResourceState::CopySource {
+            // Never transition back to Undefined (illegal in Vulkan); promote to Common instead.
+            let restore_state = if current_state == ResourceState::Undefined {
+                ResourceState::Common
+            } else {
+                current_state
+            };
+            host.barriers(
+                self.cmd,
+                &[Barrier::texture(
+                    tex_id,
+                    range,
+                    ResourceState::CopySource,
+                    restore_state,
+                )],
+            )?;
+        }
         host.end_command_list(self.cmd)?;
         host.submit(&SubmitDesc::new(&[self.cmd]).signalling(self.fence, next_val))?;
         Ok(next_val)
@@ -1566,7 +1600,7 @@ impl ReadbackSlot {
         &mut self,
         host: &Arc<dyn HostGpu>,
         wait: bool,
-    ) -> GpuResult<Option<PresentedFrame>> {
+    ) -> GpuResult<Option<HarvestedReadbackFrame>> {
         let Some(pending_ref) = self.pending.as_ref() else {
             return Ok(None);
         };
@@ -1580,12 +1614,16 @@ impl ReadbackSlot {
             return Ok(None);
         };
         let rgba8 = self.harvest_rgba8(host, &pending.layout)?;
-        Ok(Some(PresentedFrame {
-            width: pending.layout.width,
-            height: pending.layout.height,
-            rgba8,
-            frame_index: pending.frame_index,
-            elapsed_ms: pending.elapsed_ms,
+        Ok(Some(HarvestedReadbackFrame {
+            frame: PresentedFrame {
+                width: pending.layout.width,
+                height: pending.layout.height,
+                rgba8,
+                frame_index: pending.frame_index,
+                elapsed_ms: pending.elapsed_ms,
+            },
+            tex_id: pending.tex_id,
+            tex_state: pending.tex_state,
         }))
     }
 }
@@ -1617,9 +1655,12 @@ impl StagingReadback {
         width: u32,
         height: u32,
         format: Format,
+        current_state: ResourceState,
     ) -> GpuResult<Vec<u8>> {
         let layout = ReadbackLayout::compute(width, height, format)?;
-        let next_val = self.slot.submit_copy(&self.host, tex_id, &layout)?;
+        let next_val = self
+            .slot
+            .submit_copy(&self.host, tex_id, &layout, current_state)?;
         self.host.wait_fence(self.slot.fence, next_val, None)?;
         self.slot.harvest_rgba8(&self.host, &layout)
     }
@@ -1673,13 +1714,14 @@ impl AsyncReadbackRing {
         width: u32,
         height: u32,
         format: Format,
+        current_state: ResourceState,
         frame_index: u64,
         elapsed_ms: f64,
-    ) -> GpuResult<[Option<PresentedFrame>; READBACK_RING_SLOTS]> {
+    ) -> GpuResult<[Option<HarvestedReadbackFrame>; READBACK_RING_SLOTS]> {
         let layout = ReadbackLayout::compute(width, height, format)?;
         let target_idx = self.next_slot;
         let other_idx = target_idx ^ 1;
-        let mut harvested: [Option<PresentedFrame>; READBACK_RING_SLOTS] = [None, None];
+        let mut harvested: [Option<HarvestedReadbackFrame>; READBACK_RING_SLOTS] = [None, None];
         let mut out_len = 0usize;
 
         if self.slots[target_idx].pending.is_some() {
@@ -1698,22 +1740,27 @@ impl AsyncReadbackRing {
             harvested[out_len] = Some(frame);
         }
 
-        let fence_value = self.slots[target_idx].submit_copy(&self.host, tex_id, &layout)?;
+        let fence_value =
+            self.slots[target_idx].submit_copy(&self.host, tex_id, &layout, current_state)?;
         self.slots[target_idx].pending = Some(PendingReadback {
             fence_value,
             layout,
             frame_index,
             elapsed_ms,
+            tex_id,
+            tex_state: current_state,
         });
         self.next_slot = other_idx;
         Ok(harvested)
     }
 
     /// Wait for and harvest all pending ring slots in strict FIFO `frame_index` order.
-    pub(crate) fn drain(&mut self) -> GpuResult<[Option<PresentedFrame>; READBACK_RING_SLOTS]> {
+    pub(crate) fn drain(
+        &mut self,
+    ) -> GpuResult<[Option<HarvestedReadbackFrame>; READBACK_RING_SLOTS]> {
         let first_idx = self.next_slot;
         let second_idx = first_idx ^ 1;
-        let mut harvested: [Option<PresentedFrame>; READBACK_RING_SLOTS] = [None, None];
+        let mut harvested: [Option<HarvestedReadbackFrame>; READBACK_RING_SLOTS] = [None, None];
         let mut out_len = 0usize;
         for idx in [first_idx, second_idx] {
             if let Some(frame) = self.slots[idx].finish_pending(&self.host, true)? {
@@ -1902,8 +1949,8 @@ pub(crate) fn make_ring_flusher(
         let drained = ring.drain().ok();
         drop(guard);
         if let Some(frames) = drained {
-            for frame in frames.into_iter().flatten() {
-                target_sink.publish(frame);
+            for h in frames.into_iter().flatten() {
+                target_sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
             }
         }
     })
@@ -1971,8 +2018,9 @@ impl SwapChainState {
         };
         match res {
             Ok(frames) => {
-                for frame in frames.into_iter().flatten() {
-                    self.frame_sink.publish(frame);
+                for h in frames.into_iter().flatten() {
+                    self.frame_sink
+                        .publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
                 }
                 Ok(())
             }
@@ -2003,8 +2051,9 @@ impl Drop for SwapChainState {
             }
         };
         if let Some(frames) = drained {
-            for frame in frames.into_iter().flatten() {
-                self.frame_sink.publish(frame);
+            for h in frames.into_iter().flatten() {
+                self.frame_sink
+                    .publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
             }
         }
     }
@@ -2183,8 +2232,8 @@ unsafe extern "win64" fn swap_chain_present(
             None
         };
         if let Some(frames) = drained {
-            for frame in frames.into_iter().flatten() {
-                sink.publish(frame);
+            for h in frames.into_iter().flatten() {
+                sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
             }
         }
         let _ = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
@@ -2205,7 +2254,7 @@ unsafe extern "win64" fn swap_chain_present(
         } else {
             None
         };
-        let (rgba8, width, height, idx, count) = {
+        let (rgba8, tex_id, tex_state, width, height, idx, count) = {
             let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
             let count = guard.buffers.len() as u32;
             if count == 0 {
@@ -2213,6 +2262,11 @@ unsafe extern "win64" fn swap_chain_present(
             }
             let idx = sc.state.current_index.load(Ordering::Acquire) % count;
             let tex_id = guard.buffers[idx as usize].texture_id;
+            let tex_state = guard.buffers[idx as usize]
+                .resource
+                .state
+                .inner
+                .current_texture_state();
             let width = guard.desc.width.max(1);
             let height = guard.desc.height.max(1);
             let format = format_from_dxgi(guard.desc.format);
@@ -2226,7 +2280,13 @@ unsafe extern "win64" fn swap_chain_present(
             let Some(readback) = guard.readback.as_mut() else {
                 return E_FAIL;
             };
-            let rgba8 = match readback.readback_texture_rgba8(tex_id, width, height, format) {
+            let rgba8 = match readback.readback_texture_rgba8(
+                tex_id,
+                width,
+                height,
+                format,
+                tex_state,
+            ) {
                 Ok(pixels) => pixels,
                 Err(_) => {
                     // `wait_fence` uses an infinite timeout, so an error indicates device loss,
@@ -2236,23 +2296,34 @@ unsafe extern "win64" fn swap_chain_present(
                     return E_FAIL;
                 }
             };
-            (rgba8, width, height, idx, count)
+            if tex_state == ResourceState::Undefined {
+                guard.buffers[idx as usize]
+                    .resource
+                    .state
+                    .inner
+                    .set_tracked_texture_state(ResourceState::Common);
+            }
+            (rgba8, tex_id, tex_state, width, height, idx, count)
         };
 
         if let Some(frames) = drained {
-            for frame in frames.into_iter().flatten() {
-                sink.publish(frame);
+            for h in frames.into_iter().flatten() {
+                sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
             }
         }
         let frame_index = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
         let elapsed_ms = sc.state.created_at.elapsed().as_secs_f64() * 1000.0;
-        sink.publish(PresentedFrame {
-            width,
-            height,
-            rgba8,
-            frame_index,
-            elapsed_ms,
-        });
+        sink.publish_with_meta(
+            PresentedFrame {
+                width,
+                height,
+                rgba8,
+                frame_index,
+                elapsed_ms,
+            },
+            Some(tex_id),
+            Some(tex_state),
+        );
         crate::trace::record_presented_frame();
         sc.state
             .current_index
@@ -2261,7 +2332,7 @@ unsafe extern "win64" fn swap_chain_present(
     }
 
     // Async mode (FIRST_NONBLACK / continuous): non-blocking 2-slot ring-buffered readback.
-    let (tex_id, width, height, format, idx, count) = {
+    let (tex_id, tex_state, bb_resource, width, height, format, idx, count) = {
         let guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
         let count = guard.buffers.len() as u32;
         if count == 0 {
@@ -2269,10 +2340,21 @@ unsafe extern "win64" fn swap_chain_present(
         }
         let idx = sc.state.current_index.load(Ordering::Acquire) % count;
         let tex_id = guard.buffers[idx as usize].texture_id;
+        let bb_resource = Arc::clone(&guard.buffers[idx as usize].resource.state.inner);
+        let tex_state = bb_resource.current_texture_state();
         let width = guard.desc.width.max(1);
         let height = guard.desc.height.max(1);
         let format = format_from_dxgi(guard.desc.format);
-        (tex_id, width, height, format, idx, count)
+        (
+            tex_id,
+            tex_state,
+            bb_resource,
+            width,
+            height,
+            format,
+            idx,
+            count,
+        )
     };
 
     // Ensure the ring and its non-owning sink flusher are registered before submitting work so
@@ -2310,7 +2392,15 @@ unsafe extern "win64" fn swap_chain_present(
         let Some(ring) = ring_guard.as_mut() else {
             return E_FAIL;
         };
-        match ring.submit_and_harvest(tex_id, width, height, format, frame_index, elapsed_ms) {
+        match ring.submit_and_harvest(
+            tex_id,
+            width,
+            height,
+            format,
+            tex_state,
+            frame_index,
+            elapsed_ms,
+        ) {
             Ok(frames) => frames,
             Err(_) => {
                 let _ = ring_guard.take();
@@ -2321,12 +2411,15 @@ unsafe extern "win64" fn swap_chain_present(
             }
         }
     };
+    if tex_state == ResourceState::Undefined {
+        bb_resource.set_tracked_texture_state(ResourceState::Common);
+    }
     sc.state.ensure_readback_flusher();
 
     let _ = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
     crate::trace::record_presented_frame();
-    for frame in harvested.into_iter().flatten() {
-        sink.publish(frame);
+    for h in harvested.into_iter().flatten() {
+        sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
     }
     sc.state
         .current_index
@@ -2453,8 +2546,10 @@ unsafe extern "win64" fn swap_chain_resize_buffers(
         drained
     };
     if let Some(frames) = drained {
-        for frame in frames.into_iter().flatten() {
-            sc.state.frame_sink.publish(frame);
+        for h in frames.into_iter().flatten() {
+            sc.state
+                .frame_sink
+                .publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
         }
     }
     S_OK
@@ -2992,5 +3087,450 @@ mod tests {
             b5g5r5a1_rgba,
             vec![255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 255]
         );
+    }
+
+    #[test]
+    fn readback_slot_transitions_match_tracked_texture_state() {
+        struct RecordingBarrierHost {
+            inner: gantry_host_api::mock::MockHost,
+            barriers: Mutex<Vec<(ResourceState, ResourceState)>>,
+        }
+        impl HostGpu for RecordingBarrierHost {
+            fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &gantry_host_api::device::Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, id: BufferId) {
+                self.inner.destroy_buffer(id);
+            }
+            fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(id)
+            }
+            fn buffer_address(
+                &self,
+                id: BufferId,
+            ) -> GpuResult<gantry_host_api::resource::GpuAddress> {
+                self.inner.buffer_address(id)
+            }
+            fn map_buffer(
+                &self,
+                id: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+                self.inner.map_buffer(id, offset, size)
+            }
+            fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, id: TextureId) {
+                self.inner.destroy_texture(id);
+            }
+            fn texture_desc(&self, id: TextureId) -> GpuResult<TextureDesc> {
+                self.inner.texture_desc(id)
+            }
+            fn create_texture_view(
+                &self,
+                desc: &gantry_host_api::resource::TextureViewDesc,
+            ) -> GpuResult<gantry_host_api::TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, id: gantry_host_api::TextureViewId) {
+                self.inner.destroy_texture_view(id);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+            ) -> GpuResult<gantry_host_api::DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, id: gantry_host_api::DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(id);
+            }
+            fn write_descriptors(
+                &self,
+                heap: gantry_host_api::DescriptorHeapId,
+                first: u32,
+                descriptors: &[gantry_host_api::descriptor::Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, first, descriptors)
+            }
+            fn copy_descriptors(
+                &self,
+                copies: &[gantry_host_api::descriptor::DescriptorCopy],
+            ) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: gantry_host_api::descriptor::DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+            ) -> GpuResult<gantry_host_api::RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, id: gantry_host_api::RootSignatureId) {
+                self.inner.destroy_root_signature(id);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+            ) -> GpuResult<gantry_host_api::ComputePipelineId> {
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, id: gantry_host_api::ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(id);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<gantry_host_api::GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn destroy_graphics_pipeline(&self, id: gantry_host_api::GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(id);
+            }
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, id: CommandListId) {
+                self.inner.destroy_command_list(id);
+            }
+            fn begin_command_list(&self, id: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(id)
+            }
+            fn end_command_list(&self, id: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(id)
+            }
+            fn reset_command_list(&self, id: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(id)
+            }
+            fn barriers(&self, id: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                let mut log = self.barriers.lock().unwrap();
+                for b in barriers {
+                    if matches!(
+                        b.target,
+                        gantry_host_api::command::BarrierTarget::Texture { .. }
+                    ) {
+                        log.push((b.before, b.after));
+                    }
+                }
+                self.inner.barriers(id, barriers)
+            }
+            fn copy_buffer(
+                &self,
+                id: CommandListId,
+                copy: &gantry_host_api::command::BufferCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer(id, copy)
+            }
+            fn copy_texture(
+                &self,
+                id: CommandListId,
+                copy: &gantry_host_api::command::TextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture(id, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                id: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer_to_texture(id, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                id: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(id, copy)
+            }
+            fn clear_render_target(
+                &self,
+                id: CommandListId,
+                view: gantry_host_api::TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(id, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                id: CommandListId,
+                view: gantry_host_api::TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(id, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                id: CommandListId,
+                desc: &gantry_host_api::command::RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(id, desc)
+            }
+            fn end_render_pass(&self, id: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(id)
+            }
+            fn set_viewports(
+                &self,
+                id: CommandListId,
+                vps: &[gantry_host_api::command::Viewport],
+            ) -> GpuResult<()> {
+                self.inner.set_viewports(id, vps)
+            }
+            fn set_scissors(
+                &self,
+                id: CommandListId,
+                scs: &[gantry_host_api::command::ScissorRect],
+            ) -> GpuResult<()> {
+                self.inner.set_scissors(id, scs)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                id: CommandListId,
+                pipe: gantry_host_api::GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(id, pipe)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                id: CommandListId,
+                pipe: gantry_host_api::ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(id, pipe)
+            }
+            fn set_root_constants(
+                &self,
+                id: CommandListId,
+                constants: gantry_host_api::command::RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(id, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                id: CommandListId,
+                descriptor: gantry_host_api::command::RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(id, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                id: CommandListId,
+                table: gantry_host_api::command::DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(id, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                id: CommandListId,
+                slot: u32,
+                views: &[gantry_host_api::command::VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(id, slot, views)
+            }
+            fn set_index_buffer(
+                &self,
+                id: CommandListId,
+                view: gantry_host_api::command::IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(id, view)
+            }
+            fn draw(
+                &self,
+                id: CommandListId,
+                args: gantry_host_api::command::DrawArgs,
+            ) -> GpuResult<()> {
+                self.inner.draw(id, args)
+            }
+            fn draw_indexed(
+                &self,
+                id: CommandListId,
+                args: gantry_host_api::command::DrawIndexedArgs,
+            ) -> GpuResult<()> {
+                self.inner.draw_indexed(id, args)
+            }
+            fn dispatch(
+                &self,
+                id: CommandListId,
+                args: gantry_host_api::command::DispatchArgs,
+            ) -> GpuResult<()> {
+                self.inner.dispatch(id, args)
+            }
+            fn create_fence(&self, value: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(value)
+            }
+            fn destroy_fence(&self, id: FenceId) {
+                self.inner.destroy_fence(id);
+            }
+            fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(id)
+            }
+            fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(desc)
+            }
+            fn wait_fence(
+                &self,
+                id: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(id, value, timeout_ns)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(
+                &self,
+                desc: &gantry_host_api::swapchain::SwapchainDesc,
+            ) -> GpuResult<gantry_host_api::SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+            fn swapchain_info(
+                &self,
+                swapchain: gantry_host_api::SwapchainId,
+            ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+            fn acquire_next_image(
+                &self,
+                swapchain: gantry_host_api::SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+            fn present(
+                &self,
+                swapchain: gantry_host_api::SwapchainId,
+                image: gantry_host_api::swapchain::AcquiredImage,
+            ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+            fn resize_swapchain(
+                &self,
+                swapchain: gantry_host_api::SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+        }
+
+        let host = Arc::new(RecordingBarrierHost {
+            inner: gantry_host_api::mock::MockHost::new(),
+            barriers: Mutex::new(Vec::new()),
+        });
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let make_tex = |initial_state: ResourceState| {
+            host_dyn
+                .create_texture(
+                    &TextureDesc::texture_2d(
+                        4,
+                        4,
+                        Format::R8G8B8A8Unorm,
+                        TextureUsage {
+                            render_target: true,
+                            copy_source: true,
+                            ..Default::default()
+                        },
+                    )
+                    .starting_in(initial_state),
+                )
+                .expect("texture")
+        };
+
+        let rt_tex = make_tex(ResourceState::RenderTarget);
+        let cs_tex = make_tex(ResourceState::CopySource);
+        let undef_tex = make_tex(ResourceState::Undefined);
+
+        let mut rb = StagingReadback::new(Arc::clone(&host_dyn)).expect("readback");
+
+        // 1. RenderTarget -> CopySource -> RenderTarget.
+        let _ = rb
+            .readback_texture_rgba8(
+                rt_tex,
+                4,
+                4,
+                Format::R8G8B8A8Unorm,
+                ResourceState::RenderTarget,
+            )
+            .expect("rt readback");
+        assert_eq!(
+            std::mem::take(&mut *host.barriers.lock().unwrap()),
+            vec![
+                (ResourceState::RenderTarget, ResourceState::CopySource),
+                (ResourceState::CopySource, ResourceState::RenderTarget),
+            ]
+        );
+
+        // 2. CopySource omits redundant barriers.
+        let _ = rb
+            .readback_texture_rgba8(
+                cs_tex,
+                4,
+                4,
+                Format::R8G8B8A8Unorm,
+                ResourceState::CopySource,
+            )
+            .expect("cs readback");
+        assert!(host.barriers.lock().unwrap().is_empty());
+
+        // 3. Undefined transitions Undefined -> CopySource -> Common (never back to Undefined).
+        let _ = rb
+            .readback_texture_rgba8(
+                undef_tex,
+                4,
+                4,
+                Format::R8G8B8A8Unorm,
+                ResourceState::Undefined,
+            )
+            .expect("undef readback");
+        assert_eq!(
+            std::mem::take(&mut *host.barriers.lock().unwrap()),
+            vec![
+                (ResourceState::Undefined, ResourceState::CopySource),
+                (ResourceState::CopySource, ResourceState::Common),
+            ]
+        );
+
+        // 4. AsyncReadbackRing also threads RenderTarget state and preserves metadata.
+        let mut ring = AsyncReadbackRing::new(Arc::clone(&host_dyn)).expect("ring");
+        let _ = ring
+            .submit_and_harvest(
+                rt_tex,
+                4,
+                4,
+                Format::R8G8B8A8Unorm,
+                ResourceState::RenderTarget,
+                100,
+                1.0,
+            )
+            .expect("ring submit");
+        assert_eq!(
+            std::mem::take(&mut *host.barriers.lock().unwrap()),
+            vec![
+                (ResourceState::RenderTarget, ResourceState::CopySource),
+                (ResourceState::CopySource, ResourceState::RenderTarget),
+            ]
+        );
+        let drained = ring.drain().expect("drain");
+        let h = drained.into_iter().flatten().next().expect("frame");
+        assert_eq!(h.tex_id, rt_tex);
+        assert_eq!(h.tex_state, ResourceState::RenderTarget);
     }
 }

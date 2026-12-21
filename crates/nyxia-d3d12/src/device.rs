@@ -29,6 +29,7 @@ use crate::cmdlist::{
     BufferAddressRegistry, UmaAutoImporter, new_command_list, new_xbox_command_list_with_uma,
 };
 #[cfg(test)]
+#[cfg(test)]
 use crate::cmdlist::{MAX_UMA_AUTO_IMPORT_WINDOW, compute_uma_auto_import_window};
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GUID,
@@ -102,12 +103,13 @@ use crate::trace::{
     trace_create_root_signature_failure, trace_create_sampler2, trace_create_shader_cache_session,
     trace_depth_uav_view, trace_device_slot, trace_open_existing_heap_from_address, trace_pso_diag,
     trace_pso_slow_compile, trace_pso_spirv_budget_exceeded, trace_rtv_dsv_create,
-    trace_va_translate_miss, trace_xbox_create_command_list, trace_xbox_create_command_queue,
-    trace_xbox_create_committed_resource3, trace_xbox_create_compute_pipeline_state_x,
-    trace_xbox_create_placed_resource_x, trace_xbox_create_sampler_x,
-    trace_xbox_create_shader_resource_view_x, trace_xbox_create_unordered_access_view_x,
-    trace_xbox_get_resource_allocation_info1, trace_xbox_map_virtual_memory_x,
-    trace_xbox_schedule_frame_event_x, trace_xbox_set_frame_interval_x,
+    trace_va_translate_miss_with_span, trace_xbox_create_command_list,
+    trace_xbox_create_command_queue, trace_xbox_create_committed_resource3,
+    trace_xbox_create_compute_pipeline_state_x, trace_xbox_create_placed_resource_x,
+    trace_xbox_create_sampler_x, trace_xbox_create_shader_resource_view_x,
+    trace_xbox_create_unordered_access_view_x, trace_xbox_get_resource_allocation_info1,
+    trace_xbox_map_virtual_memory_x, trace_xbox_schedule_frame_event_x,
+    trace_xbox_set_frame_interval_x,
 };
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -3427,7 +3429,11 @@ unsafe extern "win64" fn dev_create_constant_buffer_view(
             (host_addr, clamped)
         }
         Err(reason) if dev.state.device_origin == DeviceOrigin::Xbox => {
-            trace_va_translate_miss("CreateConstantBufferView", reason);
+            trace_va_translate_miss_with_span(
+                "CreateConstantBufferView",
+                reason,
+                u64::from(d.size_in_bytes),
+            );
             return;
         }
         Err(_) => (d.buffer_location, u64::from(d.size_in_bytes)),
@@ -3607,7 +3613,11 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
                 ) {
                     Ok((addr, _)) => addr,
                     Err(reason) => {
-                        trace_va_translate_miss("CreateShaderResourceView", reason);
+                        trace_va_translate_miss_with_span(
+                            "CreateShaderResourceView",
+                            reason,
+                            min_span,
+                        );
                         return;
                     }
                 }
@@ -3953,7 +3963,11 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
                 ) {
                     Ok((addr, _)) => addr,
                     Err(reason) => {
-                        trace_va_translate_miss("CreateUnorderedAccessView", reason);
+                        trace_va_translate_miss_with_span(
+                            "CreateUnorderedAccessView",
+                            reason,
+                            min_span,
+                        );
                         return;
                     }
                 }
@@ -6101,7 +6115,7 @@ unsafe fn create_reserved_resource2_inner(
         return fail_resource_create(&mut diag, "sparse_not_supported", E_NOTIMPL);
     }
     trace.backing = "sparse";
-    let (handle, gpu_address) = match gantry_desc {
+    let (handle, gpu_address, initial_tex_state) = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => {
             let buf_id = match dev.state.host.create_reserved_buffer(&buf_desc) {
                 Ok(id) => id,
@@ -6116,7 +6130,11 @@ unsafe fn create_reserved_resource2_inner(
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
             dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
-            (ResourceHandle::Buffer(buf_id), addr)
+            (
+                ResourceHandle::Buffer(buf_id),
+                addr,
+                gantry_host_api::resource::ResourceState::Common,
+            )
         }
         GantryResourceDesc::Texture(tex_desc, format) => {
             let tex_id = match dev.state.host.create_reserved_texture(&tex_desc) {
@@ -6130,7 +6148,11 @@ unsafe fn create_reserved_resource2_inner(
                     );
                 }
             };
-            (ResourceHandle::Texture { id: tex_id, format }, 0)
+            (
+                ResourceHandle::Texture { id: tex_id, format },
+                0,
+                tex_desc.initial_state,
+            )
         }
     };
     let res = new_reserved_resource(
@@ -6143,6 +6165,7 @@ unsafe fn create_reserved_resource2_inner(
         gpu_address,
         &dev.state.upload_tracker,
     );
+    res.state.inner.set_tracked_texture_state(initial_tex_state);
     let riid_ptr: *const GUID = match trace.riid.as_ref() {
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
@@ -6207,66 +6230,69 @@ unsafe extern "win64" fn dev_create_committed_resource(
     let attributes = d3d12_guest_committed_resource_attributes(footprint);
     let allocator = dev.state.resource_allocator.as_ref();
 
-    let (handle, gpu_address, buffer_registration, guest_allocation) = match gantry_desc {
-        GantryResourceDesc::Buffer(buf_desc) => {
-            match create_committed_buffer_with_guest(
-                &dev.state.host,
-                allocator,
-                &dev.state.active_host_imports,
-                &buf_desc,
-                footprint,
-                attributes,
-            ) {
-                Ok((buf_id, guest)) => {
-                    let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
-                    (
-                        ResourceHandle::Buffer(buf_id),
-                        addr,
-                        Some((addr, rd.width, buf_id)),
+    let (handle, gpu_address, buffer_registration, guest_allocation, initial_tex_state) =
+        match gantry_desc {
+            GantryResourceDesc::Buffer(buf_desc) => {
+                match create_committed_buffer_with_guest(
+                    &dev.state.host,
+                    allocator,
+                    &dev.state.active_host_imports,
+                    &buf_desc,
+                    footprint,
+                    attributes,
+                ) {
+                    Ok((buf_id, guest)) => {
+                        let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+                        (
+                            ResourceHandle::Buffer(buf_id),
+                            addr,
+                            Some((addr, rd.width, buf_id)),
+                            guest,
+                            gantry_host_api::resource::ResourceState::Common,
+                        )
+                    }
+                    Err(CommittedBackingError::OutOfMemory) => {
+                        return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
+                    }
+                    Err(CommittedBackingError::Host(error)) => {
+                        return fail_resource_create_host(
+                            &mut diag,
+                            "host_create_buffer_failed",
+                            error,
+                            E_FAIL,
+                        );
+                    }
+                }
+            }
+            GantryResourceDesc::Texture(tex_desc, format) => {
+                match create_committed_texture_with_guest(
+                    &dev.state.host,
+                    allocator,
+                    &tex_desc,
+                    footprint,
+                    attributes,
+                ) {
+                    Ok((tex_id, guest)) => (
+                        ResourceHandle::Texture { id: tex_id, format },
+                        0,
+                        None,
                         guest,
-                    )
-                }
-                Err(CommittedBackingError::OutOfMemory) => {
-                    return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
-                }
-                Err(CommittedBackingError::Host(error)) => {
-                    return fail_resource_create_host(
-                        &mut diag,
-                        "host_create_buffer_failed",
-                        error,
-                        E_FAIL,
-                    );
-                }
-            }
-        }
-        GantryResourceDesc::Texture(tex_desc, format) => {
-            match create_committed_texture_with_guest(
-                &dev.state.host,
-                allocator,
-                &tex_desc,
-                footprint,
-                attributes,
-            ) {
-                Ok((tex_id, guest)) => (
-                    ResourceHandle::Texture { id: tex_id, format },
-                    0,
-                    None,
-                    guest,
-                ),
-                Err(CommittedBackingError::OutOfMemory) => {
-                    return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
-                }
-                Err(CommittedBackingError::Host(error)) => {
-                    return fail_resource_create_host(
-                        &mut diag,
-                        "host_create_texture_failed",
-                        error,
-                        E_FAIL,
-                    );
+                        tex_desc.initial_state,
+                    ),
+                    Err(CommittedBackingError::OutOfMemory) => {
+                        return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
+                    }
+                    Err(CommittedBackingError::Host(error)) => {
+                        return fail_resource_create_host(
+                            &mut diag,
+                            "host_create_texture_failed",
+                            error,
+                            E_FAIL,
+                        );
+                    }
                 }
             }
-        }
-    };
+        };
 
     let res = new_resource_with_guest_allocation(
         Arc::clone(&dev.state.host),
@@ -6280,6 +6306,9 @@ unsafe extern "win64" fn dev_create_committed_resource(
         false,
         guest_allocation,
     );
+    res.state
+        .inner
+        .set_tracked_texture_state(initial_tex_state);
     let hr = return_com_interface(res, riid, pp_resource);
     if hr == S_OK
         && let Some((addr, width, buf_id)) = buffer_registration
@@ -6576,7 +6605,7 @@ unsafe extern "win64" fn dev_create_placed_resource(
         Err(hr) => return fail_resource_create(&mut diag, "desc_to_gantry_failed", hr),
     };
 
-    let (handle, gpu_address) = match gantry_desc {
+    let (handle, gpu_address, initial_tex_state) = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => {
             let buf_id = match dev.state.host.create_placed_buffer(
                 heap.state.heap_id,
@@ -6600,7 +6629,11 @@ unsafe extern "win64" fn dev_create_placed_resource(
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
             dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
-            (ResourceHandle::Buffer(buf_id), addr)
+            (
+                ResourceHandle::Buffer(buf_id),
+                addr,
+                gantry_host_api::resource::ResourceState::Common,
+            )
         }
         GantryResourceDesc::Texture(tex_desc, format) => {
             let tex_id = match dev.state.host.create_placed_texture(
@@ -6623,7 +6656,11 @@ unsafe extern "win64" fn dev_create_placed_resource(
                     );
                 }
             };
-            (ResourceHandle::Texture { id: tex_id, format }, 0)
+            (
+                ResourceHandle::Texture { id: tex_id, format },
+                0,
+                tex_desc.initial_state,
+            )
         }
     };
 
@@ -6637,6 +6674,9 @@ unsafe extern "win64" fn dev_create_placed_resource(
         gpu_address,
         &dev.state.upload_tracker,
     );
+    res.state
+        .inner
+        .set_tracked_texture_state(initial_tex_state);
     let hr = return_com_interface(res, riid, ppv_resource);
     if hr < 0 {
         return fail_resource_create(&mut diag, "com_qi_failed", hr);
@@ -6903,62 +6943,67 @@ unsafe fn create_committed_resource_public_inner(
     diag.footprint_bytes = Some(footprint);
     let attributes = d3d12_guest_committed_resource_attributes(footprint);
     let allocator = dev.state.resource_allocator.as_ref();
-    let (handle, gpu_address, buffer_registration, guest_allocation) = match gantry_desc {
-        GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
-            &dev.state.host,
-            allocator,
-            &dev.state.active_host_imports,
-            &buf_desc,
-            footprint,
-            attributes,
-        ) {
-            Ok((buf_id, guest)) => {
-                let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
-                (
-                    ResourceHandle::Buffer(buf_id),
-                    addr,
-                    Some((addr, rd.width, buf_id)),
-                    guest,
-                )
+    let (handle, gpu_address, buffer_registration, guest_allocation, initial_tex_state) =
+        match gantry_desc {
+            GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
+                &dev.state.host,
+                allocator,
+                &dev.state.active_host_imports,
+                &buf_desc,
+                footprint,
+                attributes,
+            ) {
+                Ok((buf_id, guest)) => {
+                    let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+                    (
+                        ResourceHandle::Buffer(buf_id),
+                        addr,
+                        Some((addr, rd.width, buf_id)),
+                        guest,
+                        gantry_host_api::resource::ResourceState::Common,
+                    )
+                }
+                Err(CommittedBackingError::OutOfMemory) => {
+                    return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
+                }
+                Err(CommittedBackingError::Host(error)) => {
+                    return fail_resource_create_host(
+                        &mut diag,
+                        "host_create_buffer_failed",
+                        error,
+                        map_resource_host_error(error),
+                    );
+                }
+            },
+            GantryResourceDesc::Texture(tex_desc, format) => {
+                match create_committed_texture_with_guest(
+                    &dev.state.host,
+                    allocator,
+                    &tex_desc,
+                    footprint,
+                    attributes,
+                ) {
+                    Ok((tex_id, guest)) => (
+                        ResourceHandle::Texture { id: tex_id, format },
+                        0,
+                        None,
+                        guest,
+                        tex_desc.initial_state,
+                    ),
+                    Err(CommittedBackingError::OutOfMemory) => {
+                        return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
+                    }
+                    Err(CommittedBackingError::Host(error)) => {
+                        return fail_resource_create_host(
+                            &mut diag,
+                            "host_create_texture_failed",
+                            error,
+                            map_resource_host_error(error),
+                        );
+                    }
+                }
             }
-            Err(CommittedBackingError::OutOfMemory) => {
-                return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
-            }
-            Err(CommittedBackingError::Host(error)) => {
-                return fail_resource_create_host(
-                    &mut diag,
-                    "host_create_buffer_failed",
-                    error,
-                    map_resource_host_error(error),
-                );
-            }
-        },
-        GantryResourceDesc::Texture(tex_desc, format) => match create_committed_texture_with_guest(
-            &dev.state.host,
-            allocator,
-            &tex_desc,
-            footprint,
-            attributes,
-        ) {
-            Ok((tex_id, guest)) => (
-                ResourceHandle::Texture { id: tex_id, format },
-                0,
-                None,
-                guest,
-            ),
-            Err(CommittedBackingError::OutOfMemory) => {
-                return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
-            }
-            Err(CommittedBackingError::Host(error)) => {
-                return fail_resource_create_host(
-                    &mut diag,
-                    "host_create_texture_failed",
-                    error,
-                    map_resource_host_error(error),
-                );
-            }
-        },
-    };
+        };
     let res = new_resource_with_guest_allocation(
         Arc::clone(&dev.state.host),
         handle,
@@ -6971,6 +7016,7 @@ unsafe fn create_committed_resource_public_inner(
         false,
         guest_allocation,
     );
+    res.state.inner.set_tracked_texture_state(initial_tex_state);
     let hr = return_com_interface(res, riid_ptr, ppv_resource);
     if hr == S_OK
         && let Some((addr, size, buf_id)) = buffer_registration
@@ -7187,7 +7233,7 @@ unsafe fn create_placed_resource_public_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    let (handle, gpu_address, buffer_registration) = match gantry_desc {
+    let (handle, gpu_address, buffer_registration, initial_tex_state) = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => {
             let buf_id = match dev.state.host.create_placed_buffer(
                 heap.state.heap_id,
@@ -7209,6 +7255,7 @@ unsafe fn create_placed_resource_public_inner(
                 ResourceHandle::Buffer(buf_id),
                 addr,
                 Some((addr, rd.width, buf_id)),
+                gantry_host_api::resource::ResourceState::Common,
             )
         }
         GantryResourceDesc::Texture(tex_desc, format) => {
@@ -7227,7 +7274,12 @@ unsafe fn create_placed_resource_public_inner(
                     );
                 }
             };
-            (ResourceHandle::Texture { id: tex_id, format }, 0, None)
+            (
+                ResourceHandle::Texture { id: tex_id, format },
+                0,
+                None,
+                tex_desc.initial_state,
+            )
         }
     };
     let res = new_resource(
@@ -7240,6 +7292,7 @@ unsafe fn create_placed_resource_public_inner(
         gpu_address,
         &dev.state.upload_tracker,
     );
+    res.state.inner.set_tracked_texture_state(initial_tex_state);
     let hr = return_com_interface(res, riid_ptr, ppv_resource);
     if hr == S_OK
         && let Some((addr, size, buf_id)) = buffer_registration
@@ -8180,7 +8233,11 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
             };
         }
         let Some(guest_addr) = srv_desc.gpu_virtual_address.checked_add(offset) else {
-            trace_va_translate_miss("CreateShaderResourceViewX", "overflow");
+            trace_va_translate_miss_with_span(
+                "CreateShaderResourceViewX",
+                "overflow",
+                requested_size,
+            );
             trace.status = "unmapped-va";
             return S_OK;
         };
@@ -8191,14 +8248,22 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
         ) {
             Ok(res) => res,
             Err(reason) => {
-                trace_va_translate_miss("CreateShaderResourceViewX", reason);
+                trace_va_translate_miss_with_span(
+                    "CreateShaderResourceViewX",
+                    reason,
+                    requested_size.max(1),
+                );
                 trace.status = "unmapped-va";
                 return S_OK;
             }
         };
         let size = requested_size.min(rem);
         if size == 0 {
-            trace_va_translate_miss("CreateShaderResourceViewX", "empty_range");
+            trace_va_translate_miss_with_span(
+                "CreateShaderResourceViewX",
+                "empty_range",
+                requested_size,
+            );
             trace.status = "unmapped-va";
             return S_OK;
         }
@@ -8990,7 +9055,11 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             return;
         }
         let Some(guest_addr) = uav_desc.gpu_virtual_address.checked_add(offset) else {
-            trace_va_translate_miss("CreateUnorderedAccessViewX", "overflow");
+            trace_va_translate_miss_with_span(
+                "CreateUnorderedAccessViewX",
+                "overflow",
+                requested_size,
+            );
             trace.status = "unmapped-va";
             return;
         };
@@ -9001,14 +9070,22 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
         ) {
             Ok(res) => res,
             Err(reason) => {
-                trace_va_translate_miss("CreateUnorderedAccessViewX", reason);
+                trace_va_translate_miss_with_span(
+                    "CreateUnorderedAccessViewX",
+                    reason,
+                    requested_size.max(1),
+                );
                 trace.status = "unmapped-va";
                 return;
             }
         };
         let size = requested_size.min(rem);
         if size == 0 {
-            trace_va_translate_miss("CreateUnorderedAccessViewX", "empty_range");
+            trace_va_translate_miss_with_span(
+                "CreateUnorderedAccessViewX",
+                "empty_range",
+                requested_size,
+            );
             trace.status = "unmapped-va";
             return;
         }
@@ -9941,7 +10018,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     texture_addrs.remove(resource_location, tex_id);
                 });
                 trace.backing = "texture-dual-depth-uav";
-                new_resource_with_dual_depth_uav(
+                let res = new_resource_with_dual_depth_uav(
                     Arc::clone(&dev.state.host),
                     ResourceHandle::Texture { id: tex_id, format },
                     rd,
@@ -9952,7 +10029,11 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     &dev.state.upload_tracker,
                     dual,
                     on_drop,
-                )
+                );
+                res.state
+                    .inner
+                    .set_tracked_texture_state(tex_desc.initial_state);
+                res
             } else if let Some((query, layout)) = maybe_xbox_backing {
                 let backing = Arc::new(XboxTextureGuestBacking::new(
                     resource_location as usize,
@@ -9988,11 +10069,12 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         let _ = backing.upload_subresources(&dev.state.host, &all_subs);
                     }
                 }
+                let initial_sub0_state = backing.tracked_state(0).unwrap_or(tex_desc.initial_state);
                 let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
                     texture_addrs.remove(resource_location, tex_id);
                 });
                 trace.backing = "texture-xbox-uma";
-                new_resource_with_xbox_texture_backing(
+                let res = new_resource_with_xbox_texture_backing(
                     Arc::clone(&dev.state.host),
                     ResourceHandle::Texture { id: tex_id, format },
                     rd,
@@ -10003,13 +10085,17 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     &dev.state.upload_tracker,
                     backing,
                     on_drop,
-                )
+                );
+                res.state
+                    .inner
+                    .set_tracked_texture_state(initial_sub0_state);
+                res
             } else {
                 let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
                     texture_addrs.remove(resource_location, tex_id);
                 });
                 trace.backing = "texture";
-                new_resource_with_drop_hook(
+                let res = new_resource_with_drop_hook(
                     Arc::clone(&dev.state.host),
                     ResourceHandle::Texture { id: tex_id, format },
                     rd,
@@ -10019,7 +10105,11 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     0,
                     &dev.state.upload_tracker,
                     on_drop,
-                )
+                );
+                res.state
+                    .inner
+                    .set_tracked_texture_state(tex_desc.initial_state);
+                res
             }
         }
     };
@@ -10232,52 +10322,25 @@ unsafe fn xbox_create_committed_resource3_inner(
     diag.footprint_bytes = Some(footprint);
     let attributes = d3d12_guest_committed_resource_attributes(footprint);
     let allocator = dev.state.resource_allocator.as_ref();
-    let (handle, gpu_address, buffer_registration, guest_allocation) = match gantry_desc {
-        GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
-            &dev.state.host,
-            allocator,
-            &dev.state.active_host_imports,
-            &buf_desc,
-            footprint,
-            attributes,
-        ) {
-            Ok((buf_id, guest)) => {
-                let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
-                trace.backing = "buffer";
-                (
-                    ResourceHandle::Buffer(buf_id),
-                    addr,
-                    Some((addr, rd.width, buf_id)),
-                    guest,
-                )
-            }
-            Err(CommittedBackingError::OutOfMemory) => {
-                return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
-            }
-            Err(CommittedBackingError::Host(error)) => {
-                return fail_resource_create_host(
-                    &mut diag,
-                    "host_create_buffer_failed",
-                    error,
-                    map_resource_host_error(error),
-                );
-            }
-        },
-        GantryResourceDesc::Texture(tex_desc, format) => {
-            match create_committed_texture_with_guest(
+    let (handle, gpu_address, buffer_registration, guest_allocation, initial_tex_state) =
+        match gantry_desc {
+            GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
                 &dev.state.host,
                 allocator,
-                &tex_desc,
+                &dev.state.active_host_imports,
+                &buf_desc,
                 footprint,
                 attributes,
             ) {
-                Ok((tex_id, guest)) => {
-                    trace.backing = "texture";
+                Ok((buf_id, guest)) => {
+                    let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+                    trace.backing = "buffer";
                     (
-                        ResourceHandle::Texture { id: tex_id, format },
-                        0,
-                        None,
+                        ResourceHandle::Buffer(buf_id),
+                        addr,
+                        Some((addr, rd.width, buf_id)),
                         guest,
+                        gantry_host_api::resource::ResourceState::Common,
                     )
                 }
                 Err(CommittedBackingError::OutOfMemory) => {
@@ -10286,14 +10349,44 @@ unsafe fn xbox_create_committed_resource3_inner(
                 Err(CommittedBackingError::Host(error)) => {
                     return fail_resource_create_host(
                         &mut diag,
-                        "host_create_texture_failed",
+                        "host_create_buffer_failed",
                         error,
                         map_resource_host_error(error),
                     );
                 }
+            },
+            GantryResourceDesc::Texture(tex_desc, format) => {
+                match create_committed_texture_with_guest(
+                    &dev.state.host,
+                    allocator,
+                    &tex_desc,
+                    footprint,
+                    attributes,
+                ) {
+                    Ok((tex_id, guest)) => {
+                        trace.backing = "texture";
+                        (
+                            ResourceHandle::Texture { id: tex_id, format },
+                            0,
+                            None,
+                            guest,
+                            tex_desc.initial_state,
+                        )
+                    }
+                    Err(CommittedBackingError::OutOfMemory) => {
+                        return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
+                    }
+                    Err(CommittedBackingError::Host(error)) => {
+                        return fail_resource_create_host(
+                            &mut diag,
+                            "host_create_texture_failed",
+                            error,
+                            map_resource_host_error(error),
+                        );
+                    }
+                }
             }
-        }
-    };
+        };
     let res = new_resource_with_guest_allocation(
         Arc::clone(&dev.state.host),
         handle,
@@ -10306,6 +10399,7 @@ unsafe fn xbox_create_committed_resource3_inner(
         false,
         guest_allocation,
     );
+    res.state.inner.set_tracked_texture_state(initial_tex_state);
     let hr = return_com_interface(res, riid_ptr, ppv_resource);
     if hr == S_OK {
         if let Some((addr, size, buf_id)) = buffer_registration {
@@ -13131,7 +13225,7 @@ mod tests {
         const KIB: u64 = 1024;
         const BASE: u64 = 0x0000_0600_0000_0000;
 
-        // Normal aligned region <= 16 MiB returns the full region directly.
+        // Normal aligned region <= 1 GiB (including 64 MiB arenas) returns one single slab.
         assert_eq!(
             compute_uma_auto_import_window(BASE + 128, 256, BASE, 8 * KIB, 4 * KIB),
             Some((BASE, 8 * KIB))
@@ -13140,23 +13234,33 @@ mod tests {
             compute_uma_auto_import_window(BASE + 128, 256, BASE, 16 * MIB, 4 * KIB),
             Some((BASE, 16 * MIB))
         );
-
-        // Large 64 MiB coalesced arena returns a bounded 16 MiB window aligned down to 64 KiB.
         assert_eq!(
             compute_uma_auto_import_window(BASE + 12 * MIB + 0x1234, 256, BASE, 64 * MIB, 4 * KIB),
-            Some((BASE + 12 * MIB, 16 * MIB))
+            Some((BASE, 64 * MIB))
         );
 
-        // View near the end of a 64 MiB arena clamps to region_end_down.
+        // Large 2 GiB coalesced arena returns a bounded 1 GiB window aligned down to 64 KiB.
         assert_eq!(
-            compute_uma_auto_import_window(BASE + 64 * MIB - 512, 256, BASE, 64 * MIB, 4 * KIB),
-            Some((BASE + 64 * MIB - 64 * KIB, 64 * KIB))
+            compute_uma_auto_import_window(
+                BASE + 12 * MIB + 0x1234,
+                256,
+                BASE,
+                2048 * MIB,
+                4 * KIB
+            ),
+            Some((BASE + 12 * MIB, 1024 * MIB))
         );
 
-        // View explicitly larger than 16 MiB expands to cover the full requested span aligned.
+        // View near the end of a 2 GiB arena clamps to region_end_down.
         assert_eq!(
-            compute_uma_auto_import_window(BASE + 4 * KIB, 20 * MIB, BASE, 64 * MIB, 4 * KIB),
-            Some((BASE, 20 * MIB + 4 * KIB))
+            compute_uma_auto_import_window(BASE + 2048 * MIB - 512, 256, BASE, 2048 * MIB, 4 * KIB),
+            Some((BASE + 2048 * MIB - 64 * KIB, 64 * KIB))
+        );
+
+        // View explicitly larger than 1 GiB expands to cover the full requested span aligned.
+        assert_eq!(
+            compute_uma_auto_import_window(BASE + 4 * KIB, 1280 * MIB, BASE, 2048 * MIB, 4 * KIB),
+            Some((BASE, 1280 * MIB + 4 * KIB))
         );
 
         // Unaligned region base and end are trimmed inward to `align`; VA outside returns None.

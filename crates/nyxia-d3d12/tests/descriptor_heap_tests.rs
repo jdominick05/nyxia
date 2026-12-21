@@ -8316,8 +8316,6 @@ fn xbox_uma_auto_import_bounded_subrange_and_miss_reasons() {
     }
 
     const PAGE_ALIGN: u64 = 4096;
-    const KIB_64: u64 = 64 * 1024;
-    const MIB_16: u64 = 16 * 1024 * 1024;
     const ARENA_SIZE: u64 = 64 * 1024 * 1024;
     const PAGE_READWRITE: u32 = 0x04;
     // `RecordingHost::import_host_buffer` records the pointer value without dereferencing it, so
@@ -8381,7 +8379,7 @@ fn xbox_uma_auto_import_bounded_subrange_and_miss_reasons() {
         obj.state.entry.slots.read().expect("slots lock")[slot]
     };
 
-    // 1. Bounded 16 MiB subrange auto-import inside a 64 MiB coalesced arena.
+    // 1. Single contiguous 64 MiB slab auto-import inside a 64 MiB coalesced arena (<= 1 GiB cap).
     let acquired = Arc::new(AtomicUsize::new(0));
     let dropped = Arc::new(AtomicUsize::new(0));
     let host = Arc::new(RecordingHost::new());
@@ -8410,9 +8408,9 @@ fn xbox_uma_auto_import_bounded_subrange_and_miss_reasons() {
     assert_ne!(read_slot(heap, 0), CpuDescriptorSlot::Empty);
     assert_eq!(host.import_calls().len(), 1);
     assert_eq!(host.import_calls()[0].1, ARENA_BASE as usize);
-    assert_eq!(host.import_calls()[0].0.size, MIB_16);
+    assert_eq!(host.import_calls()[0].0.size, ARENA_SIZE);
 
-    // Neighboring view inside the same 16 MiB window reuses the cached import.
+    // Neighboring views anywhere in the 64 MiB arena reuse the single cached slab without fragmenting.
     let view1 = D3D12_CONSTANT_BUFFER_VIEW_DESC {
         buffer_location: ARENA_BASE + 8 * 1024 * 1024,
         size_in_bytes: 512,
@@ -8421,41 +8419,29 @@ fn xbox_uma_auto_import_bounded_subrange_and_miss_reasons() {
     assert_ne!(read_slot(heap, 1), CpuDescriptorSlot::Empty);
     assert_eq!(host.import_calls().len(), 1);
 
-    // Disjoint view outside the first 16 MiB window imports a second bounded 16 MiB window.
     let view2 = D3D12_CONSTANT_BUFFER_VIEW_DESC {
         buffer_location: ARENA_BASE + 20 * 1024 * 1024 + 0x200,
         size_in_bytes: 256,
     };
     unsafe { (dvt.create_constant_buffer_view)(dp, &view2, cpu_at(cpu0, 2)) };
     assert_ne!(read_slot(heap, 2), CpuDescriptorSlot::Empty);
-    assert_eq!(host.import_calls().len(), 2);
-    assert_eq!(
-        host.import_calls()[1].1,
-        (ARENA_BASE + 20 * 1024 * 1024) as usize
-    );
-    assert_eq!(host.import_calls()[1].0.size, MIB_16);
+    assert_eq!(host.import_calls().len(), 1);
 
-    // Tail view near the end of the 64 MiB arena clamps to `region_end` (64 KiB).
     let view3 = D3D12_CONSTANT_BUFFER_VIEW_DESC {
         buffer_location: ARENA_BASE + ARENA_SIZE - 512,
         size_in_bytes: 256,
     };
     unsafe { (dvt.create_constant_buffer_view)(dp, &view3, cpu_at(cpu0, 3)) };
     assert_ne!(read_slot(heap, 3), CpuDescriptorSlot::Empty);
-    assert_eq!(host.import_calls().len(), 3);
-    assert_eq!(
-        host.import_calls()[2].1,
-        (ARENA_BASE + ARENA_SIZE - KIB_64) as usize
-    );
-    assert_eq!(host.import_calls()[2].0.size, KIB_64);
+    assert_eq!(host.import_calls().len(), 1);
 
-    assert_eq!(acquired.load(Ordering::Acquire), 3);
+    assert_eq!(acquired.load(Ordering::Acquire), 1);
     assert_eq!(dropped.load(Ordering::Acquire), 0);
     unsafe {
         assert_eq!(com_release(heap), 0);
         assert_eq!(com_release(dp), 0);
     }
-    assert_eq!(dropped.load(Ordering::Acquire), 3);
+    assert_eq!(dropped.load(Ordering::Acquire), 1);
     drop(_guard);
 
     // 2. `pin_failed`: fails closed with empty slot and zero import calls.
@@ -8510,10 +8496,12 @@ fn xbox_uma_auto_import_bounded_subrange_and_miss_reasons() {
         ((*dev_if.vtbl).create_constant_buffer_view)(dp_if, &view0, cpu_at(cpu_if, 0));
     }
     assert_eq!(read_slot(heap_if, 0), CpuDescriptorSlot::Empty);
-    assert_eq!(host_imp_fail.import_calls().len(), 1);
-    assert_eq!(host_imp_fail.import_calls()[0].0.size, MIB_16);
-    assert_eq!(imp_acq.load(Ordering::Acquire), 1);
-    assert_eq!(imp_drop.load(Ordering::Acquire), 1);
+    let calls = host_imp_fail.import_calls();
+    assert_eq!(calls.first().map(|c| c.0.size), Some(ARENA_SIZE));
+    assert_eq!(calls.last().map(|c| c.0.size), Some(PAGE_ALIGN));
+    assert!(calls.windows(2).all(|w| w[1].0.size < w[0].0.size));
+    assert_eq!(imp_acq.load(Ordering::Acquire), calls.len());
+    assert_eq!(imp_drop.load(Ordering::Acquire), calls.len());
     unsafe {
         assert_eq!(com_release(heap_if), 0);
         assert_eq!(com_release(dp_if), 0);

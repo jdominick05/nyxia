@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferFill, BufferRange, BufferTextureCopy, ClearColor, ColorAttachment,
@@ -48,8 +48,8 @@ use crate::resource::{
 use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
 use crate::trace::{
     DepthUavSyncDiag, classify_depth_uav_sync_dir, d3d12_trace_enabled,
-    is_depth_or_typeless_texture, is_depth_uav_sync_target, resource_state_name,
-    should_trace_depth_uav_transition, trace_depth_uav_sync_op, trace_va_translate_miss,
+    is_depth_or_typeless_texture, is_depth_uav_sync_target, opaque_texture_id, resource_state_name,
+    should_trace_depth_uav_transition, trace_depth_uav_sync_op, trace_va_translate_miss_with_span,
 };
 use crate::types::{
     D3D_PRIMITIVE_TOPOLOGY, D3D12_BOX, D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL,
@@ -152,8 +152,12 @@ impl BufferAddressRegistry {
     }
 }
 
-/// Maximum default byte span of a bounded Xbox UMA auto-import subrange window (16 MiB).
-pub(crate) const MAX_UMA_AUTO_IMPORT_WINDOW: u64 = 16 * 1024 * 1024;
+/// Maximum default byte span of an Xbox UMA auto-import slab window (1 GiB).
+///
+/// Clamped at runtime in [`UmaAutoImporter::new`] by `host.features().max_buffer_bytes` (aligned
+/// down to granularity when non-zero) so contiguous committed Xbox UMA arenas import as a single
+/// slab instead of fragmenting at 16 MiB boundaries.
+pub(crate) const MAX_UMA_AUTO_IMPORT_WINDOW: u64 = 1024 * 1024 * 1024;
 /// Default alignment granularity for bounded Xbox UMA auto-import subrange windows (64 KiB).
 const UMA_AUTO_IMPORT_GRANULARITY: u64 = 64 * 1024;
 
@@ -162,14 +166,35 @@ fn align_down_u64(val: u64, align: u64) -> u64 {
     (val / align) * align
 }
 
+/// Compute the runtime UMA auto-import window cap clamped by `host_max_buffer_bytes`.
+fn effective_uma_max_window(default_cap: u64, host_max_buffer_bytes: u64, align: u64) -> u64 {
+    if align == 0 || default_cap == 0 {
+        return default_cap;
+    }
+    if host_max_buffer_bytes == 0 {
+        return default_cap;
+    }
+    let gran = align_up_u64(UMA_AUTO_IMPORT_GRANULARITY.min(default_cap), align).unwrap_or(align);
+    let clamped = host_max_buffer_bytes.min(default_cap);
+    let aligned_gran = align_down_u64(clamped, gran);
+    if aligned_gran >= gran {
+        aligned_gran
+    } else if clamped >= align {
+        align_down_u64(clamped, align)
+    } else {
+        0
+    }
+}
+
 /// Compute a bounded, host-import-aligned `(win_start, win_size)` subrange window inside
 /// `[region_base .. region_base + region_size)` covering `guest_va` (and up to `min_span` bytes).
 ///
 /// For normal regions `<= MAX_UMA_AUTO_IMPORT_WINDOW` whose base and size are already multiples of
 /// `align`, the full region is returned directly. For larger coalesced arenas or unaligned region
 /// bounds, a bounded window aligned to at least `max(align, 64 KiB)` (and always an exact multiple
-/// of `align`) is returned, expanded up to 16 MiB within the region so neighboring views reuse the
-/// cached import without importing an entire multi-hundred-MiB arena.
+/// of `align`) is returned, expanded up to [`MAX_UMA_AUTO_IMPORT_WINDOW`] within the region so
+/// neighboring views reuse the cached import.
+#[cfg(test)]
 pub(crate) fn compute_uma_auto_import_window(
     guest_va: u64,
     min_span: u64,
@@ -274,13 +299,22 @@ impl UmaAutoImporter {
         memory_pinner: Option<Arc<dyn crate::exports::GuestMemoryPinner>>,
         is_xbox: bool,
     ) -> Self {
+        let align = host
+            .host_memory_import_alignment()
+            .filter(|&a| a != 0 && a.is_power_of_two())
+            .unwrap_or(UMA_AUTO_IMPORT_GRANULARITY);
+        let max_window = effective_uma_max_window(
+            MAX_UMA_AUTO_IMPORT_WINDOW,
+            host.features().max_buffer_bytes,
+            align,
+        );
         Self {
             host,
             buffer_addrs,
             virtual_allocation_query,
             memory_pinner,
             is_xbox,
-            max_window: MAX_UMA_AUTO_IMPORT_WINDOW,
+            max_window,
             active_host_imports: Arc::new(crate::resource::ActiveHostImportRegistry::default()),
             imported_regions: Mutex::new(Vec::new()),
         }
@@ -327,7 +361,7 @@ impl UmaAutoImporter {
         win_end: u64,
         align: u64,
     ) -> Result<(u64, u64, BufferId), &'static str> {
-        let (Ok(win_start_usize), Ok(win_end_usize), Ok(align_usize), Ok(clamp_min_usize)) = (
+        let (Ok(_win_start_usize), Ok(_win_end_usize), Ok(align_usize), Ok(clamp_min_usize)) = (
             usize::try_from(win_start),
             usize::try_from(win_end),
             usize::try_from(align),
@@ -338,66 +372,112 @@ impl UmaAutoImporter {
         let Some(pinner) = self.memory_pinner.as_ref() else {
             return Err("no_pinner");
         };
-        let Some((clamped_start_usize, clamped_end_usize, range_guard)) =
-            self.active_host_imports.try_reserve_clamped(
-                guest_va_usize,
-                clamp_min_usize,
-                win_start_usize,
-                win_end_usize,
-                align_usize,
-            )
+        let guest_va = guest_va_usize as u64;
+        let required_start = align_down_u64(guest_va, align);
+        let Some(required_end) = guest_va
+            .checked_add(clamp_min_len.max(1))
+            .and_then(|e| align_up_u64(e, align))
         else {
-            return Err("import_overlap");
-        };
-        let Some(clamped_size_usize) = clamped_end_usize.checked_sub(clamped_start_usize) else {
-            drop(range_guard);
             return Err("unaligned");
         };
-        let clamped_start = clamped_start_usize as u64;
-        let clamped_size = clamped_size_usize as u64;
-        let Some(pin) = pinner.pin_readable(clamped_start_usize, clamped_size_usize) else {
-            drop(range_guard);
-            return Err("pin_failed");
+        let min_req_len = required_end.saturating_sub(required_start).max(align);
+        let desc_usage = BufferUsage {
+            copy_source: true,
+            copy_dest: true,
+            vertex: true,
+            index: true,
+            constant: true,
+            shader_read: true,
+            unordered_access: true,
+            indirect: true,
         };
-        let desc = BufferDesc::new(
-            clamped_size,
-            BufferUsage {
-                copy_source: true,
-                copy_dest: true,
-                vertex: true,
-                index: true,
-                constant: true,
-                shader_read: true,
-                unordered_access: true,
-                indirect: true,
-            },
-        )
-        .in_memory(MemoryClass::Upload);
-        // SAFETY: `is_committed_readable_guest_range` verified coverage for `[win_start .. win_end)`
-        // which contains `[clamped_start .. clamped_start + clamped_size)`, `range_guard`
-        // atomically reserved the clamped interval via `try_reserve_clamped` against overlapping
-        // live host imports across the device, `pin` guarantees that the clamped range stays
-        // committed and CPU-readable until after `wait_idle()` and `destroy_buffer()` in
-        // `UmaAutoImporter::drop` (both are leaked via `mem::forget` if `wait_idle()` fails), and
-        // both clamped base and size are multiples of `host_memory_import_alignment()`.
-        let buf_id = match unsafe { self.host.import_host_buffer(&desc, clamped_start_usize) } {
-            Ok(id) => id,
-            Err(_) => {
-                drop(pin);
+        let mut cur_start = win_start;
+        let mut cur_end = win_end;
+        loop {
+            let (Ok(cur_start_usize), Ok(cur_end_usize)) =
+                (usize::try_from(cur_start), usize::try_from(cur_end))
+            else {
+                return Err("unaligned");
+            };
+            let Some((clamped_start_usize, clamped_end_usize, range_guard)) =
+                self.active_host_imports.try_reserve_clamped(
+                    guest_va_usize,
+                    clamp_min_usize,
+                    cur_start_usize,
+                    cur_end_usize,
+                    align_usize,
+                )
+            else {
+                return Err("import_overlap");
+            };
+            let Some(clamped_size_usize) = clamped_end_usize.checked_sub(clamped_start_usize)
+            else {
                 drop(range_guard);
-                return Err("import_failed");
+                return Err("unaligned");
+            };
+            let clamped_start = clamped_start_usize as u64;
+            let clamped_end = clamped_end_usize as u64;
+            let clamped_size = clamped_size_usize as u64;
+            let Some(pin) = pinner.pin_readable(clamped_start_usize, clamped_size_usize) else {
+                drop(range_guard);
+                return Err("pin_failed");
+            };
+            let desc = BufferDesc::new(clamped_size, desc_usage).in_memory(MemoryClass::Upload);
+            // SAFETY: `is_committed_readable_guest_range` verified coverage for
+            // `[win_start .. win_end)` which contains `[clamped_start .. clamped_end)`,
+            // `range_guard` atomically reserved the clamped interval via `try_reserve_clamped`
+            // against overlapping live host imports across the device, `pin` guarantees that the
+            // clamped range stays committed and CPU-readable until after `wait_idle()` and
+            // `destroy_buffer()` in `UmaAutoImporter::drop` (both are leaked via `mem::forget` if
+            // `wait_idle()` fails), and both clamped base and size are multiples of
+            // `host_memory_import_alignment()`.
+            match unsafe { self.host.import_host_buffer(&desc, clamped_start_usize) } {
+                Ok(buf_id) => {
+                    imported.push(ImportedUmaSlab {
+                        base: clamped_start,
+                        size: clamped_size,
+                        buf_id,
+                        pin,
+                        range_guard,
+                    });
+                    self.buffer_addrs
+                        .insert(clamped_start, clamped_size, buf_id);
+                    return Ok((clamped_start, clamped_size, buf_id));
+                }
+                Err(_) => {
+                    drop(pin);
+                    drop(range_guard);
+                    if clamped_size <= min_req_len
+                        || clamped_start > required_start
+                        || clamped_end < required_end
+                    {
+                        return Err("import_failed");
+                    }
+                    let next_len = align_down_u64(clamped_size / 2, align).max(min_req_len);
+                    if next_len >= clamped_size {
+                        return Err("import_failed");
+                    }
+                    let max_start = required_start.min(clamped_end.saturating_sub(next_len));
+                    let min_start = clamped_start.max(required_end.saturating_sub(next_len));
+                    let slack_half =
+                        align_down_u64(next_len.saturating_sub(min_req_len) / 2, align);
+                    let centered = required_start.saturating_sub(slack_half);
+                    let next_start =
+                        align_down_u64(centered.clamp(min_start, max_start), align).max(min_start);
+                    let Some(next_end) = next_start.checked_add(next_len) else {
+                        return Err("import_failed");
+                    };
+                    if next_start > required_start
+                        || next_end < required_end
+                        || next_end > clamped_end
+                    {
+                        return Err("import_failed");
+                    }
+                    cur_start = next_start;
+                    cur_end = next_end;
+                }
             }
-        };
-        imported.push(ImportedUmaSlab {
-            base: clamped_start,
-            size: clamped_size,
-            buf_id,
-            pin,
-            range_guard,
-        });
-        self.buffer_addrs
-            .insert(clamped_start, clamped_size, buf_id);
-        Ok((clamped_start, clamped_size, buf_id))
+        }
     }
 
     fn ensure_imported<T: Copy>(
@@ -1964,6 +2044,11 @@ struct Recording {
     /// `HostGpu::submit` succeeds so unsubmitted or reset barriers never corrupt tracked state.
     pending_xbox_texture_transitions:
         Vec<(Arc<XboxTextureGuestBacking>, Option<u32>, ResourceState)>,
+    /// Per-resource subresource-0 texture layout/state transitions recorded on this command list,
+    /// committed only after `HostGpu::submit` succeeds so unsubmitted or reset lists never
+    /// mutate live `ResourceInner` state. Stored as `Weak` so unsubmitted or un-reset command
+    /// lists never keep destroyed resources alive.
+    pending_texture_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)>,
     /// Bottom-of-pipe guest-memory writes recorded via Xbox slots 71 and 72.
     ///
     /// Snapshotted on submit (so resubmission re-triggers them) and cleared on `Reset`,
@@ -1974,6 +2059,7 @@ struct Recording {
     in_pass: bool,
     bound_rtvs: Vec<TextureViewId>,
     bound_rtv0_dims: Option<(u32, u32)>,
+    bound_rtv0_tex_id: Option<TextureId>,
     bound_dsv: Option<TextureViewId>,
     compute_root: PhaseRootState,
     graphics_root: PhaseRootState,
@@ -1984,6 +2070,8 @@ struct Recording {
     descriptor_heaps: Vec<DescriptorHeapId>,
     viewports: Vec<Viewport>,
     scissors: Vec<ScissorRect>,
+    stencil_ref: Option<u32>,
+    blend_factor: Option<[f32; 4]>,
     vertex_buffers: Vec<(u32, Vec<VertexBufferView>)>,
     index_buffer: Option<IndexBufferView>,
     last_error: Option<gantry_host_api::GpuError>,
@@ -2094,6 +2182,22 @@ impl Recording {
         }
     }
 
+    fn replay_dynamic_om_state(&mut self, host: &dyn HostGpu, cmd: CommandListId) {
+        let features = host.features();
+        if let Some(f) = self.blend_factor
+            && features.blend_factor
+        {
+            let r = host.set_blend_factor(cmd, f);
+            self.record_op(r, ReplayOp::SetBlendFactor(f));
+        }
+        if let Some(s) = self.stencil_ref
+            && features.stencil_reference
+        {
+            let r = host.set_stencil_reference(cmd, s);
+            self.record_op(r, ReplayOp::SetStencilReference(s));
+        }
+    }
+
     fn ensure_segment_kind(
         &mut self,
         host: &dyn HostGpu,
@@ -2176,6 +2280,7 @@ impl Recording {
                                 self.record_err(r);
                             }
                         }
+                        self.replay_dynamic_om_state(host, id);
                         let mut vb_err = None;
                         let mut ok_vbs = Vec::new();
                         for (slot, views) in &self.vertex_buffers {
@@ -2278,6 +2383,7 @@ impl Recording {
                     self.record_err(r);
                 }
             }
+            self.replay_dynamic_om_state(host, cmd);
         }
         Some(cmd)
     }
@@ -2305,6 +2411,67 @@ impl Recording {
         first: u32,
         base_vertex: i32,
     ) -> crate::trace::DrawDiagInfo {
+        let (cull, front_ccw, depth_test, stencil_test, blend0, wmask0, int_vfmt) =
+            if let Some(pso) = self.graphics_pso.as_ref() {
+                let cull = match pso.raster.cull {
+                    gantry_host_api::pipeline::CullMode::None => "none",
+                    gantry_host_api::pipeline::CullMode::Front => "front",
+                    gantry_host_api::pipeline::CullMode::Back => "back",
+                };
+                let front_ccw =
+                    pso.raster.front_face == gantry_host_api::pipeline::FrontFace::CounterClockwise;
+                let (blend0, wmask0) = pso
+                    .render_targets
+                    .first()
+                    .map_or((false, 0), |rt| (rt.blend.enabled, rt.write_mask.bits()));
+                let int_vfmt = pso.vertices.iter().any(|v| {
+                    use gantry_host_api::pipeline::VertexFormat as Vf;
+                    matches!(
+                        v.format,
+                        Vf::Uint8x2
+                            | Vf::Sint8x2
+                            | Vf::Uint8x4
+                            | Vf::Sint8x4
+                            | Vf::Uint16
+                            | Vf::Sint16
+                            | Vf::Uint16x2
+                            | Vf::Sint16x2
+                            | Vf::Uint16x4
+                            | Vf::Sint16x4
+                            | Vf::Uint32
+                            | Vf::Uint32x2
+                            | Vf::Uint32x3
+                            | Vf::Uint32x4
+                            | Vf::Sint32
+                            | Vf::Sint32x2
+                            | Vf::Sint32x3
+                            | Vf::Sint32x4
+                    )
+                });
+                (
+                    cull,
+                    front_ccw,
+                    pso.depth.test,
+                    pso.depth.stencil.is_some(),
+                    blend0,
+                    wmask0,
+                    int_vfmt,
+                )
+            } else {
+                ("none", false, false, false, false, 0, false)
+            };
+        let vp0 = self.viewports.first().map(|vp| {
+            (
+                vp.x as i32,
+                vp.y as i32,
+                vp.width.max(0.0) as u32,
+                vp.height.max(0.0) as u32,
+            )
+        });
+        let sc0 = self
+            .scissors
+            .first()
+            .map(|sc| (sc.x, sc.y, sc.width, sc.height));
         crate::trace::DrawDiagInfo {
             kind,
             ordinal,
@@ -2326,6 +2493,17 @@ impl Recording {
                 .unwrap_or(u8::MAX),
             root_tables_count: u8::try_from(self.graphics_root.tables.len()).unwrap_or(u8::MAX),
             first_rtv_dims: self.bound_rtv0_dims,
+            cull,
+            front_ccw,
+            depth_test,
+            stencil_test,
+            stencil_ref: self.stencil_ref.unwrap_or(0),
+            blend0,
+            wmask0,
+            int_vfmt,
+            vp0,
+            sc0,
+            rtv0_tex_id: self.bound_rtv0_tex_id.map(opaque_texture_id),
         }
     }
 }
@@ -2430,6 +2608,17 @@ impl CommandListState {
         let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         for (backing, sub_opt, after) in &guard.pending_xbox_texture_transitions {
             backing.update_tracked_state_range(*sub_opt, *after);
+        }
+    }
+
+    /// Apply recorded per-resource subresource-0 texture layout/state transitions after
+    /// `HostGpu::submit` succeeds.
+    pub(crate) fn apply_texture_state_transitions(&self) {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        for (inner_weak, after) in &guard.pending_texture_state_transitions {
+            if let Some(inner) = inner_weak.upgrade() {
+                inner.set_tracked_texture_state(*after);
+            }
         }
     }
 
@@ -2556,6 +2745,7 @@ impl Drop for CommandListState {
             let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
             guard.pending_b4g4r4a4_readbacks.clear();
             guard.pending_xbox_texture_transitions.clear();
+            guard.pending_texture_state_transitions.clear();
             guard.pending_bop_writes.clear();
             (segs, pending, guard.closed)
         };
@@ -2850,12 +3040,14 @@ fn new_command_list_with_vtbl(
         scratch_buffers: Vec::new(),
         pending_b4g4r4a4_readbacks: Vec::new(),
         pending_xbox_texture_transitions: Vec::new(),
+        pending_texture_state_transitions: Vec::new(),
         pending_bop_writes: Vec::new(),
         closed: false,
         submitted_since_reset: false,
         in_pass: false,
         bound_rtvs: Vec::new(),
         bound_rtv0_dims: None,
+        bound_rtv0_tex_id: None,
         bound_dsv: None,
         compute_root: PhaseRootState::default(),
         graphics_root: PhaseRootState::default(),
@@ -2866,6 +3058,8 @@ fn new_command_list_with_vtbl(
         descriptor_heaps: Vec::new(),
         viewports: Vec::new(),
         scissors: Vec::new(),
+        stencil_ref: None,
+        blend_factor: None,
         vertex_buffers: Vec::new(),
         index_buffer: None,
         last_error: None,
@@ -3015,6 +3209,7 @@ unsafe fn cmd_reset_inner(
         let drained: Vec<BufferId> = rec.scratch_buffers.drain(..).collect();
         rec.pending_b4g4r4a4_readbacks.clear();
         rec.pending_xbox_texture_transitions.clear();
+        rec.pending_texture_state_transitions.clear();
         rec.pending_bop_writes.clear();
         flush_b4g4r4a4_readbacks_for_staging(&obj.state.host, &drained);
         for buf_id in drained {
@@ -3030,6 +3225,7 @@ unsafe fn cmd_reset_inner(
         rec.in_pass = false;
         rec.bound_rtvs.clear();
         rec.bound_rtv0_dims = None;
+        rec.bound_rtv0_tex_id = None;
         rec.bound_dsv = None;
         rec.compute_root.clear();
         rec.graphics_root.clear();
@@ -3040,6 +3236,8 @@ unsafe fn cmd_reset_inner(
         rec.descriptor_heaps.clear();
         rec.viewports.clear();
         rec.scissors.clear();
+        rec.stencil_ref = None;
+        rec.blend_factor = None;
         rec.vertex_buffers.clear();
         rec.index_buffer = None;
         rec.last_error = None;
@@ -3082,6 +3280,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.end_pass_if_active(&*obj.state.host);
         rec.bound_rtvs.clear();
         rec.bound_rtv0_dims = None;
+        rec.bound_rtv0_tex_id = None;
         rec.bound_dsv = None;
         rec.compute_root.clear();
         rec.graphics_root.clear();
@@ -3090,12 +3289,15 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.bound_graphics_variant = None;
         rec.topology = None;
         rec.descriptor_heaps.clear();
+        rec.stencil_ref = None;
+        rec.blend_factor = None;
         rec.vertex_buffers.clear();
         rec.index_buffer = None;
         rec.ext_slot_131 = None;
         rec.ext_slot_132 = None;
         rec.ext_slot_131_accepted = 0;
         rec.ext_slot_132_accepted = 0;
+        rec.pending_texture_state_transitions.clear();
         rec.pending_bop_writes.clear();
         obj.state.zero_inline_header_scratch();
     }
@@ -3448,6 +3650,7 @@ fn emit_barriers_with_tex_transitions(
     cmd: CommandListId,
     barriers: Vec<Barrier>,
     tex_transitions: Vec<(Arc<XboxTextureGuestBacking>, Option<u32>, ResourceState)>,
+    state_transitions: Vec<(Weak<ResourceInner>, ResourceState)>,
 ) {
     if barriers.is_empty() {
         return;
@@ -3457,6 +3660,8 @@ fn emit_barriers_with_tex_transitions(
     rec.record_op(r, ReplayOp::Barriers(barriers));
     if ok {
         rec.pending_xbox_texture_transitions.extend(tex_transitions);
+        rec.pending_texture_state_transitions
+            .extend(state_transitions);
     }
 }
 
@@ -5338,6 +5543,7 @@ unsafe extern "win64" fn cmd_om_set_blend_factor(this: *mut c_void, factor: *con
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    rec.blend_factor = Some(f);
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics && obj.state.host.features().blend_factor {
             if obj.state.host.set_blend_factor(seg.id, f).is_ok() {
@@ -5359,6 +5565,7 @@ unsafe extern "win64" fn cmd_om_set_stencil_ref(this: *mut c_void, stencil_ref: 
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    rec.stencil_ref = Some(stencil_ref);
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics && obj.state.host.features().stencil_reference {
             if obj
@@ -5443,6 +5650,7 @@ unsafe extern "win64" fn cmd_resource_barrier(
         Option<u32>,
         ResourceState,
     )> = Vec::new();
+    let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
     let has_dual = slice.iter().any(|b| match b.ty {
         D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
             // SAFETY: `b.ty == TRANSITION`.
@@ -5526,6 +5734,11 @@ unsafe extern "win64" fn cmd_resource_barrier(
                                     after,
                                 ));
                             }
+                            if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+                                || t.subresource == 0
+                            {
+                                pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
+                            }
                             translated.push(Barrier::texture(tex_id, range, before, after));
                         }
                     }
@@ -5596,6 +5809,7 @@ unsafe extern "win64" fn cmd_resource_barrier(
                 cmd,
                 translated,
                 pending_tex_transitions,
+                pending_state_transitions,
             );
         }
         return;
@@ -5626,12 +5840,14 @@ unsafe extern "win64" fn cmd_resource_barrier(
                 if let Some(dual) = res.state.inner.dual_depth_uav.as_ref() {
                     let pending = std::mem::take(&mut translated);
                     let pending_tx = std::mem::take(&mut pending_tex_transitions);
+                    let pending_st = std::mem::take(&mut pending_state_transitions);
                     emit_barriers_with_tex_transitions(
                         &*obj.state.host,
                         &mut rec,
                         cmd,
                         pending,
                         pending_tx,
+                        pending_st,
                     );
                     apply_dual_transition(
                         &*obj.state.host,
@@ -5645,6 +5861,14 @@ unsafe extern "win64" fn cmd_resource_barrier(
                         t.state_before,
                         t.state_after,
                     );
+                    if before != after
+                        && after != ResourceState::Undefined
+                        && (t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+                            || t.subresource == 0)
+                    {
+                        rec.pending_texture_state_transitions
+                            .push((Arc::downgrade(&res.state.inner), after));
+                    }
                     continue;
                 }
                 if should_trace_depth_uav_transition(
@@ -5699,6 +5923,11 @@ unsafe extern "win64" fn cmd_resource_barrier(
                                 after,
                             ));
                         }
+                        if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+                            || t.subresource == 0
+                        {
+                            pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
+                        }
                         translated.push(Barrier::texture(tex_id, range, before, after));
                     }
                 }
@@ -5710,12 +5939,14 @@ unsafe extern "win64" fn cmd_resource_barrier(
                     if let Some(dual) = res.state.inner.dual_depth_uav.as_ref() {
                         let pending = std::mem::take(&mut translated);
                         let pending_tx = std::mem::take(&mut pending_tex_transitions);
+                        let pending_st = std::mem::take(&mut pending_state_transitions);
                         emit_barriers_with_tex_transitions(
                             &*obj.state.host,
                             &mut rec,
                             cmd,
                             pending,
                             pending_tx,
+                            pending_st,
                         );
                         let companions = dual.storage_companions();
                         let mut any_companion = false;
@@ -5820,6 +6051,7 @@ unsafe extern "win64" fn cmd_resource_barrier(
         cmd,
         translated,
         pending_tex_transitions,
+        pending_state_transitions,
     );
 }
 }
@@ -6419,7 +6651,7 @@ fn record_root_descriptor(
         let (host_addr, rem) = match fallback {
             Ok(res) => res,
             Err(reason) => {
-                trace_va_translate_miss("SetRootDescriptor", reason);
+                trace_va_translate_miss_with_span("SetRootDescriptor", reason, ROOT_DESC_MIN_SPAN);
                 return;
             }
         };
@@ -6566,14 +6798,14 @@ fn resolve_cmdlist_buffer(
         match res {
             Ok((buf, off, rem)) if rem >= required => return Some((buf, off)),
             Ok(_) => {
-                trace_va_translate_miss(op, "span_exceeds_buffer");
+                trace_va_translate_miss_with_span(op, "span_exceeds_buffer", min_span);
             }
             Err(reason) => {
-                trace_va_translate_miss(op, reason);
+                trace_va_translate_miss_with_span(op, reason, min_span);
             }
         }
     } else if state.buffer_addrs.resolve(buffer_location).is_some() {
-        trace_va_translate_miss(op, "span_exceeds_buffer");
+        trace_va_translate_miss_with_span(op, "span_exceeds_buffer", min_span);
     }
     None
 }
@@ -6600,7 +6832,11 @@ unsafe extern "win64" fn cmd_ia_set_index_buffer(
     // SAFETY: Checked non-null.
     let v = unsafe { *view };
     let Some(format) = dxgi_to_index_format(v.format) else {
-        trace_va_translate_miss("IASetIndexBuffer", "unsupported_index_format");
+        trace_va_translate_miss_with_span(
+            "IASetIndexBuffer",
+            "unsupported_index_format",
+            u64::from(v.size_in_bytes),
+        );
         crate::trace::trace_cmdlist_ia_set_index_buffer(true, v.format, false);
         return;
     };
@@ -6753,6 +6989,7 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
     }
     let mut rtvs = Vec::with_capacity(num_rtvs as usize);
     let mut rtv0_dims: Option<(u32, u32)> = None;
+    let mut rtv0_tex_id: Option<TextureId> = None;
     if num_rtvs > 0 {
         if rtv_descriptors.is_null() {
             crate::trace::trace_cmdlist_rt_rejected(
@@ -6821,12 +7058,14 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
                 match slots.get(slot_index as usize) {
                     Some(CpuDescriptorSlot::Rtv {
                         view,
+                        texture,
                         width,
                         height,
                         ..
                     }) => {
                         if rtv0_dims.is_none() {
                             rtv0_dims = Some((*width, *height));
+                            rtv0_tex_id = Some(*texture);
                         }
                         rtvs.push(*view);
                     }
@@ -6892,12 +7131,14 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
                 match slots.get(resolved.slot as usize) {
                     Some(CpuDescriptorSlot::Rtv {
                         view,
+                        texture,
                         width,
                         height,
                         ..
                     }) => {
                         if rtv0_dims.is_none() {
                             rtv0_dims = Some((*width, *height));
+                            rtv0_tex_id = Some(*texture);
                         }
                         rtvs.push(*view);
                     }
@@ -7034,6 +7275,7 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
     }
     rec.bound_rtvs = rtvs;
     rec.bound_rtv0_dims = rtv0_dims;
+    rec.bound_rtv0_tex_id = rtv0_tex_id;
     rec.bound_dsv = dsv_info.map(|(view, ..)| view);
     crate::trace::trace_cmdlist_rt_event(
         "OMSetRenderTargets",
@@ -10094,6 +10336,7 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         Option<u32>,
         ResourceState,
     )> = Vec::new();
+    let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
 
     if !has_dual {
         for g in groups {
@@ -10190,6 +10433,11 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                                 }
                             }
                         }
+                        if before != after
+                            && (decoded.is_whole || (decoded.base_mip == 0 && decoded.base_layer == 0))
+                        {
+                            pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
+                        }
                         let range = SubresourceRange {
                             aspect: format.aspect(),
                             base_mip: decoded.base_mip,
@@ -10244,6 +10492,7 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                     cmd,
                     translated,
                     pending_tex_transitions,
+                    pending_state_transitions,
                 );
             }
         }
@@ -10319,12 +10568,14 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                     if let Some(dual) = res.state.inner.dual_depth_uav.as_ref() {
                         let pending = std::mem::take(&mut translated);
                         let pending_tx = std::mem::take(&mut pending_tex_transitions);
+                        let pending_st = std::mem::take(&mut pending_state_transitions);
                         emit_barriers_with_tex_transitions(
                             &*obj.state.host,
                             &mut rec,
                             cmd,
                             pending,
                             pending_tx,
+                            pending_st,
                         );
                         if is_uav_barrier {
                             let mut any_companion = false;
@@ -10398,6 +10649,11 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                                 tb.layout_before,
                                 tb.layout_after,
                             );
+                            if decoded.is_whole || (decoded.base_mip == 0 && decoded.base_layer == 0)
+                            {
+                                rec.pending_texture_state_transitions
+                                    .push((Arc::downgrade(&res.state.inner), after));
+                            }
                         }
                         continue;
                     }
@@ -10441,6 +10697,11 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                                 }
                             }
                         }
+                    }
+                    if before != after
+                        && (decoded.is_whole || (decoded.base_mip == 0 && decoded.base_layer == 0))
+                    {
+                        pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
                     }
                     let range = SubresourceRange {
                         aspect: format.aspect(),
@@ -10488,6 +10749,7 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         cmd,
         translated,
         pending_tex_transitions,
+        pending_state_transitions,
     );
     trace_xbox_ext_slot_status(
         146,
@@ -11411,12 +11673,14 @@ mod tests {
             scratch_buffers: Vec::new(),
             pending_b4g4r4a4_readbacks: Vec::new(),
             pending_xbox_texture_transitions: Vec::new(),
+            pending_texture_state_transitions: Vec::new(),
             pending_bop_writes: Vec::new(),
             closed: false,
             submitted_since_reset: false,
             in_pass: false,
             bound_rtvs: Vec::new(),
             bound_rtv0_dims: None,
+            bound_rtv0_tex_id: None,
             bound_dsv: None,
             compute_root: PhaseRootState::default(),
             graphics_root: PhaseRootState::default(),
@@ -11427,6 +11691,8 @@ mod tests {
             descriptor_heaps: Vec::new(),
             viewports: Vec::new(),
             scissors: Vec::new(),
+            stencil_ref: None,
+            blend_factor: None,
             vertex_buffers: Vec::new(),
             index_buffer: None,
             last_error: None,
@@ -11456,6 +11722,17 @@ mod tests {
         assert_eq!(empty.root_descriptors_count, 0);
         assert_eq!(empty.root_tables_count, 0);
         assert_eq!(empty.first_rtv_dims, None);
+        assert_eq!(empty.cull, "none");
+        assert!(!empty.front_ccw);
+        assert!(!empty.depth_test);
+        assert!(!empty.stencil_test);
+        assert_eq!(empty.stencil_ref, 0);
+        assert!(!empty.blend0);
+        assert_eq!(empty.wmask0, 0);
+        assert!(!empty.int_vfmt);
+        assert_eq!(empty.vp0, None);
+        assert_eq!(empty.sc0, None);
+        assert_eq!(empty.rtv0_tex_id, None);
 
         // Populate bound state: root sig with zero params still reports has_root_sig = true.
         rec.graphics_root.bound = true;
@@ -11472,6 +11749,37 @@ mod tests {
         rec.bound_rtvs.push(TextureViewId::new(1, 0));
         rec.bound_rtvs.push(TextureViewId::new(2, 0));
         rec.bound_rtv0_dims = Some((3840, 2160));
+        rec.bound_rtv0_tex_id = Some(TextureId::new(11, 1));
+        rec.stencil_ref = Some(0x5a);
+        rec.graphics_pso = Some(Arc::new(GraphicsPipelineTemplate {
+            root_signature: gantry_host_api::RootSignatureId::new(1, 0),
+            vs_words: Arc::new(Vec::new()),
+            ps_words: Arc::new(Vec::new()),
+            vertices: vec![gantry_host_api::pipeline::VertexElement {
+                location: 0,
+                buffer_slot: 0,
+                offset: 0,
+                format: gantry_host_api::pipeline::VertexFormat::Uint32x2,
+            }],
+            render_targets: vec![gantry_host_api::pipeline::RenderTargetState {
+                format: Format::R8G8B8A8Unorm,
+                blend: gantry_host_api::pipeline::BlendState::alpha(),
+                write_mask: gantry_host_api::pipeline::ColorWriteMask::from_bits(0x7).unwrap(),
+            }],
+            depth_format: Some(Format::D24UnormS8Uint),
+            depth: gantry_host_api::pipeline::DepthState::default()
+                .with_stencil(gantry_host_api::pipeline::StencilState::default()),
+            raster: gantry_host_api::pipeline::RasterState {
+                cull: gantry_host_api::pipeline::CullMode::Back,
+                front_face: gantry_host_api::pipeline::FrontFace::CounterClockwise,
+                ..Default::default()
+            },
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: None,
+            fragment_subgroup_size: None,
+            variants: Mutex::new(HashMap::new()),
+        }));
         rec.bound_dsv = Some(TextureViewId::new(3, 0));
         rec.viewports.push(Viewport {
             x: 0.0,
@@ -11516,7 +11824,7 @@ mod tests {
         assert_eq!(indexed.instance_count, 4);
         assert_eq!(indexed.first, 12);
         assert_eq!(indexed.base_vertex, -3);
-        assert!(!indexed.has_pipeline);
+        assert_eq!(indexed.has_pipeline, true);
         assert!(indexed.has_root_sig);
         assert_eq!(indexed.rtv_count, 2);
         assert!(indexed.has_dsv);
@@ -11528,11 +11836,22 @@ mod tests {
         assert_eq!(indexed.root_descriptors_count, 2);
         assert_eq!(indexed.root_tables_count, 1);
         assert_eq!(indexed.first_rtv_dims, Some((3840, 2160)));
+        assert_eq!(indexed.cull, "back");
+        assert!(indexed.front_ccw);
+        assert!(indexed.depth_test);
+        assert!(indexed.stencil_test);
+        assert_eq!(indexed.stencil_ref, 0x5a);
+        assert!(indexed.blend0);
+        assert_eq!(indexed.wmask0, 0x7);
+        assert!(indexed.int_vfmt);
+        assert_eq!(indexed.vp0, Some((0, 0, 3840, 2160)));
+        assert_eq!(indexed.sc0, Some((0, 0, 3840, 2160)));
+        assert_eq!(indexed.rtv0_tex_id, Some((1u64 << 32) | 11u64));
 
         let formatted = crate::trace::format_cmdlist_draw_diag(&indexed);
         assert_eq!(
             formatted,
-            "[nyxia-d3d12] cmdlist_draw ordinal=7 kind=indexed count=36 instances=4 first=12 base_vertex=-3 pso=false root_sig=true rtvs=2 dsv=true vbs=0x23 ib=true vp=1 sc=2 roots={const=1,desc=2,tbl=1} rtv0=3840x2160"
+            "[nyxia-d3d12] cmdlist_draw ordinal=7 kind=indexed count=36 instances=4 first=12 base_vertex=-3 pso=true root_sig=true rtvs=2 dsv=true vbs=0x23 ib=true vp=1 sc=2 roots={const=1,desc=2,tbl=1} cull=back front_ccw=true depth_test=true stencil_test=true stencil_ref=90 blend0=true wmask0=0x7 int_vfmt=true rtv0=3840x2160 vp0=0,0,3840x2160 sc0=0,0,3840x2160 rtv0_tex=4294967307"
         );
     }
 
@@ -11557,12 +11876,15 @@ mod tests {
         fail_wait_idle: AtomicBool,
         lifecycle_events: Mutex<Vec<&'static str>>,
         root_descriptor_calls: Mutex<Vec<RootDescriptor>>,
+        features: gantry_host_api::device::Features,
     }
 
     impl ReplayTestHost {
         fn new() -> Self {
+            let inner = gantry_host_api::mock::MockHost::new();
+            let features = inner.features().clone();
             Self {
-                inner: gantry_host_api::mock::MockHost::new(),
+                inner,
                 ops: Mutex::new(HashMap::new()),
                 live_lists: Mutex::new(HashSet::new()),
                 fail_draw_after_create: AtomicUsize::new(0),
@@ -11582,7 +11904,14 @@ mod tests {
                 fail_wait_idle: AtomicBool::new(false),
                 lifecycle_events: Mutex::new(Vec::new()),
                 root_descriptor_calls: Mutex::new(Vec::new()),
+                features,
             }
+        }
+
+        fn with_dynamic_om_features(mut self) -> Self {
+            self.features.blend_factor = true;
+            self.features.stencil_reference = true;
+            self
         }
 
         fn record(&self, list: CommandListId, op: &'static str) {
@@ -11619,7 +11948,7 @@ mod tests {
             self.inner.device_info()
         }
         fn features(&self) -> &gantry_host_api::device::Features {
-            self.inner.features()
+            &self.features
         }
         fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
             self.inner.create_buffer(desc)
@@ -11893,6 +12222,20 @@ mod tests {
         fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
             self.inner.set_scissors(list, scissors)?;
             self.record(list, "set_scissors");
+            Ok(())
+        }
+        fn set_blend_factor(&self, list: CommandListId, _factor: [f32; 4]) -> GpuResult<()> {
+            if !self.features.blend_factor {
+                return Err(GpuError::Unsupported("blend factor"));
+            }
+            self.record(list, "set_blend_factor");
+            Ok(())
+        }
+        fn set_stencil_reference(&self, list: CommandListId, _reference: u32) -> GpuResult<()> {
+            if !self.features.stencil_reference {
+                return Err(GpuError::Unsupported("stencil reference"));
+            }
+            self.record(list, "set_stencil_reference");
             Ok(())
         }
         fn bind_graphics_pipeline(
@@ -14692,5 +15035,723 @@ mod tests {
         drop(src);
         drop(dst);
         host.destroy_buffer(slab_id);
+    }
+
+    #[test]
+    fn om_stencil_ref_and_blend_factor_persist_across_segments_reset_and_clear_state() {
+        let host = Arc::new(ReplayTestHost::new().with_dynamic_om_features());
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let cl = new_command_list(
+            Arc::clone(&host_dyn),
+            Arc::new(DescriptorRegistry::default()),
+            Arc::new(BufferAddressRegistry::default()),
+            D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            std::ptr::null_mut(),
+        )
+        .expect("compute cmdlist");
+        let cl_ptr = cl.as_void_ptr();
+        let factor = [0.25f32, 0.5, 0.75, 1.0];
+
+        // Setting OM dynamic state while on a Compute segment must persist in Recording
+        // even though no Graphics segment is active yet.
+        unsafe {
+            cmd_om_set_blend_factor(cl_ptr, &factor);
+            cmd_om_set_stencil_ref(cl_ptr, 0x33);
+        }
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            assert_eq!(rec.blend_factor, Some(factor));
+            assert_eq!(rec.stencil_ref, Some(0x33));
+            // Switching Compute -> Graphics replays both stored values onto the new segment.
+            let gfx_cmd = rec
+                .ensure_segment_kind(&*host_dyn, CommandListKind::Graphics)
+                .expect("graphics segment");
+            let ops = host
+                .ops
+                .lock()
+                .unwrap()
+                .get(&gfx_cmd)
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                ops.contains(&"set_blend_factor"),
+                "expected set_blend_factor replay on graphics segment, got {ops:?}"
+            );
+            assert!(
+                ops.contains(&"set_stencil_reference"),
+                "expected set_stencil_reference replay on graphics segment, got {ops:?}"
+            );
+            // Opening a render pass on the same Graphics segment also replays dynamic OM state.
+            let tex = host_dyn
+                .create_texture(
+                    &gantry_host_api::resource::TextureDesc::texture_2d(
+                        4,
+                        4,
+                        Format::R8G8B8A8Unorm,
+                        gantry_host_api::resource::TextureUsage {
+                            render_target: true,
+                            ..Default::default()
+                        },
+                    )
+                    .starting_in(ResourceState::RenderTarget),
+                )
+                .expect("rt");
+            let rtv = host_dyn
+                .create_texture_view(&gantry_host_api::resource::TextureViewDesc {
+                    texture: tex,
+                    dimension: gantry_host_api::resource::TextureViewDimension::D2,
+                    format: Format::R8G8B8A8Unorm,
+                    aspect: TextureAspect::Color,
+                    base_mip: 0,
+                    mip_count: 1,
+                    base_layer: 0,
+                    layer_count: 1,
+                })
+                .expect("rtv");
+            rec.bound_rtvs.push(rtv);
+            let before_pass_ops = host.ops.lock().unwrap().get(&gfx_cmd).map_or(0, Vec::len);
+            let pass_cmd = rec.ensure_pass_open(&*host_dyn).expect("render pass open");
+            assert_eq!(pass_cmd, gfx_cmd);
+            let pass_ops = host
+                .ops
+                .lock()
+                .unwrap()
+                .get(&gfx_cmd)
+                .map(|v| v[before_pass_ops..].to_vec())
+                .unwrap_or_default();
+            assert!(
+                pass_ops.contains(&"set_blend_factor"),
+                "expected set_blend_factor replay in ensure_pass_open, got {pass_ops:?}"
+            );
+            assert!(
+                pass_ops.contains(&"set_stencil_reference"),
+                "expected set_stencil_reference replay in ensure_pass_open, got {pass_ops:?}"
+            );
+        }
+
+        // ClearState clears both persisted dynamic OM values so a subsequent Graphics segment
+        // does not replay stale values.
+        unsafe {
+            cmd_clear_state(cl_ptr, std::ptr::null_mut());
+        }
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            assert_eq!(rec.blend_factor, None);
+            assert_eq!(rec.stencil_ref, None);
+            let _ = rec.ensure_segment_kind(&*host_dyn, CommandListKind::Compute);
+            let gfx_cmd2 = rec
+                .ensure_segment_kind(&*host_dyn, CommandListKind::Graphics)
+                .expect("graphics segment 2");
+            let ops2 = host
+                .ops
+                .lock()
+                .unwrap()
+                .get(&gfx_cmd2)
+                .cloned()
+                .unwrap_or_default();
+            assert!(!ops2.contains(&"set_blend_factor"));
+            assert!(!ops2.contains(&"set_stencil_reference"));
+        }
+
+        // Re-set then Reset clears both persisted dynamic OM values as well.
+        unsafe {
+            cmd_om_set_blend_factor(cl_ptr, &factor);
+            cmd_om_set_stencil_ref(cl_ptr, 0x77);
+            assert_eq!(
+                cmd_reset_inner(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()),
+                S_OK
+            );
+        }
+        {
+            let rec = cl.state.recording.lock().unwrap();
+            assert_eq!(rec.blend_factor, None);
+            assert_eq!(rec.stencil_ref, None);
+        }
+    }
+
+    #[test]
+    fn uma_auto_import_halves_failed_slab_and_clamps_to_host_max_buffer_bytes() {
+        use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+        use gantry_host_api::device::Features;
+
+        const KIB: u64 = 1024;
+        const MIB: u64 = 1024 * 1024;
+        const REGION_SIZE: usize = 1024 * 1024;
+        const MAX_IMPORT_BYTES: u64 = 256 * KIB;
+        const PAGE_READWRITE: u32 = 0x04;
+
+        struct NoopPin;
+        impl GuestMemoryPin for NoopPin {}
+        struct CountPinner {
+            pins: AtomicUsize,
+            last_size: AtomicUsize,
+        }
+        impl GuestMemoryPinner for CountPinner {
+            fn pin_readable(&self, _addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                self.pins.fetch_add(1, Ordering::Relaxed);
+                self.last_size.store(size, Ordering::Relaxed);
+                Some(Box::new(NoopPin))
+            }
+        }
+
+        struct CappedImportHost {
+            inner: gantry_host_api::mock::MockHost,
+            import_limit: u64,
+            attempted_sizes: Mutex<Vec<u64>>,
+        }
+        impl HostGpu for CappedImportHost {
+            fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &Features {
+                self.inner.features()
+            }
+            fn host_memory_import_alignment(&self) -> Option<u64> {
+                Some(64 * KIB)
+            }
+            unsafe fn import_host_buffer(
+                &self,
+                desc: &BufferDesc,
+                _host_ptr: usize,
+            ) -> GpuResult<BufferId> {
+                self.attempted_sizes.lock().unwrap().push(desc.size);
+                if desc.size > self.import_limit {
+                    return Err(GpuError::OutOfMemory);
+                }
+                self.inner.create_buffer(desc)
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, id: BufferId) {
+                self.inner.destroy_buffer(id);
+            }
+            fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(id)
+            }
+            fn buffer_address(
+                &self,
+                id: BufferId,
+            ) -> GpuResult<gantry_host_api::resource::GpuAddress> {
+                self.inner.buffer_address(id)
+            }
+            fn map_buffer(
+                &self,
+                id: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+                self.inner.map_buffer(id, offset, size)
+            }
+            fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(
+                &self,
+                desc: &gantry_host_api::resource::TextureDesc,
+            ) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, id: TextureId) {
+                self.inner.destroy_texture(id);
+            }
+            fn texture_desc(
+                &self,
+                id: TextureId,
+            ) -> GpuResult<gantry_host_api::resource::TextureDesc> {
+                self.inner.texture_desc(id)
+            }
+            fn create_texture_view(
+                &self,
+                desc: &gantry_host_api::resource::TextureViewDesc,
+            ) -> GpuResult<TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, id: TextureViewId) {
+                self.inner.destroy_texture_view(id);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, id: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(id);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                first: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, first, descriptors)
+            }
+            fn copy_descriptors(
+                &self,
+                copies: &[gantry_host_api::descriptor::DescriptorCopy],
+            ) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+            ) -> GpuResult<gantry_host_api::RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, id: gantry_host_api::RootSignatureId) {
+                self.inner.destroy_root_signature(id);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(id);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(id);
+            }
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, id: CommandListId) {
+                self.inner.destroy_command_list(id);
+            }
+            fn begin_command_list(&self, id: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(id)
+            }
+            fn end_command_list(&self, id: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(id)
+            }
+            fn reset_command_list(&self, id: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(id)
+            }
+            fn barriers(&self, id: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.inner.barriers(id, barriers)
+            }
+            fn copy_buffer(&self, id: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(id, copy)
+            }
+            fn copy_texture(&self, id: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(id, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                id: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer_to_texture(id, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                id: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(id, copy)
+            }
+            fn clear_render_target(
+                &self,
+                id: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(id, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                id: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(id, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                id: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(id, desc)
+            }
+            fn end_render_pass(&self, id: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(id)
+            }
+            fn set_viewports(&self, id: CommandListId, vps: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(id, vps)
+            }
+            fn set_scissors(&self, id: CommandListId, scs: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(id, scs)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                id: CommandListId,
+                pipe: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(id, pipe)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                id: CommandListId,
+                pipe: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(id, pipe)
+            }
+            fn set_root_constants(
+                &self,
+                id: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(id, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                id: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(id, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                id: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(id, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                id: CommandListId,
+                slot: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(id, slot, views)
+            }
+            fn set_index_buffer(&self, id: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+                self.inner.set_index_buffer(id, view)
+            }
+            fn draw(&self, id: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(id, args)
+            }
+            fn draw_indexed(&self, id: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(id, args)
+            }
+            fn dispatch(&self, id: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(id, args)
+            }
+            fn create_fence(&self, value: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(value)
+            }
+            fn destroy_fence(&self, id: FenceId) {
+                self.inner.destroy_fence(id);
+            }
+            fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(id)
+            }
+            fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(desc)
+            }
+            fn wait_fence(
+                &self,
+                id: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(id, value, timeout_ns)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(
+                &self,
+                desc: &gantry_host_api::swapchain::SwapchainDesc,
+            ) -> GpuResult<gantry_host_api::SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+            fn swapchain_info(
+                &self,
+                swapchain: gantry_host_api::SwapchainId,
+            ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+            fn acquire_next_image(
+                &self,
+                swapchain: gantry_host_api::SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+            fn present(
+                &self,
+                swapchain: gantry_host_api::SwapchainId,
+                image: gantry_host_api::swapchain::AcquiredImage,
+            ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+            fn resize_swapchain(
+                &self,
+                swapchain: gantry_host_api::SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+        }
+
+        assert_eq!(
+            effective_uma_max_window(MAX_UMA_AUTO_IMPORT_WINDOW, 2 * 1024 * MIB, 64 * KIB),
+            MAX_UMA_AUTO_IMPORT_WINDOW
+        );
+        assert_eq!(
+            effective_uma_max_window(MAX_UMA_AUTO_IMPORT_WINDOW, 128 * MIB + 123, 64 * KIB),
+            128 * MIB
+        );
+        assert_eq!(
+            effective_uma_max_window(MAX_UMA_AUTO_IMPORT_WINDOW, 0, 64 * KIB),
+            MAX_UMA_AUTO_IMPORT_WINDOW
+        );
+        assert_eq!(
+            effective_uma_max_window(MAX_UMA_AUTO_IMPORT_WINDOW, 32 * KIB, 64 * KIB),
+            0
+        );
+
+        let backing = vec![0u8; REGION_SIZE + 64 * 1024];
+        let base_va = (backing.as_ptr() as usize + 65535) & !65535;
+        let base_va_u64 = base_va as u64;
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+            let va = addr as u64;
+            (base_va_u64..base_va_u64 + REGION_SIZE as u64)
+                .contains(&va)
+                .then_some(GuestVirtualAllocation {
+                    allocation_base: base_va,
+                    allocation_size: REGION_SIZE,
+                    region_base: base_va,
+                    region_size: REGION_SIZE,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                })
+        });
+
+        let host = Arc::new(CappedImportHost {
+            inner: gantry_host_api::mock::MockHost::new(),
+            import_limit: MAX_IMPORT_BYTES,
+            attempted_sizes: Mutex::new(Vec::new()),
+        });
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let pinner = Arc::new(CountPinner {
+            pins: AtomicUsize::new(0),
+            last_size: AtomicUsize::new(0),
+        });
+        let uma = Arc::new(UmaAutoImporter::new(
+            Arc::clone(&host_dyn),
+            Arc::clone(&buffer_addrs),
+            Some(query),
+            Some(pinner.clone()),
+            true,
+        ));
+        assert_eq!(uma.max_window, MAX_UMA_AUTO_IMPORT_WINDOW);
+
+        let target_va = base_va_u64 + 512 * KIB + 128;
+        let (buf_id, off, rem) = uma
+            .resolve_or_auto_import_buffer(target_va, 1024)
+            .expect("halving fallback should succeed at 256 KiB");
+        assert_eq!(
+            *host.attempted_sizes.lock().unwrap(),
+            vec![1024 * KIB, 512 * KIB, 256 * KIB]
+        );
+        assert_eq!(pinner.pins.load(Ordering::Relaxed), 3);
+        assert_eq!(pinner.last_size.load(Ordering::Relaxed), 256 * KIB as usize);
+        assert!(rem >= 1024);
+        assert_eq!(host_dyn.buffer_desc(buf_id).unwrap().size, 256 * KIB);
+        assert_eq!(off % 128, 0);
+    }
+
+    #[test]
+    fn texture_state_transitions_commit_only_after_submit_and_clear_on_reset() {
+        use crate::resource::{UploadTracker, new_resource};
+        use crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT;
+
+        let host: Arc<dyn HostGpu> = Arc::new(gantry_host_api::mock::MockHost::new());
+        let tex_desc = gantry_host_api::resource::TextureDesc::texture_2d(
+            16,
+            16,
+            Format::R8G8B8A8Unorm,
+            gantry_host_api::resource::TextureUsage {
+                render_target: true,
+                copy_source: true,
+                sampled: true,
+                ..Default::default()
+            },
+        )
+        .with_mips(2)
+        .starting_in(ResourceState::RenderTarget);
+        let tex_id = host.create_texture(&tex_desc).expect("texture");
+        let tracker = UploadTracker::default();
+        let res = new_resource(
+            Arc::clone(&host),
+            ResourceHandle::Texture {
+                id: tex_id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            D3D12_RESOURCE_DESC {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                width: 16,
+                height: 16,
+                depth_or_array_size: 1,
+                mip_levels: 2,
+                format: 28,
+                flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            },
+            crate::types::D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_DEFAULT),
+            crate::types::D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Device,
+            0,
+            &tracker,
+        );
+        res.state
+            .inner
+            .set_tracked_texture_state(ResourceState::RenderTarget);
+
+        let cl = new_xbox_command_list_with_uma(
+            Arc::clone(&host),
+            Arc::new(DescriptorRegistry::default()),
+            Arc::new(BufferAddressRegistry::default()),
+            Arc::new(RwLock::new(HashMap::new())),
+            None,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("xbox cmdlist");
+        let cl_ptr = cl.as_void_ptr();
+
+        // 1. Subresource-1-only barrier must NOT update subresource-0 tracked state.
+        let sub1_barrier = D3D12_RESOURCE_BARRIER {
+            ty: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            flags: 0,
+            u: crate::types::D3D12_RESOURCE_BARRIER_UNION {
+                transition: crate::types::D3D12_RESOURCE_TRANSITION_BARRIER {
+                    resource: res.as_void_ptr(),
+                    subresource: 1,
+                    state_before: 0x4,  // RENDER_TARGET
+                    state_after: 0x800, // COPY_SOURCE
+                },
+            },
+        };
+        unsafe {
+            cmd_resource_barrier(cl_ptr, 1, &sub1_barrier);
+        }
+        cl.state.apply_texture_state_transitions();
+        assert_eq!(
+            res.state.inner.current_texture_state(),
+            ResourceState::RenderTarget
+        );
+
+        // 2. Whole-resource legacy ResourceBarrier records pending transition without mutating
+        //    live state until commit; Reset drops it cleanly.
+        let whole_barrier = D3D12_RESOURCE_BARRIER {
+            ty: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            flags: 0,
+            u: crate::types::D3D12_RESOURCE_BARRIER_UNION {
+                transition: crate::types::D3D12_RESOURCE_TRANSITION_BARRIER {
+                    resource: res.as_void_ptr(),
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before: 0x4,  // RENDER_TARGET
+                    state_after: 0x800, // COPY_SOURCE
+                },
+            },
+        };
+        unsafe {
+            cmd_resource_barrier(cl_ptr, 1, &whole_barrier);
+        }
+        assert_eq!(
+            res.state.inner.current_texture_state(),
+            ResourceState::RenderTarget
+        );
+        unsafe {
+            assert_eq!(
+                cmd_reset_inner(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()),
+                S_OK
+            );
+        }
+        cl.state.apply_texture_state_transitions();
+        assert_eq!(
+            res.state.inner.current_texture_state(),
+            ResourceState::RenderTarget
+        );
+
+        // 3. Re-record and commit via apply_texture_state_transitions (simulating submit Ok).
+        unsafe {
+            cmd_resource_barrier(cl_ptr, 1, &whole_barrier);
+        }
+        assert_eq!(
+            res.state.inner.current_texture_state(),
+            ResourceState::RenderTarget
+        );
+        cl.state.apply_texture_state_transitions();
+        assert_eq!(
+            res.state.inner.current_texture_state(),
+            ResourceState::CopySource
+        );
+
+        // 4. Enhanced Barrier (slot 146) transitions CopySource -> PixelShaderResource on commit.
+        let tb = crate::enhanced_barriers::D3D12_TEXTURE_BARRIER {
+            sync_before: 0,
+            sync_after: 0,
+            access_before: 0,
+            access_after: 0,
+            layout_before: crate::enhanced_barriers::D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+            layout_after: crate::enhanced_barriers::D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            p_resource: res.as_void_ptr(),
+            subresources: crate::enhanced_barriers::D3D12_BARRIER_SUBRESOURCE_RANGE {
+                index_or_first_mip_level: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                num_mip_levels: 0,
+                first_array_slice: 0,
+                num_array_slices: 0,
+                first_plane: 0,
+                num_planes: 0,
+            },
+            flags: 0,
+        };
+        let group = crate::enhanced_barriers::D3D12_BARRIER_GROUP {
+            ty: D3D12_BARRIER_TYPE_TEXTURE,
+            num_barriers: 1,
+            u: crate::enhanced_barriers::D3D12_BARRIER_GROUP_UNION {
+                p_texture_barriers: &tb,
+            },
+        };
+        unsafe {
+            assert_eq!(
+                xbox_cmdlist_ext_slot_146(cl_ptr, 1, (&group as *const _) as usize, 0),
+                S_OK
+            );
+        }
+        // Uncommitted enhanced barrier must NOT mutate live state.
+        assert_eq!(
+            res.state.inner.current_texture_state(),
+            ResourceState::CopySource
+        );
+        cl.state.apply_texture_state_transitions();
+        assert_eq!(
+            res.state.inner.current_texture_state(),
+            ResourceState::ShaderResource
+        );
     }
 }

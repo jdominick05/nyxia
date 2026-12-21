@@ -1162,6 +1162,15 @@ impl XboxTextureGuestBacking {
         }
     }
 
+    /// Return the currently tracked state for `subresource`, if in range.
+    pub(crate) fn tracked_state(&self, subresource: usize) -> Option<GpuResourceState> {
+        self.tracked_states
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(subresource)
+            .copied()
+    }
+
     /// Update the tracked host resource state after a command-list transition barrier.
     pub(crate) fn update_tracked_state_range(
         &self,
@@ -1584,6 +1593,9 @@ pub struct ResourceInner {
     pub(crate) xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
     /// Optional dual depth+UAV companion state for Xbox-origin slot-133 depth+UAV resources.
     pub dual_depth_uav: Option<Arc<DualDepthUavState>>,
+    /// Tracked subresource-0 layout/state for texture resources (initialized from creation state
+    /// and advanced only after `HostGpu::submit` succeeds on barrier-bearing command lists).
+    tracked_texture_state: Mutex<GpuResourceState>,
     /// Optional OS dirty-page tracker factory for shadow-buffered upload buffers `>= 16 KiB`.
     dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
     /// Shared kill-switch forcing conservative full-range upload flushes.
@@ -1597,6 +1609,24 @@ impl ResourceInner {
     #[inline]
     pub(crate) fn host_buffer_offset(&self) -> u64 {
         self.host_buffer_offset
+    }
+
+    /// Return the currently tracked subresource-0 layout/state for this texture resource.
+    #[inline]
+    pub(crate) fn current_texture_state(&self) -> GpuResourceState {
+        *self
+            .tracked_texture_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Update the tracked subresource-0 layout/state for this texture resource.
+    #[inline]
+    pub(crate) fn set_tracked_texture_state(&self, state: GpuResourceState) {
+        *self
+            .tracked_texture_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = state;
     }
 
     fn is_imported(&self) -> bool {
@@ -1737,6 +1767,11 @@ impl ResourceInner {
             return Ok(UploadFlushOutcome::skipped_clean());
         }
         let uploaded_bytes = backing.upload_subresources(&self.host, &dirty_subresources)?;
+        if self.current_texture_state() == GpuResourceState::Undefined
+            && backing.tracked_state(0) == Some(GpuResourceState::Common)
+        {
+            self.set_tracked_texture_state(GpuResourceState::Common);
+        }
         if uploaded_bytes == 0 {
             return Ok(UploadFlushOutcome::default());
         }
@@ -2089,6 +2124,11 @@ impl ResourceInner {
                     return;
                 }
                 let _ = backing.upload_subresources(&self.host, &targets);
+                if self.current_texture_state() == GpuResourceState::Undefined
+                    && backing.tracked_state(0) == Some(GpuResourceState::Common)
+                {
+                    self.set_tracked_texture_state(GpuResourceState::Common);
+                }
                 return;
             }
         };
@@ -2973,6 +3013,7 @@ fn new_resource_inner(
         guest_va_sync,
         xbox_texture_backing,
         dual_depth_uav,
+        tracked_texture_state: Mutex::new(GpuResourceState::Common),
         dirty_page_tracker: upload_tracker.dirty_page_tracker(),
         force_full_flush: upload_tracker.force_full_flush_flag(),
         on_drop,
@@ -3383,23 +3424,49 @@ unsafe extern "win64" fn resource_write_to_subresource(
         },
         extent,
     };
-    let to_dst = Barrier::texture(
-        tex_id,
-        range,
-        GpuResourceState::Common,
-        GpuResourceState::CopyDest,
-    );
-    let to_common = Barrier::texture(
-        tex_id,
-        range,
-        GpuResourceState::CopyDest,
-        GpuResourceState::Common,
-    );
+    let current_state = if mip == 0 && layer == 0 {
+        inner.current_texture_state()
+    } else {
+        GpuResourceState::Common
+    };
     let rec_res = host
         .begin_command_list(cmd)
-        .and_then(|()| host.barriers(cmd, &[to_dst]))
+        .and_then(|()| {
+            if current_state != GpuResourceState::CopyDest {
+                host.barriers(
+                    cmd,
+                    &[Barrier::texture(
+                        tex_id,
+                        range,
+                        current_state,
+                        GpuResourceState::CopyDest,
+                    )],
+                )
+            } else {
+                Ok(())
+            }
+        })
         .and_then(|()| host.copy_buffer_to_texture(cmd, &copy))
-        .and_then(|()| host.barriers(cmd, &[to_common]))
+        .and_then(|()| {
+            if current_state != GpuResourceState::CopyDest {
+                let restore = if current_state == GpuResourceState::Undefined {
+                    GpuResourceState::Common
+                } else {
+                    current_state
+                };
+                host.barriers(
+                    cmd,
+                    &[Barrier::texture(
+                        tex_id,
+                        range,
+                        GpuResourceState::CopyDest,
+                        restore,
+                    )],
+                )
+            } else {
+                Ok(())
+            }
+        })
         .and_then(|()| host.end_command_list(cmd));
     if rec_res.is_err() {
         host.destroy_command_list(cmd);
@@ -3415,6 +3482,9 @@ unsafe extern "win64" fn resource_write_to_subresource(
         host.destroy_command_list(cmd);
         host.destroy_buffer(staging_id);
         return E_FAIL;
+    }
+    if mip == 0 && layer == 0 && current_state == GpuResourceState::Undefined {
+        inner.set_tracked_texture_state(GpuResourceState::Common);
     }
     let idle_res = host.wait_idle();
     host.destroy_command_list(cmd);
