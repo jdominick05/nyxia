@@ -449,7 +449,16 @@ fn validate_cli(cli: &Cli) -> Result<()> {
     }
 
     if !cli.dump_frame_at.is_empty() {
-        let _ = parse_dump_frame_at_args(&cli.dump_frame_at)?;
+        let parsed = parse_dump_frame_at_args(&cli.dump_frame_at)?;
+        if let Some(last_path) = &cli.dump_last_frame {
+            let last_key = normalize_output_path_key(last_path);
+            if parsed
+                .iter()
+                .any(|(_, p)| normalize_output_path_key(p) == last_key)
+            {
+                bail!("--dump-frame-at and --dump-last-frame must use distinct output paths");
+            }
+        }
     }
 
     if cli.pipeline_cache.is_some() && modes > 0 && cli.boot_probe.is_none() {
@@ -471,6 +480,12 @@ fn validate_cli(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn normalize_output_path_key(path: &std::path::Path) -> PathBuf {
+    path.components()
+        .filter(|component| !matches!(component, std::path::Component::CurDir))
+        .collect()
+}
+
 fn parse_dump_frame_at_args(raw_args: &[String]) -> Result<Vec<(u64, PathBuf)>> {
     let mut targets = Vec::with_capacity(raw_args.len());
     for raw in raw_args {
@@ -490,6 +505,12 @@ fn parse_dump_frame_at_args(raw_args: &[String]) -> Result<Vec<(u64, PathBuf)>> 
     targets.sort_by_key(|(frame_index, _)| *frame_index);
     if targets.windows(2).any(|w| w[0].0 == w[1].0) {
         bail!("--dump-frame-at contains duplicate frame index");
+    }
+    let mut seen_paths = std::collections::BTreeSet::new();
+    for (_, path) in &targets {
+        if !seen_paths.insert(normalize_output_path_key(path)) {
+            bail!("--dump-frame-at contains duplicate output path");
+        }
     }
     Ok(targets)
 }
@@ -1334,6 +1355,36 @@ mod tests {
         assert_eq!(
             validate_cli(&cli).unwrap_err().to_string(),
             "--dump-frame-at contains duplicate frame index"
+        );
+
+        // Duplicate output paths across --dump-frame-at entries rejected.
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--dump-frame-at",
+            "10=out/same.png",
+            "--dump-frame-at",
+            "20=./out/same.png",
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--dump-frame-at contains duplicate output path"
+        );
+
+        // Output path shared between --dump-frame-at and --dump-last-frame rejected.
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--dump-last-frame",
+            "out/shared.png",
+            "--dump-frame-at",
+            "20=./out/shared.png",
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--dump-frame-at and --dump-last-frame must use distinct output paths"
         );
 
         // Valid repeatable args sort by target frame and preserve `=` inside file paths.

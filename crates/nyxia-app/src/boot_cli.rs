@@ -2288,7 +2288,10 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
                 d3d12: BootD3d12Summary {
                     trace_enabled: opts.d3d12_trace_enabled,
                 },
-                frames_presented: dump_outcome.frames_presented,
+                frames_presented: dump_outcome
+                    .frames_presented
+                    .max(nonblack_dump_outcome.frames_presented)
+                    .max(late_dump_outcome.frames_presented),
                 first_frame_dumped: dump_outcome.first_frame_dumped,
                 first_frame_dimensions: dump_outcome.first_frame_dimensions,
                 first_nonblack_frame_dumped: nonblack_dump_outcome.first_nonblack_frame_dumped,
