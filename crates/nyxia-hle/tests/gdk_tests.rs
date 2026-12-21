@@ -472,13 +472,15 @@ fn xaudio2_pcm16_stereo_and_f32_mono_mix_into_ring_buffer() {
             S_OK
         );
         (src1_vtbl.get_state)(src1_ptr, &mut state, 0);
-        assert_eq!(state.buffers_queued, 1);
-        assert_eq!(state.samples_played, 0);
+        let (buffers_queued, samples_played) = (state.buffers_queued, state.samples_played);
+        assert_eq!(buffers_queued, 1);
+        assert_eq!(samples_played, 0);
 
         assert_eq!((src1_vtbl.start)(src1_ptr, 0, 0), S_OK);
         (src1_vtbl.get_state)(src1_ptr, &mut state, 0);
-        assert_eq!(state.buffers_queued, 0);
-        assert_eq!(state.samples_played, 2);
+        let (buffers_queued, samples_played) = (state.buffers_queued, state.samples_played);
+        assert_eq!(buffers_queued, 0);
+        assert_eq!(samples_played, 2);
     }
 
     // Voice 2: IEEE Float32 mono (2 frames -> duplicated to stereo = 4 samples)
@@ -529,7 +531,8 @@ fn xaudio2_pcm16_stereo_and_f32_mono_mix_into_ring_buffer() {
         );
         assert_eq!((src2_vtbl.start)(src2_ptr, 0, 0), S_OK);
         (src2_vtbl.get_state)(src2_ptr, &mut state, 0);
-        assert_eq!(state.samples_played, 2);
+        let samples_played = state.samples_played;
+        assert_eq!(samples_played, 2);
     }
 
     // Drain RingBufferAudio and assert exact converted samples

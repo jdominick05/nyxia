@@ -869,6 +869,12 @@ pub struct VirtualAllocationInfo {
 
 /// Clean-room kernel HLE runtime context bridging [`TitleVfs`], [`HostMemory`],
 /// [`HostClock`], [`HostThread`], [`VirtualInput`], and `nyxia-os` sync primitives.
+/// Internal listener invoked before [`KernelContext`] detaches or unmaps guest modules.
+pub(crate) trait KernelShutdownListener: Send + Sync {
+    fn on_kernel_shutdown(&self);
+}
+
+/// Core runtime state shared across guest threads and Win64 HLE thunks.
 pub struct KernelContext {
     vfs: Arc<dyn TitleVfs>,
     memory: Arc<dyn HostMemory>,
@@ -900,6 +906,7 @@ pub struct KernelContext {
     first_worker_fault: Mutex<Option<GuestFaultInfo>>,
     worker_fault_count: AtomicU64,
     worker_fault_recovery: AtomicBool,
+    shutdown_listeners: Mutex<Vec<std::sync::Weak<dyn KernelShutdownListener>>>,
 }
 
 /// Snapshot of the active [`KernelContext`]'s top-level unhandled-exception filter state.
@@ -1337,6 +1344,7 @@ impl KernelContext {
             first_worker_fault: Mutex::new(None),
             worker_fault_count: AtomicU64::new(0),
             worker_fault_recovery: AtomicBool::new(false),
+            shutdown_listeners: Mutex::new(Vec::new()),
         })
     }
 
@@ -1489,12 +1497,42 @@ impl KernelContext {
         }
     }
 
+    /// Register a weak shutdown listener notified before guest modules are detached or unmapped.
+    pub(crate) fn register_shutdown_listener(
+        &self,
+        listener: std::sync::Weak<dyn KernelShutdownListener>,
+    ) {
+        let mut guard = self
+            .shutdown_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(listener);
+    }
+
+    /// Notify and drain all registered shutdown listeners.
+    pub(crate) fn notify_shutdown_listeners(&self) {
+        let listeners = {
+            let mut guard = self
+                .shutdown_listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for weak in listeners {
+            if let Some(listener) = weak.upgrade() {
+                listener.on_kernel_shutdown();
+            }
+        }
+    }
+
     /// Detach and unload all modules in reverse topological order (`DLL_PROCESS_DETACH`).
     ///
     /// # Safety
     ///
     /// Mapped guest `DllMain` and TLS callback code must be valid `extern "win64"` machine code.
     pub unsafe fn unload_modules(&self) {
+        self.notify_shutdown_listeners();
         // SAFETY: caller guarantees mapped guest teardown code is valid Win64 code.
         unsafe { self.modules.detach_all() };
     }
@@ -1502,6 +1540,7 @@ impl KernelContext {
     /// Unregister `.pdata` spans and unmap all loaded modules without invoking
     /// `DllMain(DLL_PROCESS_DETACH)` or static TLS detach callbacks.
     pub fn unload_without_detach(&self) {
+        self.notify_shutdown_listeners();
         self.modules.unload_without_detach();
     }
 
@@ -3147,6 +3186,7 @@ fn as_os_waitable(handle: &WaitableHandle) -> Waitable<'_> {
 
 impl Drop for KernelContext {
     fn drop(&mut self) {
+        self.notify_shutdown_listeners();
         // SAFETY: `KernelContext` owns all loaded module images; detach remaining DLLs on teardown.
         unsafe { self.modules.detach_all() };
         let reservations = {
