@@ -355,6 +355,9 @@ impl FirstNonBlackFrameDumper {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             !guard.first_nonblack_frame_dumped && guard.error.is_none()
         };
+        if needs_final_attempt {
+            self.frame_sink.flush_pending_readbacks();
+        }
         if needs_final_attempt && let Some((index, frame)) = self.frame_sink.first_nonblack_frame()
         {
             record_first_nonblack_frame_attempt(
@@ -395,6 +398,9 @@ impl DumpFinalizeGuard<'_> {
             return;
         }
         self.finalized = true;
+        if let Some(sink) = self.frame_sink.as_ref() {
+            sink.flush_pending_readbacks();
+        }
         if let Some(mut dumper) = self.dumper.take() {
             let spawn_error = self.outcome.error.clone();
             let mut result = dumper.finish();
@@ -1373,6 +1379,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     let _ = writeln!(out, "Status: INIT_OK (worker fault recovered)");
                     status = BootProbeStatus::InitOk;
                     if thread_summary_has_live_threads(&thread_summary) {
+                        if let Some(sink) = frame_sink.as_ref() {
+                            sink.flush_pending_readbacks();
+                        }
                         session_host_guard.shutdown_now(false);
                         std::mem::forget(_d3d_guard);
                         drop(_kernel_guard);
@@ -1590,6 +1599,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
                             append_recent_hle_calls(&mut out);
                             recent_calls_appended = true;
                             if thread_summary_has_live_threads(&summary) {
+                                if let Some(sink) = frame_sink.as_ref() {
+                                    sink.flush_pending_readbacks();
+                                }
                                 session_host_guard.shutdown_now(false);
                                 std::mem::forget(_d3d_guard);
                                 drop(_kernel_guard);
@@ -1643,6 +1655,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         exit_code = None;
                         fault_exception_code = Some(exception_code);
                         if thread_summary_has_live_threads(&thread_summary) {
+                            if let Some(sink) = frame_sink.as_ref() {
+                                sink.flush_pending_readbacks();
+                            }
                             session_host_guard.shutdown_now(false);
                             std::mem::forget(_d3d_guard);
                             drop(_kernel_guard);
@@ -1682,6 +1697,9 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         // are not unmapped under the worker and teardown never blocks on
                         // process-global runtime locks.
                         // Do NOT call `ctx.unload_modules()` here: the live worker thread owns it.
+                        if let Some(sink) = frame_sink.as_ref() {
+                            sink.flush_pending_readbacks();
+                        }
                         session_host_guard.shutdown_now(false);
                         std::mem::forget(_d3d_guard);
                         drop(_kernel_guard);

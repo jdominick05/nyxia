@@ -1938,7 +1938,7 @@ fn first_nonblack_capture_clears_demand_after_latch_and_bypasses() {
     let sink = Arc::new(FrameSink::new());
     sink.enable_first_nonblack_frame_capture();
     assert!(sink.needs_readback());
-    assert!(sink.needs_sync_readback());
+    assert!(!sink.needs_sync_readback());
 
     let queue = make_queue(Arc::clone(&dyn_host));
     queue.set_frame_sink(Some(Arc::clone(&sink)));
@@ -1968,24 +1968,33 @@ fn first_nonblack_capture_clears_demand_after_latch_and_bypasses() {
         Some(lit_pixels.clone()),
     );
 
-    // Frames 0 and 1 are black -> demand stays set.
+    // Frames 0 and 1 are black -> submitted to the 2-slot async ring without blocking waits.
     assert_eq!(queue.present_resource(&black), S_OK);
     assert!(sink.needs_readback());
     assert!(sink.first_nonblack_frame().is_none());
+    assert_eq!(host.submits.load(Ordering::SeqCst), 1);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 0);
+
     assert_eq!(queue.present_resource(&black), S_OK);
     assert!(sink.needs_readback());
+    assert!(sink.first_nonblack_frame().is_none());
     assert_eq!(host.submits.load(Ordering::SeqCst), 2);
-    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 2);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 0);
 
-    // Frame 2 is non-black -> latches index 2 and clears demand.
+    // Frame 2 is non-black -> submitted asynchronously; flush drains slot 0 and latches index 2.
     assert_eq!(queue.present_resource(&lit), S_OK);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 3);
+    queue.flush_readback().expect("flush async readback");
+
     let (idx, frame) = sink.first_nonblack_frame().expect("non-black latched");
     assert_eq!(idx, 2);
     assert_eq!(frame.rgba8, lit_pixels);
     assert!(!sink.needs_readback());
     assert_eq!(sink.readback_demand_bits(), 0);
-    assert_eq!(host.submits.load(Ordering::SeqCst), 3);
-    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 3);
+    let submits_after_latch = host.submits.load(Ordering::SeqCst);
+    let waits_after_latch = host.wait_fences.load(Ordering::SeqCst);
+    assert_eq!(submits_after_latch, 3);
+    assert_eq!(waits_after_latch, 1);
 
     // Subsequent frames bypass readback completely.
     for _ in 0..3 {
@@ -1993,10 +2002,263 @@ fn first_nonblack_capture_clears_demand_after_latch_and_bypasses() {
     }
     assert_eq!(queue.presented_frame_count(), 6);
     assert_eq!(sink.frame_count(), 6);
-    assert_eq!(host.submits.load(Ordering::SeqCst), 3);
-    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 3);
+    assert_eq!(host.submits.load(Ordering::SeqCst), submits_after_latch);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), waits_after_latch);
 
     drop(queue);
+    host.assert_balanced_handles();
+}
+
+#[test]
+fn first_frame_and_nonblack_transition_sync_to_async_and_drain_on_drop() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    sink.enable_first_frame_capture();
+    sink.enable_first_nonblack_frame_capture();
+    assert!(sink.needs_readback());
+    assert!(sink.needs_sync_readback());
+
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+    let black_pixels = vec![0, 0, 0, 255, 0, 0, 0, 255];
+    let black = make_texture_resource(
+        &host,
+        &dyn_host,
+        2,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(black_pixels.clone()),
+    );
+    let lit_pixels = vec![9, 0, 0, 255, 0, 0, 0, 255];
+    let lit = make_texture_resource(
+        &host,
+        &dyn_host,
+        2,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(lit_pixels.clone()),
+    );
+
+    // Frame 0 captures synchronously, latching first_frame and transitioning to async ring.
+    assert_eq!(queue.present_resource(&black), S_OK);
+    assert_eq!(
+        sink.first_frame().expect("frame 0 latched").rgba8,
+        black_pixels
+    );
+    assert!(sink.first_nonblack_frame().is_none());
+    assert!(sink.needs_readback());
+    assert!(!sink.needs_sync_readback());
+    assert_eq!(host.submits.load(Ordering::SeqCst), 1);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 1);
+
+    // Frame 1 (black) and frame 2 (lit) run asynchronously with no blocking waits on Present.
+    assert_eq!(queue.present_resource(&black), S_OK);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 2);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 1);
+    assert_eq!(queue.present_resource(&lit), S_OK);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 3);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 1);
+
+    // Dropping the queue drains the pending async ring slot and latches frame 2.
+    drop(queue);
+    let (idx, frame) = sink
+        .first_nonblack_frame()
+        .expect("non-black frame drained on queue drop");
+    assert_eq!(idx, 2);
+    assert_eq!(frame.rgba8, lit_pixels);
+    assert!(!sink.needs_readback());
+    assert_eq!(sink.readback_demand_bits(), 0);
+    assert_eq!(sink.frame_count(), 3);
+    host.assert_balanced_handles();
+}
+
+#[test]
+fn present_x_first_nonblack_final_present_latches_on_flush_pending_readbacks() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    sink.enable_first_nonblack_frame_capture();
+    assert!(sink.needs_readback());
+    assert!(!sink.needs_sync_readback());
+
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+    let black = make_texture_resource(
+        &host,
+        &dyn_host,
+        2,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(vec![0, 0, 0, 255, 0, 0, 0, 255]),
+    );
+    let lit_pixels = vec![0, 0, 42, 255, 0, 0, 0, 255];
+    let lit = make_texture_resource(
+        &host,
+        &dyn_host,
+        2,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(lit_pixels.clone()),
+    );
+
+    let queue_ptr = queue.as_void_ptr();
+    let vtbl = unsafe { &*queue.vtbl };
+    let black_ptrs = [black.as_void_ptr()];
+    let lit_ptrs = [lit.as_void_ptr()];
+    let black_plane = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+        token: 1,
+        resource_count: 1,
+        pp_resources: black_ptrs.as_ptr(),
+        ..Default::default()
+    };
+    let lit_plane = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+        token: 2,
+        resource_count: 1,
+        pp_resources: lit_ptrs.as_ptr(),
+        ..Default::default()
+    };
+
+    // Present two black frames and one final non-black frame with NO later PresentX and NO Drop.
+    let black_plane_addr = (&black_plane as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS) as usize;
+    let lit_plane_addr = (&lit_plane as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS) as usize;
+    assert_eq!(
+        unsafe { call_present_x(queue_ptr, vtbl, 1, black_plane_addr, 0) },
+        S_OK
+    );
+    assert_eq!(
+        unsafe { call_present_x(queue_ptr, vtbl, 1, black_plane_addr, 0) },
+        S_OK
+    );
+    assert_eq!(
+        unsafe { call_present_x(queue_ptr, vtbl, 1, lit_plane_addr, 0) },
+        S_OK
+    );
+    assert!(sink.first_nonblack_frame().is_none());
+
+    // Flushing via FrameSink drains the live queue's async ring and latches frame 2 while the
+    // queue is still alive.
+    sink.flush_pending_readbacks();
+    let (idx, frame) = sink
+        .first_nonblack_frame()
+        .expect("final non-black PresentX latched via flush_pending_readbacks");
+    assert_eq!(idx, 2);
+    assert_eq!(frame.rgba8, lit_pixels);
+    assert!(!sink.needs_readback());
+    assert_eq!(sink.readback_demand_bits(), 0);
+    assert_eq!(sink.frame_count(), 3);
+
+    // After queue drops, flush_pending_readbacks prunes the dead weak entry without panicking.
+    drop(queue);
+    sink.flush_pending_readbacks();
+    host.assert_balanced_handles();
+}
+
+#[test]
+fn swapchain_first_nonblack_final_present_latches_on_flush_pending_readbacks() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    sink.enable_first_nonblack_frame_capture();
+    assert!(sink.needs_readback());
+    assert!(!sink.needs_sync_readback());
+
+    let factory = create_dxgi_factory4(Arc::clone(&dyn_host), Arc::clone(&sink), 0);
+    let queue = make_queue(Arc::clone(&dyn_host));
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        width: 2,
+        height: 1,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        buffer_count: 2,
+        ..Default::default()
+    };
+    let mut sc_ptr: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*factory.vtbl).create_swap_chain_for_hwnd)(
+            factory.as_void_ptr(),
+            queue.as_void_ptr(),
+            std::ptr::null_mut(),
+            &desc,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut sc_ptr,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!sc_ptr.is_null());
+
+    let sc = unsafe { &*(sc_ptr as *const IDXGISwapChain3) };
+    let sc_vt = unsafe { &*sc.vtbl };
+    let get_bb_tex = |buf_idx: u32| -> TextureId {
+        let mut bb_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (sc_vt.get_buffer)(
+                    sc_ptr,
+                    buf_idx,
+                    &nyxia_d3d12::com::IID_ID3D12RESOURCE,
+                    &mut bb_ptr,
+                )
+            },
+            S_OK
+        );
+        let tex_id = match unsafe { &*(bb_ptr as *const ID3D12Resource) }
+            .state
+            .inner
+            .handle
+        {
+            ResourceHandle::Texture { id, .. } => id,
+            _ => panic!("expected back-buffer texture"),
+        };
+        unsafe { ((*(*(bb_ptr as *const ID3D12Resource)).vtbl).unknown.release)(bb_ptr) };
+        tex_id
+    };
+
+    let bb0 = get_bb_tex(0);
+    let bb1 = get_bb_tex(1);
+    let black_pixels = vec![0, 0, 0, 255, 0, 0, 0, 255];
+    let lit_pixels = vec![77, 0, 0, 255, 0, 0, 0, 255];
+
+    // Present black frame 0 (bb0), black frame 1 (bb1), and final non-black frame 2 (bb0) with
+    // NO subsequent Present and NO swapchain Drop.
+    host.set_texture_bytes(bb0, 8, 1, black_pixels.clone());
+    assert_eq!(unsafe { (sc_vt.present)(sc_ptr, 0, 0) }, S_OK);
+    host.set_texture_bytes(bb1, 8, 1, black_pixels);
+    assert_eq!(unsafe { (sc_vt.present)(sc_ptr, 0, 0) }, S_OK);
+    host.set_texture_bytes(bb0, 8, 1, lit_pixels.clone());
+    assert_eq!(unsafe { (sc_vt.present)(sc_ptr, 0, 0) }, S_OK);
+    assert!(sink.first_nonblack_frame().is_none());
+
+    // Flushing via FrameSink drains the live swapchain's async ring and latches frame 2 while
+    // the swapchain is still alive.
+    sink.flush_pending_readbacks();
+    let (idx, frame) = sink
+        .first_nonblack_frame()
+        .expect("final non-black swapchain Present latched via flush_pending_readbacks");
+    assert_eq!(idx, 2);
+    assert_eq!(frame.rgba8, lit_pixels);
+    assert!(!sink.needs_readback());
+    assert_eq!(sink.readback_demand_bits(), 0);
+    assert_eq!(sink.frame_count(), 3);
+
+    // Release swapchain and verify subsequent flush prunes dead flusher cleanly.
+    unsafe { (sc_vt.unknown.release)(sc_ptr) };
+    sink.flush_pending_readbacks();
+    drop(queue);
+    drop(factory);
     host.assert_balanced_handles();
 }
 

@@ -15,7 +15,7 @@ use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -32,6 +32,7 @@ use crate::com::{
 use crate::device::DeviceOrigin;
 use crate::dxgi::{
     AsyncReadbackRing, FrameSink, PresentedFrame, StagingReadback, compute_readback_layout,
+    make_ring_flusher,
 };
 use crate::exports::{D3D12RuntimeContext, GuestMemoryPinner};
 use crate::fence::ID3D12Fence;
@@ -684,12 +685,6 @@ impl QueueCompletionWorker {
     }
 }
 
-#[derive(Default)]
-struct QueueReadbackState {
-    sync: Option<StagingReadback>,
-    ring: Option<AsyncReadbackRing>,
-}
-
 /// Inner state of `ID3D12CommandQueue`.
 pub struct CommandQueueState {
     /// Host GPU handle.
@@ -702,9 +697,12 @@ pub struct CommandQueueState {
     pub device_origin: DeviceOrigin,
     /// Optional per-queue frame sink overriding `D3D12RuntimeContext::current()`.
     frame_sink: Mutex<Option<Arc<FrameSink>>>,
-    /// Lazily initialized sync/async texture readback contexts (never allocated in headless or
-    /// zero-readback mode).
-    readback: Mutex<QueueReadbackState>,
+    /// Lazily initialized synchronous texture readback context.
+    sync_readback: Mutex<Option<StagingReadback>>,
+    /// Lazily initialized async 2-slot readback ring shared weakly with the sink flusher.
+    ring_readback: Arc<Mutex<Option<AsyncReadbackRing>>>,
+    /// Strong handle keeping the active sink's weak readback flusher alive with this queue.
+    readback_flusher: Mutex<Option<(Weak<FrameSink>, Arc<dyn Fn() + Send + Sync>)>>,
     /// Lock-free indicator that an `AsyncReadbackRing` is currently live on this queue.
     has_async_readback: AtomicBool,
     /// Count of validated direct-present calls (both published and headless).
@@ -722,12 +720,13 @@ pub struct CommandQueueState {
 
 impl Drop for CommandQueueState {
     fn drop(&mut self) {
+        self.clear_readback_flusher();
         if self.has_async_readback.load(Ordering::Acquire) {
             let sink = self.resolve_frame_sink();
             let ring = {
-                let mut guard = self.readback.lock().unwrap_or_else(|p| p.into_inner());
+                let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
                 self.has_async_readback.store(false, Ordering::Release);
-                guard.ring.take()
+                guard.take()
             };
             if let Some(mut r) = ring {
                 if let Some(sink) = sink
@@ -796,6 +795,32 @@ impl CommandQueueState {
         self.host.destroy_command_list(cmd);
     }
 
+    fn ensure_readback_flusher(&self, sink: &Arc<FrameSink>) {
+        let sink_weak = Arc::downgrade(sink);
+        let flusher = {
+            let mut guard = self
+                .readback_flusher
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some((registered_sink, _)) = guard.as_ref()
+                && registered_sink.ptr_eq(&sink_weak)
+            {
+                return;
+            }
+            let flusher = make_ring_flusher(&self.ring_readback, sink);
+            *guard = Some((sink_weak, Arc::clone(&flusher)));
+            flusher
+        };
+        sink.register_readback_flusher(Arc::downgrade(&flusher));
+    }
+
+    fn clear_readback_flusher(&self) {
+        *self
+            .readback_flusher
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
     /// Attach or clear a per-queue [`FrameSink`].
     ///
     /// When `None`, direct presentation falls back to `D3D12RuntimeContext::current()`.
@@ -804,6 +829,7 @@ impl CommandQueueState {
         if self.has_async_readback.load(Ordering::Acquire) {
             let _ = self.flush_readback();
         }
+        self.clear_readback_flusher();
         *self.frame_sink.lock().unwrap_or_else(|p| p.into_inner()) = sink;
     }
 
@@ -814,9 +840,11 @@ impl CommandQueueState {
         }
         let sink = self.resolve_frame_sink();
         let res = {
-            let mut guard = self.readback.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(ring) = guard.ring.as_mut() else {
+            let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(ring) = guard.as_mut() else {
                 self.has_async_readback.store(false, Ordering::Release);
+                drop(guard);
+                self.clear_readback_flusher();
                 return Ok(());
             };
             ring.drain()
@@ -831,9 +859,11 @@ impl CommandQueueState {
                 Ok(())
             }
             Err(err) => {
-                let mut guard = self.readback.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = guard.ring.take();
+                let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = guard.take();
                 self.has_async_readback.store(false, Ordering::Release);
+                drop(guard);
+                self.clear_readback_flusher();
                 Err(err)
             }
         }
@@ -893,10 +923,11 @@ impl CommandQueueState {
         // wait_fence, and CPU Vec alloc/unpack when no readback consumer is active.
         if !sink.needs_readback() {
             if self.has_async_readback.load(Ordering::Acquire) {
+                self.clear_readback_flusher();
                 let drained = {
-                    let mut guard = self.readback.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
                     self.has_async_readback.store(false, Ordering::Release);
-                    guard.ring.take().and_then(|mut r| r.drain().ok())
+                    guard.take().and_then(|mut r| r.drain().ok())
                 };
                 if let Some(frames) = drained {
                     for frame in frames.into_iter().flatten() {
@@ -910,12 +941,13 @@ impl CommandQueueState {
             return S_OK;
         }
 
-        // One-shot synchronous path for FIRST_FRAME / FIRST_NONBLACK exact frame capture.
+        // One-shot synchronous path for FIRST_FRAME exact frame-0 capture.
         if sink.needs_sync_readback() {
             let drained = if self.has_async_readback.load(Ordering::Acquire) {
-                let mut guard = self.readback.lock().unwrap_or_else(|p| p.into_inner());
+                self.clear_readback_flusher();
+                let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
                 self.has_async_readback.store(false, Ordering::Release);
-                guard.ring.take().and_then(|mut r| r.drain().ok())
+                guard.take().and_then(|mut r| r.drain().ok())
             } else {
                 None
             };
@@ -926,15 +958,15 @@ impl CommandQueueState {
             }
 
             let rgba8 = {
-                let mut guard = self.readback.lock().unwrap_or_else(|p| p.into_inner());
-                if guard.sync.is_none() {
+                let mut guard = self.sync_readback.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.is_none() {
                     let readback = match StagingReadback::new(Arc::clone(&self.host)) {
                         Ok(rb) => rb,
                         Err(_) => return E_FAIL,
                     };
-                    guard.sync = Some(readback);
+                    *guard = Some(readback);
                 }
-                let Some(readback) = guard.sync.as_mut() else {
+                let Some(readback) = guard.as_mut() else {
                     return E_FAIL;
                 };
                 match readback.readback_texture_rgba8(tex_id, width, height, format) {
@@ -943,7 +975,7 @@ impl CommandQueueState {
                         // `wait_fence` uses an infinite timeout, so an error indicates device loss
                         // or an invalid handle (or submit never succeeded). Drop the context so no
                         // stale/poisoned command list is reused and all host handles clean up once.
-                        let _ = guard.sync.take();
+                        let _ = guard.take();
                         return E_FAIL;
                     }
                 }
@@ -962,27 +994,44 @@ impl CommandQueueState {
             return S_OK;
         }
 
-        // Continuous mode: non-blocking 2-slot ring-buffered readback.
-        let frame_index = self.presented_frames.load(Ordering::Acquire);
-        let elapsed_ms = self.created_at.elapsed().as_secs_f64() * 1000.0;
-        let harvested = {
-            let mut guard = self.readback.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.ring.is_none() {
+        // Async mode (FIRST_NONBLACK / continuous): non-blocking 2-slot ring-buffered readback.
+        // Ensure the ring and its non-owning sink flusher are registered before submitting work so
+        // `FrameSink::flush_pending_readbacks` can never miss even the very first async frame.
+        {
+            let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_none() {
                 let ring = match AsyncReadbackRing::new(Arc::clone(&self.host)) {
                     Ok(r) => r,
                     Err(_) => return E_FAIL,
                 };
-                guard.ring = Some(ring);
+                *guard = Some(ring);
                 self.has_async_readback.store(true, Ordering::Release);
             }
-            let Some(ring) = guard.ring.as_mut() else {
+        }
+        self.ensure_readback_flusher(&sink);
+
+        let frame_index = self.presented_frames.load(Ordering::Acquire);
+        let elapsed_ms = self.created_at.elapsed().as_secs_f64() * 1000.0;
+        let harvested = {
+            let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_none() {
+                let ring = match AsyncReadbackRing::new(Arc::clone(&self.host)) {
+                    Ok(r) => r,
+                    Err(_) => return E_FAIL,
+                };
+                *guard = Some(ring);
+                self.has_async_readback.store(true, Ordering::Release);
+            }
+            let Some(ring) = guard.as_mut() else {
                 return E_FAIL;
             };
             match ring.submit_and_harvest(tex_id, width, height, format, frame_index, elapsed_ms) {
                 Ok(frames) => frames,
                 Err(_) => {
-                    let _ = guard.ring.take();
+                    let _ = guard.take();
                     self.has_async_readback.store(false, Ordering::Release);
+                    drop(guard);
+                    self.clear_readback_flusher();
                     return E_FAIL;
                 }
             }
@@ -1177,7 +1226,9 @@ pub fn new_command_queue_for_origin(
             desc,
             device_origin: origin,
             frame_sink: Mutex::new(None),
-            readback: Mutex::new(QueueReadbackState::default()),
+            sync_readback: Mutex::new(None),
+            ring_readback: Arc::new(Mutex::new(None)),
+            readback_flusher: Mutex::new(None),
             has_async_readback: AtomicBool::new(false),
             presented_frames: AtomicU64::new(0),
             created_at: Instant::now(),

@@ -3489,15 +3489,85 @@ pub fn format_cmdlist_rt_event_trace(op: &'static str, count: u32, has_dsv: bool
     format!("[nyxia-d3d12] cmdlist_rt_event op={op} count={count} has_dsv={has_dsv}")
 }
 
-/// Emit one render-target lifecycle event trace line (capped at 16 per process).
+/// Steady-state sample windows for `cmdlist_rt_event` and `cmdlist_clear_rt_color`.
+const CMDLIST_RT_SAMPLE_WINDOWS: &[(u64, u64)] = &[(500, 508), (2000, 2008)];
+
+/// Inclusive end of the final steady-state window in [`CMDLIST_RT_SAMPLE_WINDOWS`].
+const CMDLIST_RT_MAX_SAMPLE_ORDINAL: u64 = 2008;
+
+/// Steady-state sample windows for `cmdlist_draw`.
+pub(crate) const CMDLIST_DRAW_DIAG_SAMPLE_WINDOWS: &[(u64, u64)] =
+    &[(1000, 1016), (5000, 5016), (15000, 15016)];
+
+/// Total `cmdlist_draw` budget across the initial window (64) and steady-state windows (3 * 17).
+const MAX_CMDLIST_DRAW_DIAG_TOTAL_LINES: u32 = MAX_CMDLIST_DRAW_DIAG_LINES as u32 + 17 * 3;
+
+/// Returns `true` when `ordinal` falls in `[0, initial_cap)` or any inclusive `(start, end)`
+/// steady-state sample window.
+#[must_use]
+pub const fn should_trace_sampled_ordinal(
+    ordinal: u64,
+    initial_cap: u64,
+    windows: &[(u64, u64)],
+) -> bool {
+    if ordinal < initial_cap {
+        return true;
+    }
+    let mut i = 0;
+    while i < windows.len() {
+        let (start, end) = windows[i];
+        if ordinal >= start && ordinal <= end {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Claim a monotonically increasing call ordinal up to `max_ordinal` and return whether it falls
+/// in `[0, initial_cap)` or any inclusive window in `windows`.
+///
+/// Stops modifying `counter` once `max_ordinal` is exceeded so steady-state calls perform only a
+/// single relaxed load with zero contention or wraparound.
+fn take_sampled_trace_ordinal(
+    counter: &AtomicU64,
+    initial_cap: u64,
+    windows: &[(u64, u64)],
+    max_ordinal: u64,
+) -> bool {
+    let mut current = counter.load(Ordering::Relaxed);
+    let ordinal = loop {
+        if current > max_ordinal {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(prev) => break prev,
+            Err(actual) => current = actual,
+        }
+    };
+    should_trace_sampled_ordinal(ordinal, initial_cap, windows)
+}
+
+/// Emit one render-target lifecycle event trace line for the initial window (`0..16`) and bounded
+/// steady-state sample windows (`500..=508`, `2000..=2008`).
 ///
 /// The disabled path returns before formatting, touching atomics, or allocating.
 pub fn trace_cmdlist_rt_event(op: &'static str, count: u32, has_dsv: bool) {
     if !d3d12_trace_enabled() {
         return;
     }
-    static EMITTED: AtomicU32 = AtomicU32::new(0);
-    if EMITTED.fetch_add(1, Ordering::Relaxed) >= CMDLIST_TRACE_CAP {
+    static ORDINAL: AtomicU64 = AtomicU64::new(0);
+    if !take_sampled_trace_ordinal(
+        &ORDINAL,
+        u64::from(CMDLIST_TRACE_CAP),
+        CMDLIST_RT_SAMPLE_WINDOWS,
+        CMDLIST_RT_MAX_SAMPLE_ORDINAL,
+    ) {
         return;
     }
     eprintln!("{}", format_cmdlist_rt_event_trace(op, count, has_dsv));
@@ -3721,20 +3791,83 @@ pub fn format_cmdlist_clear_rt_color_trace(rgb_nonzero: bool, alpha_nonzero: boo
     )
 }
 
-/// Emit one `ClearRenderTargetView` non-zero channel summary trace line (capped at 8 total).
+/// Emit one `ClearRenderTargetView` non-zero channel summary trace line for the initial window
+/// (`0..8`) and bounded steady-state sample windows (`500..=508`, `2000..=2008`).
 ///
 /// The disabled path returns before formatting, touching atomics, or allocating.
 pub fn trace_cmdlist_clear_rt_color(rgb_nonzero: bool, alpha_nonzero: bool) {
     if !d3d12_trace_enabled() {
         return;
     }
-    static EMITTED: AtomicU32 = AtomicU32::new(0);
-    if !take_saturating_trace_budget(&EMITTED, CMDLIST_CLEAR_RT_COLOR_TRACE_CAP) {
+    static ORDINAL: AtomicU64 = AtomicU64::new(0);
+    if !take_sampled_trace_ordinal(
+        &ORDINAL,
+        u64::from(CMDLIST_CLEAR_RT_COLOR_TRACE_CAP),
+        CMDLIST_RT_SAMPLE_WINDOWS,
+        CMDLIST_RT_MAX_SAMPLE_ORDINAL,
+    ) {
         return;
     }
     eprintln!(
         "{}",
         format_cmdlist_clear_rt_color_trace(rgb_nonzero, alpha_nonzero)
+    );
+}
+
+/// Returns `true` when `frame_index` is one of the bounded `present_readback` sample frames.
+#[must_use]
+pub const fn should_trace_present_readback_frame(frame_index: u64) -> bool {
+    matches!(frame_index, 0 | 100 | 500 | 1000 | 2000)
+}
+
+/// Compute `(max_rgb, max_alpha)` across all complete 4-byte RGBA8 pixels in `rgba8`.
+///
+/// Trailing incomplete bytes are ignored; exits early once both maxima reach `255`.
+#[must_use]
+pub fn rgba8_max_channels(rgba8: &[u8]) -> (u8, u8) {
+    let mut max_rgb = 0u8;
+    let mut max_alpha = 0u8;
+    for px in rgba8.chunks_exact(4) {
+        let rgb = px[0].max(px[1]).max(px[2]);
+        if rgb > max_rgb {
+            max_rgb = rgb;
+        }
+        if px[3] > max_alpha {
+            max_alpha = px[3];
+        }
+        if max_rgb == u8::MAX && max_alpha == u8::MAX {
+            break;
+        }
+    }
+    (max_rgb, max_alpha)
+}
+
+/// Pure formatter for a bounded `present_readback` channel-maxima diagnostic trace line.
+#[must_use]
+pub fn format_present_readback_sample_trace(
+    frame_index: u64,
+    width: u32,
+    height: u32,
+    max_rgb: u8,
+    max_alpha: u8,
+) -> String {
+    format!(
+        "[nyxia-d3d12] present_readback frame={frame_index} dims={width}x{height} max_rgb={max_rgb} max_alpha={max_alpha}"
+    )
+}
+
+/// Emit one `present_readback` sample trace line on frames `0`, `100`, `500`, `1000`, and `2000`
+/// when `NYXIA_TRACE_D3D12` is active.
+///
+/// Returns immediately without scanning `rgba8` when tracing is disabled or on non-sampled frames.
+pub fn trace_present_readback_sample(frame_index: u64, width: u32, height: u32, rgba8: &[u8]) {
+    if !d3d12_trace_enabled() || !should_trace_present_readback_frame(frame_index) {
+        return;
+    }
+    let (max_rgb, max_alpha) = rgba8_max_channels(rgba8);
+    eprintln!(
+        "{}",
+        format_present_readback_sample_trace(frame_index, width, height, max_rgb, max_alpha)
     );
 }
 
@@ -3847,13 +3980,21 @@ fn emit_cmdlist_draw_diag_with(
     info: &DrawDiagInfo,
     emit: impl FnOnce(String),
 ) {
-    if !take_saturating_trace_budget(counter, MAX_CMDLIST_DRAW_DIAG_LINES as u32) {
+    if !should_trace_sampled_ordinal(
+        info.ordinal,
+        (MAX_CMDLIST_DRAW_DIAG_LINES + 1) as u64,
+        CMDLIST_DRAW_DIAG_SAMPLE_WINDOWS,
+    ) {
+        return;
+    }
+    if !take_saturating_trace_budget(counter, MAX_CMDLIST_DRAW_DIAG_TOTAL_LINES) {
         return;
     }
     emit(format_cmdlist_draw_diag(info));
 }
 
-/// Emit one accepted draw-call diagnostic trace line (capped at 64 per process).
+/// Emit one accepted draw-call diagnostic trace line for the initial window (`ordinal <= 64`)
+/// and bounded steady-state sample windows (`1000..=1016`, `5000..=5016`, `15000..=15016`).
 ///
 /// The disabled path returns before formatting, touching atomics, or allocating.
 pub(crate) fn trace_cmdlist_draw_diag(info: &DrawDiagInfo) {
@@ -5606,7 +5747,7 @@ mod tests {
             );
         }
 
-        // Verify emitter stops emitting after MAX_CMDLIST_DRAW_DIAG_LINES (64).
+        // Verify emitter stops emitting after MAX_CMDLIST_DRAW_DIAG_LINES (64) in initial window.
         let counter = AtomicU32::new(0);
         let mut emitted = Vec::new();
         for i in 0..(MAX_CMDLIST_DRAW_DIAG_LINES + 16) {
@@ -5622,8 +5763,151 @@ mod tests {
         assert!(emitted[0].contains("ordinal=1 "));
         assert!(emitted[MAX_CMDLIST_DRAW_DIAG_LINES - 1].contains("ordinal=64 "));
 
+        // Verify steady-state sample windows (1000..=1016, 5000..=5016, 15000..=15016) emit while
+        // all surrounding ordinals are skipped.
+        let steady_counter = AtomicU32::new(0);
+        let mut steady_emitted = Vec::new();
+        for ordinal in [
+            0u64, 1, 64, 65, 999, 1000, 1008, 1016, 1017, 4999, 5000, 5016, 5017, 14999, 15000,
+            15016, 15017, 50000,
+        ] {
+            let mut info = instanced;
+            info.ordinal = ordinal;
+            emit_cmdlist_draw_diag_with(&steady_counter, &info, |line| steady_emitted.push(line));
+        }
+        let got_ordinals: Vec<u64> = steady_emitted
+            .iter()
+            .map(|line| {
+                line.split_whitespace()
+                    .find_map(|tok| tok.strip_prefix("ordinal="))
+                    .expect("ordinal token")
+                    .parse::<u64>()
+                    .expect("ordinal u64")
+            })
+            .collect();
+        assert_eq!(
+            got_ordinals,
+            vec![0, 1, 64, 1000, 1008, 1016, 5000, 5016, 15000, 15016]
+        );
+
+        // Full sweep across all windows matches exact total budget (64 + 3 * 17 = 115).
+        let full_counter = AtomicU32::new(0);
+        let mut full_count = 0usize;
+        for ordinal in 1u64..=16_000 {
+            let mut info = instanced;
+            info.ordinal = ordinal;
+            emit_cmdlist_draw_diag_with(&full_counter, &info, |_| full_count += 1);
+        }
+        assert_eq!(full_count, MAX_CMDLIST_DRAW_DIAG_TOTAL_LINES as usize);
+        assert_eq!(
+            full_counter.load(Ordering::Relaxed),
+            MAX_CMDLIST_DRAW_DIAG_TOTAL_LINES
+        );
+
         // Disabled emitter must be a safe zero-work no-op.
         trace_cmdlist_draw_diag(&indexed);
+    }
+
+    #[test]
+    fn sampled_ordinal_and_present_readback_trace_helpers() {
+        // clear_rt_color: 0..8, 500..=508, 2000..=2008.
+        let clear_ord = AtomicU64::new(0);
+        let mut clear_hits = Vec::new();
+        for i in 0..=2020u64 {
+            if take_sampled_trace_ordinal(
+                &clear_ord,
+                u64::from(CMDLIST_CLEAR_RT_COLOR_TRACE_CAP),
+                CMDLIST_RT_SAMPLE_WINDOWS,
+                CMDLIST_RT_MAX_SAMPLE_ORDINAL,
+            ) {
+                clear_hits.push(i);
+            }
+        }
+        let mut expected_clear: Vec<u64> = (0..8).collect();
+        expected_clear.extend(500..=508);
+        expected_clear.extend(2000..=2008);
+        assert_eq!(clear_hits, expected_clear);
+        assert_eq!(
+            clear_ord.load(Ordering::Relaxed),
+            CMDLIST_RT_MAX_SAMPLE_ORDINAL + 1
+        );
+
+        // rt_event: 0..16, 500..=508, 2000..=2008.
+        assert!(should_trace_sampled_ordinal(
+            15,
+            u64::from(CMDLIST_TRACE_CAP),
+            CMDLIST_RT_SAMPLE_WINDOWS
+        ));
+        assert!(!should_trace_sampled_ordinal(
+            16,
+            u64::from(CMDLIST_TRACE_CAP),
+            CMDLIST_RT_SAMPLE_WINDOWS
+        ));
+        assert!(should_trace_sampled_ordinal(
+            500,
+            u64::from(CMDLIST_TRACE_CAP),
+            CMDLIST_RT_SAMPLE_WINDOWS
+        ));
+        assert!(should_trace_sampled_ordinal(
+            508,
+            u64::from(CMDLIST_TRACE_CAP),
+            CMDLIST_RT_SAMPLE_WINDOWS
+        ));
+        assert!(!should_trace_sampled_ordinal(
+            509,
+            u64::from(CMDLIST_TRACE_CAP),
+            CMDLIST_RT_SAMPLE_WINDOWS
+        ));
+        assert!(should_trace_sampled_ordinal(
+            2000,
+            u64::from(CMDLIST_TRACE_CAP),
+            CMDLIST_RT_SAMPLE_WINDOWS
+        ));
+        assert!(should_trace_sampled_ordinal(
+            2008,
+            u64::from(CMDLIST_TRACE_CAP),
+            CMDLIST_RT_SAMPLE_WINDOWS
+        ));
+        assert!(!should_trace_sampled_ordinal(
+            2009,
+            u64::from(CMDLIST_TRACE_CAP),
+            CMDLIST_RT_SAMPLE_WINDOWS
+        ));
+
+        // present_readback sample frames, channel maxima, and privacy format.
+        for frame in [0u64, 100, 500, 1000, 2000] {
+            assert!(should_trace_present_readback_frame(frame));
+        }
+        for frame in [1u64, 99, 101, 499, 501, 999, 1001, 1999, 2001] {
+            assert!(!should_trace_present_readback_frame(frame));
+        }
+        assert_eq!(rgba8_max_channels(&[]), (0, 0));
+        assert_eq!(
+            rgba8_max_channels(&[10, 20, 30, 40, 200, 5, 1, 128]),
+            (200, 128)
+        );
+        assert_eq!(rgba8_max_channels(&[0, 0, 0, 255, 255, 254, 253]), (0, 255));
+        assert_eq!(
+            rgba8_max_channels(&[255, 0, 0, 255, 1, 2, 3, 4]),
+            (255, 255)
+        );
+
+        let sample_line = format_present_readback_sample_trace(500, 1920, 1080, 12, 255);
+        assert_eq!(
+            sample_line,
+            "[nyxia-d3d12] present_readback frame=500 dims=1920x1080 max_rgb=12 max_alpha=255"
+        );
+        assert!(
+            sample_line
+                .split_whitespace()
+                .all(|tok| !tok.starts_with("0x") && !tok.contains("=0x")),
+            "unexpected address token: {sample_line}"
+        );
+        assert!(!sample_line.contains('\\'));
+        assert!(!sample_line.contains('/'));
+
+        // Disabled emitter must be a safe zero-work no-op.
+        trace_present_readback_sample(0, 1, 1, &[255, 128, 64, 255]);
     }
 
     #[test]
