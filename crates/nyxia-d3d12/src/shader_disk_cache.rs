@@ -1,15 +1,18 @@
-//! Versioned, checksummed, atomic disk persistence for [`ShaderCache`].
+//! Versioned, zstd-compressed, checksummed, atomic disk persistence for [`ShaderCache`].
 //!
-//! Binary format (little-endian):
-//! - Header (88 bytes):
+//! Binary format v2 (little-endian):
+//! - Header (96 bytes):
 //!   - `magic: [u8; 8]` = `b"NYXSPVC\0"`
-//!   - `format_version: u32` = `1`
+//!   - `format_version: u32` = `2`
 //!   - `translator_fingerprint: [u8; 32]` (build-time fingerprint over translator sources & lockfile)
 //!   - `entry_count: u32`
-//!   - `payload_len: u64`
-//!   - `payload_blake3: [u8; 32]`
-//! - Payload (`payload_len` bytes, covered by `payload_blake3`):
-//!   Repeated `entry_count` times:
+//!   - `compressed_len: u64`
+//!   - `uncompressed_len: u64`
+//!   - `payload_blake3: [u8; 32]` (BLAKE3 over the compressed payload bytes)
+//! - Payload (`compressed_len` bytes, covered by `payload_blake3`):
+//!   Single zstd frame (compression level 1) decoding to exactly `uncompressed_len` bytes,
+//!   containing `entry_count` entries ordered by priority tier (Tier 0: `ExceededBudget` and
+//!   `Failed`, Tier 1: `Compiled`; deterministic key order within each tier):
 //!   - `digest: [u8; 32]`
 //!   - `stage: u8`
 //!   - `tag: u8`:
@@ -32,13 +35,34 @@ include!(concat!(env!("OUT_DIR"), "/shader_cache_fingerprint.rs"));
 pub const SHADER_CACHE_MAGIC: [u8; 8] = *b"NYXSPVC\0";
 
 /// Current persistent shader cache binary format version.
-pub const SHADER_CACHE_FORMAT_VERSION: u32 = 1;
+pub const SHADER_CACHE_FORMAT_VERSION: u32 = 2;
 
-/// Fixed byte length of the little-endian file header.
-pub const SHADER_CACHE_HEADER_LEN: usize = 8 + 4 + 32 + 4 + 8 + 32;
+/// Fixed byte length of the little-endian v2 file header.
+pub const SHADER_CACHE_HEADER_LEN: usize = 8 + 4 + 32 + 4 + 8 + 8 + 32;
 
-/// Maximum serialized persistent shader cache size in bytes (1 GiB).
-pub const MAX_SHADER_CACHE_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_SHADER_CACHE_BYTES_U64: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_SHADER_CACHE_UNCOMPRESSED_BYTES_U64: u64 = 8 * 1024 * 1024 * 1024;
+
+const fn clamp_u64_to_usize(value: u64) -> usize {
+    if value > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        value as usize
+    }
+}
+
+/// Maximum serialized (compressed) persistent shader cache size in bytes (2 GiB on 64-bit).
+pub const MAX_SHADER_CACHE_BYTES: usize = clamp_u64_to_usize(MAX_SHADER_CACHE_BYTES_U64);
+
+/// Maximum decoded entry-stream size in bytes (8 GiB on 64-bit).
+pub const MAX_SHADER_CACHE_UNCOMPRESSED_BYTES: usize =
+    clamp_u64_to_usize(MAX_SHADER_CACHE_UNCOMPRESSED_BYTES_U64);
+
+/// Zstd compression level used for the v2 entry stream.
+const ZSTD_COMPRESSION_LEVEL: i32 = 1;
+
+/// Scratch buffer size used when streaming decompressed payload bytes.
+const DECOMPRESS_SCRATCH_BYTES: usize = 64 * 1024;
 
 /// Maximum cached error message length stored per `Failed` entry.
 const MAX_CACHED_ERROR_MSG_BYTES: usize = 4096;
@@ -63,15 +87,15 @@ pub enum ShaderDiskCacheLoadStatus {
     Loaded,
     /// File did not exist yet (normal first run).
     Missing,
-    /// File was corrupt, truncated, or had an invalid magic / entry payload.
+    /// File was corrupt, truncated, or had an invalid magic, zstd stream, or entry payload.
     Corrupt,
     /// File format version did not match [`SHADER_CACHE_FORMAT_VERSION`].
     VersionMismatch,
     /// Translator fingerprint did not match the current build.
     FingerprintMismatch,
-    /// Payload BLAKE3 checksum did not match the header.
+    /// Compressed payload BLAKE3 checksum did not match the header.
     ChecksumMismatch,
-    /// File exceeded [`MAX_SHADER_CACHE_BYTES`].
+    /// File exceeded [`MAX_SHADER_CACHE_BYTES`] or [`MAX_SHADER_CACHE_UNCOMPRESSED_BYTES`].
     Oversize,
     /// Path was invalid, a directory, or failed I/O.
     ReadFailed,
@@ -128,7 +152,7 @@ pub struct ShaderDiskCacheSaveOutcome {
     pub saved: bool,
     /// Number of entries serialized into the saved file.
     pub saved_entries: u64,
-    /// Total file size in bytes (header + payload) written.
+    /// Total file size in bytes (header + compressed payload) written.
     pub saved_bytes: u64,
     /// `true` if serialization stopped early to stay within the max size cap.
     pub truncated_at_cap: bool,
@@ -145,12 +169,13 @@ pub struct ShaderCacheHeaderInfo {
     pub matches_current_build: bool,
 }
 
-/// Parsed file header.
+/// Parsed v2 file header.
 struct ParsedHeader {
     format_version: u32,
     fingerprint: [u8; 32],
     entry_count: u32,
-    payload_len: u64,
+    compressed_len: u64,
+    uncompressed_len: u64,
     payload_blake3: [u8; 32],
 }
 
@@ -165,21 +190,42 @@ fn parse_header(bytes: &[u8]) -> Result<ParsedHeader, ShaderDiskCacheLoadStatus>
     let mut fingerprint = [0u8; 32];
     fingerprint.copy_from_slice(&bytes[12..44]);
     let entry_count = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
-    let payload_len = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+    let compressed_len = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+    let uncompressed_len = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
     let mut payload_blake3 = [0u8; 32];
-    payload_blake3.copy_from_slice(&bytes[56..88]);
+    payload_blake3.copy_from_slice(&bytes[64..96]);
     Ok(ParsedHeader {
         format_version,
         fingerprint,
         entry_count,
-        payload_len,
+        compressed_len,
+        uncompressed_len,
         payload_blake3,
     })
 }
 
-/// Inspect a persistent shader cache file by reading only its 88-byte header.
+fn format_header(
+    fingerprint: [u8; 32],
+    entry_count: u32,
+    compressed_len: u64,
+    uncompressed_len: u64,
+    payload_blake3: &[u8; 32],
+) -> [u8; SHADER_CACHE_HEADER_LEN] {
+    let mut hdr = [0u8; SHADER_CACHE_HEADER_LEN];
+    hdr[0..8].copy_from_slice(&SHADER_CACHE_MAGIC);
+    hdr[8..12].copy_from_slice(&SHADER_CACHE_FORMAT_VERSION.to_le_bytes());
+    hdr[12..44].copy_from_slice(&fingerprint);
+    hdr[44..48].copy_from_slice(&entry_count.to_le_bytes());
+    hdr[48..56].copy_from_slice(&compressed_len.to_le_bytes());
+    hdr[56..64].copy_from_slice(&uncompressed_len.to_le_bytes());
+    hdr[64..96].copy_from_slice(payload_blake3);
+    hdr
+}
+
+/// Inspect a persistent shader cache file by reading only its 96-byte header.
 ///
-/// Returns `None` if the file is missing, unreadable, or has an invalid magic/header.
+/// Performs zero decompression. Returns `None` if the file is missing, unreadable,
+/// shorter than the header, or has an invalid magic.
 #[must_use]
 pub fn inspect_shader_cache_header(path: &Path) -> Option<ShaderCacheHeaderInfo> {
     let mut file = File::open(path).ok()?;
@@ -215,16 +261,32 @@ fn is_valid_cache_file_path(path: &Path) -> bool {
 /// checksum-mismatched, or oversize file.
 #[must_use]
 pub fn load_shader_cache_from_path(path: &Path) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
-    load_shader_cache_from_path_with_cap_and_fp(
+    load_shader_cache_from_path_with_caps_and_fp(
         path,
         MAX_SHADER_CACHE_BYTES,
+        MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
         SHADER_CACHE_TRANSLATOR_FINGERPRINT,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn load_shader_cache_from_path_with_cap_and_fp(
     path: &Path,
     max_bytes: usize,
+    expected_fingerprint: [u8; 32],
+) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
+    load_shader_cache_from_path_with_caps_and_fp(
+        path,
+        max_bytes,
+        MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
+        expected_fingerprint,
+    )
+}
+
+pub(crate) fn load_shader_cache_from_path_with_caps_and_fp(
+    path: &Path,
+    max_bytes: usize,
+    max_uncompressed_bytes: usize,
     expected_fingerprint: [u8; 32],
 ) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
     if !is_valid_cache_file_path(path) {
@@ -298,107 +360,147 @@ pub(crate) fn load_shader_cache_from_path_with_cap_and_fp(
         outcome.file_bytes = bytes.len() as u64;
         return (ShaderCache::new(), outcome);
     }
-    decode_shader_cache_bytes(&bytes, expected_fingerprint)
+    decode_shader_cache_bytes_with_caps(
+        &bytes,
+        expected_fingerprint,
+        max_bytes,
+        max_uncompressed_bytes,
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn decode_shader_cache_bytes(
     bytes: &[u8],
     expected_fingerprint: [u8; 32],
 ) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
+    decode_shader_cache_bytes_with_caps(
+        bytes,
+        expected_fingerprint,
+        MAX_SHADER_CACHE_BYTES,
+        MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
+    )
+}
+
+pub(crate) fn decode_shader_cache_bytes_with_caps(
+    bytes: &[u8],
+    expected_fingerprint: [u8; 32],
+    max_bytes: usize,
+    max_uncompressed_bytes: usize,
+) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
+    let file_bytes = bytes.len() as u64;
+    if bytes.len() > max_bytes {
+        return status_outcome(ShaderDiskCacheLoadStatus::Oversize, file_bytes);
+    }
     let header = match parse_header(bytes) {
         Ok(h) => h,
         Err(status) => {
-            let mut outcome = ShaderDiskCacheLoadOutcome::empty(status);
-            outcome.file_bytes = bytes.len() as u64;
-            return (ShaderCache::new(), outcome);
+            // Recognize short legacy headers (e.g., 88-byte v1 files with 0 entries) as VersionMismatch.
+            let effective_status = if status == ShaderDiskCacheLoadStatus::Corrupt
+                && bytes.len() >= 12
+                && bytes[0..8] == SHADER_CACHE_MAGIC
+                && u32::from_le_bytes(bytes[8..12].try_into().unwrap())
+                    != SHADER_CACHE_FORMAT_VERSION
+            {
+                ShaderDiskCacheLoadStatus::VersionMismatch
+            } else {
+                status
+            };
+            return status_outcome(effective_status, file_bytes);
         }
     };
     if header.format_version != SHADER_CACHE_FORMAT_VERSION {
-        let mut outcome =
-            ShaderDiskCacheLoadOutcome::empty(ShaderDiskCacheLoadStatus::VersionMismatch);
-        outcome.file_bytes = bytes.len() as u64;
-        return (ShaderCache::new(), outcome);
+        return status_outcome(ShaderDiskCacheLoadStatus::VersionMismatch, file_bytes);
     }
     if header.fingerprint != expected_fingerprint {
-        let mut outcome =
-            ShaderDiskCacheLoadOutcome::empty(ShaderDiskCacheLoadStatus::FingerprintMismatch);
-        outcome.file_bytes = bytes.len() as u64;
-        return (ShaderCache::new(), outcome);
+        return status_outcome(ShaderDiskCacheLoadStatus::FingerprintMismatch, file_bytes);
     }
-    let payload_len = match usize::try_from(header.payload_len) {
+    let compressed_len = match usize::try_from(header.compressed_len) {
         Ok(n) => n,
-        Err(_) => {
-            let mut outcome = ShaderDiskCacheLoadOutcome::empty(ShaderDiskCacheLoadStatus::Corrupt);
-            outcome.file_bytes = bytes.len() as u64;
-            return (ShaderCache::new(), outcome);
-        }
+        Err(_) => return corrupt_outcome(file_bytes),
     };
-    let Some(expected_total) = SHADER_CACHE_HEADER_LEN.checked_add(payload_len) else {
-        let mut outcome = ShaderDiskCacheLoadOutcome::empty(ShaderDiskCacheLoadStatus::Corrupt);
-        outcome.file_bytes = bytes.len() as u64;
-        return (ShaderCache::new(), outcome);
+    let Some(expected_total) = SHADER_CACHE_HEADER_LEN.checked_add(compressed_len) else {
+        return corrupt_outcome(file_bytes);
     };
     if bytes.len() != expected_total {
-        let mut outcome = ShaderDiskCacheLoadOutcome::empty(ShaderDiskCacheLoadStatus::Corrupt);
-        outcome.file_bytes = bytes.len() as u64;
-        return (ShaderCache::new(), outcome);
+        return corrupt_outcome(file_bytes);
     }
-    let payload = &bytes[SHADER_CACHE_HEADER_LEN..expected_total];
-    let actual_hash = *blake3::hash(payload).as_bytes();
+    if header.uncompressed_len > max_uncompressed_bytes as u64 {
+        return status_outcome(ShaderDiskCacheLoadStatus::Oversize, file_bytes);
+    }
+    let Ok(expected_uncompressed) = usize::try_from(header.uncompressed_len) else {
+        return status_outcome(ShaderDiskCacheLoadStatus::Oversize, file_bytes);
+    };
+
+    // Verify BLAKE3 over the compressed payload BEFORE touching zstd.
+    let compressed = &bytes[SHADER_CACHE_HEADER_LEN..expected_total];
+    let actual_hash = *blake3::hash(compressed).as_bytes();
     if actual_hash != header.payload_blake3 {
-        let mut outcome =
-            ShaderDiskCacheLoadOutcome::empty(ShaderDiskCacheLoadStatus::ChecksumMismatch);
-        outcome.file_bytes = bytes.len() as u64;
-        return (ShaderCache::new(), outcome);
+        return status_outcome(ShaderDiskCacheLoadStatus::ChecksumMismatch, file_bytes);
     }
 
+    let payload = match decompress_bounded(
+        compressed,
+        header.uncompressed_len,
+        expected_uncompressed,
+        max_uncompressed_bytes,
+    ) {
+        Ok(buf) => buf,
+        Err(status) => return status_outcome(status, file_bytes),
+    };
+
     let mut cur = PayloadCursor {
-        bytes: payload,
+        bytes: &payload,
         pos: 0,
     };
-    let cap = (header.entry_count as usize).min(payload.len() / 34);
-    let mut map: HashMap<ShaderCacheKey, CachedShaderEntry> = HashMap::with_capacity(cap);
+    const INITIAL_MAP_RESERVE_CAP: usize = 4096;
+    let initial_map_cap = (header.entry_count as usize)
+        .min(payload.len() / 34)
+        .min(INITIAL_MAP_RESERVE_CAP);
+    let mut map: HashMap<ShaderCacheKey, CachedShaderEntry> = HashMap::new();
+    if initial_map_cap > 0 && map.try_reserve(initial_map_cap).is_err() {
+        return corrupt_outcome(file_bytes);
+    }
     let mut loaded_compiled = 0u64;
     let mut loaded_exceeded_budget = 0u64;
     let mut loaded_failed = 0u64;
 
     for _ in 0..header.entry_count {
         let Ok(digest_slice) = cur.read_bytes(32) else {
-            return corrupt_outcome(bytes.len() as u64);
+            return corrupt_outcome(file_bytes);
         };
         let mut digest = [0u8; 32];
         digest.copy_from_slice(digest_slice);
         let Ok(stage) = cur.read_u8() else {
-            return corrupt_outcome(bytes.len() as u64);
+            return corrupt_outcome(file_bytes);
         };
         let Ok(tag) = cur.read_u8() else {
-            return corrupt_outcome(bytes.len() as u64);
+            return corrupt_outcome(file_bytes);
         };
         let entry = match tag {
             TAG_COMPILED => {
                 let Ok(has_subgroup) = cur.read_u8() else {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 };
                 if has_subgroup > 1 {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 }
                 let Ok(subgroup_raw) = cur.read_u32() else {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 };
                 let required_subgroup_size = (has_subgroup == 1).then_some(subgroup_raw);
                 let Ok(word_count) = cur.read_u32() else {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 };
                 let word_count = word_count as usize;
                 let Some(byte_len) = word_count.checked_mul(4) else {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 };
                 let Ok(word_bytes) = cur.read_bytes(byte_len) else {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 };
                 let mut words = Vec::new();
                 if words.try_reserve_exact(word_count).is_err() {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 }
                 for chunk in word_bytes.chunks_exact(4) {
                     words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -411,44 +513,47 @@ pub(crate) fn decode_shader_cache_bytes(
             }
             TAG_EXCEEDED_BUDGET => {
                 let Ok(word_count_u64) = cur.read_u64() else {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 };
                 let Ok(word_count) = usize::try_from(word_count_u64) else {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 };
                 loaded_exceeded_budget = loaded_exceeded_budget.saturating_add(1);
                 CachedShaderEntry::ExceededBudget { word_count }
             }
             TAG_FAILED => {
                 let Ok(kind_raw) = cur.read_u8() else {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 };
                 let Some(kind) = CachedShaderErrorKind::from_u8(kind_raw) else {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 };
                 let Ok(msg_len) = cur.read_u32() else {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 };
                 let msg_len = msg_len as usize;
                 if msg_len > MAX_CACHED_ERROR_MSG_BYTES {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 }
                 let Ok(msg_bytes) = cur.read_bytes(msg_len) else {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 };
                 let Ok(message) = std::str::from_utf8(msg_bytes) else {
-                    return corrupt_outcome(bytes.len() as u64);
+                    return corrupt_outcome(file_bytes);
                 };
                 loaded_failed = loaded_failed.saturating_add(1);
                 CachedShaderEntry::from_disk_failure(kind, message.to_owned())
             }
-            _ => return corrupt_outcome(bytes.len() as u64),
+            _ => return corrupt_outcome(file_bytes),
         };
+        if map.try_reserve(1).is_err() {
+            return corrupt_outcome(file_bytes);
+        }
         map.insert((digest, stage), entry);
     }
 
     if cur.pos != cur.bytes.len() {
-        return corrupt_outcome(bytes.len() as u64);
+        return corrupt_outcome(file_bytes);
     }
 
     let cache = ShaderCache::from_loaded_entries(
@@ -464,15 +569,85 @@ pub(crate) fn decode_shader_cache_bytes(
             loaded_compiled,
             loaded_exceeded_budget,
             loaded_failed,
-            file_bytes: bytes.len() as u64,
+            file_bytes,
         },
     )
 }
 
-fn corrupt_outcome(file_bytes: u64) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
-    let mut outcome = ShaderDiskCacheLoadOutcome::empty(ShaderDiskCacheLoadStatus::Corrupt);
+fn decompress_bounded(
+    compressed: &[u8],
+    uncompressed_len_u64: u64,
+    expected_uncompressed: usize,
+    max_uncompressed_bytes: usize,
+) -> Result<Vec<u8>, ShaderDiskCacheLoadStatus> {
+    if compressed.is_empty() {
+        return Err(ShaderDiskCacheLoadStatus::Corrupt);
+    }
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed)
+        .map_err(|_| ShaderDiskCacheLoadStatus::Corrupt)?
+        .single_frame();
+
+    // Avoid blindly reserving multi-GiB upfront for a tiny forged frame whose declared
+    // uncompressed_len is still below max_uncompressed_bytes.
+    let initial_reserve = expected_uncompressed
+        .min(compressed.len().saturating_mul(8).max(4096))
+        .min(max_uncompressed_bytes);
+    let mut payload = Vec::new();
+    if initial_reserve > 0 && payload.try_reserve_exact(initial_reserve).is_err() {
+        return Err(ShaderDiskCacheLoadStatus::Corrupt);
+    }
+
+    let mut scratch = [0u8; DECOMPRESS_SCRATCH_BYTES];
+    {
+        let mut limited = decoder
+            .by_ref()
+            .take(uncompressed_len_u64.saturating_add(1));
+        loop {
+            let n = limited
+                .read(&mut scratch)
+                .map_err(|_| ShaderDiskCacheLoadStatus::Corrupt)?;
+            if n == 0 {
+                break;
+            }
+            let new_len = payload
+                .len()
+                .checked_add(n)
+                .ok_or(ShaderDiskCacheLoadStatus::Corrupt)?;
+            if new_len > expected_uncompressed {
+                return Err(ShaderDiskCacheLoadStatus::Corrupt);
+            }
+            if payload.capacity() - payload.len() < n {
+                let remaining = expected_uncompressed - payload.len();
+                let grow = payload.len().max(n).min(remaining);
+                if payload.try_reserve(grow).is_err() && payload.try_reserve_exact(n).is_err() {
+                    return Err(ShaderDiskCacheLoadStatus::Corrupt);
+                }
+            }
+            payload.extend_from_slice(&scratch[..n]);
+        }
+    }
+
+    if payload.len() != expected_uncompressed {
+        return Err(ShaderDiskCacheLoadStatus::Corrupt);
+    }
+    // Reject trailing bytes (garbage or extra concatenated frames).
+    if !decoder.finish().is_empty() {
+        return Err(ShaderDiskCacheLoadStatus::Corrupt);
+    }
+    Ok(payload)
+}
+
+fn status_outcome(
+    status: ShaderDiskCacheLoadStatus,
+    file_bytes: u64,
+) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
+    let mut outcome = ShaderDiskCacheLoadOutcome::empty(status);
     outcome.file_bytes = file_bytes;
     (ShaderCache::new(), outcome)
+}
+
+fn corrupt_outcome(file_bytes: u64) -> (ShaderCache, ShaderDiskCacheLoadOutcome) {
+    status_outcome(ShaderDiskCacheLoadStatus::Corrupt, file_bytes)
 }
 
 struct PayloadCursor<'a> {
@@ -508,94 +683,243 @@ impl<'a> PayloadCursor<'a> {
     }
 }
 
-/// Encode `entries` into the persistent binary format, stopping cleanly if adding the next entry
-/// would exceed `max_bytes`.
+/// Priority tier for deterministic v2 serialization:
+/// - Tier 0: tiny negative entries (`ExceededBudget`, `Failed`)
+/// - Tier 1: large `Compiled` SPIR-V entries
+const fn entry_priority_tier(entry: &CachedShaderEntry) -> u8 {
+    match entry {
+        CachedShaderEntry::ExceededBudget { .. } | CachedShaderEntry::Failed { .. } => 0,
+        CachedShaderEntry::Compiled { .. } => 1,
+    }
+}
+
+fn write_encoded_entry(
+    out: &mut Vec<u8>,
+    (digest, stage): &ShaderCacheKey,
+    entry: &CachedShaderEntry,
+) {
+    out.clear();
+    out.extend_from_slice(digest);
+    out.push(*stage);
+    match entry {
+        CachedShaderEntry::Compiled {
+            words,
+            required_subgroup_size,
+        } => {
+            out.push(TAG_COMPILED);
+            match required_subgroup_size {
+                Some(sz) => {
+                    out.push(1);
+                    out.extend_from_slice(&sz.to_le_bytes());
+                }
+                None => {
+                    out.push(0);
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                }
+            }
+            let word_count = u32::try_from(words.len()).unwrap_or(u32::MAX);
+            out.extend_from_slice(&word_count.to_le_bytes());
+            for w in words.iter() {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        CachedShaderEntry::ExceededBudget { word_count } => {
+            out.push(TAG_EXCEEDED_BUDGET);
+            out.extend_from_slice(&(*word_count as u64).to_le_bytes());
+        }
+        CachedShaderEntry::Failed { kind, message, .. } => {
+            out.push(TAG_FAILED);
+            out.push(*kind as u8);
+            let msg_bytes = truncate_utf8_bytes(message.as_bytes(), MAX_CACHED_ERROR_MSG_BYTES);
+            out.extend_from_slice(&(msg_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(msg_bytes);
+        }
+    }
+}
+
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    cap: usize,
+}
+
+impl BoundedVecWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            cap,
+        }
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.cap.saturating_sub(self.buf.len());
+        if data.len() > remaining {
+            return Err(std::io::Error::new(
+                ErrorKind::WriteZero,
+                "compressed shader cache exceeded max_bytes cap",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn compress_entries_bounded(
+    entries: &[&(ShaderCacheKey, CachedShaderEntry)],
+    max_compressed_bytes: usize,
+) -> std::io::Result<Option<(Vec<u8>, u64)>> {
+    let mut encoder = zstd::stream::write::Encoder::new(
+        BoundedVecWriter::new(max_compressed_bytes),
+        ZSTD_COMPRESSION_LEVEL,
+    )?;
+    let mut entry_buf = Vec::new();
+    let mut uncompressed_len = 0u64;
+    for (key, entry) in entries {
+        write_encoded_entry(&mut entry_buf, key, entry);
+        match encoder.write_all(&entry_buf) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::WriteZero => return Ok(None),
+            Err(err) => return Err(err),
+        }
+        uncompressed_len = uncompressed_len.saturating_add(entry_buf.len() as u64);
+    }
+    match encoder.finish() {
+        Ok(writer) => Ok(Some((writer.into_inner(), uncompressed_len))),
+        Err(err) if err.kind() == ErrorKind::WriteZero => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn encode_shader_cache_parts(
+    entries: &[(ShaderCacheKey, CachedShaderEntry)],
+    fingerprint: [u8; 32],
+    max_bytes: usize,
+    max_uncompressed_bytes: usize,
+) -> std::io::Result<(
+    [u8; SHADER_CACHE_HEADER_LEN],
+    Vec<u8>,
+    ShaderDiskCacheSaveOutcome,
+)> {
+    let max_compressed_payload = max_bytes.saturating_sub(SHADER_CACHE_HEADER_LEN);
+
+    let mut ordered: Vec<&(ShaderCacheKey, CachedShaderEntry)> = entries.iter().collect();
+    ordered.sort_unstable_by_key(|(k, entry)| (entry_priority_tier(entry), *k));
+
+    let mut encodable: Vec<&(ShaderCacheKey, CachedShaderEntry)> =
+        Vec::with_capacity(ordered.len());
+    let mut uncomp_so_far = 0usize;
+    let mut truncated_at_cap = false;
+    for item in ordered {
+        let Some(entry_len) = encoded_entry_len(&item.1) else {
+            truncated_at_cap = true;
+            continue;
+        };
+        if encodable.len() == u32::MAX as usize {
+            truncated_at_cap = true;
+            break;
+        }
+        let Some(next_len) = uncomp_so_far.checked_add(entry_len) else {
+            truncated_at_cap = true;
+            break;
+        };
+        if next_len > max_uncompressed_bytes {
+            truncated_at_cap = true;
+            break;
+        }
+        uncomp_so_far = next_len;
+        encodable.push(item);
+    }
+
+    let (saved_count, compressed, uncompressed_len) = match compress_entries_bounded(
+        &encodable,
+        max_compressed_payload,
+    )? {
+        Some((full_compressed, full_uncompressed_len)) => {
+            (encodable.len(), full_compressed, full_uncompressed_len)
+        }
+        None => {
+            truncated_at_cap = true;
+            // Tight compressed cap: binary-search a priority-ordered prefix that fits within
+            // the cap (libzstd output size is not strictly monotonic in prefix length, so keep
+            // the best fit seen).
+            let Some((empty_compressed, empty_uncompressed_len)) =
+                compress_entries_bounded(&[], max_compressed_payload)?
+            else {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "shader cache max_bytes cap is too small for v2 header and empty zstd frame",
+                ));
+            };
+            let mut best = (0usize, empty_compressed, empty_uncompressed_len);
+            let mut lo = 1usize;
+            let mut hi = encodable.len().saturating_sub(1);
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                match compress_entries_bounded(&encodable[..mid], max_compressed_payload)? {
+                    Some((cand_compressed, cand_uncompressed_len)) => {
+                        best = (mid, cand_compressed, cand_uncompressed_len);
+                        lo = mid.saturating_add(1);
+                    }
+                    None => {
+                        if mid == 0 {
+                            break;
+                        }
+                        hi = mid - 1;
+                    }
+                }
+            }
+            best
+        }
+    };
+
+    let payload_blake3 = *blake3::hash(&compressed).as_bytes();
+    let header = format_header(
+        fingerprint,
+        saved_count as u32,
+        compressed.len() as u64,
+        uncompressed_len,
+        &payload_blake3,
+    );
+    let saved_bytes = (SHADER_CACHE_HEADER_LEN + compressed.len()) as u64;
+    Ok((
+        header,
+        compressed,
+        ShaderDiskCacheSaveOutcome {
+            saved: true,
+            saved_entries: saved_count as u64,
+            saved_bytes,
+            truncated_at_cap,
+        },
+    ))
+}
+
+/// Encode `entries` into the v2 persistent binary format, ordering Tier-0 negative entries before
+/// Tier-1 compiled entries and stopping cleanly if exceeding `max_bytes`.
+#[cfg(test)]
 pub(crate) fn encode_shader_cache_entries(
     entries: &[(ShaderCacheKey, CachedShaderEntry)],
     fingerprint: [u8; 32],
     max_bytes: usize,
-) -> (Vec<u8>, ShaderDiskCacheSaveOutcome) {
-    let max_payload = max_bytes.saturating_sub(SHADER_CACHE_HEADER_LEN);
-    let mut payload = Vec::new();
-    let mut saved_entries: u32 = 0;
-    let mut truncated_at_cap = false;
-
-    for ((digest, stage), entry) in entries {
-        let entry_len = match encoded_entry_len(entry) {
-            Some(n) => n,
-            None => {
-                truncated_at_cap = true;
-                continue;
-            }
-        };
-        if payload.len().saturating_add(entry_len) > max_payload {
-            truncated_at_cap = true;
-            break;
-        }
-        if saved_entries == u32::MAX {
-            truncated_at_cap = true;
-            break;
-        }
-        payload.extend_from_slice(digest);
-        payload.push(*stage);
-        match entry {
-            CachedShaderEntry::Compiled {
-                words,
-                required_subgroup_size,
-            } => {
-                payload.push(TAG_COMPILED);
-                match required_subgroup_size {
-                    Some(sz) => {
-                        payload.push(1);
-                        payload.extend_from_slice(&sz.to_le_bytes());
-                    }
-                    None => {
-                        payload.push(0);
-                        payload.extend_from_slice(&0u32.to_le_bytes());
-                    }
-                }
-                let word_count = u32::try_from(words.len()).unwrap_or(u32::MAX);
-                payload.extend_from_slice(&word_count.to_le_bytes());
-                for w in words.iter() {
-                    payload.extend_from_slice(&w.to_le_bytes());
-                }
-            }
-            CachedShaderEntry::ExceededBudget { word_count } => {
-                payload.push(TAG_EXCEEDED_BUDGET);
-                payload.extend_from_slice(&(*word_count as u64).to_le_bytes());
-            }
-            CachedShaderEntry::Failed { kind, message, .. } => {
-                payload.push(TAG_FAILED);
-                payload.push(*kind as u8);
-                let msg_bytes = truncate_utf8_bytes(message.as_bytes(), MAX_CACHED_ERROR_MSG_BYTES);
-                payload.extend_from_slice(&(msg_bytes.len() as u32).to_le_bytes());
-                payload.extend_from_slice(msg_bytes);
-            }
-        }
-        saved_entries += 1;
-    }
-
-    let payload_blake3 = *blake3::hash(&payload).as_bytes();
-    let total_len = SHADER_CACHE_HEADER_LEN + payload.len();
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(&SHADER_CACHE_MAGIC);
-    out.extend_from_slice(&SHADER_CACHE_FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&fingerprint);
-    out.extend_from_slice(&saved_entries.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    out.extend_from_slice(&payload_blake3);
-    out.extend_from_slice(&payload);
-
-    let saved_bytes = out.len() as u64;
-    (
-        out,
-        ShaderDiskCacheSaveOutcome {
-            saved: true,
-            saved_entries: u64::from(saved_entries),
-            saved_bytes,
-            truncated_at_cap,
-        },
-    )
+) -> std::io::Result<(Vec<u8>, ShaderDiskCacheSaveOutcome)> {
+    let (header, compressed, outcome) = encode_shader_cache_parts(
+        entries,
+        fingerprint,
+        max_bytes,
+        MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
+    )?;
+    let mut out = Vec::with_capacity(SHADER_CACHE_HEADER_LEN + compressed.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&compressed);
+    Ok((out, outcome))
 }
 
 fn encoded_entry_len(entry: &CachedShaderEntry) -> Option<usize> {
@@ -630,25 +954,43 @@ fn truncate_utf8_bytes(bytes: &[u8], max_len: usize) -> &[u8] {
 
 /// Save `cache` atomically to `path` if dirty.
 ///
-/// Writes to `<path>.tmp.<pid>` (adding a numeric suffix if a collision exists), syncs to disk,
-/// verifies file length, and renames atomically over `path`. Returns `saved = false` without
-/// touching the filesystem when no new entries were added since load.
+/// Writes to `<path>.tmp.<pid>.<seq>`, syncs to disk, verifies file length, and renames atomically
+/// over `path`. Returns `saved = false` without touching the filesystem when no new entries were
+/// added since load.
 pub fn save_shader_cache_to_path(
     cache: &ShaderCache,
     path: &Path,
 ) -> std::io::Result<ShaderDiskCacheSaveOutcome> {
-    save_shader_cache_to_path_with_cap_and_fp(
+    save_shader_cache_to_path_with_caps_and_fp(
         cache,
         path,
         MAX_SHADER_CACHE_BYTES,
+        MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
         SHADER_CACHE_TRANSLATOR_FINGERPRINT,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn save_shader_cache_to_path_with_cap_and_fp(
     cache: &ShaderCache,
     path: &Path,
     max_bytes: usize,
+    fingerprint: [u8; 32],
+) -> std::io::Result<ShaderDiskCacheSaveOutcome> {
+    save_shader_cache_to_path_with_caps_and_fp(
+        cache,
+        path,
+        max_bytes,
+        MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
+        fingerprint,
+    )
+}
+
+pub(crate) fn save_shader_cache_to_path_with_caps_and_fp(
+    cache: &ShaderCache,
+    path: &Path,
+    max_bytes: usize,
+    max_uncompressed_bytes: usize,
     fingerprint: [u8; 32],
 ) -> std::io::Result<ShaderDiskCacheSaveOutcome> {
     if !cache.is_dirty() {
@@ -671,8 +1013,7 @@ pub(crate) fn save_shader_cache_to_path_with_cap_and_fp(
             "shader cache path is a directory",
         ));
     }
-    let (generation, mut snapshot) = cache.snapshot_entries_with_gen();
-    snapshot.sort_unstable_by_key(|(k, _)| *k);
+    let (generation, snapshot) = cache.snapshot_entries_with_gen();
     if snapshot.is_empty() {
         cache.mark_saved(generation);
         return Ok(ShaderDiskCacheSaveOutcome {
@@ -683,13 +1024,18 @@ pub(crate) fn save_shader_cache_to_path_with_cap_and_fp(
         });
     }
 
-    let (bytes, outcome) = encode_shader_cache_entries(&snapshot, fingerprint, max_bytes);
-    write_file_atomic(path, &bytes)?;
+    let (header, compressed, outcome) =
+        encode_shader_cache_parts(&snapshot, fingerprint, max_bytes, max_uncompressed_bytes)?;
+    write_header_and_payload_atomic(path, &header, &compressed)?;
     cache.mark_saved(generation);
     Ok(outcome)
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_header_and_payload_atomic(
+    path: &Path,
+    header: &[u8; SHADER_CACHE_HEADER_LEN],
+    payload: &[u8],
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -697,7 +1043,10 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let (mut tmp_file, tmp_path) = open_temp_sibling(path)?;
-    if let Err(err) = tmp_file.write_all(bytes) {
+    if let Err(err) = tmp_file
+        .write_all(header)
+        .and_then(|()| tmp_file.write_all(payload))
+    {
         drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -715,7 +1064,8 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             return Err(err);
         }
     };
-    if actual_len != bytes.len() as u64 {
+    let expected_len = (header.len() + payload.len()) as u64;
+    if actual_len != expected_len {
         drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
         return Err(std::io::Error::new(
@@ -789,32 +1139,89 @@ mod tests {
         out
     }
 
+    fn repetitive_spirv_bytes(word_count: usize, tag: u32) -> Vec<u8> {
+        let mut words = vec![SPIRV_MAGIC, 0x0001_0600, tag, 1, 0];
+        while words.len() < word_count {
+            // Repeating structured opcode-like words representative of real SPIR-V modules.
+            let pattern = [0x0004_0015u32, 0x0001_0000, 0x0002_0020, 0x0000_0042];
+            words.push(pattern[words.len() % pattern.len()]);
+        }
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn pseudo_random_spirv_bytes(word_count: usize, seed: u32) -> Vec<u8> {
+        let mut words = vec![SPIRV_MAGIC, 0x0001_0600, 0, 1, 0];
+        let mut state = seed.wrapping_add(0x9E37_79B9);
+        while words.len() < word_count {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            words.push(state);
+        }
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn make_v2_file_bytes(
+        fingerprint: [u8; 32],
+        entry_count: u32,
+        compressed: &[u8],
+        uncompressed_len: u64,
+    ) -> Vec<u8> {
+        let hash = *blake3::hash(compressed).as_bytes();
+        let header = format_header(
+            fingerprint,
+            entry_count,
+            compressed.len() as u64,
+            uncompressed_len,
+            &hash,
+        );
+        let mut out = Vec::with_capacity(SHADER_CACHE_HEADER_LEN + compressed.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(compressed);
+        out
+    }
+
     #[test]
-    fn round_trip_compiled_budget_and_failed_entries() {
+    fn round_trip_compiled_budget_and_failed_entries_with_compression() {
         let dir = unique_temp_dir("roundtrip");
         let path = dir.join("nested").join("shaders.spvcache");
 
-        let ok_blob = spirv_bytes(6);
-        let big_blob = spirv_bytes(9);
+        let ok_blob = repetitive_spirv_bytes(1024, 1);
+        let big_blob = spirv_bytes(1025);
         let bad_blob = [0xDE, 0xAD, 0xBE, 0xEF];
 
         let cache = ShaderCache::new();
         assert!(!cache.is_dirty());
 
-        // Compiled entry.
+        // Compiled entries with realistic repetitive SPIR-V words compress strongly.
         let compiled = cache
-            .get_or_compile_with_root_info_and_budget(&ok_blob, ShaderStage::Compute, None, 8)
+            .get_or_compile_with_root_info_and_budget(&ok_blob, ShaderStage::Compute, None, 1024)
             .expect("ok compile");
         assert!(!compiled.cache_hit);
-        assert_eq!(compiled.words.len(), 6);
+        assert_eq!(compiled.words.len(), 1024);
+
+        for i in 2..10u32 {
+            let blob = repetitive_spirv_bytes(1024, i);
+            cache
+                .get_or_compile_with_root_info_and_budget(&blob, ShaderStage::Compute, None, 1024)
+                .expect("compiled entry");
+        }
 
         // Budget-exceeded entry.
         let over = cache
-            .get_or_compile_with_root_info_and_budget(&big_blob, ShaderStage::Vertex, None, 8)
+            .get_or_compile_with_root_info_and_budget(&big_blob, ShaderStage::Vertex, None, 1024)
             .expect("over budget");
         assert!(!over.cache_hit);
         assert!(over.words.is_empty());
-        assert_eq!(over.exceeded_budget_words, Some(9));
+        assert_eq!(over.exceeded_budget_words, Some(1025));
 
         // Deterministic failure entry.
         let err = cache.get_or_compile_with_root_info(&bad_blob, ShaderStage::Fragment, None);
@@ -823,10 +1230,28 @@ mod tests {
         assert!(cache.is_dirty());
         let saved = cache.save_to_path(&path).expect("save cache");
         assert!(saved.saved);
-        assert_eq!(saved.saved_entries, 3);
+        assert_eq!(saved.saved_entries, 11);
         assert!(saved.saved_bytes > SHADER_CACHE_HEADER_LEN as u64);
         assert!(!saved.truncated_at_cap);
         assert!(!cache.is_dirty());
+
+        // Verify v2 header fields and >3x compression ratio against uncompressed payload.
+        let raw = fs::read(&path).expect("read saved file");
+        let parsed = parse_header(&raw).expect("parse v2 header");
+        assert_eq!(parsed.format_version, 2);
+        assert_eq!(parsed.entry_count, 11);
+        assert!(
+            parsed.uncompressed_len > parsed.compressed_len.saturating_mul(3),
+            "expected >3x zstd compression ratio: uncompressed={} compressed={}",
+            parsed.uncompressed_len,
+            parsed.compressed_len
+        );
+        assert!(
+            saved.saved_bytes * 3 < parsed.uncompressed_len,
+            "expected total file bytes < 1/3 of uncompressed payload: file={} uncompressed={}",
+            saved.saved_bytes,
+            parsed.uncompressed_len
+        );
 
         // Saving again when clean must be a no-op.
         let saved_clean = cache.save_to_path(&path).expect("clean save");
@@ -835,22 +1260,22 @@ mod tests {
 
         // Header-only inspection matches current build and entry count.
         let info = inspect_shader_cache_header(&path).expect("header info");
-        assert_eq!(info.entry_count, 3);
+        assert_eq!(info.entry_count, 11);
         assert_eq!(info.file_bytes, saved.saved_bytes);
         assert!(info.matches_current_build);
 
         // Reload into a brand-new ShaderCache instance.
         let (reloaded, outcome) = ShaderCache::load_from_path(&path);
         assert_eq!(outcome.status, ShaderDiskCacheLoadStatus::Loaded);
-        assert_eq!(outcome.loaded_compiled, 1);
+        assert_eq!(outcome.loaded_compiled, 9);
         assert_eq!(outcome.loaded_exceeded_budget, 1);
         assert_eq!(outcome.loaded_failed, 1);
         assert!(!reloaded.is_dirty());
-        assert_eq!(reloaded.len(), 3);
+        assert_eq!(reloaded.len(), 11);
 
         // Compiled hit.
         let ok_hit = reloaded
-            .get_or_compile_with_root_info_and_budget(&ok_blob, ShaderStage::Compute, None, 8)
+            .get_or_compile_with_root_info_and_budget(&ok_blob, ShaderStage::Compute, None, 1024)
             .expect("reloaded compiled hit");
         assert!(ok_hit.cache_hit);
         assert_eq!(ok_hit.words, compiled.words);
@@ -858,11 +1283,11 @@ mod tests {
 
         // Budget-exceeded hit while budget stays tight.
         let big_hit = reloaded
-            .get_or_compile_with_root_info_and_budget(&big_blob, ShaderStage::Vertex, None, 8)
+            .get_or_compile_with_root_info_and_budget(&big_blob, ShaderStage::Vertex, None, 1024)
             .expect("reloaded budget hit");
         assert!(big_hit.cache_hit);
         assert!(big_hit.words.is_empty());
-        assert_eq!(big_hit.exceeded_budget_words, Some(9));
+        assert_eq!(big_hit.exceeded_budget_words, Some(1025));
 
         // Failed hit returns exact variant without recompiling.
         let bad_hit =
@@ -875,25 +1300,30 @@ mod tests {
 
         // Raising max_words bypasses cached ExceededBudget entry and compiles.
         let big_raised = reloaded
-            .get_or_compile_with_root_info_and_budget(&big_blob, ShaderStage::Vertex, None, 9)
+            .get_or_compile_with_root_info_and_budget(&big_blob, ShaderStage::Vertex, None, 1025)
             .expect("raised budget recompiles");
         assert!(!big_raised.cache_hit);
         assert_eq!(big_raised.exceeded_budget_words, None);
-        assert_eq!(big_raised.words.len(), 9);
+        assert_eq!(big_raised.words.len(), 1025);
         assert!(reloaded.is_dirty());
         assert_eq!(reloaded.misses(), 1);
 
         // Setting max_words = 0 also bypasses a fresh ExceededBudget entry.
-        let another_big = spirv_bytes(10);
+        let another_big = spirv_bytes(1030);
         let over2 = reloaded
-            .get_or_compile_with_root_info_and_budget(&another_big, ShaderStage::Compute, None, 8)
+            .get_or_compile_with_root_info_and_budget(
+                &another_big,
+                ShaderStage::Compute,
+                None,
+                1024,
+            )
             .expect("over budget 2");
-        assert_eq!(over2.exceeded_budget_words, Some(10));
+        assert_eq!(over2.exceeded_budget_words, Some(1030));
         let unlimited = reloaded
             .get_or_compile_with_root_info_and_budget(&another_big, ShaderStage::Compute, None, 0)
             .expect("unlimited budget recompiles");
         assert!(!unlimited.cache_hit);
-        assert_eq!(unlimited.words.len(), 10);
+        assert_eq!(unlimited.words.len(), 1030);
 
         // Atomic save leaves no temp files behind.
         let entries: Vec<_> = fs::read_dir(path.parent().unwrap())
@@ -906,14 +1336,116 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_version_fingerprint_truncated_and_checksum_mismatch_fallback_empty() {
-        let dir = unique_temp_dir("corrupt");
+    fn priority_truncation_preserves_negative_and_budget_entries_before_compiled() {
+        let dir = unique_temp_dir("priority-cap");
+        let path = dir.join("priority.spvcache");
+        let cache = ShaderCache::new();
+
+        // Add several large incompressible Compiled entries.
+        let mut compiled_blobs = Vec::new();
+        for seed in 0..6u32 {
+            let blob = pseudo_random_spirv_bytes(256, seed);
+            cache
+                .get_or_compile_with_root_info_and_budget(&blob, ShaderStage::Compute, None, 256)
+                .expect("compile pseudo-random spirv");
+            compiled_blobs.push(blob);
+        }
+
+        // Add several ExceededBudget entries.
+        let mut budget_blobs = Vec::new();
+        for i in 0..4usize {
+            let blob = spirv_bytes(300 + i);
+            let res = cache
+                .get_or_compile_with_root_info_and_budget(&blob, ShaderStage::Vertex, None, 256)
+                .expect("over budget");
+            assert_eq!(res.exceeded_budget_words, Some(300 + i));
+            budget_blobs.push(blob);
+        }
+
+        // Add several Failed entries.
+        let mut failed_blobs = Vec::new();
+        for i in 0..3u8 {
+            let blob = [0xDE, 0xAD, 0xBE, i];
+            let err = cache.get_or_compile_with_root_info(&blob, ShaderStage::Fragment, None);
+            assert!(matches!(err, Err(ShaderBridgeError::Unsupported(_))));
+            failed_blobs.push(blob);
+        }
+
+        // Choose a tight cap that fits all 7 Tier-0 entries plus ~1-2 Compiled entries,
+        // forcing truncation before the remaining Compiled entries.
+        let tight_cap = 2200usize;
+        let outcome = save_shader_cache_to_path_with_cap_and_fp(
+            &cache,
+            &path,
+            tight_cap,
+            SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+        )
+        .expect("priority bounded save");
+        assert!(outcome.saved);
+        assert!(outcome.truncated_at_cap);
+        assert!(outcome.saved_bytes <= tight_cap as u64);
+        assert!(outcome.saved_entries >= 7);
+        assert!(outcome.saved_entries < 13);
+
+        let (reloaded, load_outcome) = ShaderCache::load_from_path(&path);
+        assert_eq!(load_outcome.status, ShaderDiskCacheLoadStatus::Loaded);
+        assert_eq!(load_outcome.loaded_exceeded_budget, 4);
+        assert_eq!(load_outcome.loaded_failed, 3);
+        assert!(load_outcome.loaded_compiled < 6);
+        assert_eq!(reloaded.len() as u64, outcome.saved_entries);
+
+        // Verify every ExceededBudget and Failed entry survived truncation.
+        for (i, blob) in budget_blobs.iter().enumerate() {
+            let hit = reloaded
+                .get_or_compile_with_root_info_and_budget(blob, ShaderStage::Vertex, None, 256)
+                .expect("budget entry preserved");
+            assert!(hit.cache_hit);
+            assert_eq!(hit.exceeded_budget_words, Some(300 + i));
+        }
+        for blob in &failed_blobs {
+            let err = reloaded.get_or_compile_with_root_info(blob, ShaderStage::Fragment, None);
+            assert!(matches!(err, Err(ShaderBridgeError::Unsupported(_))));
+        }
+        assert_eq!(reloaded.budget_hits(), 4);
+        assert_eq!(reloaded.negative_hits(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fail_closed_legacy_v1_corrupt_zstd_trailing_and_decompression_bomb() {
+        let dir = unique_temp_dir("fail-closed");
         let path = dir.join("cache.spvcache");
 
         // Missing file -> Missing status, empty cache.
         let (missing_cache, missing_outcome) = ShaderCache::load_from_path(&path);
         assert_eq!(missing_outcome.status, ShaderDiskCacheLoadStatus::Missing);
         assert!(missing_cache.is_empty());
+
+        // Legacy v1 header (both exact 88 bytes and >= 96 bytes with version = 1) -> VersionMismatch.
+        let mut legacy_v1_short = vec![0u8; 88];
+        legacy_v1_short[0..8].copy_from_slice(&SHADER_CACHE_MAGIC);
+        legacy_v1_short[8..12].copy_from_slice(&1u32.to_le_bytes());
+        legacy_v1_short[12..44].copy_from_slice(&SHADER_CACHE_TRANSLATOR_FINGERPRINT);
+        fs::write(&path, &legacy_v1_short).unwrap();
+        let (c, o) = ShaderCache::load_from_path(&path);
+        assert_eq!(o.status, ShaderDiskCacheLoadStatus::VersionMismatch);
+        assert!(c.is_empty());
+        assert!(inspect_shader_cache_header(&path).is_none());
+
+        let mut legacy_v1_long = vec![0u8; 128];
+        legacy_v1_long[0..8].copy_from_slice(&SHADER_CACHE_MAGIC);
+        legacy_v1_long[8..12].copy_from_slice(&1u32.to_le_bytes());
+        legacy_v1_long[12..44].copy_from_slice(&SHADER_CACHE_TRANSLATOR_FINGERPRINT);
+        fs::write(&path, &legacy_v1_long).unwrap();
+        let (c, o) = ShaderCache::load_from_path(&path);
+        assert_eq!(o.status, ShaderDiskCacheLoadStatus::VersionMismatch);
+        assert!(c.is_empty());
+        assert!(
+            !inspect_shader_cache_header(&path)
+                .unwrap()
+                .matches_current_build
+        );
 
         let blob = spirv_bytes(6);
         let cache = ShaderCache::new();
@@ -969,7 +1501,7 @@ mod tests {
         assert_eq!(o.status, ShaderDiskCacheLoadStatus::Corrupt);
         assert!(c.is_empty());
 
-        // Trailing garbage byte.
+        // Trailing garbage byte past compressed_len.
         let mut trailing = valid.clone();
         trailing.push(0xAA);
         fs::write(&path, &trailing).unwrap();
@@ -977,7 +1509,7 @@ mod tests {
         assert_eq!(o.status, ShaderDiskCacheLoadStatus::Corrupt);
         assert!(c.is_empty());
 
-        // Flipped payload bit -> BLAKE3 mismatch.
+        // Flipped compressed payload bit -> BLAKE3 ChecksumMismatch (rejected before zstd).
         let mut flipped = valid.clone();
         let last = flipped.len() - 1;
         flipped[last] ^= 0x80;
@@ -986,7 +1518,103 @@ mod tests {
         assert_eq!(o.status, ShaderDiskCacheLoadStatus::ChecksumMismatch);
         assert!(c.is_empty());
 
-        // Oversize file cap.
+        // Valid BLAKE3 checksum wrapping corrupt zstd bytes -> Corrupt.
+        let corrupt_zstd = b"not-a-valid-zstd-frame";
+        let corrupt_zstd_file =
+            make_v2_file_bytes(SHADER_CACHE_TRANSLATOR_FINGERPRINT, 0, corrupt_zstd, 0);
+        fs::write(&path, &corrupt_zstd_file).unwrap();
+        let (c, o) = ShaderCache::load_from_path(&path);
+        assert_eq!(o.status, ShaderDiskCacheLoadStatus::Corrupt);
+        assert!(c.is_empty());
+
+        // Valid zstd frame followed by trailing garbage byte with valid checksum -> Corrupt.
+        let mut trailing_inside_zstd = valid[SHADER_CACHE_HEADER_LEN..].to_vec();
+        trailing_inside_zstd.push(0x55);
+        let orig_hdr = parse_header(&valid).unwrap();
+        let trailing_zstd_file = make_v2_file_bytes(
+            SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+            orig_hdr.entry_count,
+            &trailing_inside_zstd,
+            orig_hdr.uncompressed_len,
+        );
+        fs::write(&path, &trailing_zstd_file).unwrap();
+        let (c, o) = ShaderCache::load_from_path(&path);
+        assert_eq!(o.status, ShaderDiskCacheLoadStatus::Corrupt);
+        assert!(c.is_empty());
+
+        // Concatenated second empty zstd frame with valid checksum -> Corrupt.
+        let empty_frame = zstd::bulk::compress(&[], ZSTD_COMPRESSION_LEVEL).unwrap();
+        let mut double_frame = valid[SHADER_CACHE_HEADER_LEN..].to_vec();
+        double_frame.extend_from_slice(&empty_frame);
+        let double_frame_file = make_v2_file_bytes(
+            SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+            orig_hdr.entry_count,
+            &double_frame,
+            orig_hdr.uncompressed_len,
+        );
+        fs::write(&path, &double_frame_file).unwrap();
+        let (c, o) = ShaderCache::load_from_path(&path);
+        assert_eq!(o.status, ShaderDiskCacheLoadStatus::Corrupt);
+        assert!(c.is_empty());
+
+        // Declared uncompressed_len exceeding cap -> Oversize (rejected before zstd).
+        let huge_declared = make_v2_file_bytes(
+            SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+            0,
+            &empty_frame,
+            (MAX_SHADER_CACHE_UNCOMPRESSED_BYTES as u64).saturating_add(1),
+        );
+        fs::write(&path, &huge_declared).unwrap();
+        let (c, o) = ShaderCache::load_from_path(&path);
+        assert_eq!(o.status, ShaderDiskCacheLoadStatus::Oversize);
+        assert!(c.is_empty());
+
+        // Actual decompressed payload larger than declared uncompressed_len (decompression bomb)
+        // -> Corrupt without panicking or OOM.
+        let bomb_raw = vec![0u8; 256 * 1024];
+        let bomb_compressed = zstd::bulk::compress(&bomb_raw, ZSTD_COMPRESSION_LEVEL).unwrap();
+        let bomb_underdeclared = make_v2_file_bytes(
+            SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+            0,
+            &bomb_compressed,
+            1024,
+        );
+        fs::write(&path, &bomb_underdeclared).unwrap();
+        let (c, o) = ShaderCache::load_from_path(&path);
+        assert_eq!(o.status, ShaderDiskCacheLoadStatus::Corrupt);
+        assert!(c.is_empty());
+
+        // Decompression bomb exceeding explicit max_uncompressed_bytes cap -> Oversize.
+        let bomb_capped = make_v2_file_bytes(
+            SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+            0,
+            &bomb_compressed,
+            bomb_raw.len() as u64,
+        );
+        fs::write(&path, &bomb_capped).unwrap();
+        let (c, o) = load_shader_cache_from_path_with_caps_and_fp(
+            &path,
+            MAX_SHADER_CACHE_BYTES,
+            64 * 1024,
+            SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+        );
+        assert_eq!(o.status, ShaderDiskCacheLoadStatus::Oversize);
+        assert!(c.is_empty());
+
+        // Valid-checksum zstd zeros payload with forged entry_count = u32::MAX must not trigger
+        // an unbounded HashMap::with_capacity allocation and must fail closed to Corrupt + empty.
+        let forged_count_file = make_v2_file_bytes(
+            SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+            u32::MAX,
+            &bomb_compressed,
+            bomb_raw.len() as u64,
+        );
+        fs::write(&path, &forged_count_file).unwrap();
+        let (c, o) = ShaderCache::load_from_path(&path);
+        assert_eq!(o.status, ShaderDiskCacheLoadStatus::Corrupt);
+        assert!(c.is_empty());
+
+        // Oversize compressed file cap -> Oversize.
         fs::write(&path, &valid).unwrap();
         let (c, o) = load_shader_cache_from_path_with_cap_and_fp(
             &path,
@@ -1005,8 +1633,8 @@ mod tests {
         let path = dir.join("bounded.spvcache");
 
         let cache = ShaderCache::new();
-        for i in 0..8usize {
-            let blob = spirv_bytes(8 + i);
+        for i in 0..8u32 {
+            let blob = pseudo_random_spirv_bytes(64, 100 + i);
             cache
                 .get_or_compile_with_root_info(&blob, ShaderStage::Compute, None)
                 .expect("compile");
@@ -1014,19 +1642,31 @@ mod tests {
         let outcome = save_shader_cache_to_path_with_cap_and_fp(
             &cache,
             &path,
-            260,
+            1024,
             SHADER_CACHE_TRANSLATOR_FINGERPRINT,
         )
         .expect("bounded save");
         assert!(outcome.saved);
         assert!(outcome.truncated_at_cap);
-        assert!(outcome.saved_bytes <= 260);
+        assert!(outcome.saved_bytes <= 1024);
         assert!(outcome.saved_entries < 8);
         assert!(outcome.saved_entries > 0);
 
         let (reloaded, load_outcome) = ShaderCache::load_from_path(&path);
         assert_eq!(load_outcome.status, ShaderDiskCacheLoadStatus::Loaded);
         assert_eq!(reloaded.len() as u64, outcome.saved_entries);
+
+        // Verify encode_shader_cache_entries also enforces format v2 and priority ordering.
+        let (_, entries) = cache.snapshot_entries_with_gen();
+        let (encoded, enc_outcome) =
+            encode_shader_cache_entries(&entries, SHADER_CACHE_TRANSLATOR_FINGERPRINT, 1024)
+                .expect("encode");
+        assert!(enc_outcome.truncated_at_cap);
+        assert_eq!(encoded.len() as u64, enc_outcome.saved_bytes);
+        let (decoded, dec_outcome) =
+            decode_shader_cache_bytes(&encoded, SHADER_CACHE_TRANSLATOR_FINGERPRINT);
+        assert_eq!(dec_outcome.status, ShaderDiskCacheLoadStatus::Loaded);
+        assert_eq!(decoded.len() as u64, enc_outcome.saved_entries);
 
         let pc = Path::new("vk_pipeline_cache.bin");
         assert_eq!(
@@ -1076,6 +1716,17 @@ mod tests {
         assert_eq!(reloaded.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constants_match_v2_limits() {
+        assert_eq!(SHADER_CACHE_FORMAT_VERSION, 2);
+        assert_eq!(SHADER_CACHE_HEADER_LEN, 96);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(MAX_SHADER_CACHE_BYTES, 2 * 1024 * 1024 * 1024);
+            assert_eq!(MAX_SHADER_CACHE_UNCOMPRESSED_BYTES, 8 * 1024 * 1024 * 1024);
+        }
     }
 }
 

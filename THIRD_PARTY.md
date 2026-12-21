@@ -39,7 +39,7 @@ Adapted from Gantry (`tools/privacy_scan.py` and `tools/visual_check.py`, MIT Li
 | `thiserror` | `2` | MIT OR Apache-2.0 | `nyxia-vfs`, `nyxia-os`, `nyxia-hle`, `nyxia-d3d12` |
 | `ureq` | `3` | MIT OR Apache-2.0 | `nyxia-app` (`rustls`, `json`, `default-features = false`) |
 | `windows-sys` | `0.61` | MIT OR Apache-2.0 | `nyxia-os` (`cfg(windows)`) |
-| `zstd` | `0.13` | MIT | `nyxia-vfs` |
+| `zstd` | `0.13` | MIT | `nyxia-vfs`, `nyxia-d3d12` |
 
 ## Data & Test Assets
 

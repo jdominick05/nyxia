@@ -72,8 +72,8 @@ pub use shader::{
     ShaderBridgeError, ShaderCache, ShaderCacheKey, ShaderCacheStats, ShaderCompileResult,
 };
 pub use shader_disk_cache::{
-    MAX_SHADER_CACHE_BYTES, SHADER_CACHE_FORMAT_VERSION, SHADER_CACHE_HEADER_LEN,
-    SHADER_CACHE_MAGIC, ShaderCacheHeaderInfo, ShaderDiskCacheLoadOutcome,
+    MAX_SHADER_CACHE_BYTES, MAX_SHADER_CACHE_UNCOMPRESSED_BYTES, SHADER_CACHE_FORMAT_VERSION,
+    SHADER_CACHE_HEADER_LEN, SHADER_CACHE_MAGIC, ShaderCacheHeaderInfo, ShaderDiskCacheLoadOutcome,
     ShaderDiskCacheLoadStatus, ShaderDiskCacheSaveOutcome, inspect_shader_cache_header,
     load_shader_cache_from_path, save_shader_cache_to_path, sibling_shader_cache_path,
 };

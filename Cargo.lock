@@ -2086,6 +2086,7 @@ dependencies = [
  "gantry-host-api",
  "gfx10-spv",
  "thiserror 2.0.21",
+ "zstd",
 ]
 
 [[package]]
