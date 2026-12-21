@@ -323,6 +323,63 @@ impl PipelineCacheSummary {
     }
 }
 
+/// Privacy-safe summary of persistent SPIR-V `ShaderCache` loading, runtime hits/misses, and save.
+///
+/// Intentionally contains no host file paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ShaderCacheSummary {
+    /// Load status token (`"loaded"`, `"missing"`, `"corrupt"`, `"version_mismatch"`,
+    /// `"fingerprint_mismatch"`, `"checksum_mismatch"`, `"oversize"`, `"read_failed"`, or `"disabled"`).
+    pub(crate) load_outcome: String,
+    /// Number of compiled SPIR-V entries loaded from disk.
+    pub(crate) loaded_compiled: u64,
+    /// Number of budget-exceeded negative entries loaded from disk.
+    pub(crate) loaded_exceeded_budget: u64,
+    /// Number of compilation-failure negative entries loaded from disk.
+    pub(crate) loaded_failed: u64,
+    /// Total cache hits recorded during the session.
+    pub(crate) hits: u64,
+    /// Total cache misses recorded during the session.
+    pub(crate) misses: u64,
+    /// Negative cache hits on deterministic compilation failures.
+    pub(crate) negative_hits: u64,
+    /// Cache hits that short-circuited due to cached budget-exceeded word counts.
+    pub(crate) budget_hits: u64,
+    /// Whether the cache file was written and renamed during teardown.
+    pub(crate) saved: bool,
+    /// Number of entries serialized into the saved file.
+    pub(crate) saved_entries: u64,
+    /// Total bytes written when saved.
+    pub(crate) saved_bytes: u64,
+}
+
+impl ShaderCacheSummary {
+    /// Construct a privacy-safe summary from load outcome, runtime stats, and save outcome.
+    pub(crate) fn from_outcomes(
+        load: nyxia_d3d12::ShaderDiskCacheLoadOutcome,
+        stats: nyxia_d3d12::ShaderCacheStats,
+        save: Option<nyxia_d3d12::ShaderDiskCacheSaveOutcome>,
+    ) -> Self {
+        let (saved, saved_entries, saved_bytes) = match save {
+            Some(o) => (o.saved, o.saved_entries, o.saved_bytes),
+            None => (false, 0, 0),
+        };
+        Self {
+            load_outcome: load.status.as_str().to_string(),
+            loaded_compiled: load.loaded_compiled,
+            loaded_exceeded_budget: load.loaded_exceeded_budget,
+            loaded_failed: load.loaded_failed,
+            hits: stats.hits,
+            misses: stats.misses,
+            negative_hits: stats.negative_hits,
+            budget_hits: stats.budget_hits,
+            saved,
+            saved_entries,
+            saved_bytes,
+        }
+    }
+}
+
 /// Deterministic, privacy-safe summary written by `--probe-summary-json <PATH>` (schema v1).
 ///
 /// Field declaration order is the JSON serialization order. The summary intentionally contains
@@ -385,6 +442,9 @@ pub(crate) struct BootProbeSummary {
     /// Privacy-safe `VkPipelineCache` initialization diagnostics (omitted when `--pipeline-cache` was not supplied).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pipeline_cache: Option<PipelineCacheSummary>,
+    /// Privacy-safe persistent SPIR-V `ShaderCache` diagnostics (omitted when no shader cache path was active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shader_cache: Option<ShaderCacheSummary>,
 }
 
 impl BootProbeSummary {
@@ -424,6 +484,7 @@ impl BootProbeSummary {
             fssm_shader_compilation: FssmShaderCompilationSummary::default(),
             upload_flush: UploadFlushSummary::default(),
             pipeline_cache: None,
+            shader_cache: None,
         }
     }
 }
@@ -725,6 +786,7 @@ mod tests {
             fssm_shader_compilation: FssmShaderCompilationSummary::default(),
             upload_flush: UploadFlushSummary::default(),
             pipeline_cache: None,
+            shader_cache: None,
         }
     }
 
@@ -1641,5 +1703,60 @@ mod tests {
             assert!(!json.contains(&host_temp_dir));
             assert!(!json.contains("vk_pipeline_cache.bin"));
         }
+    }
+
+    #[test]
+    fn shader_cache_summary_json_is_backward_compatible_and_privacy_safe() {
+        let without = sample_summary(BootStage::Entry, BootProbeStatus::Exited, Some(0), None);
+        let without_value = serde_json::to_value(&without).expect("serialize without");
+        assert!(without_value.get("shader_cache").is_none());
+        let decoded_without: BootProbeSummary =
+            serde_json::from_value(without_value).expect("deserialize without");
+        assert_eq!(decoded_without.shader_cache, None);
+
+        let mut with_sc = sample_summary(BootStage::Entry, BootProbeStatus::Exited, Some(0), None);
+        let load = nyxia_d3d12::ShaderDiskCacheLoadOutcome {
+            status: nyxia_d3d12::ShaderDiskCacheLoadStatus::Loaded,
+            loaded_compiled: 4,
+            loaded_exceeded_budget: 1,
+            loaded_failed: 2,
+            file_bytes: 1024,
+        };
+        let stats = nyxia_d3d12::ShaderCacheStats {
+            loaded_compiled: 4,
+            loaded_exceeded_budget: 1,
+            loaded_failed: 2,
+            hits: 10,
+            misses: 3,
+            negative_hits: 2,
+            budget_hits: 1,
+            entries: 10,
+            dirty: false,
+        };
+        let save = nyxia_d3d12::ShaderDiskCacheSaveOutcome {
+            saved: true,
+            saved_entries: 10,
+            saved_bytes: 2048,
+            truncated_at_cap: false,
+        };
+        with_sc.shader_cache = Some(ShaderCacheSummary::from_outcomes(load, stats, Some(save)));
+        let sc_json = serde_json::to_string(&with_sc).expect("serialize with shader_cache");
+        let sc_value: serde_json::Value = serde_json::from_str(&sc_json).expect("parse");
+        let sc = &sc_value["shader_cache"];
+        assert_eq!(sc["load_outcome"], "loaded");
+        assert_eq!(sc["loaded_compiled"], 4);
+        assert_eq!(sc["loaded_exceeded_budget"], 1);
+        assert_eq!(sc["loaded_failed"], 2);
+        assert_eq!(sc["hits"], 10);
+        assert_eq!(sc["misses"], 3);
+        assert_eq!(sc["negative_hits"], 2);
+        assert_eq!(sc["budget_hits"], 1);
+        assert_eq!(sc["saved"], true);
+        assert_eq!(sc["saved_entries"], 10);
+        assert_eq!(sc["saved_bytes"], 2048);
+        assert!(!sc_json.contains(".spvcache"));
+        let decoded: BootProbeSummary =
+            serde_json::from_str(&sc_json).expect("round-trip shader_cache summary");
+        assert_eq!(decoded.shader_cache, with_sc.shader_cache);
     }
 }

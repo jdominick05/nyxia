@@ -1,6 +1,7 @@
 //! Clean-room shader container (`NYXS`) & SPIR-V bridge with BLAKE3 caching.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -696,27 +697,211 @@ impl CompiledSpirv {
     }
 }
 
+/// Cache key `(blake3_digest, stage_tag)` used by [`ShaderCache`] and disk persistence.
+pub type ShaderCacheKey = ([u8; 32], u8);
+
+/// Discriminant for deterministic compilation failures stored in [`ShaderCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CachedShaderErrorKind {
+    /// Input blob or container was malformed.
+    Malformed = 0,
+    /// Shader stage, format, or feature is unsupported.
+    Unsupported = 1,
+    /// DXIL (SM 6.x) shader feature is unsupported.
+    UnsupportedDxil = 2,
+    /// `gfx10-spv` IR or SPIR-V emission failed deterministically.
+    Gfx10Spv = 3,
+}
+
+impl CachedShaderErrorKind {
+    /// Decode a serialized discriminant byte.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Malformed),
+            1 => Some(Self::Unsupported),
+            2 => Some(Self::UnsupportedDxil),
+            3 => Some(Self::Gfx10Spv),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CachedGfx10Error {
+    NotDxbc,
+    Malformed(&'static str),
+    Isa { offset: usize, reason: &'static str },
+    Unsupported { offset: usize, what: &'static str },
+}
+
+impl CachedGfx10Error {
+    fn from_shader_error(err: &gfx10_spv::ShaderError) -> Self {
+        match err {
+            gfx10_spv::ShaderError::NotDxbc => Self::NotDxbc,
+            gfx10_spv::ShaderError::Malformed(msg) => Self::Malformed(msg),
+            gfx10_spv::ShaderError::Isa { offset, reason } => Self::Isa {
+                offset: *offset,
+                reason,
+            },
+            gfx10_spv::ShaderError::Unsupported { offset, what } => Self::Unsupported {
+                offset: *offset,
+                what,
+            },
+        }
+    }
+
+    fn to_shader_error(&self) -> gfx10_spv::ShaderError {
+        match self {
+            Self::NotDxbc => gfx10_spv::ShaderError::NotDxbc,
+            Self::Malformed(msg) => gfx10_spv::ShaderError::Malformed(msg),
+            Self::Isa { offset, reason } => gfx10_spv::ShaderError::Isa {
+                offset: *offset,
+                reason,
+            },
+            Self::Unsupported { offset, what } => gfx10_spv::ShaderError::Unsupported {
+                offset: *offset,
+                what,
+            },
+        }
+    }
+}
+
+/// Entry stored inside [`ShaderCache`] (positive compiled module or deterministic rejection).
 #[derive(Clone)]
-struct CachedSpirv {
-    words: Arc<Vec<u32>>,
-    required_subgroup_size: Option<u32>,
+pub(crate) enum CachedShaderEntry {
+    Compiled {
+        words: Arc<Vec<u32>>,
+        required_subgroup_size: Option<u32>,
+    },
+    ExceededBudget {
+        word_count: usize,
+    },
+    Failed {
+        kind: CachedShaderErrorKind,
+        message: String,
+        static_label: Option<&'static str>,
+        gfx10_error: Option<CachedGfx10Error>,
+    },
+}
+
+impl CachedShaderEntry {
+    pub(crate) fn from_disk_failure(kind: CachedShaderErrorKind, message: String) -> Self {
+        Self::Failed {
+            kind,
+            message,
+            static_label: None,
+            gfx10_error: None,
+        }
+    }
+
+    fn from_bridge_error(err: &ShaderBridgeError) -> Self {
+        match err {
+            ShaderBridgeError::Malformed(msg) => Self::Failed {
+                kind: CachedShaderErrorKind::Malformed,
+                message: (*msg).to_owned(),
+                static_label: Some(msg),
+                gfx10_error: None,
+            },
+            ShaderBridgeError::Unsupported(msg) => Self::Failed {
+                kind: CachedShaderErrorKind::Unsupported,
+                message: (*msg).to_owned(),
+                static_label: Some(msg),
+                gfx10_error: None,
+            },
+            ShaderBridgeError::UnsupportedDxil(msg) => Self::Failed {
+                kind: CachedShaderErrorKind::UnsupportedDxil,
+                message: (*msg).to_owned(),
+                static_label: Some(msg),
+                gfx10_error: None,
+            },
+            ShaderBridgeError::Gfx10Spv(inner) => Self::Failed {
+                kind: CachedShaderErrorKind::Gfx10Spv,
+                message: inner.to_string(),
+                static_label: None,
+                gfx10_error: Some(CachedGfx10Error::from_shader_error(inner)),
+            },
+        }
+    }
+
+    fn reconstruct_error(
+        kind: CachedShaderErrorKind,
+        static_label: Option<&'static str>,
+        gfx10_error: Option<&CachedGfx10Error>,
+    ) -> ShaderBridgeError {
+        match kind {
+            CachedShaderErrorKind::Malformed => ShaderBridgeError::Malformed(
+                static_label.unwrap_or("cached malformed shader error"),
+            ),
+            CachedShaderErrorKind::Unsupported => ShaderBridgeError::Unsupported(
+                static_label.unwrap_or("cached unsupported shader error"),
+            ),
+            CachedShaderErrorKind::UnsupportedDxil => ShaderBridgeError::UnsupportedDxil(
+                static_label.unwrap_or("cached unsupported DXIL shader error"),
+            ),
+            CachedShaderErrorKind::Gfx10Spv => {
+                let inner = gfx10_error.as_ref().map_or(
+                    gfx10_spv::ShaderError::Unsupported {
+                        offset: 0,
+                        what: "cached gfx10-spv error",
+                    },
+                    |err| err.to_shader_error(),
+                );
+                ShaderBridgeError::Gfx10Spv(inner)
+            }
+        }
+    }
+}
+
+/// Snapshot of runtime statistics for [`ShaderCache`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShaderCacheStats {
+    /// Compiled SPIR-V entries loaded from disk.
+    pub loaded_compiled: u64,
+    /// Budget-exceeded negative entries loaded from disk.
+    pub loaded_exceeded_budget: u64,
+    /// Failed-compilation negative entries loaded from disk.
+    pub loaded_failed: u64,
+    /// Total cache hits (compiled + budget-exceeded + failed).
+    pub hits: u64,
+    /// Total cache misses (fresh compilations attempted).
+    pub misses: u64,
+    /// Negative cache hits on deterministic compilation failures.
+    pub negative_hits: u64,
+    /// Cache hits that short-circuited due to a cached budget-exceeded word count.
+    pub budget_hits: u64,
+    /// Total entries currently held in memory.
+    pub entries: usize,
+    /// Whether new entries were added since creation or last save.
+    pub dirty: bool,
 }
 
 /// Result of resolving a shader blob through [`ShaderCache`].
 pub struct ShaderCompileResult {
-    /// Compiled or cached SPIR-V words.
+    /// Compiled or cached SPIR-V words (empty when `exceeded_budget_words` is `Some`).
     pub words: Arc<Vec<u32>>,
     /// Optional required subgroup size emitted by `gfx10-spv` (e.g. `Some(64)` for Wave64).
     pub required_subgroup_size: Option<u32>,
     /// `true` if returned from the in-memory BLAKE3 cache; `false` if freshly compiled.
     pub cache_hit: bool,
+    /// When `Some(word_count)`, the module exceeded the requested host SPIR-V word budget
+    /// (`words` is intentionally empty to avoid retaining or allocating oversized modules).
+    pub exceeded_budget_words: Option<usize>,
 }
 
-/// In-memory BLAKE3-keyed cache of compiled SPIR-V modules.
+/// In-memory BLAKE3-keyed cache of compiled SPIR-V modules and deterministic rejections.
 pub struct ShaderCache {
-    modules: RwLock<HashMap<([u8; 32], u8), CachedSpirv>>,
+    modules: RwLock<HashMap<ShaderCacheKey, CachedShaderEntry>>,
     hits: AtomicU64,
     misses: AtomicU64,
+    negative_hits: AtomicU64,
+    budget_hits: AtomicU64,
+    loaded_compiled: u64,
+    loaded_exceeded_budget: u64,
+    loaded_failed: u64,
+    dirty_gen: AtomicU64,
+    saved_gen: AtomicU64,
 }
 
 impl Default for ShaderCache {
@@ -732,10 +917,54 @@ impl ShaderCache {
             modules: RwLock::new(HashMap::new()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            negative_hits: AtomicU64::new(0),
+            budget_hits: AtomicU64::new(0),
+            loaded_compiled: 0,
+            loaded_exceeded_budget: 0,
+            loaded_failed: 0,
+            dirty_gen: AtomicU64::new(0),
+            saved_gen: AtomicU64::new(0),
         }
     }
 
-    /// Number of distinct modules currently cached.
+    pub(crate) fn from_loaded_entries(
+        map: HashMap<ShaderCacheKey, CachedShaderEntry>,
+        loaded_compiled: u64,
+        loaded_exceeded_budget: u64,
+        loaded_failed: u64,
+    ) -> Self {
+        Self {
+            modules: RwLock::new(map),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            negative_hits: AtomicU64::new(0),
+            budget_hits: AtomicU64::new(0),
+            loaded_compiled,
+            loaded_exceeded_budget,
+            loaded_failed,
+            dirty_gen: AtomicU64::new(0),
+            saved_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Load a persistent [`ShaderCache`] from `path`, falling back cleanly to an empty cache
+    /// on missing, corrupt, version-mismatched, fingerprint-mismatched, or checksum-mismatched files.
+    #[must_use]
+    pub fn load_from_path(
+        path: &Path,
+    ) -> (Self, crate::shader_disk_cache::ShaderDiskCacheLoadOutcome) {
+        crate::shader_disk_cache::load_shader_cache_from_path(path)
+    }
+
+    /// Atomically persist this cache to `path` if dirty (new entries added since load/save).
+    pub fn save_to_path(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<crate::shader_disk_cache::ShaderDiskCacheSaveOutcome> {
+        crate::shader_disk_cache::save_shader_cache_to_path(self, path)
+    }
+
+    /// Number of distinct entries (compiled + negative) currently cached.
     pub fn len(&self) -> usize {
         self.modules.read().unwrap_or_else(|p| p.into_inner()).len()
     }
@@ -745,7 +974,25 @@ impl ShaderCache {
         self.len() == 0
     }
 
-    /// Total cache hits recorded.
+    /// Whether new entries have been added since creation or the last successful save.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty_gen.load(Ordering::Acquire) > self.saved_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_saved(&self, generation: u64) {
+        self.saved_gen.fetch_max(generation, Ordering::AcqRel);
+    }
+
+    pub(crate) fn snapshot_entries_with_gen(
+        &self,
+    ) -> (u64, Vec<(ShaderCacheKey, CachedShaderEntry)>) {
+        let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
+        let generation = self.dirty_gen.load(Ordering::Acquire);
+        let entries = guard.iter().map(|(&k, v)| (k, v.clone())).collect();
+        (generation, entries)
+    }
+
+    /// Total cache hits recorded (compiled + budget-exceeded + failed).
     pub fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
     }
@@ -753,6 +1000,32 @@ impl ShaderCache {
     /// Total cache misses recorded.
     pub fn misses(&self) -> u64 {
         self.misses.load(Ordering::Relaxed)
+    }
+
+    /// Total negative cache hits on deterministic compilation failures.
+    pub fn negative_hits(&self) -> u64 {
+        self.negative_hits.load(Ordering::Relaxed)
+    }
+
+    /// Total budget-exceeded short-circuit cache hits.
+    pub fn budget_hits(&self) -> u64 {
+        self.budget_hits.load(Ordering::Relaxed)
+    }
+
+    /// Capture a point-in-time snapshot of all cache telemetry counters.
+    #[must_use]
+    pub fn stats(&self) -> ShaderCacheStats {
+        ShaderCacheStats {
+            loaded_compiled: self.loaded_compiled,
+            loaded_exceeded_budget: self.loaded_exceeded_budget,
+            loaded_failed: self.loaded_failed,
+            hits: self.hits(),
+            misses: self.misses(),
+            negative_hits: self.negative_hits(),
+            budget_hits: self.budget_hits(),
+            entries: self.len(),
+            dirty: self.is_dirty(),
+        }
     }
 
     /// Resolve a shader blob (raw SPIR-V or `NYXS` package) into SPIR-V words,
@@ -777,8 +1050,8 @@ impl ShaderCache {
     }
 
     /// Resolve a shader blob into SPIR-V words using an optional [`crate::root_sig::NyrsRootSignature`]
-    /// for DXBC `RootBlock` layout, skipping cache retention when `max_words > 0` and the freshly
-    /// compiled SPIR-V module exceeds `max_words`.
+    /// for DXBC `RootBlock` layout, caching compiled modules, deterministic compilation failures,
+    /// and budget-exceeded word counts without retaining oversized SPIR-V payloads.
     pub fn get_or_compile_with_root_info_and_budget(
         &self,
         bytes: &[u8],
@@ -803,38 +1076,137 @@ impl ShaderCache {
         {
             let guard = self.modules.read().unwrap_or_else(|p| p.into_inner());
             if let Some(cached) = guard.get(&key) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(ShaderCompileResult {
-                    words: Arc::clone(&cached.words),
-                    required_subgroup_size: cached.required_subgroup_size,
-                    cache_hit: true,
-                });
+                match cached {
+                    CachedShaderEntry::Compiled {
+                        words,
+                        required_subgroup_size,
+                    } => {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        let word_count = words.len();
+                        if crate::device::exceeds_host_spirv_word_budget(word_count, max_words) {
+                            self.budget_hits.fetch_add(1, Ordering::Relaxed);
+                            return Ok(ShaderCompileResult {
+                                words: Arc::new(Vec::new()),
+                                required_subgroup_size: *required_subgroup_size,
+                                cache_hit: true,
+                                exceeded_budget_words: Some(word_count),
+                            });
+                        }
+                        return Ok(ShaderCompileResult {
+                            words: Arc::clone(words),
+                            required_subgroup_size: *required_subgroup_size,
+                            cache_hit: true,
+                            exceeded_budget_words: None,
+                        });
+                    }
+                    CachedShaderEntry::ExceededBudget { word_count } => {
+                        if crate::device::exceeds_host_spirv_word_budget(*word_count, max_words) {
+                            self.hits.fetch_add(1, Ordering::Relaxed);
+                            self.budget_hits.fetch_add(1, Ordering::Relaxed);
+                            return Ok(ShaderCompileResult {
+                                words: Arc::new(Vec::new()),
+                                required_subgroup_size: None,
+                                cache_hit: true,
+                                exceeded_budget_words: Some(*word_count),
+                            });
+                        }
+                        // Budget was raised or disabled (`max_words == 0`); treat as miss and recompile.
+                    }
+                    CachedShaderEntry::Failed {
+                        kind,
+                        static_label,
+                        gfx10_error,
+                        ..
+                    } => {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        self.negative_hits.fetch_add(1, Ordering::Relaxed);
+                        return Err(CachedShaderEntry::reconstruct_error(
+                            *kind,
+                            *static_label,
+                            gfx10_error.as_ref(),
+                        ));
+                    }
+                }
             }
         }
 
-        let compiled = compile_shader_blob_with_root_meta(bytes, expected_stage, root_sig)?;
-        let exceeds_budget =
-            crate::device::exceeds_host_spirv_word_budget(compiled.words.len(), max_words);
-        let cached = CachedSpirv {
+        let compiled = match compile_shader_blob_with_root_meta(bytes, expected_stage, root_sig) {
+            Ok(compiled) => compiled,
+            Err(err) => {
+                let entry = CachedShaderEntry::from_bridge_error(&err);
+                let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
+                if guard.get(&key).is_none_or(|existing| {
+                    matches!(existing, CachedShaderEntry::ExceededBudget { .. })
+                }) {
+                    guard.insert(key, entry);
+                    self.dirty_gen.fetch_add(1, Ordering::AcqRel);
+                }
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return Err(err);
+            }
+        };
+        let word_count = compiled.words.len();
+        let exceeds_budget = crate::device::exceeds_host_spirv_word_budget(word_count, max_words);
+        if exceeds_budget {
+            drop(compiled.words);
+            let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
+            let should_store = match guard.get(&key) {
+                None => true,
+                Some(CachedShaderEntry::ExceededBudget { word_count: prev }) => *prev != word_count,
+                Some(CachedShaderEntry::Compiled { .. } | CachedShaderEntry::Failed { .. }) => {
+                    false
+                }
+            };
+            if should_store {
+                guard.insert(key, CachedShaderEntry::ExceededBudget { word_count });
+                self.dirty_gen.fetch_add(1, Ordering::AcqRel);
+            }
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(ShaderCompileResult {
+                words: Arc::new(Vec::new()),
+                required_subgroup_size: compiled.required_subgroup_size,
+                cache_hit: false,
+                exceeded_budget_words: Some(word_count),
+            });
+        }
+        let cached = CachedShaderEntry::Compiled {
             words: Arc::new(compiled.words),
             required_subgroup_size: compiled.required_subgroup_size,
         };
-        if exceeds_budget {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return Ok(ShaderCompileResult {
-                words: cached.words,
-                required_subgroup_size: cached.required_subgroup_size,
-                cache_hit: false,
-            });
-        }
         let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
-        let entry = guard.entry(key).or_insert_with(|| cached.clone());
+        let replaced = match guard.get(&key) {
+            None | Some(CachedShaderEntry::ExceededBudget { .. }) => {
+                guard.insert(key, cached.clone());
+                self.dirty_gen.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+            Some(CachedShaderEntry::Compiled { .. } | CachedShaderEntry::Failed { .. }) => false,
+        };
         self.misses.fetch_add(1, Ordering::Relaxed);
-        Ok(ShaderCompileResult {
-            words: Arc::clone(&entry.words),
-            required_subgroup_size: entry.required_subgroup_size,
-            cache_hit: false,
-        })
+        let _ = replaced;
+        match guard.get(&key) {
+            Some(CachedShaderEntry::Compiled {
+                words,
+                required_subgroup_size,
+            }) => Ok(ShaderCompileResult {
+                words: Arc::clone(words),
+                required_subgroup_size: *required_subgroup_size,
+                cache_hit: false,
+                exceeded_budget_words: None,
+            }),
+            _ => match cached {
+                CachedShaderEntry::Compiled {
+                    words,
+                    required_subgroup_size,
+                } => Ok(ShaderCompileResult {
+                    words,
+                    required_subgroup_size,
+                    cache_hit: false,
+                    exceeded_budget_words: None,
+                }),
+                _ => unreachable!(),
+            },
+        }
     }
 
     /// Resolve a shader blob into SPIR-V words using an optional [`crate::root_sig::NyrsRootSignature`]
@@ -950,49 +1322,90 @@ mod tests {
         assert_eq!(cache.misses(), 1);
         assert_eq!(cache.hits(), 2);
 
-        // Failures must not increment hits or misses.
+        // Blobs shorter than 4 bytes fail before hashing and do not affect hit/miss counters.
         let err = cache.get_or_compile_with_root_info(&[0u8; 2], ShaderStage::Compute, None);
         assert!(matches!(err, Err(ShaderBridgeError::Malformed(_))));
         assert_eq!(cache.misses(), 1);
         assert_eq!(cache.hits(), 2);
-        let err_bad = cache.get_or_compile_with_root_info(
-            &[0xDE, 0xAD, 0xBE, 0xEF],
-            ShaderStage::Compute,
-            None,
-        );
+
+        // Deterministic failure (>= 4 bytes) is negatively cached on miss, then hits without recompiling.
+        let bad_blob = [0xDE, 0xAD, 0xBE, 0xEF];
+        let err_bad = cache.get_or_compile_with_root_info(&bad_blob, ShaderStage::Compute, None);
         assert!(matches!(err_bad, Err(ShaderBridgeError::Unsupported(_))));
-        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.misses(), 2);
         assert_eq!(cache.hits(), 2);
+        assert_eq!(cache.negative_hits(), 0);
+        assert!(cache.is_dirty());
+
+        let err_bad_hit =
+            cache.get_or_compile_with_root_info(&bad_blob, ShaderStage::Compute, None);
+        assert!(matches!(
+            err_bad_hit,
+            Err(ShaderBridgeError::Unsupported(
+                "unrecognized shader blob (expected SPIR-V magic, NYXS container, or DXBC container)"
+            ))
+        ));
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.hits(), 3);
+        assert_eq!(cache.negative_hits(), 1);
     }
 
     #[test]
-    fn shader_cache_does_not_retain_budget_exceeded_module() {
+    fn shader_cache_caches_budget_exceeded_without_retaining_words_and_recompiles_when_raised() {
         let cache = ShaderCache::new();
         let blob = synthetic_spirv_bytes(); // 5 words
 
         let over = cache
             .get_or_compile_with_root_info_and_budget(&blob, ShaderStage::Compute, None, 4)
-            .expect("returns compiled words for caller budget check");
+            .expect("returns budget-exceeded outcome without retaining module");
         assert!(!over.cache_hit);
-        assert_eq!(over.words.len(), 5);
-        assert_eq!(cache.len(), 0);
+        assert!(over.words.is_empty());
+        assert_eq!(over.exceeded_budget_words, Some(5));
+        assert_eq!(cache.len(), 1);
         assert_eq!(cache.misses(), 1);
         assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.budget_hits(), 0);
 
+        // Subsequent lookup within the same tight budget hits cache immediately.
+        let over_hit = cache
+            .get_or_compile_with_root_info_and_budget(&blob, ShaderStage::Compute, None, 4)
+            .expect("returns cached budget-exceeded outcome");
+        assert!(over_hit.cache_hit);
+        assert!(over_hit.words.is_empty());
+        assert_eq!(over_hit.exceeded_budget_words, Some(5));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.budget_hits(), 1);
+
+        // Raising max_words to 5 bypasses the stale budget rejection and caches the compiled module.
         let exact = cache
             .get_or_compile_with_root_info_and_budget(&blob, ShaderStage::Compute, None, 5)
-            .expect("exact limit caches module");
+            .expect("exact limit recompiles and caches module");
         assert!(!exact.cache_hit);
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.misses(), 2);
-        assert_eq!(cache.hits(), 0);
-
-        let hit = cache
-            .get_or_compile_with_root_info_and_budget(&blob, ShaderStage::Compute, None, 5)
-            .expect("subsequent call hits cache");
-        assert!(hit.cache_hit);
+        assert_eq!(exact.exceeded_budget_words, None);
+        assert_eq!(exact.words.len(), 5);
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.misses(), 2);
         assert_eq!(cache.hits(), 1);
+
+        let hit = cache
+            .get_or_compile_with_root_info_and_budget(&blob, ShaderStage::Compute, None, 5)
+            .expect("subsequent call hits compiled cache entry");
+        assert!(hit.cache_hit);
+        assert_eq!(hit.exceeded_budget_words, None);
+        assert_eq!(hit.words.len(), 5);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.hits(), 2);
+
+        // Lowering max_words below the cached compiled entry still reports exceeded_budget_words.
+        let lowered = cache
+            .get_or_compile_with_root_info_and_budget(&blob, ShaderStage::Compute, None, 3)
+            .expect("lowered budget short-circuits against compiled entry word count");
+        assert!(lowered.cache_hit);
+        assert!(lowered.words.is_empty());
+        assert_eq!(lowered.exceeded_budget_words, Some(5));
+        assert_eq!(cache.budget_hits(), 2);
     }
 }

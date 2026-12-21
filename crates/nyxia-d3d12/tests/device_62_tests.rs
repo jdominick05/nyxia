@@ -1995,9 +1995,10 @@ fn exercise_slot11(dev_ptr: *mut c_void, host: &Arc<PipelineTestHost>) {
     assert_eq!(host.created_ids(), host.destroyed());
 
     // Shared cache counters reflect the same shared shader cache: one miss for the valid
-    // desc plus hits for the host-failure, unsupported-IID, and null-riid calls.
+    // desc, one negatively cached miss for the rejected bad shader, plus hits for the
+    // host-failure, unsupported-IID, and null-riid calls.
     let (len, hits, misses) = cache_stats(dev_ptr);
-    assert_eq!((len, hits, misses), (1, 3, 1));
+    assert_eq!((len, hits, misses), (2, 3, 2));
 
     assert_eq!(unsafe { com_release(rs_ptr) }, 0);
 }

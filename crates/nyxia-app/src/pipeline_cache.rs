@@ -4,7 +4,8 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use gantry_host::vkhost::{PipelineCacheInitStatus, PipelineCacheRejectReason, VkHost};
@@ -557,6 +558,363 @@ impl PipelineCacheSaver {
         if save_res.is_err() {
             (self.warn_fn)("failed to save pipeline cache");
         }
+    }
+}
+
+/// Resolve the persistent SPIR-V shader cache path from explicit `--shader-cache` or sibling
+/// `<pipeline-cache>.spvcache` when `--pipeline-cache` is supplied.
+pub(crate) fn resolve_shader_cache_path(
+    shader_cache_override: Option<&Path>,
+    pipeline_cache_path: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = shader_cache_override {
+        return Some(explicit.to_path_buf());
+    }
+    pipeline_cache_path.map(nyxia_d3d12::sibling_shader_cache_path)
+}
+
+/// Resolve effective `(pipeline_cache_path, shader_cache_path)` for GUI launches.
+///
+/// Honors explicit CLI overrides even if the config toggle is off; otherwise uses
+/// `default_gui_pipeline_cache_path()` and its sibling `.spvcache` when `shader_cache_enabled` is
+/// `true`.
+pub(crate) fn resolve_gui_cache_paths(
+    shader_cache_enabled: bool,
+    pipeline_cache_override: Option<PathBuf>,
+    shader_cache_override: Option<PathBuf>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let pipeline_path = pipeline_cache_override.or_else(|| {
+        if shader_cache_enabled {
+            default_gui_pipeline_cache_path()
+        } else {
+            None
+        }
+    });
+    let shader_path = shader_cache_override.or_else(|| {
+        pipeline_path
+            .as_deref()
+            .map(nyxia_d3d12::sibling_shader_cache_path)
+    });
+    (pipeline_path, shader_path)
+}
+
+/// Format a concise, privacy-safe stderr diagnostic for loading a persistent `ShaderCache`.
+pub(crate) fn format_shader_cache_load_diagnostic(
+    outcome: nyxia_d3d12::ShaderDiskCacheLoadOutcome,
+) -> String {
+    format!(
+        "[nyxia-app] shader_cache load status={} file_bytes={} compiled={} exceeded_budget={} failed={}",
+        outcome.status.as_str(),
+        outcome.file_bytes,
+        outcome.loaded_compiled,
+        outcome.loaded_exceeded_budget,
+        outcome.loaded_failed,
+    )
+}
+
+/// Format a concise, privacy-safe stderr diagnostic for saving a persistent `ShaderCache`.
+pub(crate) fn format_shader_cache_save_diagnostic(
+    outcome: nyxia_d3d12::ShaderDiskCacheSaveOutcome,
+    stats: nyxia_d3d12::ShaderCacheStats,
+) -> String {
+    format!(
+        "[nyxia-app] shader_cache save saved={} entries={} bytes={} truncated={} hits={} misses={} negative_hits={} budget_hits={}",
+        outcome.saved,
+        outcome.saved_entries,
+        outcome.saved_bytes,
+        outcome.truncated_at_cap,
+        stats.hits,
+        stats.misses,
+        stats.negative_hits,
+        stats.budget_hits,
+    )
+}
+
+/// Default interval between background persistent `ShaderCache` checkpoint writes.
+pub(crate) const SHADER_CACHE_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Format a concise, privacy-safe stderr diagnostic for a background `ShaderCache` checkpoint save.
+pub(crate) fn format_shader_cache_checkpoint_diagnostic(
+    outcome: nyxia_d3d12::ShaderDiskCacheSaveOutcome,
+    stats: nyxia_d3d12::ShaderCacheStats,
+) -> String {
+    format!(
+        "[nyxia-app] shader_cache checkpoint saved={} entries={} bytes={} truncated={} hits={} misses={} negative_hits={} budget_hits={}",
+        outcome.saved,
+        outcome.saved_entries,
+        outcome.saved_bytes,
+        outcome.truncated_at_cap,
+        stats.hits,
+        stats.misses,
+        stats.negative_hits,
+        stats.budget_hits,
+    )
+}
+
+/// One-shot, idempotent persistent `ShaderCache` saver with periodic background checkpoints.
+pub(crate) struct ShaderCacheSaver {
+    path: PathBuf,
+    cache: Arc<nyxia_d3d12::ShaderCache>,
+    load_outcome: nyxia_d3d12::ShaderDiskCacheLoadOutcome,
+    last_saved_outcome: Arc<Mutex<Option<nyxia_d3d12::ShaderDiskCacheSaveOutcome>>>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    checkpoint_thread: Option<std::thread::JoinHandle<()>>,
+    did_save: bool,
+    warn_fn: PipelineCacheWarnFn,
+}
+
+impl ShaderCacheSaver {
+    /// Construct a saver that writes `cache` atomically to `path` on a periodic checkpoint
+    /// interval and once on teardown, logging privacy-safe diagnostics to stderr.
+    pub(crate) fn new(
+        path: PathBuf,
+        cache: Arc<nyxia_d3d12::ShaderCache>,
+        load_outcome: nyxia_d3d12::ShaderDiskCacheLoadOutcome,
+    ) -> Self {
+        Self::with_warn(path, cache, load_outcome, |msg| {
+            eprintln!("[nyxia-shader-cache] warning: {msg}");
+        })
+    }
+
+    /// Construct a saver routing privacy-safe warnings to `warn` with the default checkpoint
+    /// interval ([`SHADER_CACHE_CHECKPOINT_INTERVAL`]).
+    pub(crate) fn with_warn<W>(
+        path: PathBuf,
+        cache: Arc<nyxia_d3d12::ShaderCache>,
+        load_outcome: nyxia_d3d12::ShaderDiskCacheLoadOutcome,
+        warn: W,
+    ) -> Self
+    where
+        W: FnMut(&str) + Send + 'static,
+    {
+        Self::with_checkpoint_interval(
+            path,
+            cache,
+            load_outcome,
+            SHADER_CACHE_CHECKPOINT_INTERVAL,
+            warn,
+        )
+    }
+
+    /// Construct a saver with an explicit checkpoint interval (also used by unit tests).
+    pub(crate) fn with_checkpoint_interval<W>(
+        path: PathBuf,
+        cache: Arc<nyxia_d3d12::ShaderCache>,
+        load_outcome: nyxia_d3d12::ShaderDiskCacheLoadOutcome,
+        interval: Duration,
+        warn: W,
+    ) -> Self
+    where
+        W: FnMut(&str) + Send + 'static,
+    {
+        let last_saved_outcome = Arc::new(Mutex::new(None));
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let bg_path = path.clone();
+        let bg_cache = Arc::clone(&cache);
+        let bg_last = Arc::clone(&last_saved_outcome);
+        let bg_stop = Arc::clone(&stop_signal);
+        let checkpoint_thread = std::thread::Builder::new()
+            .name("nyxia-shader-cache-checkpoint".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*bg_stop;
+                let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    if *stopped {
+                        break;
+                    }
+                    let (guard, wait_res) = cvar
+                        .wait_timeout(stopped, interval)
+                        .unwrap_or_else(|p| p.into_inner());
+                    stopped = guard;
+                    if *stopped {
+                        break;
+                    }
+                    if !wait_res.timed_out() || !bg_cache.is_dirty() {
+                        continue;
+                    }
+                    drop(stopped);
+                    match bg_cache.save_to_path(&bg_path) {
+                        Ok(outcome) => {
+                            if outcome.saved {
+                                *bg_last.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome);
+                                let diag = format_shader_cache_checkpoint_diagnostic(
+                                    outcome,
+                                    bg_cache.stats(),
+                                );
+                                if std::env::var_os("NYXIA_TRACE").is_none() {
+                                    eprintln!("{diag}");
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            eprintln!("[nyxia-shader-cache] warning: checkpoint save failed");
+                        }
+                    }
+                    stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+                }
+            })
+            .ok();
+
+        Self {
+            path,
+            cache,
+            load_outcome,
+            last_saved_outcome,
+            stop_signal,
+            checkpoint_thread,
+            did_save: false,
+            warn_fn: Box::new(warn),
+        }
+    }
+
+    fn stop_checkpoint_thread(&mut self) {
+        let (lock, cvar) = &*self.stop_signal;
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        cvar.notify_all();
+        if let Some(handle) = self.checkpoint_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Stop the background checkpoint thread and persist the shader cache at most once if dirty.
+    pub(crate) fn save_once(&mut self) {
+        if self.did_save {
+            return;
+        }
+        self.did_save = true;
+        self.stop_checkpoint_thread();
+        match self.cache.save_to_path(&self.path) {
+            Ok(outcome) => {
+                if outcome.saved {
+                    *self
+                        .last_saved_outcome
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(outcome);
+                }
+                let diag_outcome = if outcome.saved {
+                    outcome
+                } else {
+                    self.last_saved_outcome
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .unwrap_or(outcome)
+                };
+                let diag = format_shader_cache_save_diagnostic(diag_outcome, self.cache.stats());
+                if std::env::var_os("NYXIA_TRACE").is_none() {
+                    eprintln!("{diag}");
+                }
+            }
+            Err(_) => {
+                (self.warn_fn)("failed to save shader cache");
+            }
+        }
+    }
+
+    /// Build a privacy-safe [`crate::boot_summary::ShaderCacheSummary`] reflecting current stats
+    /// and the latest successful checkpoint or teardown save outcome.
+    pub(crate) fn summary(&self) -> crate::boot_summary::ShaderCacheSummary {
+        let saved_outcome = *self
+            .last_saved_outcome
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::boot_summary::ShaderCacheSummary::from_outcomes(
+            self.load_outcome,
+            self.cache.stats(),
+            saved_outcome,
+        )
+    }
+}
+
+impl Drop for ShaderCacheSaver {
+    fn drop(&mut self) {
+        self.save_once();
+    }
+}
+
+/// Snapshot of on-disk persistent shader & pipeline cache sizes for the GUI Settings tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DiskCacheSnapshot {
+    pub(crate) pipeline_path: Option<PathBuf>,
+    pub(crate) pipeline_bytes: u64,
+    pub(crate) shader_path: Option<PathBuf>,
+    pub(crate) shader_bytes: u64,
+    pub(crate) shader_entries: Option<u32>,
+    pub(crate) shader_matches_build: Option<bool>,
+}
+
+/// Inspect on-disk sizes and header metadata without loading cache payloads into memory.
+pub(crate) fn inspect_disk_caches(
+    pipeline_path: Option<&Path>,
+    shader_path: Option<&Path>,
+) -> DiskCacheSnapshot {
+    let pipeline_bytes = pipeline_path
+        .and_then(|p| std::fs::metadata(p).ok())
+        .filter(|m| m.is_file())
+        .map_or(0, |m| m.len());
+    let (shader_bytes, shader_entries, shader_matches_build) = match shader_path {
+        Some(p) => {
+            let bytes = std::fs::metadata(p)
+                .ok()
+                .filter(|m| m.is_file())
+                .map_or(0, |m| m.len());
+            let info = nyxia_d3d12::inspect_shader_cache_header(p);
+            (
+                bytes,
+                info.map(|i| i.entry_count),
+                info.map(|i| i.matches_current_build),
+            )
+        }
+        None => (0, None, None),
+    };
+    DiskCacheSnapshot {
+        pipeline_path: pipeline_path.map(Path::to_path_buf),
+        pipeline_bytes,
+        shader_path: shader_path.map(Path::to_path_buf),
+        shader_bytes,
+        shader_entries,
+        shader_matches_build,
+    }
+}
+
+/// Delete existing pipeline cache and SPIR-V shader cache files, returning `(files_removed, bytes_freed)`.
+pub(crate) fn clear_disk_caches(
+    pipeline_path: Option<&Path>,
+    shader_path: Option<&Path>,
+) -> std::result::Result<(usize, u64), String> {
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for path in [pipeline_path, shader_path].into_iter().flatten() {
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("failed to inspect cache file: {err}")),
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        std::fs::remove_file(path).map_err(|err| format!("failed to remove cache file: {err}"))?;
+        removed += 1;
+        freed = freed.saturating_add(len);
+    }
+    Ok((removed, freed))
+}
+
+/// Format a byte count into a compact human-readable string (`B`, `KiB`, `MiB`, `GiB`).
+pub(crate) fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GiB", b / GIB)
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", b / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -1384,6 +1742,188 @@ mod tests {
             format_pipeline_cache_init_diagnostic(&driver_rejected),
             "[nyxia-app] pipeline_cache init status=driver_rejected_fallback supplied_bytes=2048 post_init_bytes=52 empty_baseline_bytes=none driver_retained_data=none replaced_with_empty=true vk_result=-3 load_outcome=loaded"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod shader_cache_helper_tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gantry_host_api::pipeline::ShaderStage;
+
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-shader-cache-helpers-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn resolve_paths_and_gui_toggle_behavior() {
+        let pc = PathBuf::from("cache/vk_pipeline_cache.bin");
+        let sc = PathBuf::from("custom/shaders.spvcache");
+
+        assert_eq!(
+            resolve_shader_cache_path(Some(&sc), Some(&pc)),
+            Some(sc.clone())
+        );
+        assert_eq!(
+            resolve_shader_cache_path(None, Some(&pc)),
+            Some(PathBuf::from("cache/vk_pipeline_cache.bin.spvcache"))
+        );
+        assert_eq!(resolve_shader_cache_path(None, None), None);
+
+        // Disabled with no explicit overrides skips both disk caches.
+        let (eff_pc, eff_sc) = resolve_gui_cache_paths(false, None, None);
+        assert_eq!(eff_pc, None);
+        assert_eq!(eff_sc, None);
+
+        // Disabled with explicit overrides still honors CLI overrides.
+        let (eff_pc, eff_sc) = resolve_gui_cache_paths(false, Some(pc.clone()), None);
+        assert_eq!(eff_pc, Some(pc.clone()));
+        assert_eq!(
+            eff_sc,
+            Some(PathBuf::from("cache/vk_pipeline_cache.bin.spvcache"))
+        );
+
+        let (eff_pc, eff_sc) = resolve_gui_cache_paths(false, None, Some(sc.clone()));
+        assert_eq!(eff_pc, None);
+        assert_eq!(eff_sc, Some(sc));
+    }
+
+    #[test]
+    fn inspect_clear_and_format_disk_caches() {
+        let dir = unique_temp_dir("inspect-clear");
+        let pc_path = dir.join("vk_pipeline_cache.bin");
+        let sc_path = dir.join("vk_pipeline_cache.bin.spvcache");
+
+        fs::write(&pc_path, vec![0xAAu8; 2048]).expect("write fake pipeline cache");
+        let cache = nyxia_d3d12::ShaderCache::new();
+        let words: [u32; 5] = [nyxia_d3d12::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0];
+        let mut blob = Vec::new();
+        for w in words {
+            blob.extend_from_slice(&w.to_le_bytes());
+        }
+        cache
+            .get_or_compile_with_root_info(&blob, ShaderStage::Compute, None)
+            .expect("compile synthetic spirv");
+        let saved = cache.save_to_path(&sc_path).expect("save shader cache");
+        assert!(saved.saved);
+
+        let snap = inspect_disk_caches(Some(&pc_path), Some(&sc_path));
+        assert_eq!(snap.pipeline_bytes, 2048);
+        assert_eq!(snap.shader_bytes, saved.saved_bytes);
+        assert_eq!(snap.shader_entries, Some(1));
+        assert_eq!(snap.shader_matches_build, Some(true));
+
+        let (removed, freed) =
+            clear_disk_caches(Some(&pc_path), Some(&sc_path)).expect("clear caches");
+        assert_eq!(removed, 2);
+        assert_eq!(freed, 2048 + saved.saved_bytes);
+        assert!(!pc_path.exists());
+        assert!(!sc_path.exists());
+
+        // Clearing again when files are missing is a clean no-op.
+        let (removed2, freed2) =
+            clear_disk_caches(Some(&pc_path), Some(&sc_path)).expect("clear missing");
+        assert_eq!(removed2, 0);
+        assert_eq!(freed2, 0);
+
+        assert_eq!(format_bytes_human(0), "0 B");
+        assert_eq!(format_bytes_human(512), "512 B");
+        assert_eq!(format_bytes_human(2048), "2.0 KiB");
+        assert_eq!(format_bytes_human(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(format_bytes_human(2 * 1024 * 1024 * 1024), "2.00 GiB");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shader_cache_saver_persists_periodic_checkpoints_and_final_state() {
+        let dir = unique_temp_dir("checkpoint");
+        let sc_path = dir.join("periodic.spvcache");
+
+        let make_blob = |extra: u32| -> Vec<u8> {
+            let words: [u32; 6] = [nyxia_d3d12::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0, extra];
+            let mut out = Vec::with_capacity(words.len() * 4);
+            for w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+
+        let (loaded, load_outcome) = nyxia_d3d12::ShaderCache::load_from_path(&sc_path);
+        let cache = Arc::new(loaded);
+        let mut saver = ShaderCacheSaver::with_checkpoint_interval(
+            sc_path.clone(),
+            Arc::clone(&cache),
+            load_outcome,
+            Duration::from_millis(25),
+            |_| {},
+        );
+
+        // Insert first entry while saver is alive; checkpoint thread must flush it BEFORE Drop.
+        cache
+            .get_or_compile_with_root_info(&make_blob(1), ShaderStage::Compute, None)
+            .expect("compile blob 1");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !sc_path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            sc_path.exists(),
+            "periodic checkpoint must write before Drop"
+        );
+        let (mid_loaded, mid_outcome) = nyxia_d3d12::ShaderCache::load_from_path(&sc_path);
+        assert_eq!(
+            mid_outcome.status,
+            nyxia_d3d12::ShaderDiskCacheLoadStatus::Loaded
+        );
+        assert_eq!(mid_loaded.len(), 1);
+
+        // Summary must retain checkpoint saved state even if final save sees clean cache.
+        let deadline_clean = std::time::Instant::now() + Duration::from_secs(2);
+        while cache.is_dirty() && std::time::Instant::now() < deadline_clean {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        saver.save_once();
+        let mid_summary = saver.summary();
+        assert!(mid_summary.saved);
+        assert_eq!(mid_summary.saved_entries, 1);
+        drop(saver);
+
+        // Insert second entry into a fresh saver and verify Drop joins thread and writes both.
+        let (loaded2, load_outcome2) = nyxia_d3d12::ShaderCache::load_from_path(&sc_path);
+        let cache2 = Arc::new(loaded2);
+        {
+            let _saver2 = ShaderCacheSaver::with_checkpoint_interval(
+                sc_path.clone(),
+                Arc::clone(&cache2),
+                load_outcome2,
+                Duration::from_secs(60),
+                |_| {},
+            );
+            cache2
+                .get_or_compile_with_root_info(&make_blob(2), ShaderStage::Vertex, None)
+                .expect("compile blob 2");
+        }
+        let (final_loaded, final_outcome) = nyxia_d3d12::ShaderCache::load_from_path(&sc_path);
+        assert_eq!(
+            final_outcome.status,
+            nyxia_d3d12::ShaderDiskCacheLoadStatus::Loaded
+        );
+        assert_eq!(final_loaded.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

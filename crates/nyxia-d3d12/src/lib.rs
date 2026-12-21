@@ -42,6 +42,7 @@ pub mod root_sig;
 pub mod session_host;
 pub mod shader;
 pub mod shader_cache;
+pub mod shader_disk_cache;
 pub mod trace;
 pub mod types;
 pub mod xbox_device;
@@ -66,6 +67,13 @@ pub use exports::{
 pub use nobc_fssm::{FssmEmitCounters, fssm_emit_counters};
 pub use session_host::{ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats};
 pub use shader::{
-    NYXS_MAGIC, NYXS_VERSION, NyxsExport, NyxsExportTarget, NyxsInput, NyxsInputKind,
-    NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage, SPIRV_MAGIC, ShaderBridgeError, ShaderCache,
+    CachedShaderErrorKind, NYXS_MAGIC, NYXS_VERSION, NyxsExport, NyxsExportTarget, NyxsInput,
+    NyxsInputKind, NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage, SPIRV_MAGIC,
+    ShaderBridgeError, ShaderCache, ShaderCacheKey, ShaderCacheStats, ShaderCompileResult,
+};
+pub use shader_disk_cache::{
+    MAX_SHADER_CACHE_BYTES, SHADER_CACHE_FORMAT_VERSION, SHADER_CACHE_HEADER_LEN,
+    SHADER_CACHE_MAGIC, ShaderCacheHeaderInfo, ShaderDiskCacheLoadOutcome,
+    ShaderDiskCacheLoadStatus, ShaderDiskCacheSaveOutcome, inspect_shader_cache_header,
+    load_shader_cache_from_path, save_shader_cache_to_path, sibling_shader_cache_path,
 };
