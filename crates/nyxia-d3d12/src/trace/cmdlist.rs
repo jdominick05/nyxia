@@ -1,0 +1,1184 @@
+//! Command-list draw, dispatch, barrier, copy, binding, and UMA diagnostic traces.
+
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use gantry_host_api::resource::ResourceState;
+
+use super::depth_uav::resource_state_name;
+use super::{
+    d3d12_trace_enabled, opaque_texture_id, should_trace_sampled_ordinal,
+    take_sampled_trace_ordinal, take_saturating_trace_budget,
+};
+
+/// Per-category cap for command-list diagnostic trace lines.
+pub(super) const CMDLIST_TRACE_CAP: u32 = 16;
+
+/// Pure formatter for a rejected draw call trace line.
+#[must_use]
+pub fn format_cmdlist_draw_rejected_trace(kind: &'static str, reason: &'static str) -> String {
+    format!("[nyxia-d3d12] cmdlist_draw_rejected kind={kind} reason={reason}")
+}
+
+/// Emit one rejected draw call trace line (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_draw_rejected(kind: &'static str, reason: &'static str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= CMDLIST_TRACE_CAP {
+        return;
+    }
+    eprintln!("{}", format_cmdlist_draw_rejected_trace(kind, reason));
+}
+
+/// Pure formatter for a rejected compute dispatch trace line.
+#[must_use]
+pub fn format_cmdlist_dispatch_rejected_trace(reason: &'static str) -> String {
+    format!("[nyxia-d3d12] cmdlist_dispatch_rejected reason={reason}")
+}
+
+/// Emit one rejected compute dispatch trace line (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_dispatch_rejected(reason: &'static str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= CMDLIST_TRACE_CAP {
+        return;
+    }
+    eprintln!("{}", format_cmdlist_dispatch_rejected_trace(reason));
+}
+
+/// Pure formatter for an `ExecuteIndirect` call trace line.
+#[must_use]
+pub fn format_cmdlist_execute_indirect_trace(
+    max_command_count: u32,
+    has_count_buffer: bool,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_execute_indirect max_command_count={max_command_count} has_count_buffer={has_count_buffer}"
+    )
+}
+
+/// Emit one `ExecuteIndirect` call trace line (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_execute_indirect(max_command_count: u32, has_count_buffer: bool) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= CMDLIST_TRACE_CAP {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_execute_indirect_trace(max_command_count, has_count_buffer)
+    );
+}
+
+/// Pure formatter for a command-list lifecycle (`Close`/`Reset`) error trace line.
+#[must_use]
+pub fn format_cmdlist_lifecycle_error_trace(op: &'static str, reason: &'static str) -> String {
+    format!("[nyxia-d3d12] cmdlist_lifecycle_error op={op} reason={reason}")
+}
+
+/// Emit one command-list lifecycle error trace line (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_lifecycle_error(op: &'static str, reason: &'static str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= CMDLIST_TRACE_CAP {
+        return;
+    }
+    eprintln!("{}", format_cmdlist_lifecycle_error_trace(op, reason));
+}
+
+/// Pure formatter for a render-target lifecycle event trace line.
+#[must_use]
+pub fn format_cmdlist_rt_event_trace(
+    op: &'static str,
+    count: u32,
+    has_dsv: bool,
+    rtv0_tex: Option<gantry_host_api::TextureId>,
+) -> String {
+    match rtv0_tex {
+        Some(id) => format!(
+            "[nyxia-d3d12] cmdlist_rt_event op={op} count={count} has_dsv={has_dsv} rtv0_tex={}",
+            opaque_texture_id(id)
+        ),
+        None => format!(
+            "[nyxia-d3d12] cmdlist_rt_event op={op} count={count} has_dsv={has_dsv} rtv0_tex=none"
+        ),
+    }
+}
+
+/// Steady-state sample windows for `cmdlist_rt_event` and `cmdlist_clear_rt_color`.
+pub(super) const CMDLIST_RT_SAMPLE_WINDOWS: &[(u64, u64)] = &[(500, 508), (2000, 2008)];
+
+/// Inclusive end of the final steady-state window in [`CMDLIST_RT_SAMPLE_WINDOWS`].
+pub(super) const CMDLIST_RT_MAX_SAMPLE_ORDINAL: u64 = 2008;
+
+/// Steady-state sample windows for `cmdlist_draw`.
+pub(crate) const CMDLIST_DRAW_DIAG_SAMPLE_WINDOWS: &[(u64, u64)] =
+    &[(1000, 1016), (5000, 5016), (15000, 15016)];
+
+/// Total `cmdlist_draw` budget across the initial window (64) and steady-state windows (3 * 17).
+pub(super) const MAX_CMDLIST_DRAW_DIAG_TOTAL_LINES: u32 =
+    MAX_CMDLIST_DRAW_DIAG_LINES as u32 + 17 * 3;
+
+/// Process-wide cap on accepted compute dispatch diagnostic trace lines in the initial window.
+pub(crate) const MAX_CMDLIST_DISPATCH_DIAG_LINES: usize = 16;
+
+/// Steady-state sample windows for `cmdlist_dispatch`.
+pub(crate) const CMDLIST_DISPATCH_DIAG_SAMPLE_WINDOWS: &[(u64, u64)] = &[(500, 508), (1500, 1508)];
+
+/// Total `cmdlist_dispatch` budget across the initial window (16) and steady-state windows (2 * 9).
+pub(super) const MAX_CMDLIST_DISPATCH_DIAG_TOTAL_LINES: u32 =
+    MAX_CMDLIST_DISPATCH_DIAG_LINES as u32 + 9 * 2;
+
+/// Process-wide cap on `uma_overlap_fallback` trace lines.
+pub(crate) const MAX_UMA_OVERLAP_FALLBACK_TRACE_LINES: u32 = 32;
+
+/// Emit one render-target lifecycle event trace line for the initial window (`0..16`) and bounded
+/// steady-state sample windows (`500..=508`, `2000..=2008`).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_rt_event(
+    op: &'static str,
+    count: u32,
+    has_dsv: bool,
+    rtv0_tex: Option<gantry_host_api::TextureId>,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static ORDINAL: AtomicU64 = AtomicU64::new(0);
+    if !take_sampled_trace_ordinal(
+        &ORDINAL,
+        u64::from(CMDLIST_TRACE_CAP),
+        CMDLIST_RT_SAMPLE_WINDOWS,
+        CMDLIST_RT_MAX_SAMPLE_ORDINAL,
+    ) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_rt_event_trace(op, count, has_dsv, rtv0_tex)
+    );
+}
+
+/// Initial window cap for sampled `cmdlist_copy` and `cmdlist_barrier_tex` traces.
+const CMDLIST_COPY_BARRIER_TRACE_CAP: u64 = 16;
+
+/// Steady-state sample windows for `cmdlist_copy` and `cmdlist_barrier_tex`.
+const CMDLIST_COPY_BARRIER_SAMPLE_WINDOWS: &[(u64, u64)] = &[(500, 508)];
+
+/// Inclusive end of [`CMDLIST_COPY_BARRIER_SAMPLE_WINDOWS`].
+const CMDLIST_COPY_BARRIER_MAX_SAMPLE_ORDINAL: u64 = 508;
+
+/// Process-wide cap on `cmdlist_set_pso_null` trace lines.
+pub(crate) const MAX_CMDLIST_SET_PSO_NULL_TRACE_LINES: u32 = 16;
+
+/// Process-wide cap on per-stub command-list trace lines (`ExecuteBundle`, `SetPredication`).
+pub(crate) const MAX_CMDLIST_STUB_TRACE_LINES: u32 = 8;
+
+/// Pure formatter for a privacy-safe `cmdlist_copy` trace line.
+#[must_use]
+pub(crate) fn format_cmdlist_copy_trace(
+    op: &'static str,
+    kind: &'static str,
+    src_id: u64,
+    dst_id: u64,
+    width: u64,
+    height: u32,
+    depth: u32,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_copy op={op} kind={kind} src_id={src_id} dst_id={dst_id} dims={width}x{height}x{depth}"
+    )
+}
+
+pub(super) fn emit_cmdlist_copy_trace_with(
+    ordinal: &AtomicU64,
+    op: &'static str,
+    kind: &'static str,
+    src_id: u64,
+    dst_id: u64,
+    width: u64,
+    height: u32,
+    depth: u32,
+    emit: impl FnOnce(String),
+) {
+    if !take_sampled_trace_ordinal(
+        ordinal,
+        CMDLIST_COPY_BARRIER_TRACE_CAP,
+        CMDLIST_COPY_BARRIER_SAMPLE_WINDOWS,
+        CMDLIST_COPY_BARRIER_MAX_SAMPLE_ORDINAL,
+    ) {
+        return;
+    }
+    emit(format_cmdlist_copy_trace(
+        op, kind, src_id, dst_id, width, height, depth,
+    ));
+}
+
+/// Emit one sampled `cmdlist_copy` trace line for `0..16` and `500..=508`.
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_copy(
+    op: &'static str,
+    kind: &'static str,
+    src_id: u64,
+    dst_id: u64,
+    width: u64,
+    height: u32,
+    depth: u32,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static ORDINAL: AtomicU64 = AtomicU64::new(0);
+    emit_cmdlist_copy_trace_with(
+        &ORDINAL,
+        op,
+        kind,
+        src_id,
+        dst_id,
+        width,
+        height,
+        depth,
+        |l| {
+            eprintln!("{l}");
+        },
+    );
+}
+
+/// Pure formatter for a privacy-safe `cmdlist_set_pso_null` trace line.
+#[must_use]
+pub(crate) fn format_cmdlist_set_pso_null_trace(is_null: bool) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_set_pso_null reason={}",
+        if is_null { "null" } else { "non_live" }
+    )
+}
+
+pub(super) fn emit_cmdlist_set_pso_null_with(
+    counter: &AtomicU32,
+    is_null: bool,
+    emit: impl FnOnce(String),
+) {
+    if !take_saturating_trace_budget(counter, MAX_CMDLIST_SET_PSO_NULL_TRACE_LINES) {
+        return;
+    }
+    emit(format_cmdlist_set_pso_null_trace(is_null));
+}
+
+/// Emit one `cmdlist_set_pso_null` trace line (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_set_pso_null(is_null: bool) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_cmdlist_set_pso_null_with(&EMITTED, is_null, |l| eprintln!("{l}"));
+}
+
+/// Pure formatter for a privacy-safe `cmdlist_stub` trace line.
+#[must_use]
+pub(crate) fn format_cmdlist_stub_trace(op: &'static str) -> String {
+    format!("[nyxia-d3d12] cmdlist_stub op={op}")
+}
+
+pub(super) fn emit_cmdlist_stub_with(
+    counter: &AtomicU32,
+    op: &'static str,
+    emit: impl FnOnce(String),
+) {
+    if !take_saturating_trace_budget(counter, MAX_CMDLIST_STUB_TRACE_LINES) {
+        return;
+    }
+    emit(format_cmdlist_stub_trace(op));
+}
+
+/// Emit one `cmdlist_stub` trace line for `ExecuteBundle` (capped at 8 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_stub_execute_bundle() {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_cmdlist_stub_with(&EMITTED, "ExecuteBundle", |l| eprintln!("{l}"));
+}
+
+/// Emit one `cmdlist_stub` trace line for `SetPredication` (capped at 8 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_stub_set_predication() {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_cmdlist_stub_with(&EMITTED, "SetPredication", |l| eprintln!("{l}"));
+}
+
+/// Pure formatter for a privacy-safe one-shot `diag_rtv_readback` trace line.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub(crate) fn format_diag_rtv_readback_trace(
+    frame: u64,
+    tex_id: gantry_host_api::TextureId,
+    width: u32,
+    height: u32,
+    format: gantry_host_api::resource::Format,
+    state: ResourceState,
+    max_rgb: u8,
+    max_alpha: u8,
+    nonzero_px: u64,
+) -> String {
+    format!(
+        "[nyxia-d3d12] diag_rtv_readback frame={frame} tex_id={} dims={width}x{height} fmt={format:?} state={} max_rgb={max_rgb} max_alpha={max_alpha} nonzero_px={nonzero_px}",
+        opaque_texture_id(tex_id),
+        resource_state_name(state)
+    )
+}
+
+/// Pure formatter for a privacy-safe `cmdlist_barrier_tex` trace line.
+#[must_use]
+pub(crate) fn format_cmdlist_barrier_tex_trace(
+    op: &'static str,
+    tex_id: gantry_host_api::TextureId,
+    before: ResourceState,
+    after: ResourceState,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_barrier_tex op={op} tex_id={} before={} after={}",
+        opaque_texture_id(tex_id),
+        resource_state_name(before),
+        resource_state_name(after)
+    )
+}
+
+pub(super) fn emit_cmdlist_barrier_tex_with(
+    ordinal: &AtomicU64,
+    op: &'static str,
+    tex_id: gantry_host_api::TextureId,
+    before: ResourceState,
+    after: ResourceState,
+    emit: impl FnOnce(String),
+) {
+    if !take_sampled_trace_ordinal(
+        ordinal,
+        CMDLIST_COPY_BARRIER_TRACE_CAP,
+        CMDLIST_COPY_BARRIER_SAMPLE_WINDOWS,
+        CMDLIST_COPY_BARRIER_MAX_SAMPLE_ORDINAL,
+    ) {
+        return;
+    }
+    emit(format_cmdlist_barrier_tex_trace(op, tex_id, before, after));
+}
+
+/// Emit one sampled `cmdlist_barrier_tex` trace line for `0..16` and `500..=508`.
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_barrier_tex(
+    op: &'static str,
+    tex_id: gantry_host_api::TextureId,
+    before: ResourceState,
+    after: ResourceState,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static ORDINAL: AtomicU64 = AtomicU64::new(0);
+    emit_cmdlist_barrier_tex_with(&ORDINAL, op, tex_id, before, after, |l| eprintln!("{l}"));
+}
+
+/// Process-wide cap on RTV/DSV view-creation trace lines.
+pub(super) const RTV_DSV_CREATE_TRACE_CAP: u32 = 32;
+
+/// Per-operation cap on `cmdlist_rt_rejected` trace lines.
+pub(super) const CMDLIST_RT_REJECTED_PER_OP_CAP: u32 = 16;
+
+/// Process-wide total cap on `cmdlist_rt_rejected` trace lines across all operations.
+pub(super) const CMDLIST_RT_REJECTED_TOTAL_CAP: u32 = 48;
+
+/// Per-operation cap on `cmdlist_bind` trace lines.
+pub(super) const CMDLIST_BIND_TRACE_PER_OP_CAP: u32 = 16;
+
+/// Process-wide total cap on `cmdlist_bind` trace lines across all binding ops.
+pub(super) const CMDLIST_BIND_TRACE_TOTAL_CAP: u32 = 64;
+
+/// Process-wide total cap on `cmdlist_root_flush_err` trace lines.
+pub(super) const CMDLIST_ROOT_FLUSH_ERR_TRACE_CAP: u32 = 16;
+
+/// Process-wide total cap on `cmdlist_clear_rt_color` trace lines.
+pub(super) const CMDLIST_CLEAR_RT_COLOR_TRACE_CAP: u32 = 8;
+
+static CMDLIST_BIND_TOTAL_EMITTED: AtomicU32 = AtomicU32::new(0);
+
+/// Pure per-op and total budget gate for `cmdlist_rt_rejected` traces.
+pub(super) fn take_cmdlist_rt_rejected_budget(
+    op_counter: &AtomicU32,
+    total_counter: &AtomicU32,
+) -> bool {
+    if !take_saturating_trace_budget(op_counter, CMDLIST_RT_REJECTED_PER_OP_CAP) {
+        return false;
+    }
+    take_saturating_trace_budget(total_counter, CMDLIST_RT_REJECTED_TOTAL_CAP)
+}
+
+/// Pure formatter for an RTV/DSV view-creation trace line.
+///
+/// Accepts only static token strings and scalar integers; never formats pointers or paths.
+#[must_use]
+pub fn format_rtv_dsv_create_trace(
+    kind: &'static str,
+    status: &'static str,
+    tex_fmt: &'static str,
+    view_fmt: &'static str,
+    dim: u32,
+    mip_slice: u32,
+) -> String {
+    format!(
+        "[nyxia-d3d12] create_view kind={kind} status={status} tex_fmt={tex_fmt} view_fmt={view_fmt} dim={dim} mip={mip_slice}"
+    )
+}
+
+/// Emit one RTV/DSV view-creation trace line (capped at 32 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_rtv_dsv_create(
+    kind: &'static str,
+    status: &'static str,
+    tex_fmt: &'static str,
+    view_fmt: &'static str,
+    dim: u32,
+    mip_slice: u32,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, RTV_DSV_CREATE_TRACE_CAP) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_rtv_dsv_create_trace(kind, status, tex_fmt, view_fmt, dim, mip_slice)
+    );
+}
+
+/// Pure formatter for a rejected render-target bind/clear trace line.
+///
+/// Accepts only static token strings and scalar values; never formats pointers or paths.
+#[must_use]
+pub fn format_cmdlist_rt_rejected_trace(
+    op: &'static str,
+    reason: &'static str,
+    count: u32,
+    single_range: bool,
+    has_dsv_ptr: bool,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_rt_rejected op={op} reason={reason} count={count} single_range={single_range} has_dsv_ptr={has_dsv_ptr}"
+    )
+}
+
+/// Emit one rejected render-target bind/clear trace line (capped at 16 per op / 48 total).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_rt_rejected(
+    op: &'static str,
+    reason: &'static str,
+    count: u32,
+    single_range: bool,
+    has_dsv_ptr: bool,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static OM_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static CLEAR_RTV_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static CLEAR_DSV_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static OTHER_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static TOTAL_EMITTED: AtomicU32 = AtomicU32::new(0);
+    let op_counter = match op {
+        "OMSetRenderTargets" => &OM_EMITTED,
+        "ClearRenderTargetView" => &CLEAR_RTV_EMITTED,
+        "ClearDepthStencilView" => &CLEAR_DSV_EMITTED,
+        _ => &OTHER_EMITTED,
+    };
+    if !take_cmdlist_rt_rejected_budget(op_counter, &TOTAL_EMITTED) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_rt_rejected_trace(op, reason, count, single_range, has_dsv_ptr)
+    );
+}
+
+/// Pure formatter for a deferred root-flush error trace line.
+///
+/// Accepts only static phase/op/reason tokens and a scalar parameter index; never formats
+/// pointers, guest addresses, or paths.
+#[must_use]
+pub fn format_cmdlist_root_flush_err_trace(
+    phase: &'static str,
+    op: &'static str,
+    param: u32,
+    reason: &'static str,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_root_flush_err phase={phase} op={op} param={param} reason={reason}"
+    )
+}
+
+/// Emit one deferred root-flush error trace line (capped at 16 total per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_root_flush_err(
+    phase: &'static str,
+    op: &'static str,
+    param: u32,
+    reason: &'static str,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, CMDLIST_ROOT_FLUSH_ERR_TRACE_CAP) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_root_flush_err_trace(phase, op, param, reason)
+    );
+}
+
+/// Pure formatter for a `ClearRenderTargetView` non-zero channel summary trace line.
+///
+/// Emits only booleans; never formats raw float payloads, pointers, or paths.
+#[must_use]
+pub fn format_cmdlist_clear_rt_color_trace(rgb_nonzero: bool, alpha_nonzero: bool) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_clear_rt_color rgb_nonzero={rgb_nonzero} alpha_nonzero={alpha_nonzero}"
+    )
+}
+
+/// Emit one `ClearRenderTargetView` non-zero channel summary trace line for the initial window
+/// (`0..8`) and bounded steady-state sample windows (`500..=508`, `2000..=2008`).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_clear_rt_color(rgb_nonzero: bool, alpha_nonzero: bool) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static ORDINAL: AtomicU64 = AtomicU64::new(0);
+    if !take_sampled_trace_ordinal(
+        &ORDINAL,
+        u64::from(CMDLIST_CLEAR_RT_COLOR_TRACE_CAP),
+        CMDLIST_RT_SAMPLE_WINDOWS,
+        CMDLIST_RT_MAX_SAMPLE_ORDINAL,
+    ) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_clear_rt_color_trace(rgb_nonzero, alpha_nonzero)
+    );
+}
+
+/// Cap on `va_translate_miss` diagnostic lines emitted per process.
+pub(super) const VA_TRANSLATE_MISS_TRACE_CAP: u32 = 32;
+/// Shared process-wide emission counter for `va_translate_miss` lines (with or without span).
+static VA_TRANSLATE_MISS_EMITTED: AtomicU32 = AtomicU32::new(0);
+
+/// Pure formatter for a guest-VA-to-host-BDA translation miss trace line.
+///
+/// Emits only static operation and reason tokens; never formats raw addresses, pointers, or paths.
+#[must_use]
+pub fn format_va_translate_miss_trace(op: &'static str, reason: &'static str) -> String {
+    format!("[nyxia-d3d12] va_translate_miss op={op} reason={reason}")
+}
+
+/// Pure formatter for a guest-VA-to-host-BDA translation miss trace line with scalar byte span.
+///
+/// Emits only static operation/reason tokens and scalar byte length; never formats raw addresses,
+/// pointers, or paths.
+#[must_use]
+pub(crate) fn format_va_translate_miss_trace_with_span(
+    op: &'static str,
+    reason: &'static str,
+    span: u64,
+) -> String {
+    format!("[nyxia-d3d12] va_translate_miss op={op} reason={reason} span={span}")
+}
+
+/// Emit one guest-VA-to-host-BDA translation miss trace line (capped at 32 total per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_va_translate_miss(op: &'static str, reason: &'static str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if !take_saturating_trace_budget(&VA_TRANSLATE_MISS_EMITTED, VA_TRANSLATE_MISS_TRACE_CAP) {
+        return;
+    }
+    eprintln!("{}", format_va_translate_miss_trace(op, reason));
+}
+
+/// Emit one guest-VA-to-host-BDA translation miss trace line with scalar byte `span`
+/// (sharing the 32-line process-wide cap with [`trace_va_translate_miss`]).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_va_translate_miss_with_span(op: &'static str, reason: &'static str, span: u64) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if !take_saturating_trace_budget(&VA_TRANSLATE_MISS_EMITTED, VA_TRANSLATE_MISS_TRACE_CAP) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_va_translate_miss_trace_with_span(op, reason, span)
+    );
+}
+
+/// Process-wide cap on accepted draw diagnostic trace lines (`cmdlist_draw`).
+pub(crate) const MAX_CMDLIST_DRAW_DIAG_LINES: usize = 64;
+
+/// Bounded, address-free diagnostic snapshot for an accepted graphics draw call.
+///
+/// Holds only static tokens, booleans, scalar counts, a 32-bit VB slot bitmask, and optional
+/// RTV0 dimensions; never stores guest pointers, raw buffer addresses, or host paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DrawDiagInfo {
+    /// Draw call kind (`"instanced"` or `"indexed"`).
+    pub(crate) kind: &'static str,
+    /// 1-based accepted draw ordinal from `GPU_MILESTONES.draw_calls`.
+    pub(crate) ordinal: u64,
+    /// `vertex_count_per_instance` or `index_count_per_instance`.
+    pub(crate) count: u32,
+    /// Instance count passed to the draw call.
+    pub(crate) instance_count: u32,
+    /// `start_vertex_location` or `start_index_location`.
+    pub(crate) first: u32,
+    /// `0` for instanced draws, `base_vertex_location` for indexed draws.
+    pub(crate) base_vertex: i32,
+    /// Whether a graphics pipeline state object is bound.
+    pub(crate) has_pipeline: bool,
+    /// Whether a graphics root signature is bound.
+    pub(crate) has_root_sig: bool,
+    /// Number of currently bound render target views.
+    pub(crate) rtv_count: u8,
+    /// Whether a depth-stencil view is currently bound.
+    pub(crate) has_dsv: bool,
+    /// Bitmask of currently bound vertex buffer slots (bits `0..=31`).
+    pub(crate) vb_slot_mask: u32,
+    /// Whether an index buffer is currently bound.
+    pub(crate) has_ib: bool,
+    /// Number of currently bound viewports.
+    pub(crate) viewport_count: u8,
+    /// Number of currently bound scissor rects.
+    pub(crate) scissor_count: u8,
+    /// Number of populated graphics root constant parameters.
+    pub(crate) root_constants_count: u8,
+    /// Number of populated graphics root descriptor parameters.
+    pub(crate) root_descriptors_count: u8,
+    /// Number of populated graphics root descriptor table parameters.
+    pub(crate) root_tables_count: u8,
+    /// Dimensions `(width, height)` in texels of RTV slot 0, if bound.
+    pub(crate) first_rtv_dims: Option<(u32, u32)>,
+    /// Rasterizer face cull mode token (`"none"`, `"front"`, or `"back"`).
+    pub(crate) cull: &'static str,
+    /// Whether the bound PSO uses counter-clockwise front-face winding.
+    pub(crate) front_ccw: bool,
+    /// Whether the bound PSO enables depth testing.
+    pub(crate) depth_test: bool,
+    /// Whether the bound PSO enables stencil testing.
+    pub(crate) stencil_test: bool,
+    /// Dynamic stencil reference value (defaults to `0` when unset).
+    pub(crate) stencil_ref: u32,
+    /// Whether render target 0 enables blending on the bound PSO.
+    pub(crate) blend0: bool,
+    /// Render target 0 color write mask bitmask (4-bit RGBA mask).
+    pub(crate) wmask0: u8,
+    /// Whether any vertex input element in the bound PSO uses an integer (`Uint*`/`Sint*`) format.
+    pub(crate) int_vfmt: bool,
+    /// Raw guest `D3D_PRIMITIVE_TOPOLOGY` value last set via `IASetPrimitiveTopology`.
+    pub(crate) raw_topo: u32,
+    /// First bound viewport `(x, y, width, height)`, if any.
+    pub(crate) vp0: Option<(i32, i32, u32, u32)>,
+    /// First bound scissor rect `(x, y, width, height)`, if any.
+    pub(crate) sc0: Option<(i32, i32, u32, u32)>,
+    /// Opaque host texture ID of RTV slot 0 (packed generation/index), if bound.
+    pub(crate) rtv0_tex_id: Option<u64>,
+}
+
+/// Pure formatter for an accepted draw-call diagnostic trace line.
+///
+/// Emits only static tokens, booleans, scalar counts, bitmasks, viewport/scissor dimensions, and
+/// opaque host IDs; never formats guest pointers, buffer addresses, or host paths.
+#[must_use]
+pub(crate) fn format_cmdlist_draw_diag(info: &DrawDiagInfo) -> String {
+    let mut line = format!(
+        "[nyxia-d3d12] cmdlist_draw ordinal={} kind={} count={} instances={} first={} base_vertex={} pso={} root_sig={} rtvs={} dsv={} vbs=0x{:x} ib={} vp={} sc={} roots={{const={},desc={},tbl={}}} cull={} front_ccw={} depth_test={} stencil_test={} stencil_ref={} blend0={} wmask0=0x{:x} int_vfmt={} raw_topo={}",
+        info.ordinal,
+        info.kind,
+        info.count,
+        info.instance_count,
+        info.first,
+        info.base_vertex,
+        info.has_pipeline,
+        info.has_root_sig,
+        info.rtv_count,
+        info.has_dsv,
+        info.vb_slot_mask,
+        info.has_ib,
+        info.viewport_count,
+        info.scissor_count,
+        info.root_constants_count,
+        info.root_descriptors_count,
+        info.root_tables_count,
+        info.cull,
+        info.front_ccw,
+        info.depth_test,
+        info.stencil_test,
+        info.stencil_ref,
+        info.blend0,
+        info.wmask0,
+        info.int_vfmt,
+        info.raw_topo,
+    );
+    if let Some((w, h)) = info.first_rtv_dims {
+        let _ = write!(&mut line, " rtv0={w}x{h}");
+    }
+    if let Some((x, y, w, h)) = info.vp0 {
+        let _ = write!(&mut line, " vp0={x},{y},{w}x{h}");
+    }
+    if let Some((x, y, w, h)) = info.sc0 {
+        let _ = write!(&mut line, " sc0={x},{y},{w}x{h}");
+    }
+    if let Some(tex_id) = info.rtv0_tex_id {
+        let _ = write!(&mut line, " rtv0_tex={tex_id}");
+    }
+    line
+}
+
+pub(super) fn emit_cmdlist_draw_diag_with(
+    counter: &AtomicU32,
+    info: &DrawDiagInfo,
+    emit: impl FnOnce(String),
+) {
+    if !should_trace_sampled_ordinal(
+        info.ordinal,
+        (MAX_CMDLIST_DRAW_DIAG_LINES + 1) as u64,
+        CMDLIST_DRAW_DIAG_SAMPLE_WINDOWS,
+    ) {
+        return;
+    }
+    if !take_saturating_trace_budget(counter, MAX_CMDLIST_DRAW_DIAG_TOTAL_LINES) {
+        return;
+    }
+    emit(format_cmdlist_draw_diag(info));
+}
+
+/// Emit one accepted draw-call diagnostic trace line for the initial window (`ordinal <= 64`)
+/// and bounded steady-state sample windows (`1000..=1016`, `5000..=5016`, `15000..=15016`).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_draw_diag(info: &DrawDiagInfo) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_cmdlist_draw_diag_with(&EMITTED, info, |line| eprintln!("{line}"));
+}
+
+/// Process-wide cap on console topology fallback diagnostic trace lines.
+pub(crate) const MAX_CMDLIST_TOPO_FALLBACK_TRACE_LINES: u32 = 32;
+
+/// Pure formatter for a privacy-safe `cmdlist_topo_fallback` trace line.
+#[must_use]
+pub(crate) fn format_cmdlist_topo_fallback_trace(topo: u32, reason: &'static str) -> String {
+    format!("[nyxia-d3d12] cmdlist_topo_fallback topo={topo} reason={reason}")
+}
+
+pub(super) fn emit_cmdlist_topo_fallback_with(
+    counter: &AtomicU32,
+    topo: u32,
+    reason: &'static str,
+    emit: impl FnOnce(String),
+) {
+    if !take_saturating_trace_budget(counter, MAX_CMDLIST_TOPO_FALLBACK_TRACE_LINES) {
+        return;
+    }
+    emit(format_cmdlist_topo_fallback_trace(topo, reason));
+}
+
+/// Emit one bounded `cmdlist_topo_fallback` trace line (capped at 32 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_topo_fallback(topo: u32, reason: &'static str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_cmdlist_topo_fallback_with(&EMITTED, topo, reason, |line| eprintln!("{line}"));
+}
+
+/// Process-wide cap on Xbox UMA texture dirty-flush trace lines.
+pub(crate) const MAX_XBOX_UMA_TEX_FLUSH_TRACE_LINES: u32 = 32;
+
+/// Pure formatter for a privacy-safe `xbox_uma_tex_flush` trace line.
+#[must_use]
+pub(crate) fn format_xbox_uma_tex_flush_trace(
+    tex_id: u64,
+    width: u32,
+    height: u32,
+    dxgi_format: u32,
+    bytes: u64,
+    inline: bool,
+) -> String {
+    format!(
+        "[nyxia-d3d12] xbox_uma_tex_flush tex_id={tex_id} dims={width}x{height} fmt={dxgi_format} bytes={bytes} inline={inline}"
+    )
+}
+
+pub(super) fn emit_xbox_uma_tex_flush_with(
+    counter: &AtomicU32,
+    tex_id: u64,
+    width: u32,
+    height: u32,
+    dxgi_format: u32,
+    bytes: u64,
+    inline: bool,
+    emit: impl FnOnce(String),
+) {
+    if !take_saturating_trace_budget(counter, MAX_XBOX_UMA_TEX_FLUSH_TRACE_LINES) {
+        return;
+    }
+    emit(format_xbox_uma_tex_flush_trace(
+        tex_id,
+        width,
+        height,
+        dxgi_format,
+        bytes,
+        inline,
+    ));
+}
+
+/// Emit one bounded `xbox_uma_tex_flush` trace line (capped at 32 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_xbox_uma_tex_flush(
+    tex_id: u64,
+    width: u32,
+    height: u32,
+    dxgi_format: u32,
+    bytes: u64,
+    inline: bool,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_xbox_uma_tex_flush_with(
+        &EMITTED,
+        tex_id,
+        width,
+        height,
+        dxgi_format,
+        bytes,
+        inline,
+        |line| eprintln!("{line}"),
+    );
+}
+
+/// Bounded, address-free diagnostic snapshot for an accepted compute dispatch.
+///
+/// Holds only scalar dispatch counts, booleans, and root parameter counts; never stores guest
+/// pointers, raw buffer addresses, or host paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DispatchDiagInfo {
+    /// 1-based accepted dispatch ordinal from `GPU_MILESTONES.compute_dispatches`.
+    pub(crate) ordinal: u64,
+    /// Thread-group count X.
+    pub(crate) x: u32,
+    /// Thread-group count Y.
+    pub(crate) y: u32,
+    /// Thread-group count Z.
+    pub(crate) z: u32,
+    /// Whether a compute pipeline state object is bound.
+    pub(crate) has_pipeline: bool,
+    /// Whether a compute root signature is bound.
+    pub(crate) has_root_sig: bool,
+    /// Number of populated compute root constant parameters.
+    pub(crate) root_constants_count: u8,
+    /// Number of populated compute root descriptor parameters.
+    pub(crate) root_descriptors_count: u8,
+    /// Number of populated compute root descriptor table parameters.
+    pub(crate) root_tables_count: u8,
+}
+
+/// Pure formatter for an accepted compute dispatch diagnostic trace line.
+#[must_use]
+pub(crate) fn format_cmdlist_dispatch_diag(info: &DispatchDiagInfo) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_dispatch ordinal={} x={} y={} z={} pso={} root_sig={} roots={{const={},desc={},tbl={}}}",
+        info.ordinal,
+        info.x,
+        info.y,
+        info.z,
+        info.has_pipeline,
+        info.has_root_sig,
+        info.root_constants_count,
+        info.root_descriptors_count,
+        info.root_tables_count,
+    )
+}
+
+pub(super) fn emit_cmdlist_dispatch_diag_with(
+    counter: &AtomicU32,
+    info: &DispatchDiagInfo,
+    emit: impl FnOnce(String),
+) {
+    if !should_trace_sampled_ordinal(
+        info.ordinal,
+        (MAX_CMDLIST_DISPATCH_DIAG_LINES + 1) as u64,
+        CMDLIST_DISPATCH_DIAG_SAMPLE_WINDOWS,
+    ) {
+        return;
+    }
+    if !take_saturating_trace_budget(counter, MAX_CMDLIST_DISPATCH_DIAG_TOTAL_LINES) {
+        return;
+    }
+    emit(format_cmdlist_dispatch_diag(info));
+}
+
+/// Emit one accepted compute dispatch diagnostic trace line for the initial window
+/// (`ordinal <= 16`) and bounded steady-state sample windows (`500..=508`, `1500..=1508`).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_dispatch_diag(info: &DispatchDiagInfo) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_cmdlist_dispatch_diag_with(&EMITTED, info, |line| eprintln!("{line}"));
+}
+
+/// Pure formatter for a privacy-safe `uma_overlap_fallback` trace line.
+#[must_use]
+pub(crate) fn format_uma_overlap_fallback_trace(span: u64) -> String {
+    format!("[nyxia-d3d12] uma_overlap_fallback span={span}")
+}
+
+/// Emit one privacy-safe `uma_overlap_fallback` trace line (capped at 32 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_uma_overlap_fallback(span: u64) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, MAX_UMA_OVERLAP_FALLBACK_TRACE_LINES) {
+        return;
+    }
+    eprintln!("{}", format_uma_overlap_fallback_trace(span));
+}
+
+/// Pure per-op and total budget gate for `cmdlist_bind` traces.
+pub(super) fn take_cmdlist_bind_budget(op_counter: &AtomicU32, total_counter: &AtomicU32) -> bool {
+    if !take_saturating_trace_budget(op_counter, CMDLIST_BIND_TRACE_PER_OP_CAP) {
+        return false;
+    }
+    take_saturating_trace_budget(total_counter, CMDLIST_BIND_TRACE_TOTAL_CAP)
+}
+
+/// Pure formatter for a `SetDescriptorHeaps` binding trace line.
+///
+/// Accepts only scalar counts; never formats pointers or paths.
+#[must_use]
+pub fn format_cmdlist_set_descriptor_heaps_trace(count: u32, resolved: u32) -> String {
+    format!("[nyxia-d3d12] cmdlist_bind op=SetDescriptorHeaps count={count} resolved={resolved}")
+}
+
+/// Emit one `SetDescriptorHeaps` binding trace line (capped at 16 per op / 64 total).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_set_descriptor_heaps(count: u32, resolved: u32) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_cmdlist_bind_budget(&EMITTED, &CMDLIST_BIND_TOTAL_EMITTED) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_set_descriptor_heaps_trace(count, resolved)
+    );
+}
+
+/// Pure formatter for a `SetGraphicsRootSignature` / `SetComputeRootSignature` trace line.
+///
+/// Accepts only a static op token and scalar parameter count; never formats pointers or paths.
+#[must_use]
+pub fn format_cmdlist_set_root_signature_trace(op: &'static str, param_count: u32) -> String {
+    format!("[nyxia-d3d12] cmdlist_bind op={op} param_count={param_count}")
+}
+
+/// Emit one root-signature binding trace line (capped at 16 per op / 64 total).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_set_root_signature(op: &'static str, param_count: u32) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static GFX_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static CS_EMITTED: AtomicU32 = AtomicU32::new(0);
+    static OTHER_EMITTED: AtomicU32 = AtomicU32::new(0);
+    let op_counter = match op {
+        "SetGraphicsRootSignature" => &GFX_EMITTED,
+        "SetComputeRootSignature" => &CS_EMITTED,
+        _ => &OTHER_EMITTED,
+    };
+    if !take_cmdlist_bind_budget(op_counter, &CMDLIST_BIND_TOTAL_EMITTED) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_set_root_signature_trace(op, param_count)
+    );
+}
+
+/// Pure formatter for an `IASetVertexBuffers` binding trace line.
+///
+/// Accepts only scalar counts; never formats pointers or paths.
+#[must_use]
+pub fn format_cmdlist_ia_set_vertex_buffers_trace(
+    start_slot: u32,
+    num_views: u32,
+    resolved: u32,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_bind op=IASetVertexBuffers start_slot={start_slot} num_views={num_views} resolved={resolved}"
+    )
+}
+
+/// Emit one `IASetVertexBuffers` binding trace line (capped at 16 per op / 64 total).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_ia_set_vertex_buffers(start_slot: u32, num_views: u32, resolved: u32) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_cmdlist_bind_budget(&EMITTED, &CMDLIST_BIND_TOTAL_EMITTED) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_ia_set_vertex_buffers_trace(start_slot, num_views, resolved)
+    );
+}
+
+/// Pure formatter for an `IASetIndexBuffer` binding trace line.
+///
+/// Accepts only booleans and a DXGI format scalar; never formats pointers or paths.
+#[must_use]
+pub fn format_cmdlist_ia_set_index_buffer_trace(
+    present: bool,
+    format: u32,
+    resolved: bool,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_bind op=IASetIndexBuffer present={present} format={format} resolved={resolved}"
+    )
+}
+
+/// Emit one `IASetIndexBuffer` binding trace line (capped at 16 per op / 64 total).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_ia_set_index_buffer(present: bool, format: u32, resolved: bool) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_cmdlist_bind_budget(&EMITTED, &CMDLIST_BIND_TOTAL_EMITTED) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_ia_set_index_buffer_trace(present, format, resolved)
+    );
+}
+
+/// Format one Xbox `CopyDescriptors*` shader-visible source diagnostic line.
+#[must_use]
+pub fn format_xbox_copy_desc_sv_trace(count: u64) -> String {
+    format!("[nyxia-d3d12] xbox_copy_desc_sv count={count}")
+}
+
+/// Emit one bounded Xbox `CopyDescriptors*` shader-visible source trace line (capped at 32).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_copy_desc_sv(count: u64) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    eprintln!("{}", format_xbox_copy_desc_sv_trace(count));
+}
+
+/// Format one Xbox raw-copied descriptor mirror diagnostic line.
+#[must_use]
+pub fn format_xbox_desc_mirror_trace(
+    heap_id: u32,
+    kind: &'static str,
+    mirrored: u64,
+    cleared: u64,
+    source: &'static str,
+) -> String {
+    format!(
+        "[nyxia-d3d12] xbox_desc_mirror heap_id={heap_id} kind={kind} mirrored={mirrored} cleared={cleared} source={source}"
+    )
+}
+
+/// Emit one bounded Xbox raw-copied descriptor mirror trace line (capped at 32).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_desc_mirror(
+    heap_id: u32,
+    kind: &'static str,
+    mirrored: u64,
+    cleared: u64,
+    source: &'static str,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_desc_mirror_trace(heap_id, kind, mirrored, cleared, source)
+    );
+}
