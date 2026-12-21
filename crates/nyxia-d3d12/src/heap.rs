@@ -888,6 +888,9 @@ impl DescriptorRegistry {
     }
 
     /// Mirror a single descriptor write's opaque 32-byte Xbox token into `entry` slot `slot`.
+    ///
+    /// If token interning fails (e.g., table cap or unsupported variant), zeroes the CPU slot and
+    /// `last_synced` entry wherever the backing is writable so no stale prior token can be copied.
     pub(crate) fn record_xbox_slot_token(
         &self,
         entry: &HeapEntry,
@@ -895,9 +898,10 @@ impl DescriptorRegistry {
         desc: Descriptor,
         uav_subresource: Option<UavTextureSubresource>,
     ) {
-        if let Some(words) = self.intern_xbox_token(entry.desc.ty, desc, uav_subresource) {
-            let _ = self.write_xbox_slot_token(entry, slot, words);
-        }
+        let words = self
+            .intern_xbox_token(entry.desc.ty, desc, uav_subresource)
+            .unwrap_or([0; 4]);
+        let _ = self.write_xbox_slot_token(entry, slot, words);
     }
 
     /// Return the numeric heap ID of `entry` if registered (pointer-identity check).
@@ -920,6 +924,7 @@ impl DescriptorRegistry {
         slots_base: u32,
         count: u32,
         last_synced: &[u64],
+        clear_untracked_owned: bool,
         changed: &mut Vec<ChangedTokenCandidate>,
         cleared: &mut Vec<ClearedTokenCandidate>,
     ) {
@@ -939,7 +944,7 @@ impl DescriptorRegistry {
             let cell = unsafe { &*slots_ptr.add(i as usize) };
             let w0 = cell[0].load(Ordering::Acquire);
             if w0 != XBOX_DESC_TOKEN_MAGIC {
-                if use_last_synced && prev != 0 {
+                if (use_last_synced && prev != 0) || (!use_last_synced && clear_untracked_owned) {
                     cleared.push(ClearedTokenCandidate {
                         slot,
                         prev_w1: prev,
@@ -970,9 +975,11 @@ impl DescriptorRegistry {
     /// Scan `[start_slot .. start_slot + count)` of `entry`'s CPU backing for raw-copied Xbox
     /// descriptor tokens and mirror any changed or cleared slots into `host`.
     ///
-    /// Lock ordering: `placed_range_query`/`memory_pinner` -> `last_synced` (leaf scan) ->
-    /// `tokens` (resolve) -> `slots` -> `uav_subresources` / `last_synced` (commit).
-    /// No `heaps` lock is held across scanning or host calls.
+    /// Lock ordering: `placed_range_query`/`memory_pinner` (discover and pin all readable
+    /// subranges BEFORE locking `last_synced`) -> `last_synced` (pure memory leaf scan) ->
+    /// drop pins -> `tokens` (resolve) -> `slots` -> `uav_subresources` / `last_synced` (commit).
+    /// No `heaps` lock is held across scanning or host calls, and no guest callback runs under
+    /// `last_synced`.
     pub(crate) fn sync_heap_range(
         &self,
         host: &dyn HostGpu,
@@ -996,141 +1003,146 @@ impl DescriptorRegistry {
         if end_slot > entry.desc.num_descriptors {
             return;
         }
-        let (query, pinner) = match &entry.cpu_backing {
-            HeapCpuBacking::Owned(_) => (None, None),
-            HeapCpuBacking::Placed(_) => (
-                self.placed_range_query
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone(),
-                self.memory_pinner
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone(),
-            ),
-        };
+        let is_owned = matches!(entry.cpu_backing, HeapCpuBacking::Owned(_));
         let mut changed: Vec<ChangedTokenCandidate> = Vec::new();
         let mut cleared: Vec<ClearedTokenCandidate> = Vec::new();
-        let uses_last_synced = {
-            let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
-            match &entry.cpu_backing {
-                HeapCpuBacking::Owned(storage) => {
-                    let s = start_slot as usize;
-                    let e = end_slot as usize;
-                    if let Some(slice) = storage.get(s..e) {
-                        // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]` wrapping
-                        // `[AtomicU64; 4]` with identical size and alignment.
-                        let ptr = slice.as_ptr().cast::<[AtomicU64; 4]>();
+        let uses_last_synced = match &entry.cpu_backing {
+            HeapCpuBacking::Owned(storage) => {
+                let s = start_slot as usize;
+                let e = end_slot as usize;
+                let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(slice) = storage.get(s..e) {
+                    // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]` wrapping
+                    // `[AtomicU64; 4]` with identical size and alignment.
+                    let ptr = slice.as_ptr().cast::<[AtomicU64; 4]>();
+                    Self::collect_slot_changes(
+                        ptr,
+                        start_slot,
+                        count,
+                        &last_synced,
+                        is_owned,
+                        &mut changed,
+                        &mut cleared,
+                    );
+                }
+                !last_synced.is_empty()
+            }
+            HeapCpuBacking::Placed(backing) => {
+                let query = self
+                    .placed_range_query
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let pinner = self
+                    .memory_pinner
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let Some(range_off) =
+                    (start_slot as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
+                else {
+                    return;
+                };
+                let Some(range_len) = (count as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
+                else {
+                    return;
+                };
+                let Some(range_end_off) = range_off.checked_add(range_len) else {
+                    return;
+                };
+                if range_end_off > backing.byte_len {
+                    return;
+                }
+                let Some(range_start) = backing.address.checked_add(range_off) else {
+                    return;
+                };
+                let Some(range_end) = range_start.checked_add(range_len) else {
+                    return;
+                };
+                if range_start == 0
+                    || !range_start.is_multiple_of(align_of::<AtomicU64>())
+                    || !backing.address.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT)
+                {
+                    return;
+                }
+                // Discover and pin all readable subranges BEFORE locking `last_synced` so no
+                // guest query or pinner callback ever executes under `last_synced`.
+                let mut readable_runs: Vec<(
+                    usize,
+                    u32,
+                    u32,
+                    Option<Box<dyn crate::exports::GuestMemoryPin>>,
+                )> = Vec::new();
+                if let Some(ref query) = query {
+                    let mut cursor = range_start;
+                    let mut steps = 0usize;
+                    while cursor < range_end && steps < MAX_PLACED_SCAN_STEPS {
+                        steps += 1;
+                        let Some(info) = query(cursor) else {
+                            break;
+                        };
+                        if info.region_size == 0 {
+                            break;
+                        }
+                        let Some(region_end) = info.region_base.checked_add(info.region_size)
+                        else {
+                            break;
+                        };
+                        if cursor < info.region_base || region_end <= cursor {
+                            break;
+                        }
+                        let sub_end = region_end.min(range_end);
+                        if info.committed && is_readable_page_protection(info.protection) {
+                            // Align inward to 32-byte slot boundaries relative to `backing.address`.
+                            let rel_start = cursor - backing.address;
+                            let rel_end = sub_end - backing.address;
+                            let aligned_rel_start = rel_start.div_ceil(DESCRIPTOR_HANDLE_INCREMENT)
+                                * DESCRIPTOR_HANDLE_INCREMENT;
+                            let aligned_rel_end = (rel_end / DESCRIPTOR_HANDLE_INCREMENT)
+                                * DESCRIPTOR_HANDLE_INCREMENT;
+                            if aligned_rel_start < aligned_rel_end {
+                                let sub_addr = backing.address + aligned_rel_start;
+                                let sub_bytes = aligned_rel_end - aligned_rel_start;
+                                let sub_slot =
+                                    (aligned_rel_start / DESCRIPTOR_HANDLE_INCREMENT) as u32;
+                                let sub_count = (sub_bytes / DESCRIPTOR_HANDLE_INCREMENT) as u32;
+                                let pin = if let Some(ref pinner) = pinner {
+                                    let Some(pin) = pinner.pin_readable(sub_addr, sub_bytes) else {
+                                        cursor = sub_end;
+                                        continue;
+                                    };
+                                    Some(pin)
+                                } else {
+                                    None
+                                };
+                                readable_runs.push((sub_addr, sub_slot, sub_count, pin));
+                            }
+                        }
+                        cursor = sub_end;
+                    }
+                } else if let Some(ref pinner) = pinner
+                    && let Some(pin) = pinner.pin_readable(range_start, range_len)
+                {
+                    readable_runs.push((range_start, start_slot, count, Some(pin)));
+                }
+                let uses_last_synced = {
+                    let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+                    for &(sub_addr, sub_slot, sub_count, _) in &readable_runs {
                         Self::collect_slot_changes(
-                            ptr,
-                            start_slot,
-                            count,
+                            sub_addr as *const [AtomicU64; 4],
+                            sub_slot,
+                            sub_count,
                             &last_synced,
+                            false,
                             &mut changed,
                             &mut cleared,
                         );
                     }
-                }
-                HeapCpuBacking::Placed(backing) => {
-                    let Some(range_off) =
-                        (start_slot as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
-                    else {
-                        return;
-                    };
-                    let Some(range_len) = (count as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
-                    else {
-                        return;
-                    };
-                    let Some(range_end_off) = range_off.checked_add(range_len) else {
-                        return;
-                    };
-                    if range_end_off > backing.byte_len {
-                        return;
-                    }
-                    let Some(range_start) = backing.address.checked_add(range_off) else {
-                        return;
-                    };
-                    let Some(range_end) = range_start.checked_add(range_len) else {
-                        return;
-                    };
-                    if range_start == 0
-                        || !range_start.is_multiple_of(align_of::<AtomicU64>())
-                        || !backing.address.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT)
-                    {
-                        return;
-                    }
-                    if let Some(ref query) = query {
-                        let mut cursor = range_start;
-                        let mut steps = 0usize;
-                        while cursor < range_end && steps < MAX_PLACED_SCAN_STEPS {
-                            steps += 1;
-                            let Some(info) = query(cursor) else {
-                                break;
-                            };
-                            if info.region_size == 0 {
-                                break;
-                            }
-                            let Some(region_end) = info.region_base.checked_add(info.region_size)
-                            else {
-                                break;
-                            };
-                            if cursor < info.region_base || region_end <= cursor {
-                                break;
-                            }
-                            let sub_end = region_end.min(range_end);
-                            if info.committed && is_readable_page_protection(info.protection) {
-                                // Align inward to 32-byte slot boundaries relative to `backing.address`.
-                                let rel_start = cursor - backing.address;
-                                let rel_end = sub_end - backing.address;
-                                let aligned_rel_start = rel_start
-                                    .div_ceil(DESCRIPTOR_HANDLE_INCREMENT)
-                                    * DESCRIPTOR_HANDLE_INCREMENT;
-                                let aligned_rel_end = (rel_end / DESCRIPTOR_HANDLE_INCREMENT)
-                                    * DESCRIPTOR_HANDLE_INCREMENT;
-                                if aligned_rel_start < aligned_rel_end {
-                                    let sub_addr = backing.address + aligned_rel_start;
-                                    let sub_bytes = aligned_rel_end - aligned_rel_start;
-                                    let sub_slot =
-                                        (aligned_rel_start / DESCRIPTOR_HANDLE_INCREMENT) as u32;
-                                    let sub_count =
-                                        (sub_bytes / DESCRIPTOR_HANDLE_INCREMENT) as u32;
-                                    let _pin = if let Some(ref pinner) = pinner {
-                                        let Some(pin) = pinner.pin_readable(sub_addr, sub_bytes)
-                                        else {
-                                            cursor = sub_end;
-                                            continue;
-                                        };
-                                        Some(pin)
-                                    } else {
-                                        None
-                                    };
-                                    Self::collect_slot_changes(
-                                        sub_addr as *const [AtomicU64; 4],
-                                        sub_slot,
-                                        sub_count,
-                                        &last_synced,
-                                        &mut changed,
-                                        &mut cleared,
-                                    );
-                                }
-                            }
-                            cursor = sub_end;
-                        }
-                    } else if let Some(ref pinner) = pinner {
-                        if let Some(_pin) = pinner.pin_readable(range_start, range_len) {
-                            Self::collect_slot_changes(
-                                range_start as *const [AtomicU64; 4],
-                                start_slot,
-                                count,
-                                &last_synced,
-                                &mut changed,
-                                &mut cleared,
-                            );
-                        }
-                    }
-                }
+                    !last_synced.is_empty()
+                };
+                drop(readable_runs);
+                uses_last_synced
             }
-            !last_synced.is_empty()
         };
         if changed.is_empty() && cleared.is_empty() {
             return;
@@ -1258,15 +1270,26 @@ impl DescriptorRegistry {
                 }
             }
             for item in &cleared {
-                let cur = entry
-                    .last_synced
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(item.slot as usize)
-                    .copied()
-                    .unwrap_or(0);
-                if cur != item.prev_w1 {
-                    continue;
+                if uses_last_synced {
+                    let cur = entry
+                        .last_synced
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(item.slot as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    if cur != item.prev_w1 {
+                        continue;
+                    }
+                } else {
+                    let already_clear = slots.get(item.slot as usize).is_none_or(|s| {
+                        matches!(s, CpuDescriptorSlot::Empty)
+                            || (*s == CpuDescriptorSlot::Shader(null_desc)
+                                && entry.get_uav_subresource(item.slot).is_none())
+                    });
+                    if already_clear {
+                        continue;
+                    }
                 }
                 if host
                     .write_descriptors(host_heap, item.slot, &[null_desc])
@@ -1277,7 +1300,9 @@ impl DescriptorRegistry {
                         *target = CpuDescriptorSlot::Shader(null_desc);
                     }
                     entry.set_uav_subresource(item.slot, None);
-                    entry.set_last_synced_word(item.slot, 0);
+                    if uses_last_synced {
+                        entry.set_last_synced_word(item.slot, 0);
+                    }
                     cleared_count += 1;
                 }
             }

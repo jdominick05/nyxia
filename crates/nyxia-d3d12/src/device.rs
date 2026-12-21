@@ -4943,7 +4943,8 @@ fn write_shader_descriptor_with_uav_subresource(
         .descriptors_written(DescriptorRange::new(host_heap, slot, 1));
     *target = CpuDescriptorSlot::Shader(desc);
     heap.set_uav_subresource(slot, uav_sub);
-    if let Some(words) = token_words {
+    if is_xbox {
+        let words = token_words.unwrap_or([0; 4]);
         let _ = state.descriptors.write_xbox_slot_token(heap, slot, words);
     }
     true
@@ -25305,6 +25306,31 @@ pub(crate) mod tests {
             *((sv_dst.state.entry.cpu_base() + 2 * DESCRIPTOR_HANDLE_INCREMENT) as *const [u64; 4])
         };
         assert_eq!(dst_tok[0], crate::heap::XBOX_DESC_TOKEN_MAGIC);
+
+        // Zeroing stage_b slot 0 clears its stale Shader mirror before the next CopyDescriptors*.
+        unsafe {
+            std::ptr::write_bytes(
+                stage_b.state.entry.cpu_base() as *mut u8,
+                0,
+                DESCRIPTOR_HANDLE_INCREMENT,
+            );
+            dev_copy_descriptors_simple(
+                dev.as_void_ptr(),
+                1,
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: sv_dst.state.entry.cpu_base() + 3 * DESCRIPTOR_HANDLE_INCREMENT,
+                },
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: stage_b.state.entry.cpu_base(),
+                },
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        let null_cbv = Descriptor::Buffer(BufferView::raw(0, 0));
+        assert_eq!(
+            sv_dst.state.entry.slots.read().unwrap()[3],
+            CpuDescriptorSlot::Shader(null_cbv)
+        );
         host.destroy_buffer(buf_id);
     }
 
@@ -25384,6 +25410,27 @@ pub(crate) mod tests {
                 .write_xbox_slot_token(&ro_placed.state.entry, 0, tok)
         );
         assert_eq!(ro_backing[0].0, [0; 4]);
+
+        // Query callback must NOT run under `last_synced` (same-thread re-entrant lock check).
+        let placed_entry_for_cb = Arc::clone(&placed.state.entry);
+        let reentrant_query: crate::exports::VirtualAllocationQueryCallback =
+            Arc::new(move |addr| {
+                placed_entry_for_cb.set_last_synced_word(0, 0);
+                Some(crate::exports::GuestVirtualAllocation {
+                    allocation_base: addr & !0xFFF,
+                    allocation_size: 0x1000,
+                    region_base: addr & !0xFFF,
+                    region_size: 0x1000,
+                    committed: false,
+                    protection: 0x01,
+                })
+            });
+        dev.state
+            .descriptors
+            .set_memory_hooks(Some(reentrant_query), None);
+        dev.state
+            .descriptors
+            .sync_heap_range(&*dev.state.host, &placed.state.entry, 0, 4, "table");
         host.destroy_buffer(buf_id);
     }
 }
