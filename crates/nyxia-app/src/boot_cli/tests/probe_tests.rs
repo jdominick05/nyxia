@@ -1,15 +1,19 @@
 #[cfg(target_arch = "x86_64")]
 use super::TRACE_TEST_LOCK;
 use super::build_synthetic_pe;
-use crate::boot_cli::probe::{
-    LAST_TIMEOUT_PHASE_MS, build_boot_d3d12_context, run_boot_probe_cli_inner,
-};
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::boot_cli::probe::run_boot_probe_cli_inner;
+use crate::boot_cli::probe::{LAST_TIMEOUT_PHASE_MS, build_boot_d3d12_context};
+#[cfg(all(windows, target_arch = "x86_64"))]
 use crate::boot_cli::summary::SessionHostShutdownGuard;
 use crate::boot_cli::*;
 use crate::boot_summary::BootVerbosity;
+#[cfg(all(windows, target_arch = "x86_64"))]
 use crate::pipeline_cache::PipelineCacheSaver;
 use gantry_host_api::HostGpu;
-use nyxia_d3d12::{FrameSink, PresentedFrame, SessionHostGpu};
+use nyxia_d3d12::FrameSink;
+#[cfg(all(windows, target_arch = "x86_64"))]
+use nyxia_d3d12::{PresentedFrame, SessionHostGpu};
 use nyxia_hle::KernelContext;
 use nyxia_hle::pe::{
     IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_TLS,
@@ -19,6 +23,7 @@ use nyxia_hle::pe::{
 use nyxia_os::{default_clock, default_memory};
 use nyxia_vfs::{SzvdOptions, SzvdWriter, TitleVfs};
 use std::sync::Arc;
+#[cfg(all(windows, target_arch = "x86_64"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
