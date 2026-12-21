@@ -1631,6 +1631,22 @@ pub(crate) fn flush_b4g4r4a4_readbacks_for_fence(
     }
 }
 
+/// Discard any pending `B4G4R4A4` readbacks bound to `(host, fence)` when a queue completion
+/// worker aborts due to device loss or shutdown before fence completion is confirmed.
+pub(crate) fn drop_b4g4r4a4_readbacks_for_fence(host: &Arc<dyn HostGpu>, fence: FenceId) {
+    if PENDING_B4G4R4A4_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = pending_b4g4r4a4_submissions()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let before = guard.len();
+    guard.retain(|sub| !(Arc::ptr_eq(&sub.host, host) && sub.fence == fence));
+    if guard.len() != before {
+        PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
+    }
+}
+
 /// Non-blockingly repack and retire any pending `B4G4R4A4` readbacks on `host` whose submission
 /// fence has reached completion.
 pub(crate) fn flush_ready_b4g4r4a4_readbacks(host: &Arc<dyn HostGpu>) {
@@ -2251,17 +2267,15 @@ impl CommandListState {
         guard.pending_bop_writes.clone()
     }
 
-    /// Resolve the active `VirtualAllocationQueryCallback` from the command list's Xbox UMA
-    /// importer or the current `D3D12RuntimeContext`.
-    pub(crate) fn virtual_allocation_query(
-        &self,
-    ) -> Option<crate::exports::VirtualAllocationQueryCallback> {
+    /// Resolve the active `GuestMemoryPinner` from the command list's Xbox UMA importer or the
+    /// current `D3D12RuntimeContext` so deferred bottom-of-pipe writes hold a live writable pin.
+    pub(crate) fn memory_pinner(&self) -> Option<Arc<dyn crate::exports::GuestMemoryPinner>> {
         self.uma_importer
             .as_ref()
-            .and_then(|u| u.virtual_allocation_query.clone())
+            .and_then(|u| u.memory_pinner.clone())
             .or_else(|| {
                 crate::exports::D3D12RuntimeContext::current()
-                    .and_then(|ctx| ctx.virtual_allocation_query.clone())
+                    .and_then(|ctx| ctx.memory_pinner.clone())
             })
     }
 

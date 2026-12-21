@@ -449,6 +449,19 @@ impl GuestAllocation {
 
     /// Verify every run overlapping `range` is committed and CPU-readable in O(log R + touched runs).
     fn is_range_committed_and_readable(&self, range: std::ops::Range<usize>) -> bool {
+        self.is_range_committed_with(range, is_readable_win32_protection)
+    }
+
+    /// Verify every run overlapping `range` is committed and CPU-writable in O(log R + touched runs).
+    fn is_range_committed_and_writable(&self, range: std::ops::Range<usize>) -> bool {
+        self.is_range_committed_with(range, is_writable_win32_protection)
+    }
+
+    fn is_range_committed_with(
+        &self,
+        range: std::ops::Range<usize>,
+        pred: fn(u32) -> bool,
+    ) -> bool {
         if range.start >= range.end {
             return true;
         }
@@ -456,12 +469,12 @@ impl GuestAllocation {
         let Some((_, &first_state)) = self.runs.range(..=range.start).next_back() else {
             return false;
         };
-        if !first_state.committed || !is_readable_win32_protection(first_state.protection) {
+        if !first_state.committed || !pred(first_state.protection) {
             return false;
         }
         self.runs
             .range((range.start + 1)..range.end)
-            .all(|(_, &state)| state.committed && is_readable_win32_protection(state.protection))
+            .all(|(_, &state)| state.committed && pred(state.protection))
     }
 
     /// Return `true` if any run overlapping `range` is committed in O(log R + touched runs).
@@ -497,11 +510,26 @@ fn is_readable_win32_protection(protect: u32) -> bool {
     base != 0 && base != PAGE_NOACCESS && base != PAGE_EXECUTE && (protect & PAGE_GUARD) == 0
 }
 
+fn is_writable_win32_protection(protect: u32) -> bool {
+    matches!(
+        protect & 0xFF,
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    ) && (protect & PAGE_GUARD) == 0
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PinnedRange {
+    id: u64,
+    start: usize,
+    end: usize,
+    writable: bool,
+}
+
 #[derive(Debug, Default)]
 struct VirtualMemoryState {
     allocations: BTreeMap<usize, GuestAllocation>,
     reservations: HashMap<usize, HostReservation>,
-    pinned_ranges: Vec<(u64, usize, usize)>,
+    pinned_ranges: Vec<PinnedRange>,
     next_pin_id: u64,
 }
 
@@ -519,7 +547,13 @@ impl VirtualMemoryState {
     fn has_overlapping_pin(&self, start: usize, end: usize) -> bool {
         self.pinned_ranges
             .iter()
-            .any(|&(_, pin_start, pin_end)| start < pin_end && pin_start < end)
+            .any(|pin| start < pin.end && pin.start < end)
+    }
+
+    fn has_overlapping_writable_pin(&self, start: usize, end: usize) -> bool {
+        self.pinned_ranges
+            .iter()
+            .any(|pin| pin.writable && start < pin.end && pin.start < end)
     }
 
     fn insert_reservation_and_piece(&mut self, region: VirtualRegion, piece: GuestAllocation) {
@@ -567,7 +601,7 @@ impl Drop for VirtualRangePin {
         if let Some(pos) = guard
             .pinned_ranges
             .iter()
-            .position(|&(id, _, _)| id == self.pin_id)
+            .position(|pin| pin.id == self.pin_id)
         {
             guard.pinned_ranges.swap_remove(pos);
         }
@@ -1898,8 +1932,11 @@ impl KernelContext {
             set_last_error(ERROR_INVALID_ADDRESS);
             return 0;
         }
-        if !is_readable_win32_protection(win32_protect)
-            && guard.has_overlapping_pin(target_base + page_start, target_base + page_end)
+        if (!is_readable_win32_protection(win32_protect)
+            && guard.has_overlapping_pin(target_base + page_start, target_base + page_end))
+            || (!is_writable_win32_protection(win32_protect)
+                && guard
+                    .has_overlapping_writable_pin(target_base + page_start, target_base + page_end))
         {
             set_last_error(ERROR_INVALID_ADDRESS);
             return 0;
@@ -2094,6 +2131,26 @@ impl KernelContext {
     /// revoke CPU readability fail closed with `ERROR_INVALID_ADDRESS` for any overlapping range.
     #[must_use]
     pub fn pin_virtual_range(&self, addr: usize, size: usize) -> Option<VirtualRangePin> {
+        self.pin_virtual_range_inner(addr, size, false)
+    }
+
+    /// Pin `[addr .. addr + size)` if it is completely covered by committed, CPU-writable guest
+    /// virtual pages.
+    ///
+    /// While the returned [`VirtualRangePin`] is alive, `virtual_free`, `virtual_protect`, and
+    /// `virtual_alloc` recommit calls that decommit, release, or revoke writability fail closed
+    /// with `ERROR_INVALID_ADDRESS` for any overlapping range.
+    #[must_use]
+    pub fn pin_virtual_range_writable(&self, addr: usize, size: usize) -> Option<VirtualRangePin> {
+        self.pin_virtual_range_inner(addr, size, true)
+    }
+
+    fn pin_virtual_range_inner(
+        &self,
+        addr: usize,
+        size: usize,
+        writable: bool,
+    ) -> Option<VirtualRangePin> {
         if addr == 0 || size == 0 {
             return None;
         }
@@ -2113,7 +2170,12 @@ impl KernelContext {
             let chunk_end = end.min(alloc_end);
             let first_page = (cursor - base) / alloc.page_size;
             let last_page = (chunk_end - base).div_ceil(alloc.page_size);
-            if !alloc.is_range_committed_and_readable(first_page..last_page) {
+            let valid = if writable {
+                alloc.is_range_committed_and_writable(first_page..last_page)
+            } else {
+                alloc.is_range_committed_and_readable(first_page..last_page)
+            };
+            if !valid {
                 return None;
             }
             if chunk_end <= cursor {
@@ -2126,7 +2188,12 @@ impl KernelContext {
             guard.next_pin_id = 1;
         }
         let pin_id = guard.next_pin_id;
-        guard.pinned_ranges.push((pin_id, addr, end));
+        guard.pinned_ranges.push(PinnedRange {
+            id: pin_id,
+            start: addr,
+            end,
+            writable,
+        });
         Some(VirtualRangePin {
             state: Arc::clone(&self.virtual_memory),
             pin_id,
@@ -2181,6 +2248,14 @@ impl KernelContext {
             set_last_error(ERROR_INVALID_ADDRESS);
             return Err(HleError::InvalidArgument(
                 "cannot revoke readability on a pinned guest allocation".into(),
+            ));
+        }
+        if !is_writable_win32_protection(new_protect)
+            && guard.has_overlapping_writable_pin(target_base + page_start, target_base + page_end)
+        {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return Err(HleError::InvalidArgument(
+                "cannot revoke writability on a writable-pinned guest allocation".into(),
             ));
         }
         let Some(alloc) = guard.allocations.get_mut(&target_base) else {
@@ -6903,6 +6978,75 @@ mod pin_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pin_virtual_range_writable_rejects_readonly_uncommitted_and_blocks_revoke_until_drop() {
+        let dir =
+            std::env::temp_dir().join(format!("nyxia-pin-writable-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vfs = Arc::new(LooseDirVfs::open(&dir).unwrap());
+        let kernel = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+
+        let base = kernel.virtual_alloc(0, 12288, MEM_RESERVE, PAGE_NOACCESS);
+        assert_ne!(base, 0);
+        // Uncommitted pages cannot be writable-pinned.
+        assert!(kernel.pin_virtual_range_writable(base, 4096).is_none());
+
+        // Commit first page RW, second page RO, third page stays uncommitted.
+        assert_eq!(
+            kernel.virtual_alloc(base, 4096, MEM_COMMIT, PAGE_READWRITE),
+            base
+        );
+        assert_eq!(
+            kernel.virtual_alloc(base + 4096, 4096, MEM_COMMIT, PAGE_READONLY),
+            base + 4096
+        );
+        assert!(
+            kernel
+                .pin_virtual_range_writable(base + 4096, 4096)
+                .is_none()
+        );
+        assert!(kernel.pin_virtual_range_writable(base, 8192).is_none());
+
+        let pin = kernel
+            .pin_virtual_range_writable(base, 4096)
+            .expect("pin committed RW page");
+
+        // While held, decommit, release, VirtualProtect(RO), and recommit(RO) all fail closed.
+        assert!(!kernel.virtual_free(base, 4096, MEM_DECOMMIT));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert!(!kernel.virtual_free(base, 0, MEM_RELEASE));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert!(kernel.virtual_protect(base, 4096, PAGE_READONLY).is_err());
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert_eq!(
+            kernel.virtual_alloc(base, 4096, MEM_COMMIT, PAGE_READONLY),
+            0
+        );
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert!(
+            kernel
+                .virtual_protect(base, 4096, PAGE_READWRITE | PAGE_GUARD)
+                .is_err()
+        );
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+
+        // Another writable protection (PAGE_EXECUTE_READWRITE) remains allowed.
+        assert!(
+            kernel
+                .virtual_protect(base, 4096, PAGE_EXECUTE_READWRITE)
+                .is_ok()
+        );
+
+        // After drop, VirtualProtect(RO) and VirtualFree succeed.
+        drop(pin);
+        assert!(kernel.virtual_protect(base, 4096, PAGE_READONLY).is_ok());
+        assert!(kernel.virtual_free(base, 4096, MEM_DECOMMIT));
+        assert!(kernel.virtual_free(base, 0, MEM_RELEASE));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -7763,7 +7907,12 @@ mod stack_floor_tests {
                 .virtual_memory
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.pinned_ranges.push((u64::MAX, base, base + page));
+            guard.pinned_ranges.push(PinnedRange {
+                id: u64::MAX,
+                start: base,
+                end: base + page,
+                writable: false,
+            });
         }
         assert!(!kernel.virtual_free(base, page, MEM_DECOMMIT));
         assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
@@ -7773,7 +7922,7 @@ mod stack_floor_tests {
                 .virtual_memory
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.pinned_ranges.retain(|&(id, _, _)| id != u64::MAX);
+            guard.pinned_ranges.retain(|pin| pin.id != u64::MAX);
         }
 
         // Committed range still invokes host decommit and zeroes pages upon recommit.

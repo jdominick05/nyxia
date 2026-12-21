@@ -33,7 +33,7 @@ use crate::device::DeviceOrigin;
 use crate::dxgi::{
     AsyncReadbackRing, FrameSink, PresentedFrame, StagingReadback, compute_readback_layout,
 };
-use crate::exports::{D3D12RuntimeContext, VirtualAllocationQueryCallback};
+use crate::exports::{D3D12RuntimeContext, GuestMemoryPinner};
 use crate::fence::ID3D12Fence;
 use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker};
 use crate::types::{
@@ -488,72 +488,13 @@ pub struct ID3D12CommandQueueVtbl {
     pub xbox_discovery: ID3D12CommandQueueXboxDiscoveryVtbl,
 }
 
-/// Public WinNT writable base page protections (excludes read-only, execute-only, and no-access).
-const PAGE_READWRITE: u32 = 0x04;
-const PAGE_WRITECOPY: u32 = 0x08;
-const PAGE_EXECUTE_READWRITE: u32 = 0x40;
-const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
-const PAGE_GUARD: u32 = 0x100;
-const PAGE_PROTECTION_MASK: u32 = 0xFF;
-
-/// Return `true` when `protection` denotes a CPU-writable, non-guarded Win32 page protection.
-pub(crate) fn is_writable_page_protection(protection: u32) -> bool {
-    matches!(
-        protection & PAGE_PROTECTION_MASK,
-        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
-    ) && (protection & PAGE_GUARD) == 0
-}
-
-/// Verify that `[addr .. addr + size)` is completely covered by committed, CPU-writable guest
-/// virtual regions reported by `query`.
-///
-/// Rejects zero addresses, zero sizes, arithmetic overflow, addresses/sizes that do not fit in
-/// `usize`, zero-sized or non-progressing regions, uncommitted regions, and non-writable or
-/// guarded Win32 page protections.
-pub(crate) fn is_committed_writable_guest_range(
-    query: &VirtualAllocationQueryCallback,
-    addr: u64,
-    size: u64,
-) -> bool {
-    if addr == 0 || size == 0 {
-        return false;
-    }
-    let Some(end) = addr.checked_add(size) else {
-        return false;
-    };
-    if usize::try_from(addr).is_err()
-        || usize::try_from(size).is_err()
-        || usize::try_from(end).is_err()
-    {
-        return false;
-    }
-    let mut cursor = addr;
-    while cursor < end {
-        let Ok(cursor_usize) = usize::try_from(cursor) else {
-            return false;
-        };
-        let Some(info) = query(cursor_usize) else {
-            return false;
-        };
-        if !info.committed || !is_writable_page_protection(info.protection) || info.region_size == 0
-        {
-            return false;
-        }
-        let region_base = info.region_base as u64;
-        let Some(region_end) = region_base.checked_add(info.region_size as u64) else {
-            return false;
-        };
-        if cursor < region_base || region_end <= cursor {
-            return false;
-        }
-        cursor = region_end;
-    }
-    true
-}
+/// Bounded poll interval for `wait_fence` on the completion worker so `CommandQueueState::drop`
+/// cancels pending work and joins promptly instead of hanging on a stuck fence.
+const COMPLETION_WAIT_POLL_NS: u64 = 50_000_000;
 
 struct QueuedBopWrite {
     write: PendingBottomOfPipeWrite,
-    query: Option<VirtualAllocationQueryCallback>,
+    pinner: Option<Arc<dyn GuestMemoryPinner>>,
 }
 
 struct CompletionWorkItem {
@@ -577,48 +518,56 @@ struct QueueCompletionWorker {
 
 fn execute_bop_writes(writes: &[QueuedBopWrite]) {
     for item in writes {
-        let Some(query) = item.query.as_ref() else {
+        let Some(pinner) = item.pinner.as_ref() else {
             if crate::trace::d3d12_trace_enabled() {
-                eprintln!("[nyxia-d3d12] Bottom-of-pipe write skipped (reason=no_va_query)");
+                eprintln!("[nyxia-d3d12] Bottom-of-pipe write skipped (reason=no_memory_pinner)");
             }
             continue;
         };
         match item.write {
             PendingBottomOfPipeWrite::U32 { address, value } => {
-                if address == 0
-                    || !address.is_multiple_of(4)
-                    || !is_committed_writable_guest_range(query, address, 4)
-                {
+                let Ok(addr_usize) = usize::try_from(address) else {
+                    continue;
+                };
+                if addr_usize == 0 || !addr_usize.is_multiple_of(4) {
+                    continue;
+                }
+                let Some(_pin) = pinner.pin_writable(addr_usize, 4) else {
                     if crate::trace::d3d12_trace_enabled() {
                         eprintln!(
-                            "[nyxia-d3d12] Bottom-of-pipe u32 write skipped (reason=not_committed_writable)"
+                            "[nyxia-d3d12] Bottom-of-pipe u32 write skipped (reason=not_pinned_writable)"
                         );
                     }
                     continue;
-                }
-                // SAFETY: `address` is non-null, 4-byte aligned, and verified committed and
-                // CPU-writable by `is_committed_writable_guest_range` immediately before the store.
+                };
+                // SAFETY: `addr_usize` is non-null, 4-byte aligned, and held under a live
+                // writable `_pin` acquired from `GuestMemoryPinner::pin_writable` that prevents
+                // decommit, release, or writability revocation until after this store completes.
                 unsafe {
-                    let atom = AtomicU32::from_ptr(address as *mut u32);
+                    let atom = AtomicU32::from_ptr(addr_usize as *mut u32);
                     atom.store(value, Ordering::Release);
                 }
             }
             PendingBottomOfPipeWrite::U64 { address, value } => {
-                if address == 0
-                    || !address.is_multiple_of(8)
-                    || !is_committed_writable_guest_range(query, address, 8)
-                {
+                let Ok(addr_usize) = usize::try_from(address) else {
+                    continue;
+                };
+                if addr_usize == 0 || !addr_usize.is_multiple_of(8) {
+                    continue;
+                }
+                let Some(_pin) = pinner.pin_writable(addr_usize, 8) else {
                     if crate::trace::d3d12_trace_enabled() {
                         eprintln!(
-                            "[nyxia-d3d12] Bottom-of-pipe u64 write skipped (reason=not_committed_writable)"
+                            "[nyxia-d3d12] Bottom-of-pipe u64 write skipped (reason=not_pinned_writable)"
                         );
                     }
                     continue;
-                }
-                // SAFETY: `address` is non-null, 8-byte aligned, and verified committed and
-                // CPU-writable by `is_committed_writable_guest_range` immediately before the store.
+                };
+                // SAFETY: `addr_usize` is non-null, 8-byte aligned, and held under a live
+                // writable `_pin` acquired from `GuestMemoryPinner::pin_writable` that prevents
+                // decommit, release, or writability revocation until after this store completes.
                 unsafe {
-                    let atom = AtomicU64::from_ptr(address as *mut u64);
+                    let atom = AtomicU64::from_ptr(addr_usize as *mut u64);
                     atom.store(value, Ordering::Release);
                 }
             }
@@ -655,16 +604,38 @@ impl QueueCompletionWorker {
                             None => break,
                         }
                     };
-                    if worker_host
-                        .wait_fence(fence, item.fence_value, None)
-                        .is_err()
-                    {
+                    let mut aborted = false;
+                    loop {
+                        match worker_host.wait_fence(
+                            fence,
+                            item.fence_value,
+                            Some(COMPLETION_WAIT_POLL_NS),
+                        ) {
+                            Ok(()) => break,
+                            Err(GpuError::Timeout) => {
+                                let (lock, _) = &*worker_shared;
+                                let shutting_down =
+                                    lock.lock().unwrap_or_else(|p| p.into_inner()).shutdown;
+                                if shutting_down {
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
+                    if aborted {
                         // Abort remaining queued work without writing guest memory on an
-                        // unconfirmed fence (e.g. DeviceLost).
+                        // unconfirmed fence (e.g. DeviceLost or shutdown with a stuck fence).
                         worker_failed.store(true, Ordering::Release);
                         let (lock, _) = &*worker_shared;
                         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                         guard.queue.clear();
+                        drop(guard);
+                        crate::cmdlist::drop_b4g4r4a4_readbacks_for_fence(&worker_host, fence);
                         break;
                     }
                     if item.has_shared_readbacks {
@@ -1636,13 +1607,13 @@ unsafe extern "win64" fn queue_execute_command_lists(
         let pending_bop_writes: Vec<QueuedBopWrite> = validated_lists
             .iter()
             .flat_map(|cl| {
-                let query = cl.state.virtual_allocation_query();
+                let pinner = cl.state.memory_pinner();
                 cl.state
                     .snapshot_pending_bop_writes()
                     .into_iter()
                     .map(move |write| QueuedBopWrite {
                         write,
-                        query: query.clone(),
+                        pinner: pinner.clone(),
                     })
             })
             .collect();
@@ -1681,6 +1652,21 @@ unsafe extern "win64" fn queue_execute_command_lists(
                 destroy_pending_replays(pending_replays);
                 return;
             };
+            if worker.failed.load(Ordering::Acquire) {
+                drop(worker_guard);
+                destroy_pending_replays(pending_replays);
+                report_queue_diag_failure(
+                    QueueDiagOperation::ExecuteCommandLists,
+                    QueueDiagStage::Submit,
+                    obj.state.desc,
+                    num_command_lists,
+                    ids.len(),
+                    None,
+                    Some(any_resubmitted),
+                    &GpuError::DeviceLost,
+                );
+                return;
+            }
             let ticket = worker.next_ticket.fetch_add(1, Ordering::AcqRel);
             let fence = worker.fence;
             for cl in &validated_lists {
@@ -4096,86 +4082,101 @@ mod tests {
     }
 
     #[test]
-    fn writable_guest_range_validation_checks_protection_and_bounds() {
+    fn bop_writes_require_live_writable_pin_and_fail_closed_without_pinner() {
         use super::*;
-        use crate::exports::GuestVirtualAllocation;
+        use crate::exports::GuestMemoryPin;
 
-        assert!(super::is_writable_page_protection(0x04)); // PAGE_READWRITE
-        assert!(super::is_writable_page_protection(0x08)); // PAGE_WRITECOPY
-        assert!(super::is_writable_page_protection(0x40)); // PAGE_EXECUTE_READWRITE
-        assert!(super::is_writable_page_protection(0x80)); // PAGE_EXECUTE_WRITECOPY
-        assert!(!super::is_writable_page_protection(0x01)); // PAGE_NOACCESS
-        assert!(!super::is_writable_page_protection(0x02)); // PAGE_READONLY
-        assert!(!super::is_writable_page_protection(0x10)); // PAGE_EXECUTE
-        assert!(!super::is_writable_page_protection(0x20)); // PAGE_EXECUTE_READ
-        assert!(!super::is_writable_page_protection(0x04 | 0x100)); // PAGE_READWRITE | PAGE_GUARD
-
-        let base = 0x1000_0000usize;
-        let query: super::VirtualAllocationQueryCallback = Arc::new(move |addr| {
-            if (base..base + 0x1000).contains(&addr) {
-                Some(GuestVirtualAllocation {
-                    allocation_base: base,
-                    allocation_size: 0x3000,
-                    region_base: base,
-                    region_size: 0x1000,
-                    committed: true,
-                    protection: 0x04,
-                })
-            } else if (base + 0x1000..base + 0x2000).contains(&addr) {
-                Some(GuestVirtualAllocation {
-                    allocation_base: base,
-                    allocation_size: 0x3000,
-                    region_base: base + 0x1000,
-                    region_size: 0x1000,
-                    committed: true,
-                    protection: 0x02, // PAGE_READONLY
-                })
-            } else if (base + 0x2000..base + 0x3000).contains(&addr) {
-                Some(GuestVirtualAllocation {
-                    allocation_base: base,
-                    allocation_size: 0x3000,
-                    region_base: base + 0x2000,
-                    region_size: 0x1000,
-                    committed: false,
-                    protection: 0x04,
-                })
-            } else {
+        struct ReadableOnlyPinner;
+        impl GuestMemoryPinner for ReadableOnlyPinner {
+            fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
                 None
             }
-        });
+        }
 
-        assert!(super::is_committed_writable_guest_range(
-            &query,
-            base as u64,
-            4
-        ));
-        assert!(!super::is_committed_writable_guest_range(&query, 0, 4));
-        assert!(!super::is_committed_writable_guest_range(
-            &query,
-            base as u64,
-            0
-        ));
-        assert!(!super::is_committed_writable_guest_range(
-            &query,
-            u64::MAX - 2,
-            8
-        ));
-        // Spanning into read-only region fails closed.
-        assert!(!super::is_committed_writable_guest_range(
-            &query,
-            (base + 0xFFC) as u64,
-            8
-        ));
-        assert!(!super::is_committed_writable_guest_range(
-            &query,
-            (base + 0x1000) as u64,
-            4
-        ));
-        assert!(!super::is_committed_writable_guest_range(
-            &query,
-            (base + 0x2000) as u64,
-            4
-        ));
+        struct TrackingWritablePin(Arc<AtomicUsize>);
+        impl GuestMemoryPin for TrackingWritablePin {}
+        impl Drop for TrackingWritablePin {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+
+        struct TrackingWritablePinner {
+            allowed: (usize, usize),
+            active: Arc<AtomicUsize>,
+            calls: AtomicUsize,
+        }
+        impl GuestMemoryPinner for TrackingWritablePinner {
+            fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                None
+            }
+            fn pin_writable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let end = addr.checked_add(size)?;
+                if addr >= self.allowed.0 && end <= self.allowed.1 {
+                    self.active.fetch_add(1, Ordering::AcqRel);
+                    Some(Box::new(TrackingWritablePin(Arc::clone(&self.active))))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let target = Box::new(AtomicU32::new(0x1111_2222));
+        let addr = (&*target as *const AtomicU32) as usize;
+
+        // Default `pin_writable` fails closed.
+        let ro_pinner: Arc<dyn GuestMemoryPinner> = Arc::new(ReadableOnlyPinner);
+        assert!(ro_pinner.pin_writable(addr, 4).is_none());
+
+        // Missing pinner fails closed.
+        execute_bop_writes(&[QueuedBopWrite {
+            write: PendingBottomOfPipeWrite::U32 {
+                address: addr as u64,
+                value: 0xDEAD_BEEF,
+            },
+            pinner: None,
+        }]);
+        assert_eq!(target.load(Ordering::Acquire), 0x1111_2222);
+
+        // Readable-only pinner (`pin_writable == None`) fails closed.
+        execute_bop_writes(&[QueuedBopWrite {
+            write: PendingBottomOfPipeWrite::U32 {
+                address: addr as u64,
+                value: 0xDEAD_BEEF,
+            },
+            pinner: Some(ro_pinner),
+        }]);
+        assert_eq!(target.load(Ordering::Acquire), 0x1111_2222);
+
+        // Writable pinner acquires and releases a live pin around the atomic store.
+        let active = Arc::new(AtomicUsize::new(0));
+        let pinner = Arc::new(TrackingWritablePinner {
+            allowed: (addr, addr + 4),
+            active: Arc::clone(&active),
+            calls: AtomicUsize::new(0),
+        });
+        let pinner_dyn: Arc<dyn GuestMemoryPinner> = pinner.clone();
+        execute_bop_writes(&[QueuedBopWrite {
+            write: PendingBottomOfPipeWrite::U32 {
+                address: addr as u64,
+                value: 0x55AA_33CC,
+            },
+            pinner: Some(Arc::clone(&pinner_dyn)),
+        }]);
+        assert_eq!(target.load(Ordering::Acquire), 0x55AA_33CC);
+        assert_eq!(pinner.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+
+        // Out-of-range write fails closed.
+        execute_bop_writes(&[QueuedBopWrite {
+            write: PendingBottomOfPipeWrite::U32 {
+                address: (addr + 4) as u64,
+                value: 0x9999_9999,
+            },
+            pinner: Some(pinner_dyn),
+        }]);
+        assert_eq!(target.load(Ordering::Acquire), 0x55AA_33CC);
     }
 
     #[test]
@@ -4185,7 +4186,6 @@ mod tests {
             BufferAddressRegistry, UmaAutoImporter, new_xbox_command_list_with_uma,
         };
         use crate::com::E_INVALIDARG;
-        use crate::exports::GuestVirtualAllocation;
         use crate::heap::DescriptorRegistry;
         use crate::resource::UploadTracker;
         use crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -4525,8 +4525,26 @@ mod tests {
             ) -> gantry_host_api::GpuResult<()> {
                 let (lock, cvar) = &self.gate;
                 let mut g = lock.lock().unwrap();
-                while !g.0 && !g.1 {
-                    g = cvar.wait(g).unwrap();
+                match timeout_ns {
+                    Some(ns) => {
+                        let deadline = Instant::now() + Duration::from_nanos(ns);
+                        while !g.0 && !g.1 {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                return Err(GpuError::Timeout);
+                            }
+                            let (next, res) = cvar.wait_timeout(g, deadline - now).unwrap();
+                            g = next;
+                            if res.timed_out() && !g.0 && !g.1 {
+                                return Err(GpuError::Timeout);
+                            }
+                        }
+                    }
+                    None => {
+                        while !g.0 && !g.1 {
+                            g = cvar.wait(g).unwrap();
+                        }
+                    }
                 }
                 if g.1 {
                     return Err(GpuError::DeviceLost);
@@ -4590,38 +4608,33 @@ mod tests {
         let ro_addr = (&*ro32 as *const AtomicU32) as usize;
         let uncomm_addr = ro_addr.wrapping_add(0x4000_0000) & !7usize;
 
-        let query: VirtualAllocationQueryCallback = Arc::new(move |addr| {
-            if addr == addr32 {
-                Some(GuestVirtualAllocation {
-                    allocation_base: addr32,
-                    allocation_size: 4,
-                    region_base: addr32,
-                    region_size: 4,
-                    committed: true,
-                    protection: 0x04, // PAGE_READWRITE
-                })
-            } else if addr == addr64 {
-                Some(GuestVirtualAllocation {
-                    allocation_base: addr64,
-                    allocation_size: 8,
-                    region_base: addr64,
-                    region_size: 8,
-                    committed: true,
-                    protection: 0x04,
-                })
-            } else if addr == ro_addr {
-                Some(GuestVirtualAllocation {
-                    allocation_base: ro_addr,
-                    allocation_size: 4,
-                    region_base: ro_addr,
-                    region_size: 4,
-                    committed: true,
-                    protection: 0x02, // PAGE_READONLY
-                })
-            } else {
+        struct TestPin;
+        impl crate::exports::GuestMemoryPin for TestPin {}
+        struct TestWritablePinner {
+            addr32: usize,
+            addr64: usize,
+        }
+        impl GuestMemoryPinner for TestWritablePinner {
+            fn pin_readable(
+                &self,
+                _addr: usize,
+                _size: usize,
+            ) -> Option<Box<dyn crate::exports::GuestMemoryPin>> {
                 None
             }
-        });
+            fn pin_writable(
+                &self,
+                addr: usize,
+                size: usize,
+            ) -> Option<Box<dyn crate::exports::GuestMemoryPin>> {
+                if (addr == self.addr32 && size == 4) || (addr == self.addr64 && size == 8) {
+                    Some(Box::new(TestPin))
+                } else {
+                    None
+                }
+            }
+        }
+        let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(TestWritablePinner { addr32, addr64 });
 
         let host_impl = Arc::new(GatedFenceHost::new());
         let host: Arc<dyn HostGpu> = host_impl.clone();
@@ -4629,8 +4642,8 @@ mod tests {
         let uma = Arc::new(UmaAutoImporter::new(
             Arc::clone(&host),
             Arc::clone(&buffer_addrs),
-            Some(query),
             None,
+            Some(pinner),
             true,
         ));
         let queue = new_command_queue_for_origin(
@@ -4789,6 +4802,49 @@ mod tests {
         assert_eq!(lost_host_impl.create_fence_calls.load(Ordering::Relaxed), 1);
         assert_eq!(
             lost_host_impl.destroy_fence_calls.load(Ordering::Relaxed),
+            0
+        );
+
+        // Stuck fence (never signaled) aborts promptly on queue drop via bounded poll timeout
+        // without hanging, writing guest memory, or destroying the unconfirmed fence.
+        let stuck_host_impl = Arc::new(GatedFenceHost::new());
+        let stuck_host: Arc<dyn HostGpu> = stuck_host_impl.clone();
+        let stuck_queue = new_command_queue_for_origin(
+            Arc::clone(&stuck_host),
+            Arc::new(UploadTracker::default()),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+            DeviceOrigin::Xbox,
+        );
+        let stuck_cl = new_xbox_command_list_with_uma(
+            Arc::clone(&stuck_host),
+            Arc::new(DescriptorRegistry::new()),
+            Arc::clone(&buffer_addrs),
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(Arc::clone(&uma)),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("stuck cl");
+        let stuck_cl_ptr = stuck_cl.as_void_ptr();
+        val32.store(0, Ordering::Release);
+        assert_eq!(
+            unsafe { slot71(stuck_cl_ptr, addr32, 0x7777_6666, 0) },
+            S_OK
+        );
+        assert_eq!(unsafe { close_fn(stuck_cl_ptr) }, S_OK);
+        let stuck_arr = [stuck_cl_ptr];
+        unsafe { queue_execute_command_lists(stuck_queue.as_void_ptr(), 1, stuck_arr.as_ptr()) };
+        let drop_start = Instant::now();
+        drop(stuck_cl);
+        drop(stuck_queue);
+        assert!(drop_start.elapsed() < Duration::from_secs(2));
+        assert_eq!(val32.load(Ordering::Acquire), 0);
+        assert_eq!(
+            stuck_host_impl.create_fence_calls.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            stuck_host_impl.destroy_fence_calls.load(Ordering::Relaxed),
             0
         );
     }
