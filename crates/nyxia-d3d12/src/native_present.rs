@@ -60,6 +60,28 @@ const MAX_CACHED_SRC_VIEWS: usize = 8;
 /// Clear color for swapchain render passes (pure opaque black for letterbox bars).
 const BLACK_CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
+/// Map an sRGB colour format to its same-channel-order linear UNORM counterpart so raw encoded
+/// bytes are copied/sampled without hardware sRGB-to-linear decode when presenting into a
+/// non-sRGB swapchain surface.
+#[inline]
+const fn linear_partner_format(fmt: Format) -> Format {
+    match fmt {
+        Format::R8G8B8A8UnormSrgb => Format::R8G8B8A8Unorm,
+        Format::B8G8R8A8UnormSrgb => Format::B8G8R8A8Unorm,
+        other => other,
+    }
+}
+
+/// Choose the byte-preserving view/staging format for `src_fmt` when rendering into `dst_fmt`.
+#[inline]
+const fn blit_sample_format(src_fmt: Format, dst_fmt: Format) -> Format {
+    if !dst_fmt.is_srgb() {
+        linear_partner_format(src_fmt)
+    } else {
+        src_fmt
+    }
+}
+
 // SPIR-V 1.6 encoding constants (public Khronos SPIR-V specification).
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 const SPIRV_VERSION_1_6: u32 = 0x0001_0600;
@@ -846,9 +868,11 @@ impl NativeSwapchainPresenter {
             }
         };
 
+        let same_copy_layout =
+            src_fmt == dst_fmt || linear_partner_format(src_fmt) == linear_partner_format(dst_fmt);
         let use_direct_copy = src_w == dst_w
             && src_h == dst_h
-            && src_fmt == dst_fmt
+            && same_copy_layout
             && src_desc.usage.copy_source
             && dst_desc.usage.copy_dest;
 
@@ -883,7 +907,15 @@ impl NativeSwapchainPresenter {
             return Err(err);
         }
 
-        let present_res = self.host.present(inner.swapchain, acquired)?;
+        let present_res = match self.host.present(inner.swapchain, acquired) {
+            Ok(res) => res,
+            Err(err) => {
+                // If the host did not release the acquired image on failure, force recreate on
+                // the next call rather than wedging subsequent acquires.
+                inner.needs_resize = true;
+                return Err(err);
+            }
+        };
         if present_res.out_of_date || present_res.suboptimal || acquired.suboptimal {
             inner.needs_resize = true;
         }
@@ -1115,22 +1147,26 @@ impl NativeSwapchainPresenter {
             return Ok(entry.heap_slot);
         }
 
-        let slot = if blit.src_views.len() < MAX_CACHED_SRC_VIEWS {
-            blit.src_views.len() as u32
-        } else {
-            let evict_idx = blit.next_evict_slot % MAX_CACHED_SRC_VIEWS;
-            blit.next_evict_slot = (evict_idx + 1) % MAX_CACHED_SRC_VIEWS;
-            // Evicting a cached slot could touch an in-flight view or descriptor; wait once here
-            // (never on steady-state frames).
-            let _ = self.host.wait_idle();
-            let old = blit.src_views.remove(evict_idx);
-            self.host.destroy_texture_view(old.view);
-            old.heap_slot
-        };
-
+        // Create the replacement view before evicting or assigning a slot so a failed
+        // `create_texture_view` leaves the cache intact and never creates slot collisions.
         let view = self
             .host
             .create_texture_view(&TextureViewDesc::level_zero(texture, format))?;
+
+        let (slot, evict_idx) = if blit.src_views.len() < MAX_CACHED_SRC_VIEWS {
+            let free_slot = (0..MAX_CACHED_SRC_VIEWS as u32)
+                .find(|s| blit.src_views.iter().all(|e| e.heap_slot != *s))
+                .expect("free SRV heap slot when src_views.len() < MAX_CACHED_SRC_VIEWS");
+            (free_slot, None)
+        } else {
+            let evict_idx = blit.next_evict_slot % MAX_CACHED_SRC_VIEWS;
+            let slot = blit.src_views[evict_idx].heap_slot;
+            // Evicting a cached slot could touch an in-flight view or descriptor; wait once here
+            // (never on steady-state frames).
+            let _ = self.host.wait_idle();
+            (slot, Some(evict_idx))
+        };
+
         if let Err(err) =
             self.host
                 .write_descriptors(blit.srv_heap, slot, &[Descriptor::Texture(view)])
@@ -1143,6 +1179,12 @@ impl NativeSwapchainPresenter {
             first: slot,
             count: 1,
         });
+
+        if let Some(evict_idx) = evict_idx {
+            let old = blit.src_views.remove(evict_idx);
+            self.host.destroy_texture_view(old.view);
+            blit.next_evict_slot = (evict_idx + 1) % MAX_CACHED_SRC_VIEWS;
+        }
         blit.src_views.push(CachedSrcView {
             texture,
             format,
@@ -1241,6 +1283,7 @@ impl NativeSwapchainPresenter {
         self.ensure_blit_pipeline(inner, dst_fmt)?;
         let dst_view = self.get_or_create_swapchain_view(inner, dst_tex, dst_fmt)?;
 
+        let sample_fmt = blit_sample_format(src_fmt, dst_fmt);
         let use_staging = !src_usage.sampled;
         if use_staging && !src_usage.copy_source {
             return Err(GpuError::Unsupported(
@@ -1256,7 +1299,7 @@ impl NativeSwapchainPresenter {
 
         let (srv_heap, pipeline, srv_slot, staging_info) = if use_staging {
             let (st_tex, st_slot, st_state) =
-                self.ensure_staging_texture(blit, src_w, src_h, src_fmt)?;
+                self.ensure_staging_texture(blit, src_w, src_h, sample_fmt)?;
             (
                 blit.srv_heap,
                 blit.pipeline,
@@ -1264,8 +1307,22 @@ impl NativeSwapchainPresenter {
                 Some((st_tex, st_state)),
             )
         } else {
-            let slot = self.get_or_create_src_view_slot(blit, src_tex, src_fmt)?;
-            (blit.srv_heap, blit.pipeline, slot, None)
+            match self.get_or_create_src_view_slot(blit, src_tex, sample_fmt) {
+                Ok(slot) => (blit.srv_heap, blit.pipeline, slot, None),
+                // If a host forbids sRGB->linear view reinterpretation on a sampled texture,
+                // preserve raw encoded bytes via a linear-partner staging texture copy.
+                Err(_) if src_fmt.is_srgb() && sample_fmt != src_fmt && src_usage.copy_source => {
+                    let (st_tex, st_slot, st_state) =
+                        self.ensure_staging_texture(blit, src_w, src_h, sample_fmt)?;
+                    (
+                        blit.srv_heap,
+                        blit.pipeline,
+                        st_slot,
+                        Some((st_tex, st_state)),
+                    )
+                }
+                Err(err) => return Err(err),
+            }
         };
 
         let whole = SubresourceRange::whole(TextureAspect::Color, 1, 1);
@@ -1447,6 +1504,11 @@ mod tests {
         next_acquire_out_of_date: AtomicBool,
         next_present_out_of_date: AtomicBool,
         next_present_suboptimal: AtomicBool,
+        next_present_error: AtomicBool,
+        fail_next_view_create: AtomicBool,
+        reject_srgb_reinterpret_view: AtomicBool,
+        created_view_formats: Mutex<Vec<Format>>,
+        created_texture_formats: Mutex<Vec<Format>>,
     }
 
     struct StubSwapchain {
@@ -1493,6 +1555,11 @@ mod tests {
                 next_acquire_out_of_date: AtomicBool::new(false),
                 next_present_out_of_date: AtomicBool::new(false),
                 next_present_suboptimal: AtomicBool::new(false),
+                next_present_error: AtomicBool::new(false),
+                fail_next_view_create: AtomicBool::new(false),
+                reject_srgb_reinterpret_view: AtomicBool::new(false),
+                created_view_formats: Mutex::new(Vec::new()),
+                created_texture_formats: Mutex::new(Vec::new()),
             })
         }
 
@@ -1567,6 +1634,10 @@ mod tests {
         fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
             let id = self.mock.create_texture(desc)?;
             self.live_textures.fetch_add(1, Ordering::AcqRel);
+            self.created_texture_formats
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(desc.format);
             Ok(id)
         }
         fn destroy_texture(&self, texture: TextureId) {
@@ -1577,8 +1648,21 @@ mod tests {
             self.mock.texture_desc(texture)
         }
         fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            if self.fail_next_view_create.swap(false, Ordering::AcqRel) {
+                return Err(GpuError::OutOfMemory);
+            }
+            if self.reject_srgb_reinterpret_view.load(Ordering::Acquire) {
+                let tex_fmt = self.mock.texture_desc(desc.texture)?.format;
+                if tex_fmt.is_srgb() && desc.format != tex_fmt {
+                    return Err(GpuError::Unsupported("srgb view reinterpretation"));
+                }
+            }
             let id = self.mock.create_texture_view(desc)?;
             self.live_views.fetch_add(1, Ordering::AcqRel);
+            self.created_view_formats
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(desc.format);
             Ok(id)
         }
         fn destroy_texture_view(&self, view: TextureViewId) {
@@ -1894,6 +1978,10 @@ mod tests {
             image: AcquiredImage,
         ) -> GpuResult<PresentResult> {
             self.present_calls.fetch_add(1, Ordering::AcqRel);
+            if self.next_present_error.swap(false, Ordering::AcqRel) {
+                // Intentionally leave `sc.acquired` set to simulate a host that did not release.
+                return Err(GpuError::OutOfMemory);
+            }
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let sc = st
                 .swapchains
@@ -2533,6 +2621,213 @@ mod tests {
         drop(sink);
         drop(presenter);
         assert_eq!(host.live_swapchains.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn srgb_sources_use_linear_unorm_partner_on_blit_and_staging_paths() {
+        let host = StubSwapchainHost::new(true);
+        let presenter = NativeSwapchainPresenter::new(
+            host.clone(),
+            SurfaceTarget::win32(0x1000, 0x2000),
+            1280,
+            720,
+            PresentMode::Fifo,
+        )
+        .expect("create presenter");
+
+        // 1) 1:1 B8G8R8A8UnormSrgb -> B8G8R8A8Unorm uses byte-preserving direct copy.
+        let src_bgra_srgb_1to1 = make_src_tex(&host, 1280, 720, Format::B8G8R8A8UnormSrgb, true);
+        let res = presenter
+            .present_texture(
+                src_bgra_srgb_1to1,
+                1280,
+                720,
+                Format::B8G8R8A8UnormSrgb,
+                ResourceState::Common,
+            )
+            .expect("1:1 bgra srgb present");
+        assert!(!res.out_of_date);
+        assert_eq!(host.copy_texture_calls.load(Ordering::Acquire), 1);
+        assert_eq!(host.draw_calls.load(Ordering::Acquire), 0);
+
+        // 2) Scaled sampled R8G8B8A8UnormSrgb creates a linear R8G8B8A8Unorm view.
+        host.created_view_formats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        let src_rgba_srgb = make_src_tex(&host, 1920, 1080, Format::R8G8B8A8UnormSrgb, true);
+        presenter
+            .present_texture(
+                src_rgba_srgb,
+                1920,
+                1080,
+                Format::R8G8B8A8UnormSrgb,
+                ResourceState::Common,
+            )
+            .expect("sampled rgba srgb blit");
+        let view_fmts = host
+            .created_view_formats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert!(view_fmts.contains(&Format::R8G8B8A8Unorm));
+        assert!(!view_fmts.contains(&Format::R8G8B8A8UnormSrgb));
+
+        // 3) Sampled sRGB when host forbids sRGB->linear view reinterpretation falls back to a
+        // linear UNORM staging texture copy.
+        host.reject_srgb_reinterpret_view
+            .store(true, Ordering::Release);
+        let src_bgra_srgb_scaled = make_src_tex(&host, 2560, 1440, Format::B8G8R8A8UnormSrgb, true);
+        host.created_texture_formats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        presenter
+            .present_texture(
+                src_bgra_srgb_scaled,
+                2560,
+                1440,
+                Format::B8G8R8A8UnormSrgb,
+                ResourceState::Common,
+            )
+            .expect("fallback staging bgra srgb blit");
+        let tex_fmts = host
+            .created_texture_formats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(tex_fmts, vec![Format::B8G8R8A8Unorm]);
+        assert_eq!(host.copy_texture_calls.load(Ordering::Acquire), 2);
+
+        // 4) Non-sampled RT-only R8G8B8A8UnormSrgb stages into R8G8B8A8Unorm.
+        let src_rt_srgb = make_src_tex(&host, 1920, 1080, Format::R8G8B8A8UnormSrgb, false);
+        host.created_texture_formats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        presenter
+            .present_texture(
+                src_rt_srgb,
+                1920,
+                1080,
+                Format::R8G8B8A8UnormSrgb,
+                ResourceState::RenderTarget,
+            )
+            .expect("non-sampled srgb staging blit");
+        let tex_fmts = host
+            .created_texture_formats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(tex_fmts, vec![Format::R8G8B8A8Unorm]);
+
+        host.destroy_texture(src_bgra_srgb_1to1);
+        host.destroy_texture(src_rgba_srgb);
+        host.destroy_texture(src_bgra_srgb_scaled);
+        host.destroy_texture(src_rt_srgb);
+        drop(presenter);
+        assert_eq!(host.live_textures.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_views.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn failed_present_and_failed_eviction_recover_without_wedge_or_slot_collision() {
+        let host = StubSwapchainHost::new(true);
+        let presenter = NativeSwapchainPresenter::new(
+            host.clone(),
+            SurfaceTarget::win32(0x1000, 0x2000),
+            1280,
+            720,
+            PresentMode::Fifo,
+        )
+        .expect("create presenter");
+
+        // Fill all MAX_CACHED_SRC_VIEWS slots with distinct textures.
+        let mut sources = Vec::new();
+        for _ in 0..(MAX_CACHED_SRC_VIEWS + 2) {
+            sources.push(make_src_tex(&host, 1920, 1080, Format::R8G8B8A8Unorm, true));
+        }
+        for &src in &sources[..MAX_CACHED_SRC_VIEWS] {
+            presenter
+                .present_texture(
+                    src,
+                    1920,
+                    1080,
+                    Format::R8G8B8A8Unorm,
+                    ResourceState::Common,
+                )
+                .expect("fill cache slot");
+        }
+
+        // Inject a failed create_texture_view during eviction; cache must stay intact with unique slots.
+        host.fail_next_view_create.store(true, Ordering::Release);
+        let err = presenter.present_texture(
+            sources[MAX_CACHED_SRC_VIEWS],
+            1920,
+            1080,
+            Format::R8G8B8A8Unorm,
+            ResourceState::Common,
+        );
+        assert!(err.is_err());
+
+        // Subsequent eviction + insert must succeed with all heap_slot values strictly unique.
+        presenter
+            .present_texture(
+                sources[MAX_CACHED_SRC_VIEWS],
+                1920,
+                1080,
+                Format::R8G8B8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("eviction retry succeeds");
+        presenter
+            .present_texture(
+                sources[MAX_CACHED_SRC_VIEWS + 1],
+                1920,
+                1080,
+                Format::R8G8B8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("second eviction succeeds");
+        {
+            let inner = presenter.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let blit = inner.blit.as_ref().expect("blit initialized");
+            assert_eq!(blit.src_views.len(), MAX_CACHED_SRC_VIEWS);
+            let mut slots: Vec<u32> = blit.src_views.iter().map(|e| e.heap_slot).collect();
+            slots.sort_unstable();
+            slots.dedup();
+            assert_eq!(slots.len(), MAX_CACHED_SRC_VIEWS);
+        }
+
+        // Inject a failed host.present leaving the image acquired; next call must resize & recover.
+        let resizes_before = host.resize_calls.load(Ordering::Acquire);
+        host.next_present_error.store(true, Ordering::Release);
+        let err = presenter.present_texture(
+            sources[0],
+            1920,
+            1080,
+            Format::R8G8B8A8Unorm,
+            ResourceState::Common,
+        );
+        assert!(err.is_err());
+        let res = presenter
+            .present_texture(
+                sources[0],
+                1920,
+                1080,
+                Format::R8G8B8A8Unorm,
+                ResourceState::Common,
+            )
+            .expect("recover after failed present");
+        assert!(!res.out_of_date);
+        assert!(host.resize_calls.load(Ordering::Acquire) > resizes_before);
+
+        for src in sources {
+            host.destroy_texture(src);
+        }
+        drop(presenter);
+        assert_eq!(host.live_textures.load(Ordering::Acquire), 0);
+        assert_eq!(host.live_views.load(Ordering::Acquire), 0);
     }
 
     #[test]
