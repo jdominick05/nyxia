@@ -655,6 +655,24 @@ pub fn unpack_b4g4r4a4_to_b8g8r8a8(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// Pack `B8G8R8A8_UNORM` texels (4 bytes/texel) into little-endian `DXGI_FORMAT_B4G4R4A4_UNORM`
+/// texels (2 bytes/texel) using nearest UNORM quantization (`((c * 15 + 127) / 255) as u8`),
+/// which is the exact inverse of 4-bit nibble replication (`* 0x11`).
+///
+/// Processes `min(src.len() / 4, dst.len() / 2)` complete texels.
+pub(crate) fn pack_b8g8r8a8_to_b4g4r4a4(src: &[u8], dst: &mut [u8]) {
+    let texels = (src.len() / 4).min(dst.len() / 2);
+    for i in 0..texels {
+        let o = i * 4;
+        let b = ((u16::from(src[o]) * 15 + 127) / 255) & 0xF;
+        let g = ((u16::from(src[o + 1]) * 15 + 127) / 255) & 0xF;
+        let r = ((u16::from(src[o + 2]) * 15 + 127) / 255) & 0xF;
+        let a = ((u16::from(src[o + 3]) * 15 + 127) / 255) & 0xF;
+        let v = b | (g << 4) | (r << 8) | (a << 12);
+        dst[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
 fn footprint_format_block_info(fmt: DXGI_FORMAT) -> Option<(u64, u64)> {
     dxgi_format_block_info(fmt).map(|(dim, bytes)| (u64::from(dim), u64::from(bytes)))
 }
@@ -3842,5 +3860,26 @@ mod tests {
         let mut dst = vec![0xAAu8; expected.len()];
         unpack_b4g4r4a4_to_b8g8r8a8(&src, &mut dst);
         assert_eq!(dst, expected);
+
+        let mut repacked = vec![0xAAu8; src.len()];
+        pack_b8g8r8a8_to_b4g4r4a4(&dst, &mut repacked);
+        assert_eq!(repacked, src);
+
+        // Verify exact inverse for every 4-bit nibble 0..=15.
+        for n in 0u8..=15 {
+            let v = u16::from(n) | (u16::from(n) << 4) | (u16::from(n) << 8) | (u16::from(n) << 12);
+            let mut u8_bgra = [0u8; 4];
+            unpack_b4g4r4a4_to_b8g8r8a8(&v.to_le_bytes(), &mut u8_bgra);
+            let mut back = [0u8; 2];
+            pack_b8g8r8a8_to_b4g4r4a4(&u8_bgra, &mut back);
+            assert_eq!(back, v.to_le_bytes());
+        }
+        // Nearest quantization for non-exact 8-bit rendered values (246/255*15=14.47 -> 0xE,
+        // 247/255*15=14.53 -> 0xF).
+        let mut q = [0u8; 2];
+        pack_b8g8r8a8_to_b4g4r4a4(&[8, 9, 128, 246], &mut q);
+        assert_eq!(u16::from_le_bytes(q), 0xE810);
+        pack_b8g8r8a8_to_b4g4r4a4(&[8, 9, 128, 247], &mut q);
+        assert_eq!(u16::from_le_bytes(q), 0xF810);
     }
 }

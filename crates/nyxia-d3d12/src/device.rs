@@ -20281,6 +20281,10 @@ mod tests {
                 xbox_this, b4444_ptr, &srv_view, srv_cpu,
             );
         }
+        assert!(matches!(
+            srv_heap_obj.state.entry.slots.read().unwrap()[0],
+            CpuDescriptorSlot::Shader(Descriptor::Texture(_))
+        ));
 
         // Verify UAV creation with B4G4R4A4_UNORM resource.
         let b4444_uav_desc = D3D12_RESOURCE_DESC {
@@ -20328,6 +20332,10 @@ mod tests {
                 uav_cpu,
             );
         }
+        assert!(matches!(
+            srv_heap_obj.state.entry.slots.read().unwrap()[1],
+            CpuDescriptorSlot::Shader(Descriptor::StorageTexture(_))
+        ));
 
         // Verify graphics PSO creation for all three formats.
         let rs_id = host_dyn

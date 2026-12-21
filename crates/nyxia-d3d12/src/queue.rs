@@ -1386,7 +1386,10 @@ unsafe extern "win64" fn queue_execute_command_lists(
         }
     }
     if !ids.is_empty() {
-        for cl in validated_lists {
+        let any_b4g4r4a4_readbacks = validated_lists
+            .iter()
+            .any(|cl| cl.state.has_pending_b4g4r4a4_readbacks());
+        for cl in &validated_lists {
             cl.state.mark_submitted();
         }
         crate::trace::record_command_list_submission();
@@ -1398,6 +1401,26 @@ unsafe extern "win64" fn queue_execute_command_lists(
         destroy_pending_replays(pending_replays);
         match submit_res {
             Ok(()) => {
+                if any_b4g4r4a4_readbacks {
+                    let flush_res = obj.state.host.wait_idle().and_then(|()| {
+                        for cl in &validated_lists {
+                            cl.state.flush_pending_b4g4r4a4_readbacks()?;
+                        }
+                        Ok(())
+                    });
+                    if let Err(error) = flush_res {
+                        report_queue_diag_failure(
+                            QueueDiagOperation::ExecuteCommandLists,
+                            QueueDiagStage::Submit,
+                            obj.state.desc,
+                            num_command_lists,
+                            ids.len(),
+                            None,
+                            Some(any_resubmitted),
+                            &error,
+                        );
+                    }
+                }
                 // `HostGpu::submit` is asynchronous: this records a host-accepted submission,
                 // not yet confirmed retired on the GPU via a timeline fence wait (`wait_fence`
                 // lives in `fence.rs` and `dxgi.rs` `StagingReadback`).

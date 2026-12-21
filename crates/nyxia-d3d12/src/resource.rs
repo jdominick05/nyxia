@@ -670,6 +670,45 @@ impl ResourceInner {
         Ok(len as u64)
     }
 
+    /// Write repacked CPU readback bytes into the host buffer and mirror into any active shadow
+    /// backing so both unmapped `Map()` calls and persistently mapped pointers observe the data.
+    pub(crate) fn write_readback_bytes(
+        &self,
+        buf_id: BufferId,
+        offset: u64,
+        data: &[u8],
+    ) -> GpuResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut mapped = self.host.map_buffer(buf_id, offset, data.len() as u64)?;
+        let write_res = mapped.write(0, data);
+        self.host.unmap_buffer(mapped);
+        write_res?;
+        let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(shadow) = guard.as_mut()
+            && shadow.map_count > 0
+            && let Ok(start) = usize::try_from(offset)
+            && let Some(end) = start.checked_add(data.len())
+            && end <= shadow.backing.len()
+        {
+            match &mut shadow.backing {
+                ShadowBacking::Heap(buf) => buf[start..end].copy_from_slice(data),
+                ShadowBacking::Watched { memory, .. } => {
+                    // SAFETY: `memory` is committed, writable, and `end <= backing.len()`.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (memory.base_addr() + start) as *mut u8,
+                            data.len(),
+                        )
+                    };
+                    dst.copy_from_slice(data);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn flush_span(&self, buf_id: BufferId, data: &[u8], span: Range<usize>) -> GpuResult<u64> {
         let len = span.end.saturating_sub(span.start);
         if len == 0 {
