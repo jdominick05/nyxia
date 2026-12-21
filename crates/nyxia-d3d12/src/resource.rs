@@ -1,6 +1,6 @@
 //! `ID3D12Resource` COM object and sound `Map`/`Unmap` shadow-buffer staging.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, c_void};
 use std::mem::align_of;
 use std::ops::Range;
@@ -664,6 +664,54 @@ impl UploadFlushOutcome {
     }
 }
 
+/// Device-wide registry tracking live host-imported virtual address ranges `[base, end)`.
+///
+/// Enforces Gantry's `import_host_buffer` non-overlap precondition across committed buffer
+/// imports, Xbox placed page-rounded buffer imports, and `UmaAutoImporter` windows.
+#[derive(Clone, Default)]
+pub struct ActiveHostImportRegistry {
+    ranges: Arc<Mutex<BTreeMap<usize, usize>>>,
+}
+
+impl ActiveHostImportRegistry {
+    /// Atomically reserve `[base .. base + size)` if it is non-empty, does not overflow, and
+    /// does not overlap any currently live imported host buffer range.
+    #[must_use]
+    pub fn try_reserve(&self, base: usize, size: usize) -> Option<HostImportRangeGuard> {
+        if base == 0 || size == 0 {
+            return None;
+        }
+        let end = base.checked_add(size)?;
+        let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, &prev_end)) = ranges.range(..end).next_back()
+            && prev_end > base
+        {
+            return None;
+        }
+        ranges.insert(base, end);
+        Some(HostImportRangeGuard {
+            ranges: Arc::clone(&self.ranges),
+            base,
+        })
+    }
+}
+
+/// RAII guard releasing an [`ActiveHostImportRegistry`] reservation when dropped.
+///
+/// Must be dropped only after `host.destroy_buffer()` completes (or leaked via
+/// `std::mem::forget` if `wait_idle()` fails so the still-live GPU import stays reserved).
+pub struct HostImportRangeGuard {
+    ranges: Arc<Mutex<BTreeMap<usize, usize>>>,
+    base: usize,
+}
+
+impl Drop for HostImportRangeGuard {
+    fn drop(&mut self) {
+        let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
+        ranges.remove(&self.base);
+    }
+}
+
 /// Owned guest allocation paired with the allocator that produced it.
 ///
 /// Constructed only for a non-zero successful [`GuestResourceAllocator::allocate`] result
@@ -673,6 +721,7 @@ pub(crate) struct GuestAllocation {
     address: usize,
     attributes: u64,
     imported: bool,
+    import_range: Option<HostImportRangeGuard>,
 }
 
 impl GuestAllocation {
@@ -687,10 +736,29 @@ impl GuestAllocation {
             address,
             attributes,
             imported,
+            import_range: None,
         }
     }
 
-    fn free(self) {
+    pub(crate) fn new_imported(
+        allocator: Arc<dyn GuestResourceAllocator>,
+        address: usize,
+        attributes: u64,
+        import_range: HostImportRangeGuard,
+    ) -> Self {
+        Self {
+            allocator,
+            address,
+            attributes,
+            imported: true,
+            import_range: Some(import_range),
+        }
+    }
+
+    fn free(mut self) {
+        // Release the active-import range reservation after `destroy_buffer()` has already run
+        // and before handing the address back to the guest allocator.
+        drop(self.import_range.take());
         self.allocator.free(self.address, self.attributes);
     }
 }
@@ -1438,6 +1506,8 @@ pub struct ResourceInner {
     /// Lifetime pin preventing release, decommit, or readability revocation on an externally
     /// host-imported guest range until after `wait_idle()` and `destroy_buffer()`.
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
+    /// Active-import non-overlap reservation for an externally host-imported placed buffer.
+    external_host_import_range: Option<HostImportRangeGuard>,
     /// Optional guest-VA sync source for unaligned console placed upload buffers.
     guest_va_sync: Option<GuestVaSync>,
     /// Optional guest UMA backing metadata for Xbox placed color textures.
@@ -1634,6 +1704,9 @@ impl ResourceInner {
                 && let Some(prev) = guard.as_mut()
                 && prev.len() == sync.size
             {
+                if src == prev.as_slice() {
+                    return Ok(UploadFlushOutcome::skipped_clean());
+                }
                 const CHUNK: usize = 4096;
                 let mut spans: Vec<Range<usize>> = Vec::new();
                 let mut offset = 0usize;
@@ -2069,11 +2142,20 @@ impl Drop for ResourceInner {
                     if self.host.wait_idle().is_ok() {
                         self.host.destroy_buffer(id);
                         drop(self.external_host_import_pin.take());
+                        drop(self.external_host_import_range.take());
                         if let Some(allocation) = self.guest_allocation.take() {
                             allocation.free();
                         }
-                    } else if let Some(pin) = self.external_host_import_pin.take() {
-                        std::mem::forget(pin);
+                    } else {
+                        if let Some(pin) = self.external_host_import_pin.take() {
+                            std::mem::forget(pin);
+                        }
+                        if let Some(range) = self.external_host_import_range.take() {
+                            std::mem::forget(range);
+                        }
+                        if let Some(allocation) = self.guest_allocation.take() {
+                            std::mem::forget(allocation);
+                        }
                     }
                 } else {
                     self.host.destroy_buffer(id);
@@ -2445,6 +2527,7 @@ pub fn new_resource(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -2471,6 +2554,7 @@ pub(crate) fn new_resource_with_drop_hook(
         gpu_address,
         upload_tracker,
         false,
+        None,
         None,
         None,
         None,
@@ -2509,6 +2593,7 @@ pub(crate) fn new_resource_with_xbox_texture_backing(
         None,
         None,
         None,
+        None,
         Some(xbox_texture_backing),
         None,
         Some(on_drop),
@@ -2539,6 +2624,7 @@ pub(crate) fn new_resource_with_dual_depth_uav(
         gpu_address,
         upload_tracker,
         false,
+        None,
         None,
         None,
         None,
@@ -2580,6 +2666,7 @@ pub fn new_reserved_resource(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -2614,11 +2701,12 @@ pub(crate) fn new_resource_with_guest_allocation(
         None,
         None,
         None,
+        None,
     )
 }
 
 /// Create an `ID3D12Resource` COM object backed by a non-owning external host-memory import
-/// guarded by a live [`GuestMemoryPin`].
+/// guarded by a live [`GuestMemoryPin`] and [`HostImportRangeGuard`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_resource_with_external_host_import(
     host: Arc<dyn HostGpu>,
@@ -2631,6 +2719,7 @@ pub(crate) fn new_resource_with_external_host_import(
     upload_tracker: &UploadTracker,
     host_import_addr: usize,
     host_import_pin: Box<dyn GuestMemoryPin>,
+    host_import_range: HostImportRangeGuard,
 ) -> ComPtr<ID3D12Resource> {
     new_resource_inner(
         host,
@@ -2645,6 +2734,7 @@ pub(crate) fn new_resource_with_external_host_import(
         None,
         Some(host_import_addr),
         Some(host_import_pin),
+        Some(host_import_range),
         None,
         None,
         None,
@@ -2679,6 +2769,7 @@ pub(crate) fn new_resource_with_guest_va_sync(
         None,
         None,
         None,
+        None,
         Some(guest_va_sync),
         None,
         None,
@@ -2700,6 +2791,7 @@ fn new_resource_inner(
     guest_allocation: Option<GuestAllocation>,
     external_host_import_addr: Option<usize>,
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
+    external_host_import_range: Option<HostImportRangeGuard>,
     guest_va_sync: Option<GuestVaSync>,
     xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
     dual_depth_uav: Option<Arc<DualDepthUavState>>,
@@ -2719,6 +2811,7 @@ fn new_resource_inner(
         guest_allocation,
         external_host_import_addr,
         external_host_import_pin,
+        external_host_import_range,
         guest_va_sync,
         xbox_texture_backing,
         dual_depth_uav,
@@ -4409,6 +4502,68 @@ mod tests {
         let restored = res.state.inner.flush_upload_detailed().unwrap();
         assert_eq!(restored, UploadFlushOutcome::skipped_clean());
         assert!(state.lock().unwrap().map_calls.is_empty());
+    }
+
+    #[test]
+    fn guest_va_sync_clean_fast_path_detects_single_byte_mutations_at_bounds() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        // Include a non-4K tail so start, middle, and final-byte mutations cover full and partial
+        // chunks.
+        let size = 16 * 1024 + 137usize;
+        let mut guest_mem = vec![0x6Au8; size];
+        let readable = Arc::new(AtomicBool::new(true));
+        let query = make_guest_va_sync_query(guest_mem.as_ptr() as usize, size, readable);
+        let sync =
+            GuestVaSync::with_initial(guest_mem.as_ptr() as usize, size, query, guest_mem.clone());
+        let (res, buf_id) = make_guest_va_sync_buffer(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            &tracker,
+            guest_mem.as_ptr() as u64,
+            size,
+            sync,
+        );
+
+        assert_eq!(
+            res.state.inner.flush_upload_detailed().unwrap(),
+            UploadFlushOutcome::skipped_clean()
+        );
+        assert!(state.lock().unwrap().map_calls.is_empty());
+
+        let cases = [
+            (0usize, 0x11u8, 0u64, 4096u64),
+            (8 * 1024 + 73, 0x22u8, 8192u64, 4096u64),
+            (size - 1, 0x33u8, 16 * 1024u64, 137u64),
+        ];
+        for (idx, value, expected_off, expected_len) in cases {
+            state.lock().unwrap().map_calls.clear();
+            guest_mem[idx] = value;
+
+            let dirty = res.state.inner.flush_upload_detailed().unwrap();
+            assert_eq!(
+                dirty,
+                UploadFlushOutcome {
+                    buffers: 1,
+                    shadow_bytes: 0,
+                    guest_va_sync_bytes: expected_len,
+                    skipped_clean: 0,
+                }
+            );
+            assert_eq!(
+                state.lock().unwrap().map_calls,
+                vec![(buf_id, expected_off, expected_len)]
+            );
+            assert_eq!(read_host_bytes(&host, buf_id, idx as u64, 1), vec![value]);
+
+            // Immediately clean again with zero host mappings.
+            state.lock().unwrap().map_calls.clear();
+            assert_eq!(
+                res.state.inner.flush_upload_detailed().unwrap(),
+                UploadFlushOutcome::skipped_clean()
+            );
+            assert!(state.lock().unwrap().map_calls.is_empty());
+        }
     }
 
     #[test]

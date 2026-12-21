@@ -968,6 +968,9 @@ pub struct DeviceState {
     /// Shared Xbox UMA guest-VA auto-importer retaining pins until after `wait_idle()` and
     /// `destroy_buffer()` across both this device and any live Xbox command lists.
     pub(crate) uma_importer: Arc<UmaAutoImporter>,
+    /// Device-wide active imported host-buffer range tracker enforcing non-overlap across
+    /// committed, placed, and auto-imported host buffers.
+    pub(crate) active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -1213,13 +1216,17 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         DeviceOrigin::Xbox => &XBOX_DEVICE_VTBL,
     };
     let buffer_addrs = Arc::new(BufferAddressRegistry::default());
-    let uma_importer = Arc::new(UmaAutoImporter::new(
-        Arc::clone(&host),
-        Arc::clone(&buffer_addrs),
-        virtual_allocation_query.clone(),
-        memory_pinner.clone(),
-        device_origin == DeviceOrigin::Xbox,
-    ));
+    let active_host_imports = Arc::new(crate::resource::ActiveHostImportRegistry::default());
+    let uma_importer = Arc::new(
+        UmaAutoImporter::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            virtual_allocation_query.clone(),
+            memory_pinner.clone(),
+            device_origin == DeviceOrigin::Xbox,
+        )
+        .with_active_host_imports(Arc::clone(&active_host_imports)),
+    );
     let dev = ComObject::new(
         vtbl,
         DeviceState {
@@ -1243,6 +1250,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             frame_pipeline_token: AtomicU64::new(0),
             xbox_virtual_mappings: Mutex::new(Vec::new()),
             uma_importer,
+            active_host_imports,
             com_this: AtomicUsize::new(0),
         },
     );
@@ -5553,6 +5561,7 @@ fn committed_buffer_import_eligible(
 fn create_committed_buffer_with_guest(
     host: &Arc<dyn HostGpu>,
     allocator: Option<&Arc<dyn GuestResourceAllocator>>,
+    active_host_imports: &crate::resource::ActiveHostImportRegistry,
     buf_desc: &BufferDesc,
     footprint: u64,
     attributes: u64,
@@ -5571,38 +5580,50 @@ fn create_committed_buffer_with_guest(
             .map_err(CommittedBackingError::Host),
         GuestAllocationOutcome::Failed => Err(CommittedBackingError::OutOfMemory),
         GuestAllocationOutcome::Allocated(address) if address != 0 => {
-            let (host_result, imported) =
-                if committed_buffer_import_eligible(host, buf_desc, address, footprint) {
+            let (host_result, import_range) =
+                if committed_buffer_import_eligible(host, buf_desc, address, footprint)
+                    && let Some(range_guard) = active_host_imports.try_reserve(address, size)
+                {
                     let import_desc = BufferDesc {
                         size: footprint,
                         ..*buf_desc
                     };
                     // SAFETY: `address` was returned by the guest resource allocator for this
                     // footprint-sized committed guest allocation and stays valid through the
-                    // paired free after `destroy_buffer` and device quiescence; the title
-                    // allocator hands out disjoint live ranges, `address` and `footprint` are
-                    // multiples of the host import alignment, host/device access is externally
-                    // synchronized through the resource's Map/submit lifecycle, and only
-                    // CPU-visible Upload/Readback heaps reach this import path (DEFAULT stays
-                    // on device-local host allocations).
+                    // paired free after `destroy_buffer` and device quiescence; `range_guard`
+                    // reserves `[address .. address + size)` against overlapping live host
+                    // imports across the device (leaked via `mem::forget` if `wait_idle()` fails),
+                    // `address` and `footprint` are multiples of the host import alignment,
+                    // host/device access is externally synchronized through the resource's
+                    // Map/submit lifecycle, and only CPU-visible Upload/Readback heaps reach this
+                    // import path (DEFAULT stays on device-local host allocations).
                     match unsafe { host.import_host_buffer(&import_desc, address) } {
-                        Ok(id) => (Ok(id), true),
-                        Err(_) => (host.create_buffer(buf_desc), false),
+                        Ok(id) => (Ok(id), Some(range_guard)),
+                        Err(_) => {
+                            drop(range_guard);
+                            (host.create_buffer(buf_desc), None)
+                        }
                     }
                 } else {
-                    (host.create_buffer(buf_desc), false)
+                    (host.create_buffer(buf_desc), None)
                 };
             match host_result {
-                Ok(buf_id) => Ok((
-                    buf_id,
-                    Some(GuestAllocation::new(
-                        Arc::clone(allocator),
-                        address,
-                        attributes,
-                        imported,
-                    )),
-                )),
+                Ok(buf_id) => {
+                    let allocation = match import_range {
+                        Some(range_guard) => GuestAllocation::new_imported(
+                            Arc::clone(allocator),
+                            address,
+                            attributes,
+                            range_guard,
+                        ),
+                        None => {
+                            GuestAllocation::new(Arc::clone(allocator), address, attributes, false)
+                        }
+                    };
+                    Ok((buf_id, Some(allocation)))
+                }
                 Err(error) => {
+                    drop(import_range);
                     allocator.free(address, attributes);
                     Err(CommittedBackingError::Host(error))
                 }
@@ -6184,6 +6205,7 @@ unsafe extern "win64" fn dev_create_committed_resource(
             match create_committed_buffer_with_guest(
                 &dev.state.host,
                 allocator,
+                &dev.state.active_host_imports,
                 &buf_desc,
                 footprint,
                 attributes,
@@ -6878,6 +6900,7 @@ unsafe fn create_committed_resource_public_inner(
         GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
             &dev.state.host,
             allocator,
+            &dev.state.active_host_imports,
             &buf_desc,
             footprint,
             attributes,
@@ -9512,6 +9535,25 @@ fn xbox_slot133_dual_depth_uav_desc(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn compute_placed_buffer_import_size(
+    resource_location: u64,
+    logical_size: u64,
+    align: Option<u64>,
+) -> Option<u64> {
+    let align = align.filter(|&a| a > 0)?;
+    if resource_location == 0 || logical_size == 0 || resource_location % align != 0 {
+        return None;
+    }
+    let import_size = logical_size.checked_next_multiple_of(align)?;
+    let end = resource_location.checked_add(import_size)?;
+    let _ = (
+        usize::try_from(resource_location).ok()?,
+        usize::try_from(import_size).ok()?,
+        usize::try_from(end).ok()?,
+    );
+    Some(import_size)
+}
+
 unsafe fn xbox_create_placed_resource_x_inner(
     this: *mut c_void,
     resource_location: u64,
@@ -9606,34 +9648,51 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     memory: MemoryClass::Upload,
                     ..buf_desc
                 };
-                let import_aligned =
-                    dev.state
-                        .host
-                        .host_memory_import_alignment()
-                        .is_some_and(|align| {
-                            align > 0 && resource_location % align == 0 && rd.width % align == 0
-                        });
-                let imported_pair = if import_aligned {
-                    if let Some(pin) =
-                        dev.state.memory_pinner.as_ref().and_then(|p| {
-                            p.pin_readable(resource_location as usize, rd.width as usize)
-                        })
+                let import_size = compute_placed_buffer_import_size(
+                    resource_location,
+                    rd.width,
+                    dev.state.host.host_memory_import_alignment(),
+                )
+                .filter(|&size| is_committed_readable_guest_range(&query, resource_location, size));
+                let imported_tuple = if let Some(import_size) = import_size {
+                    if let Some(range_guard) = dev
+                        .state
+                        .active_host_imports
+                        .try_reserve(resource_location as usize, import_size as usize)
                     {
-                        // SAFETY: `is_committed_readable_guest_range` verified coverage and `pin`
-                        // prevents release, decommit, or readability revocation until after
-                        // `wait_idle()` and `destroy_buffer()` in `ResourceInner::drop` (or is
-                        // leaked via `mem::forget` if `wait_idle()` fails); base and size are
-                        // multiples of `host_memory_import_alignment()`.
-                        match unsafe {
-                            dev.state
-                                .host
-                                .import_host_buffer(&upload_buf_desc, resource_location as usize)
-                        } {
-                            Ok(buf_id) => Some((buf_id, pin)),
-                            Err(_) => {
-                                drop(pin);
-                                None
+                        // Tail pages past `rd.width` up to the rounded `import_size` stay pinned
+                        // for the lifetime of the imported buffer.
+                        if let Some(pin) = dev.state.memory_pinner.as_ref().and_then(|p| {
+                            p.pin_readable(resource_location as usize, import_size as usize)
+                        }) {
+                            let import_buf_desc = BufferDesc {
+                                size: import_size,
+                                ..upload_buf_desc
+                            };
+                            // SAFETY: `is_committed_readable_guest_range` verified coverage for the
+                            // full rounded `[resource_location .. resource_location + import_size)`
+                            // range, `range_guard` reserves that range against overlapping live
+                            // host imports across the device, and `pin` prevents release, decommit,
+                            // or readability revocation until after `wait_idle()` and
+                            // `destroy_buffer()` in `ResourceInner::drop` (both are leaked via
+                            // `mem::forget` if `wait_idle()` fails); base and `import_size` are
+                            // multiples of `host_memory_import_alignment()`.
+                            match unsafe {
+                                dev.state.host.import_host_buffer(
+                                    &import_buf_desc,
+                                    resource_location as usize,
+                                )
+                            } {
+                                Ok(buf_id) => Some((buf_id, pin, range_guard)),
+                                Err(_) => {
+                                    drop(pin);
+                                    drop(range_guard);
+                                    None
+                                }
                             }
+                        } else {
+                            drop(range_guard);
+                            None
                         }
                     } else {
                         None
@@ -9641,7 +9700,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                 } else {
                     None
                 };
-                if let Some((buf_id, pin)) = imported_pair {
+                if let Some((buf_id, pin, range_guard)) = imported_tuple {
                     dev.state
                         .buffer_addrs
                         .insert(resource_location, rd.width, buf_id);
@@ -9657,6 +9716,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         &dev.state.upload_tracker,
                         resource_location as usize,
                         pin,
+                        range_guard,
                     )
                 } else {
                     let buf_id = match dev.state.host.create_buffer(&upload_buf_desc) {
@@ -10140,6 +10200,7 @@ unsafe fn xbox_create_committed_resource3_inner(
         GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
             &dev.state.host,
             allocator,
+            &dev.state.active_host_imports,
             &buf_desc,
             footprint,
             attributes,
@@ -13380,13 +13441,18 @@ mod tests {
                           query: Option<crate::exports::VirtualAllocationQueryCallback>,
                           pinner: Option<Arc<dyn GuestMemoryPinner>>| {
             let buffer_addrs = Arc::new(BufferAddressRegistry::default());
-            let uma_importer = Arc::new(UmaAutoImporter::new(
-                Arc::clone(&host),
-                Arc::clone(&buffer_addrs),
-                query.clone(),
-                pinner.clone(),
-                true,
-            ));
+            let active_host_imports =
+                Arc::new(crate::resource::ActiveHostImportRegistry::default());
+            let uma_importer = Arc::new(
+                UmaAutoImporter::new(
+                    Arc::clone(&host),
+                    Arc::clone(&buffer_addrs),
+                    query.clone(),
+                    pinner.clone(),
+                    true,
+                )
+                .with_active_host_imports(Arc::clone(&active_host_imports)),
+            );
             DeviceState {
                 host,
                 shader_cache: Arc::new(ShaderCache::new()),
@@ -13408,6 +13474,7 @@ mod tests {
                 frame_pipeline_token: AtomicU64::new(0),
                 xbox_virtual_mappings: Mutex::new(Vec::new()),
                 uma_importer,
+                active_host_imports,
                 com_this: AtomicUsize::new(0),
             }
         };
@@ -22429,5 +22496,580 @@ mod tests {
             release_com(live_tex);
         }
         assert_eq!(host.ops().wait_idle_calls, 0);
+    }
+
+    #[test]
+    fn placed_buffer_page_rounded_import_size_handles_alignment_and_overflow() {
+        const ALIGN: u64 = 4096;
+        // Exact multiple stays unchanged.
+        assert_eq!(
+            compute_placed_buffer_import_size(0x10_0000, 8192, Some(ALIGN)),
+            Some(8192)
+        );
+        // Non-multiple widths round up to the enclosing alignment boundary.
+        assert_eq!(
+            compute_placed_buffer_import_size(0x10_0000, 460_800, Some(ALIGN)),
+            Some(462_848)
+        );
+        assert_eq!(
+            compute_placed_buffer_import_size(0x10_0000, 233_280, Some(ALIGN)),
+            Some(233_472)
+        );
+        assert_eq!(
+            compute_placed_buffer_import_size(0x10_0000, 16, Some(ALIGN)),
+            Some(4096)
+        );
+        // Missing/zero alignment, zero base, zero size, or unaligned base return None.
+        assert_eq!(compute_placed_buffer_import_size(0x10_0000, 16, None), None);
+        assert_eq!(
+            compute_placed_buffer_import_size(0x10_0000, 16, Some(0)),
+            None
+        );
+        assert_eq!(compute_placed_buffer_import_size(0, 16, Some(ALIGN)), None);
+        assert_eq!(
+            compute_placed_buffer_import_size(0x10_0000, 0, Some(ALIGN)),
+            None
+        );
+        assert_eq!(
+            compute_placed_buffer_import_size(0x10_0010, 16, Some(ALIGN)),
+            None
+        );
+        // Overflow in `next_multiple_of` or `resource_location + import_size` returns None.
+        assert_eq!(
+            compute_placed_buffer_import_size(0x10_0000, u64::MAX - 10, Some(ALIGN)),
+            None
+        );
+        assert_eq!(
+            compute_placed_buffer_import_size(u64::MAX & !(ALIGN - 1), 16, Some(ALIGN)),
+            None
+        );
+    }
+
+    #[test]
+    fn xbox_create_placed_resource_x_imports_non_aligned_width_zero_copy_and_falls_back() {
+        use crate::com::IID_ID3D12RESOURCE;
+        use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+        use crate::resource::UploadFlushOutcome;
+        use std::alloc::{Layout, alloc_zeroed, dealloc};
+
+        const ALIGN: usize = 4096;
+        const LARGE_WIDTH: usize = 460_800;
+        const LARGE_ROUNDED: usize = 462_848;
+        const SMALL_WIDTH: usize = 16;
+        const PAGE_READWRITE: u32 = 0x04;
+
+        struct EventPin {
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl GuestMemoryPin for EventPin {}
+        impl Drop for EventPin {
+            fn drop(&mut self) {
+                self.events.lock().unwrap().push("pin_dropped");
+            }
+        }
+
+        struct RecordingPinner {
+            allow: Arc<std::sync::atomic::AtomicBool>,
+            pin_calls: Arc<Mutex<Vec<(usize, usize)>>>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl GuestMemoryPinner for RecordingPinner {
+            fn pin_readable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                self.pin_calls.lock().unwrap().push((addr, size));
+                self.allow.load(Ordering::Acquire).then(|| {
+                    Box::new(EventPin {
+                        events: Arc::clone(&self.events),
+                    }) as Box<dyn GuestMemoryPin>
+                })
+            }
+        }
+
+        struct PlacedImportTestHost {
+            inner: MockHost,
+            align: u64,
+            import_calls: Arc<Mutex<Vec<(u64, usize)>>>,
+            create_calls: Arc<Mutex<Vec<u64>>>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl HostGpu for PlacedImportTestHost {
+            forward_hostgpu_rest!();
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn features(&self) -> &Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.create_calls.lock().unwrap().push(desc.size);
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, buffer: BufferId) {
+                self.events.lock().unwrap().push("destroy_buffer");
+                self.inner.destroy_buffer(buffer);
+            }
+            fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, texture: TextureId) {
+                self.inner.destroy_texture(texture);
+            }
+            fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, view: TextureViewId) {
+                self.inner.destroy_texture_view(view);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(heap);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                start: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, start, descriptors)
+            }
+            fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.inner.barriers(list, barriers)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, viewports)
+            }
+            fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scissors)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first_slot: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first_slot, views)
+            }
+            fn host_memory_import_alignment(&self) -> Option<u64> {
+                Some(self.align)
+            }
+            unsafe fn import_host_buffer(
+                &self,
+                desc: &BufferDesc,
+                host_ptr: usize,
+            ) -> GpuResult<BufferId> {
+                self.import_calls
+                    .lock()
+                    .unwrap()
+                    .push((desc.size, host_ptr));
+                // MockHost does not override `import_host_buffer`; allocate a mock buffer handle
+                // directly on `self.inner` without touching `self.create_calls`.
+                self.inner.create_buffer(desc)
+            }
+        }
+
+        let layout = Layout::from_size_align(LARGE_ROUNDED + ALIGN, ALIGN).unwrap();
+        // SAFETY: non-zero page-aligned layout; freed at the end of this test after all COM
+        // resources have been released.
+        let backing = unsafe { alloc_zeroed(layout) };
+        assert!(!backing.is_null());
+        let base_addr = backing as usize;
+        let committed_len = Arc::new(std::sync::atomic::AtomicUsize::new(LARGE_ROUNDED));
+        let query_len = Arc::clone(&committed_len);
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            let len = query_len.load(Ordering::Acquire);
+            (addr >= base_addr && addr < base_addr + len).then_some(GuestVirtualAllocation {
+                allocation_base: base_addr,
+                allocation_size: len,
+                region_base: base_addr,
+                region_size: len,
+                committed: true,
+                protection: PAGE_READWRITE,
+            })
+        });
+
+        let allow_pin = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let pin_calls = Arc::new(Mutex::new(Vec::new()));
+        let import_calls = Arc::new(Mutex::new(Vec::new()));
+        let create_calls = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+
+        let host = Arc::new(PlacedImportTestHost {
+            inner: MockHost::new(),
+            align: ALIGN as u64,
+            import_calls: Arc::clone(&import_calls),
+            create_calls: Arc::clone(&create_calls),
+            events: Arc::clone(&events),
+        });
+        let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(RecordingPinner {
+            allow: Arc::clone(&allow_pin),
+            pin_calls: Arc::clone(&pin_calls),
+            events: Arc::clone(&events),
+        });
+        let dev = create_device_with_callbacks_and_origin(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            None,
+            Some(query),
+            None,
+            Some(pinner),
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let dev_ptr = dev.as_void_ptr();
+        let make_buf_desc = |width: u64| D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let create_placed = |addr: u64, width: u64| -> *mut c_void {
+            let desc = make_buf_desc(width);
+            let mut out: *mut c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                dev_xbox_create_placed_resource_x(
+                    dev_ptr,
+                    addr as usize,
+                    &desc as *const D3D12_RESOURCE_DESC as usize,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                    0,
+                    &IID_ID3D12RESOURCE as *const GUID as usize,
+                    &mut out as *mut *mut c_void as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(hr, S_OK);
+            assert!(!out.is_null());
+            out
+        };
+        let release_com = |ptr: *mut c_void| unsafe {
+            let vtbl = *(ptr as *const *const IUnknownVtbl);
+            ((*vtbl).release)(ptr);
+        };
+
+        // 1. Page-aligned 460_800 B buffer imports zero-copy at rounded size 462_848 B while
+        //    preserving logical GetDesc().Width and BufferAddressRegistry span.
+        let large_ptr = create_placed(base_addr as u64, LARGE_WIDTH as u64);
+        assert_eq!(
+            *import_calls.lock().unwrap(),
+            vec![(LARGE_ROUNDED as u64, base_addr)]
+        );
+        assert_eq!(*pin_calls.lock().unwrap(), vec![(base_addr, LARGE_ROUNDED)]);
+        assert!(create_calls.lock().unwrap().is_empty());
+        let large_res = unsafe { ID3D12Resource::from_raw(large_ptr) }.unwrap();
+        assert_eq!(large_res.state.inner.desc.width, LARGE_WIDTH as u64);
+        assert_eq!(
+            large_res.state.inner.flush_upload_detailed().unwrap(),
+            UploadFlushOutcome::default()
+        );
+        let (_, offset, remaining) = dev
+            .state
+            .buffer_addrs
+            .resolve(base_addr as u64)
+            .expect("registered logical span");
+        assert_eq!(offset, 0);
+        assert_eq!(remaining, LARGE_WIDTH as u64);
+        assert!(
+            dev.state
+                .buffer_addrs
+                .resolve(base_addr as u64 + LARGE_WIDTH as u64)
+                .is_none(),
+            "padding tail must not widen logical BufferAddressRegistry span"
+        );
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { ((*large_res.vtbl).map)(large_ptr, 0, std::ptr::null(), &mut mapped) },
+            S_OK
+        );
+        assert_eq!(mapped as usize, base_addr);
+        unsafe { ((*large_res.vtbl).unmap)(large_ptr, 0, std::ptr::null()) };
+        release_com(large_ptr);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["destroy_buffer", "pin_dropped"]
+        );
+
+        // 2. Page-aligned 16 B buffer rounds up to 4096 B and preserves Width = 16.
+        import_calls.lock().unwrap().clear();
+        pin_calls.lock().unwrap().clear();
+        let small_ptr = create_placed(base_addr as u64, SMALL_WIDTH as u64);
+        assert_eq!(
+            *import_calls.lock().unwrap(),
+            vec![(ALIGN as u64, base_addr)]
+        );
+        assert_eq!(*pin_calls.lock().unwrap(), vec![(base_addr, ALIGN)]);
+        let small_res = unsafe { ID3D12Resource::from_raw(small_ptr) }.unwrap();
+        assert_eq!(small_res.state.inner.desc.width, SMALL_WIDTH as u64);
+        release_com(small_ptr);
+
+        // 3. When pin_readable rejects the rounded range, fall back cleanly to GuestVaSync.
+        import_calls.lock().unwrap().clear();
+        pin_calls.lock().unwrap().clear();
+        create_calls.lock().unwrap().clear();
+        allow_pin.store(false, Ordering::Release);
+        let pin_fail_ptr = create_placed(base_addr as u64, LARGE_WIDTH as u64);
+        assert!(import_calls.lock().unwrap().is_empty());
+        assert_eq!(*pin_calls.lock().unwrap(), vec![(base_addr, LARGE_ROUNDED)]);
+        assert_eq!(*create_calls.lock().unwrap(), vec![LARGE_WIDTH as u64]);
+        let pin_fail_res = unsafe { ID3D12Resource::from_raw(pin_fail_ptr) }.unwrap();
+        assert_eq!(
+            pin_fail_res.state.inner.flush_upload_detailed().unwrap(),
+            UploadFlushOutcome {
+                buffers: 0,
+                shadow_bytes: 0,
+                guest_va_sync_bytes: 0,
+                skipped_clean: 1,
+            }
+        );
+        release_com(pin_fail_ptr);
+
+        // 4. When only the logical width is committed (rounded tail uncommitted), skip pinning and
+        //    fall back cleanly to GuestVaSync.
+        import_calls.lock().unwrap().clear();
+        pin_calls.lock().unwrap().clear();
+        create_calls.lock().unwrap().clear();
+        allow_pin.store(true, Ordering::Release);
+        committed_len.store(SMALL_WIDTH, Ordering::Release);
+        let tail_uncommitted_ptr = create_placed(base_addr as u64, SMALL_WIDTH as u64);
+        assert!(import_calls.lock().unwrap().is_empty());
+        assert!(pin_calls.lock().unwrap().is_empty());
+        assert_eq!(*create_calls.lock().unwrap(), vec![SMALL_WIDTH as u64]);
+        release_com(tail_uncommitted_ptr);
+
+        // 5. Unaligned resource_location falls back cleanly to GuestVaSync.
+        committed_len.store(LARGE_ROUNDED, Ordering::Release);
+        import_calls.lock().unwrap().clear();
+        pin_calls.lock().unwrap().clear();
+        create_calls.lock().unwrap().clear();
+        let unaligned_ptr = create_placed(base_addr as u64 + 16, SMALL_WIDTH as u64);
+        assert!(import_calls.lock().unwrap().is_empty());
+        assert!(pin_calls.lock().unwrap().is_empty());
+        assert_eq!(*create_calls.lock().unwrap(), vec![SMALL_WIDTH as u64]);
+        release_com(unaligned_ptr);
+
+        // 6. Placed 16 B buffer reserves [base, base + 4096) on a fresh device (no stale
+        //    BufferAddressRegistry entry) so a subsequent UmaAutoImporter bind at base + 16
+        //    refuses to issue a second overlapping host import; dropping the placed resource
+        //    releases the reservation so a later import succeeds.
+        drop(dev);
+        let query_overlap_len = Arc::clone(&committed_len);
+        let query_overlap: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            let len = query_overlap_len.load(Ordering::Acquire);
+            (addr >= base_addr && addr < base_addr + len).then_some(GuestVirtualAllocation {
+                allocation_base: base_addr,
+                allocation_size: len,
+                region_base: base_addr,
+                region_size: len,
+                committed: true,
+                protection: PAGE_READWRITE,
+            })
+        });
+        let pinner_overlap: Arc<dyn GuestMemoryPinner> = Arc::new(RecordingPinner {
+            allow: Arc::clone(&allow_pin),
+            pin_calls: Arc::clone(&pin_calls),
+            events: Arc::clone(&events),
+        });
+        let dev_overlap = create_device_with_callbacks_and_origin(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            None,
+            Some(query_overlap),
+            None,
+            Some(pinner_overlap),
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let dev_overlap_ptr = dev_overlap.as_void_ptr();
+        let create_placed_on = |dev_p: *mut c_void, addr: u64, width: u64| -> *mut c_void {
+            let desc = make_buf_desc(width);
+            let mut out: *mut c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                dev_xbox_create_placed_resource_x(
+                    dev_p,
+                    addr as usize,
+                    &desc as *const D3D12_RESOURCE_DESC as usize,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                    0,
+                    &IID_ID3D12RESOURCE as *const GUID as usize,
+                    &mut out as *mut *mut c_void as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(hr, S_OK);
+            assert!(!out.is_null());
+            out
+        };
+        import_calls.lock().unwrap().clear();
+        pin_calls.lock().unwrap().clear();
+        create_calls.lock().unwrap().clear();
+        let overlap_guard_res =
+            create_placed_on(dev_overlap_ptr, base_addr as u64, SMALL_WIDTH as u64);
+        assert_eq!(
+            *import_calls.lock().unwrap(),
+            vec![(ALIGN as u64, base_addr)]
+        );
+        assert_eq!(
+            dev_overlap
+                .state
+                .uma_importer
+                .resolve_or_auto_import_buffer(base_addr as u64 + 16, 128),
+            Err("import_overlap")
+        );
+        assert_eq!(
+            import_calls.lock().unwrap().len(),
+            1,
+            "overlapping UmaAutoImporter bind must not issue a second import_host_buffer"
+        );
+        release_com(overlap_guard_res);
+
+        // Reservation was released on drop, so a fresh placed import on [base, base + 4096)
+        // succeeds again.
+        import_calls.lock().unwrap().clear();
+        let reimport_ptr = create_placed_on(dev_overlap_ptr, base_addr as u64, SMALL_WIDTH as u64);
+        assert_eq!(
+            *import_calls.lock().unwrap(),
+            vec![(ALIGN as u64, base_addr)]
+        );
+        release_com(reimport_ptr);
+
+        drop(dev_overlap);
+
+        // 7. Placed import whose rounded range overlaps an already-live UmaAutoImporter window
+        //    cleanly falls back to GuestVaSync without calling import_host_buffer again.
+        let query2_len = Arc::clone(&committed_len);
+        let query2: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            let len = query2_len.load(Ordering::Acquire);
+            (addr >= base_addr && addr < base_addr + len).then_some(GuestVirtualAllocation {
+                allocation_base: base_addr,
+                allocation_size: len,
+                region_base: base_addr,
+                region_size: len,
+                committed: true,
+                protection: PAGE_READWRITE,
+            })
+        });
+        let pinner2: Arc<dyn GuestMemoryPinner> = Arc::new(RecordingPinner {
+            allow: Arc::clone(&allow_pin),
+            pin_calls: Arc::clone(&pin_calls),
+            events: Arc::clone(&events),
+        });
+        let dev2 = create_device_with_callbacks_and_origin(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            None,
+            Some(query2),
+            None,
+            Some(pinner2),
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let dev2_ptr = dev2.as_void_ptr();
+        import_calls.lock().unwrap().clear();
+        pin_calls.lock().unwrap().clear();
+        create_calls.lock().unwrap().clear();
+        assert!(
+            dev2.state
+                .uma_importer
+                .resolve_or_auto_import_buffer(base_addr as u64 + 128, 64)
+                .is_ok()
+        );
+        let uma_import_count = import_calls.lock().unwrap().len();
+        assert_eq!(uma_import_count, 1);
+        let desc = make_buf_desc(SMALL_WIDTH as u64);
+        let mut fallback_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            dev_xbox_create_placed_resource_x(
+                dev2_ptr,
+                base_addr,
+                &desc as *const D3D12_RESOURCE_DESC as usize,
+                D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                0,
+                &IID_ID3D12RESOURCE as *const GUID as usize,
+                &mut fallback_ptr as *mut *mut c_void as usize,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert_eq!(import_calls.lock().unwrap().len(), uma_import_count);
+        assert_eq!(*create_calls.lock().unwrap(), vec![SMALL_WIDTH as u64]);
+        release_com(fallback_ptr);
+        drop(dev2);
+        // SAFETY: all COM objects and host imports referencing `backing` have been dropped.
+        unsafe { dealloc(backing, layout) };
     }
 }
