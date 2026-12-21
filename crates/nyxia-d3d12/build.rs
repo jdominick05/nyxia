@@ -11,7 +11,7 @@ const TRANSLATOR_FILES: &[&str] = &[
     "src/nobc_fssm",
     "src/dxbc.rs",
     "src/dxil",
-    "src/dxil_cfg.rs",
+    "src/dxil_cfg",
     "src/dxil_console_alu.rs",
     "src/dxil_console_mem.rs",
     "src/dxil_i64.rs",
