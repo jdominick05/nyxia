@@ -13473,6 +13473,7 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: None,
             fragment_subgroup_size: None,
+            augmented_root_signature: None,
             variants: Mutex::new(HashMap::new()),
         }));
         rec.bound_dsv = Some(TextureViewId::new(3, 0));
@@ -14249,6 +14250,7 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: None,
             fragment_subgroup_size: None,
+            augmented_root_signature: None,
             variants: Mutex::new(HashMap::new()),
         };
         let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
@@ -15221,6 +15223,7 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: None,
             fragment_subgroup_size: None,
+            augmented_root_signature: None,
             variants: Mutex::new(HashMap::new()),
         };
         let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
@@ -19116,6 +19119,7 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: None,
             fragment_subgroup_size: None,
+            augmented_root_signature: None,
             variants: Mutex::new(HashMap::new()),
         };
         let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);

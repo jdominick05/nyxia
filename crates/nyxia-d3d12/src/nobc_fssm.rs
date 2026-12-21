@@ -4021,6 +4021,7 @@ fn resolve_inline_static_samplers(
     };
 
     const MAX_CONST_ITERS: usize = 64;
+    let mut converged = false;
     for _ in 0..MAX_CONST_ITERS {
         let mut changed = false;
         for block in &program.blocks {
@@ -4158,7 +4159,7 @@ fn resolve_inline_static_samplers(
                                         (ScalarConstVal::Top, None)
                                     }
                                     (
-                                        "s_add_u32" | "s_add_i32",
+                                        "s_add_u32",
                                         ScalarConstVal::Const(x),
                                         ScalarConstVal::Const(y),
                                     ) => {
@@ -4166,12 +4167,28 @@ fn resolve_inline_static_samplers(
                                         (ScalarConstVal::Const(sum), Some(!carry))
                                     }
                                     (
-                                        "s_sub_u32" | "s_sub_i32",
+                                        "s_add_i32",
+                                        ScalarConstVal::Const(x),
+                                        ScalarConstVal::Const(y),
+                                    ) => {
+                                        // GFX10 `s_add_i32` sets SCC on signed overflow, not unsigned carry.
+                                        (ScalarConstVal::Const(x.wrapping_add(y)), None)
+                                    }
+                                    (
+                                        "s_sub_u32",
                                         ScalarConstVal::Const(x),
                                         ScalarConstVal::Const(y),
                                     ) => {
                                         let (diff, borrow) = x.overflowing_sub(y);
                                         (ScalarConstVal::Const(diff), Some(!borrow))
+                                    }
+                                    (
+                                        "s_sub_i32",
+                                        ScalarConstVal::Const(x),
+                                        ScalarConstVal::Const(y),
+                                    ) => {
+                                        // GFX10 `s_sub_i32` sets SCC on signed overflow, not unsigned borrow.
+                                        (ScalarConstVal::Const(x.wrapping_sub(y)), None)
                                     }
                                     (
                                         "s_or_b32",
@@ -4189,12 +4206,12 @@ fn resolve_inline_static_samplers(
                                         ScalarConstVal::Const(y),
                                     ) => (ScalarConstVal::Const(x ^ y), None),
                                     (
-                                        "s_add_u32" | "s_add_i32",
+                                        "s_add_u32",
                                         ScalarConstVal::PcRelLo(base),
                                         ScalarConstVal::Const(delta),
                                     )
                                     | (
-                                        "s_add_u32" | "s_add_i32",
+                                        "s_add_u32",
                                         ScalarConstVal::Const(delta),
                                         ScalarConstVal::PcRelLo(base),
                                     ) => match base.checked_add(delta) {
@@ -4202,11 +4219,32 @@ fn resolve_inline_static_samplers(
                                         None => (ScalarConstVal::Bottom, None),
                                     },
                                     (
-                                        "s_sub_u32" | "s_sub_i32",
+                                        "s_add_i32",
+                                        ScalarConstVal::PcRelLo(base),
+                                        ScalarConstVal::Const(delta),
+                                    )
+                                    | (
+                                        "s_add_i32",
+                                        ScalarConstVal::Const(delta),
+                                        ScalarConstVal::PcRelLo(base),
+                                    ) => match base.checked_add(delta) {
+                                        Some(sum) => (ScalarConstVal::PcRelLo(sum), None),
+                                        None => (ScalarConstVal::Bottom, None),
+                                    },
+                                    (
+                                        "s_sub_u32",
                                         ScalarConstVal::PcRelLo(base),
                                         ScalarConstVal::Const(delta),
                                     ) => match base.checked_sub(delta) {
                                         Some(diff) => (ScalarConstVal::PcRelLo(diff), Some(true)),
+                                        None => (ScalarConstVal::Bottom, None),
+                                    },
+                                    (
+                                        "s_sub_i32",
+                                        ScalarConstVal::PcRelLo(base),
+                                        ScalarConstVal::Const(delta),
+                                    ) => match base.checked_sub(delta) {
+                                        Some(diff) => (ScalarConstVal::PcRelLo(diff), None),
                                         None => (ScalarConstVal::Bottom, None),
                                     },
                                     _ => (ScalarConstVal::Bottom, None),
@@ -4368,8 +4406,14 @@ fn resolve_inline_static_samplers(
             }
         }
         if !changed {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        // Fail closed when the bounded fixpoint loop did not converge so no
+        // non-monotone transfer can leave a stale `Const` or `PcRelHi`.
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let mut dedup: HashMap<InlineStaticSampler, u32> = HashMap::new();

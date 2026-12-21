@@ -73,8 +73,8 @@ use crate::heap::{
     try_alloc_descriptor_heap_mirror, try_alloc_descriptor_heap_storage,
 };
 use crate::pipeline::{
-    GraphicsPipelineTemplate, ID3D12PipelineState, create_host_graphics_pipeline,
-    new_compute_pipeline, new_graphics_pipeline,
+    GraphicsPipelineTemplate, ID3D12PipelineState, OwnedAugmentedRootSignature,
+    create_host_graphics_pipeline, new_compute_pipeline, new_graphics_pipeline,
 };
 use crate::placement::{
     DescriptorPlacementExtension, classify_placement_extension, read_placement_extension,
@@ -983,8 +983,12 @@ pub struct DeviceState {
     pub(crate) active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
     /// Device-owned augmented root signatures appending synthetic static samplers
     /// for shaders with compile-time inline `SQ_IMG_SAMP` descriptors.
+    ///
+    /// Shared via `Arc<OwnedAugmentedRootSignature>` with every live
+    /// `GraphicsPipelineTemplate` using it so releasing the device before a PSO
+    /// drops cannot invalidate lazy per-topology variants.
     pub(crate) inline_sampler_root_sigs:
-        Mutex<HashMap<(Vec<u8>, Vec<InlineStaticSampler>), RootSignatureId>>,
+        Mutex<HashMap<(Vec<u8>, Vec<InlineStaticSampler>), Arc<OwnedAugmentedRootSignature>>>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -1001,9 +1005,10 @@ impl Drop for DeviceState {
             .inline_sampler_root_sigs
             .get_mut()
             .unwrap_or_else(|p| p.into_inner());
-        for (_, id) in inline_root_sigs.drain() {
-            self.host.destroy_root_signature(id);
-        }
+        // Dropping the device's `Arc` releases each signature immediately if no
+        // live PSO/template still references it, or defers destruction until the
+        // last referencing `GraphicsPipelineTemplate` drops.
+        inline_root_sigs.clear();
         let inline_views = self
             .xbox_inline_texture_views
             .get_mut()
@@ -2249,16 +2254,17 @@ unsafe fn create_compute_pipeline_state_object(
     }
 }
 
-/// Resolve the base `RootSignatureId` or a device-cached augmented `RootSignatureId`
-/// when a compiled shader carries inline constant `SQ_IMG_SAMP` descriptors.
+/// Resolve the base `RootSignatureId` or a device-cached augmented
+/// [`OwnedAugmentedRootSignature`] when a compiled shader carries inline
+/// constant `SQ_IMG_SAMP` descriptors.
 fn get_or_create_augmented_root_signature(
     dev: &ID3D12Device,
     base_id: RootSignatureId,
     rs_meta: &NyrsRootSignature,
     inline_samplers: &[InlineStaticSampler],
-) -> gantry_host_api::GpuResult<RootSignatureId> {
+) -> gantry_host_api::GpuResult<(RootSignatureId, Option<Arc<OwnedAugmentedRootSignature>>)> {
     if inline_samplers.is_empty() {
-        return Ok(base_id);
+        return Ok((base_id, None));
     }
     let key = (rs_meta.encode(), inline_samplers.to_vec());
     let mut cache = dev
@@ -2266,12 +2272,16 @@ fn get_or_create_augmented_root_signature(
         .inline_sampler_root_sigs
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if let Some(&id) = cache.get(&key) {
-        return Ok(id);
+    if let Some(owned) = cache.get(&key) {
+        return Ok((owned.id(), Some(Arc::clone(owned))));
     }
     let id = rs_meta.create_augmented_on_host(dev.state.host.as_ref(), inline_samplers)?;
-    cache.insert(key, id);
-    Ok(id)
+    let owned = Arc::new(OwnedAugmentedRootSignature::new(
+        Arc::clone(&dev.state.host),
+        id,
+    ));
+    cache.insert(key, Arc::clone(&owned));
+    Ok((id, Some(owned)))
 }
 
 unsafe fn create_compute_pipeline_state_object_with_budget(
@@ -2353,7 +2363,7 @@ unsafe fn create_compute_pipeline_state_object_with_budget(
         }
         return Err(E_FAIL);
     }
-    let effective_root_signature = match get_or_create_augmented_root_signature(
+    let (effective_root_signature, _augmented_rs) = match get_or_create_augmented_root_signature(
         dev,
         root_signature,
         &rs_meta,
@@ -2957,40 +2967,42 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     let raster = d3d12_raster_to_gantry(&d.rasterizer_state);
     let sample_count = d.sample_desc.count.max(1);
 
-    let effective_root_signature = match get_or_create_augmented_root_signature(
-        dev,
-        rs.state.id,
-        &rs_meta,
-        &combined_inline_samplers,
-    ) {
-        Ok(id) => id,
-        Err(err) => {
-            if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us)
-            {
-                let err_name = classify_host_pipeline_error(&err);
-                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-                trace_pso_diag(PsoDiagEvent {
-                    ordinal: ord,
-                    stage: PsoTraceStage::Vertex,
-                    duration_us: vs_us,
-                    cache_hit: vs_cache_hit,
-                    category: PsoFailureCategory::Ok,
-                    error: "none",
-                    ok_count,
-                });
-                trace_pso_diag(PsoDiagEvent {
-                    ordinal: ord,
-                    stage: PsoTraceStage::Pixel,
-                    duration_us: ps_us,
-                    cache_hit: ps_cache_hit,
-                    category: PsoFailureCategory::HostPipelineError,
-                    error: err_name,
-                    ok_count,
-                });
+    let (effective_root_signature, augmented_root_signature) =
+        match get_or_create_augmented_root_signature(
+            dev,
+            rs.state.id,
+            &rs_meta,
+            &combined_inline_samplers,
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                if let (Some(ord), Some(vs_us), Some(ps_us)) =
+                    (ordinal, vs_duration_us, ps_duration_us)
+                {
+                    let err_name = classify_host_pipeline_error(&err);
+                    let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                    trace_pso_diag(PsoDiagEvent {
+                        ordinal: ord,
+                        stage: PsoTraceStage::Vertex,
+                        duration_us: vs_us,
+                        cache_hit: vs_cache_hit,
+                        category: PsoFailureCategory::Ok,
+                        error: "none",
+                        ok_count,
+                    });
+                    trace_pso_diag(PsoDiagEvent {
+                        ordinal: ord,
+                        stage: PsoTraceStage::Pixel,
+                        duration_us: ps_us,
+                        cache_hit: ps_cache_hit,
+                        category: PsoFailureCategory::HostPipelineError,
+                        error: err_name,
+                        ok_count,
+                    });
+                }
+                return Err(E_FAIL);
             }
-            return Err(E_FAIL);
-        }
-    };
+        };
 
     let pipe_desc = GraphicsPipelineDesc {
         root_signature: effective_root_signature,
@@ -3080,6 +3092,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     variants.insert(base_topology, id);
     let template = GraphicsPipelineTemplate {
         root_signature: effective_root_signature,
+        augmented_root_signature,
         vs_words,
         ps_words,
         vertices,
@@ -26009,11 +26022,15 @@ pub(crate) mod tests {
             words: [1u32 << 29, 0, 0, 0], // Min reduction
             is_compare: false,
         }];
-        let aug1 = get_or_create_augmented_root_signature(&dev, base_id, &rs_meta, &inline_min)
-            .expect("augmented RS ex succeeds");
-        let aug2 = get_or_create_augmented_root_signature(&dev, base_id, &rs_meta, &inline_min)
-            .expect("cached augmented RS ex hits");
-        assert_eq!(aug1, aug2);
+        let (aug1_id, aug1_owned) =
+            get_or_create_augmented_root_signature(&dev, base_id, &rs_meta, &inline_min)
+                .expect("augmented RS ex succeeds");
+        let (aug2_id, aug2_owned) =
+            get_or_create_augmented_root_signature(&dev, base_id, &rs_meta, &inline_min)
+                .expect("cached augmented RS ex hits");
+        assert_eq!(aug1_id, aug2_id);
+        let aug1_owned = aug1_owned.expect("owned augmented root signature");
+        assert!(Arc::ptr_eq(&aug1_owned, aug2_owned.as_ref().unwrap()));
         {
             let calls = rec_ex.calls.lock().unwrap();
             assert_eq!(calls.len(), 2); // base + 1 cached augmented
@@ -26024,12 +26041,47 @@ pub(crate) mod tests {
                 vec![SamplerReduction::WeightedAverage, SamplerReduction::Min]
             );
         }
+        // Build a GraphicsPipelineTemplate retaining the augmented RS past device drop.
+        let tmpl = GraphicsPipelineTemplate {
+            root_signature: aug1_id,
+            augmented_root_signature: Some(Arc::clone(&aug1_owned)),
+            vs_words: Arc::new(vec![crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0]),
+            ps_words: Arc::new(vec![crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0]),
+            vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
+            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: gantry_host_api::pipeline::RasterState::default(),
+            sample_count: 1,
+            base_topology: gantry_host_api::pipeline::PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: None,
+            fragment_subgroup_size: None,
+            variants: Mutex::new(HashMap::new()),
+        };
+        drop(aug1_owned);
+        drop(aug2_owned);
         dev.state.host.destroy_root_signature(base_id);
         drop(dev);
+        // Device is gone, but the live template still owns the augmented signature so
+        // lazy per-topology variant creation succeeds without hitting a destroyed ID.
+        assert_eq!(
+            session.resource_stats().root_signatures.live,
+            1,
+            "augmented RootSignatureId must stay alive while referenced by a live PSO template"
+        );
+        let variant_id = tmpl
+            .get_or_create(
+                session.as_ref(),
+                gantry_host_api::pipeline::PrimitiveTopology::TriangleStrip,
+            )
+            .expect("lazy per-topology variant succeeds after device drop");
+        session.destroy_graphics_pipeline(variant_id);
+        drop(tmpl);
         assert_eq!(
             session.resource_stats().root_signatures.live,
             0,
-            "DeviceState::drop must destroy all cached augmented RootSignatureIds"
+            "dropping the last referencing PSO template must destroy the augmented RootSignatureId"
         );
 
         // 2. extended_samplers = false with legacy-compatible sampler -> falls back to create_root_signature.

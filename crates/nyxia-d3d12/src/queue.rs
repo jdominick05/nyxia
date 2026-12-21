@@ -4395,6 +4395,7 @@ mod tests {
                 base_topology: gantry_host_api::pipeline::PrimitiveTopology::TriangleList,
                 vertex_subgroup_size: None,
                 fragment_subgroup_size: None,
+                augmented_root_signature: None,
                 variants: std::sync::Mutex::new(std::collections::HashMap::new()),
             },
         );

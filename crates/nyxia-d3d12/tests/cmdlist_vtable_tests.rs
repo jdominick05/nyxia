@@ -1600,6 +1600,7 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: None,
             fragment_subgroup_size: None,
+            augmented_root_signature: None,
             variants: std::sync::Mutex::new(variants),
         };
         nyxia_d3d12::pipeline::new_graphics_pipeline(Arc::clone(&host) as Arc<dyn HostGpu>, tmpl)
@@ -2988,6 +2989,7 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
                 base_topology: PrimitiveTopology::TriangleList,
                 vertex_subgroup_size: None,
                 fragment_subgroup_size: None,
+                augmented_root_signature: None,
                 variants: std::sync::Mutex::new(variants),
             };
             nyxia_d3d12::pipeline::new_graphics_pipeline(
@@ -3269,6 +3271,7 @@ fn xbox_and_desktop_devices_route_command_list_slots_end_to_end() {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: None,
             fragment_subgroup_size: None,
+            augmented_root_signature: None,
             variants: std::sync::Mutex::new(variants),
         };
         nyxia_d3d12::pipeline::new_graphics_pipeline(
@@ -3799,6 +3802,7 @@ fn make_test_gfx_pso(
         base_topology: PrimitiveTopology::TriangleList,
         vertex_subgroup_size: None,
         fragment_subgroup_size: None,
+        augmented_root_signature: None,
         variants: std::sync::Mutex::new(variants),
     };
     let host_dyn: Arc<dyn HostGpu> = host;

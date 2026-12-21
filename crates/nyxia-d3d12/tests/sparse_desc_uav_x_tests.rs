@@ -1336,6 +1336,7 @@ fn sparse_graphics_cbv_and_sampler_tables_copy_and_replay() {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: None,
             fragment_subgroup_size: None,
+            augmented_root_signature: None,
             variants: Mutex::new(variants),
         },
     );
