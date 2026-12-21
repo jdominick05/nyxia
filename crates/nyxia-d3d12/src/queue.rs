@@ -36,6 +36,7 @@ use crate::dxgi::{
 };
 use crate::exports::{D3D12RuntimeContext, GuestMemoryPinner};
 use crate::fence::ID3D12Fence;
+use crate::heap::DescriptorRegistry;
 use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker};
 use crate::types::{
     D3D12_COMMAND_QUEUE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -964,6 +965,9 @@ pub struct CommandQueueState {
     pub host: Arc<dyn HostGpu>,
     /// Upload tracker for flushing persistently-mapped buffers before submit.
     pub upload_tracker: Arc<UploadTracker>,
+    /// Device descriptor registry (used on `DeviceOrigin::Xbox` to mirror raw-copied tokens
+    /// before `HostGpu::submit`).
+    pub descriptors: Arc<DescriptorRegistry>,
     /// Queue description.
     pub desc: D3D12_COMMAND_QUEUE_DESC,
     /// Creation origin controlling which `ID3D12CommandQueue` vtable layout is bound.
@@ -1632,10 +1636,12 @@ static QUEUE_VTBL_XBOX: ID3D12CommandQueueVtbl = ID3D12CommandQueueVtbl {
     xbox_discovery: discovery_vtbl_xbox(),
 };
 
-/// Create a new `ID3D12CommandQueue` COM object with the vtable layout for `origin`.
-pub fn new_command_queue_for_origin(
+/// Create a new `ID3D12CommandQueue` COM object with the vtable layout for `origin` and a
+/// shared device [`DescriptorRegistry`].
+pub fn new_command_queue_for_origin_with_descriptors(
     host: Arc<dyn HostGpu>,
     upload_tracker: Arc<UploadTracker>,
+    descriptors: Arc<DescriptorRegistry>,
     desc: D3D12_COMMAND_QUEUE_DESC,
     origin: DeviceOrigin,
 ) -> ComPtr<ID3D12CommandQueue> {
@@ -1648,6 +1654,7 @@ pub fn new_command_queue_for_origin(
         CommandQueueState {
             host,
             upload_tracker,
+            descriptors,
             desc,
             device_origin: origin,
             frame_sink: Mutex::new(None),
@@ -1668,6 +1675,22 @@ pub fn new_command_queue_for_origin(
     ptr.state.com_this.store(this as usize, Ordering::Release);
     register_queue(this);
     ptr
+}
+
+/// Create a new `ID3D12CommandQueue` COM object with the vtable layout for `origin`.
+pub fn new_command_queue_for_origin(
+    host: Arc<dyn HostGpu>,
+    upload_tracker: Arc<UploadTracker>,
+    desc: D3D12_COMMAND_QUEUE_DESC,
+    origin: DeviceOrigin,
+) -> ComPtr<ID3D12CommandQueue> {
+    new_command_queue_for_origin_with_descriptors(
+        host,
+        upload_tracker,
+        Arc::new(DescriptorRegistry::new()),
+        desc,
+        origin,
+    )
 }
 
 /// Create a new Windows-origin `ID3D12CommandQueue` COM object.
@@ -2119,6 +2142,22 @@ unsafe extern "win64" fn queue_execute_command_lists(
         }
     }
     if !ids.is_empty() {
+        if obj.state.device_origin == DeviceOrigin::Xbox {
+            for cl in &validated_lists {
+                for (heap, start_slot, count) in cl.state.snapshot_bound_table_ranges() {
+                    obj.state.descriptors.sync_heap_range(
+                        &*obj.state.host,
+                        &heap,
+                        start_slot,
+                        count,
+                        "table",
+                    );
+                }
+            }
+            obj.state
+                .descriptors
+                .sync_all_shader_visible_heaps(&*obj.state.host);
+        }
         let pending_rbs: Vec<_> = validated_lists
             .iter()
             .flat_map(|cl| cl.state.snapshot_pending_b4g4r4a4_readbacks())
