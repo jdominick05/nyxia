@@ -1,0 +1,1045 @@
+//! `ID3D12CommandQueue` COM object for command submission and timeline fence sync.
+//!
+//! [`ID3D12CommandQueueVtbl`] defines the 51-slot Win64 COM vtable layout (slots `0..=50`,
+//! 408 bytes) shared across Windows-origin and Xbox-origin queues. Windows-origin queues use
+//! the canonical 19-slot public `ID3D12CommandQueue` prefix (slots `0..=18`) from the public
+//! Windows SDK `um/d3d12.h` header followed by a bounded, nyxia-owned 32-slot discovery tail
+//! (slots `19..=50`, mirroring [`crate::xbox_device`]) with slot `32` (`+0x100`) wired to
+//! `PresentX`. Xbox-origin queues shift `Signal` to slot `16` (`+0x80`), `Wait` to slot `17` (`+0x88`),
+//! `GetTimestampFrequency` to slot `18` (`+0x90`), `GetClockCalibration` to slot `19` (`+0x98`),
+//! and `GetDesc` to slot `20` (`+0xA0`), and bind `SuspendX` at slot `23` (`+0xB8`), `ResumeX` at
+//! slot `24` (`+0xC0`), `PresentX` at slot `32` (`+0x100`), and `ExecuteCommandListsX` at slot
+//! `35` (`+0x118`).
+
+mod completion;
+mod diag;
+mod present;
+mod submit;
+mod vtable;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::mem::{align_of, offset_of, size_of};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::Instant;
+
+use gantry_host_api::resource::Format;
+#[cfg(test)]
+use gantry_host_api::{BufferId, FenceId, GpuResult, command::SubmitDesc};
+use gantry_host_api::{CommandListId, GpuError, HostGpu, TextureId};
+
+#[cfg(test)]
+use crate::cmdlist::PendingBottomOfPipeWrite;
+use crate::com::{
+    ComImpl, ComObject, ComPtr, DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, GUID, HRESULT,
+    IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, S_OK,
+};
+use crate::device::DeviceOrigin;
+use crate::dxgi::{
+    AsyncReadbackRing, FrameSink, PresentedFrame, StagingReadback, compute_readback_layout,
+    make_ring_flusher,
+};
+use crate::exports::D3D12RuntimeContext;
+#[cfg(test)]
+use crate::exports::GuestMemoryPinner;
+use crate::heap::DescriptorRegistry;
+use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker};
+use crate::types::{
+    D3D12_COMMAND_QUEUE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+};
+
+use completion::{COMPLETION_DROP_TIMEOUT, QueueTimeline};
+use diag::{compute_rgba8_pixel_stats, emit_queue_diag_line};
+use vtable::{QUEUE_VTBL, QUEUE_VTBL_XBOX};
+
+pub(crate) use completion::ScratchBufferReaper;
+pub use vtable::{
+    ID3D12CommandQueueVtbl, ID3D12CommandQueueXboxDiscoveryVtbl, QueueGetClockCalibrationFn,
+    QueueGetDescFn, QueueGetTimestampFrequencyFn, QueueSlot16, QueueSlot17, QueueSlot18,
+    XboxQueueDiscoverySlot, XboxQueueExtensionFn, discovery_vtbl, discovery_vtbl_xbox,
+};
+
+#[cfg(test)]
+use completion::{QueuedBopWrite, execute_bop_writes};
+#[cfg(test)]
+use diag::{
+    QUEUE_DIAG_ERROR_TEXT_MAX_CHARS, QUEUE_SUBMIT_TRACE_CAP, QUEUE_SUBMIT_WARN_CAP,
+    QueueDiagDecision, QueueDiagOperation, QueueDiagOutcome, QueueDiagStage, claim_queue_diag_slot,
+    claim_queue_trace_slot, ext_slot_index, format_ext_slot_trace, format_gpu_error,
+    format_queue_submit_diag, mark_first_hit, sanitize_diag_text,
+};
+#[cfg(test)]
+use present::{
+    format_present_x_trace, live_resource_texture_id, plane_resource0_texture_id,
+    should_emit_present_x_trace,
+};
+#[cfg(test)]
+use submit::{queue_execute_command_lists, queue_signal, queue_wait};
+
+/// Number of canonical public `ID3D12CommandQueue` vtable slots (`0..=18`).
+pub const PUBLIC_QUEUE_SLOT_COUNT: u32 = 19;
+
+/// First vtable slot index of the nyxia-owned Xbox queue discovery region (byte offset 152).
+pub const XBOX_QUEUE_EXT_BASE_SLOT: u32 = 19;
+
+/// Number of distinct discovery slots (slots `19..=50`, byte offsets `152..408`).
+pub const XBOX_QUEUE_EXT_SLOT_COUNT: usize = 32;
+
+/// Vtable slot index of Xbox `ID3D12CommandQueue::Signal` (byte offset `0x80`).
+pub const XBOX_QUEUE_SIGNAL_SLOT: u32 = 16;
+
+/// Vtable slot index of Xbox `ID3D12CommandQueue::Wait` (byte offset `0x88`).
+pub const XBOX_QUEUE_WAIT_SLOT: u32 = 17;
+
+/// Vtable slot index of Xbox `ID3D12CommandQueue::GetTimestampFrequency` (byte offset `0x90`).
+pub const XBOX_QUEUE_GET_TIMESTAMP_FREQUENCY_SLOT: u32 = 18;
+
+/// Vtable slot index of Xbox `ID3D12CommandQueue::GetClockCalibration` (byte offset `0x98`).
+pub const XBOX_QUEUE_GET_CLOCK_CALIBRATION_SLOT: u32 = 19;
+
+/// Discovery-tail array index corresponding to [`XBOX_QUEUE_GET_CLOCK_CALIBRATION_SLOT`].
+pub const XBOX_QUEUE_GET_CLOCK_CALIBRATION_DISCOVERY_INDEX: usize =
+    (XBOX_QUEUE_GET_CLOCK_CALIBRATION_SLOT - XBOX_QUEUE_EXT_BASE_SLOT) as usize;
+
+/// Vtable slot index of Xbox `ID3D12CommandQueue::GetDesc` (byte offset `0xA0`).
+pub const XBOX_QUEUE_GET_DESC_SLOT: u32 = 20;
+
+/// Discovery-tail array index corresponding to [`XBOX_QUEUE_GET_DESC_SLOT`].
+pub const XBOX_QUEUE_GET_DESC_DISCOVERY_INDEX: usize =
+    (XBOX_QUEUE_GET_DESC_SLOT - XBOX_QUEUE_EXT_BASE_SLOT) as usize;
+
+/// Vtable slot index of Xbox `ID3D12CommandQueue::SuspendX` (byte offset `0xB8`).
+pub const XBOX_QUEUE_SUSPEND_X_SLOT: u32 = 23;
+
+/// Discovery-tail array index corresponding to [`XBOX_QUEUE_SUSPEND_X_SLOT`].
+pub const XBOX_QUEUE_SUSPEND_X_DISCOVERY_INDEX: usize =
+    (XBOX_QUEUE_SUSPEND_X_SLOT - XBOX_QUEUE_EXT_BASE_SLOT) as usize;
+
+/// Vtable slot index of Xbox `ID3D12CommandQueue::ResumeX` (byte offset `0xC0`).
+pub const XBOX_QUEUE_RESUME_X_SLOT: u32 = 24;
+
+/// Discovery-tail array index corresponding to [`XBOX_QUEUE_RESUME_X_SLOT`].
+pub const XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX: usize =
+    (XBOX_QUEUE_RESUME_X_SLOT - XBOX_QUEUE_EXT_BASE_SLOT) as usize;
+
+/// Vtable slot index of Xbox `ID3D12CommandQueue::PresentX` (byte offset `0x100`).
+pub const XBOX_QUEUE_PRESENT_X_SLOT: u32 = 32;
+
+/// Discovery-tail array index corresponding to [`XBOX_QUEUE_PRESENT_X_SLOT`].
+pub const XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX: usize =
+    (XBOX_QUEUE_PRESENT_X_SLOT - XBOX_QUEUE_EXT_BASE_SLOT) as usize;
+
+/// Vtable slot index of Xbox `ID3D12CommandQueue::ExecuteCommandListsX` (byte offset `0x118`).
+pub const XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT: u32 = 35;
+
+/// Discovery-tail array index corresponding to [`XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT`].
+pub const XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX: usize =
+    (XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT - XBOX_QUEUE_EXT_BASE_SLOT) as usize;
+
+/// Maximum plane count accepted by Xbox `PresentX`.
+const XBOX_QUEUE_PRESENT_X_MAX_PLANES: u32 = 4;
+
+/// Initial call window for `NYXIA_TRACE_D3D12`-gated `PresentX` trace lines (`0..16`).
+const QUEUE_PRESENT_X_INITIAL_CAP: u64 = 16;
+
+/// Steady-state inclusive sampling windows for `PresentX` trace lines.
+const QUEUE_PRESENT_X_SAMPLE_WINDOWS: &[(u64, u64)] = &[(500, 504), (1000, 1004), (2000, 2004)];
+
+/// Separate cap for the first `PresentX` calls observed with `plane_count > 1`.
+const QUEUE_PRESENT_X_MULTIPLANE_CAP: u32 = 8;
+
+/// Presented frame index at which the one-shot trace-only offscreen RTV pixel probe runs.
+const DIAG_RTV_READBACK_FRAME: u64 = 500;
+
+/// Process-wide cap on `NYXIA_TRACE_D3D12`-gated `ExecuteCommandListsX` trace lines.
+const QUEUE_EXECUTE_COMMAND_LISTS_X_TRACE_CAP: u32 = 64;
+
+/// Process-wide cap on `NYXIA_TRACE_D3D12`-gated `SuspendX` trace lines.
+const QUEUE_SUSPEND_X_TRACE_CAP: u32 = 64;
+
+/// Process-wide cap on `NYXIA_TRACE_D3D12`-gated `ResumeX` trace lines.
+const QUEUE_RESUME_X_TRACE_CAP: u32 = 64;
+
+/// Synthetic GPU/CPU timestamp clock frequency in ticks per second (1 GHz virtual clock).
+pub const QUEUE_TIMESTAMP_FREQUENCY_HZ: u64 = 1_000_000_000;
+
+/// Maximum number of idle `CommandListKind::Copy` handles pooled per queue for fence
+/// `Signal` and `Wait` submissions.
+const MAX_POOLED_SYNC_CMDLISTS: usize = 4;
+
+/// Win64 ABI `D3D12XBOX_PRESENT_PLANE_PARAMETERS` (72 bytes, `0x48` stride, align 8).
+#[repr(C)]
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+    /// `+0x00`: `D3D12XBOX_FRAME_PIPELINE_TOKEN` for this plane.
+    pub token: u64,
+    /// `+0x08`: Number of resource pointers in `pp_resources`.
+    pub resource_count: u32,
+    /// `+0x0C`: Padding before `pp_resources`.
+    pub _pad0: u32,
+    /// `+0x10`: Pointer to an array of `resource_count` `ID3D12Resource*` pointers.
+    pub pp_resources: *const *mut c_void,
+    /// `+0x18`: Optional pointer to source rectangles.
+    pub p_source_rects: *const c_void,
+    /// `+0x20`: Optional pointer to destination rectangles.
+    pub p_destination_rects: *const c_void,
+    /// `+0x28`: Color space enum value.
+    pub color_space: u32,
+    /// `+0x2C`: Trailing optional color and HDR fields.
+    pub _reserved: [u32; 7],
+}
+
+impl Default for D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+    fn default() -> Self {
+        Self {
+            token: 0,
+            resource_count: 0,
+            _pad0: 0,
+            pp_resources: std::ptr::null(),
+            p_source_rects: std::ptr::null(),
+            p_destination_rects: std::ptr::null(),
+            color_space: 0,
+            _reserved: [0; 7],
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<D3D12XBOX_PRESENT_PLANE_PARAMETERS>() == 0x48);
+    assert!(align_of::<D3D12XBOX_PRESENT_PLANE_PARAMETERS>() == 8);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, token) == 0x00);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, resource_count) == 0x08);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, _pad0) == 0x0C);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, pp_resources) == 0x10);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, p_source_rects) == 0x18);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, p_destination_rects) == 0x20);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, color_space) == 0x28);
+    assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, _reserved) == 0x2C);
+    assert!(size_of::<QueueSlot16>() == 8);
+    assert!(align_of::<QueueSlot16>() == 8);
+    assert!(size_of::<QueueSlot17>() == 8);
+    assert!(align_of::<QueueSlot17>() == 8);
+    assert!(size_of::<QueueSlot18>() == 8);
+    assert!(align_of::<QueueSlot18>() == 8);
+    assert!(size_of::<XboxQueueDiscoverySlot>() == 8);
+    assert!(align_of::<XboxQueueDiscoverySlot>() == 8);
+    assert!(size_of::<ID3D12CommandQueueXboxDiscoveryVtbl>() == 256);
+    assert!(size_of::<ID3D12CommandQueueVtbl>() == 408);
+    assert!(align_of::<ID3D12CommandQueueVtbl>() == 8);
+    assert!(offset_of!(ID3D12CommandQueueVtbl, get_timestamp_frequency) == 0x80);
+    assert!(offset_of!(ID3D12CommandQueueVtbl, get_clock_calibration) == 0x88);
+    assert!(offset_of!(ID3D12CommandQueueVtbl, get_desc) == 0x90);
+    assert!(XBOX_QUEUE_SIGNAL_SLOT == 16);
+    assert!(XBOX_QUEUE_WAIT_SLOT == 17);
+    assert!(XBOX_QUEUE_GET_TIMESTAMP_FREQUENCY_SLOT == 18);
+    assert!(XBOX_QUEUE_GET_CLOCK_CALIBRATION_SLOT == 19);
+    assert!(XBOX_QUEUE_GET_CLOCK_CALIBRATION_DISCOVERY_INDEX == 0);
+    assert!(XBOX_QUEUE_GET_DESC_SLOT == 20);
+    assert!(XBOX_QUEUE_GET_DESC_DISCOVERY_INDEX == 1);
+    assert!(XBOX_QUEUE_SUSPEND_X_SLOT == 23);
+    assert!(XBOX_QUEUE_SUSPEND_X_DISCOVERY_INDEX == 4);
+    assert!(XBOX_QUEUE_RESUME_X_SLOT == 24);
+    assert!(XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX == 5);
+    assert!(XBOX_QUEUE_PRESENT_X_SLOT == 32);
+    assert!(XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX == 13);
+    assert!(XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_SLOT == 35);
+    assert!(XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX == 16);
+    assert!(
+        offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
+            + XBOX_QUEUE_GET_CLOCK_CALIBRATION_DISCOVERY_INDEX
+                * size_of::<XboxQueueDiscoverySlot>()
+            == 0x98
+    );
+    assert!(
+        offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
+            + XBOX_QUEUE_GET_DESC_DISCOVERY_INDEX * size_of::<XboxQueueDiscoverySlot>()
+            == 0xA0
+    );
+    assert!(
+        offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
+            + XBOX_QUEUE_SUSPEND_X_DISCOVERY_INDEX * size_of::<XboxQueueDiscoverySlot>()
+            == 0xB8
+    );
+    assert!(
+        offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
+            + XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX * size_of::<XboxQueueDiscoverySlot>()
+            == 0xC0
+    );
+    assert!(
+        offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
+            + XBOX_QUEUE_PRESENT_X_DISCOVERY_INDEX * size_of::<XboxQueueDiscoverySlot>()
+            == 0x100
+    );
+    assert!(
+        offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
+            + XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX
+                * size_of::<XboxQueueDiscoverySlot>()
+            == 0x118
+    );
+};
+
+/// Process-wide registry of live `ID3D12CommandQueue` COM object pointers.
+///
+/// Stores only integer addresses; pointers are never dereferenced while the lock is held.
+static ACTIVE_QUEUES: OnceLock<RwLock<HashSet<usize>>> = OnceLock::new();
+
+fn active_queues() -> &'static RwLock<HashSet<usize>> {
+    ACTIVE_QUEUES.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn register_queue(this: *mut c_void) {
+    let key = this as usize;
+    if key == 0 {
+        return;
+    }
+    active_queues()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key);
+}
+
+fn unregister_queue(this: *mut c_void) {
+    let key = this as usize;
+    if key == 0 {
+        return;
+    }
+    active_queues()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
+/// Return `true` if `this` currently refers to a live registered `ID3D12CommandQueue`.
+#[must_use]
+pub fn is_active_queue(this: *const c_void) -> bool {
+    let key = this as usize;
+    if key == 0 {
+        return false;
+    }
+    active_queues()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+}
+
+/// Inner state of `ID3D12CommandQueue`.
+pub struct CommandQueueState {
+    /// Host GPU handle.
+    pub host: Arc<dyn HostGpu>,
+    /// Upload tracker for flushing persistently-mapped buffers before submit.
+    pub upload_tracker: Arc<UploadTracker>,
+    /// Device descriptor registry (used on `DeviceOrigin::Xbox` to mirror raw-copied tokens
+    /// before `HostGpu::submit`).
+    pub descriptors: Arc<DescriptorRegistry>,
+    /// Queue description.
+    pub desc: D3D12_COMMAND_QUEUE_DESC,
+    /// Creation origin controlling which `ID3D12CommandQueue` vtable layout is bound.
+    pub device_origin: DeviceOrigin,
+    /// Optional per-queue frame sink overriding `D3D12RuntimeContext::current()`.
+    frame_sink: Mutex<Option<Arc<FrameSink>>>,
+    /// Lazily initialized synchronous texture readback context.
+    sync_readback: Mutex<Option<StagingReadback>>,
+    /// Lazily initialized async 2-slot readback ring shared weakly with the sink flusher.
+    ring_readback: Arc<Mutex<Option<AsyncReadbackRing>>>,
+    /// Strong handle keeping the active sink's weak readback flusher alive with this queue.
+    readback_flusher: Mutex<Option<(Weak<FrameSink>, Arc<dyn Fn() + Send + Sync>)>>,
+    /// Lock-free indicator that an `AsyncReadbackRing` is currently live on this queue.
+    has_async_readback: AtomicBool,
+    /// Count of validated direct-present calls (both published and headless).
+    presented_frames: AtomicU64,
+    /// Weak reference to the last drawn RTV0 resource (populated only when tracing is enabled).
+    last_drawn_rtv0: Mutex<Option<Weak<crate::resource::ResourceInner>>>,
+    /// Creation timestamp used for `PresentedFrame::elapsed_ms`.
+    created_at: Instant,
+    /// Bounded pool of idle `CommandListKind::Copy` handles reused across `Signal`/`Wait`.
+    sync_cmd_pool: Mutex<Vec<CommandListId>>,
+    /// Lazily initialized shared timeline fence, scratch-buffer reaper, and optional FIFO
+    /// completion worker thread (the thread is spawned only when bottom-of-pipe guest-memory
+    /// writes are submitted).
+    timeline: Mutex<Option<QueueTimeline>>,
+    /// Lock-free indicator that `timeline` has been initialized.
+    has_timeline: AtomicBool,
+    /// Registered COM object pointer cleared from `ACTIVE_QUEUES` on drop.
+    com_this: AtomicUsize,
+}
+
+impl Drop for CommandQueueState {
+    fn drop(&mut self) {
+        self.clear_readback_flusher();
+        if self.has_async_readback.load(Ordering::Acquire) {
+            let sink = self.resolve_frame_sink();
+            let ring = {
+                let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
+                self.has_async_readback.store(false, Ordering::Release);
+                guard.take()
+            };
+            if let Some(mut r) = ring {
+                if let Some(sink) = sink
+                    && !sink.is_stop_requested()
+                    && let Ok(frames) = r.drain()
+                {
+                    for h in frames.into_iter().flatten() {
+                        sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+                    }
+                } else {
+                    drop(r);
+                }
+            }
+        }
+        let timeline = self
+            .timeline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(mut tl) = timeline {
+            if let Some(mut worker) = tl.worker.take() {
+                worker.shutdown_and_join();
+            }
+            let last_ticket = tl.reaper.last_submitted_ticket();
+            if !tl.reaper.is_failed()
+                && last_ticket > tl.last_worker_ticket
+                && !tl
+                    .reaper
+                    .wait_for_shutdown(last_ticket, COMPLETION_DROP_TIMEOUT)
+            {
+                tl.reaper.mark_failed();
+            }
+            if tl.reaper.is_failed() {
+                // Skip destroying the shared fence and any pending scratch buffers if completion
+                // could not be confirmed (e.g. device loss or stuck fence on shutdown).
+                crate::cmdlist::drop_b4g4r4a4_readbacks_for_fence(&self.host, tl.reaper.fence());
+            } else {
+                tl.reaper.drain_clean_and_destroy_fence(last_ticket);
+            }
+        }
+        let this = self.com_this.load(Ordering::Acquire);
+        if this != 0 {
+            unregister_queue(this as *mut c_void);
+        }
+        let pooled: Vec<CommandListId> = self
+            .sync_cmd_pool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+            .collect();
+        for cmd in pooled {
+            self.host.destroy_command_list(cmd);
+        }
+    }
+}
+
+impl CommandQueueState {
+    fn maybe_reap_scratch(&self) {
+        if !self.has_timeline.load(Ordering::Acquire) {
+            return;
+        }
+        let reaper = {
+            let guard = self.timeline.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .filter(|tl| tl.reaper.has_pending())
+                .map(|tl| Arc::clone(&tl.reaper))
+        };
+        if let Some(reaper) = reaper {
+            reaper.reap_completed();
+        }
+    }
+
+    fn acquire_sync_cmdlist(&self) -> gantry_host_api::GpuResult<CommandListId> {
+        let cached = self
+            .sync_cmd_pool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop();
+        if let Some(cmd) = cached {
+            return Ok(cmd);
+        }
+        self.host
+            .create_command_list(gantry_host_api::command::CommandListKind::Copy)
+    }
+
+    fn release_sync_cmdlist(&self, cmd: CommandListId, reusable: bool) {
+        if reusable {
+            let mut pool = self.sync_cmd_pool.lock().unwrap_or_else(|p| p.into_inner());
+            if pool.len() < MAX_POOLED_SYNC_CMDLISTS {
+                pool.push(cmd);
+                return;
+            }
+        }
+        self.host.destroy_command_list(cmd);
+    }
+
+    fn ensure_readback_flusher(&self, sink: &Arc<FrameSink>) {
+        let sink_weak = Arc::downgrade(sink);
+        let flusher = {
+            let mut guard = self
+                .readback_flusher
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some((registered_sink, _)) = guard.as_ref()
+                && registered_sink.ptr_eq(&sink_weak)
+            {
+                return;
+            }
+            let flusher = make_ring_flusher(&self.ring_readback, sink);
+            *guard = Some((sink_weak, Arc::clone(&flusher)));
+            flusher
+        };
+        sink.register_readback_flusher(Arc::downgrade(&flusher));
+    }
+
+    fn clear_readback_flusher(&self) {
+        *self
+            .readback_flusher
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Attach or clear a per-queue [`FrameSink`].
+    ///
+    /// When `None`, direct presentation falls back to `D3D12RuntimeContext::current()`.
+    /// Drains any pending async ring-buffered readbacks into the previous sink before switching.
+    pub fn set_frame_sink(&self, sink: Option<Arc<FrameSink>>) {
+        if self.has_async_readback.load(Ordering::Acquire) {
+            let _ = self.flush_readback();
+        }
+        self.clear_readback_flusher();
+        *self.frame_sink.lock().unwrap_or_else(|p| p.into_inner()) = sink;
+    }
+
+    /// Wait for and publish any in-flight async ring-buffered readback frames in FIFO order.
+    pub fn flush_readback(&self) -> gantry_host_api::GpuResult<()> {
+        if !self.has_async_readback.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let sink = self.resolve_frame_sink();
+        let res = {
+            let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(ring) = guard.as_mut() else {
+                self.has_async_readback.store(false, Ordering::Release);
+                drop(guard);
+                self.clear_readback_flusher();
+                return Ok(());
+            };
+            ring.drain()
+        };
+        match res {
+            Ok(frames) => {
+                if let Some(sink) = sink {
+                    for h in frames.into_iter().flatten() {
+                        sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = guard.take();
+                self.has_async_readback.store(false, Ordering::Release);
+                drop(guard);
+                self.clear_readback_flusher();
+                Err(err)
+            }
+        }
+    }
+
+    /// Return the currently attached per-queue [`FrameSink`], if any.
+    #[must_use]
+    pub fn frame_sink(&self) -> Option<Arc<FrameSink>> {
+        self.frame_sink
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Total number of direct-resource presentations that passed validation
+    /// (headless or published).
+    #[must_use]
+    pub fn presented_frame_count(&self) -> u64 {
+        self.presented_frames.load(Ordering::Acquire)
+    }
+
+    fn resolve_frame_sink(&self) -> Option<Arc<FrameSink>> {
+        let per_queue = self
+            .frame_sink
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if per_queue.is_some() {
+            return per_queue;
+        }
+        D3D12RuntimeContext::current().map(|ctx| Arc::clone(&ctx.frame_sink))
+    }
+
+    /// Validate and present a live [`ID3D12Resource`] directly to the effective [`FrameSink`].
+    ///
+    /// Presentable textures are transitioned from their tracked subresource-0 layout to
+    /// `CopySource` and back (omitting redundant barriers when already `CopySource`, and
+    /// promoting `Undefined` to `Common` after copy) and must be created with
+    /// `TextureUsage::copy_source = true` on backends that enforce usage flags.
+    pub fn present_resource(&self, resource: &ID3D12Resource) -> HRESULT {
+        let (tex_id, width, height, format) =
+            match validate_presentable_resource(&self.host, resource) {
+                Ok(info) => info,
+                Err(hr) => return hr,
+            };
+        let tex_state = resource.state.inner.current_texture_state();
+
+        let Some(sink) = self.resolve_frame_sink() else {
+            let frame_index = self.presented_frames.fetch_add(1, Ordering::AcqRel);
+            crate::trace::record_presented_frame();
+            self.maybe_probe_offscreen_rtv(frame_index, tex_id);
+            crate::renderdoc::notify_frame_presented(self.host.as_ref(), frame_index, None);
+            return S_OK;
+        };
+
+        if sink.is_stop_requested() {
+            return DXGI_ERROR_DEVICE_REMOVED;
+        }
+
+        // Present directly to the GPU-resident Vulkan swapchain FIRST when attached.
+        let mut tex_state = tex_state;
+        if let Some(presenter) = sink.native_presenter() {
+            match presenter
+                .present_texture_with_barrier_flag(tex_id, width, height, format, tex_state)
+            {
+                Ok((_, transitioned)) => {
+                    if transitioned
+                        && tex_state == gantry_host_api::resource::ResourceState::Undefined
+                    {
+                        resource.state.inner.set_tracked_texture_state(
+                            gantry_host_api::resource::ResourceState::Common,
+                        );
+                        tex_state = gantry_host_api::resource::ResourceState::Common;
+                    }
+                }
+                Err(GpuError::DeviceLost) => return DXGI_ERROR_DEVICE_REMOVED,
+                Err(_) => return E_FAIL,
+            }
+        }
+
+        // Zero-readback fast path: completely bypass StagingReadback, copy cmdlist, submit,
+        // wait_fence, and CPU Vec alloc/unpack when no readback consumer is active.
+        if !sink.needs_readback() {
+            if self.has_async_readback.load(Ordering::Acquire) {
+                self.clear_readback_flusher();
+                let drained = {
+                    let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
+                    self.has_async_readback.store(false, Ordering::Release);
+                    guard.take().and_then(|mut r| r.drain().ok())
+                };
+                if let Some(frames) = drained {
+                    for h in frames.into_iter().flatten() {
+                        sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+                    }
+                }
+            }
+            let frame_index = self.presented_frames.fetch_add(1, Ordering::AcqRel);
+            crate::trace::record_presented_frame();
+            self.maybe_probe_offscreen_rtv(frame_index, tex_id);
+            sink.advance_without_readback();
+            crate::renderdoc::notify_frame_presented(self.host.as_ref(), frame_index, Some(&sink));
+            return S_OK;
+        }
+
+        // One-shot synchronous path for FIRST_FRAME exact frame-0 capture.
+        if sink.needs_sync_readback() {
+            let drained = if self.has_async_readback.load(Ordering::Acquire) {
+                self.clear_readback_flusher();
+                let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
+                self.has_async_readback.store(false, Ordering::Release);
+                guard.take().and_then(|mut r| r.drain().ok())
+            } else {
+                None
+            };
+            if let Some(frames) = drained {
+                for h in frames.into_iter().flatten() {
+                    sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+                }
+            }
+
+            let rgba8 = {
+                let mut guard = self.sync_readback.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.is_none() {
+                    let readback = match StagingReadback::new(Arc::clone(&self.host)) {
+                        Ok(rb) => rb,
+                        Err(_) => return E_FAIL,
+                    };
+                    *guard = Some(readback);
+                }
+                let Some(readback) = guard.as_mut() else {
+                    return E_FAIL;
+                };
+                match readback.readback_texture_rgba8(tex_id, width, height, format, tex_state) {
+                    Ok(pixels) => pixels,
+                    Err(_) => {
+                        // `wait_fence` uses an infinite timeout, so an error indicates device loss
+                        // or an invalid handle (or submit never succeeded). Drop the context so no
+                        // stale/poisoned command list is reused and all host handles clean up once.
+                        let _ = guard.take();
+                        return E_FAIL;
+                    }
+                }
+            };
+            if tex_state == gantry_host_api::resource::ResourceState::Undefined {
+                resource
+                    .state
+                    .inner
+                    .set_tracked_texture_state(gantry_host_api::resource::ResourceState::Common);
+            }
+
+            let frame_index = self.presented_frames.fetch_add(1, Ordering::AcqRel);
+            crate::trace::record_presented_frame();
+            self.maybe_probe_offscreen_rtv(frame_index, tex_id);
+            let elapsed_ms = self.created_at.elapsed().as_secs_f64() * 1000.0;
+            sink.publish_with_meta(
+                PresentedFrame {
+                    width,
+                    height,
+                    rgba8,
+                    frame_index,
+                    elapsed_ms,
+                },
+                Some(tex_id),
+                Some(tex_state),
+            );
+            crate::renderdoc::notify_frame_presented(self.host.as_ref(), frame_index, Some(&sink));
+            return S_OK;
+        }
+
+        // Async mode (FIRST_NONBLACK / continuous): non-blocking 2-slot ring-buffered readback.
+        // Ensure the ring and its non-owning sink flusher are registered before submitting work so
+        // `FrameSink::flush_pending_readbacks` can never miss even the very first async frame.
+        {
+            let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_none() {
+                let ring = match AsyncReadbackRing::new(Arc::clone(&self.host)) {
+                    Ok(r) => r,
+                    Err(_) => return E_FAIL,
+                };
+                *guard = Some(ring);
+                self.has_async_readback.store(true, Ordering::Release);
+            }
+        }
+        self.ensure_readback_flusher(&sink);
+
+        let frame_index = self.presented_frames.load(Ordering::Acquire);
+        let elapsed_ms = self.created_at.elapsed().as_secs_f64() * 1000.0;
+        let harvested = {
+            let mut guard = self.ring_readback.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_none() {
+                let ring = match AsyncReadbackRing::new(Arc::clone(&self.host)) {
+                    Ok(r) => r,
+                    Err(_) => return E_FAIL,
+                };
+                *guard = Some(ring);
+                self.has_async_readback.store(true, Ordering::Release);
+            }
+            let Some(ring) = guard.as_mut() else {
+                return E_FAIL;
+            };
+            match ring.submit_and_harvest(
+                tex_id,
+                width,
+                height,
+                format,
+                tex_state,
+                frame_index,
+                elapsed_ms,
+            ) {
+                Ok(frames) => frames,
+                Err(_) => {
+                    let _ = guard.take();
+                    self.has_async_readback.store(false, Ordering::Release);
+                    drop(guard);
+                    self.clear_readback_flusher();
+                    return E_FAIL;
+                }
+            }
+        };
+        if tex_state == gantry_host_api::resource::ResourceState::Undefined {
+            resource
+                .state
+                .inner
+                .set_tracked_texture_state(gantry_host_api::resource::ResourceState::Common);
+        }
+
+        let submitted_frame = self.presented_frames.fetch_add(1, Ordering::AcqRel);
+        crate::trace::record_presented_frame();
+        self.maybe_probe_offscreen_rtv(submitted_frame, tex_id);
+        for h in harvested.into_iter().flatten() {
+            sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
+        }
+        crate::renderdoc::notify_frame_presented(self.host.as_ref(), submitted_frame, Some(&sink));
+        S_OK
+    }
+
+    /// Run the one-shot `NYXIA_TRACE_D3D12`-only offscreen RTV pixel probe at frame 500.
+    fn maybe_probe_offscreen_rtv(&self, frame_index: u64, presented_tex: TextureId) {
+        if !crate::trace::d3d12_trace_enabled() || frame_index != DIAG_RTV_READBACK_FRAME {
+            return;
+        }
+        static FIRED: AtomicBool = AtomicBool::new(false);
+        self.maybe_probe_offscreen_rtv_with(&FIRED, frame_index, presented_tex, |l| {
+            emit_queue_diag_line(&l)
+        });
+    }
+
+    fn maybe_probe_offscreen_rtv_with(
+        &self,
+        fired: &AtomicBool,
+        frame_index: u64,
+        presented_tex: TextureId,
+        emit: impl FnOnce(String),
+    ) {
+        if frame_index != DIAG_RTV_READBACK_FRAME || fired.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = self
+            .last_drawn_rtv0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(weak) = weak else {
+            return;
+        };
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        if !Arc::ptr_eq(&inner.host, &self.host) {
+            return;
+        }
+        let ResourceHandle::Texture {
+            id: diag_tex,
+            format,
+        } = inner.handle
+        else {
+            return;
+        };
+        if diag_tex == presented_tex {
+            return;
+        }
+        let desc = inner.desc;
+        if desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.width == 0
+            || desc.height == 0
+            || desc.width > u64::from(u32::MAX)
+            || desc.sample_desc.count > 1
+            || desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != 0
+            || !is_direct_present_format_supported(format)
+        {
+            return;
+        }
+        let width = desc.width as u32;
+        let height = desc.height;
+        if compute_readback_layout(width, height, 4).is_err() {
+            return;
+        }
+        let tex_state = inner.current_texture_state();
+        let mut rb = match StagingReadback::new(Arc::clone(&self.host)) {
+            Ok(rb) => rb,
+            Err(_) => return,
+        };
+        let rgba8_res = rb.readback_texture_rgba8(diag_tex, width, height, format, tex_state);
+        drop(rb);
+        let Ok(rgba8) = rgba8_res else {
+            return;
+        };
+        if tex_state == gantry_host_api::resource::ResourceState::Undefined {
+            inner.set_tracked_texture_state(gantry_host_api::resource::ResourceState::Common);
+        }
+        let (max_rgb, max_alpha, nonzero_px) = compute_rgba8_pixel_stats(&rgba8);
+        emit(crate::trace::format_diag_rtv_readback_trace(
+            frame_index,
+            diag_tex,
+            width,
+            height,
+            format,
+            tex_state,
+            max_rgb,
+            max_alpha,
+            nonzero_px,
+        ));
+    }
+
+    /// Raw-pointer wrapper around [`Self::present_resource`].
+    ///
+    /// Rejects null or misaligned pointers with `E_INVALIDARG`.
+    ///
+    /// # Safety
+    /// Any non-null, properly aligned `resource` pointer must refer to a live
+    /// `ID3D12Resource` COM object for the duration of this call.
+    pub unsafe fn present_resource_ptr(&self, resource: *mut c_void) -> HRESULT {
+        if resource.is_null() || (resource as usize) % align_of::<ID3D12Resource>() != 0 {
+            return E_INVALIDARG;
+        }
+        // SAFETY: Caller guarantees any non-null, properly aligned pointer refers to a live
+        // `ID3D12Resource` COM object for the duration of this call.
+        let Some(res) = (unsafe { ID3D12Resource::from_raw(resource) }) else {
+            return E_INVALIDARG;
+        };
+        self.present_resource(res)
+    }
+}
+
+/// Returns `true` if `format` is supported by direct queue presentation.
+pub(crate) const fn is_direct_present_format_supported(format: Format) -> bool {
+    matches!(
+        format,
+        Format::R8G8B8A8Unorm
+            | Format::R8G8B8A8UnormSrgb
+            | Format::B8G8R8A8Unorm
+            | Format::B8G8R8A8UnormSrgb
+            | Format::R10G10B10A2Unorm
+    )
+}
+
+fn validate_presentable_resource(
+    expected_host: &Arc<dyn HostGpu>,
+    resource: &ID3D12Resource,
+) -> Result<(TextureId, u32, u32, Format), HRESULT> {
+    if !Arc::ptr_eq(&resource.state.inner.host, expected_host) {
+        return Err(E_INVALIDARG);
+    }
+    let desc = resource.state.inner.desc;
+    if desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return Err(E_INVALIDARG);
+    }
+    let ResourceHandle::Texture { id, format } = resource.state.inner.handle else {
+        return Err(E_INVALIDARG);
+    };
+    if desc.width == 0 || desc.height == 0 || desc.width > u64::from(u32::MAX) {
+        return Err(E_INVALIDARG);
+    }
+    if desc.sample_desc.count > 1 {
+        return Err(E_INVALIDARG);
+    }
+    if desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != 0 {
+        return Err(E_INVALIDARG);
+    }
+    if !is_direct_present_format_supported(format) {
+        return Err(E_INVALIDARG);
+    }
+    let width = desc.width as u32;
+    let height = desc.height;
+    if compute_readback_layout(width, height, 4).is_err() {
+        return Err(E_INVALIDARG);
+    }
+    Ok((id, width, height, format))
+}
+
+impl ComImpl for CommandQueueState {
+    const IIDS: &'static [GUID] = &[
+        IID_ID3D12OBJECT,
+        IID_ID3D12DEVICE_CHILD,
+        IID_ID3D12PAGEABLE,
+        IID_ID3D12COMMAND_QUEUE,
+    ];
+}
+
+/// `ID3D12CommandQueue` COM object type.
+pub type ID3D12CommandQueue = ComObject<ID3D12CommandQueueVtbl, CommandQueueState>;
+
+impl ID3D12CommandQueue {
+    /// Delegate to [`CommandQueueState::set_frame_sink`].
+    pub fn set_frame_sink(&self, sink: Option<Arc<FrameSink>>) {
+        self.state.set_frame_sink(sink);
+    }
+
+    /// Delegate to [`CommandQueueState::presented_frame_count`].
+    #[must_use]
+    pub fn presented_frame_count(&self) -> u64 {
+        self.state.presented_frame_count()
+    }
+
+    /// Delegate to [`CommandQueueState::flush_readback`].
+    pub fn flush_readback(&self) -> gantry_host_api::GpuResult<()> {
+        self.state.flush_readback()
+    }
+
+    /// Delegate to [`CommandQueueState::present_resource`].
+    pub fn present_resource(&self, resource: &ID3D12Resource) -> HRESULT {
+        self.state.present_resource(resource)
+    }
+
+    /// Delegate to [`CommandQueueState::present_resource_ptr`].
+    ///
+    /// # Safety
+    /// Same safety contract as [`CommandQueueState::present_resource_ptr`].
+    pub unsafe fn present_resource_ptr(&self, resource: *mut c_void) -> HRESULT {
+        // SAFETY: Caller upholds the `CommandQueueState::present_resource_ptr` contract.
+        unsafe { self.state.present_resource_ptr(resource) }
+    }
+}
+
+/// Create a new `ID3D12CommandQueue` COM object with the vtable layout for `origin` and a
+/// shared device [`DescriptorRegistry`].
+pub fn new_command_queue_for_origin_with_descriptors(
+    host: Arc<dyn HostGpu>,
+    upload_tracker: Arc<UploadTracker>,
+    descriptors: Arc<DescriptorRegistry>,
+    desc: D3D12_COMMAND_QUEUE_DESC,
+    origin: DeviceOrigin,
+) -> ComPtr<ID3D12CommandQueue> {
+    let vtbl = match origin {
+        DeviceOrigin::Windows => &QUEUE_VTBL,
+        DeviceOrigin::Xbox => &QUEUE_VTBL_XBOX,
+    };
+    let ptr = ComObject::new(
+        vtbl,
+        CommandQueueState {
+            host,
+            upload_tracker,
+            descriptors,
+            desc,
+            device_origin: origin,
+            frame_sink: Mutex::new(None),
+            sync_readback: Mutex::new(None),
+            ring_readback: Arc::new(Mutex::new(None)),
+            readback_flusher: Mutex::new(None),
+            has_async_readback: AtomicBool::new(false),
+            presented_frames: AtomicU64::new(0),
+            last_drawn_rtv0: Mutex::new(None),
+            created_at: Instant::now(),
+            sync_cmd_pool: Mutex::new(Vec::new()),
+            timeline: Mutex::new(None),
+            has_timeline: AtomicBool::new(false),
+            com_this: AtomicUsize::new(0),
+        },
+    );
+    let this = ptr.as_void_ptr();
+    ptr.state.com_this.store(this as usize, Ordering::Release);
+    register_queue(this);
+    ptr
+}
+
+/// Create a new `ID3D12CommandQueue` COM object with the vtable layout for `origin`.
+pub fn new_command_queue_for_origin(
+    host: Arc<dyn HostGpu>,
+    upload_tracker: Arc<UploadTracker>,
+    desc: D3D12_COMMAND_QUEUE_DESC,
+    origin: DeviceOrigin,
+) -> ComPtr<ID3D12CommandQueue> {
+    new_command_queue_for_origin_with_descriptors(
+        host,
+        upload_tracker,
+        Arc::new(DescriptorRegistry::new()),
+        desc,
+        origin,
+    )
+}
+
+/// Create a new Windows-origin `ID3D12CommandQueue` COM object.
+pub fn new_command_queue(
+    host: Arc<dyn HostGpu>,
+    upload_tracker: Arc<UploadTracker>,
+    desc: D3D12_COMMAND_QUEUE_DESC,
+) -> ComPtr<ID3D12CommandQueue> {
+    new_command_queue_for_origin(host, upload_tracker, desc, DeviceOrigin::Windows)
+}

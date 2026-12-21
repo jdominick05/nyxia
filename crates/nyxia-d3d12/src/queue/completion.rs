@@ -1,0 +1,472 @@
+//! Per-queue timeline fence reaper and bottom-of-pipe completion worker.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use gantry_host_api::{BufferId, FenceId, GpuError, GpuResult, HostGpu};
+
+use crate::cmdlist::PendingBottomOfPipeWrite;
+use crate::exports::GuestMemoryPinner;
+
+/// Bounded poll interval for `wait_fence` on the completion worker and queue drop so shutdown
+/// retries transient slowness without hanging indefinitely on a stuck fence.
+const COMPLETION_WAIT_POLL_NS: u64 = 50_000_000;
+
+/// Overall deadline during `CommandQueueState::drop` when waiting for an unconfirmed timeline
+/// ticket before treating the fence as stuck and failing closed. Keeps slow frames (e.g.
+/// llvmpipe or low-end GPUs exceeding a single 50 ms poll) from poisoning the reaper, leaking
+/// pending scratch buffers, or discarding queued `B4G4R4A4` readbacks.
+pub(super) const COMPLETION_DROP_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) struct QueuedBopWrite {
+    pub(super) write: PendingBottomOfPipeWrite,
+    pub(super) pinner: Option<Arc<dyn GuestMemoryPinner>>,
+}
+
+pub(super) struct CompletionWorkItem {
+    pub(super) fence_value: u64,
+    pub(super) bop_writes: Vec<QueuedBopWrite>,
+    pub(super) has_shared_readbacks: bool,
+}
+
+struct QueueCompletionInner {
+    queue: VecDeque<CompletionWorkItem>,
+    shutdown: bool,
+}
+
+/// Non-blocking, per-queue timeline-fence reaper for retired command-list scratch buffers.
+///
+/// `VkHost::destroy_buffer` frees immediately without timeline deferral, so scratch buffers
+/// referenced by queue-submitted recordings are held here until the queue's shared monotonic
+/// timeline fence confirms completion at or past the recording's latest submission ticket.
+pub(crate) struct ScratchBufferReaper {
+    host: Arc<dyn HostGpu>,
+    fence: FenceId,
+    /// Retired `(submission_ticket, scratch_buffers)` awaiting completion (arbitrary reset order).
+    pending: Mutex<Vec<(u64, Vec<BufferId>)>>,
+    /// Lock-free count mirroring `pending.len()` so submits skip polling when nothing is queued.
+    pending_count: AtomicUsize,
+    /// Highest ticket confirmed accepted by `HostGpu::submit` on `fence`.
+    last_submitted_ticket: AtomicU64,
+    /// Set once a `wait_fence` / `fence_value` failure or shutdown abort prevents confirming
+    /// completion; blocks destroying `fence` and any potentially in-flight buffers.
+    failed: AtomicBool,
+    /// Guards `fence` against destruction in `CommandQueueState::drop` while a `CommandListState`
+    /// still holding `Arc<ScratchBufferReaper>` polls or waits on it. `true` means `fence` was
+    /// confirmed complete up to `last_submitted_ticket` and destroyed.
+    drained_clean: RwLock<bool>,
+}
+
+impl ScratchBufferReaper {
+    pub(super) fn new(host: Arc<dyn HostGpu>, fence: FenceId) -> Self {
+        Self {
+            host,
+            fence,
+            pending: Mutex::new(Vec::new()),
+            pending_count: AtomicUsize::new(0),
+            last_submitted_ticket: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+            drained_clean: RwLock::new(false),
+        }
+    }
+
+    pub(super) fn fence(&self) -> FenceId {
+        self.fence
+    }
+
+    pub(super) fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
+    pub(super) fn record_submitted(&self, ticket: u64) {
+        self.last_submitted_ticket
+            .fetch_max(ticket, Ordering::AcqRel);
+    }
+
+    pub(super) fn last_submitted_ticket(&self) -> u64 {
+        self.last_submitted_ticket.load(Ordering::Acquire)
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.pending_count.load(Ordering::Acquire) != 0
+            || crate::cmdlist::has_pending_b4g4r4a4_readbacks()
+    }
+
+    fn reap_up_to_locked(&self, completed: u64) {
+        if self.is_failed() {
+            return;
+        }
+        let ready: Vec<BufferId> = {
+            let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let mut i = 0;
+            let mut out = Vec::new();
+            while i < guard.len() {
+                if guard[i].0 <= completed {
+                    let (_, bufs) = guard.swap_remove(i);
+                    out.extend(bufs);
+                } else {
+                    i += 1;
+                }
+            }
+            self.pending_count.store(guard.len(), Ordering::Release);
+            out
+        };
+        if ready.is_empty() {
+            crate::cmdlist::flush_b4g4r4a4_readbacks_for_fence(&self.host, self.fence, completed);
+        } else {
+            crate::cmdlist::destroy_retired_buffers_after_b4g4r4a4(
+                &self.host, self.fence, completed, &ready,
+            );
+        }
+    }
+
+    fn reap_up_to(&self, completed: u64) {
+        if self.is_failed() {
+            return;
+        }
+        let drained_clean = self.drained_clean.read().unwrap_or_else(|p| p.into_inner());
+        if *drained_clean || self.is_failed() {
+            return;
+        }
+        self.reap_up_to_locked(completed);
+    }
+
+    /// Non-blockingly poll the shared timeline fence and destroy all retired scratch buffers (and
+    /// repack any ready `B4G4R4A4` readbacks) whose ticket has completed.
+    pub(crate) fn reap_completed(&self) {
+        if self.is_failed() || !self.has_pending() {
+            return;
+        }
+        let drained_clean = self.drained_clean.read().unwrap_or_else(|p| p.into_inner());
+        if *drained_clean || self.is_failed() {
+            return;
+        }
+        match self.host.fence_value(self.fence) {
+            Ok(completed) => self.reap_up_to_locked(completed),
+            Err(_) => self.mark_failed(),
+        }
+    }
+
+    /// Retire `buffers` gated on `ticket` without calling `wait_idle()`.
+    ///
+    /// Destroys immediately if `ticket` has already completed (or if the owning queue already
+    /// drained cleanly), queues for non-blocking reap if still in flight, and leaves handles
+    /// undestroyed if fence completion cannot be confirmed.
+    pub(crate) fn retire(&self, ticket: u64, buffers: Vec<BufferId>) {
+        if buffers.is_empty() || self.is_failed() {
+            return;
+        }
+        let drained_clean = self.drained_clean.read().unwrap_or_else(|p| p.into_inner());
+        if self.is_failed() {
+            return;
+        }
+        if *drained_clean {
+            drop(drained_clean);
+            for buf_id in buffers {
+                self.host.destroy_buffer(buf_id);
+            }
+            return;
+        }
+        match self.host.fence_value(self.fence) {
+            Ok(completed) if completed >= ticket => {
+                crate::cmdlist::destroy_retired_buffers_after_b4g4r4a4(
+                    &self.host, self.fence, completed, &buffers,
+                );
+                self.reap_up_to_locked(completed);
+            }
+            Ok(completed) => {
+                {
+                    let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.push((ticket, buffers));
+                    self.pending_count.store(guard.len(), Ordering::Release);
+                }
+                self.reap_up_to_locked(completed);
+            }
+            Err(_) => self.mark_failed(),
+        }
+    }
+
+    /// Block until `ticket` completes on this queue's timeline fence and reap completed work.
+    ///
+    /// Used only when a closed command list with scratch buffers was submitted to multiple
+    /// distinct queues before `Reset`/`Drop`.
+    pub(crate) fn wait_and_reap_ticket(&self, ticket: u64) -> GpuResult<()> {
+        if self.is_failed() {
+            return Err(GpuError::DeviceLost);
+        }
+        let drained_clean = self.drained_clean.read().unwrap_or_else(|p| p.into_inner());
+        if self.is_failed() {
+            return Err(GpuError::DeviceLost);
+        }
+        if *drained_clean {
+            return Ok(());
+        }
+        match self.host.wait_fence(self.fence, ticket, None) {
+            Ok(()) => {
+                self.reap_up_to_locked(ticket);
+                Ok(())
+            }
+            Err(e) => {
+                self.mark_failed();
+                Err(e)
+            }
+        }
+    }
+
+    /// Poll `self.fence` up to `target` in [`COMPLETION_WAIT_POLL_NS`] slices until success, a
+    /// non-`Timeout` error, or `total_timeout` elapses.
+    pub(super) fn wait_for_shutdown(&self, target: u64, total_timeout: Duration) -> bool {
+        let deadline = Instant::now() + total_timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let slice_ns = remaining
+                .as_nanos()
+                .min(u128::from(COMPLETION_WAIT_POLL_NS)) as u64;
+            let poll_start = Instant::now();
+            match self.host.wait_fence(self.fence, target, Some(slice_ns)) {
+                Ok(()) => return true,
+                Err(GpuError::Timeout) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    // Avoid busy-spinning if a host returns `Timeout` earlier than `slice_ns`.
+                    if now.saturating_duration_since(poll_start) < Duration::from_millis(1) {
+                        std::thread::sleep(
+                            deadline
+                                .saturating_duration_since(now)
+                                .min(Duration::from_millis(5)),
+                        );
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// Called by `CommandQueueState::drop` only after completion up to `confirmed_ticket` has
+    /// been confirmed. Flushes pending `B4G4R4A4` readbacks, destroys all remaining retired
+    /// scratch buffers, marks the reaper `DrainedClean`, and destroys `self.fence`.
+    pub(super) fn drain_clean_and_destroy_fence(&self, confirmed_ticket: u64) {
+        if self.is_failed() {
+            return;
+        }
+        let mut drained_clean = self
+            .drained_clean
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if *drained_clean || self.is_failed() {
+            return;
+        }
+        *drained_clean = true;
+        let pending: Vec<BufferId> = {
+            let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let mut out = Vec::new();
+            for (_, bufs) in guard.drain(..) {
+                out.extend(bufs);
+            }
+            self.pending_count.store(0, Ordering::Release);
+            out
+        };
+        if pending.is_empty() {
+            crate::cmdlist::flush_b4g4r4a4_readbacks_for_fence(
+                &self.host,
+                self.fence,
+                confirmed_ticket,
+            );
+        } else {
+            crate::cmdlist::destroy_retired_buffers_after_b4g4r4a4(
+                &self.host,
+                self.fence,
+                confirmed_ticket,
+                &pending,
+            );
+        }
+        self.host.destroy_fence(self.fence);
+    }
+}
+
+pub(super) struct QueueCompletionWorker {
+    shared: Arc<(Mutex<QueueCompletionInner>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+pub(super) struct QueueTimeline {
+    pub(super) reaper: Arc<ScratchBufferReaper>,
+    pub(super) next_ticket: u64,
+    pub(super) last_worker_ticket: u64,
+    pub(super) worker: Option<QueueCompletionWorker>,
+}
+
+pub(super) fn execute_bop_writes(writes: &[QueuedBopWrite]) {
+    for item in writes {
+        let Some(pinner) = item.pinner.as_ref() else {
+            if crate::trace::d3d12_trace_enabled() {
+                eprintln!("[nyxia-d3d12] Bottom-of-pipe write skipped (reason=no_memory_pinner)");
+            }
+            continue;
+        };
+        match item.write {
+            PendingBottomOfPipeWrite::U32 { address, value } => {
+                let Ok(addr_usize) = usize::try_from(address) else {
+                    continue;
+                };
+                if addr_usize == 0 || !addr_usize.is_multiple_of(4) {
+                    continue;
+                }
+                let Some(_pin) = pinner.pin_writable(addr_usize, 4) else {
+                    if crate::trace::d3d12_trace_enabled() {
+                        eprintln!(
+                            "[nyxia-d3d12] Bottom-of-pipe u32 write skipped (reason=not_pinned_writable)"
+                        );
+                    }
+                    continue;
+                };
+                // SAFETY: `addr_usize` is non-null, 4-byte aligned, and held under a live
+                // writable `_pin` acquired from `GuestMemoryPinner::pin_writable` that prevents
+                // decommit, release, or writability revocation until after this store completes.
+                unsafe {
+                    let atom = AtomicU32::from_ptr(addr_usize as *mut u32);
+                    atom.store(value, Ordering::Release);
+                }
+            }
+            PendingBottomOfPipeWrite::U64 { address, value } => {
+                let Ok(addr_usize) = usize::try_from(address) else {
+                    continue;
+                };
+                if addr_usize == 0 || !addr_usize.is_multiple_of(8) {
+                    continue;
+                }
+                let Some(_pin) = pinner.pin_writable(addr_usize, 8) else {
+                    if crate::trace::d3d12_trace_enabled() {
+                        eprintln!(
+                            "[nyxia-d3d12] Bottom-of-pipe u64 write skipped (reason=not_pinned_writable)"
+                        );
+                    }
+                    continue;
+                };
+                // SAFETY: `addr_usize` is non-null, 8-byte aligned, and held under a live
+                // writable `_pin` acquired from `GuestMemoryPinner::pin_writable` that prevents
+                // decommit, release, or writability revocation until after this store completes.
+                unsafe {
+                    let atom = AtomicU64::from_ptr(addr_usize as *mut u64);
+                    atom.store(value, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
+impl QueueCompletionWorker {
+    pub(super) fn new(reaper: &Arc<ScratchBufferReaper>) -> Result<Self, GpuError> {
+        let host = Arc::clone(&reaper.host);
+        let fence = reaper.fence();
+        let shared = Arc::new((
+            Mutex::new(QueueCompletionInner {
+                queue: VecDeque::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_host = host;
+        let worker_reaper = Arc::clone(reaper);
+        let worker_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("nyxia-queue-completion".to_string())
+            .spawn(move || {
+                loop {
+                    let item = {
+                        let (lock, cvar) = &*worker_shared;
+                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        while guard.queue.is_empty() && !guard.shutdown {
+                            guard = cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
+                        }
+                        match guard.queue.pop_front() {
+                            Some(item) => item,
+                            None => break,
+                        }
+                    };
+                    let mut aborted = false;
+                    loop {
+                        match worker_host.wait_fence(
+                            fence,
+                            item.fence_value,
+                            Some(COMPLETION_WAIT_POLL_NS),
+                        ) {
+                            Ok(()) => break,
+                            Err(GpuError::Timeout) => {
+                                let (lock, _) = &*worker_shared;
+                                let shutting_down =
+                                    lock.lock().unwrap_or_else(|p| p.into_inner()).shutdown;
+                                if shutting_down {
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
+                    if aborted {
+                        // Abort remaining queued work without writing guest memory or destroying
+                        // buffers on an unconfirmed fence (e.g. DeviceLost or shutdown with a
+                        // stuck fence).
+                        worker_reaper.mark_failed();
+                        let (lock, _) = &*worker_shared;
+                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.queue.clear();
+                        drop(guard);
+                        crate::cmdlist::drop_b4g4r4a4_readbacks_for_fence(&worker_host, fence);
+                        break;
+                    }
+                    if item.has_shared_readbacks {
+                        crate::cmdlist::flush_b4g4r4a4_readbacks_for_fence(
+                            &worker_host,
+                            fence,
+                            item.fence_value,
+                        );
+                    }
+                    worker_reaper.reap_up_to(item.fence_value);
+                    if !item.bop_writes.is_empty() {
+                        execute_bop_writes(&item.bop_writes);
+                    }
+                }
+            })
+            .map_err(|_| GpuError::InvalidArgument("failed to spawn queue completion thread"))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    pub(super) fn enqueue(&self, item: CompletionWorkItem) {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        guard.queue.push_back(item);
+        cvar.notify_one();
+    }
+
+    pub(super) fn shutdown_and_join(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            guard.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
