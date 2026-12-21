@@ -588,6 +588,12 @@ impl GuestMemoryPinner for KernelGuestMemoryPinner {
             .pin_virtual_range(addr, size)
             .map(|pin| Box::new(KernelGuestMemoryPin(pin)) as Box<dyn GuestMemoryPin>)
     }
+
+    fn pin_writable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+        self.kernel
+            .pin_virtual_range_writable(addr, size)
+            .map(|pin| Box::new(KernelGuestMemoryPin(pin)) as Box<dyn GuestMemoryPin>)
+    }
 }
 
 /// Adapt `KernelContext`'s tracked guest virtual-memory pinning to the `nyxia-d3d12` pinner

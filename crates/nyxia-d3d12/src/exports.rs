@@ -56,12 +56,18 @@ pub type VirtualAllocationQueryCallback =
 /// guest virtual-memory range from being freed, decommitted, or made unreadable while live.
 pub trait GuestMemoryPin: Send + Sync {}
 
-/// Host/HLE callback that pins a committed, CPU-readable guest virtual-memory range before
-/// zero-copy `import_host_buffer` calls.
+/// Host/HLE callback that pins a committed, CPU-readable (or CPU-writable) guest virtual-memory
+/// range before zero-copy `import_host_buffer` calls or deferred bottom-of-pipe writes.
 pub trait GuestMemoryPinner: Send + Sync {
     /// Pin `[addr .. addr + size)` if it is completely covered by committed, readable guest
     /// pages, keeping it alive and readable until the returned guard is dropped.
     fn pin_readable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>>;
+
+    /// Pin `[addr .. addr + size)` if it is completely covered by committed, CPU-writable guest
+    /// pages, keeping it alive and writable until the returned guard is dropped.
+    fn pin_writable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+        None
+    }
 }
 
 /// Outcome of requesting guest memory for a committed D3D12 resource.
