@@ -1,0 +1,553 @@
+use std::ffi::c_void;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use crate::native_surface::{
+    NativePresentStatus, NativeWindowTarget, present_mode_candidates_for_cap,
+};
+use anyhow::Result;
+use gantry_host_api::swapchain::PresentMode;
+use gantry_host_api::{GpuError, HostGpu};
+use nyxia_d3d12::{
+    D3D12RuntimeContext, EventSignalerCallback, FrameSink, GuestAllocationOutcome, GuestMemoryPin,
+    GuestMemoryPinner, GuestResourceAllocator, GuestVirtualAllocation, NativeSwapchainPresenter,
+    SessionHostGpu, VirtualAllocationQueryCallback,
+};
+use nyxia_hle::{
+    KernelContext, XMemTitleHookAllocOutcome, xmem_alloc_through_title_hooks, xmem_free_guest,
+};
+
+use crate::upscale::FrameCapMode;
+
+/// Adapt `KernelContext`'s tracked guest virtual allocations to the `nyxia-d3d12` query callback.
+pub(crate) fn kernel_virtual_allocation_query(
+    kernel: &Arc<KernelContext>,
+) -> VirtualAllocationQueryCallback {
+    let kernel = Arc::clone(kernel);
+    Arc::new(move |addr: usize| {
+        kernel
+            .query_virtual_allocation(addr)
+            .map(|info| GuestVirtualAllocation {
+                allocation_base: info.allocation_base,
+                allocation_size: info.allocation_size,
+                region_base: info.region_base,
+                region_size: info.region_size,
+                committed: info.committed,
+                protection: info.protection,
+            })
+    })
+}
+
+struct KernelGuestResourceAllocator {
+    kernel: Arc<KernelContext>,
+}
+
+impl GuestResourceAllocator for KernelGuestResourceAllocator {
+    fn allocate(&self, size: usize, attributes: u64) -> GuestAllocationOutcome {
+        match xmem_alloc_through_title_hooks(&self.kernel, size, attributes) {
+            XMemTitleHookAllocOutcome::Absent => GuestAllocationOutcome::Skipped,
+            XMemTitleHookAllocOutcome::Allocated(address) => {
+                GuestAllocationOutcome::Allocated(address)
+            }
+            XMemTitleHookAllocOutcome::Failed => GuestAllocationOutcome::Failed,
+        }
+    }
+
+    fn free(&self, address: usize, attributes: u64) {
+        xmem_free_guest(&self.kernel, address as *mut c_void, attributes);
+    }
+}
+
+/// Adapt `KernelContext`'s guest `XMem` title hooks to the `nyxia-d3d12` committed-resource
+/// allocator interface.
+pub(crate) fn kernel_guest_resource_allocator(
+    kernel: &Arc<KernelContext>,
+) -> Arc<dyn GuestResourceAllocator> {
+    Arc::new(KernelGuestResourceAllocator {
+        kernel: Arc::clone(kernel),
+    })
+}
+
+struct KernelGuestMemoryPin(#[allow(dead_code)] nyxia_hle::kernel::VirtualRangePin);
+
+impl GuestMemoryPin for KernelGuestMemoryPin {}
+
+struct KernelGuestMemoryPinner {
+    kernel: Arc<KernelContext>,
+}
+
+impl GuestMemoryPinner for KernelGuestMemoryPinner {
+    fn pin_readable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+        self.kernel
+            .pin_virtual_range(addr, size)
+            .map(|pin| Box::new(KernelGuestMemoryPin(pin)) as Box<dyn GuestMemoryPin>)
+    }
+
+    fn pin_writable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+        self.kernel
+            .pin_virtual_range_writable(addr, size)
+            .map(|pin| Box::new(KernelGuestMemoryPin(pin)) as Box<dyn GuestMemoryPin>)
+    }
+}
+
+/// Adapt `KernelContext`'s tracked guest virtual-memory pinning to the `nyxia-d3d12` pinner
+/// interface gating zero-copy host buffer imports.
+pub(crate) fn kernel_guest_memory_pinner(
+    kernel: &Arc<KernelContext>,
+) -> Arc<dyn GuestMemoryPinner> {
+    Arc::new(KernelGuestMemoryPinner {
+        kernel: Arc::clone(kernel),
+    })
+}
+
+/// Build a D3D12 runtime context with the guest virtual-allocation query, the HLE-backed
+/// committed-resource guest allocator, and the guest virtual-memory pinner installed.
+pub(crate) fn build_d3d12_runtime_context(
+    host: Arc<dyn HostGpu>,
+    frame_sink: Arc<FrameSink>,
+    event_signaler: Option<EventSignalerCallback>,
+    kernel: &Arc<KernelContext>,
+) -> Arc<D3D12RuntimeContext> {
+    D3D12RuntimeContext::new(host, frame_sink, event_signaler)
+        .with_virtual_allocation_query(kernel_virtual_allocation_query(kernel))
+        .with_guest_resource_allocator(kernel_guest_resource_allocator(kernel))
+        .with_guest_memory_pinner(kernel_guest_memory_pinner(kernel))
+}
+
+pub(super) struct TempDir(PathBuf);
+
+impl TempDir {
+    pub(super) fn new(prefix: &str) -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("nyxia-rt-{prefix}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(super) struct NativePresentWiring {
+    pub(super) target: Arc<Mutex<Option<NativeWindowTarget>>>,
+    pub(super) presenter_slot: Arc<Mutex<Option<Weak<NativeSwapchainPresenter>>>>,
+    pub(super) presenter_dropped: Arc<AtomicBool>,
+    pub(super) attached_flag: Arc<AtomicBool>,
+    pub(super) fallback_slot: Arc<Mutex<Option<NativePresentStatus>>>,
+}
+
+/// Thin `HostGpu` forwarding wrapper held by `NativeSwapchainPresenter`.
+///
+/// Rust drops struct fields strictly **after** `Drop::drop` returns, so setting `dropped` in
+/// `TrackedPresenterHost::drop` guarantees `destroy_swapchain` has fully completed before the
+/// reaper thread revokes [`SessionHostGpu`] — eliminating the `Weak::strong_count() == 0` race.
+pub(super) struct TrackedPresenterHost {
+    pub(super) inner: Arc<SessionHostGpu>,
+    pub(super) dropped: Arc<AtomicBool>,
+}
+
+impl Drop for TrackedPresenterHost {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
+impl HostGpu for TrackedPresenterHost {
+    fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &gantry_host_api::device::Features {
+        self.inner.features()
+    }
+    fn create_buffer(
+        &self,
+        desc: &gantry_host_api::resource::BufferDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::BufferId> {
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, buffer: gantry_host_api::BufferId) {
+        self.inner.destroy_buffer(buffer);
+    }
+    fn buffer_desc(
+        &self,
+        buffer: gantry_host_api::BufferId,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+    fn buffer_address(
+        &self,
+        buffer: gantry_host_api::BufferId,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+    fn map_buffer(
+        &self,
+        buffer: gantry_host_api::BufferId,
+        offset: u64,
+        size: u64,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+        self.inner.map_buffer(buffer, offset, size)
+    }
+    fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(
+        &self,
+        desc: &gantry_host_api::resource::TextureDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, texture: gantry_host_api::TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+    fn texture_desc(
+        &self,
+        texture: gantry_host_api::TextureId,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+    fn create_texture_view(
+        &self,
+        desc: &gantry_host_api::resource::TextureViewDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, view: gantry_host_api::TextureViewId) {
+        self.inner.destroy_texture_view(view);
+    }
+    fn create_descriptor_heap(
+        &self,
+        desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, heap: gantry_host_api::DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+    fn write_descriptors(
+        &self,
+        heap: gantry_host_api::DescriptorHeapId,
+        first: u32,
+        descriptors: &[gantry_host_api::descriptor::Descriptor],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.write_descriptors(heap, first, descriptors)
+    }
+    fn copy_descriptors(
+        &self,
+        copies: &[gantry_host_api::descriptor::DescriptorCopy],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn descriptors_written(&self, range: gantry_host_api::descriptor::DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn create_root_signature(
+        &self,
+        desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, signature: gantry_host_api::RootSignatureId) {
+        self.inner.destroy_root_signature(signature);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, pipeline: gantry_host_api::GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(pipeline);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, pipeline: gantry_host_api::ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(pipeline);
+    }
+    fn create_command_list(
+        &self,
+        kind: gantry_host_api::command::CommandListKind,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, list: gantry_host_api::CommandListId) {
+        self.inner.destroy_command_list(list);
+    }
+    fn begin_command_list(
+        &self,
+        list: gantry_host_api::CommandListId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(
+        &self,
+        list: gantry_host_api::CommandListId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+    fn reset_command_list(
+        &self,
+        list: gantry_host_api::CommandListId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+    fn barriers(
+        &self,
+        list: gantry_host_api::CommandListId,
+        barriers: &[gantry_host_api::command::Barrier],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn copy_buffer(
+        &self,
+        list: gantry_host_api::CommandListId,
+        copy: &gantry_host_api::command::BufferCopy,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(
+        &self,
+        list: gantry_host_api::CommandListId,
+        copy: &gantry_host_api::command::TextureCopy,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: gantry_host_api::CommandListId,
+        copy: &gantry_host_api::command::BufferTextureCopy,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: gantry_host_api::CommandListId,
+        copy: &gantry_host_api::command::BufferTextureCopy,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: gantry_host_api::CommandListId,
+        view: gantry_host_api::TextureViewId,
+        color: [f32; 4],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: gantry_host_api::CommandListId,
+        view: gantry_host_api::TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(
+        &self,
+        list: gantry_host_api::CommandListId,
+        desc: &gantry_host_api::command::RenderPassDesc<'_>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(
+        &self,
+        list: gantry_host_api::CommandListId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_viewports(
+        &self,
+        list: gantry_host_api::CommandListId,
+        viewports: &[gantry_host_api::command::Viewport],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(
+        &self,
+        list: gantry_host_api::CommandListId,
+        scissors: &[gantry_host_api::command::ScissorRect],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: gantry_host_api::CommandListId,
+        pipeline: gantry_host_api::GraphicsPipelineId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: gantry_host_api::CommandListId,
+        pipeline: gantry_host_api::ComputePipelineId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        list: gantry_host_api::CommandListId,
+        constants: gantry_host_api::command::RootConstants<'_>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: gantry_host_api::CommandListId,
+        descriptor: gantry_host_api::command::RootDescriptor,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: gantry_host_api::CommandListId,
+        table: gantry_host_api::command::DescriptorTable<'_>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: gantry_host_api::CommandListId,
+        first_slot: u32,
+        views: &[gantry_host_api::command::VertexBufferView],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(
+        &self,
+        list: gantry_host_api::CommandListId,
+        view: gantry_host_api::command::IndexBufferView,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::DrawArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::DrawIndexedArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+    fn dispatch(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::DispatchArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.dispatch(list, args)
+    }
+    fn create_fence(
+        &self,
+        initial_value: u64,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::FenceId> {
+        self.inner.create_fence(initial_value)
+    }
+    fn destroy_fence(&self, fence: gantry_host_api::FenceId) {
+        self.inner.destroy_fence(fence);
+    }
+    fn fence_value(&self, fence: gantry_host_api::FenceId) -> gantry_host_api::GpuResult<u64> {
+        self.inner.fence_value(fence)
+    }
+    fn submit(
+        &self,
+        desc: &gantry_host_api::command::SubmitDesc<'_>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_fence(
+        &self,
+        fence: gantry_host_api::FenceId,
+        value: u64,
+        timeout_ns: Option<u64>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> gantry_host_api::GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(
+        &self,
+        desc: &gantry_host_api::swapchain::SwapchainDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+        self.inner.destroy_swapchain(swapchain);
+    }
+    fn swapchain_info(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        image: gantry_host_api::swapchain::AcquiredImage,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
+
+/// Try creating a [`NativeSwapchainPresenter`] using the ordered `PresentMode` candidates for
+/// `frame_cap`, retrying only on `GpuError::Unsupported("present mode")`.
+pub(super) fn try_create_native_presenter(
+    host: Arc<dyn HostGpu>,
+    target: NativeWindowTarget,
+    frame_cap: FrameCapMode,
+) -> std::result::Result<(Arc<NativeSwapchainPresenter>, PresentMode), GpuError> {
+    let mut last_err = GpuError::Unsupported("present mode");
+    let width = target.initial_width.max(1);
+    let height = target.initial_height.max(1);
+    let surface = target.to_surface_target();
+    for &mode in present_mode_candidates_for_cap(frame_cap) {
+        match NativeSwapchainPresenter::new(Arc::clone(&host), surface, width, height, mode) {
+            Ok(presenter) => return Ok((Arc::new(presenter), mode)),
+            Err(err @ GpuError::Unsupported("present mode")) => {
+                last_err = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
+}

@@ -1,0 +1,980 @@
+use nyxia_hle::nyxia_guest_fn;
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::boot_summary::PipelineCacheSummary;
+use crate::native_surface::{NativePresentStatus, present_mode_label};
+use crate::pipeline_cache::{
+    PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
+    format_pipeline_cache_init_diagnostic, format_shader_cache_load_diagnostic,
+    load_pipeline_cache_bytes_with_outcome,
+};
+use anyhow::{Context as AnyhowContext, Result, anyhow, ensure};
+use gantry_host::context::{Context as GantryContext, validation_errors};
+use gantry_host::vkhost::VkHost;
+use gantry_host_api::{GpuError, HostGpu};
+use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, SessionHostGpu, d3d12_export_table};
+use nyxia_hle::pe::{ImportSymbol, PeImage};
+use nyxia_hle::{
+    ExportRegistry, GuestEntryOutcome, KernelContext, LoadOptions, lookup_module_base_for_pc,
+};
+use nyxia_os::{HostClock, HostMemory, VirtualInput, default_clock, default_memory};
+use nyxia_vfs::{LayeredVfs, LooseDirVfs, SzvdReader, TitleVfs};
+
+use crate::upscale::FrameCapMode;
+
+use super::cache::{CacheSaverSlots, SessionHostShutdownGuard};
+use super::context::{
+    NativePresentWiring, TempDir, TrackedPresenterHost, build_d3d12_runtime_context,
+    try_create_native_presenter,
+};
+use super::homebrew::build_homebrew_szvd;
+use super::launch::{
+    LaunchSessionTelemetry, PeImportDiagnostics, RuntimeState, frame_cap_to_u8, push_log,
+};
+
+const fn frame_cap_from_u8(v: u8) -> FrameCapMode {
+    match v {
+        0 => FrameCapMode::Uncapped,
+        2 => FrameCapMode::Fps120,
+        _ => FrameCapMode::Fps60,
+    }
+}
+
+thread_local! {
+    static PACED_CLOCK: RefCell<Option<(Arc<dyn HostClock>, Arc<AtomicU8>, u64)>> =
+        const { RefCell::new(None) };
+}
+
+nyxia_guest_fn! {
+extern "win64" fn guest_paced_sleep(ms: u32) {
+    if ms != 16 {
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(u64::from(ms)));
+        }
+        return;
+    }
+    let handled = PACED_CLOCK.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some((clock, cap_atomic, next_deadline)) = guard.as_mut() else {
+            return false;
+        };
+        let mode = frame_cap_from_u8(cap_atomic.load(Ordering::Acquire));
+        let interval = mode.target_interval_ns();
+        if interval == 0 {
+            return true;
+        }
+        *next_deadline += interval;
+        let now = clock.now_nanos();
+        if now < *next_deadline {
+            let rem = *next_deadline - now;
+            if rem > 2_000_000 {
+                std::thread::sleep(Duration::from_nanos(rem - 2_000_000));
+            }
+            while clock.now_nanos() < *next_deadline {
+                std::hint::spin_loop();
+            }
+        } else {
+            *next_deadline = now;
+        }
+        true
+    });
+    if !handled && ms > 0 {
+        std::thread::sleep(Duration::from_millis(u64::from(ms)));
+    }
+}
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn ensure_guest_stack_guarantee() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadStackGuarantee(stack_size_in_bytes: *mut u32) -> i32;
+    }
+    let mut guarantee: u32 = 20_480;
+    // SAFETY: `guarantee` is a valid mutable `u32` out-parameter reserving stack headroom for VEH handling.
+    unsafe {
+        let _ = SetThreadStackGuarantee(&mut guarantee);
+    }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub(super) fn ensure_guest_stack_guarantee() {}
+
+/// Run the built-in clean-room D3D12 + GFX10.3 homebrew demo headlessly for CLI / CI.
+pub fn run_homebrew_demo_cli(
+    device: Option<usize>,
+    validation: bool,
+    dump_png: Option<&Path>,
+) -> Result<()> {
+    let started = Instant::now();
+    let baseline = validation_errors();
+    let frame_sink = Arc::new(FrameSink::new());
+    frame_sink.enable_first_frame_capture();
+    let input_target = Arc::new(Mutex::new(None));
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let state = Arc::new(Mutex::new(RuntimeState::Starting));
+    let val_errs = Arc::new(AtomicUsize::new(0));
+
+    let sink_bg = Arc::clone(&frame_sink);
+    let input_bg = Arc::clone(&input_target);
+    let logs_bg = Arc::clone(&logs);
+    let state_bg = Arc::clone(&state);
+    let val_bg = Arc::clone(&val_errs);
+
+    let cap = Arc::new(AtomicU8::new(frame_cap_to_u8(FrameCapMode::Uncapped)));
+    let session_host = Arc::new(Mutex::new(None));
+    let shader_cache_slot = Arc::new(Mutex::new(None));
+    let cache_savers = CacheSaverSlots::new();
+    let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
+    let handle = std::thread::Builder::new()
+        .name("nyxia-homebrew-cli".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            ensure_guest_stack_guarantee();
+            run_session_thread(
+                None,
+                None,
+                device,
+                validation,
+                None,
+                None,
+                None,
+                sink_bg,
+                input_bg,
+                logs_bg,
+                state_bg,
+                val_bg,
+                cap,
+                session_host,
+                shader_cache_slot,
+                cache_savers,
+                telemetry,
+            );
+        })
+        .context("spawn headless homebrew thread")?;
+
+    let frame = frame_sink.wait_for_frame(1, Duration::from_secs(15));
+    frame_sink.request_stop();
+    let _ = handle.join();
+
+    let st = state.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let adapter = match st {
+        RuntimeState::Running { adapter_name } => adapter_name,
+        RuntimeState::Stopped => "Vulkan".to_string(),
+        RuntimeState::Failed(err) => {
+            let log_dump = logs.lock().unwrap_or_else(|p| p.into_inner()).join("\n");
+            return Err(anyhow!("homebrew demo failed: {err}\n{log_dump}"));
+        }
+        RuntimeState::Diagnostics(diag) => {
+            return Err(anyhow!(
+                "homebrew demo reported unresolved imports: {:?}",
+                diag.unresolved
+            ));
+        }
+        RuntimeState::Starting => "Vulkan".to_string(),
+    };
+
+    let frame = frame.ok_or_else(|| {
+        let log_dump = logs.lock().unwrap_or_else(|p| p.into_inner()).join("\n");
+        anyhow!("homebrew demo timed out waiting for frame 0\n{log_dump}")
+    })?;
+
+    let total_val_errs = val_errs
+        .load(Ordering::Acquire)
+        .max(validation_errors().saturating_sub(baseline));
+    ensure!(
+        total_val_errs == 0,
+        "Vulkan validation reported {total_val_errs} error(s)"
+    );
+
+    if let Some(out_path) = dump_png {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let img = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba8.clone())
+            .ok_or_else(|| anyhow!("invalid RGBA8 frame buffer dimensions"))?;
+        img.save(out_path)
+            .with_context(|| format!("save PNG {}", out_path.display()))?;
+    }
+
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "nyxia homebrew PASS: device={adapter} | size={}x{} | frames={} | validation_errors={total_val_errs} | elapsed_ms={elapsed_ms:.2}",
+        frame.width,
+        frame.height,
+        frame_sink.frame_count(),
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_session_thread(
+    title_path: Option<PathBuf>,
+    entry_override: Option<String>,
+    device: Option<usize>,
+    validation: bool,
+    pipeline_cache_path: Option<PathBuf>,
+    shader_cache_path: Option<PathBuf>,
+    native_wiring: Option<NativePresentWiring>,
+    frame_sink: Arc<FrameSink>,
+    input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
+    logs: Arc<Mutex<Vec<String>>>,
+    state: Arc<Mutex<RuntimeState>>,
+    val_errs: Arc<AtomicUsize>,
+    frame_cap: Arc<AtomicU8>,
+    session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    shader_cache_slot: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
+    cache_savers: Arc<CacheSaverSlots>,
+    telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
+) {
+    let logs_for_cache = Arc::clone(&logs);
+    let logs_for_shader_cache = Arc::clone(&logs);
+    let telemetry_for_pipeline = Arc::clone(&telemetry);
+    let shader_cache_setup = shader_cache_path.map(|sp| {
+        let (loaded, outcome) = nyxia_d3d12::ShaderCache::load_from_path(&sp);
+        let diag = format_shader_cache_load_diagnostic(outcome);
+        if std::env::var_os("NYXIA_TRACE").is_none() {
+            eprintln!("{diag}");
+        }
+        push_log(&logs_for_shader_cache, diag);
+        let cache = Arc::new(loaded);
+        let logs_for_saver = Arc::clone(&logs_for_shader_cache);
+        let saver = ShaderCacheSaver::with_warn(sp, Arc::clone(&cache), outcome, move |msg| {
+            push_log(&logs_for_saver, format!("Shader cache warning: {msg}"));
+        });
+        (cache, saver)
+    });
+    let (shader_cache, shader_cache_saver) = match shader_cache_setup {
+        Some((cache, saver)) => (Some(cache), Some(saver)),
+        None => (None, None),
+    };
+    let wiring_target = native_wiring.as_ref().map(|w| Arc::clone(&w.target));
+    let wiring_fallback = native_wiring.as_ref().map(|w| Arc::clone(&w.fallback_slot));
+    run_session_thread_with_init_and_shader_cache(
+        title_path,
+        entry_override,
+        move || {
+            let requested_target = wiring_target
+                .as_ref()
+                .and_then(|slot| *slot.lock().unwrap_or_else(|p| p.into_inner()));
+            let vk_ctx = match requested_target {
+                #[cfg(windows)]
+                Some(target) => {
+                    match GantryContext::new(
+                        validation,
+                        device,
+                        Some(target.to_gantry_window_target()),
+                    ) {
+                        Ok(ctx) => ctx,
+                        Err(err) => {
+                            push_log(
+                                &logs_for_cache,
+                                format!(
+                                    "Native Vulkan surface init failed ({err}); falling back to readback."
+                                ),
+                            );
+                            if let Some(slot) = &wiring_target {
+                                *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                            }
+                            if let Some(slot) = &wiring_fallback {
+                                *slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(NativePresentStatus::FallbackCreateFailed);
+                            }
+                            GantryContext::new(validation, device, None)
+                                .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                Some(_) => {
+                    if let Some(slot) = &wiring_target {
+                        *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    }
+                    if let Some(slot) = &wiring_fallback {
+                        *slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(NativePresentStatus::FallbackNoWindowTarget);
+                    }
+                    GantryContext::new(validation, device, None)
+                        .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?
+                }
+                None => GantryContext::new(validation, device, None)
+                    .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?,
+            };
+            if let Some(cache_path) = pipeline_cache_path {
+                let (initial_bytes, load_outcome, load_warn) =
+                    load_pipeline_cache_bytes_with_outcome(&cache_path);
+                if let Some(warn) = load_warn {
+                    push_log(&logs_for_cache, format!("Pipeline cache warning: {warn}"));
+                }
+                let vk_host = Arc::new(
+                    VkHost::with_pipeline_cache(vk_ctx, &initial_bytes)
+                        .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
+                );
+                let cache_init_status = vk_host.pipeline_cache_init_status();
+                let cache_summary =
+                    PipelineCacheSummary::from_init_status(cache_init_status, load_outcome);
+                let diag = format_pipeline_cache_init_diagnostic(&cache_summary);
+                telemetry_for_pipeline
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pipeline_cache_summary = Some(cache_summary);
+                if std::env::var_os("NYXIA_TRACE").is_none() {
+                    eprintln!("{diag}");
+                }
+                push_log(&logs_for_cache, diag);
+                let logs_for_saver = Arc::clone(&logs_for_cache);
+                let saver = PipelineCacheSaver::for_vk_host_with_warn(
+                    cache_path,
+                    Arc::clone(&vk_host),
+                    move |msg| {
+                        push_log(&logs_for_saver, format!("Pipeline cache warning: {msg}"));
+                    },
+                );
+                Ok((vk_host as Arc<dyn HostGpu>, Some(saver)))
+            } else {
+                let vk_host = Arc::new(
+                    VkHost::new(vk_ctx)
+                        .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
+                );
+                let cache_init_status = vk_host.pipeline_cache_init_status();
+                if cache_init_status.was_replaced_with_empty() {
+                    let cache_summary = PipelineCacheSummary::from_init_status(
+                        cache_init_status,
+                        PipelineCacheLoadOutcome::Missing,
+                    );
+                    let diag = format_pipeline_cache_init_diagnostic(&cache_summary);
+                    telemetry_for_pipeline
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .pipeline_cache_summary = Some(cache_summary);
+                    if std::env::var_os("NYXIA_TRACE").is_none() {
+                        eprintln!("{diag}");
+                    }
+                    push_log(&logs_for_cache, diag);
+                }
+                Ok((vk_host as Arc<dyn HostGpu>, None))
+            }
+        },
+        shader_cache,
+        shader_cache_saver,
+        native_wiring,
+        frame_sink,
+        input_target,
+        logs,
+        state,
+        val_errs,
+        frame_cap,
+        session_host_slot,
+        shader_cache_slot,
+        cache_savers,
+        telemetry,
+    );
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_session_with_host(
+    title_path: Option<PathBuf>,
+    raw_host: Arc<dyn HostGpu>,
+    frame_sink: Arc<FrameSink>,
+    input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
+    logs: Arc<Mutex<Vec<String>>>,
+    state: Arc<Mutex<RuntimeState>>,
+    val_errs: Arc<AtomicUsize>,
+    frame_cap: Arc<AtomicU8>,
+    session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+) {
+    let shader_cache_slot = Arc::new(Mutex::new(None));
+    let cache_savers = CacheSaverSlots::new();
+    let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
+    run_session_thread_with_init_and_shader_cache(
+        title_path,
+        None,
+        move || Ok((raw_host, None)),
+        None,
+        None,
+        None,
+        frame_sink,
+        input_target,
+        logs,
+        state,
+        val_errs,
+        frame_cap,
+        session_host_slot,
+        shader_cache_slot,
+        cache_savers,
+        telemetry,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session_thread_with_init_and_shader_cache<F>(
+    title_path: Option<PathBuf>,
+    entry_override: Option<String>,
+    init_host: F,
+    shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
+    shader_cache_saver: Option<ShaderCacheSaver>,
+    native_wiring: Option<NativePresentWiring>,
+    frame_sink: Arc<FrameSink>,
+    input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
+    logs: Arc<Mutex<Vec<String>>>,
+    state: Arc<Mutex<RuntimeState>>,
+    val_errs: Arc<AtomicUsize>,
+    frame_cap: Arc<AtomicU8>,
+    session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    shader_cache_slot: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
+    cache_savers: Arc<CacheSaverSlots>,
+    telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
+) where
+    F: FnOnce() -> Result<(Arc<dyn HostGpu>, Option<PipelineCacheSaver>)>,
+{
+    let baseline = validation_errors();
+    let res = run_session_inner(
+        title_path,
+        entry_override,
+        init_host,
+        shader_cache,
+        shader_cache_saver,
+        native_wiring,
+        &frame_sink,
+        &input_target,
+        &logs,
+        &state,
+        &frame_cap,
+        &session_host_slot,
+        &shader_cache_slot,
+        &cache_savers,
+        &telemetry,
+    );
+    let errs = validation_errors().saturating_sub(baseline);
+    val_errs.store(errs, Ordering::Release);
+    if errs > 0 {
+        push_log(&logs, format!("Vulkan validation errors detected: {errs}"));
+    }
+
+    match res {
+        Ok(()) => {
+            push_log(&logs, "Guest exited cleanly.");
+        }
+        Err(err) => {
+            push_log(&logs, format!("Runtime error: {err:#}"));
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            if !matches!(*st, RuntimeState::Diagnostics(_)) {
+                *st = RuntimeState::Failed(format!("{err:#}"));
+            }
+        }
+    }
+    frame_sink.request_stop();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn teardown_after_fault<G>(
+    has_live_threads: bool,
+    session_host_guard: &mut SessionHostShutdownGuard,
+    tls_guard: nyxia_hle::GuestStaticTlsGuard,
+    d3d_guard: G,
+    kernel_guard: nyxia_hle::KernelGuard,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    guest_exception_dispatch: nyxia_hle::HostExceptionDispatchGuard,
+    loaded: Arc<nyxia_hle::LoadedImage>,
+    d3d_ctx: Arc<D3D12RuntimeContext>,
+    kernel: Arc<KernelContext>,
+) {
+    if has_live_threads {
+        session_host_guard.shutdown_now(false);
+        drop(tls_guard);
+        std::mem::forget(d3d_guard);
+        drop(kernel_guard);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        std::mem::forget(guest_exception_dispatch);
+        std::mem::forget(loaded);
+        std::mem::forget(d3d_ctx);
+        std::mem::forget(kernel);
+    } else {
+        // Never invoke `DllMain(DLL_PROCESS_DETACH)` or TLS detach callbacks
+        // after an unhandled guest fault; unregister `.pdata` and unmap safely.
+        kernel.unload_without_detach();
+        drop(loaded);
+        drop(tls_guard);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        drop(guest_exception_dispatch);
+        drop(d3d_guard);
+        drop(kernel_guard);
+        drop(d3d_ctx);
+        drop(kernel);
+        session_host_guard.shutdown_now(true);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session_inner<F>(
+    title_path: Option<PathBuf>,
+    entry_override: Option<String>,
+    init_host: F,
+    shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
+    shader_cache_saver: Option<ShaderCacheSaver>,
+    native_wiring: Option<NativePresentWiring>,
+    frame_sink: &Arc<FrameSink>,
+    input_target: &Mutex<Option<Arc<VirtualInput>>>,
+    logs: &Arc<Mutex<Vec<String>>>,
+    state: &Arc<Mutex<RuntimeState>>,
+    frame_cap: &Arc<AtomicU8>,
+    session_host_slot: &Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    shader_cache_slot: &Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
+    cache_savers: &Arc<CacheSaverSlots>,
+    telemetry: &Arc<Mutex<LaunchSessionTelemetry>>,
+) -> Result<()>
+where
+    F: FnOnce() -> Result<(Arc<dyn HostGpu>, Option<PipelineCacheSaver>)>,
+{
+    let is_homebrew = title_path.is_none();
+    let _temp_guard: Option<TempDir>;
+    let vfs: Arc<LayeredVfs> = if let Some(path) = title_path {
+        _temp_guard = None;
+        push_log(logs, format!("Mounting title: {}", path.display()));
+        let layer: Arc<dyn TitleVfs> = if path.is_dir() {
+            Arc::new(
+                LooseDirVfs::open(&path)
+                    .with_context(|| format!("open loose directory {}", path.display()))?,
+            )
+        } else {
+            Arc::new(
+                SzvdReader::open(&path)
+                    .with_context(|| format!("open .szvd archive {}", path.display()))?,
+            )
+        };
+        Arc::new(LayeredVfs::new(vec![layer])?)
+    } else {
+        let tmp = TempDir::new("homebrew")?;
+        let szvd_path = tmp.path().join("nyxia_homebrew.szvd");
+        build_homebrew_szvd(&szvd_path)?;
+        push_log(logs, "Mounted built-in clean-room D3D12 homebrew .szvd");
+        let reader: Arc<dyn TitleVfs> = Arc::new(SzvdReader::open(&szvd_path)?);
+        _temp_guard = Some(tmp);
+        Arc::new(LayeredVfs::new(vec![reader])?)
+    };
+
+    let exe_vfs_path = resolve_guest_executable(&*vfs, entry_override.as_deref())?;
+    telemetry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .resolved_entry = Some(exe_vfs_path.clone());
+    push_log(logs, format!("Resolved guest executable: {exe_vfs_path}"));
+
+    let exe_bytes = read_vfs_all(&*vfs, &exe_vfs_path)
+        .with_context(|| format!("read {exe_vfs_path} from VFS"))?;
+
+    let registry = crate::boot_cli::build_full_hle_registry();
+
+    // Check full PE32+ load plan before initializing Vulkan so unsupported retail titles get rich diagnostics.
+    if let Some(diag) =
+        inspect_unresolved_imports(&exe_vfs_path, &exe_bytes, &registry, &*vfs, logs)?
+    {
+        push_log(
+            logs,
+            format!(
+                "PE32+ diagnostics: {} unresolved eager import(s) across {} DLL(s)",
+                diag.unresolved.len(),
+                diag.imported_dlls.len()
+            ),
+        );
+        *state.lock().unwrap_or_else(|p| p.into_inner()) = RuntimeState::Diagnostics(diag);
+        return Ok(());
+    }
+
+    nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk);
+
+    push_log(logs, "Initializing GPU host...");
+    let (raw_host, pipeline_cache_saver) = init_host()?;
+    telemetry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .gpu_initialized = true;
+    let session_host = Arc::new(SessionHostGpu::new(raw_host));
+    // Populate shared cache savers BEFORE publishing `session_host_slot` so any `stop()` that
+    // observes the host also observes both savers.
+    if let Some(saver) = pipeline_cache_saver {
+        cache_savers.set_pipeline(saver);
+    }
+    if let Some(saver) = shader_cache_saver {
+        cache_savers.set_shader(saver);
+    }
+    *session_host_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&session_host));
+    let native_attached = native_wiring.as_ref().map(|w| Arc::clone(&w.attached_flag));
+    let mut session_host_guard = SessionHostShutdownGuard {
+        host: Some(Arc::clone(&session_host)),
+        slot: Arc::clone(session_host_slot),
+        frame_sink: Some(Arc::clone(frame_sink)),
+        native_attached,
+        cache_savers: Arc::clone(cache_savers),
+        telemetry: Some(Arc::clone(telemetry)),
+        quiesce: true,
+    };
+
+    if let Some(wiring) = &native_wiring {
+        let maybe_target = *wiring.target.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(target) = maybe_target {
+            if !session_host.features().single_plane_swapchain {
+                *wiring
+                    .fallback_slot
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) =
+                    Some(NativePresentStatus::FallbackUnsupported);
+                push_log(
+                    logs,
+                    "Native swapchain unavailable (single_plane_swapchain=false); using readback.",
+                );
+            } else {
+                let cap_mode = frame_cap_from_u8(frame_cap.load(Ordering::Acquire));
+                wiring.presenter_dropped.store(false, Ordering::Release);
+                let tracked_host: Arc<dyn HostGpu> = Arc::new(TrackedPresenterHost {
+                    inner: Arc::clone(&session_host),
+                    dropped: Arc::clone(&wiring.presenter_dropped),
+                });
+                match try_create_native_presenter(tracked_host, target, cap_mode) {
+                    Ok((presenter, mode)) => {
+                        *wiring
+                            .presenter_slot
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(&presenter));
+                        *wiring
+                            .fallback_slot
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = None;
+                        wiring.attached_flag.store(true, Ordering::Release);
+                        frame_sink.set_native_presenter(Some(presenter));
+                        push_log(
+                            logs,
+                            format!(
+                                "Native GPU swapchain presenter ready ({}x{}, {})",
+                                target.initial_width,
+                                target.initial_height,
+                                present_mode_label(mode)
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        let status = if matches!(err, GpuError::Unsupported(_)) {
+                            NativePresentStatus::FallbackUnsupported
+                        } else {
+                            NativePresentStatus::FallbackCreateFailed
+                        };
+                        *wiring
+                            .fallback_slot
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = Some(status);
+                        push_log(
+                            logs,
+                            format!(
+                                "Native swapchain creation failed ({}); using readback.",
+                                err.message()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let adapter_name = session_host.adapter_info().name.clone();
+    push_log(logs, format!("GPU adapter ready: {adapter_name}"));
+    *state.lock().unwrap_or_else(|p| p.into_inner()) = RuntimeState::Running { adapter_name };
+
+    let memory: Arc<dyn HostMemory> = Arc::from(default_memory());
+    let clock: Arc<dyn HostClock> = Arc::from(default_clock());
+    let kernel = KernelContext::new(
+        Arc::clone(&vfs) as Arc<dyn TitleVfs>,
+        memory,
+        Arc::clone(&clock),
+    );
+    for &(module, symbol, addr) in d3d12_export_table() {
+        kernel.modules().register_export(module, symbol, addr);
+    }
+    if is_homebrew {
+        kernel.modules().register_export(
+            "kernelbase.dll",
+            "Sleep",
+            guest_paced_sleep as *const () as usize,
+        );
+    }
+    let entry_dir = crate::boot_cli::parent_dir(&exe_vfs_path);
+    if !entry_dir.is_empty() {
+        kernel
+            .modules()
+            .add_search_dir(entry_dir)
+            .map_err(|e| anyhow!("add module search dir '{entry_dir}': {e}"))?;
+    }
+    PACED_CLOCK.with(|slot| {
+        *slot.borrow_mut() = Some((Arc::clone(&clock), Arc::clone(frame_cap), clock.now_nanos()));
+    });
+    struct PacedReset;
+    impl Drop for PacedReset {
+        fn drop(&mut self) {
+            PACED_CLOCK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let _paced_reset = PacedReset;
+    *input_target.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(kernel.input()));
+
+    let kernel_for_events = Arc::clone(&kernel);
+    let event_signaler = Arc::new(move |handle_val: u64| {
+        let _ = kernel_for_events.set_event(handle_val);
+    });
+
+    let mut d3d_ctx = build_d3d12_runtime_context(
+        Arc::clone(&session_host) as Arc<dyn HostGpu>,
+        Arc::clone(frame_sink),
+        Some(event_signaler),
+        &kernel,
+    );
+    let active_shader_cache =
+        shader_cache.unwrap_or_else(|| Arc::new(nyxia_d3d12::ShaderCache::new()));
+    *shader_cache_slot.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(Arc::clone(&active_shader_cache));
+    d3d_ctx = d3d_ctx.with_shader_cache(active_shader_cache);
+
+    let _kernel_guard = KernelContext::enter(&kernel);
+    let _d3d_guard = d3d_ctx.enter();
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let guest_exception_dispatch = nyxia_hle::HostExceptionDispatchGuard::install();
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    kernel.set_worker_fault_recovery(true);
+
+    let _tls_guard = kernel
+        .modules()
+        .enter_guest_static_tls()
+        .with_context(|| format!("enter guest static TLS for '{exe_vfs_path}'"))?;
+
+    let load_opts = LoadOptions {
+        resolve_delay_imports: true,
+        ..LoadOptions::default()
+    };
+    // SAFETY: Guest PE32+ image is validated and bound to active KernelContext, D3D12RuntimeContext,
+    // static TLS guard, and (on Windows x86-64) HostExceptionDispatchGuard.
+    let loaded = match unsafe { kernel.load_module(&exe_vfs_path, Some(load_opts)) } {
+        Ok(img) => img,
+        Err(e) => {
+            // SAFETY: This thread owns module lifecycle; clean up any partially loaded modules.
+            unsafe { kernel.unload_modules() };
+            return Err(e).with_context(|| format!("load PE32+ executable {exe_vfs_path}"));
+        }
+    };
+
+    if loaded.entry_point_rva() == 0 {
+        // SAFETY: This thread owns module lifecycle; no guest entry point will run.
+        unsafe { kernel.unload_modules() };
+        return Err(anyhow!(
+            "entry executable '{exe_vfs_path}' has no entry point (AddressOfEntryPoint == 0)"
+        ));
+    }
+
+    push_log(logs, "Executing native Win64 guest entry point...");
+    let entry_base = loaded.base() as u64;
+    // SAFETY: Entry point is a valid Win64 function inside the loaded PE32+ image;
+    // `call_entry_u64_catching_faults` installs the landing pad for `ExitProcess` and
+    // unhandled guest-fault recovery, passing `entry_base` in RCX per Win64 convention.
+    match unsafe { loaded.call_entry_u64_catching_faults(entry_base) } {
+        Ok(GuestEntryOutcome::Exited(code)) => {
+            let worker_fault_count = kernel.worker_fault_count();
+            if worker_fault_count > 0 {
+                if let Some(wf) = kernel.first_worker_fault() {
+                    push_log(
+                        logs,
+                        crate::boot_cli::format_worker_fault_line(worker_fault_count, wf),
+                    );
+                }
+                let thread_summary = kernel.handles().try_thread_summary();
+                let has_live_threads =
+                    crate::boot_cli::thread_summary_has_live_threads(&thread_summary);
+                push_log(
+                    logs,
+                    format!(
+                        "Thread summary: created={} running={} suspended={} exited={} table_contended={}",
+                        thread_summary.created,
+                        thread_summary.running,
+                        thread_summary.suspended,
+                        thread_summary.exited,
+                        thread_summary.table_contended,
+                    ),
+                );
+                teardown_after_fault(
+                    has_live_threads,
+                    &mut session_host_guard,
+                    _tls_guard,
+                    _d3d_guard,
+                    _kernel_guard,
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    guest_exception_dispatch,
+                    loaded,
+                    d3d_ctx,
+                    kernel,
+                );
+            } else {
+                // SAFETY: Guest entry returned cleanly on this thread with zero worker faults;
+                // detach and unload all modules before `_tls_guard` drops.
+                unsafe { kernel.unload_modules() };
+            }
+            telemetry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .exit_code = Some(code as i32);
+            push_log(logs, format!("Guest returned exit code {code}"));
+            Ok(())
+        }
+        Ok(GuestEntryOutcome::Faulted {
+            exception_code,
+            rip,
+        }) => {
+            telemetry.lock().unwrap_or_else(|p| p.into_inner()).faulted = true;
+            let fault_rva = lookup_module_base_for_pc(rip).map(|base| rip.saturating_sub(base));
+            let thread_summary = kernel.handles().try_thread_summary();
+            let has_live_threads =
+                crate::boot_cli::thread_summary_has_live_threads(&thread_summary);
+            let exc_name = crate::boot_cli::fault_exception_name(exception_code);
+            let fault_msg = match fault_rva {
+                Some(rva) => format!(
+                    "Guest faulted (exception=0x{exception_code:08X} [{exc_name}], rva=0x{rva:X})"
+                ),
+                None => format!("Guest faulted (exception=0x{exception_code:08X} [{exc_name}])"),
+            };
+            push_log(logs, fault_msg.clone());
+            let worker_fault_count = kernel.worker_fault_count();
+            if worker_fault_count > 0
+                && let Some(wf) = kernel.first_worker_fault()
+            {
+                push_log(
+                    logs,
+                    crate::boot_cli::format_worker_fault_line(worker_fault_count, wf),
+                );
+            }
+            push_log(
+                logs,
+                format!(
+                    "Thread summary: created={} running={} suspended={} exited={} table_contended={}",
+                    thread_summary.created,
+                    thread_summary.running,
+                    thread_summary.suspended,
+                    thread_summary.exited,
+                    thread_summary.table_contended,
+                ),
+            );
+            teardown_after_fault(
+                has_live_threads,
+                &mut session_host_guard,
+                _tls_guard,
+                _d3d_guard,
+                _kernel_guard,
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                guest_exception_dispatch,
+                loaded,
+                d3d_ctx,
+                kernel,
+            );
+            Err(anyhow!("{fault_msg}"))
+        }
+        Err(e) => {
+            // SAFETY: This thread owns module lifecycle; clean up after invocation failure.
+            unsafe { kernel.unload_modules() };
+            Err(e).with_context(|| format!("execute {exe_vfs_path}"))
+        }
+    }
+}
+
+fn read_vfs_all(vfs: &dyn TitleVfs, path: &str) -> Result<Vec<u8>> {
+    let stat = vfs.stat(path)?;
+    let handle = vfs.open(path)?;
+    let mut buf = vec![0u8; usize::try_from(stat.size).unwrap_or(0)];
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let n = vfs.read_at(&handle, offset as u64, &mut buf[offset..])?;
+        if n == 0 {
+            break;
+        }
+        offset += n;
+    }
+    buf.truncate(offset);
+    Ok(buf)
+}
+
+pub(super) fn resolve_guest_executable(
+    vfs: &dyn TitleVfs,
+    entry_override: Option<&str>,
+) -> Result<String> {
+    let all_files = crate::boot_cli::collect_vfs_files_sorted(vfs)?;
+    crate::boot_cli::resolve_entry_executable(vfs, &all_files, entry_override)
+}
+
+pub(super) fn inspect_unresolved_imports(
+    exe_path: &str,
+    exe_bytes: &[u8],
+    registry: &ExportRegistry,
+    vfs: &dyn TitleVfs,
+    logs: &Mutex<Vec<String>>,
+) -> Result<Option<PeImportDiagnostics>> {
+    let search_dirs = crate::boot_cli::collect_search_dirs(exe_path);
+    let plan = nyxia_hle::dry_run_load_plan_from_vfs(vfs, exe_path, registry, &search_dirs)?;
+    let pe = PeImage::parse(exe_bytes)?;
+    let sections = pe
+        .sections
+        .iter()
+        .map(|s| (s.name.clone(), s.virtual_address, s.virtual_size))
+        .collect();
+    let imported_dlls = pe
+        .imports
+        .iter()
+        .map(|module| {
+            let syms = module
+                .entries
+                .iter()
+                .map(|entry| match &entry.symbol {
+                    ImportSymbol::Name { name, .. } => name.clone(),
+                    ImportSymbol::Ordinal(ord) => format!("#{ord}"),
+                })
+                .collect();
+            (module.name.clone(), syms)
+        })
+        .collect();
+
+    if plan.delay_missing_count > 0 {
+        push_log(
+            logs,
+            format!(
+                "Note: {} missing delay-load import(s) (non-fatal)",
+                plan.delay_missing_count
+            ),
+        );
+    }
+
+    if plan.is_ready() {
+        Ok(None)
+    } else {
+        let unresolved = plan
+            .missing_eager_imports
+            .into_iter()
+            .map(|(importer, dll, symbol)| {
+                let label = if importer == plan.entry_module_name {
+                    dll
+                } else {
+                    format!("{dll} (via {importer})")
+                };
+                (label, symbol)
+            })
+            .collect();
+        Ok(Some(PeImportDiagnostics {
+            executable_path: exe_path.to_string(),
+            entry_point_rva: pe.optional.address_of_entry_point,
+            image_base: pe.optional.image_base,
+            sections,
+            imported_dlls,
+            unresolved,
+        }))
+    }
+}

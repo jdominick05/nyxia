@@ -1,0 +1,1157 @@
+use std::fs;
+use std::mem::offset_of;
+use std::path::Path;
+
+use anyhow::Result;
+use gantry_host_api::pipeline::ShaderStage;
+use nyxia_d3d12::com::{
+    IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE, IID_ID3D12FENCE,
+    IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE,
+    IID_ID3D12ROOT_SIGNATURE, IID_IDXGI_FACTORY4, IID_IDXGI_SWAP_CHAIN3, IUnknownVtbl,
+};
+use nyxia_d3d12::device::ID3D12DeviceVtbl;
+use nyxia_d3d12::dxgi::{
+    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4Vtbl,
+    IDXGISwapChain3Vtbl,
+};
+use nyxia_d3d12::fence::ID3D12FenceVtbl;
+use nyxia_d3d12::queue::ID3D12CommandQueueVtbl;
+use nyxia_d3d12::resource::ID3D12ResourceVtbl;
+use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta};
+use nyxia_d3d12::shader::{
+    NyxsInput, NyxsInputKind, NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage,
+};
+use nyxia_d3d12::types::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_SHADER_BYTECODE, D3D12_TEXTURE_COPY_LOCATION,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use nyxia_d3d12::{allocator::ID3D12CommandAllocatorVtbl, cmdlist::ID3D12GraphicsCommandListVtbl};
+use nyxia_hle::pe::{
+    IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_IAT, IMAGE_DIRECTORY_ENTRY_IMPORT,
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_SCN_MEM_EXECUTE,
+    IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
+};
+use nyxia_vfs::{SzvdOptions, SzvdWriter};
+
+use super::context::TempDir;
+
+pub const DEMO_WIDTH: u32 = 256;
+pub const DEMO_HEIGHT: u32 = 256;
+const DEMO_UAV_BYTES: u64 = (DEMO_WIDTH as u64) * (DEMO_HEIGHT as u64) * 4;
+const NULL_SOFFSET: u32 = gfx10_spv::gfx10::NULL as u32;
+
+// ============================================================================
+// Built-in Clean-Room D3D12 + GFX10.3 Homebrew .szvd Builder
+// ============================================================================
+
+/// Encode GFX10.3 VOP1 instruction.
+const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+    0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+}
+
+/// Encode GFX10.3 VOP2 instruction.
+const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+    (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+}
+
+/// Encode GFX10.3 VOPC instruction (writes `VCC`).
+const fn vopc(op: u32, vsrc1: u32, src0: u32) -> u32 {
+    0x7C00_0000 | (op << 17) | (vsrc1 << 9) | src0
+}
+
+/// Encode GFX10.3 MUBUF instruction with `offen`.
+const fn mubuf(opcode: u32, vdata: u32, vaddr: u32, srsrc_base: u32, offen: bool) -> [u32; 2] {
+    let w0 = 0xE000_0000 | (opcode << 18) | if offen { 1 << 12 } else { 0 };
+    let w1 = (NULL_SOFFSET << 24) | ((srsrc_base / 4) << 16) | (vdata << 8) | vaddr;
+    [w0, w1]
+}
+
+#[inline]
+const fn vgpr(n: u32) -> u32 {
+    256 + n
+}
+
+#[inline]
+const fn inline_u32(val: u32) -> u32 {
+    128 + val
+}
+
+const LITERAL: u32 = 255;
+
+/// Clean-room hand-assembled GFX10.3 compute shader rendering a crisp 256x256
+/// Nyxia geometric emblem + grid + gradient into UAV buffer `s[4:7]`.
+///
+/// Inputs:
+/// - `v0`: `ThreadIdInGroup(0)` (`0..7`)
+/// - `v1`: `ThreadIdInGroup(1)` (`0..7`)
+/// - `s0`: `offset_x` (`0` when neutral)
+/// - `s1`: `offset_y` (`0` when neutral)
+/// - `s2`: `WorkgroupId(0)` (`0..31`)
+/// - `s3`: `WorkgroupId(1)` (`0..31`)
+/// - `s[4:7]`: UAV buffer (`256 * 256 * 4` bytes)
+pub fn build_homebrew_compute_nyxs() -> Vec<u8> {
+    let mut w: Vec<u32> = Vec::new();
+
+    // v2 = x = (s2 << 3) | v0
+    w.push(vop1(0x01, 2, 2)); // v_mov_b32 v2, s2
+    w.push(vop2(0x1A, 2, 2, inline_u32(3))); // v_lshlrev_b32 v2, 3, v2
+    w.push(vop2(0x1C, 2, 2, vgpr(0))); // v_or_b32 v2, v0, v2
+
+    // v3 = y = (s3 << 3) | v1
+    w.push(vop1(0x01, 3, 3)); // v_mov_b32 v3, s3
+    w.push(vop2(0x1A, 3, 3, inline_u32(3))); // v_lshlrev_b32 v3, 3, v3
+    w.push(vop2(0x1C, 3, 3, vgpr(1))); // v_or_b32 v3, v1, v3
+
+    // v4 = byte_offset = ((y << 8) | x) << 2
+    w.push(vop2(0x1A, 4, 3, inline_u32(8))); // v_lshlrev_b32 v4, 8, v3
+    w.push(vop2(0x1C, 4, 4, vgpr(2))); // v_or_b32 v4, v2, v4
+    w.push(vop2(0x1A, 4, 4, inline_u32(2))); // v_lshlrev_b32 v4, 2, v4
+
+    // v5 = cx = 128 + s0; v6 = cy = 128 + s1
+    w.push(vop1(0x01, 5, LITERAL));
+    w.push(128);
+    w.push(vop2(0x25, 5, 5, 0)); // v_add_nc_u32 v5, s0, v5
+
+    w.push(vop1(0x01, 6, LITERAL));
+    w.push(128);
+    w.push(vop2(0x25, 6, 6, 1)); // v_add_nc_u32 v6, s1, v6
+
+    // v7 = dist = |x - cx| + |y - cy|
+    w.push(vop2(0x26, 7, 5, vgpr(2))); // v7 = x - cx
+    w.push(vop2(0x26, 8, 2, vgpr(5))); // v8 = cx - x
+    w.push(vopc(0xC9, 5, vgpr(2))); // vcc = (x < cx)
+    w.push(vop2(0x01, 7, 8, vgpr(7))); // v7 = |x - cx|
+
+    w.push(vop2(0x26, 8, 6, vgpr(3))); // v8 = y - cy
+    w.push(vop2(0x26, 9, 3, vgpr(6))); // v9 = cy - y
+    w.push(vopc(0xC9, 6, vgpr(3))); // vcc = (y < cy)
+    w.push(vop2(0x01, 8, 9, vgpr(8))); // v8 = |y - cy|
+    w.push(vop2(0x25, 7, 8, vgpr(7))); // v7 = |x - cx| + |y - cy|
+
+    // Background gradient:
+    // r = 12 + (x >> 4), g = 16 + (y >> 4), b = 28 + ((x + y) >> 4), a = 255
+    w.push(vop2(0x18, 11, 2, inline_u32(4))); // v_lshrrev_b32 v11, 4, v2 (x>>4)
+    w.push(vop2(0x25, 11, 11, inline_u32(12))); // v_add_nc_u32 v11, 12, v11 (R)
+
+    w.push(vop2(0x18, 12, 3, inline_u32(4))); // v_lshrrev_b32 v12, 4, v3 (y>>4)
+    w.push(vop2(0x25, 12, 12, inline_u32(16))); // v_add_nc_u32 v12, 16, v12 (G)
+
+    w.push(vop2(0x25, 13, 3, vgpr(2))); // v_add_nc_u32 v13, v2, v3 (x+y)
+    w.push(vop2(0x18, 13, 13, inline_u32(4))); // v_lshrrev_b32 v13, 4, v13
+    w.push(vop2(0x25, 13, 13, inline_u32(28))); // v_add_nc_u32 v13, 28, v13 (B)
+
+    // Pack v10 = 0xFF000000 | (B << 16) | (G << 8) | R
+    w.push(vop1(0x01, 10, LITERAL));
+    w.push(0xFF00_0000);
+    w.push(vop2(0x1A, 13, 13, inline_u32(16))); // B << 16
+    w.push(vop2(0x1A, 12, 12, inline_u32(8))); // G << 8
+    w.push(vop2(0x1C, 10, 10, vgpr(13)));
+    w.push(vop2(0x1C, 10, 10, vgpr(12)));
+    w.push(vop2(0x1C, 10, 10, vgpr(11)));
+
+    // 32px grid lines: (x & 31) == 0 || (y & 31) == 0 -> #1A2C36 (0xFF362C1A)
+    w.push(vop1(0x01, 14, LITERAL));
+    w.push(0xFF36_2C1A);
+    w.push(vop2(0x1B, 11, 2, inline_u32(31))); // v_and_b32 v11, 31, v2
+    w.push(vopc(0xCA, 11, inline_u32(0))); // v_cmp_eq_u32 vcc, 0, v11
+    w.push(vop2(0x01, 10, 14, vgpr(10))); // v_cndmask_b32 v10, v10, v14, vcc
+
+    w.push(vop2(0x1B, 11, 3, inline_u32(31))); // v_and_b32 v11, 31, v3
+    w.push(vopc(0xCA, 11, inline_u32(0))); // v_cmp_eq_u32 vcc, 0, v11
+    w.push(vop2(0x01, 10, 14, vgpr(10))); // v_cndmask_b32 v10, v10, v14, vcc
+
+    // Outer cyan diamond ring: dist < 80 -> #18D8C0 (0xFFC0D818)
+    w.push(vop1(0x01, 14, LITERAL));
+    w.push(0xFFC0_D818);
+    w.push(vopc(0xC9, 7, LITERAL)); // v_cmp_lt_u32 vcc, 80, v7 -> wait: src0 < vsrc1!
+    // NOTE: VOPC encodes (src0 OP vsrc1), so v_cmp_lt_u32(src0, vsrc1) checks src0 < vsrc1!
+    // To check v7 < 80, use v_cmp_gt_u32(80, v7) -> 80 > v7!
+    w.pop();
+    w.push(vopc(0xCC, 7, LITERAL)); // v_cmp_gt_u32 vcc, 80, v7
+    w.push(80);
+    w.push(vop2(0x01, 10, 14, vgpr(10)));
+
+    // Cutout between ring and inner diamond: dist < 68 -> restore dark #0E161E (0xFF1E160E)
+    w.push(vop1(0x01, 14, LITERAL));
+    w.push(0xFF1E_160E);
+    w.push(vopc(0xCC, 7, LITERAL)); // 68 > v7
+    w.push(68);
+    w.push(vop2(0x01, 10, 14, vgpr(10)));
+
+    // Inner emerald diamond: dist < 56 -> #10B981 (0xFF81B910)
+    w.push(vop1(0x01, 14, LITERAL));
+    w.push(0xFF81_B910);
+    w.push(vopc(0xCC, 7, LITERAL)); // 56 > v7
+    w.push(56);
+    w.push(vop2(0x01, 10, 14, vgpr(10)));
+
+    // Center amber diamond: dist < 22 -> #F5A623 (0xFF23A6F5)
+    w.push(vop1(0x01, 14, LITERAL));
+    w.push(0xFF23_A6F5);
+    w.push(vopc(0xCC, 7, inline_u32(22))); // 22 > v7
+    w.push(vop2(0x01, 10, 14, vgpr(10)));
+
+    // Crisp 2px outer border: x < 2 || x >= 254 || y < 2 || y >= 254 -> #10B981
+    w.push(vop1(0x01, 14, LITERAL));
+    w.push(0xFF81_B910);
+    w.push(vopc(0xCC, 2, inline_u32(2))); // 2 > x
+    w.push(vop2(0x01, 10, 14, vgpr(10)));
+    w.push(vopc(0xCC, 3, inline_u32(2))); // 2 > y
+    w.push(vop2(0x01, 10, 14, vgpr(10)));
+    w.push(vopc(0xC9, 2, LITERAL)); // 253 < x (x >= 254)
+    w.push(253);
+    w.push(vop2(0x01, 10, 14, vgpr(10)));
+    w.push(vopc(0xC9, 3, LITERAL)); // 253 < y (y >= 254)
+    w.push(253);
+    w.push(vop2(0x01, 10, 14, vgpr(10)));
+
+    // Store RGBA8 pixel to UAV buffer s[4:7] at byte offset v4
+    w.extend(mubuf(0x1C, 10, 4, 4, true)); // buffer_store_dword v10, v4, s[4:7] offen
+    w.push(0xBF81_0000); // s_endpgm
+
+    let code: Vec<u8> = w.into_iter().flat_map(u32::to_le_bytes).collect();
+    NyxsShaderPackage {
+        stage: ShaderStage::Compute,
+        workgroup: [8, 8, 1],
+        code,
+        inputs: vec![
+            NyxsInput {
+                is_sgpr: false,
+                reg: 0,
+                kind: NyxsInputKind::ThreadIdInGroup(0),
+            },
+            NyxsInput {
+                is_sgpr: false,
+                reg: 1,
+                kind: NyxsInputKind::ThreadIdInGroup(1),
+            },
+            NyxsInput {
+                is_sgpr: true,
+                reg: 2,
+                kind: NyxsInputKind::GroupId(0),
+            },
+            NyxsInput {
+                is_sgpr: true,
+                reg: 3,
+                kind: NyxsInputKind::GroupId(1),
+            },
+        ],
+        exports: Vec::new(),
+        root_shapes: vec![NyxsRootShape::Constants(2), NyxsRootShape::Descriptor],
+        sgpr_bindings: vec![
+            (0, NyxsSgprBinding::Constant { field: 0, dword: 0 }),
+            (1, NyxsSgprBinding::Constant { field: 0, dword: 1 }),
+            (4, NyxsSgprBinding::Descriptor { field: 1, dword: 0 }),
+            (5, NyxsSgprBinding::Descriptor { field: 1, dword: 1 }),
+            (6, NyxsSgprBinding::Descriptor { field: 1, dword: 2 }),
+            (7, NyxsSgprBinding::Descriptor { field: 1, dword: 3 }),
+        ],
+        initialized_sgprs: None,
+        lds_dwords: 0,
+        wave64: false,
+        has_static_samplers: false,
+    }
+    .encode()
+}
+
+struct CodeEmitter {
+    base_rva: u32,
+    bytes: Vec<u8>,
+    rip32_fixups: Vec<(usize, u32)>,
+    rel32_patches: Vec<(usize, usize)>,
+}
+
+impl CodeEmitter {
+    fn new(base_rva: u32) -> Self {
+        Self {
+            base_rva,
+            bytes: Vec::new(),
+            rip32_fixups: Vec::new(),
+            rel32_patches: Vec::new(),
+        }
+    }
+
+    fn pos(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn emit(&mut self, slice: &[u8]) {
+        self.bytes.extend_from_slice(slice);
+    }
+
+    fn emit_rip_disp32(&mut self, target_rva: u32) {
+        let patch_pos = self.bytes.len();
+        self.bytes.extend_from_slice(&0i32.to_le_bytes());
+        self.rip32_fixups.push((patch_pos, target_rva));
+    }
+
+    fn emit_rel32_placeholder(&mut self) -> usize {
+        let patch_pos = self.bytes.len();
+        self.bytes.extend_from_slice(&0i32.to_le_bytes());
+        patch_pos
+    }
+
+    fn patch_rel32_to(&mut self, patch_pos: usize, target_pos: usize) {
+        self.rel32_patches.push((patch_pos, target_pos));
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for (patch_pos, target_rva) in self.rip32_fixups {
+            let next_ip_rva = self.base_rva + (patch_pos as u32) + 4;
+            let disp = (target_rva as i64) - (next_ip_rva as i64);
+            let disp32 = i32::try_from(disp).expect("RIP disp32 overflow");
+            self.bytes[patch_pos..patch_pos + 4].copy_from_slice(&disp32.to_le_bytes());
+        }
+        for (patch_pos, target_pos) in self.rel32_patches {
+            let next_ip = (patch_pos as i64) + 4;
+            let disp = (target_pos as i64) - next_ip;
+            let disp32 = i32::try_from(disp).expect("rel32 jump overflow");
+            self.bytes[patch_pos..patch_pos + 4].copy_from_slice(&disp32.to_le_bytes());
+        }
+        self.bytes
+    }
+}
+
+fn pod_bytes<T>(val: &T) -> &[u8] {
+    // SAFETY: Caller passes a `#[repr(C)]` POD struct with no uninitialized padding read issues.
+    unsafe { std::slice::from_raw_parts((val as *const T).cast::<u8>(), size_of::<T>()) }
+}
+
+/// Assemble the clean-room Win64 PE32+ executable for the built-in D3D12 homebrew demo.
+pub fn build_homebrew_guest_pe() -> Vec<u8> {
+    const IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
+    const TEXT_RVA: u32 = 0x1000;
+    const RDATA_RVA: u32 = 0x3000;
+    const IMAGE_SIZE: u32 = 0x5000;
+
+    let nyrs = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ],
+        static_samplers: Vec::new(),
+    }
+    .encode();
+    let nyxs = build_homebrew_compute_nyxs();
+
+    // Build `.rdata`:
+    // 0x00..0x64: 4 IMAGE_IMPORT_DESCRIPTORs (d3d12, dxgi, kernelbase, xinput1_4) + null terminator
+    // 0x64..: INT & IAT tables + Hint/Names + GUIDs + D3D12/DXGI descs + NYRS + NYXS
+    let mut rdata = vec![0u8; 0x2000];
+    let mut cursor = 0x100usize;
+
+    let push_align = |cur: &mut usize, align: usize| {
+        *cur = (*cur + align - 1) & !(align - 1);
+    };
+    let push_bytes = |buf: &mut Vec<u8>, cur: &mut usize, data: &[u8]| -> u32 {
+        let start = *cur;
+        buf[start..start + data.len()].copy_from_slice(data);
+        *cur += data.len();
+        RDATA_RVA + (start as u32)
+    };
+
+    struct DllSpec<'a> {
+        name: &'a [u8],
+        funcs: &'a [&'a str],
+    }
+    let specs = [
+        DllSpec {
+            name: b"d3d12.dll\0",
+            funcs: &["D3D12CreateDevice"],
+        },
+        DllSpec {
+            name: b"dxgi.dll\0",
+            funcs: &["CreateDXGIFactory2"],
+        },
+        DllSpec {
+            name: b"kernelbase.dll\0",
+            funcs: &["CreateEventA", "WaitForSingleObject", "Sleep"],
+        },
+        DllSpec {
+            name: b"xinput1_4.dll\0",
+            funcs: &["XInputGetState"],
+        },
+    ];
+
+    let mut iat_map: Vec<u32> = Vec::new();
+    for (dll_idx, spec) in specs.iter().enumerate() {
+        let dll_name_rva = push_bytes(&mut rdata, &mut cursor, spec.name);
+        push_align(&mut cursor, 8);
+        let int_off = cursor;
+        cursor += (spec.funcs.len() + 1) * 8;
+        let iat_off = cursor;
+        cursor += (spec.funcs.len() + 1) * 8;
+
+        for (fn_idx, fn_name) in spec.funcs.iter().enumerate() {
+            push_align(&mut cursor, 2);
+            let hn_rva = RDATA_RVA + (cursor as u32);
+            rdata[cursor..cursor + 2].copy_from_slice(&0u16.to_le_bytes());
+            cursor += 2;
+            rdata[cursor..cursor + fn_name.len()].copy_from_slice(fn_name.as_bytes());
+            cursor += fn_name.len();
+            rdata[cursor] = 0;
+            cursor += 1;
+
+            let int_slot = int_off + fn_idx * 8;
+            let iat_slot = iat_off + fn_idx * 8;
+            rdata[int_slot..int_slot + 8].copy_from_slice(&u64::from(hn_rva).to_le_bytes());
+            rdata[iat_slot..iat_slot + 8].copy_from_slice(&u64::from(hn_rva).to_le_bytes());
+            iat_map.push(RDATA_RVA + (iat_slot as u32));
+        }
+
+        let desc_off = dll_idx * 20;
+        rdata[desc_off..desc_off + 4].copy_from_slice(&(RDATA_RVA + int_off as u32).to_le_bytes());
+        rdata[desc_off + 12..desc_off + 16].copy_from_slice(&dll_name_rva.to_le_bytes());
+        rdata[desc_off + 16..desc_off + 20]
+            .copy_from_slice(&(RDATA_RVA + iat_off as u32).to_le_bytes());
+    }
+
+    let iat_d3d12_create_device = iat_map[0];
+    let iat_create_dxgi_factory2 = iat_map[1];
+    let iat_create_event_a = iat_map[2];
+    let iat_wait_for_single_object = iat_map[3];
+    let iat_sleep = iat_map[4];
+    let iat_xinput_get_state = iat_map[5];
+
+    // Static POD data in `.rdata`
+    push_align(&mut cursor, 16);
+    let iid_device_rva = push_bytes(&mut rdata, &mut cursor, pod_bytes(&IID_ID3D12DEVICE));
+    let iid_factory4_rva = push_bytes(&mut rdata, &mut cursor, pod_bytes(&IID_IDXGI_FACTORY4));
+    let iid_queue_rva = push_bytes(&mut rdata, &mut cursor, pod_bytes(&IID_ID3D12COMMAND_QUEUE));
+    let iid_alloc_rva = push_bytes(
+        &mut rdata,
+        &mut cursor,
+        pod_bytes(&IID_ID3D12COMMAND_ALLOCATOR),
+    );
+    let iid_cmdlist_rva = push_bytes(
+        &mut rdata,
+        &mut cursor,
+        pod_bytes(&IID_ID3D12GRAPHICS_COMMAND_LIST),
+    );
+    let iid_fence_rva = push_bytes(&mut rdata, &mut cursor, pod_bytes(&IID_ID3D12FENCE));
+    let iid_sc3_rva = push_bytes(&mut rdata, &mut cursor, pod_bytes(&IID_IDXGI_SWAP_CHAIN3));
+    let iid_res_rva = push_bytes(&mut rdata, &mut cursor, pod_bytes(&IID_ID3D12RESOURCE));
+    let iid_rs_rva = push_bytes(
+        &mut rdata,
+        &mut cursor,
+        pod_bytes(&IID_ID3D12ROOT_SIGNATURE),
+    );
+    let iid_pso_rva = push_bytes(
+        &mut rdata,
+        &mut cursor,
+        pod_bytes(&IID_ID3D12PIPELINE_STATE),
+    );
+
+    push_align(&mut cursor, 8);
+    let qdesc = D3D12_COMMAND_QUEUE_DESC {
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        ..Default::default()
+    };
+    let qdesc_rva = push_bytes(&mut rdata, &mut cursor, pod_bytes(&qdesc));
+
+    push_align(&mut cursor, 8);
+    let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+        width: DEMO_WIDTH,
+        height: DEMO_HEIGHT,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        stereo: 0,
+        sample_desc: DXGI_SAMPLE_DESC::default(),
+        buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        buffer_count: 2,
+        scaling: DXGI_SCALING_STRETCH,
+        swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        alpha_mode: DXGI_ALPHA_MODE_UNSPECIFIED,
+        flags: 0,
+    };
+    let sc_desc_rva = push_bytes(&mut rdata, &mut cursor, pod_bytes(&sc_desc));
+
+    push_align(&mut cursor, 8);
+    let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+    let default_hp_rva = push_bytes(&mut rdata, &mut cursor, pod_bytes(&default_hp));
+
+    push_align(&mut cursor, 8);
+    let uav_desc =
+        D3D12_RESOURCE_DESC::buffer(DEMO_UAV_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let uav_desc_rva = push_bytes(&mut rdata, &mut cursor, pod_bytes(&uav_desc));
+
+    let nyrs_rva = push_bytes(&mut rdata, &mut cursor, &nyrs);
+    let nyrs_len = nyrs.len() as u32;
+    push_align(&mut cursor, 8);
+    let nyxs_rva = push_bytes(&mut rdata, &mut cursor, &nyxs);
+    let nyxs_len = nyxs.len() as u32;
+    // Minimal 0-entry base relocation block so PeLoader allows relocation when ImageBase is occupied.
+    push_align(&mut cursor, 4);
+    let mut reloc_block = [0u8; 8];
+    reloc_block[0..4].copy_from_slice(&TEXT_RVA.to_le_bytes());
+    reloc_block[4..8].copy_from_slice(&8u32.to_le_bytes());
+    let reloc_rva = push_bytes(&mut rdata, &mut cursor, &reloc_block);
+    assert!(cursor <= 0x2000, ".rdata exceeded 0x2000 bytes");
+    rdata.truncate(0x2000);
+
+    // Build `.text` (Win64 ABI native x86-64)
+    let mut c = CodeEmitter::new(TEXT_RVA);
+    // Save 8 callee-saved regs (64B) + sub rsp, 0x1E8 => RSP % 16 == 0.
+    // Stack slots:
+    // [rsp + 0x20]..[rsp + 0x38]: Win64 stack args 5..8
+    // [rsp + 0x40]: tmp_ptr (8B)
+    // [rsp + 0x48]: cmd_alloc (8B)
+    // [rsp + 0x50]: root_sig (8B)
+    // [rsp + 0x58]: pso (8B)
+    // [rsp + 0x60]: bb_ptr (8B)
+    // [rsp + 0x68]: fence_val (8B)
+    // [rsp + 0x70]: uav_gpu_va (8B)
+    // [rsp + 0x78]: consts[2] (8B)
+    // [rsp + 0x80]: xinput_state (16B)
+    // [rsp + 0x90]: pso_desc (48B)
+    // [rsp + 0xC0]: barrier (24B)
+    // [rsp + 0xE0]: dst_copy_loc (48B)
+    // [rsp + 0x110]: src_copy_loc (48B)
+    c.emit(&[
+        0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+    ]);
+    c.emit(&[0x48, 0x81, 0xEC, 0xE8, 0x01, 0x00, 0x00]); // sub rsp, 0x1E8
+
+    // Helper closures for x86-64 emission:
+    let emit_lea_rip = |c: &mut CodeEmitter, reg: u8, rva: u32| {
+        // lea r64, [rip + disp32] (reg in 0..7 -> REX.W = 0x48, reg in 8..15 -> 0x4C)
+        let rex = if reg >= 8 { 0x4C } else { 0x48 };
+        let modrm = 0x05 | ((reg & 7) << 3);
+        c.emit(&[rex, 0x8D, modrm]);
+        c.emit_rip_disp32(rva);
+    };
+    let emit_call_iat = |c: &mut CodeEmitter, iat_rva: u32| {
+        c.emit(&[0xFF, 0x15]);
+        c.emit_rip_disp32(iat_rva);
+    };
+    let emit_lea_rsp = |c: &mut CodeEmitter, reg: u8, off: u32| {
+        let rex = if reg >= 8 { 0x4C } else { 0x48 };
+        let modrm = 0x84 | ((reg & 7) << 3);
+        c.emit(&[rex, 0x8D, modrm, 0x24]);
+        c.emit(&off.to_le_bytes());
+    };
+    let emit_mov_rsp_load = |c: &mut CodeEmitter, reg: u8, off: u32| {
+        let rex = if reg >= 8 { 0x4C } else { 0x48 };
+        let modrm = 0x84 | ((reg & 7) << 3);
+        c.emit(&[rex, 0x8B, modrm, 0x24]);
+        c.emit(&off.to_le_bytes());
+    };
+    let emit_mov_rsp_store = |c: &mut CodeEmitter, off: u32, reg: u8| {
+        let rex = if reg >= 8 { 0x4C } else { 0x48 };
+        let modrm = 0x84 | ((reg & 7) << 3);
+        c.emit(&[rex, 0x89, modrm, 0x24]);
+        c.emit(&off.to_le_bytes());
+    };
+    // Call COM method on `obj_reg` (one of r12..r15, rbx, rbp, rsi) at vtable byte offset `vt_off`:
+    // mov rax, [obj_reg]; call [rax + vt_off]
+    let emit_com_call = |c: &mut CodeEmitter, obj_reg: u8, vt_off: usize| {
+        let rex = if obj_reg >= 8 { 0x49 } else { 0x48 };
+        let rm = obj_reg & 7;
+        match rm {
+            4 => c.emit(&[rex, 0x8B, 0x04, 0x24]), // [rsp] / [r12] needs SIB
+            5 => c.emit(&[rex, 0x8B, 0x45, 0x00]), // [rbp+0] / [r13+0] needs disp8=0
+            _ => c.emit(&[rex, 0x8B, rm]),
+        }
+        c.emit(&[0xFF, 0x90]); // call [rax + disp32]
+        c.emit(&(vt_off as u32).to_le_bytes());
+    };
+
+    // 1. D3D12CreateDevice(NULL, 0xB000, &IID_ID3D12Device, &tmp_ptr) -> r12
+    c.emit(&[0x31, 0xC9]); // xor ecx, ecx
+    c.emit(&[0xBA, 0x00, 0xB0, 0x00, 0x00]); // mov edx, 0xB000
+    emit_lea_rip(&mut c, 8, iid_device_rva); // r8 = &IID_ID3D12Device
+    emit_lea_rsp(&mut c, 9, 0x40); // r9 = &tmp_ptr
+    emit_call_iat(&mut c, iat_d3d12_create_device);
+    emit_mov_rsp_load(&mut c, 12, 0x40); // r12 = device
+
+    // 2. CreateDXGIFactory2(0, &IID_IDXGIFactory4, &tmp_ptr) -> rbp (factory)
+    c.emit(&[0x31, 0xC9]); // xor ecx, ecx
+    emit_lea_rip(&mut c, 2, iid_factory4_rva); // rdx
+    emit_lea_rsp(&mut c, 8, 0x40); // r8 = &tmp_ptr
+    emit_call_iat(&mut c, iat_create_dxgi_factory2);
+    emit_mov_rsp_load(&mut c, 5, 0x40); // rbp = factory
+
+    // 3. device->CreateCommandQueue(&qdesc, &IID_ID3D12CommandQueue, &tmp_ptr) -> r13
+    c.emit(&[0x4C, 0x89, 0xE1]); // mov rcx, r12
+    emit_lea_rip(&mut c, 2, qdesc_rva); // rdx
+    emit_lea_rip(&mut c, 8, iid_queue_rva); // r8
+    emit_lea_rsp(&mut c, 9, 0x40); // r9
+    emit_com_call(
+        &mut c,
+        12,
+        offset_of!(ID3D12DeviceVtbl, create_command_queue),
+    );
+    emit_mov_rsp_load(&mut c, 13, 0x40); // r13 = queue
+
+    // 4. factory->CreateSwapChainForHwnd(queue, NULL, &sc_desc, NULL, NULL, &tmp_ptr) -> r14
+    c.emit(&[0x48, 0x89, 0xE9]); // mov rcx, rbp
+    c.emit(&[0x4C, 0x89, 0xEA]); // mov rdx, r13 (queue)
+    c.emit(&[0x45, 0x31, 0xC0]); // xor r8d, r8d (hwnd = NULL)
+    emit_lea_rip(&mut c, 9, sc_desc_rva); // r9 = &sc_desc
+    c.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // [rsp+0x20] = NULL
+    c.emit(&[0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0]); // [rsp+0x28] = NULL
+    emit_lea_rsp(&mut c, 0, 0x40); // rax = &tmp_ptr
+    c.emit(&[0x48, 0x89, 0x44, 0x24, 0x30]); // [rsp+0x30] = &tmp_ptr
+    emit_com_call(
+        &mut c,
+        5,
+        offset_of!(IDXGIFactory4Vtbl, create_swap_chain_for_hwnd),
+    );
+    // QueryInterface(&IID_IDXGISwapChain3, &tmp_ptr) -> r14
+    emit_mov_rsp_load(&mut c, 1, 0x40); // rcx = sc
+    emit_lea_rip(&mut c, 2, iid_sc3_rva); // rdx
+    emit_lea_rsp(&mut c, 8, 0x40); // r8
+    emit_com_call(&mut c, 1, offset_of!(IUnknownVtbl, query_interface));
+    emit_mov_rsp_load(&mut c, 14, 0x40); // r14 = IDXGISwapChain3
+
+    // 5. device->CreateCommandAllocator(DIRECT, &IID, &cmd_alloc)
+    c.emit(&[0x4C, 0x89, 0xE1]); // mov rcx, r12
+    c.emit(&[0x31, 0xD2]); // xor edx, edx (DIRECT = 0)
+    emit_lea_rip(&mut c, 8, iid_alloc_rva);
+    emit_lea_rsp(&mut c, 9, 0x48);
+    emit_com_call(
+        &mut c,
+        12,
+        offset_of!(ID3D12DeviceVtbl, create_command_allocator),
+    );
+
+    // 6. device->CreateRootSignature(0, nyrs, nyrs_len, &IID, &root_sig)
+    c.emit(&[0x4C, 0x89, 0xE1]); // mov rcx, r12
+    c.emit(&[0x31, 0xD2]); // xor edx, edx
+    emit_lea_rip(&mut c, 8, nyrs_rva);
+    c.emit(&[0x41, 0xB9]); // mov r9d, nyrs_len
+    c.emit(&nyrs_len.to_le_bytes());
+    emit_lea_rip(&mut c, 0, iid_rs_rva);
+    c.emit(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+    emit_lea_rsp(&mut c, 0, 0x50);
+    c.emit(&[0x48, 0x89, 0x44, 0x24, 0x28]);
+    emit_com_call(
+        &mut c,
+        12,
+        offset_of!(ID3D12DeviceVtbl, create_root_signature),
+    );
+
+    // 7. Fill D3D12_COMPUTE_PIPELINE_STATE_DESC at [rsp + 0x90] and CreateComputePipelineState
+    // Zero 48 bytes at [rsp+0x90]
+    for off in (0x90..0xC0).step_by(8) {
+        c.emit(&[0x48, 0xC7, 0x84, 0x24]);
+        c.emit(&(off as u32).to_le_bytes());
+        c.emit(&0u32.to_le_bytes());
+    }
+    emit_mov_rsp_load(&mut c, 0, 0x50); // rax = root_sig
+    emit_mov_rsp_store(
+        &mut c,
+        0x90 + offset_of!(D3D12_COMPUTE_PIPELINE_STATE_DESC, root_signature) as u32,
+        0,
+    );
+    emit_lea_rip(&mut c, 0, nyxs_rva);
+    emit_mov_rsp_store(
+        &mut c,
+        0x90 + offset_of!(D3D12_COMPUTE_PIPELINE_STATE_DESC, cs) as u32
+            + offset_of!(D3D12_SHADER_BYTECODE, shader_bytecode) as u32,
+        0,
+    );
+    c.emit(&[0xB8]); // mov eax, nyxs_len
+    c.emit(&nyxs_len.to_le_bytes());
+    emit_mov_rsp_store(
+        &mut c,
+        0x90 + offset_of!(D3D12_COMPUTE_PIPELINE_STATE_DESC, cs) as u32
+            + offset_of!(D3D12_SHADER_BYTECODE, byte_length) as u32,
+        0,
+    );
+    c.emit(&[0x4C, 0x89, 0xE1]); // mov rcx, r12
+    emit_lea_rsp(&mut c, 2, 0x90); // rdx = &pso_desc
+    emit_lea_rip(&mut c, 8, iid_pso_rva); // r8
+    emit_lea_rsp(&mut c, 9, 0x58); // r9 = &pso
+    emit_com_call(
+        &mut c,
+        12,
+        offset_of!(ID3D12DeviceVtbl, create_compute_pipeline_state),
+    );
+
+    // 8. device->CreateCommandList(0, DIRECT, cmd_alloc, pso, &IID, &tmp_ptr) -> r15
+    c.emit(&[0x4C, 0x89, 0xE1]); // mov rcx, r12
+    c.emit(&[0x31, 0xD2]); // xor edx, edx (node_mask = 0)
+    c.emit(&[0x45, 0x31, 0xC0]); // xor r8d, r8d (DIRECT = 0)
+    emit_mov_rsp_load(&mut c, 9, 0x48); // r9 = cmd_alloc
+    emit_mov_rsp_load(&mut c, 0, 0x58); // rax = pso
+    c.emit(&[0x48, 0x89, 0x44, 0x24, 0x20]); // [rsp+0x20] = pso
+    emit_lea_rip(&mut c, 0, iid_cmdlist_rva);
+    c.emit(&[0x48, 0x89, 0x44, 0x24, 0x28]); // [rsp+0x28] = &IID
+    emit_lea_rsp(&mut c, 0, 0x40);
+    c.emit(&[0x48, 0x89, 0x44, 0x24, 0x30]); // [rsp+0x30] = &tmp_ptr
+    emit_com_call(
+        &mut c,
+        12,
+        offset_of!(ID3D12DeviceVtbl, create_command_list),
+    );
+    emit_mov_rsp_load(&mut c, 15, 0x40); // r15 = cmd_list
+    // Close initial command list so loop starts cleanly with Reset
+    c.emit(&[0x4C, 0x89, 0xF9]); // mov rcx, r15
+    emit_com_call(&mut c, 15, offset_of!(ID3D12GraphicsCommandListVtbl, close));
+
+    // 9. device->CreateCommittedResource(&default_hp, NONE, &uav_desc, UAV, NULL, &IID, &tmp_ptr) -> rbx
+    c.emit(&[0x4C, 0x89, 0xE1]); // mov rcx, r12
+    emit_lea_rip(&mut c, 2, default_hp_rva); // rdx
+    c.emit(&[0x45, 0x31, 0xC0]); // xor r8d, r8d (HEAP_FLAG_NONE)
+    emit_lea_rip(&mut c, 9, uav_desc_rva); // r9
+    c.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20]);
+    c.emit(&D3D12_RESOURCE_STATE_UNORDERED_ACCESS.to_le_bytes());
+    c.emit(&[0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0]);
+    emit_lea_rip(&mut c, 0, iid_res_rva);
+    c.emit(&[0x48, 0x89, 0x44, 0x24, 0x30]);
+    emit_lea_rsp(&mut c, 0, 0x40);
+    c.emit(&[0x48, 0x89, 0x44, 0x24, 0x38]);
+    emit_com_call(
+        &mut c,
+        12,
+        offset_of!(ID3D12DeviceVtbl, create_committed_resource),
+    );
+    emit_mov_rsp_load(&mut c, 3, 0x40); // rbx = uav_buf
+
+    // uav_gpu_va = uav_buf->GetGPUVirtualAddress() -> [rsp + 0x70]
+    c.emit(&[0x48, 0x89, 0xD9]); // mov rcx, rbx
+    emit_com_call(
+        &mut c,
+        3,
+        offset_of!(ID3D12ResourceVtbl, get_gpu_virtual_address),
+    );
+    emit_mov_rsp_store(&mut c, 0x70, 0);
+
+    // 10. device->CreateFence(0, NONE, &IID, &tmp_ptr) -> rsi
+    c.emit(&[0x4C, 0x89, 0xE1]); // mov rcx, r12
+    c.emit(&[0x31, 0xD2]); // xor edx, edx
+    c.emit(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+    emit_lea_rip(&mut c, 9, iid_fence_rva); // r9
+    emit_lea_rsp(&mut c, 0, 0x40);
+    c.emit(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+    emit_com_call(&mut c, 12, offset_of!(ID3D12DeviceVtbl, create_fence));
+    emit_mov_rsp_load(&mut c, 6, 0x40); // rsi = fence
+
+    // CreateEventA(NULL, FALSE, FALSE, NULL) -> rdi
+    c.emit(&[0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]);
+    emit_call_iat(&mut c, iat_create_event_a);
+    c.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax (event)
+
+    // fence_val = 0 at [rsp + 0x68]
+    c.emit(&[0x48, 0xC7, 0x44, 0x24, 0x68, 0, 0, 0, 0]);
+
+    // ==================== FRAME LOOP ====================
+    let loop_top = c.pos();
+
+    // Poll XInputGetState(0, &xinput_state):
+    // Zero xinput_state [rsp+0x80..0x90] first so disconnected controller = neutral (0, 0)
+    c.emit(&[0x48, 0xC7, 0x84, 0x24, 0x80, 0, 0, 0, 0, 0, 0, 0]);
+    c.emit(&[0x48, 0xC7, 0x84, 0x24, 0x88, 0, 0, 0, 0, 0, 0, 0]);
+    c.emit(&[0x31, 0xC9]); // xor ecx, ecx
+    emit_lea_rsp(&mut c, 2, 0x80); // rdx = &xinput_state
+    emit_call_iat(&mut c, iat_xinput_get_state);
+
+    // Compute offset_x (edx) and offset_y (r8d) from wButtons ([rsp + 0x84] = u16):
+    // D-pad bits: UP=0x0001, DOWN=0x0002, LEFT=0x0004, RIGHT=0x0008
+    c.emit(&[0x0F, 0xB7, 0x84, 0x24, 0x84, 0, 0, 0]); // movzx eax, word ptr [rsp+0x84]
+    c.emit(&[0x31, 0xD2]); // xor edx, edx (offset_x = 0)
+    c.emit(&[0x45, 0x31, 0xC0]); // xor r8d, r8d (offset_y = 0)
+    // if LEFT (0x04): edx -= 24
+    c.emit(&[0xA8, 0x04, 0x74, 0x03, 0x83, 0xEA, 0x18]);
+    // if RIGHT (0x08): edx += 24
+    c.emit(&[0xA8, 0x08, 0x74, 0x03, 0x83, 0xC2, 0x18]);
+    // if UP (0x01): r8d -= 24
+    c.emit(&[0xA8, 0x01, 0x74, 0x04, 0x41, 0x83, 0xE8, 0x18]);
+    // if DOWN (0x02): r8d += 24
+    c.emit(&[0xA8, 0x02, 0x74, 0x04, 0x41, 0x83, 0xC0, 0x18]);
+    // Store consts[0] = edx, consts[1] = r8d at [rsp + 0x78]
+    c.emit(&[0x89, 0x54, 0x24, 0x78]);
+    c.emit(&[0x44, 0x89, 0x44, 0x24, 0x7C]);
+
+    // GetCurrentBackBufferIndex() -> eax, then GetBuffer(eax, &IID_ID3D12Resource, &bb_ptr)
+    c.emit(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
+    emit_com_call(
+        &mut c,
+        14,
+        offset_of!(IDXGISwapChain3Vtbl, get_current_back_buffer_index),
+    );
+    c.emit(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
+    c.emit(&[0x89, 0xC2]); // mov edx, eax
+    emit_lea_rip(&mut c, 8, iid_res_rva); // r8
+    emit_lea_rsp(&mut c, 9, 0x60); // r9 = &bb_ptr
+    emit_com_call(&mut c, 14, offset_of!(IDXGISwapChain3Vtbl, get_buffer));
+
+    // cmd_alloc->Reset()
+    emit_mov_rsp_load(&mut c, 1, 0x48);
+    emit_com_call(&mut c, 1, offset_of!(ID3D12CommandAllocatorVtbl, reset));
+
+    // cmd_list->Reset(cmd_alloc, pso)
+    c.emit(&[0x4C, 0x89, 0xF9]); // mov rcx, r15
+    emit_mov_rsp_load(&mut c, 2, 0x48); // rdx = cmd_alloc
+    emit_mov_rsp_load(&mut c, 8, 0x58); // r8 = pso
+    emit_com_call(&mut c, 15, offset_of!(ID3D12GraphicsCommandListVtbl, reset));
+
+    // SetComputeRootSignature(root_sig)
+    c.emit(&[0x4C, 0x89, 0xF9]); // mov rcx, r15
+    emit_mov_rsp_load(&mut c, 2, 0x50); // rdx = root_sig
+    emit_com_call(
+        &mut c,
+        15,
+        offset_of!(ID3D12GraphicsCommandListVtbl, set_compute_root_signature),
+    );
+
+    // SetComputeRoot32BitConstants(0, 2, &consts, 0)
+    c.emit(&[0x4C, 0x89, 0xF9]); // mov rcx, r15
+    c.emit(&[0x31, 0xD2]); // xor edx, edx (param 0)
+    c.emit(&[0x41, 0xB8, 2, 0, 0, 0]); // mov r8d, 2
+    emit_lea_rsp(&mut c, 9, 0x78); // r9 = &consts
+    c.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // offset = 0
+    emit_com_call(
+        &mut c,
+        15,
+        offset_of!(
+            ID3D12GraphicsCommandListVtbl,
+            set_compute_root_32bit_constants
+        ),
+    );
+
+    // SetComputeRootUnorderedAccessView(1, uav_gpu_va)
+    c.emit(&[0x4C, 0x89, 0xF9]); // mov rcx, r15
+    c.emit(&[0xBA, 1, 0, 0, 0]); // mov edx, 1
+    emit_mov_rsp_load(&mut c, 8, 0x70); // r8 = uav_gpu_va
+    emit_com_call(
+        &mut c,
+        15,
+        offset_of!(
+            ID3D12GraphicsCommandListVtbl,
+            set_compute_root_unordered_access_view
+        ),
+    );
+
+    // Dispatch(32, 32, 1) -> 256x256 threads
+    c.emit(&[0x4C, 0x89, 0xF9]); // mov rcx, r15
+    c.emit(&[0xBA, 32, 0, 0, 0]); // edx = 32
+    c.emit(&[0x41, 0xB8, 32, 0, 0, 0]); // r8d = 32
+    c.emit(&[0x41, 0xB9, 1, 0, 0, 0]); // r9d = 1
+    emit_com_call(
+        &mut c,
+        15,
+        offset_of!(ID3D12GraphicsCommandListVtbl, dispatch),
+    );
+
+    // Helper to emit a single Transition barrier at [rsp + 0xC0] and call ResourceBarrier(1, &barrier)
+    let emit_barrier =
+        |c: &mut CodeEmitter, res_off_or_rbx: Option<u32>, before: u32, after: u32| {
+            // Zero 24 bytes at [rsp+0xC0]
+            for off in (0xC0..0xD8).step_by(8) {
+                c.emit(&[0x48, 0xC7, 0x84, 0x24]);
+                c.emit(&(off as u32).to_le_bytes());
+                c.emit(&0u32.to_le_bytes());
+            }
+            // resource = rbx or [rsp+off]
+            if let Some(off) = res_off_or_rbx {
+                emit_mov_rsp_load(c, 0, off);
+            } else {
+                c.emit(&[0x48, 0x89, 0xD8]); // mov rax, rbx
+            }
+            emit_mov_rsp_store(c, 0xC8, 0); // transition.resource at +8
+            // subresource at +16
+            c.emit(&[0xC7, 0x84, 0x24]);
+            c.emit(&0xD0u32.to_le_bytes());
+            c.emit(&D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES.to_le_bytes());
+            // state_before at +20
+            c.emit(&[0xC7, 0x84, 0x24]);
+            c.emit(&0xD4u32.to_le_bytes());
+            c.emit(&before.to_le_bytes());
+            // state_after at +24? Wait: let's check size_of::<D3D12_RESOURCE_BARRIER>()!
+            // ty(4) + flags(4) + resource(8) + subresource(4) + state_before(4) + state_after(4) = 28 -> padded to 32!
+            c.emit(&[0xC7, 0x84, 0x24]);
+            c.emit(&0xD8u32.to_le_bytes());
+            c.emit(&after.to_le_bytes());
+
+            c.emit(&[0x4C, 0x89, 0xF9]); // mov rcx, r15
+            c.emit(&[0xBA, 1, 0, 0, 0]); // edx = 1
+            emit_lea_rsp(c, 8, 0xC0); // r8 = &barrier
+            emit_com_call(
+                c,
+                15,
+                offset_of!(ID3D12GraphicsCommandListVtbl, resource_barrier),
+            );
+        };
+
+    // Transition uav_buf: UAV -> COPY_SOURCE; back_buffer: COMMON -> COPY_DEST
+    emit_barrier(
+        &mut c,
+        None,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    );
+    emit_barrier(
+        &mut c,
+        Some(0x60),
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+
+    // Fill dst_copy_loc ([rsp + 0xE0], 48B) = SubresourceIndex(bb_ptr, 0)
+    // and src_copy_loc ([rsp + 0x110], 48B) = PlacedFootprint(uav_buf, 256x256 RGBA8 row_pitch=1024)
+    for off in (0xE0..0x140).step_by(8) {
+        c.emit(&[0x48, 0xC7, 0x84, 0x24]);
+        c.emit(&(off as u32).to_le_bytes());
+        c.emit(&0u32.to_le_bytes());
+    }
+    emit_mov_rsp_load(&mut c, 0, 0x60); // bb_ptr
+    emit_mov_rsp_store(
+        &mut c,
+        0xE0 + offset_of!(D3D12_TEXTURE_COPY_LOCATION, resource) as u32,
+        0,
+    );
+    // dst.ty = 0 (SUBRESOURCE_INDEX) already zeroed
+
+    // src.resource = uav_buf (rbx), src.ty = 1 (PLACED_FOOTPRINT)
+    emit_mov_rsp_store(
+        &mut c,
+        0x110 + offset_of!(D3D12_TEXTURE_COPY_LOCATION, resource) as u32,
+        3,
+    );
+    let src_ty_off = 0x110 + offset_of!(D3D12_TEXTURE_COPY_LOCATION, ty) as u32;
+    c.emit(&[0xC7, 0x84, 0x24]);
+    c.emit(&src_ty_off.to_le_bytes());
+    c.emit(&1u32.to_le_bytes());
+
+    let fp_base = 0x110 + offset_of!(D3D12_TEXTURE_COPY_LOCATION, u) as u32;
+    let fp_fmt_off = fp_base + offset_of!(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, format) as u32;
+    let fp_w_off = fp_base + offset_of!(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, width) as u32;
+    let fp_h_off = fp_base + offset_of!(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, height) as u32;
+    let fp_d_off = fp_base + offset_of!(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, depth) as u32;
+    let fp_rp_off = fp_base + offset_of!(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, row_pitch) as u32;
+
+    for (off, val) in [
+        (fp_fmt_off, DXGI_FORMAT_R8G8B8A8_UNORM),
+        (fp_w_off, DEMO_WIDTH),
+        (fp_h_off, DEMO_HEIGHT),
+        (fp_d_off, 1),
+        (fp_rp_off, DEMO_WIDTH * 4),
+    ] {
+        c.emit(&[0xC7, 0x84, 0x24]);
+        c.emit(&off.to_le_bytes());
+        c.emit(&val.to_le_bytes());
+    }
+
+    // CopyTextureRegion(&dst, 0, 0, 0, &src, NULL)
+    c.emit(&[0x4C, 0x89, 0xF9]); // mov rcx, r15
+    emit_lea_rsp(&mut c, 2, 0xE0); // rdx = &dst
+    c.emit(&[0x45, 0x31, 0xC0]); // r8d = 0
+    c.emit(&[0x45, 0x31, 0xC9]); // r9d = 0
+    c.emit(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // dst_z = 0
+    emit_lea_rsp(&mut c, 0, 0x110);
+    c.emit(&[0x48, 0x89, 0x44, 0x24, 0x28]); // src
+    c.emit(&[0x48, 0xC7, 0x44, 0x24, 0x30, 0, 0, 0, 0]); // src_box = NULL
+    emit_com_call(
+        &mut c,
+        15,
+        offset_of!(ID3D12GraphicsCommandListVtbl, copy_texture_region),
+    );
+
+    // Transition back: bb_ptr COPY_DEST -> COMMON; uav_buf COPY_SOURCE -> UAV
+    emit_barrier(
+        &mut c,
+        Some(0x60),
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    emit_barrier(
+        &mut c,
+        None,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+
+    // Release bb_ptr (from GetBuffer)
+    emit_mov_rsp_load(&mut c, 1, 0x60);
+    emit_com_call(&mut c, 1, offset_of!(IUnknownVtbl, release));
+
+    // cmd_list->Close()
+    c.emit(&[0x4C, 0x89, 0xF9]);
+    emit_com_call(&mut c, 15, offset_of!(ID3D12GraphicsCommandListVtbl, close));
+
+    // queue->ExecuteCommandLists(1, &cmd_list)
+    emit_mov_rsp_store(&mut c, 0x40, 15);
+    c.emit(&[0x4C, 0x89, 0xE9]); // mov rcx, r13
+    c.emit(&[0xBA, 1, 0, 0, 0]); // edx = 1
+    emit_lea_rsp(&mut c, 8, 0x40); // r8 = &cmd_list
+    emit_com_call(
+        &mut c,
+        13,
+        offset_of!(ID3D12CommandQueueVtbl, execute_command_lists),
+    );
+
+    // fence_val += 1; queue->Signal(fence, fence_val)
+    c.emit(&[0x48, 0xFF, 0x44, 0x24, 0x68]); // inc qword ptr [rsp+0x68]
+    c.emit(&[0x4C, 0x89, 0xE9]); // mov rcx, r13
+    c.emit(&[0x48, 0x89, 0xF2]); // mov rdx, rsi
+    emit_mov_rsp_load(&mut c, 8, 0x68); // r8 = fence_val
+    emit_com_call(&mut c, 13, offset_of!(ID3D12CommandQueueVtbl, signal));
+
+    // fence->SetEventOnCompletion(fence_val, event)
+    c.emit(&[0x48, 0x89, 0xF1]); // mov rcx, rsi
+    emit_mov_rsp_load(&mut c, 2, 0x68); // rdx = fence_val
+    c.emit(&[0x49, 0x89, 0xF8]); // mov r8, rdi (event)
+    emit_com_call(
+        &mut c,
+        6,
+        offset_of!(ID3D12FenceVtbl, set_event_on_completion),
+    );
+
+    // WaitForSingleObject(event, INFINITE)
+    c.emit(&[0x48, 0x89, 0xF9]); // mov rcx, rdi
+    c.emit(&[0xBA, 0xFF, 0xFF, 0xFF, 0xFF]); // mov edx, 0xFFFFFFFF
+    emit_call_iat(&mut c, iat_wait_for_single_object);
+
+    // swap_chain->Present(0, 0); if eax < 0 -> exit loop!
+    c.emit(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
+    c.emit(&[0x31, 0xD2]); // xor edx, edx
+    c.emit(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+    emit_com_call(&mut c, 14, offset_of!(IDXGISwapChain3Vtbl, present));
+    c.emit(&[0x85, 0xC0]); // test eax, eax
+    c.emit(&[0x0F, 0x88]); // js exit_loop
+    let js_exit = c.emit_rel32_placeholder();
+
+    // Sleep(16) (~60 FPS pacing when interactive)
+    c.emit(&[0xB9, 16, 0, 0, 0]);
+    emit_call_iat(&mut c, iat_sleep);
+
+    // jmp loop_top
+    c.emit(&[0xE9]);
+    let jmp_top = c.emit_rel32_placeholder();
+    c.patch_rel32_to(jmp_top, loop_top);
+
+    let exit_pos = c.pos();
+    c.patch_rel32_to(js_exit, exit_pos);
+
+    // Epilogue: return 0
+    c.emit(&[0x31, 0xC0]); // xor eax, eax
+    c.emit(&[0x48, 0x81, 0xC4, 0xE8, 0x01, 0x00, 0x00]); // add rsp, 0x1E8
+    c.emit(&[
+        0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0x5B, 0xC3,
+    ]);
+
+    let mut text_sec = c.finish();
+    assert!(text_sec.len() <= 0x2000, ".text exceeded 0x2000 bytes");
+    text_sec.resize(0x2000, 0);
+
+    // Assemble PE32+ image
+    const HEADERS_RAW: u32 = 0x200;
+    const TEXT_RAW: u32 = 0x200;
+    const RDATA_RAW: u32 = 0x2200;
+    const TOTAL_FILE: usize = 0x4200;
+
+    let mut pe = vec![0u8; TOTAL_FILE];
+    pe[0..2].copy_from_slice(b"MZ");
+    let pe_off: usize = 0x80;
+    pe[0x3C..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+    pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+
+    let coff = pe_off + 4;
+    pe[coff..coff + 2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+    pe[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes()); // 2 sections
+    pe[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes()); // OptionalHeader size
+    pe[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes()); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    let opt = coff + 20;
+    pe[opt..opt + 2].copy_from_slice(&IMAGE_NT_OPTIONAL_HDR64_MAGIC.to_le_bytes());
+    pe[opt + 16..opt + 20].copy_from_slice(&TEXT_RVA.to_le_bytes()); // AddressOfEntryPoint
+    pe[opt + 24..opt + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+    pe[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+    pe[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+    pe[opt + 56..opt + 60].copy_from_slice(&IMAGE_SIZE.to_le_bytes());
+    pe[opt + 60..opt + 64].copy_from_slice(&HEADERS_RAW.to_le_bytes());
+    pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Windows CUI
+    pe[opt + 70..opt + 72].copy_from_slice(&0x0160u16.to_le_bytes()); // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+    pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+
+    let dd = opt + 112;
+    let imp_off = dd + IMAGE_DIRECTORY_ENTRY_IMPORT * 8;
+    pe[imp_off..imp_off + 4].copy_from_slice(&RDATA_RVA.to_le_bytes());
+    pe[imp_off + 4..imp_off + 8].copy_from_slice(&100u32.to_le_bytes());
+
+    let reloc_dir_off = dd + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8;
+    pe[reloc_dir_off..reloc_dir_off + 4].copy_from_slice(&reloc_rva.to_le_bytes());
+    pe[reloc_dir_off + 4..reloc_dir_off + 8].copy_from_slice(&8u32.to_le_bytes());
+
+    let iat_dir_off = dd + IMAGE_DIRECTORY_ENTRY_IAT * 8;
+    pe[iat_dir_off..iat_dir_off + 4].copy_from_slice(&RDATA_RVA.to_le_bytes());
+    pe[iat_dir_off + 4..iat_dir_off + 8].copy_from_slice(&0x1000u32.to_le_bytes());
+
+    let sec = opt + 240;
+    let write_sec = |buf: &mut [u8],
+                     idx: usize,
+                     name: &[u8; 8],
+                     vsize: u32,
+                     rva: u32,
+                     rsize: u32,
+                     roff: u32,
+                     chars: u32| {
+        let off = sec + idx * 40;
+        buf[off..off + 8].copy_from_slice(name);
+        buf[off + 8..off + 12].copy_from_slice(&vsize.to_le_bytes());
+        buf[off + 12..off + 16].copy_from_slice(&rva.to_le_bytes());
+        buf[off + 16..off + 20].copy_from_slice(&rsize.to_le_bytes());
+        buf[off + 20..off + 24].copy_from_slice(&roff.to_le_bytes());
+        buf[off + 36..off + 40].copy_from_slice(&chars.to_le_bytes());
+    };
+    write_sec(
+        &mut pe,
+        0,
+        b".text\0\0\0",
+        0x2000,
+        TEXT_RVA,
+        0x2000,
+        TEXT_RAW,
+        IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+    );
+    write_sec(
+        &mut pe,
+        1,
+        b".rdata\0\0",
+        0x2000,
+        RDATA_RVA,
+        0x2000,
+        RDATA_RAW,
+        IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+    );
+
+    pe[TEXT_RAW as usize..TEXT_RAW as usize + 0x2000].copy_from_slice(&text_sec);
+    pe[RDATA_RAW as usize..RDATA_RAW as usize + 0x2000].copy_from_slice(&rdata);
+    pe
+}
+
+pub(super) fn build_homebrew_szvd(dest_szvd: &Path) -> Result<()> {
+    let stage = TempDir::new("homebrew-stage")?;
+    let config_xml = concat!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n",
+        "<Game configVersion=\"1\">\n",
+        "  <Identity Name=\"Nyxia.HomebrewDemo\" Publisher=\"CN=Nyxia\" Version=\"0.1.0.0\"/>\n",
+        "  <ExecutableList>\n",
+        "    <Executable Name=\"nyxia_demo.exe\" TargetDeviceFamily=\"XboxScarlett\"/>\n",
+        "  </ExecutableList>\n",
+        "  <ShellVisuals DefaultDisplayName=\"Nyxia D3D12 Homebrew\"/>\n",
+        "</Game>\n",
+    );
+    fs::write(stage.path().join("MicrosoftGame.config"), config_xml)?;
+    fs::write(
+        stage.path().join("nyxia_demo.exe"),
+        build_homebrew_guest_pe(),
+    )?;
+
+    SzvdWriter::pack_dir(stage.path(), dest_szvd, SzvdOptions::default())?;
+    Ok(())
+}

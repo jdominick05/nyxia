@@ -1,0 +1,40 @@
+//! Clean-room guest PE32+ runtime launcher, retail import diagnostics,
+//! and built-in D3D12 + GFX10.3 homebrew demo.
+
+mod cache;
+mod context;
+mod homebrew;
+mod launch;
+mod session;
+
+#[cfg(test)]
+mod tests;
+
+#[allow(unused_imports)]
+pub use homebrew::{DEMO_HEIGHT, DEMO_WIDTH, build_homebrew_compute_nyxs, build_homebrew_guest_pe};
+#[allow(unused_imports)]
+pub use launch::{LaunchSession, PeImportDiagnostics, RuntimeState};
+pub use session::run_homebrew_demo_cli;
+
+#[allow(unused_imports)]
+pub(crate) use cache::CacheSaverSlots;
+#[allow(unused_imports)]
+pub(crate) use context::{
+    build_d3d12_runtime_context, kernel_guest_memory_pinner, kernel_guest_resource_allocator,
+    kernel_virtual_allocation_query,
+};
+pub(crate) use launch::LaunchSessionTelemetry;
+
+#[cfg(test)]
+use cache::SessionHostShutdownGuard;
+#[cfg(test)]
+use context::{TempDir, TrackedPresenterHost, try_create_native_presenter};
+#[cfg(test)]
+use homebrew::build_homebrew_szvd;
+#[cfg(test)]
+use launch::frame_cap_to_u8;
+#[cfg(test)]
+use session::{
+    ensure_guest_stack_guarantee, inspect_unresolved_imports, resolve_guest_executable,
+    run_session_with_host,
+};
