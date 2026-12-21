@@ -452,8 +452,14 @@ pub(crate) fn decode_shader_cache_bytes_with_caps(
         bytes: &payload,
         pos: 0,
     };
-    let cap = (header.entry_count as usize).min(payload.len() / 34);
-    let mut map: HashMap<ShaderCacheKey, CachedShaderEntry> = HashMap::with_capacity(cap);
+    const INITIAL_MAP_RESERVE_CAP: usize = 4096;
+    let initial_map_cap = (header.entry_count as usize)
+        .min(payload.len() / 34)
+        .min(INITIAL_MAP_RESERVE_CAP);
+    let mut map: HashMap<ShaderCacheKey, CachedShaderEntry> = HashMap::new();
+    if initial_map_cap > 0 && map.try_reserve(initial_map_cap).is_err() {
+        return corrupt_outcome(file_bytes);
+    }
     let mut loaded_compiled = 0u64;
     let mut loaded_exceeded_budget = 0u64;
     let mut loaded_failed = 0u64;
@@ -540,6 +546,9 @@ pub(crate) fn decode_shader_cache_bytes_with_caps(
             }
             _ => return corrupt_outcome(file_bytes),
         };
+        if map.try_reserve(1).is_err() {
+            return corrupt_outcome(file_bytes);
+        }
         map.insert((digest, stage), entry);
     }
 
@@ -728,19 +737,66 @@ fn write_encoded_entry(
     }
 }
 
-fn compress_entries(
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    cap: usize,
+}
+
+impl BoundedVecWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            cap,
+        }
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.cap.saturating_sub(self.buf.len());
+        if data.len() > remaining {
+            return Err(std::io::Error::new(
+                ErrorKind::WriteZero,
+                "compressed shader cache exceeded max_bytes cap",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn compress_entries_bounded(
     entries: &[&(ShaderCacheKey, CachedShaderEntry)],
-) -> std::io::Result<(Vec<u8>, u64)> {
-    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), ZSTD_COMPRESSION_LEVEL)?;
+    max_compressed_bytes: usize,
+) -> std::io::Result<Option<(Vec<u8>, u64)>> {
+    let mut encoder = zstd::stream::write::Encoder::new(
+        BoundedVecWriter::new(max_compressed_bytes),
+        ZSTD_COMPRESSION_LEVEL,
+    )?;
     let mut entry_buf = Vec::new();
     let mut uncompressed_len = 0u64;
     for (key, entry) in entries {
         write_encoded_entry(&mut entry_buf, key, entry);
-        encoder.write_all(&entry_buf)?;
+        match encoder.write_all(&entry_buf) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::WriteZero => return Ok(None),
+            Err(err) => return Err(err),
+        }
         uncompressed_len = uncompressed_len.saturating_add(entry_buf.len() as u64);
     }
-    let compressed = encoder.finish()?;
-    Ok((compressed, uncompressed_len))
+    match encoder.finish() {
+        Ok(writer) => Ok(Some((writer.into_inner(), uncompressed_len))),
+        Err(err) if err.kind() == ErrorKind::WriteZero => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn encode_shader_cache_parts(
@@ -783,38 +839,47 @@ fn encode_shader_cache_parts(
         encodable.push(item);
     }
 
-    let (full_compressed, full_uncompressed_len) = compress_entries(&encodable)?;
-    let (saved_count, compressed, uncompressed_len) =
-        if full_compressed.len() <= max_compressed_payload {
+    let (saved_count, compressed, uncompressed_len) = match compress_entries_bounded(
+        &encodable,
+        max_compressed_payload,
+    )? {
+        Some((full_compressed, full_uncompressed_len)) => {
             (encodable.len(), full_compressed, full_uncompressed_len)
-        } else {
+        }
+        None => {
             truncated_at_cap = true;
-            // Tight compressed cap: binary-search the largest priority-ordered prefix that fits.
-            let (empty_compressed, empty_uncompressed_len) = compress_entries(&[])?;
-            if empty_compressed.len() > max_compressed_payload {
+            // Tight compressed cap: binary-search a priority-ordered prefix that fits within
+            // the cap (libzstd output size is not strictly monotonic in prefix length, so keep
+            // the best fit seen).
+            let Some((empty_compressed, empty_uncompressed_len)) =
+                compress_entries_bounded(&[], max_compressed_payload)?
+            else {
                 return Err(std::io::Error::new(
                     ErrorKind::InvalidInput,
                     "shader cache max_bytes cap is too small for v2 header and empty zstd frame",
                 ));
-            }
+            };
             let mut best = (0usize, empty_compressed, empty_uncompressed_len);
             let mut lo = 1usize;
             let mut hi = encodable.len().saturating_sub(1);
             while lo <= hi {
                 let mid = lo + (hi - lo) / 2;
-                let (cand_compressed, cand_uncompressed_len) = compress_entries(&encodable[..mid])?;
-                if cand_compressed.len() <= max_compressed_payload {
-                    best = (mid, cand_compressed, cand_uncompressed_len);
-                    lo = mid.saturating_add(1);
-                } else {
-                    if mid == 0 {
-                        break;
+                match compress_entries_bounded(&encodable[..mid], max_compressed_payload)? {
+                    Some((cand_compressed, cand_uncompressed_len)) => {
+                        best = (mid, cand_compressed, cand_uncompressed_len);
+                        lo = mid.saturating_add(1);
                     }
-                    hi = mid - 1;
+                    None => {
+                        if mid == 0 {
+                            break;
+                        }
+                        hi = mid - 1;
+                    }
                 }
             }
             best
-        };
+        }
+    };
 
     let payload_blake3 = *blake3::hash(&compressed).as_bytes();
     let header = format_header(
@@ -1534,6 +1599,19 @@ mod tests {
             SHADER_CACHE_TRANSLATOR_FINGERPRINT,
         );
         assert_eq!(o.status, ShaderDiskCacheLoadStatus::Oversize);
+        assert!(c.is_empty());
+
+        // Valid-checksum zstd zeros payload with forged entry_count = u32::MAX must not trigger
+        // an unbounded HashMap::with_capacity allocation and must fail closed to Corrupt + empty.
+        let forged_count_file = make_v2_file_bytes(
+            SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+            u32::MAX,
+            &bomb_compressed,
+            bomb_raw.len() as u64,
+        );
+        fs::write(&path, &forged_count_file).unwrap();
+        let (c, o) = ShaderCache::load_from_path(&path);
+        assert_eq!(o.status, ShaderDiskCacheLoadStatus::Corrupt);
         assert!(c.is_empty());
 
         // Oversize compressed file cap -> Oversize.
