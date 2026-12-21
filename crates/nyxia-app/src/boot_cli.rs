@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use crate::boot_summary::{
     BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootGpuMilestonesSummary,
-    BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, FssmShaderCompilationSummary,
-    GpuRuntimeKind, HostResourcesSummary, PipelineCacheSummary, ResourceCounterSummary,
-    ShaderCacheSummary, UploadFlushSummary, render_boot_probe_stdout, write_bytes_atomic,
-    write_summary_json,
+    BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, FrameAtDumpSummary,
+    FssmShaderCompilationSummary, GpuRuntimeKind, HostResourcesSummary, PipelineCacheSummary,
+    ResourceCounterSummary, ShaderCacheSummary, UploadFlushSummary, render_boot_probe_stdout,
+    write_bytes_atomic, write_summary_json,
 };
 use crate::pipeline_cache::{
     PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
@@ -59,6 +59,43 @@ pub(crate) struct FirstNonBlackFrameDumpOutcome {
     pub(crate) first_nonblack_frame_index: Option<u64>,
     /// Sanitized non-fatal dump error category (never contains host paths or serialized into JSON).
     pub(crate) error: Option<String>,
+}
+
+/// Result of a single `--dump-frame-at <FRAME=PATH>` target.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FrameAtDumpOutcome {
+    pub(crate) target_frame: u64,
+    pub(crate) dumped: bool,
+    pub(crate) captured_frame_index: Option<u64>,
+    pub(crate) dimensions: Option<[u32; 2]>,
+    /// Sanitized non-fatal dump error category (never contains host paths or serialized into JSON).
+    pub(crate) error: Option<String>,
+}
+
+/// Combined result of optional `--dump-last-frame` and `--dump-frame-at` captures for a boot probe.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LateFrameDumpOutcome {
+    pub(crate) frames_presented: u64,
+    pub(crate) last_frame_dumped: bool,
+    pub(crate) last_frame_dimensions: Option<[u32; 2]>,
+    pub(crate) last_frame_index: Option<u64>,
+    /// Sanitized non-fatal `--dump-last-frame` error category (never contains host paths).
+    pub(crate) last_frame_error: Option<String>,
+    pub(crate) frame_at: Vec<FrameAtDumpOutcome>,
+}
+
+impl LateFrameDumpOutcome {
+    fn summary_entries(&self) -> Vec<FrameAtDumpSummary> {
+        self.frame_at
+            .iter()
+            .map(|entry| FrameAtDumpSummary {
+                target_frame: entry.target_frame,
+                dumped: entry.dumped,
+                captured_frame_index: entry.captured_frame_index,
+                dimensions: entry.dimensions,
+            })
+            .collect()
+    }
 }
 
 /// Map a dump error to a privacy-safe category string that never includes host or temp paths.
@@ -128,8 +165,56 @@ fn format_first_nonblack_frame_dump_line(outcome: &FirstNonBlackFrameDumpOutcome
     }
 }
 
-/// Validate, encode, and atomically persist a single `PresentedFrame` as an 8-bit RGBA PNG.
-fn write_frame_png_atomic_for(path: &Path, frame: &PresentedFrame, flag: &str) -> Result<[u32; 2]> {
+fn format_last_frame_dump_line(outcome: &LateFrameDumpOutcome) -> String {
+    if let Some([w, h]) = outcome.last_frame_dimensions
+        && let Some(idx) = outcome.last_frame_index
+        && outcome.last_frame_dumped
+    {
+        format!(
+            "Last Frame Dump: SAVED ({w}x{h}, frame_index={idx}, frames_presented={})\n",
+            outcome.frames_presented
+        )
+    } else if let Some(err) = &outcome.last_frame_error {
+        format!("Last Frame Dump: ERROR ({err})\n")
+    } else {
+        format!(
+            "Last Frame Dump: NONE ({} frames presented)\n",
+            outcome.frames_presented
+        )
+    }
+}
+
+fn format_frame_at_dump_lines(outcome: &LateFrameDumpOutcome) -> String {
+    let mut out = String::new();
+    for entry in &outcome.frame_at {
+        if let Some([w, h]) = entry.dimensions
+            && let Some(idx) = entry.captured_frame_index
+            && entry.dumped
+        {
+            let _ = writeln!(
+                out,
+                "Frame-At Dump (target={}): SAVED ({w}x{h}, frame_index={idx}, frames_presented={})",
+                entry.target_frame, outcome.frames_presented
+            );
+        } else if let Some(err) = &entry.error {
+            let _ = writeln!(
+                out,
+                "Frame-At Dump (target={}): ERROR ({err})",
+                entry.target_frame
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Frame-At Dump (target={}): NONE ({} frames presented)",
+                entry.target_frame, outcome.frames_presented
+            );
+        }
+    }
+    out
+}
+
+/// Validate and encode a single `PresentedFrame` as an 8-bit RGBA PNG.
+fn encode_frame_png(frame: &PresentedFrame) -> Result<([u32; 2], Vec<u8>)> {
     anyhow::ensure!(
         frame.width > 0 && frame.height > 0,
         "presented frame has zero dimension ({}x{})",
@@ -156,8 +241,14 @@ fn write_frame_png_atomic_for(path: &Path, frame: &PresentedFrame, flag: &str) -
         frame.height as usize,
         &frame.rgba8,
     )?;
+    Ok(([frame.width, frame.height], png))
+}
+
+/// Validate, encode, and atomically persist a single `PresentedFrame` as an 8-bit RGBA PNG.
+fn write_frame_png_atomic_for(path: &Path, frame: &PresentedFrame, flag: &str) -> Result<[u32; 2]> {
+    let (dims, png) = encode_frame_png(frame)?;
     write_bytes_atomic(path, &png, flag, true)?;
-    Ok([frame.width, frame.height])
+    Ok(dims)
 }
 
 fn record_first_frame_attempt(
@@ -383,12 +474,285 @@ impl Drop for FirstNonBlackFrameDumper {
     }
 }
 
+fn persist_frame_at_batch_with_encoded(
+    sink: &FrameSink,
+    frame_index: u64,
+    encoded: &Result<([u32; 2], Vec<u8>)>,
+    targets: &[(u64, PathBuf)],
+    start_idx: usize,
+    state: &Mutex<LateFrameDumpOutcome>,
+) {
+    let frames_presented = sink.frame_count();
+    let results: Vec<Result<[u32; 2]>> = match encoded {
+        Ok((dims, png)) => targets
+            .iter()
+            .map(|(_, path)| write_bytes_atomic(path, png, "--dump-frame-at", true).map(|()| *dims))
+            .collect(),
+        Err(err) => {
+            let msg = sanitize_dump_error_for(err, "--dump-frame-at");
+            (0..targets.len())
+                .map(|_| Err(anyhow::anyhow!("{msg}")))
+                .collect()
+        }
+    };
+    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    guard.frames_presented = frames_presented;
+    for (offset, res) in results.into_iter().enumerate() {
+        let Some(slot) = guard.frame_at.get_mut(start_idx + offset) else {
+            continue;
+        };
+        match res {
+            Ok(dims) => {
+                slot.dumped = true;
+                slot.captured_frame_index = Some(frame_index);
+                slot.dimensions = Some(dims);
+                slot.error = None;
+            }
+            Err(err) => {
+                slot.dumped = false;
+                slot.captured_frame_index = None;
+                slot.dimensions = None;
+                slot.error = Some(match encoded {
+                    Ok(_) => sanitize_dump_error_for(&err, "--dump-frame-at"),
+                    Err(_) => err.to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn persist_last_frame_with_encoded(
+    path: &Path,
+    sink: &FrameSink,
+    frame_index: u64,
+    encoded: &Result<([u32; 2], Vec<u8>)>,
+    state: &Mutex<LateFrameDumpOutcome>,
+) {
+    let result = match encoded {
+        Ok((dims, png)) => write_bytes_atomic(path, png, "--dump-last-frame", true).map(|()| *dims),
+        Err(err) => Err(anyhow::anyhow!(
+            "{}",
+            sanitize_dump_error_for(err, "--dump-last-frame")
+        )),
+    };
+    let frames_presented = sink.frame_count();
+    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    guard.frames_presented = frames_presented;
+    match result {
+        Ok(dims) => {
+            guard.last_frame_dumped = true;
+            guard.last_frame_dimensions = Some(dims);
+            guard.last_frame_index = Some(frame_index);
+            guard.last_frame_error = None;
+        }
+        Err(err) => {
+            guard.last_frame_dumped = false;
+            guard.last_frame_dimensions = None;
+            guard.last_frame_index = None;
+            guard.last_frame_error = Some(match encoded {
+                Ok(_) => sanitize_dump_error_for(&err, "--dump-last-frame"),
+                Err(_) => err.to_string(),
+            });
+        }
+    }
+}
+
+/// Unified RAII watcher for `--dump-last-frame` and repeatable `--dump-frame-at <FRAME=PATH>`.
+///
+/// Acquires continuous readback demand on the [`FrameSink`] only while active. When only
+/// `--dump-frame-at` targets are configured, the readback guard moves into the watcher thread so
+/// demand is released immediately after the last target is written (returning presentation to the
+/// zero-readback fast path). When `--dump-last-frame` is set, no per-frame PNG encoding occurs:
+/// only the final published frame is encoded and persisted once at shutdown after
+/// [`FrameSink::flush_pending_readbacks`].
+pub(crate) struct LateFrameDumper {
+    frame_sink: Arc<FrameSink>,
+    last_frame_path: Option<PathBuf>,
+    frame_at_targets: Vec<(u64, PathBuf)>,
+    readback_guard: Option<nyxia_d3d12::dxgi::FrameSinkReadbackGuard>,
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<LateFrameDumpOutcome>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LateFrameDumper {
+    /// Spawn a watcher for sorted `(target_frame, path)` entries and/or an optional final frame.
+    ///
+    /// Callers must pass `frame_at_targets` sorted by ascending `target_frame` without duplicates
+    /// and should only call this when `last_frame_path.is_some() || !frame_at_targets.is_empty()`.
+    pub(crate) fn spawn(
+        frame_sink: Arc<FrameSink>,
+        last_frame_path: Option<PathBuf>,
+        frame_at_targets: Vec<(u64, PathBuf)>,
+    ) -> Result<Self> {
+        debug_assert!(
+            last_frame_path.is_some() || !frame_at_targets.is_empty(),
+            "LateFrameDumper::spawn requires at least one requested output"
+        );
+        let initial_outcome = LateFrameDumpOutcome {
+            frame_at: frame_at_targets
+                .iter()
+                .map(|(target_frame, _)| FrameAtDumpOutcome {
+                    target_frame: *target_frame,
+                    ..FrameAtDumpOutcome::default()
+                })
+                .collect(),
+            ..LateFrameDumpOutcome::default()
+        };
+        let guard = frame_sink.acquire_continuous_readback();
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(initial_outcome));
+
+        let (readback_guard, worker) = if frame_at_targets.is_empty() {
+            // `--dump-last-frame` alone needs no watcher thread and zero per-frame PNG encoding.
+            (Some(guard), None)
+        } else {
+            let (owner_guard, worker_guard) = if last_frame_path.is_some() {
+                (Some(guard), None)
+            } else {
+                (None, Some(guard))
+            };
+            let worker_sink = Arc::clone(&frame_sink);
+            let worker_targets = frame_at_targets.clone();
+            let worker_stop = Arc::clone(&stop);
+            let worker_state = Arc::clone(&state);
+            let handle = std::thread::Builder::new()
+                .name("nyxia-late-frame-dump".to_string())
+                .spawn(move || {
+                    let _worker_guard = worker_guard;
+                    let mut next_idx = 0usize;
+                    let mut last_seen_count = 0u64;
+                    while next_idx < worker_targets.len() {
+                        let before = worker_sink.frame_count();
+                        if let Some(frame) = worker_sink.wait_for_frame(
+                            last_seen_count.saturating_add(1),
+                            FIRST_FRAME_POLL_SLICE,
+                        ) {
+                            last_seen_count = before.max(last_seen_count.saturating_add(1));
+                            if frame.frame_index >= worker_targets[next_idx].0 {
+                                let end_idx = next_idx
+                                    + worker_targets[next_idx..]
+                                        .iter()
+                                        .take_while(|(t, _)| frame.frame_index >= *t)
+                                        .count();
+                                let encoded = encode_frame_png(&frame);
+                                persist_frame_at_batch_with_encoded(
+                                    &worker_sink,
+                                    frame.frame_index,
+                                    &encoded,
+                                    &worker_targets[next_idx..end_idx],
+                                    next_idx,
+                                    &worker_state,
+                                );
+                                next_idx = end_idx;
+                            }
+                            continue;
+                        }
+                        if worker_stop.load(Ordering::Acquire) || worker_sink.is_stop_requested() {
+                            return;
+                        }
+                    }
+                    // `_worker_guard` drops here, releasing continuous readback demand immediately
+                    // once all `--dump-frame-at` targets are settled without `--dump-last-frame`.
+                })
+                .map_err(|e| {
+                    anyhow::Error::new(e).context("spawn late-frame dump watcher thread")
+                })?;
+            (owner_guard, Some(handle))
+        };
+
+        Ok(Self {
+            frame_sink,
+            last_frame_path,
+            frame_at_targets,
+            readback_guard,
+            stop,
+            state,
+            worker,
+        })
+    }
+
+    pub(crate) fn finish(&mut self) -> LateFrameDumpOutcome {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        let (pending_indices, needs_last_frame) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let pending: Vec<usize> = guard
+                .frame_at
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, entry)| (!entry.dumped && entry.error.is_none()).then_some(idx))
+                .collect();
+            let needs_last = self.last_frame_path.is_some()
+                && !guard.last_frame_dumped
+                && guard.last_frame_error.is_none();
+            (pending, needs_last)
+        };
+        if !pending_indices.is_empty() || needs_last_frame {
+            self.frame_sink.flush_pending_readbacks();
+        }
+        // Release continuous readback demand once pending readbacks have drained.
+        drop(self.readback_guard.take());
+
+        if (!pending_indices.is_empty() || needs_last_frame)
+            && let Some(frame) = self.frame_sink.latest_frame()
+        {
+            let matched_targets: Vec<(usize, (u64, PathBuf))> = pending_indices
+                .into_iter()
+                .filter_map(|idx| {
+                    let target = self.frame_at_targets.get(idx)?;
+                    (frame.frame_index >= target.0).then(|| (idx, target.clone()))
+                })
+                .collect();
+            if !matched_targets.is_empty() || needs_last_frame {
+                let encoded = encode_frame_png(&frame);
+                for (idx, target) in matched_targets {
+                    persist_frame_at_batch_with_encoded(
+                        &self.frame_sink,
+                        frame.frame_index,
+                        &encoded,
+                        std::slice::from_ref(&target),
+                        idx,
+                        &self.state,
+                    );
+                }
+                if needs_last_frame && let Some(last_path) = self.last_frame_path.as_deref() {
+                    persist_last_frame_with_encoded(
+                        last_path,
+                        &self.frame_sink,
+                        frame.frame_index,
+                        &encoded,
+                        &self.state,
+                    );
+                }
+            }
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.frames_presented = self.frame_sink.frame_count();
+        guard.clone()
+    }
+}
+
+impl Drop for LateFrameDumper {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        drop(self.readback_guard.take());
+    }
+}
+
 struct DumpFinalizeGuard<'a> {
     dumper: Option<FirstFrameDumper>,
     nonblack_dumper: Option<FirstNonBlackFrameDumper>,
+    late_dumper: Option<LateFrameDumper>,
     frame_sink: Option<Arc<FrameSink>>,
     outcome: &'a mut FirstFrameDumpOutcome,
     nonblack_outcome: &'a mut FirstNonBlackFrameDumpOutcome,
+    late_outcome: &'a mut LateFrameDumpOutcome,
     finalized: bool,
 }
 
@@ -420,6 +784,11 @@ impl DumpFinalizeGuard<'_> {
             *self.nonblack_outcome = result;
         } else if let Some(sink) = self.frame_sink.as_ref() {
             self.nonblack_outcome.frames_presented = sink.frame_count();
+        }
+        if let Some(mut dumper) = self.late_dumper.take() {
+            *self.late_outcome = dumper.finish();
+        } else if let Some(sink) = self.frame_sink.as_ref() {
+            self.late_outcome.frames_presented = sink.frame_count();
         }
     }
 }
@@ -892,6 +1261,8 @@ pub(crate) struct BootProbeCliOptions<'a> {
     pub(crate) d3d12_trace_enabled: bool,
     pub(crate) dump_first_frame: Option<&'a Path>,
     pub(crate) dump_first_nonblack_frame: Option<&'a Path>,
+    pub(crate) dump_last_frame: Option<&'a Path>,
+    pub(crate) dump_frame_at: &'a [(u64, PathBuf)],
     pub(crate) pipeline_cache: Option<&'a Path>,
     pub(crate) shader_cache: Option<&'a Path>,
 }
@@ -977,6 +1348,7 @@ fn run_boot_probe_with_facts_and_dump(
 ) -> Result<(String, BootProbeFacts)> {
     let mut pipeline_cache_outcome = None;
     let mut shader_cache_outcome = None;
+    let mut late_dump_outcome = LateFrameDumpOutcome::default();
     run_boot_probe_with_facts_and_dump_inner(
         path,
         entry_override,
@@ -988,9 +1360,12 @@ fn run_boot_probe_with_facts_and_dump(
         dump_first_frame,
         dump_first_nonblack_frame,
         None,
+        &[],
+        None,
         None,
         dump_outcome,
         nonblack_dump_outcome,
+        &mut late_dump_outcome,
         milestones_outcome,
         host_resources_outcome,
         fssm_outcome,
@@ -1015,10 +1390,13 @@ fn run_boot_probe_with_facts_and_dump_inner(
     trace_hle: bool,
     dump_first_frame: Option<&Path>,
     dump_first_nonblack_frame: Option<&Path>,
+    dump_last_frame: Option<&Path>,
+    dump_frame_at: &[(u64, PathBuf)],
     pipeline_cache: Option<&Path>,
     shader_cache: Option<&Path>,
     dump_outcome: &mut FirstFrameDumpOutcome,
     nonblack_dump_outcome: &mut FirstNonBlackFrameDumpOutcome,
+    late_dump_outcome: &mut LateFrameDumpOutcome,
     milestones_outcome: &mut BootGpuMilestonesSummary,
     host_resources_outcome: &mut Option<HostResourcesSummary>,
     fssm_outcome: &mut FssmShaderCompilationSummary,
@@ -1185,12 +1563,42 @@ fn run_boot_probe_with_facts_and_dump_inner(
         }
         _ => None,
     };
+    let late_dumper = match frame_sink.as_ref() {
+        Some(sink) if dump_last_frame.is_some() || !dump_frame_at.is_empty() => {
+            match LateFrameDumper::spawn(
+                Arc::clone(sink),
+                dump_last_frame.map(Path::to_path_buf),
+                dump_frame_at.to_vec(),
+            ) {
+                Ok(dumper) => Some(dumper),
+                Err(err) => {
+                    if dump_last_frame.is_some() {
+                        late_dump_outcome.last_frame_error =
+                            Some(sanitize_dump_error_for(&err, "--dump-last-frame"));
+                    }
+                    let frame_at_err = sanitize_dump_error_for(&err, "--dump-frame-at");
+                    late_dump_outcome.frame_at = dump_frame_at
+                        .iter()
+                        .map(|(target_frame, _)| FrameAtDumpOutcome {
+                            target_frame: *target_frame,
+                            error: Some(frame_at_err.clone()),
+                            ..FrameAtDumpOutcome::default()
+                        })
+                        .collect();
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let mut dump_guard = DumpFinalizeGuard {
         dumper: first_frame_dumper,
         nonblack_dumper: first_nonblack_dumper,
+        late_dumper,
         frame_sink: frame_sink.clone(),
         outcome: dump_outcome,
         nonblack_outcome: nonblack_dump_outcome,
+        late_outcome: late_dump_outcome,
         finalized: false,
     };
     let _d3d_guard = d3d_ctx.as_ref().map(|c| c.enter());
@@ -1745,6 +2153,12 @@ fn run_boot_probe_with_facts_and_dump_inner(
             nonblack_dump_outcome,
         ));
     }
+    if dump_last_frame.is_some() && matches!(stage, BootStage::Init | BootStage::Entry) {
+        out.push_str(&format_last_frame_dump_line(late_dump_outcome));
+    }
+    if !dump_frame_at.is_empty() && matches!(stage, BootStage::Init | BootStage::Entry) {
+        out.push_str(&format_frame_at_dump_lines(late_dump_outcome));
+    }
 
     if trace_hle && !recent_calls_appended && matches!(stage, BootStage::Init | BootStage::Entry) {
         append_recent_hle_calls(&mut out);
@@ -1820,6 +2234,7 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
     let started = std::time::Instant::now();
     let mut dump_outcome = FirstFrameDumpOutcome::default();
     let mut nonblack_dump_outcome = FirstNonBlackFrameDumpOutcome::default();
+    let mut late_dump_outcome = LateFrameDumpOutcome::default();
     let mut milestones_outcome = BootGpuMilestonesSummary::default();
     let mut host_resources_outcome = None;
     let mut fssm_outcome = FssmShaderCompilationSummary::default();
@@ -1836,10 +2251,13 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
         opts.trace_hle,
         opts.dump_first_frame,
         opts.dump_first_nonblack_frame,
+        opts.dump_last_frame,
+        opts.dump_frame_at,
         opts.pipeline_cache,
         opts.shader_cache,
         &mut dump_outcome,
         &mut nonblack_dump_outcome,
+        &mut late_dump_outcome,
         &mut milestones_outcome,
         &mut host_resources_outcome,
         &mut fssm_outcome,
@@ -1877,6 +2295,10 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
                 first_nonblack_frame_dimensions: nonblack_dump_outcome
                     .first_nonblack_frame_dimensions,
                 first_nonblack_frame_index: nonblack_dump_outcome.first_nonblack_frame_index,
+                last_frame_dumped: late_dump_outcome.last_frame_dumped,
+                last_frame_dimensions: late_dump_outcome.last_frame_dimensions,
+                last_frame_index: late_dump_outcome.last_frame_index,
+                frame_at_dumps: late_dump_outcome.summary_entries(),
                 gpu_milestones: facts.gpu_milestones,
                 host_resources: facts.host_resources,
                 fssm_shader_compilation: facts.fssm_shader_compilation,
@@ -1897,6 +2319,21 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
             {
                 eprintln!("[nyxia-boot] warning: --dump-first-nonblack-frame failed: {dump_err}");
             }
+            if matches!(opts.verbosity, BootVerbosity::Quiet)
+                && let Some(dump_err) = &late_dump_outcome.last_frame_error
+            {
+                eprintln!("[nyxia-boot] warning: --dump-last-frame failed: {dump_err}");
+            }
+            if matches!(opts.verbosity, BootVerbosity::Quiet) {
+                for entry in &late_dump_outcome.frame_at {
+                    if let Some(dump_err) = &entry.error {
+                        eprintln!(
+                            "[nyxia-boot] warning: --dump-frame-at target={} failed: {dump_err}",
+                            entry.target_frame
+                        );
+                    }
+                }
+            }
             let rendered = render_boot_probe_stdout(&report, &summary, opts.verbosity);
             crate::write_report_and_flush(&mut *out, &rendered)?;
             if facts.status == BootProbeStatus::Faulted {
@@ -1914,13 +2351,20 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
                 opts.trace_hle,
                 opts.d3d12_trace_enabled,
             );
-            summary.frames_presented = dump_outcome.frames_presented;
+            summary.frames_presented = dump_outcome
+                .frames_presented
+                .max(nonblack_dump_outcome.frames_presented)
+                .max(late_dump_outcome.frames_presented);
             summary.first_frame_dumped = dump_outcome.first_frame_dumped;
             summary.first_frame_dimensions = dump_outcome.first_frame_dimensions;
             summary.first_nonblack_frame_dumped = nonblack_dump_outcome.first_nonblack_frame_dumped;
             summary.first_nonblack_frame_dimensions =
                 nonblack_dump_outcome.first_nonblack_frame_dimensions;
             summary.first_nonblack_frame_index = nonblack_dump_outcome.first_nonblack_frame_index;
+            summary.last_frame_dumped = late_dump_outcome.last_frame_dumped;
+            summary.last_frame_dimensions = late_dump_outcome.last_frame_dimensions;
+            summary.last_frame_index = late_dump_outcome.last_frame_index;
+            summary.frame_at_dumps = late_dump_outcome.summary_entries();
             summary.gpu_milestones = milestones_outcome;
             summary.host_resources = host_resources_outcome;
             summary.fssm_shader_compilation = fssm_outcome;
@@ -1935,6 +2379,17 @@ fn run_boot_probe_cli_inner<W: std::io::Write>(
                 err = err.context(format!(
                     "non-fatal --dump-first-nonblack-frame error: {dump_err}"
                 ));
+            }
+            if let Some(dump_err) = &late_dump_outcome.last_frame_error {
+                err = err.context(format!("non-fatal --dump-last-frame error: {dump_err}"));
+            }
+            for entry in &late_dump_outcome.frame_at {
+                if let Some(dump_err) = &entry.error {
+                    err = err.context(format!(
+                        "non-fatal --dump-frame-at target={} error: {dump_err}",
+                        entry.target_frame
+                    ));
+                }
             }
             if let Some(path) = opts.summary_json
                 && let Err(write_err) = write_summary_json(path, &summary)
@@ -4051,6 +4506,8 @@ mod tests {
             d3d12_trace_enabled,
             dump_first_frame: None,
             dump_first_nonblack_frame: None,
+            dump_last_frame: None,
+            dump_frame_at: &[],
             pipeline_cache: None,
             shader_cache: None,
         }
@@ -4266,6 +4723,8 @@ mod tests {
             d3d12_trace_enabled: false,
             dump_first_frame: None,
             dump_first_nonblack_frame: None,
+            dump_last_frame: None,
+            dump_frame_at: &[],
             pipeline_cache: None,
             shader_cache: None,
         };
@@ -4330,6 +4789,8 @@ mod tests {
             d3d12_trace_enabled: false,
             dump_first_frame: None,
             dump_first_nonblack_frame: None,
+            dump_last_frame: None,
+            dump_frame_at: &[],
             pipeline_cache: None,
             shader_cache: None,
         };
@@ -4400,6 +4861,8 @@ mod tests {
             d3d12_trace_enabled: false,
             dump_first_frame: None,
             dump_first_nonblack_frame: None,
+            dump_last_frame: None,
+            dump_frame_at: &[],
             pipeline_cache: None,
             shader_cache: None,
         };
@@ -4506,6 +4969,10 @@ mod tests {
             first_nonblack_frame_dumped: false,
             first_nonblack_frame_dimensions: None,
             first_nonblack_frame_index: None,
+            last_frame_dumped: false,
+            last_frame_dimensions: None,
+            last_frame_index: None,
+            frame_at_dumps: Vec::new(),
             gpu_milestones: BootGpuMilestonesSummary::default(),
             host_resources: None,
             fssm_shader_compilation: FssmShaderCompilationSummary::default(),
@@ -5255,6 +5722,8 @@ mod tests {
             d3d12_trace_enabled: false,
             dump_first_frame: None,
             dump_first_nonblack_frame: None,
+            dump_last_frame: None,
+            dump_frame_at: &[],
             pipeline_cache: None,
             shader_cache: None,
         };
@@ -5957,6 +6426,330 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    fn make_solid_frame(
+        width: u32,
+        height: u32,
+        rgba: [u8; 4],
+        frame_index: u64,
+    ) -> PresentedFrame {
+        PresentedFrame {
+            width,
+            height,
+            rgba8: rgba.repeat((width * height) as usize),
+            frame_index,
+            elapsed_ms: frame_index as f64 * 16.0,
+        }
+    }
+
+    #[test]
+    fn late_frame_dumper_captures_multiple_targets_with_overshoot_and_releases_demand() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-late-frame-dumper-targets-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let p2 = tmp.join("frames").join("at_2.png");
+        let p5 = tmp.join("frames").join("at_5.png");
+        let p6 = tmp.join("frames").join("at_6.png");
+        let sink = Arc::new(FrameSink::new());
+        assert!(!sink.needs_readback());
+
+        let mut dumper = LateFrameDumper::spawn(
+            Arc::clone(&sink),
+            None,
+            vec![(2, p2.clone()), (5, p5.clone()), (6, p6.clone())],
+        )
+        .unwrap();
+        assert!(sink.is_continuous_readback());
+        assert!(sink.needs_readback());
+
+        // Frames 0 and 1 must not trigger any target.
+        sink.publish(make_solid_frame(2, 2, [10, 0, 0, 255], 0));
+        sink.publish(make_solid_frame(2, 2, [20, 0, 0, 255], 1));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!p2.exists());
+        assert!(sink.is_continuous_readback());
+
+        // Frame 3 overshoots target 2 and must write promptly before finish().
+        let frame3_rgba = [30, 60, 90, 255];
+        sink.publish(make_solid_frame(2, 2, frame3_rgba, 3));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !p2.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "target 2 PNG was not persisted promptly"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!p5.exists());
+        assert!(!p6.exists());
+        assert!(sink.is_continuous_readback());
+
+        // Frame 7 overshoots both targets 5 and 6; worker must write both and release demand.
+        let frame7_rgba = [120, 150, 180, 255];
+        sink.publish(make_solid_frame(2, 2, frame7_rgba, 7));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !p5.exists() || !p6.exists() || sink.is_continuous_readback() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "targets 5/6 did not complete and release readback demand promptly"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!sink.needs_readback());
+
+        // Further frames after demand release leave captured targets intact.
+        sink.publish(make_solid_frame(2, 2, [255, 255, 255, 255], 8));
+        let outcome = dumper.finish();
+        assert_eq!(outcome.frames_presented, 5);
+        assert!(!outcome.last_frame_dumped);
+        assert_eq!(outcome.frame_at.len(), 3);
+        assert_eq!(outcome.frame_at[0].target_frame, 2);
+        assert!(outcome.frame_at[0].dumped);
+        assert_eq!(outcome.frame_at[0].captured_frame_index, Some(3));
+        assert_eq!(outcome.frame_at[0].dimensions, Some([2, 2]));
+        assert_eq!(outcome.frame_at[1].target_frame, 5);
+        assert!(outcome.frame_at[1].dumped);
+        assert_eq!(outcome.frame_at[1].captured_frame_index, Some(7));
+        assert_eq!(outcome.frame_at[2].target_frame, 6);
+        assert!(outcome.frame_at[2].dumped);
+        assert_eq!(outcome.frame_at[2].captured_frame_index, Some(7));
+
+        for (path, rgba) in [(&p2, frame3_rgba), (&p5, frame7_rgba), (&p6, frame7_rgba)] {
+            let img = image::load_from_memory_with_format(
+                &std::fs::read(path).unwrap(),
+                image::ImageFormat::Png,
+            )
+            .unwrap()
+            .to_rgba8();
+            assert_eq!(img.dimensions(), (2, 2));
+            assert_eq!(img.as_raw(), &rgba.repeat(4));
+        }
+
+        let lines = format_frame_at_dump_lines(&outcome);
+        assert!(
+            lines.contains(
+                "Frame-At Dump (target=2): SAVED (2x2, frame_index=3, frames_presented=5)"
+            )
+        );
+        assert!(
+            lines.contains(
+                "Frame-At Dump (target=5): SAVED (2x2, frame_index=7, frames_presented=5)"
+            )
+        );
+        assert!(
+            lines.contains(
+                "Frame-At Dump (target=6): SAVED (2x2, frame_index=7, frames_presented=5)"
+            )
+        );
+        assert!(!lines.contains(&tmp.to_string_lossy().to_string()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn late_frame_dumper_last_frame_retains_demand_flushes_pending_and_writes_once_on_finish() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-late-frame-dumper-last-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let at1_path = tmp.join("at_1.png");
+        let last_path = tmp.join("last.png");
+        let sink = Arc::new(FrameSink::new());
+
+        let flusher_sink = Arc::clone(&sink);
+        let flushed_rgba = [12, 34, 56, 255];
+        let flusher: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            flusher_sink.publish(make_solid_frame(3, 2, flushed_rgba, 5));
+        });
+        sink.register_readback_flusher(Arc::downgrade(&flusher));
+
+        let mut dumper = LateFrameDumper::spawn(
+            Arc::clone(&sink),
+            Some(last_path.clone()),
+            vec![(1, at1_path.clone())],
+        )
+        .unwrap();
+        assert!(sink.is_continuous_readback());
+
+        // Publish frame 1: target 1 writes promptly, last frame must NOT exist yet,
+        // and continuous readback demand must remain held for --dump-last-frame.
+        let frame1_rgba = [99, 88, 77, 255];
+        sink.publish(make_solid_frame(3, 2, frame1_rgba, 1));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !at1_path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "target 1 PNG was not persisted promptly"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sink.is_continuous_readback());
+        assert!(!last_path.exists());
+
+        // Publish frame 2: still must NOT write last_path before finish().
+        sink.publish(make_solid_frame(3, 2, [1, 2, 3, 255], 2));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!last_path.exists());
+
+        // finish() must invoke flush_pending_readbacks() (publishing frame 5), write last.png once,
+        // and release continuous readback demand.
+        let outcome = dumper.finish();
+        assert!(!sink.is_continuous_readback());
+        assert!(!sink.needs_readback());
+        assert!(outcome.last_frame_dumped);
+        assert_eq!(outcome.last_frame_dimensions, Some([3, 2]));
+        assert_eq!(outcome.last_frame_index, Some(5));
+        assert!(outcome.last_frame_error.is_none());
+
+        let last_img = image::load_from_memory_with_format(
+            &std::fs::read(&last_path).unwrap(),
+            image::ImageFormat::Png,
+        )
+        .unwrap()
+        .to_rgba8();
+        assert_eq!(last_img.dimensions(), (3, 2));
+        assert_eq!(last_img.as_raw(), &flushed_rgba.repeat(6));
+        assert_eq!(
+            format_last_frame_dump_line(&outcome),
+            "Last Frame Dump: SAVED (3x2, frame_index=5, frames_presented=3)\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn late_frame_dumper_last_frame_only_spawns_no_worker_and_handles_zero_frames_and_drop() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-late-frame-dumper-last-only-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Last-frame-only avoids spawning a background watcher thread.
+        let last_path = tmp.join("only_last.png");
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper =
+            LateFrameDumper::spawn(Arc::clone(&sink), Some(last_path.clone()), Vec::new()).unwrap();
+        assert!(dumper.worker.is_none());
+        assert!(sink.is_continuous_readback());
+        sink.publish(make_solid_frame(1, 1, [1, 1, 1, 255], 0));
+        sink.publish(make_solid_frame(1, 1, [42, 43, 44, 255], 4));
+        assert!(!last_path.exists());
+        let outcome = dumper.finish();
+        assert!(!sink.needs_readback());
+        assert!(outcome.last_frame_dumped);
+        assert_eq!(outcome.last_frame_index, Some(4));
+        assert!(last_path.exists());
+
+        // Zero frames create no files and release demand cleanly.
+        let zero_last = tmp.join("never").join("last.png");
+        let zero_at = tmp.join("never").join("at10.png");
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper = LateFrameDumper::spawn(
+            Arc::clone(&sink),
+            Some(zero_last.clone()),
+            vec![(10, zero_at.clone())],
+        )
+        .unwrap();
+        let zero_outcome = dumper.finish();
+        assert!(!sink.needs_readback());
+        assert_eq!(zero_outcome.frames_presented, 0);
+        assert!(!zero_outcome.last_frame_dumped);
+        assert!(!zero_outcome.frame_at[0].dumped);
+        assert!(!zero_last.exists());
+        assert!(!zero_at.exists());
+        assert_eq!(
+            format_last_frame_dump_line(&zero_outcome),
+            "Last Frame Dump: NONE (0 frames presented)\n"
+        );
+        assert_eq!(
+            format_frame_at_dump_lines(&zero_outcome),
+            "Frame-At Dump (target=10): NONE (0 frames presented)\n"
+        );
+
+        // Drop without finish() releases demand and writes nothing.
+        let drop_last = tmp.join("drop_last.png");
+        let sink = Arc::new(FrameSink::new());
+        let dumper = LateFrameDumper::spawn(
+            Arc::clone(&sink),
+            Some(drop_last.clone()),
+            vec![(99, tmp.join("drop_at.png"))],
+        )
+        .unwrap();
+        sink.publish(make_solid_frame(1, 1, [5, 6, 7, 255], 0));
+        let started = std::time::Instant::now();
+        drop(dumper);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!sink.needs_readback());
+        assert!(!drop_last.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn late_frame_dumper_errors_sanitize_paths_and_do_not_block_sibling_targets() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nyxia-late-frame-sanitize-secret-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        let bad_at = tmp.join("secret_at_dir");
+        let bad_last = tmp.join("secret_last_dir");
+        let good_at = tmp.join("good_at.png");
+        std::fs::create_dir_all(&bad_at).unwrap();
+        std::fs::create_dir_all(&bad_last).unwrap();
+
+        let sink = Arc::new(FrameSink::new());
+        let mut dumper = LateFrameDumper::spawn(
+            Arc::clone(&sink),
+            Some(bad_last),
+            vec![(1, bad_at), (2, good_at.clone())],
+        )
+        .unwrap();
+        sink.publish(make_solid_frame(2, 1, [77, 88, 99, 255], 3));
+        let outcome = dumper.finish();
+        assert!(!sink.needs_readback());
+
+        assert!(!outcome.frame_at[0].dumped);
+        let at_err = outcome.frame_at[0].error.as_deref().unwrap();
+        assert!(at_err.contains("--dump-frame-at I/O error"), "{at_err}");
+        assert!(!at_err.contains(&tmp_str), "{at_err}");
+        assert!(!at_err.contains("secret_at_dir"), "{at_err}");
+
+        assert!(outcome.frame_at[1].dumped);
+        assert_eq!(outcome.frame_at[1].captured_frame_index, Some(3));
+        assert!(good_at.exists());
+
+        assert!(!outcome.last_frame_dumped);
+        let last_err = outcome.last_frame_error.as_deref().unwrap();
+        assert!(
+            last_err.contains("--dump-last-frame I/O error"),
+            "{last_err}"
+        );
+        assert!(!last_err.contains(&tmp_str), "{last_err}");
+        assert!(!last_err.contains("secret_last_dir"), "{last_err}");
+
+        let rendered_last = format_last_frame_dump_line(&outcome);
+        let rendered_at = format_frame_at_dump_lines(&outcome);
+        assert!(!rendered_last.contains(&tmp_str), "{rendered_last}");
+        assert!(!rendered_at.contains(&tmp_str), "{rendered_at}");
+
+        let summary_json = serde_json::to_string(&outcome.summary_entries()).unwrap();
+        assert!(!summary_json.contains(&tmp_str), "{summary_json}");
+        assert!(!summary_json.contains("good_at"), "{summary_json}");
+        assert!(!summary_json.contains("secret_"), "{summary_json}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps_first_frame() {
@@ -6368,6 +7161,8 @@ mod tests {
             d3d12_trace_enabled: false,
             dump_first_frame: Some(&dump_path),
             dump_first_nonblack_frame: None,
+            dump_last_frame: None,
+            dump_frame_at: &[],
             pipeline_cache: None,
             shader_cache: None,
         };
@@ -6525,6 +7320,8 @@ mod tests {
             d3d12_trace_enabled: false,
             dump_first_frame: Some(&dump_f0_both),
             dump_first_nonblack_frame: Some(&dump_nb_both),
+            dump_last_frame: None,
+            dump_frame_at: &[],
             pipeline_cache: Some(&tmp.join("probe_cache_path_must_not_leak.bin")),
             shader_cache: Some(&tmp.join("probe_shader_cache_path_must_not_leak.spvcache")),
         };
