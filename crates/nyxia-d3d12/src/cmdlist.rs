@@ -874,7 +874,8 @@ impl UmaAutoImporter {
                 .imported_regions
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if let Some(res) = resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
+            if let Some(res) =
+                resolve_covering(&self.buffer_addrs, &*self.host, guest_va, clamp_min_len)
             {
                 return Ok(res);
             }
@@ -13564,6 +13565,10 @@ mod tests {
         allow_deferred_waits: AtomicBool,
         deferred_waits: Mutex<Vec<(FenceId, u64)>>,
         import_align: Mutex<Option<u64>>,
+        import_unsupported: AtomicBool,
+        import_attempts: AtomicUsize,
+        created_buffers: AtomicUsize,
+        destroyed_buffers: AtomicUsize,
         imported_descs: Mutex<Vec<(BufferId, BufferDesc)>>,
         imported_ptrs: Mutex<Vec<(usize, u64)>>,
         captured_buffer_copies: Mutex<Vec<BufferCopy>>,
@@ -13592,6 +13597,10 @@ mod tests {
                 allow_deferred_waits: AtomicBool::new(false),
                 deferred_waits: Mutex::new(Vec::new()),
                 import_align: Mutex::new(None),
+                import_unsupported: AtomicBool::new(false),
+                import_attempts: AtomicUsize::new(0),
+                created_buffers: AtomicUsize::new(0),
+                destroyed_buffers: AtomicUsize::new(0),
                 imported_descs: Mutex::new(Vec::new()),
                 imported_ptrs: Mutex::new(Vec::new()),
                 captured_buffer_copies: Mutex::new(Vec::new()),
@@ -13645,9 +13654,11 @@ mod tests {
             &self.features
         }
         fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.created_buffers.fetch_add(1, Ordering::Relaxed);
             self.inner.create_buffer(desc)
         }
         fn destroy_buffer(&self, buffer: BufferId) {
+            self.destroyed_buffers.fetch_add(1, Ordering::Relaxed);
             self.lifecycle_events
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -13662,6 +13673,10 @@ mod tests {
             desc: &BufferDesc,
             host_ptr: usize,
         ) -> GpuResult<BufferId> {
+            self.import_attempts.fetch_add(1, Ordering::Relaxed);
+            if self.import_unsupported.load(Ordering::Relaxed) {
+                return Err(GpuError::Unsupported("external host memory unsupported"));
+            }
             let id = if self
                 .import_align
                 .lock()
@@ -18432,7 +18447,6 @@ mod tests {
     fn uma_import_unsupported_falls_back_immediately_without_bisection() {
         use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
         use crate::resource::UploadTracker;
-        use gantry_host_api::device::Features;
 
         const KIB: usize = 1024;
         const PAGE: usize = 4 * KIB;
@@ -18459,327 +18473,6 @@ mod tests {
             }
         }
 
-        struct UnsupportedImportHost {
-            inner: gantry_host_api::mock::MockHost,
-            features: Features,
-            import_attempts: AtomicUsize,
-            created_buffers: AtomicUsize,
-            destroyed_buffers: AtomicUsize,
-        }
-        impl HostGpu for UnsupportedImportHost {
-            fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
-                self.inner.adapter_info()
-            }
-            fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
-                self.inner.device_info()
-            }
-            fn features(&self) -> &Features {
-                &self.features
-            }
-            fn host_memory_import_alignment(&self) -> Option<u64> {
-                Some(ALIGN as u64)
-            }
-            unsafe fn import_host_buffer(
-                &self,
-                _desc: &BufferDesc,
-                _host_ptr: usize,
-            ) -> GpuResult<BufferId> {
-                self.import_attempts.fetch_add(1, Ordering::Relaxed);
-                Err(GpuError::Unsupported("external host memory unsupported"))
-            }
-            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
-                self.created_buffers.fetch_add(1, Ordering::Relaxed);
-                self.inner.create_buffer(desc)
-            }
-            fn destroy_buffer(&self, id: BufferId) {
-                self.destroyed_buffers.fetch_add(1, Ordering::Relaxed);
-                self.inner.destroy_buffer(id);
-            }
-            fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
-                self.inner.buffer_desc(id)
-            }
-            fn buffer_address(
-                &self,
-                id: BufferId,
-            ) -> GpuResult<gantry_host_api::resource::GpuAddress> {
-                self.inner.buffer_address(id)
-            }
-            fn map_buffer(
-                &self,
-                id: BufferId,
-                offset: u64,
-                size: u64,
-            ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
-                self.inner.map_buffer(id, offset, size)
-            }
-            fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
-                self.inner.unmap_buffer(range);
-            }
-            fn create_texture(
-                &self,
-                desc: &gantry_host_api::resource::TextureDesc,
-            ) -> GpuResult<TextureId> {
-                self.inner.create_texture(desc)
-            }
-            fn destroy_texture(&self, id: TextureId) {
-                self.inner.destroy_texture(id);
-            }
-            fn texture_desc(
-                &self,
-                id: TextureId,
-            ) -> GpuResult<gantry_host_api::resource::TextureDesc> {
-                self.inner.texture_desc(id)
-            }
-            fn create_texture_view(
-                &self,
-                desc: &gantry_host_api::resource::TextureViewDesc,
-            ) -> GpuResult<TextureViewId> {
-                self.inner.create_texture_view(desc)
-            }
-            fn destroy_texture_view(&self, id: TextureViewId) {
-                self.inner.destroy_texture_view(id);
-            }
-            fn create_descriptor_heap(
-                &self,
-                desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
-            ) -> GpuResult<DescriptorHeapId> {
-                self.inner.create_descriptor_heap(desc)
-            }
-            fn destroy_descriptor_heap(&self, id: DescriptorHeapId) {
-                self.inner.destroy_descriptor_heap(id);
-            }
-            fn write_descriptors(
-                &self,
-                heap: DescriptorHeapId,
-                first: u32,
-                descriptors: &[Descriptor],
-            ) -> GpuResult<()> {
-                self.inner.write_descriptors(heap, first, descriptors)
-            }
-            fn copy_descriptors(
-                &self,
-                copies: &[gantry_host_api::descriptor::DescriptorCopy],
-            ) -> GpuResult<()> {
-                self.inner.copy_descriptors(copies)
-            }
-            fn descriptors_written(&self, range: DescriptorRange) {
-                self.inner.descriptors_written(range);
-            }
-            fn create_root_signature(
-                &self,
-                desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
-            ) -> GpuResult<gantry_host_api::RootSignatureId> {
-                self.inner.create_root_signature(desc)
-            }
-            fn destroy_root_signature(&self, id: gantry_host_api::RootSignatureId) {
-                self.inner.destroy_root_signature(id);
-            }
-            fn create_compute_pipeline(
-                &self,
-                desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
-            ) -> GpuResult<ComputePipelineId> {
-                self.inner.create_compute_pipeline(desc)
-            }
-            fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
-                self.inner.destroy_compute_pipeline(id);
-            }
-            fn create_graphics_pipeline(
-                &self,
-                desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
-            ) -> GpuResult<GraphicsPipelineId> {
-                self.inner.create_graphics_pipeline(desc)
-            }
-            fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
-                self.inner.destroy_graphics_pipeline(id);
-            }
-            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
-                self.inner.create_command_list(kind)
-            }
-            fn destroy_command_list(&self, id: CommandListId) {
-                self.inner.destroy_command_list(id);
-            }
-            fn begin_command_list(&self, id: CommandListId) -> GpuResult<()> {
-                self.inner.begin_command_list(id)
-            }
-            fn end_command_list(&self, id: CommandListId) -> GpuResult<()> {
-                self.inner.end_command_list(id)
-            }
-            fn reset_command_list(&self, id: CommandListId) -> GpuResult<()> {
-                self.inner.reset_command_list(id)
-            }
-            fn barriers(&self, id: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
-                self.inner.barriers(id, barriers)
-            }
-            fn copy_buffer(&self, id: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
-                self.inner.copy_buffer(id, copy)
-            }
-            fn copy_texture(&self, id: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
-                self.inner.copy_texture(id, copy)
-            }
-            fn copy_buffer_to_texture(
-                &self,
-                id: CommandListId,
-                copy: &BufferTextureCopy,
-            ) -> GpuResult<()> {
-                self.inner.copy_buffer_to_texture(id, copy)
-            }
-            fn copy_texture_to_buffer(
-                &self,
-                id: CommandListId,
-                copy: &BufferTextureCopy,
-            ) -> GpuResult<()> {
-                self.inner.copy_texture_to_buffer(id, copy)
-            }
-            fn clear_render_target(
-                &self,
-                id: CommandListId,
-                view: TextureViewId,
-                color: [f32; 4],
-            ) -> GpuResult<()> {
-                self.inner.clear_render_target(id, view, color)
-            }
-            fn clear_depth_stencil(
-                &self,
-                id: CommandListId,
-                view: TextureViewId,
-                depth: f32,
-                stencil: u8,
-            ) -> GpuResult<()> {
-                self.inner.clear_depth_stencil(id, view, depth, stencil)
-            }
-            fn begin_render_pass(
-                &self,
-                id: CommandListId,
-                desc: &RenderPassDesc<'_>,
-            ) -> GpuResult<()> {
-                self.inner.begin_render_pass(id, desc)
-            }
-            fn end_render_pass(&self, id: CommandListId) -> GpuResult<()> {
-                self.inner.end_render_pass(id)
-            }
-            fn set_viewports(&self, id: CommandListId, vps: &[Viewport]) -> GpuResult<()> {
-                self.inner.set_viewports(id, vps)
-            }
-            fn set_scissors(&self, id: CommandListId, scs: &[ScissorRect]) -> GpuResult<()> {
-                self.inner.set_scissors(id, scs)
-            }
-            fn bind_graphics_pipeline(
-                &self,
-                id: CommandListId,
-                pipe: GraphicsPipelineId,
-            ) -> GpuResult<()> {
-                self.inner.bind_graphics_pipeline(id, pipe)
-            }
-            fn bind_compute_pipeline(
-                &self,
-                id: CommandListId,
-                pipe: ComputePipelineId,
-            ) -> GpuResult<()> {
-                self.inner.bind_compute_pipeline(id, pipe)
-            }
-            fn set_root_constants(
-                &self,
-                id: CommandListId,
-                constants: RootConstants<'_>,
-            ) -> GpuResult<()> {
-                self.inner.set_root_constants(id, constants)
-            }
-            fn set_root_descriptor(
-                &self,
-                id: CommandListId,
-                descriptor: RootDescriptor,
-            ) -> GpuResult<()> {
-                self.inner.set_root_descriptor(id, descriptor)
-            }
-            fn set_descriptor_table(
-                &self,
-                id: CommandListId,
-                table: DescriptorTable<'_>,
-            ) -> GpuResult<()> {
-                self.inner.set_descriptor_table(id, table)
-            }
-            fn set_vertex_buffers(
-                &self,
-                id: CommandListId,
-                slot: u32,
-                views: &[VertexBufferView],
-            ) -> GpuResult<()> {
-                self.inner.set_vertex_buffers(id, slot, views)
-            }
-            fn set_index_buffer(&self, id: CommandListId, view: IndexBufferView) -> GpuResult<()> {
-                self.inner.set_index_buffer(id, view)
-            }
-            fn draw(&self, id: CommandListId, args: DrawArgs) -> GpuResult<()> {
-                self.inner.draw(id, args)
-            }
-            fn draw_indexed(&self, id: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
-                self.inner.draw_indexed(id, args)
-            }
-            fn dispatch(&self, id: CommandListId, args: DispatchArgs) -> GpuResult<()> {
-                self.inner.dispatch(id, args)
-            }
-            fn create_fence(&self, value: u64) -> GpuResult<FenceId> {
-                self.inner.create_fence(value)
-            }
-            fn destroy_fence(&self, id: FenceId) {
-                self.inner.destroy_fence(id);
-            }
-            fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
-                self.inner.fence_value(id)
-            }
-            fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
-                self.inner.submit(desc)
-            }
-            fn wait_fence(
-                &self,
-                id: FenceId,
-                value: u64,
-                timeout_ns: Option<u64>,
-            ) -> GpuResult<()> {
-                self.inner.wait_fence(id, value, timeout_ns)
-            }
-            fn wait_idle(&self) -> GpuResult<()> {
-                self.inner.wait_idle()
-            }
-            fn create_swapchain(
-                &self,
-                desc: &gantry_host_api::swapchain::SwapchainDesc,
-            ) -> GpuResult<gantry_host_api::SwapchainId> {
-                self.inner.create_swapchain(desc)
-            }
-            fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
-                self.inner.destroy_swapchain(swapchain);
-            }
-            fn swapchain_info(
-                &self,
-                swapchain: gantry_host_api::SwapchainId,
-            ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
-                self.inner.swapchain_info(swapchain)
-            }
-            fn acquire_next_image(
-                &self,
-                swapchain: gantry_host_api::SwapchainId,
-                timeout_ns: Option<u64>,
-            ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
-                self.inner.acquire_next_image(swapchain, timeout_ns)
-            }
-            fn present(
-                &self,
-                swapchain: gantry_host_api::SwapchainId,
-                image: gantry_host_api::swapchain::AcquiredImage,
-            ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
-                self.inner.present(swapchain, image)
-            }
-            fn resize_swapchain(
-                &self,
-                swapchain: gantry_host_api::SwapchainId,
-                width: u32,
-                height: u32,
-            ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
-                self.inner.resize_swapchain(swapchain, width, height)
-            }
-        }
-
         let mut backing = vec![0u8; ARENA_SIZE + ALIGN];
         let base_va = (backing.as_ptr() as usize + (ALIGN - 1)) & !(ALIGN - 1);
         let base_off = base_va - backing.as_ptr() as usize;
@@ -18799,16 +18492,11 @@ mod tests {
         });
 
         let make_host = |max_buffer_bytes: u64| {
-            let inner = gantry_host_api::mock::MockHost::new();
-            let mut features = inner.features().clone();
-            features.max_buffer_bytes = max_buffer_bytes;
-            Arc::new(UnsupportedImportHost {
-                inner,
-                features,
-                import_attempts: AtomicUsize::new(0),
-                created_buffers: AtomicUsize::new(0),
-                destroyed_buffers: AtomicUsize::new(0),
-            })
+            let mut host = ReplayTestHost::new();
+            host.features.max_buffer_bytes = max_buffer_bytes;
+            *host.import_align.lock().unwrap() = Some(ALIGN as u64);
+            host.import_unsupported.store(true, Ordering::Relaxed);
+            Arc::new(host)
         };
 
         // 1. Without upload_tracker, returns `import_unsupported` with exactly one import attempt.
