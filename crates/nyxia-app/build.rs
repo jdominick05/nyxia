@@ -5,9 +5,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "../../tools/win32_icon_res.rs"]
+mod win32_icon_res;
+
 fn main() {
     println!("cargo:rerun-if-env-changed=NYXIA_RELEASE_TAG");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+
+    win32_icon_res::embed_windows_icon("nyxia-app");
 
     let release_tag = env::var("NYXIA_RELEASE_TAG")
         .ok()

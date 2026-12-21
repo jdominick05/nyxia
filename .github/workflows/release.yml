@@ -99,7 +99,7 @@ jobs:
           mkdir -p "${STAGE}" out
           cp target/release/nyxia-app "${STAGE}/"
           cp target/release/nyxia-pack "${STAGE}/"
-          cp LICENSE README.md THIRD_PARTY.md "${STAGE}/"
+          cp LICENSE README.md THIRD_PARTY.md assets/nyxia.png "${STAGE}/"
           if [ -f "titles/nyxia-bench.szvd" ]; then
             mkdir -p "${STAGE}/titles"
             cp titles/nyxia-bench.szvd "${STAGE}/titles/"
