@@ -1234,6 +1234,27 @@ impl CommandQueueState {
             return DXGI_ERROR_DEVICE_REMOVED;
         }
 
+        // Present directly to the GPU-resident Vulkan swapchain FIRST when attached.
+        let mut tex_state = tex_state;
+        if let Some(presenter) = sink.native_presenter() {
+            match presenter
+                .present_texture_with_barrier_flag(tex_id, width, height, format, tex_state)
+            {
+                Ok((_, transitioned)) => {
+                    if transitioned
+                        && tex_state == gantry_host_api::resource::ResourceState::Undefined
+                    {
+                        resource.state.inner.set_tracked_texture_state(
+                            gantry_host_api::resource::ResourceState::Common,
+                        );
+                        tex_state = gantry_host_api::resource::ResourceState::Common;
+                    }
+                }
+                Err(GpuError::DeviceLost) => return DXGI_ERROR_DEVICE_REMOVED,
+                Err(_) => return E_FAIL,
+            }
+        }
+
         // Zero-readback fast path: completely bypass StagingReadback, copy cmdlist, submit,
         // wait_fence, and CPU Vec alloc/unpack when no readback consumer is active.
         if !sink.needs_readback() {

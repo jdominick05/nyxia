@@ -22,6 +22,7 @@ use crate::com::{
     IID_IDXGI_FACTORY4, IID_IDXGI_OBJECT, IID_IDXGI_SWAP_CHAIN, IID_IDXGI_SWAP_CHAIN1,
     IID_IDXGI_SWAP_CHAIN2, IID_IDXGI_SWAP_CHAIN3, IUnknownVtbl, S_OK, unknown_vtbl,
 };
+use crate::native_present::NativeSwapchainPresenter;
 use crate::resource::{ResourceHandle, UploadTracker, new_resource};
 use crate::types::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
@@ -250,6 +251,8 @@ struct FrameSinkInner {
 /// Thread-safe cross-platform frame sink receiving presented swapchain frames.
 pub struct FrameSink {
     inner: Mutex<FrameSinkInner>,
+    native_presenter: Mutex<Option<Arc<NativeSwapchainPresenter>>>,
+    has_native_presenter: AtomicBool,
     cv: Condvar,
     stop_requested: AtomicBool,
     readback_demand: AtomicU8,
@@ -276,10 +279,35 @@ impl FrameSink {
                 continuous_readers: 0,
                 readback_flushers: Vec::new(),
             }),
+            native_presenter: Mutex::new(None),
+            has_native_presenter: AtomicBool::new(false),
             cv: Condvar::new(),
             stop_requested: AtomicBool::new(false),
             readback_demand: AtomicU8::new(0),
         }
+    }
+
+    /// Attach or detach a GPU-resident [`NativeSwapchainPresenter`] for zero-readback presentation.
+    pub fn set_native_presenter(&self, presenter: Option<Arc<NativeSwapchainPresenter>>) {
+        let mut guard = self
+            .native_presenter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.has_native_presenter
+            .store(presenter.is_some(), Ordering::Release);
+        *guard = presenter;
+    }
+
+    /// Return the currently attached [`NativeSwapchainPresenter`], if any.
+    #[must_use]
+    pub fn native_presenter(&self) -> Option<Arc<NativeSwapchainPresenter>> {
+        if !self.has_native_presenter.load(Ordering::Acquire) {
+            return None;
+        }
+        self.native_presenter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Returns `true` when any readback consumer (one-shot dump or continuous guard) is active.
@@ -2211,18 +2239,45 @@ unsafe extern "win64" fn swap_chain_present(
         return DXGI_ERROR_DEVICE_REMOVED;
     }
 
-    // Zero-readback fast path: bypass StagingReadback, copy cmdlist, submit, wait_fence, and
-    // CPU unpack completely whenever no readback consumer is active.
+    // Zero-readback fast path (with optional native GPU-resident swapchain present).
     if !sink.needs_readback() {
-        let (idx, count) = {
+        let (tex_id, tex_state, bb_resource, width, height, format, idx, count) = {
             let guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
             let count = guard.buffers.len() as u32;
             if count == 0 {
                 return DXGI_ERROR_DEVICE_REMOVED;
             }
             let idx = sc.state.current_index.load(Ordering::Acquire) % count;
-            (idx, count)
+            let tex_id = guard.buffers[idx as usize].texture_id;
+            let bb_resource = Arc::clone(&guard.buffers[idx as usize].resource.state.inner);
+            let tex_state = bb_resource.current_texture_state();
+            let width = guard.desc.width.max(1);
+            let height = guard.desc.height.max(1);
+            let format = format_from_dxgi(guard.desc.format);
+            (
+                tex_id,
+                tex_state,
+                bb_resource,
+                width,
+                height,
+                format,
+                idx,
+                count,
+            )
         };
+        if let Some(presenter) = sink.native_presenter() {
+            match presenter.present_texture_with_barrier_flag(
+                tex_id, width, height, format, tex_state,
+            ) {
+                Ok((_, transitioned)) => {
+                    if transitioned && tex_state == ResourceState::Undefined {
+                        bb_resource.set_tracked_texture_state(ResourceState::Common);
+                    }
+                }
+                Err(GpuError::DeviceLost) => return DXGI_ERROR_DEVICE_REMOVED,
+                Err(_) => return E_FAIL,
+            }
+        }
         let drained = if sc.state.has_async_readback.load(Ordering::Acquire) {
             sc.state.clear_readback_flusher();
             let mut ring_guard = sc.state.readback_ring.lock().unwrap_or_else(|p| p.into_inner());
@@ -2244,6 +2299,37 @@ unsafe extern "win64" fn swap_chain_present(
             .store((idx + 1) % count, Ordering::Release);
         crate::renderdoc::notify_frame_presented(sc.state.host.as_ref(), frame_index, Some(sink));
         return S_OK;
+    }
+
+    // Present natively FIRST when a readback demand (screenshot / dump) is active alongside a
+    // GPU-resident swapchain presenter, keeping the readback path synchronized with the post-present
+    // layout.
+    if let Some(presenter) = sink.native_presenter() {
+        let (tex_id, tex_state, bb_resource, width, height, format) = {
+            let guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let count = guard.buffers.len() as u32;
+            if count == 0 {
+                return DXGI_ERROR_DEVICE_REMOVED;
+            }
+            let idx = sc.state.current_index.load(Ordering::Acquire) % count;
+            let tex_id = guard.buffers[idx as usize].texture_id;
+            let bb_resource = Arc::clone(&guard.buffers[idx as usize].resource.state.inner);
+            let tex_state = bb_resource.current_texture_state();
+            let width = guard.desc.width.max(1);
+            let height = guard.desc.height.max(1);
+            let format = format_from_dxgi(guard.desc.format);
+            (tex_id, tex_state, bb_resource, width, height, format)
+        };
+        match presenter.present_texture_with_barrier_flag(tex_id, width, height, format, tex_state)
+        {
+            Ok((_, transitioned)) => {
+                if transitioned && tex_state == ResourceState::Undefined {
+                    bb_resource.set_tracked_texture_state(ResourceState::Common);
+                }
+            }
+            Err(GpuError::DeviceLost) => return DXGI_ERROR_DEVICE_REMOVED,
+            Err(_) => return E_FAIL,
+        }
     }
 
     if sink.needs_sync_readback() {
