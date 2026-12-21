@@ -13,7 +13,8 @@ use nyxia_os::{HostAudio, RingBufferAudio};
 
 use crate::exports::ExportRegistry;
 use crate::gdk::{E_FAIL, E_INVALIDARG, E_POINTER, S_OK};
-use crate::kernel::{KernelContext, KernelShutdownListener, WorkerContextGuard};
+use crate::kernel::{KernelContext, KernelShutdownListener};
+use crate::tls::GuestStaticTlsGuard;
 
 /// `E_NOINTERFACE` (`0x80004002`).
 pub const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
@@ -626,7 +627,7 @@ struct XAudio2EngineState {
     master_volume: Mutex<f32>,
     total_source_voices: AtomicU32,
     active_source_voices: AtomicU32,
-    parent_ctx: Weak<KernelContext>,
+    parent_ctx: Option<Weak<KernelContext>>,
     voices: Mutex<Vec<Arc<SourceVoiceState>>>,
     engine_callbacks: Mutex<Vec<Arc<EngineCallbackEntry>>>,
     has_engine_callbacks: AtomicBool,
@@ -650,8 +651,10 @@ impl XAudio2EngineState {
         if self.shutdown.load(Ordering::Acquire) || thread_guard.is_some() {
             return;
         }
-        let parent_ctx = self.parent_ctx.upgrade();
-        if let Some(ref ctx) = parent_ctx {
+        let parent_ctx = self.parent_ctx.clone();
+        if let Some(ref weak_ctx) = parent_ctx
+            && let Some(ctx) = weak_ctx.upgrade()
+        {
             let listener: Weak<dyn KernelShutdownListener> =
                 Arc::downgrade(self) as Weak<dyn KernelShutdownListener>;
             ctx.register_shutdown_listener(listener);
@@ -660,8 +663,9 @@ impl XAudio2EngineState {
         let handle = std::thread::Builder::new()
             .name("nyxia-xaudio2".into())
             .spawn(move || {
-                let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
-                audio_thread_loop(engine);
+                // Only `Weak<KernelContext>` crosses into the thread so dropping the last
+                // external `Arc<KernelContext>` triggers `KernelContext::drop` cleanly.
+                audio_thread_loop(engine, parent_ctx);
             })
             .ok();
         *thread_guard = handle;
@@ -922,8 +926,25 @@ fn audio_thread_process_voice(engine: &XAudio2EngineState, voice: &SourceVoiceSt
     }
 }
 
-fn audio_thread_loop(engine: Arc<XAudio2EngineState>) {
+fn audio_thread_loop(engine: Arc<XAudio2EngineState>, parent_ctx: Option<Weak<KernelContext>>) {
+    let mut tls_guard: Option<GuestStaticTlsGuard> = None;
+    let mut tls_attached = false;
+    if let Some(ref weak_ctx) = parent_ctx {
+        let Some(ctx) = weak_ctx.upgrade() else {
+            return;
+        };
+        let _kernel_guard = KernelContext::enter(&ctx);
+        tls_guard = ctx.modules().enter_guest_static_tls().ok();
+        ctx.modules().sync_active_guest_static_tls();
+        // SAFETY: `notify_thread_tls(true)` runs while KernelContext and static TLS are active.
+        unsafe { ctx.modules().notify_thread_tls(true) };
+        tls_attached = true;
+    }
+
     loop {
+        if engine.shutdown.load(Ordering::Acquire) {
+            break;
+        }
         {
             let mut pending = engine
                 .wake_pending
@@ -946,6 +967,19 @@ fn audio_thread_loop(engine: Arc<XAudio2EngineState>) {
             continue;
         }
 
+        // Bind `KernelContext` strictly for this processing pass so zero strong
+        // `Arc<KernelContext>` references remain held while parked on `wake_cv`.
+        let _pass_kernel_guard = match parent_ctx {
+            Some(ref weak_ctx) => {
+                let Some(ctx) = weak_ctx.upgrade() else {
+                    break;
+                };
+                ctx.modules().sync_active_guest_static_tls();
+                Some(KernelContext::enter(&ctx))
+            }
+            None => None,
+        };
+
         // Snapshot registered engine callbacks without holding lock during dispatch.
         let eng_cbs: Vec<Arc<EngineCallbackEntry>> = engine
             .engine_callbacks
@@ -957,11 +991,14 @@ fn audio_thread_loop(engine: Arc<XAudio2EngineState>) {
 
         for ec in &eng_cbs {
             if engine.shutdown.load(Ordering::Acquire) {
-                return;
+                break;
             }
             if let Some(_guard) = ec.exec.try_enter() {
                 invoke_engine_pass_start(ec.ptr);
             }
+        }
+        if engine.shutdown.load(Ordering::Acquire) {
+            break;
         }
 
         // Snapshot registered source voices without holding lock during dispatch.
@@ -975,20 +1012,34 @@ fn audio_thread_loop(engine: Arc<XAudio2EngineState>) {
 
         for voice in &voices {
             if engine.shutdown.load(Ordering::Acquire) {
-                return;
+                break;
             }
             audio_thread_process_voice(&engine, voice);
+        }
+        if engine.shutdown.load(Ordering::Acquire) {
+            break;
         }
 
         for ec in &eng_cbs {
             if engine.shutdown.load(Ordering::Acquire) {
-                return;
+                break;
             }
             if let Some(_guard) = ec.exec.try_enter() {
                 invoke_engine_pass_end(ec.ptr);
             }
         }
     }
+
+    if tls_attached
+        && let Some(ref weak_ctx) = parent_ctx
+        && let Some(ctx) = weak_ctx.upgrade()
+    {
+        let _kernel_guard = KernelContext::enter(&ctx);
+        ctx.modules().sync_active_guest_static_tls();
+        // SAFETY: `notify_thread_tls(false)` runs while KernelContext and static TLS are active.
+        unsafe { ctx.modules().notify_thread_tls(false) };
+    }
+    drop(tls_guard);
 }
 
 // ============================================================================
@@ -1982,9 +2033,9 @@ pub unsafe extern "win64" fn win64_xaudio2_create(
     }
     let current_ctx = KernelContext::current();
     let (ring, parent_ctx) = match current_ctx {
-        Some(ctx) => (Arc::clone(ctx.audio()), Arc::downgrade(&ctx)),
+        Some(ctx) => (Arc::clone(ctx.audio()), Some(Arc::downgrade(&ctx))),
         None => match RingBufferAudio::new(48_000, 2, 32_768) {
-            Ok(r) => (Arc::new(r), Weak::new()),
+            Ok(r) => (Arc::new(r), None),
             Err(_) => {
                 crate::trace::record_hle_call(format!(
                     "XAudio2Create(ppXAudio2={:#x}, flags={flags:#x}, proc={xaudio2_processor:#x}) -> {E_FAIL:#x}",
@@ -2537,6 +2588,91 @@ mod tests {
             (src_vtbl.base.destroy_voice)(src_ptr);
             assert_eq!((vtbl.release)(xa2_ptr), 0);
         }
+    }
+
+    #[test]
+    fn dropping_kernel_context_without_release_stops_audio_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia_xa2_drop_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vfs: Arc<dyn nyxia_vfs::TitleVfs> =
+            Arc::new(nyxia_vfs::LooseDirVfs::open(&dir).unwrap());
+        let ctx = KernelContext::new(
+            vfs,
+            nyxia_os::default_memory().into(),
+            nyxia_os::default_clock().into(),
+        );
+        let weak_ctx = Arc::downgrade(&ctx);
+        let guard = KernelContext::enter(&ctx);
+
+        let xa2_ptr = unsafe { create_test_xa2() };
+        let vtbl = xaudio2_vtbl();
+        let engine = {
+            let xa2 = unsafe { &*(xa2_ptr as *const XAudio2Object) };
+            Arc::clone(&xa2.engine)
+        };
+
+        let mut ec = Box::new(TestEngineCallback {
+            vtbl: &ENGINE_CB_VTBL,
+            starts: AtomicU32::new(0),
+            ends: AtomicU32::new(0),
+            last_tid: Mutex::new(None),
+        });
+        let ec_ptr = (&mut *ec) as *mut TestEngineCallback as *mut c_void;
+        assert_eq!(
+            unsafe { (vtbl.register_for_callbacks)(xa2_ptr, ec_ptr) },
+            S_OK
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while ec.ends.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ec.starts.load(Ordering::Acquire) >= 1);
+        assert!(ec.ends.load(Ordering::Acquire) >= 1);
+
+        // Drop the guard and last external `Arc<KernelContext>` without calling
+        // `unload_modules`, `unload_without_detach`, or `IXAudio2::Release`.
+        drop(guard);
+        drop(ctx);
+
+        let stop_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while (weak_ctx.upgrade().is_some()
+            || !engine.shutdown.load(Ordering::Acquire)
+            || engine.audio_thread.lock().unwrap().is_some())
+            && std::time::Instant::now() < stop_deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert!(
+            weak_ctx.upgrade().is_none(),
+            "audio thread kept KernelContext alive after last external Arc dropped"
+        );
+        assert!(
+            engine.shutdown.load(Ordering::Acquire),
+            "KernelContext::drop must trigger XAudio2 shutdown listener"
+        );
+        assert!(
+            engine.audio_thread.lock().unwrap().is_none(),
+            "KernelContext::drop must clear and join the audio thread handle"
+        );
+
+        let starts_after = ec.starts.load(Ordering::Acquire);
+        let ends_after = ec.ends.load(Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(ec.starts.load(Ordering::Acquire), starts_after);
+        assert_eq!(ec.ends.load(Ordering::Acquire), ends_after);
+
+        // Reclaim the COM object cleanly; repeated `shutdown()` must be a safe no-op.
+        assert_eq!(unsafe { (vtbl.release)(xa2_ptr) }, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
