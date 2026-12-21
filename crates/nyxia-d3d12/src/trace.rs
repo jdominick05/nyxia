@@ -6572,6 +6572,7 @@ mod tests {
             "pin_failed",
             "import_failed",
             "import_overlap",
+            "import_unsupported",
         ] {
             let formatted = format_va_translate_miss_trace("CreateConstantBufferView", reason);
             assert!(
