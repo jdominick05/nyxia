@@ -809,11 +809,29 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
 
         let mut reading_ptr: *mut c_void = std::ptr::null_mut();
         assert_eq!(
-            get_reading(gi_ptr, 0x0008_0000, std::ptr::null_mut(), &mut reading_ptr),
+            get_reading(gi_ptr, 0x0004_0000, std::ptr::null_mut(), &mut reading_ptr),
             0
         );
         assert!(!reading_ptr.is_null());
         let r_vtbl = *(reading_ptr as *const *const usize);
+        let get_kind: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32) =
+            std::mem::transmute(*r_vtbl.add(3));
+        let get_seq: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32) -> u64) =
+            std::mem::transmute(*r_vtbl.add(4));
+        let get_dev: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut *mut c_void)) =
+            std::mem::transmute(*r_vtbl.add(6));
+        assert_eq!(get_kind(reading_ptr), 0x0004_0000);
+        assert!(get_seq(reading_ptr, 0x0004_0000) >= 1);
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        get_dev(reading_ptr, &mut dev_ptr);
+        assert!(!dev_ptr.is_null());
+        let d_vtbl = *(dev_ptr as *const *const usize);
+        let dev_release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32) =
+            std::mem::transmute(*d_vtbl.add(2));
+        let dev_status: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32) =
+            std::mem::transmute(*d_vtbl.add(4));
+        assert_eq!(dev_status(dev_ptr), 0x3);
+        assert!(dev_release(dev_ptr) >= 1);
         let get_gp: nyxia_guest_fn_ptr!(
             unsafe extern "win64" fn(*mut c_void, *mut GameInputGamepadState) -> bool
         ) = std::mem::transmute(*r_vtbl.add(22));

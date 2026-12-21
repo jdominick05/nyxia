@@ -785,7 +785,7 @@ fn com_hle_tracing_zero_overhead_when_disabled_and_emits_when_enabled() {
             assert_eq!(
                 ((*gi.lp_vtbl).get_current_reading)(
                     gi_ptr,
-                    0x0008_0000,
+                    0x0004_0000,
                     std::ptr::null_mut(),
                     &mut reading_ptr
                 ),
