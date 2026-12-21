@@ -3014,6 +3014,14 @@ pub fn record_compute_dispatch() {
         .fetch_add(1, Ordering::Relaxed);
 }
 
+/// Increment `compute_dispatches` and return the 1-based ordinal for this accepted dispatch.
+pub(crate) fn record_compute_dispatch_with_ordinal() -> u64 {
+    GPU_MILESTONES
+        .compute_dispatches
+        .fetch_add(1, Ordering::Relaxed)
+        + 1
+}
+
 /// Increment `draw_calls`.
 pub fn record_draw_call() {
     GPU_MILESTONES.draw_calls.fetch_add(1, Ordering::Relaxed);
@@ -3501,6 +3509,18 @@ pub(crate) const CMDLIST_DRAW_DIAG_SAMPLE_WINDOWS: &[(u64, u64)] =
 
 /// Total `cmdlist_draw` budget across the initial window (64) and steady-state windows (3 * 17).
 const MAX_CMDLIST_DRAW_DIAG_TOTAL_LINES: u32 = MAX_CMDLIST_DRAW_DIAG_LINES as u32 + 17 * 3;
+
+/// Process-wide cap on accepted compute dispatch diagnostic trace lines in the initial window.
+pub(crate) const MAX_CMDLIST_DISPATCH_DIAG_LINES: usize = 16;
+
+/// Steady-state sample windows for `cmdlist_dispatch`.
+pub(crate) const CMDLIST_DISPATCH_DIAG_SAMPLE_WINDOWS: &[(u64, u64)] = &[(500, 508), (1500, 1508)];
+
+/// Total `cmdlist_dispatch` budget across the initial window (16) and steady-state windows (2 * 9).
+const MAX_CMDLIST_DISPATCH_DIAG_TOTAL_LINES: u32 = MAX_CMDLIST_DISPATCH_DIAG_LINES as u32 + 9 * 2;
+
+/// Process-wide cap on `uma_overlap_fallback` trace lines.
+pub(crate) const MAX_UMA_OVERLAP_FALLBACK_TRACE_LINES: u32 = 32;
 
 /// Returns `true` when `ordinal` falls in `[0, initial_cap)` or any inclusive `(start, end)`
 /// steady-state sample window.
@@ -4137,6 +4157,99 @@ pub(crate) fn trace_cmdlist_draw_diag(info: &DrawDiagInfo) {
     }
     static EMITTED: AtomicU32 = AtomicU32::new(0);
     emit_cmdlist_draw_diag_with(&EMITTED, info, |line| eprintln!("{line}"));
+}
+
+/// Bounded, address-free diagnostic snapshot for an accepted compute dispatch.
+///
+/// Holds only scalar dispatch counts, booleans, and root parameter counts; never stores guest
+/// pointers, raw buffer addresses, or host paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DispatchDiagInfo {
+    /// 1-based accepted dispatch ordinal from `GPU_MILESTONES.compute_dispatches`.
+    pub(crate) ordinal: u64,
+    /// Thread-group count X.
+    pub(crate) x: u32,
+    /// Thread-group count Y.
+    pub(crate) y: u32,
+    /// Thread-group count Z.
+    pub(crate) z: u32,
+    /// Whether a compute pipeline state object is bound.
+    pub(crate) has_pipeline: bool,
+    /// Whether a compute root signature is bound.
+    pub(crate) has_root_sig: bool,
+    /// Number of populated compute root constant parameters.
+    pub(crate) root_constants_count: u8,
+    /// Number of populated compute root descriptor parameters.
+    pub(crate) root_descriptors_count: u8,
+    /// Number of populated compute root descriptor table parameters.
+    pub(crate) root_tables_count: u8,
+}
+
+/// Pure formatter for an accepted compute dispatch diagnostic trace line.
+#[must_use]
+pub(crate) fn format_cmdlist_dispatch_diag(info: &DispatchDiagInfo) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_dispatch ordinal={} x={} y={} z={} pso={} root_sig={} roots={{const={},desc={},tbl={}}}",
+        info.ordinal,
+        info.x,
+        info.y,
+        info.z,
+        info.has_pipeline,
+        info.has_root_sig,
+        info.root_constants_count,
+        info.root_descriptors_count,
+        info.root_tables_count,
+    )
+}
+
+fn emit_cmdlist_dispatch_diag_with(
+    counter: &AtomicU32,
+    info: &DispatchDiagInfo,
+    emit: impl FnOnce(String),
+) {
+    if !should_trace_sampled_ordinal(
+        info.ordinal,
+        (MAX_CMDLIST_DISPATCH_DIAG_LINES + 1) as u64,
+        CMDLIST_DISPATCH_DIAG_SAMPLE_WINDOWS,
+    ) {
+        return;
+    }
+    if !take_saturating_trace_budget(counter, MAX_CMDLIST_DISPATCH_DIAG_TOTAL_LINES) {
+        return;
+    }
+    emit(format_cmdlist_dispatch_diag(info));
+}
+
+/// Emit one accepted compute dispatch diagnostic trace line for the initial window
+/// (`ordinal <= 16`) and bounded steady-state sample windows (`500..=508`, `1500..=1508`).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_dispatch_diag(info: &DispatchDiagInfo) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_cmdlist_dispatch_diag_with(&EMITTED, info, |line| eprintln!("{line}"));
+}
+
+/// Pure formatter for a privacy-safe `uma_overlap_fallback` trace line.
+#[must_use]
+pub(crate) fn format_uma_overlap_fallback_trace(span: u64) -> String {
+    format!("[nyxia-d3d12] uma_overlap_fallback span={span}")
+}
+
+/// Emit one privacy-safe `uma_overlap_fallback` trace line (capped at 32 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_uma_overlap_fallback(span: u64) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, MAX_UMA_OVERLAP_FALLBACK_TRACE_LINES) {
+        return;
+    }
+    eprintln!("{}", format_uma_overlap_fallback_trace(span));
 }
 
 /// Pure per-op and total budget gate for `cmdlist_bind` traces.
@@ -5973,6 +6086,72 @@ mod tests {
 
         // Disabled emitter must be a safe zero-work no-op.
         trace_cmdlist_draw_diag(&indexed);
+    }
+
+    #[test]
+    fn cmdlist_dispatch_diag_and_uma_overlap_fallback_trace() {
+        let info = DispatchDiagInfo {
+            ordinal: 1,
+            x: 8,
+            y: 4,
+            z: 2,
+            has_pipeline: true,
+            has_root_sig: true,
+            root_constants_count: 1,
+            root_descriptors_count: 2,
+            root_tables_count: 3,
+        };
+        let line = format_cmdlist_dispatch_diag(&info);
+        assert_eq!(
+            line,
+            "[nyxia-d3d12] cmdlist_dispatch ordinal=1 x=8 y=4 z=2 pso=true root_sig=true roots={const=1,desc=2,tbl=3}"
+        );
+        assert!(!line.contains('\\') && !line.contains('/'));
+        assert!(!line.contains("0x"));
+
+        // Verify exact window predicate: 1..=16, 500..=508, 1500..=1508.
+        let counter = AtomicU32::new(0);
+        let mut emitted = Vec::new();
+        for ordinal in [
+            1u64, 16, 17, 499, 500, 504, 508, 509, 1499, 1500, 1508, 1509, 2000,
+        ] {
+            let mut d = info;
+            d.ordinal = ordinal;
+            emit_cmdlist_dispatch_diag_with(&counter, &d, |l| emitted.push(l));
+        }
+        let got: Vec<u64> = emitted
+            .iter()
+            .map(|l| {
+                l.split_whitespace()
+                    .find_map(|tok| tok.strip_prefix("ordinal="))
+                    .expect("ordinal token")
+                    .parse::<u64>()
+                    .expect("ordinal u64")
+            })
+            .collect();
+        assert_eq!(got, vec![1, 16, 500, 504, 508, 1500, 1508]);
+
+        // Full sweep across all windows matches exact total budget (16 + 2 * 9 = 34).
+        let full_counter = AtomicU32::new(0);
+        let mut full_count = 0usize;
+        for ordinal in 1u64..=2000 {
+            let mut d = info;
+            d.ordinal = ordinal;
+            emit_cmdlist_dispatch_diag_with(&full_counter, &d, |_| full_count += 1);
+        }
+        assert_eq!(full_count, MAX_CMDLIST_DISPATCH_DIAG_TOTAL_LINES as usize);
+        assert_eq!(
+            full_counter.load(Ordering::Relaxed),
+            MAX_CMDLIST_DISPATCH_DIAG_TOTAL_LINES
+        );
+
+        let fb_line = format_uma_overlap_fallback_trace(1_179_648);
+        assert_eq!(fb_line, "[nyxia-d3d12] uma_overlap_fallback span=1179648");
+        assert!(!fb_line.contains('\\') && !fb_line.contains('/') && !fb_line.contains("0x"));
+
+        // Disabled emitters must be safe zero-work no-ops.
+        trace_cmdlist_dispatch_diag(&info);
+        trace_uma_overlap_fallback(4096);
     }
 
     #[test]

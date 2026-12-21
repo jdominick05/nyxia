@@ -894,6 +894,9 @@ pub(crate) struct GuestVaSync {
     size: usize,
     query: VirtualAllocationQueryCallback,
     last_flushed: Mutex<Option<Vec<u8>>>,
+    /// Optional lifetime pin keeping `[addr .. addr + size)` committed and readable until after
+    /// `ResourceInner::drop` destroys the host buffer (or leaked on `wait_idle()` failure).
+    _pin: Option<Box<dyn GuestMemoryPin>>,
 }
 
 impl GuestVaSync {
@@ -904,6 +907,7 @@ impl GuestVaSync {
             size,
             query,
             last_flushed: Mutex::new(None),
+            _pin: None,
         }
     }
 
@@ -923,6 +927,27 @@ impl GuestVaSync {
             size,
             query,
             last_flushed: Mutex::new(last_flushed),
+            _pin: None,
+        }
+    }
+
+    /// Create a new guest-VA sync source pre-seeded with `initial` bytes and owning a lifetime
+    /// [`GuestMemoryPin`] that remains active until after `ResourceInner::drop` destroys the host
+    /// buffer.
+    pub(crate) fn with_initial_and_pin(
+        addr: usize,
+        size: usize,
+        query: VirtualAllocationQueryCallback,
+        initial: Vec<u8>,
+        pin: Box<dyn GuestMemoryPin>,
+    ) -> Self {
+        let last_flushed = (initial.len() == size).then_some(initial);
+        Self {
+            addr,
+            size,
+            query,
+            last_flushed: Mutex::new(last_flushed),
+            _pin: Some(pin),
         }
     }
 }
@@ -2928,6 +2953,66 @@ pub(crate) fn new_resource_with_aliased_host_import(
         None,
         None,
     )
+}
+
+/// Create an `Arc<ResourceInner>` backed by a host `Upload` buffer synchronized from a guest
+/// virtual-memory range via [`GuestVaSync`] and registered in `upload_tracker` without allocating
+/// a COM `ID3D12Resource` wrapper.
+///
+/// The `GuestVaSync` pin (if any) stays alive strictly until after `ResourceInner::drop` calls
+/// `host.destroy_buffer(buf_id)`, including when `UploadTracker::flush_all_mapped` temporarily
+/// upgrades the weak reference.
+pub(crate) fn new_guest_va_sync_buffer_inner(
+    host: Arc<dyn HostGpu>,
+    buf_id: BufferId,
+    size: u64,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    guest_va_sync: GuestVaSync,
+) -> Arc<ResourceInner> {
+    let desc = D3D12_RESOURCE_DESC {
+        dimension: crate::types::D3D12_RESOURCE_DIMENSION_BUFFER,
+        alignment: 0,
+        width: size,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: crate::types::DXGI_FORMAT_UNKNOWN,
+        sample_desc: crate::types::DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        },
+        layout: crate::types::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        flags: 0,
+    };
+    let inner = Arc::new(ResourceInner {
+        host,
+        handle: ResourceHandle::Buffer(buf_id),
+        desc,
+        heap_props: D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_DEFAULT),
+        heap_flags: crate::types::D3D12_HEAP_FLAG_NONE,
+        memory_class: MemoryClass::Upload,
+        gpu_address,
+        reserved: false,
+        shadow: Mutex::new(None),
+        imported_map_count: AtomicU32::new(0),
+        guest_allocation: None,
+        external_host_import_addr: None,
+        external_host_import_pin: None,
+        external_host_import_range: None,
+        host_buffer_offset: 0,
+        owns_host_buffer: true,
+        aliased_host_import_owner: None,
+        guest_va_sync: Some(guest_va_sync),
+        xbox_texture_backing: None,
+        dual_depth_uav: None,
+        tracked_texture_state: Mutex::new(GpuResourceState::Common),
+        dirty_page_tracker: upload_tracker.dirty_page_tracker(),
+        force_full_flush: upload_tracker.force_full_flush_flag(),
+        on_drop: None,
+    });
+    upload_tracker.register(&inner);
+    inner
 }
 
 /// Create an `ID3D12Resource` COM object backed by a host `Upload` buffer synchronized from a

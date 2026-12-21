@@ -1220,6 +1220,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
     };
     let buffer_addrs = Arc::new(BufferAddressRegistry::default());
     let active_host_imports = Arc::new(crate::resource::ActiveHostImportRegistry::default());
+    let upload_tracker = Arc::new(UploadTracker::with_dirty_page_tracker(dirty_page_tracker));
     let uma_importer = Arc::new(
         UmaAutoImporter::new(
             Arc::clone(&host),
@@ -1228,7 +1229,8 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             memory_pinner.clone(),
             device_origin == DeviceOrigin::Xbox,
         )
-        .with_active_host_imports(Arc::clone(&active_host_imports)),
+        .with_active_host_imports(Arc::clone(&active_host_imports))
+        .with_upload_tracker(Arc::clone(&upload_tracker)),
     );
     let dev = ComObject::new(
         vtbl,
@@ -1236,7 +1238,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             host,
             shader_cache: shader_cache.unwrap_or_else(|| Arc::new(ShaderCache::new())),
             descriptors: Arc::new(DescriptorRegistry::new()),
-            upload_tracker: Arc::new(UploadTracker::with_dirty_page_tracker(dirty_page_tracker)),
+            upload_tracker,
             buffer_addrs,
             texture_addrs: Arc::new(TextureAddressRegistry::default()),
             dual_depth_uav_textures: Arc::new(RwLock::new(HashMap::new())),
@@ -13225,7 +13227,7 @@ mod tests {
         const KIB: u64 = 1024;
         const BASE: u64 = 0x0000_0600_0000_0000;
 
-        // Normal aligned region <= 1 GiB (including 64 MiB arenas) returns one single slab.
+        // Normal aligned region <= 4 GiB (including 64 MiB and 2 GiB arenas) returns one single slab.
         assert_eq!(
             compute_uma_auto_import_window(BASE + 128, 256, BASE, 8 * KIB, 4 * KIB),
             Some((BASE, 8 * KIB))
@@ -13238,8 +13240,6 @@ mod tests {
             compute_uma_auto_import_window(BASE + 12 * MIB + 0x1234, 256, BASE, 64 * MIB, 4 * KIB),
             Some((BASE, 64 * MIB))
         );
-
-        // Large 2 GiB coalesced arena returns a bounded 1 GiB window aligned down to 64 KiB.
         assert_eq!(
             compute_uma_auto_import_window(
                 BASE + 12 * MIB + 0x1234,
@@ -13248,19 +13248,57 @@ mod tests {
                 2048 * MIB,
                 4 * KIB
             ),
-            Some((BASE + 12 * MIB, 1024 * MIB))
+            Some((BASE, 2048 * MIB))
         );
-
-        // View near the end of a 2 GiB arena clamps to region_end_down.
         assert_eq!(
             compute_uma_auto_import_window(BASE + 2048 * MIB - 512, 256, BASE, 2048 * MIB, 4 * KIB),
-            Some((BASE + 2048 * MIB - 64 * KIB, 64 * KIB))
+            Some((BASE, 2048 * MIB))
         );
 
-        // View explicitly larger than 1 GiB expands to cover the full requested span aligned.
+        // Large 8 GiB coalesced arena anchors to coarse 4 GiB grid relative to region_base_up.
         assert_eq!(
-            compute_uma_auto_import_window(BASE + 4 * KIB, 1280 * MIB, BASE, 2048 * MIB, 4 * KIB),
-            Some((BASE, 1280 * MIB + 4 * KIB))
+            compute_uma_auto_import_window(
+                BASE + 12 * MIB + 0x1234,
+                256,
+                BASE,
+                8192 * MIB,
+                4 * KIB
+            ),
+            Some((BASE, 4096 * MIB))
+        );
+        assert_eq!(
+            compute_uma_auto_import_window(
+                BASE + 4096 * MIB + 12 * MIB + 0x1234,
+                256,
+                BASE,
+                8192 * MIB,
+                4 * KIB
+            ),
+            Some((BASE + 4096 * MIB, 4096 * MIB))
+        );
+
+        // View straddling the coarse 4 GiB grid boundary falls back to 64 KiB-aligned start.
+        assert_eq!(
+            compute_uma_auto_import_window(
+                BASE + 4096 * MIB - 4 * KIB,
+                16 * KIB,
+                BASE,
+                8192 * MIB,
+                4 * KIB
+            ),
+            Some((BASE + 4096 * MIB - 64 * KIB, 4096 * MIB))
+        );
+
+        // View near the end of a 5 GiB arena stays on the 4 GiB grid and clamps to region_end_down.
+        assert_eq!(
+            compute_uma_auto_import_window(BASE + 5120 * MIB - 512, 256, BASE, 5120 * MIB, 4 * KIB),
+            Some((BASE + 4096 * MIB, 1024 * MIB))
+        );
+
+        // View explicitly larger than 4 GiB falls back to 64 KiB start and covers the full span.
+        assert_eq!(
+            compute_uma_auto_import_window(BASE + 4 * KIB, 5120 * MIB, BASE, 8192 * MIB, 4 * KIB),
+            Some((BASE, 5120 * MIB + 4 * KIB))
         );
 
         // Unaligned region base and end are trimmed inward to `align`; VA outside returns None.
