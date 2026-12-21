@@ -3937,6 +3937,8 @@ pub(crate) fn trace_present_readback_sample_with_meta(
 
 /// Cap on `va_translate_miss` diagnostic lines emitted per process.
 const VA_TRANSLATE_MISS_TRACE_CAP: u32 = 32;
+/// Shared process-wide emission counter for `va_translate_miss` lines (with or without span).
+static VA_TRANSLATE_MISS_EMITTED: AtomicU32 = AtomicU32::new(0);
 
 /// Pure formatter for a guest-VA-to-host-BDA translation miss trace line.
 ///
@@ -3966,8 +3968,7 @@ pub fn trace_va_translate_miss(op: &'static str, reason: &'static str) {
     if !d3d12_trace_enabled() {
         return;
     }
-    static EMITTED: AtomicU32 = AtomicU32::new(0);
-    if !take_saturating_trace_budget(&EMITTED, VA_TRANSLATE_MISS_TRACE_CAP) {
+    if !take_saturating_trace_budget(&VA_TRANSLATE_MISS_EMITTED, VA_TRANSLATE_MISS_TRACE_CAP) {
         return;
     }
     eprintln!("{}", format_va_translate_miss_trace(op, reason));
@@ -3981,8 +3982,7 @@ pub(crate) fn trace_va_translate_miss_with_span(op: &'static str, reason: &'stat
     if !d3d12_trace_enabled() {
         return;
     }
-    static EMITTED: AtomicU32 = AtomicU32::new(0);
-    if !take_saturating_trace_budget(&EMITTED, VA_TRANSLATE_MISS_TRACE_CAP) {
+    if !take_saturating_trace_budget(&VA_TRANSLATE_MISS_EMITTED, VA_TRANSLATE_MISS_TRACE_CAP) {
         return;
     }
     eprintln!(

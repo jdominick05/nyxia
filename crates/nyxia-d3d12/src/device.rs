@@ -10069,6 +10069,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         let _ = backing.upload_subresources(&dev.state.host, &all_subs);
                     }
                 }
+                let initial_sub0_state = backing.tracked_state(0).unwrap_or(tex_desc.initial_state);
                 let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
                     texture_addrs.remove(resource_location, tex_id);
                 });
@@ -10087,7 +10088,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                 );
                 res.state
                     .inner
-                    .set_tracked_texture_state(tex_desc.initial_state);
+                    .set_tracked_texture_state(initial_sub0_state);
                 res
             } else {
                 let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {

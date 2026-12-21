@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferFill, BufferRange, BufferTextureCopy, ClearColor, ColorAttachment,
@@ -182,7 +182,7 @@ fn effective_uma_max_window(default_cap: u64, host_max_buffer_bytes: u64, align:
     } else if clamped >= align {
         align_down_u64(clamped, align)
     } else {
-        gran
+        0
     }
 }
 
@@ -2046,8 +2046,9 @@ struct Recording {
         Vec<(Arc<XboxTextureGuestBacking>, Option<u32>, ResourceState)>,
     /// Per-resource subresource-0 texture layout/state transitions recorded on this command list,
     /// committed only after `HostGpu::submit` succeeds so unsubmitted or reset lists never
-    /// mutate live `ResourceInner` state.
-    pending_texture_state_transitions: Vec<(Arc<ResourceInner>, ResourceState)>,
+    /// mutate live `ResourceInner` state. Stored as `Weak` so unsubmitted or un-reset command
+    /// lists never keep destroyed resources alive.
+    pending_texture_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)>,
     /// Bottom-of-pipe guest-memory writes recorded via Xbox slots 71 and 72.
     ///
     /// Snapshotted on submit (so resubmission re-triggers them) and cleared on `Reset`,
@@ -2614,8 +2615,10 @@ impl CommandListState {
     /// `HostGpu::submit` succeeds.
     pub(crate) fn apply_texture_state_transitions(&self) {
         let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        for (inner, after) in &guard.pending_texture_state_transitions {
-            inner.set_tracked_texture_state(*after);
+        for (inner_weak, after) in &guard.pending_texture_state_transitions {
+            if let Some(inner) = inner_weak.upgrade() {
+                inner.set_tracked_texture_state(*after);
+            }
         }
     }
 
@@ -3647,7 +3650,7 @@ fn emit_barriers_with_tex_transitions(
     cmd: CommandListId,
     barriers: Vec<Barrier>,
     tex_transitions: Vec<(Arc<XboxTextureGuestBacking>, Option<u32>, ResourceState)>,
-    state_transitions: Vec<(Arc<ResourceInner>, ResourceState)>,
+    state_transitions: Vec<(Weak<ResourceInner>, ResourceState)>,
 ) {
     if barriers.is_empty() {
         return;
@@ -5647,7 +5650,7 @@ unsafe extern "win64" fn cmd_resource_barrier(
         Option<u32>,
         ResourceState,
     )> = Vec::new();
-    let mut pending_state_transitions: Vec<(Arc<ResourceInner>, ResourceState)> = Vec::new();
+    let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
     let has_dual = slice.iter().any(|b| match b.ty {
         D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
             // SAFETY: `b.ty == TRANSITION`.
@@ -5734,7 +5737,7 @@ unsafe extern "win64" fn cmd_resource_barrier(
                             if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
                                 || t.subresource == 0
                             {
-                                pending_state_transitions.push((Arc::clone(&res.state.inner), after));
+                                pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
                             }
                             translated.push(Barrier::texture(tex_id, range, before, after));
                         }
@@ -5864,7 +5867,7 @@ unsafe extern "win64" fn cmd_resource_barrier(
                             || t.subresource == 0)
                     {
                         rec.pending_texture_state_transitions
-                            .push((Arc::clone(&res.state.inner), after));
+                            .push((Arc::downgrade(&res.state.inner), after));
                     }
                     continue;
                 }
@@ -5923,7 +5926,7 @@ unsafe extern "win64" fn cmd_resource_barrier(
                         if t.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
                             || t.subresource == 0
                         {
-                            pending_state_transitions.push((Arc::clone(&res.state.inner), after));
+                            pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
                         }
                         translated.push(Barrier::texture(tex_id, range, before, after));
                     }
@@ -10333,7 +10336,7 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
         Option<u32>,
         ResourceState,
     )> = Vec::new();
-    let mut pending_state_transitions: Vec<(Arc<ResourceInner>, ResourceState)> = Vec::new();
+    let mut pending_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)> = Vec::new();
 
     if !has_dual {
         for g in groups {
@@ -10433,7 +10436,7 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                         if before != after
                             && (decoded.is_whole || (decoded.base_mip == 0 && decoded.base_layer == 0))
                         {
-                            pending_state_transitions.push((Arc::clone(&res.state.inner), after));
+                            pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
                         }
                         let range = SubresourceRange {
                             aspect: format.aspect(),
@@ -10649,7 +10652,7 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                             if decoded.is_whole || (decoded.base_mip == 0 && decoded.base_layer == 0)
                             {
                                 rec.pending_texture_state_transitions
-                                    .push((Arc::clone(&res.state.inner), after));
+                                    .push((Arc::downgrade(&res.state.inner), after));
                             }
                         }
                         continue;
@@ -10698,7 +10701,7 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                     if before != after
                         && (decoded.is_whole || (decoded.base_mip == 0 && decoded.base_layer == 0))
                     {
-                        pending_state_transitions.push((Arc::clone(&res.state.inner), after));
+                        pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
                     }
                     let range = SubresourceRange {
                         aspect: format.aspect(),
@@ -15522,6 +15525,10 @@ mod tests {
         assert_eq!(
             effective_uma_max_window(MAX_UMA_AUTO_IMPORT_WINDOW, 0, 64 * KIB),
             MAX_UMA_AUTO_IMPORT_WINDOW
+        );
+        assert_eq!(
+            effective_uma_max_window(MAX_UMA_AUTO_IMPORT_WINDOW, 32 * KIB, 64 * KIB),
+            0
         );
 
         let backing = vec![0u8; REGION_SIZE + 64 * 1024];
