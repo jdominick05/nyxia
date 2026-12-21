@@ -1084,6 +1084,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
         Option<PipelineCacheSaver>,
         Option<ShaderCacheSaver>,
     ) = if matches!(stage, BootStage::Init | BootStage::Entry) {
+        nyxia_d3d12::init_renderdoc_capture_hook();
         nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk);
         #[cfg(test)]
         if let Some(mock_host) = injected_host {
