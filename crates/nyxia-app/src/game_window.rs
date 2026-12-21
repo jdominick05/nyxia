@@ -333,6 +333,7 @@ pub struct GameWindowState {
     pub toast: Option<ToastNotification>,
     pub last_window_rect: Option<[f32; 4]>,
     pub screenshot_seq: u32,
+    pub suppressed_hotkey_keys: SuppressedHotkeyKeys,
 }
 
 impl GameWindowState {
@@ -360,6 +361,7 @@ impl GameWindowState {
                 .zip(cfg.pos_y)
                 .map(|(x, y)| [x, y, cfg.width, cfg.height]),
             screenshot_seq: 0,
+            suppressed_hotkey_keys: SuppressedHotkeyKeys::default(),
         }
     }
 }
@@ -405,16 +407,77 @@ fn digital_axis(neg: bool, pos: bool) -> i16 {
     }
 }
 
+/// Keys consumed by window hotkeys that remain suppressed from guest gamepad forwarding
+/// until released.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SuppressedHotkeyKeys {
+    pub escape: bool,
+    pub tab: bool,
+    pub enter: bool,
+}
+
+impl SuppressedHotkeyKeys {
+    /// Clear each latch once its corresponding key is no longer held.
+    pub fn release_inactive(&mut self, input: &egui::InputState) {
+        if self.escape && !input.key_down(Key::Escape) {
+            self.escape = false;
+        }
+        if self.tab && !input.key_down(Key::Tab) {
+            self.tab = false;
+        }
+        if self.enter && !input.key_down(Key::Enter) {
+            self.enter = false;
+        }
+    }
+
+    /// Latch hotkey-owned keys across overlay transitions or `Alt+Enter`.
+    pub fn latch_from_transition(
+        &mut self,
+        input: &egui::InputState,
+        shift_tab_fired: bool,
+        escape_closed_overlay: bool,
+        alt_enter_fired: bool,
+        overlay_closed_this_frame: bool,
+    ) {
+        if escape_closed_overlay {
+            self.escape = true;
+        }
+        if shift_tab_fired {
+            self.tab = true;
+        }
+        if alt_enter_fired {
+            self.enter = true;
+        }
+        if overlay_closed_this_frame {
+            self.escape |= input.key_down(Key::Escape);
+            self.tab |= input.key_down(Key::Tab);
+            self.enter |= input.key_down(Key::Enter);
+        }
+    }
+}
+
 /// Translate held keyboard keys into a virtual [`GamepadState`].
 ///
 /// Guards `Tab` with `!modifiers.shift` and `Enter` with `!modifiers.alt` so window
 /// hotkeys (`Shift+Tab`, `Alt+Enter`) do not leak into guest controller input.
 #[must_use]
 pub fn keyboard_to_gamepad_state(input: &egui::InputState) -> GamepadState {
+    keyboard_to_gamepad_state_suppressed(input, SuppressedHotkeyKeys::default())
+}
+
+/// Translate held keyboard keys into a virtual [`GamepadState`], ignoring any hotkey-owned
+/// keys that are still latched in `suppressed` until released.
+#[must_use]
+pub fn keyboard_to_gamepad_state_suppressed(
+    input: &egui::InputState,
+    suppressed: SuppressedHotkeyKeys,
+) -> GamepadState {
     let mut buttons: u32 = 0;
 
     // Face buttons
-    if input.key_down(Key::Space) || (input.key_down(Key::Enter) && !input.modifiers.alt) {
+    if input.key_down(Key::Space)
+        || (input.key_down(Key::Enter) && !input.modifiers.alt && !suppressed.enter)
+    {
         buttons |= BTN_A;
     }
     if input.key_down(Key::Backspace) {
@@ -428,10 +491,10 @@ pub fn keyboard_to_gamepad_state(input: &egui::InputState) -> GamepadState {
     }
 
     // Menu / View
-    if input.key_down(Key::Escape) {
+    if input.key_down(Key::Escape) && !suppressed.escape {
         buttons |= BTN_START;
     }
-    if input.key_down(Key::Tab) && !input.modifiers.shift {
+    if input.key_down(Key::Tab) && !input.modifiers.shift && !suppressed.tab {
         buttons |= BTN_BACK;
     }
 
@@ -722,9 +785,11 @@ pub fn show_launch_viewports(
             if vp_focused {
                 vp_ctx.input(|i| {
                     let overlay_was_open = win.game_window.overlay.open;
+                    win.game_window.suppressed_hotkey_keys.release_inactive(i);
 
                     // Shift+Tab toggles translucent overlay and ALWAYS releases mouse capture.
-                    if i.modifiers.shift && i.key_pressed(Key::Tab) {
+                    let shift_tab_fired = i.modifiers.shift && i.key_pressed(Key::Tab);
+                    if shift_tab_fired {
                         win.game_window.overlay.toggle();
                         if win.game_window.overlay.open {
                             win.game_window.mouse_captured = false;
@@ -732,16 +797,31 @@ pub fn show_launch_viewports(
                     }
 
                     // Escape closes overlay when open (never hard-stops live game sessions).
-                    if i.key_pressed(Key::Escape) && win.game_window.overlay.open {
+                    let escape_closed_overlay =
+                        i.key_pressed(Key::Escape) && win.game_window.overlay.open;
+                    if escape_closed_overlay {
                         win.game_window.overlay.close();
                     }
 
                     // Alt+Enter or F11 toggles borderless fullscreen.
-                    if i.key_pressed(Key::F11) || (i.modifiers.alt && i.key_pressed(Key::Enter)) {
+                    let alt_enter_fired = i.modifiers.alt && i.key_pressed(Key::Enter);
+                    if i.key_pressed(Key::F11) || alt_enter_fired {
                         win.game_window.fullscreen = !win.game_window.fullscreen;
                         env.game_window_cfg.borderless_fullscreen = win.game_window.fullscreen;
                         outcome.config_dirty = true;
                     }
+
+                    let overlay_closed_this_frame =
+                        overlay_was_open && !win.game_window.overlay.open;
+                    win.game_window
+                        .suppressed_hotkey_keys
+                        .latch_from_transition(
+                            i,
+                            shift_tab_fired,
+                            escape_closed_overlay,
+                            alt_enter_fired,
+                            overlay_closed_this_frame,
+                        );
 
                     // F3 cycles performance HUD tier.
                     if i.key_pressed(Key::F3) {
@@ -790,7 +870,10 @@ pub fn show_launch_viewports(
                                 direct_page = Some(BenchPage::DxilSm66);
                             }
                         }
-                        kb_state = keyboard_to_gamepad_state(i);
+                        kb_state = keyboard_to_gamepad_state_suppressed(
+                            i,
+                            win.game_window.suppressed_hotkey_keys,
+                        );
                     }
                 });
             } else {
@@ -1705,6 +1788,88 @@ mod tests {
         assert_eq!(
             state_with_keys(&[Key::F3, Key::F11, Key::F12], egui::Modifiers::NONE).buttons,
             0
+        );
+    }
+
+    #[test]
+    fn hotkey_suppression_prevents_leak_until_key_released() {
+        fn input_with(keys: &[Key], modifiers: egui::Modifiers) -> egui::InputState {
+            let mut input = egui::InputState::default();
+            input.modifiers = modifiers;
+            input.keys_down = keys.iter().copied().collect();
+            input
+        }
+
+        // Frame 1: Escape closes overlay -> latch Escape.
+        let mut suppressed = SuppressedHotkeyKeys::default();
+        let f1 = input_with(&[Key::Escape], egui::Modifiers::NONE);
+        suppressed.release_inactive(&f1);
+        suppressed.latch_from_transition(&f1, false, true, false, true);
+        assert!(suppressed.escape);
+
+        // Frame 2: Overlay is now closed, Escape is STILL held -> Start must NOT fire.
+        let f2 = input_with(&[Key::Escape], egui::Modifiers::NONE);
+        suppressed.release_inactive(&f2);
+        assert!(suppressed.escape);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&f2, suppressed).buttons,
+            0
+        );
+
+        // Frame 3: Escape is released -> latch clears.
+        let f3 = input_with(&[], egui::Modifiers::NONE);
+        suppressed.release_inactive(&f3);
+        assert!(!suppressed.escape);
+
+        // Frame 4: Fresh Escape press -> Start now fires normally.
+        let f4 = input_with(&[Key::Escape], egui::Modifiers::NONE);
+        suppressed.release_inactive(&f4);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&f4, suppressed).buttons,
+            BTN_START
+        );
+
+        // Shift+Tab close -> Shift released while Tab stays held -> View must NOT leak.
+        let mut suppressed_tab = SuppressedHotkeyKeys::default();
+        let t1 = input_with(&[Key::Tab], egui::Modifiers::SHIFT);
+        suppressed_tab.latch_from_transition(&t1, true, false, false, true);
+        let t2 = input_with(&[Key::Tab], egui::Modifiers::NONE);
+        suppressed_tab.release_inactive(&t2);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&t2, suppressed_tab).buttons,
+            0
+        );
+        let t3 = input_with(&[], egui::Modifiers::NONE);
+        suppressed_tab.release_inactive(&t3);
+        let t4 = input_with(&[Key::Tab], egui::Modifiers::NONE);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&t4, suppressed_tab).buttons,
+            BTN_BACK
+        );
+
+        // Alt+Enter -> Alt released while Enter stays held -> Enter does not press A,
+        // but Space still presses A.
+        let mut suppressed_enter = SuppressedHotkeyKeys::default();
+        let e1 = input_with(&[Key::Enter], egui::Modifiers::ALT);
+        suppressed_enter.latch_from_transition(&e1, false, false, true, false);
+        let e2 = input_with(&[Key::Enter], egui::Modifiers::NONE);
+        suppressed_enter.release_inactive(&e2);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&e2, suppressed_enter).buttons,
+            0
+        );
+        let e2_with_space = input_with(&[Key::Enter, Key::Space], egui::Modifiers::NONE);
+        suppressed_enter.release_inactive(&e2_with_space);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&e2_with_space, suppressed_enter).buttons,
+            BTN_A
+        );
+        let e3 = input_with(&[], egui::Modifiers::NONE);
+        suppressed_enter.release_inactive(&e3);
+        let e4 = input_with(&[Key::Enter], egui::Modifiers::NONE);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&e4, suppressed_enter).buttons,
+            BTN_A
         );
     }
 
