@@ -44,11 +44,44 @@ pub struct ID3D12PipelineStateVtbl {
         nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT),
 }
 
+/// Owning RAII handle for a synthesized host [`RootSignatureId`] carrying
+/// decoded inline static samplers.
+///
+/// Shared between `DeviceState`'s cache and every live
+/// [`GraphicsPipelineTemplate`] referencing it so releasing the device before a
+/// PSO/command list drops cannot invalidate lazy per-topology variants.
+pub struct OwnedAugmentedRootSignature {
+    host: Arc<dyn HostGpu>,
+    id: RootSignatureId,
+}
+
+impl OwnedAugmentedRootSignature {
+    /// Wrap a newly created augmented [`RootSignatureId`].
+    #[must_use]
+    pub fn new(host: Arc<dyn HostGpu>, id: RootSignatureId) -> Self {
+        Self { host, id }
+    }
+
+    /// Return the underlying host [`RootSignatureId`].
+    #[must_use]
+    pub const fn id(&self) -> RootSignatureId {
+        self.id
+    }
+}
+
+impl Drop for OwnedAugmentedRootSignature {
+    fn drop(&mut self) {
+        self.host.destroy_root_signature(self.id);
+    }
+}
+
 /// Owned template for lazily creating per-topology graphics pipeline variants
 /// when `IASetPrimitiveTopology` overrides the PSO's `PrimitiveTopologyType`.
 pub struct GraphicsPipelineTemplate {
     /// Root signature ID.
     pub root_signature: RootSignatureId,
+    /// Shared ownership of an augmented inline-sampler root signature, when used.
+    pub augmented_root_signature: Option<Arc<OwnedAugmentedRootSignature>>,
     /// Compiled vertex shader SPIR-V words.
     pub vs_words: Arc<Vec<u32>>,
     /// Compiled fragment shader SPIR-V words.
@@ -718,6 +751,7 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: Some(64),
             fragment_subgroup_size: Some(32),
+            augmented_root_signature: None,
             variants: Mutex::new(HashMap::new()),
         };
 
@@ -751,6 +785,7 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: None,
             fragment_subgroup_size: None,
+            augmented_root_signature: None,
             variants: Mutex::new(HashMap::new()),
         };
         plain_tmpl

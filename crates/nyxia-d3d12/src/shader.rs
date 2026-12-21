@@ -5,6 +5,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+use gantry_host_api::descriptor::{
+    AddressMode, CompareOp, Filter, SamplerBorder, SamplerDescEx, SamplerReduction,
+};
 use gantry_host_api::pipeline::ShaderStage;
 use gfx10_spv::Usage;
 use gfx10_spv::io::{Export, Input, Io, Target};
@@ -629,6 +632,7 @@ impl NyxsShaderPackage {
         Ok(CompiledSpirv {
             words: module.words,
             required_subgroup_size: module.required_subgroup_size,
+            inline_static_samplers: Vec::new(),
         })
     }
 }
@@ -677,22 +681,154 @@ fn stage_key(stage: ShaderStage) -> u8 {
     }
 }
 
-/// Compiled SPIR-V 1.6 words paired with optional required subgroup size metadata.
+/// Compile-time GFX10 hardware sampler descriptor (`SQ_IMG_SAMP_WORD0..3`)
+/// lowered via `gfx10_spv::spirv::StaticSamplerSite`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InlineStaticSampler {
+    /// Raw GFX10 `SQ_IMG_SAMP_WORD0..3` descriptor words.
+    pub words: [u32; 4],
+    /// `true` when the sampling instruction performs a depth comparison (`_c`).
+    pub is_compare: bool,
+}
+
+impl InlineStaticSampler {
+    /// Decode this inline hardware sampler descriptor into a Gantry [`SamplerDescEx`].
+    #[must_use]
+    pub fn decode_sampler_desc_ex(&self) -> SamplerDescEx {
+        decode_sq_img_samp(self.words, self.is_compare)
+    }
+}
+
+/// Decode raw AMD GFX10 / RDNA2 `SQ_IMG_SAMP_WORD0..3` words into a normalized
+/// Gantry [`SamplerDescEx`] satisfying `SamplerDescEx::check()`.
+///
+/// Only sets `compare: Some(...)` when `is_compare` is `true` (depth comparison
+/// instruction with the `_c` token). When `compare` is `Some`, forces
+/// `reduction` to `WeightedAverage` because D3D12/Vulkan disallow combining
+/// reduction and comparison modes.
+#[must_use]
+pub fn decode_sq_img_samp(words: [u32; 4], is_compare: bool) -> SamplerDescEx {
+    let [w0, w1, w2, w3] = words;
+    let decode_clamp = |raw: u32| match raw & 0x7 {
+        0 => AddressMode::Wrap,
+        1 => AddressMode::Mirror,
+        2 | 4 => AddressMode::Clamp,
+        3 | 5 => AddressMode::MirrorOnce,
+        _ => AddressMode::Border,
+    };
+    let address_u = decode_clamp(w0);
+    let address_v = decode_clamp(w0 >> 3);
+    let address_w = decode_clamp(w0 >> 6);
+
+    let xy_mag = (w2 >> 20) & 0x3;
+    let xy_min = (w2 >> 22) & 0x3;
+    let mag_filter = if xy_mag & 1 != 0 {
+        Filter::Linear
+    } else {
+        Filter::Nearest
+    };
+    let min_filter = if xy_min & 1 != 0 {
+        Filter::Linear
+    } else {
+        Filter::Nearest
+    };
+
+    let max_aniso_ratio = (w0 >> 9) & 0x7;
+    let max_anisotropy = if (xy_mag >= 2 || xy_min >= 2) && max_aniso_ratio > 0 {
+        1u32 << max_aniso_ratio.min(4)
+    } else {
+        1
+    };
+
+    let compare = if is_compare {
+        let op = match (w0 >> 12) & 0x7 {
+            0 => CompareOp::Never,
+            1 => CompareOp::Less,
+            2 => CompareOp::Equal,
+            3 => CompareOp::LessEqual,
+            4 => CompareOp::Greater,
+            5 => CompareOp::NotEqual,
+            6 => CompareOp::GreaterEqual,
+            _ => CompareOp::Always,
+        };
+        Some(op)
+    } else {
+        None
+    };
+
+    let reduction = if compare.is_some() {
+        SamplerReduction::WeightedAverage
+    } else {
+        match (w0 >> 29) & 0x3 {
+            1 => SamplerReduction::Min,
+            2 => SamplerReduction::Max,
+            _ => SamplerReduction::WeightedAverage,
+        }
+    };
+
+    let min_lod = (w1 & 0xFFF) as f32 / 256.0;
+    let max_lod_raw = ((w1 >> 12) & 0xFFF) as f32 / 256.0;
+    let mip_lod_bias = (((w2 & 0x3FFF) as i32) << 18 >> 18) as f32 / 256.0;
+    let (mip_filter, max_lod) = match (w2 >> 26) & 0x3 {
+        0 => (Filter::Nearest, min_lod),
+        1 => (Filter::Nearest, max_lod_raw.max(min_lod)),
+        _ => (Filter::Linear, max_lod_raw.max(min_lod)),
+    };
+
+    let border = match (w3 >> 30) & 0x3 {
+        1 => SamplerBorder::OpaqueBlack,
+        2 => SamplerBorder::OpaqueWhite,
+        _ => SamplerBorder::TransparentBlack,
+    };
+
+    let mut desc = SamplerDescEx::default()
+        .with_min_filter(min_filter)
+        .with_mag_filter(mag_filter)
+        .with_reduction(reduction)
+        .with_border(border);
+    desc.mip_filter = mip_filter;
+    desc.address_u = address_u;
+    desc.address_v = address_v;
+    desc.address_w = address_w;
+    desc.mip_lod_bias = mip_lod_bias;
+    desc.max_anisotropy = max_anisotropy;
+    desc.compare = compare;
+    desc.min_lod = min_lod;
+    desc.max_lod = max_lod;
+    desc
+}
+
+/// Optional root-layout coordination knobs for paired graphics shader compilation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShaderCompileOptions {
+    /// Force the push-constant `RootBlock` to include the trailing `sampler_table`
+    /// `uvec2` even when this stage and `root_sig` have zero static samplers.
+    pub force_sampler_table: bool,
+    /// Starting static-sampler table index for any inline samplers discovered in
+    /// this stage. Defaults to `root_sig.static_samplers.len()` when `None`.
+    pub inline_sampler_base_offset: Option<u32>,
+}
+
+/// Compiled SPIR-V 1.6 words paired with optional required subgroup size and
+/// inline static sampler metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledSpirv {
     /// Compiled SPIR-V words.
     pub words: Vec<u32>,
     /// Optional required subgroup size emitted by `gfx10-spv` (e.g. `Some(64)` for Wave64).
     pub required_subgroup_size: Option<u32>,
+    /// Deduplicated inline constant `SQ_IMG_SAMP` descriptors lowered via `StaticSamplerSite`.
+    pub inline_static_samplers: Vec<InlineStaticSampler>,
 }
 
 impl CompiledSpirv {
-    /// Wrap compiled SPIR-V words with no required subgroup size.
+    /// Wrap compiled SPIR-V words with no required subgroup size or inline samplers.
     #[must_use]
     pub const fn without_subgroup_size(words: Vec<u32>) -> Self {
         Self {
             words,
             required_subgroup_size: None,
+            inline_static_samplers: Vec::new(),
         }
     }
 }
@@ -774,6 +910,7 @@ pub(crate) enum CachedShaderEntry {
     Compiled {
         words: Arc<Vec<u32>>,
         required_subgroup_size: Option<u32>,
+        inline_static_samplers: Arc<Vec<InlineStaticSampler>>,
     },
     ExceededBudget {
         word_count: usize,
@@ -883,6 +1020,8 @@ pub struct ShaderCompileResult {
     pub words: Arc<Vec<u32>>,
     /// Optional required subgroup size emitted by `gfx10-spv` (e.g. `Some(64)` for Wave64).
     pub required_subgroup_size: Option<u32>,
+    /// Deduplicated inline constant `SQ_IMG_SAMP` descriptors lowered via `StaticSamplerSite`.
+    pub inline_static_samplers: Arc<Vec<InlineStaticSampler>>,
     /// `true` if returned from the in-memory BLAKE3 cache; `false` if freshly compiled.
     pub cache_hit: bool,
     /// When `Some(word_count)`, the module exceeded the requested host SPIR-V word budget
@@ -1059,17 +1198,63 @@ impl ShaderCache {
         root_sig: Option<&crate::root_sig::NyrsRootSignature>,
         max_words: usize,
     ) -> Result<ShaderCompileResult, ShaderBridgeError> {
+        self.get_or_compile_with_root_options_and_budget(
+            bytes,
+            expected_stage,
+            root_sig,
+            ShaderCompileOptions::default(),
+            max_words,
+        )
+    }
+
+    /// Resolve a shader blob into SPIR-V words using an optional [`crate::root_sig::NyrsRootSignature`]
+    /// and [`ShaderCompileOptions`], caching compiled modules, deterministic compilation failures,
+    /// and budget-exceeded word counts without retaining oversized SPIR-V payloads.
+    pub fn get_or_compile_with_root_options_and_budget(
+        &self,
+        bytes: &[u8],
+        expected_stage: ShaderStage,
+        root_sig: Option<&crate::root_sig::NyrsRootSignature>,
+        options: ShaderCompileOptions,
+        max_words: usize,
+    ) -> Result<ShaderCompileResult, ShaderBridgeError> {
         if bytes.len() < 4 {
             return Err(ShaderBridgeError::Malformed(
                 "shader blob shorter than 4 bytes",
             ));
         }
+        let default_base = root_sig
+            .and_then(|rs| u32::try_from(rs.static_samplers.len()).ok())
+            .unwrap_or(0);
+        let norm_force =
+            options.force_sampler_table && root_sig.is_none_or(|rs| rs.static_samplers.is_empty());
+        let norm_base = options
+            .inline_sampler_base_offset
+            .filter(|&b| b != default_base);
+        let norm_options = ShaderCompileOptions {
+            force_sampler_table: norm_force,
+            inline_sampler_base_offset: norm_base,
+        };
         let mut hasher = blake3::Hasher::new();
         hasher.update(bytes);
-        if bytes[..4] == crate::dxbc::DXBC_MAGIC
-            && let Some(rs) = root_sig
-        {
-            hasher.update(&rs.encode());
+        if bytes[..4] == crate::dxbc::DXBC_MAGIC {
+            if let Some(rs) = root_sig {
+                hasher.update(&rs.encode());
+            }
+            if norm_options.force_sampler_table || norm_options.inline_sampler_base_offset.is_some()
+            {
+                hasher.update(b"NYXISAMP");
+                hasher.update(&[u8::from(norm_options.force_sampler_table)]);
+                match norm_options.inline_sampler_base_offset {
+                    Some(base) => {
+                        hasher.update(&[1]);
+                        hasher.update(&base.to_le_bytes());
+                    }
+                    None => {
+                        hasher.update(&[0]);
+                    }
+                }
+            }
         }
         let digest: [u8; 32] = *hasher.finalize().as_bytes();
         let key = (digest, stage_key(expected_stage));
@@ -1080,6 +1265,7 @@ impl ShaderCache {
                     CachedShaderEntry::Compiled {
                         words,
                         required_subgroup_size,
+                        inline_static_samplers,
                     } => {
                         self.hits.fetch_add(1, Ordering::Relaxed);
                         let word_count = words.len();
@@ -1088,6 +1274,7 @@ impl ShaderCache {
                             return Ok(ShaderCompileResult {
                                 words: Arc::new(Vec::new()),
                                 required_subgroup_size: *required_subgroup_size,
+                                inline_static_samplers: Arc::clone(inline_static_samplers),
                                 cache_hit: true,
                                 exceeded_budget_words: Some(word_count),
                             });
@@ -1095,6 +1282,7 @@ impl ShaderCache {
                         return Ok(ShaderCompileResult {
                             words: Arc::clone(words),
                             required_subgroup_size: *required_subgroup_size,
+                            inline_static_samplers: Arc::clone(inline_static_samplers),
                             cache_hit: true,
                             exceeded_budget_words: None,
                         });
@@ -1106,6 +1294,7 @@ impl ShaderCache {
                             return Ok(ShaderCompileResult {
                                 words: Arc::new(Vec::new()),
                                 required_subgroup_size: None,
+                                inline_static_samplers: Arc::new(Vec::new()),
                                 cache_hit: true,
                                 exceeded_budget_words: Some(*word_count),
                             });
@@ -1130,7 +1319,12 @@ impl ShaderCache {
             }
         }
 
-        let compiled = match compile_shader_blob_with_root_meta(bytes, expected_stage, root_sig) {
+        let compiled = match compile_shader_blob_with_root_options_meta(
+            bytes,
+            expected_stage,
+            root_sig,
+            norm_options,
+        ) {
             Ok(compiled) => compiled,
             Err(err) => {
                 let entry = CachedShaderEntry::from_bridge_error(&err);
@@ -1165,6 +1359,7 @@ impl ShaderCache {
             return Ok(ShaderCompileResult {
                 words: Arc::new(Vec::new()),
                 required_subgroup_size: compiled.required_subgroup_size,
+                inline_static_samplers: Arc::new(compiled.inline_static_samplers),
                 cache_hit: false,
                 exceeded_budget_words: Some(word_count),
             });
@@ -1172,6 +1367,7 @@ impl ShaderCache {
         let cached = CachedShaderEntry::Compiled {
             words: Arc::new(compiled.words),
             required_subgroup_size: compiled.required_subgroup_size,
+            inline_static_samplers: Arc::new(compiled.inline_static_samplers),
         };
         let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
         let replaced = match guard.get(&key) {
@@ -1188,9 +1384,11 @@ impl ShaderCache {
             Some(CachedShaderEntry::Compiled {
                 words,
                 required_subgroup_size,
+                inline_static_samplers,
             }) => Ok(ShaderCompileResult {
                 words: Arc::clone(words),
                 required_subgroup_size: *required_subgroup_size,
+                inline_static_samplers: Arc::clone(inline_static_samplers),
                 cache_hit: false,
                 exceeded_budget_words: None,
             }),
@@ -1198,9 +1396,11 @@ impl ShaderCache {
                 CachedShaderEntry::Compiled {
                     words,
                     required_subgroup_size,
+                    inline_static_samplers,
                 } => Ok(ShaderCompileResult {
                     words,
                     required_subgroup_size,
+                    inline_static_samplers,
                     cache_hit: false,
                     exceeded_budget_words: None,
                 }),
@@ -1240,11 +1440,27 @@ pub fn compile_shader_blob_with_root(
 }
 
 /// Decode or compile `bytes` with an optional [`crate::root_sig::NyrsRootSignature`]
-/// for DXBC `RootBlock` layout, preserving required subgroup size metadata.
+/// for DXBC `RootBlock` layout, preserving required subgroup size and inline sampler metadata.
 pub fn compile_shader_blob_with_root_meta(
     bytes: &[u8],
     expected_stage: ShaderStage,
     root_sig: Option<&crate::root_sig::NyrsRootSignature>,
+) -> Result<CompiledSpirv, ShaderBridgeError> {
+    compile_shader_blob_with_root_options_meta(
+        bytes,
+        expected_stage,
+        root_sig,
+        ShaderCompileOptions::default(),
+    )
+}
+
+/// Decode or compile `bytes` with an optional [`crate::root_sig::NyrsRootSignature`]
+/// and [`ShaderCompileOptions`], preserving required subgroup size and inline sampler metadata.
+pub fn compile_shader_blob_with_root_options_meta(
+    bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&crate::root_sig::NyrsRootSignature>,
+    options: ShaderCompileOptions,
 ) -> Result<CompiledSpirv, ShaderBridgeError> {
     if bytes.len() < 4 {
         return Err(ShaderBridgeError::Malformed(
@@ -1274,7 +1490,12 @@ pub fn compile_shader_blob_with_root_meta(
         return pkg.compile_to_spirv_with_meta();
     }
     if bytes[..4] == crate::dxbc::DXBC_MAGIC {
-        return crate::dxbc::compile_dxbc_to_spirv_with_root_meta(bytes, expected_stage, root_sig);
+        return crate::dxbc::compile_dxbc_to_spirv_with_root_options_meta(
+            bytes,
+            expected_stage,
+            root_sig,
+            options,
+        );
     }
     Err(ShaderBridgeError::Unsupported(
         "unrecognized shader blob (expected SPIR-V magic, NYXS container, or DXBC container)",
@@ -1407,5 +1628,82 @@ mod tests {
         assert!(lowered.words.is_empty());
         assert_eq!(lowered.exceeded_budget_words, Some(5));
         assert_eq!(cache.budget_hits(), 2);
+    }
+
+    #[test]
+    fn decode_sq_img_samp_covers_all_fields_and_check_invariants() {
+        // Clamp modes 0..=7 across X/Y/Z.
+        let expected = [
+            AddressMode::Wrap,
+            AddressMode::Mirror,
+            AddressMode::Clamp,
+            AddressMode::MirrorOnce,
+            AddressMode::Clamp,
+            AddressMode::MirrorOnce,
+            AddressMode::Border,
+            AddressMode::Border,
+        ];
+        for (raw, mode) in expected.iter().enumerate() {
+            let r = raw as u32;
+            let w0 = r | (r << 3) | (r << 6);
+            let d = decode_sq_img_samp([w0, 0, 0, 0], false);
+            assert_eq!(d.address_u, *mode);
+            assert_eq!(d.address_v, *mode);
+            assert_eq!(d.address_w, *mode);
+            assert!(d.check().is_ok());
+        }
+
+        // Anisotropy only activates when xy_mag >= 2 || xy_min >= 2.
+        let w0_aniso = 3u32 << 9; // ratio 3 -> 8x
+        let non_aniso = decode_sq_img_samp([w0_aniso, 0, (1 << 20) | (1 << 22), 0], false);
+        assert_eq!(non_aniso.max_anisotropy, 1);
+        assert_eq!(non_aniso.mag_filter, Filter::Linear);
+        assert_eq!(non_aniso.min_filter, Filter::Linear);
+        let aniso = decode_sq_img_samp([w0_aniso, 0, (2 << 20) | (3 << 22), 0], false);
+        assert_eq!(aniso.max_anisotropy, 8);
+        assert_eq!(aniso.mag_filter, Filter::Nearest);
+        assert_eq!(aniso.min_filter, Filter::Linear);
+        assert!(aniso.check().is_ok());
+
+        // Compare op only set when `is_compare == true`, and forces reduction = WeightedAverage.
+        let w0_cmp_min = (3u32 << 12) | (1u32 << 29); // LessEqual + Min reduction
+        let non_cmp = decode_sq_img_samp([w0_cmp_min, 0, 0, 0], false);
+        assert_eq!(non_cmp.compare, None);
+        assert_eq!(non_cmp.reduction, SamplerReduction::Min);
+        assert!(non_cmp.check().is_ok());
+
+        let cmp = decode_sq_img_samp([w0_cmp_min, 0, 0, 0], true);
+        assert_eq!(cmp.compare, Some(CompareOp::LessEqual));
+        assert_eq!(cmp.reduction, SamplerReduction::WeightedAverage);
+        assert!(cmp.check().is_ok());
+
+        // Max reduction.
+        let max_red = decode_sq_img_samp([2u32 << 29, 0, 0, 0], false);
+        assert_eq!(max_red.reduction, SamplerReduction::Max);
+        assert!(max_red.check().is_ok());
+
+        // LODs, mip filter NONE (max_lod = min_lod), negative/positive bias, border colors.
+        let w1 = 0x200 | (0x100 << 12); // min_lod = 2.0, max_lod_raw = 1.0 (< min_lod)
+        let neg_bias = ((-128i32) as u32) & 0x3FFF; // -0.5
+        let w2_none = neg_bias | (0 << 26);
+        let d_none = decode_sq_img_samp([0, w1, w2_none, 2u32 << 30], false);
+        assert_eq!(d_none.min_lod, 2.0);
+        assert_eq!(d_none.max_lod, 2.0);
+        assert_eq!(d_none.mip_filter, Filter::Nearest);
+        assert_eq!(d_none.mip_lod_bias, -0.5);
+        assert_eq!(d_none.border, SamplerBorder::OpaqueWhite);
+
+        let w1_ok = 0x100 | (0x400 << 12); // min=1.0, max=4.0
+        let w2_lin = 0x080 | (2 << 26); // bias=+0.5, mip=Linear
+        let d_lin = decode_sq_img_samp([0, w1_ok, w2_lin, 1u32 << 30], false);
+        assert_eq!(d_lin.min_lod, 1.0);
+        assert_eq!(d_lin.max_lod, 4.0);
+        assert_eq!(d_lin.mip_filter, Filter::Linear);
+        assert_eq!(d_lin.mip_lod_bias, 0.5);
+        assert_eq!(d_lin.border, SamplerBorder::OpaqueBlack);
+        assert_eq!(
+            decode_sq_img_samp([0, 0, 0, 3u32 << 30], false).border,
+            SamplerBorder::TransparentBlack
+        );
     }
 }

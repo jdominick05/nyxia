@@ -6,9 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use gantry_host_api::descriptor::{
-    AddressMode, BorderColor, CompareOp, DescriptorKind, Filter, SamplerDesc,
+    AddressMode, BorderColor, CompareOp, DescriptorKind, Filter, SamplerDesc, SamplerDescEx,
 };
-use gantry_host_api::pipeline::{RootParameter, RootSignatureDesc, StaticSampler, TableRange};
+use gantry_host_api::pipeline::{
+    RootParameter, RootSignatureDesc, RootSignatureDescEx, StaticSampler, StaticSamplerEx,
+    TableRange,
+};
 use gantry_host_api::{HostGpu, RootSignatureId};
 
 use crate::com::{
@@ -477,21 +480,12 @@ impl NyrsRootSignature {
     }
 
     /// Create a Gantry [`RootSignatureId`] from this description.
-    pub fn create_on_host(
-        &self,
-        host: &dyn HostGpu,
-    ) -> gantry_host_api::GpuResult<RootSignatureId> {
-        let mapped_tables: Vec<Vec<TableRange>> = self
-            .parameters
-            .iter()
-            .filter_map(|p| match p {
-                RootParamMeta::Table { ranges, .. } => Some(coalesce_host_table_ranges(ranges)),
-                _ => None,
-            })
-            .collect();
+    fn build_host_params<'a>(
+        &'a self,
+        mapped_tables: &'a [Vec<TableRange>],
+    ) -> Vec<RootParameter<'a>> {
         let mut table_idx = 0usize;
-        let params: Vec<RootParameter<'_>> = self
-            .parameters
+        self.parameters
             .iter()
             .map(|p| match p {
                 RootParamMeta::Constants {
@@ -540,9 +534,120 @@ impl NyrsRootSignature {
                 RootParamMeta::ResourceHeap => RootParameter::ResourceHeap,
                 RootParamMeta::SamplerHeap => RootParameter::SamplerHeap,
             })
-            .collect();
+            .collect()
+    }
+
+    fn map_host_tables(&self) -> Vec<Vec<TableRange>> {
+        self.parameters
+            .iter()
+            .filter_map(|p| match p {
+                RootParamMeta::Table { ranges, .. } => Some(coalesce_host_table_ranges(ranges)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Pick a `register_space` unused by any existing static sampler or sampler table.
+    fn pick_synthetic_sampler_space(&self) -> u32 {
+        let mut used_spaces = HashSet::new();
+        for s in &self.static_samplers {
+            used_spaces.insert(s.register_space);
+        }
+        for p in &self.parameters {
+            if let RootParamMeta::Table {
+                register_space,
+                ranges,
+                ..
+            } = p
+                && ranges.iter().any(|r| r.kind == DescriptorKind::Sampler)
+            {
+                used_spaces.insert(*register_space);
+            }
+        }
+        let mut space = u32::MAX;
+        while used_spaces.contains(&space) {
+            space = space.wrapping_sub(1);
+        }
+        space
+    }
+
+    pub fn create_on_host(
+        &self,
+        host: &dyn HostGpu,
+    ) -> gantry_host_api::GpuResult<RootSignatureId> {
+        let mapped_tables = self.map_host_tables();
+        let params = self.build_host_params(&mapped_tables);
         let desc = RootSignatureDesc::new(&params).with_static_samplers(&self.static_samplers);
         host.create_root_signature(&desc)
+    }
+
+    /// Create an augmented host [`RootSignatureId`] appending decoded inline
+    /// static samplers in a guaranteed non-colliding synthetic register space.
+    ///
+    /// Uses `create_root_signature_ex` when `host.features().extended_samplers`
+    /// is enabled, otherwise falls back losslessly to `create_root_signature`
+    /// when every inline sampler maps identically via [`SamplerDescEx::to_legacy`].
+    pub(crate) fn create_augmented_on_host(
+        &self,
+        host: &dyn HostGpu,
+        inline_samplers: &[crate::shader::InlineStaticSampler],
+    ) -> gantry_host_api::GpuResult<RootSignatureId> {
+        if inline_samplers.is_empty() {
+            return self.create_on_host(host);
+        }
+        let mapped_tables = self.map_host_tables();
+        let params = self.build_host_params(&mapped_tables);
+        let synth_space = self.pick_synthetic_sampler_space();
+        let decoded: Vec<SamplerDescEx> = inline_samplers
+            .iter()
+            .map(crate::shader::InlineStaticSampler::decode_sampler_desc_ex)
+            .collect();
+
+        if !host.features().extended_samplers {
+            let mut legacy_samplers =
+                Vec::with_capacity(self.static_samplers.len() + decoded.len());
+            legacy_samplers.extend_from_slice(&self.static_samplers);
+            let mut all_legacy = true;
+            for (i, desc) in decoded.iter().enumerate() {
+                let Some(legacy) = desc.to_legacy() else {
+                    all_legacy = false;
+                    break;
+                };
+                let reg = u32::try_from(i).map_err(|_| {
+                    gantry_host_api::GpuError::Unsupported("inline sampler register overflow")
+                })?;
+                legacy_samplers.push(StaticSampler {
+                    shader_register: reg,
+                    register_space: synth_space,
+                    desc: legacy,
+                });
+            }
+            if all_legacy {
+                let desc = RootSignatureDesc::new(&params).with_static_samplers(&legacy_samplers);
+                return host.create_root_signature(&desc);
+            }
+        }
+
+        let mut samplers_ex = Vec::with_capacity(self.static_samplers.len() + decoded.len());
+        for s in &self.static_samplers {
+            samplers_ex.push(StaticSamplerEx {
+                shader_register: s.shader_register,
+                register_space: s.register_space,
+                desc: SamplerDescEx::from_legacy(&s.desc),
+            });
+        }
+        for (i, desc) in decoded.into_iter().enumerate() {
+            let reg = u32::try_from(i).map_err(|_| {
+                gantry_host_api::GpuError::Unsupported("inline sampler register overflow")
+            })?;
+            samplers_ex.push(StaticSamplerEx {
+                shader_register: reg,
+                register_space: synth_space,
+                desc,
+            });
+        }
+        let desc = RootSignatureDescEx::new(&params).with_static_samplers(&samplers_ex);
+        host.create_root_signature_ex(&desc)
     }
 }
 

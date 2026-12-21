@@ -1,9 +1,9 @@
 //! Versioned, zstd-compressed, checksummed, atomic disk persistence for [`ShaderCache`].
 //!
-//! Binary format v2 (little-endian):
+//! Binary format v3 (little-endian):
 //! - Header (96 bytes):
 //!   - `magic: [u8; 8]` = `b"NYXSPVC\0"`
-//!   - `format_version: u32` = `2`
+//!   - `format_version: u32` = `3`
 //!   - `translator_fingerprint: [u8; 32]` (build-time fingerprint over translator sources & lockfile)
 //!   - `entry_count: u32`
 //!   - `compressed_len: u64`
@@ -16,7 +16,9 @@
 //!   - `digest: [u8; 32]`
 //!   - `stage: u8`
 //!   - `tag: u8`:
-//!     - `0` (`Compiled`): `has_subgroup: u8`, `subgroup_size: u32`, `word_count: u32`, `words: [u32; word_count]`
+//!     - `0` (`Compiled`): `has_subgroup: u8`, `subgroup_size: u32`, `inline_sampler_count: u32`,
+//!       `inline_samplers: [([u32; 4], u8); inline_sampler_count]`, `word_count: u32`,
+//!       `words: [u32; word_count]`
 //!     - `1` (`ExceededBudget`): `word_count: u64`
 //!     - `2` (`Failed`): `error_kind: u8`, `message_len: u32`, `message: [u8; message_len]`
 
@@ -27,7 +29,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::shader::{CachedShaderEntry, CachedShaderErrorKind, ShaderCache, ShaderCacheKey};
+use crate::shader::{
+    CachedShaderEntry, CachedShaderErrorKind, InlineStaticSampler, ShaderCache, ShaderCacheKey,
+};
 
 include!(concat!(env!("OUT_DIR"), "/shader_cache_fingerprint.rs"));
 
@@ -35,9 +39,9 @@ include!(concat!(env!("OUT_DIR"), "/shader_cache_fingerprint.rs"));
 pub const SHADER_CACHE_MAGIC: [u8; 8] = *b"NYXSPVC\0";
 
 /// Current persistent shader cache binary format version.
-pub const SHADER_CACHE_FORMAT_VERSION: u32 = 2;
+pub const SHADER_CACHE_FORMAT_VERSION: u32 = 3;
 
-/// Fixed byte length of the little-endian v2 file header.
+/// Fixed byte length of the little-endian v3 file header.
 pub const SHADER_CACHE_HEADER_LEN: usize = 8 + 4 + 32 + 4 + 8 + 8 + 32;
 
 const MAX_SHADER_CACHE_BYTES_U64: u64 = 2 * 1024 * 1024 * 1024;
@@ -66,6 +70,12 @@ const DECOMPRESS_SCRATCH_BYTES: usize = 64 * 1024;
 
 /// Maximum cached error message length stored per `Failed` entry.
 const MAX_CACHED_ERROR_MSG_BYTES: usize = 4096;
+
+/// Maximum inline static samplers stored per `Compiled` entry.
+const MAX_INLINE_STATIC_SAMPLERS: usize = 4096;
+
+/// Serialized byte length of one [`InlineStaticSampler`] record (`4 * u32 + u8`).
+const INLINE_SAMPLER_RECORD_BYTES: usize = 17;
 
 /// Entry discriminant tags in the serialized payload.
 const TAG_COMPILED: u8 = 0;
@@ -488,6 +498,39 @@ pub(crate) fn decode_shader_cache_bytes_with_caps(
                     return corrupt_outcome(file_bytes);
                 };
                 let required_subgroup_size = (has_subgroup == 1).then_some(subgroup_raw);
+                let Ok(inline_count) = cur.read_u32() else {
+                    return corrupt_outcome(file_bytes);
+                };
+                let inline_count = inline_count as usize;
+                if inline_count > MAX_INLINE_STATIC_SAMPLERS {
+                    return corrupt_outcome(file_bytes);
+                }
+                let mut inline_static_samplers = Vec::new();
+                if inline_static_samplers
+                    .try_reserve_exact(inline_count)
+                    .is_err()
+                {
+                    return corrupt_outcome(file_bytes);
+                }
+                for _ in 0..inline_count {
+                    let Ok(rec) = cur.read_bytes(INLINE_SAMPLER_RECORD_BYTES) else {
+                        return corrupt_outcome(file_bytes);
+                    };
+                    let is_compare = rec[16];
+                    if is_compare > 1 {
+                        return corrupt_outcome(file_bytes);
+                    }
+                    let words = [
+                        u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]),
+                        u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]),
+                        u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]),
+                        u32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]),
+                    ];
+                    inline_static_samplers.push(InlineStaticSampler {
+                        words,
+                        is_compare: is_compare == 1,
+                    });
+                }
                 let Ok(word_count) = cur.read_u32() else {
                     return corrupt_outcome(file_bytes);
                 };
@@ -509,6 +552,7 @@ pub(crate) fn decode_shader_cache_bytes_with_caps(
                 CachedShaderEntry::Compiled {
                     words: Arc::new(words),
                     required_subgroup_size,
+                    inline_static_samplers: Arc::new(inline_static_samplers),
                 }
             }
             TAG_EXCEEDED_BUDGET => {
@@ -705,6 +749,7 @@ fn write_encoded_entry(
         CachedShaderEntry::Compiled {
             words,
             required_subgroup_size,
+            inline_static_samplers,
         } => {
             out.push(TAG_COMPILED);
             match required_subgroup_size {
@@ -716,6 +761,16 @@ fn write_encoded_entry(
                     out.push(0);
                     out.extend_from_slice(&0u32.to_le_bytes());
                 }
+            }
+            let inline_count =
+                u32::try_from(inline_static_samplers.len().min(MAX_INLINE_STATIC_SAMPLERS))
+                    .unwrap_or(0);
+            out.extend_from_slice(&inline_count.to_le_bytes());
+            for s in inline_static_samplers.iter().take(inline_count as usize) {
+                for w in s.words {
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+                out.push(u8::from(s.is_compare));
             }
             let word_count = u32::try_from(words.len()).unwrap_or(u32::MAX);
             out.extend_from_slice(&word_count.to_le_bytes());
@@ -926,12 +981,23 @@ fn encoded_entry_len(entry: &CachedShaderEntry) -> Option<usize> {
     // digest (32) + stage (1) + tag (1)
     let base = 34usize;
     match entry {
-        CachedShaderEntry::Compiled { words, .. } => {
-            if u32::try_from(words.len()).is_err() {
+        CachedShaderEntry::Compiled {
+            words,
+            inline_static_samplers,
+            ..
+        } => {
+            if u32::try_from(words.len()).is_err()
+                || inline_static_samplers.len() > MAX_INLINE_STATIC_SAMPLERS
+            {
                 return None;
             }
+            let inline_bytes = inline_static_samplers
+                .len()
+                .checked_mul(INLINE_SAMPLER_RECORD_BYTES)?;
             let word_bytes = words.len().checked_mul(4)?;
-            base.checked_add(1 + 4 + 4)?.checked_add(word_bytes)
+            base.checked_add(1 + 4 + 4 + 4)?
+                .checked_add(inline_bytes)?
+                .checked_add(word_bytes)
         }
         CachedShaderEntry::ExceededBudget { .. } => base.checked_add(8),
         CachedShaderEntry::Failed { message, .. } => {
@@ -1235,10 +1301,10 @@ mod tests {
         assert!(!saved.truncated_at_cap);
         assert!(!cache.is_dirty());
 
-        // Verify v2 header fields and >3x compression ratio against uncompressed payload.
+        // Verify v3 header fields and >3x compression ratio against uncompressed payload.
         let raw = fs::read(&path).expect("read saved file");
-        let parsed = parse_header(&raw).expect("parse v2 header");
-        assert_eq!(parsed.format_version, 2);
+        let parsed = parse_header(&raw).expect("parse v3 header");
+        assert_eq!(parsed.format_version, 3);
         assert_eq!(parsed.entry_count, 11);
         assert!(
             parsed.uncompressed_len > parsed.compressed_len.saturating_mul(3),
@@ -1719,14 +1785,82 @@ mod tests {
     }
 
     #[test]
-    fn constants_match_v2_limits() {
-        assert_eq!(SHADER_CACHE_FORMAT_VERSION, 2);
+    fn constants_match_v3_limits() {
+        assert_eq!(SHADER_CACHE_FORMAT_VERSION, 3);
         assert_eq!(SHADER_CACHE_HEADER_LEN, 96);
         #[cfg(target_pointer_width = "64")]
         {
             assert_eq!(MAX_SHADER_CACHE_BYTES, 2 * 1024 * 1024 * 1024);
             assert_eq!(MAX_SHADER_CACHE_UNCOMPRESSED_BYTES, 8 * 1024 * 1024 * 1024);
         }
+    }
+
+    #[test]
+    fn v3_roundtrip_preserves_inline_static_samplers_and_rejects_legacy_v2() {
+        let dir = unique_temp_dir("v3-inline-samplers");
+        let path = dir.join("cache.spvcache");
+        let inline_samplers = vec![
+            InlineStaticSampler {
+                words: [0x0000_0092, 0x00F0_0000, 0x0850_0000, 0x4000_0000],
+                is_compare: false,
+            },
+            InlineStaticSampler {
+                words: [0x0000_3092, 0x0000_0000, 0x0010_0000, 0x8000_0000],
+                is_compare: true,
+            },
+        ];
+        let key: ShaderCacheKey = ([0x42; 32], 1);
+        let entries = vec![(
+            key,
+            CachedShaderEntry::Compiled {
+                words: Arc::new(vec![0x0723_0203, 0x0001_0600, 0, 1, 0]),
+                required_subgroup_size: Some(32),
+                inline_static_samplers: Arc::new(inline_samplers.clone()),
+            },
+        )];
+        let (hdr, payload, save_outcome) = encode_shader_cache_parts(
+            &entries,
+            SHADER_CACHE_TRANSLATOR_FINGERPRINT,
+            MAX_SHADER_CACHE_BYTES,
+            MAX_SHADER_CACHE_UNCOMPRESSED_BYTES,
+        )
+        .expect("encode v3 cache");
+        assert!(save_outcome.saved);
+        assert_eq!(save_outcome.saved_entries, 1);
+        let mut bytes = Vec::with_capacity(hdr.len() + payload.len());
+        bytes.extend_from_slice(&hdr);
+        bytes.extend_from_slice(&payload);
+        fs::write(&path, &bytes).expect("write v3 cache");
+
+        let (reloaded, outcome) = ShaderCache::load_from_path(&path);
+        assert_eq!(outcome.status, ShaderDiskCacheLoadStatus::Loaded);
+        assert_eq!(outcome.loaded_compiled, 1);
+        let (_, entries) = reloaded.snapshot_entries_with_gen();
+        assert_eq!(entries.len(), 1);
+        match &entries[0].1 {
+            CachedShaderEntry::Compiled {
+                required_subgroup_size,
+                inline_static_samplers: got,
+                ..
+            } => {
+                assert_eq!(*required_subgroup_size, Some(32));
+                assert_eq!(got.as_slice(), inline_samplers.as_slice());
+            }
+            _ => panic!("expected Compiled entry"),
+        }
+
+        // Legacy v2 header version is rejected cleanly with VersionMismatch.
+        let mut legacy = fs::read(&path).expect("read saved v3 cache");
+        legacy[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let legacy_path = dir.join("legacy_v2.spvcache");
+        fs::write(&legacy_path, &legacy).unwrap();
+        let (_, legacy_outcome) = ShaderCache::load_from_path(&legacy_path);
+        assert_eq!(
+            legacy_outcome.status,
+            ShaderDiskCacheLoadStatus::VersionMismatch
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

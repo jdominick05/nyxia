@@ -73,8 +73,8 @@ use crate::heap::{
     try_alloc_descriptor_heap_mirror, try_alloc_descriptor_heap_storage,
 };
 use crate::pipeline::{
-    GraphicsPipelineTemplate, ID3D12PipelineState, create_host_graphics_pipeline,
-    new_compute_pipeline, new_graphics_pipeline,
+    GraphicsPipelineTemplate, ID3D12PipelineState, OwnedAugmentedRootSignature,
+    create_host_graphics_pipeline, new_compute_pipeline, new_graphics_pipeline,
 };
 use crate::placement::{
     DescriptorPlacementExtension, classify_placement_extension, read_placement_extension,
@@ -92,7 +92,7 @@ use crate::resource::{
     new_resource_with_xbox_texture_backing,
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
-use crate::shader::ShaderCache;
+use crate::shader::{InlineStaticSampler, ShaderCache, ShaderCompileOptions};
 use crate::shader_cache::new_shader_cache_session;
 use crate::trace::{
     CreateResourceFailureDiag, DepthUavViewDiag, PsoDiagEvent, PsoFailureCategory,
@@ -981,6 +981,14 @@ pub struct DeviceState {
     /// Device-wide active imported host-buffer range tracker enforcing non-overlap across
     /// committed, placed, and auto-imported host buffers.
     pub(crate) active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
+    /// Device-owned augmented root signatures appending synthetic static samplers
+    /// for shaders with compile-time inline `SQ_IMG_SAMP` descriptors.
+    ///
+    /// Shared via `Arc<OwnedAugmentedRootSignature>` with every live
+    /// `GraphicsPipelineTemplate` using it so releasing the device before a PSO
+    /// drops cannot invalidate lazy per-topology variants.
+    pub(crate) inline_sampler_root_sigs:
+        Mutex<HashMap<(Vec<u8>, Vec<InlineStaticSampler>), Arc<OwnedAugmentedRootSignature>>>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -993,6 +1001,14 @@ impl Drop for DeviceState {
         if this != 0 {
             device_registry::unregister_device(this as *mut c_void);
         }
+        let inline_root_sigs = self
+            .inline_sampler_root_sigs
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
+        // Dropping the device's `Arc` releases each signature immediately if no
+        // live PSO/template still references it, or defers destruction until the
+        // last referencing `GraphicsPipelineTemplate` drops.
+        inline_root_sigs.clear();
         let inline_views = self
             .xbox_inline_texture_views
             .get_mut()
@@ -1276,6 +1292,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             xbox_virtual_mappings: Mutex::new(Vec::new()),
             uma_importer,
             active_host_imports,
+            inline_sampler_root_sigs: Mutex::new(HashMap::new()),
             com_this: AtomicUsize::new(0),
         },
     );
@@ -2237,6 +2254,36 @@ unsafe fn create_compute_pipeline_state_object(
     }
 }
 
+/// Resolve the base `RootSignatureId` or a device-cached augmented
+/// [`OwnedAugmentedRootSignature`] when a compiled shader carries inline
+/// constant `SQ_IMG_SAMP` descriptors.
+fn get_or_create_augmented_root_signature(
+    dev: &ID3D12Device,
+    base_id: RootSignatureId,
+    rs_meta: &NyrsRootSignature,
+    inline_samplers: &[InlineStaticSampler],
+) -> gantry_host_api::GpuResult<(RootSignatureId, Option<Arc<OwnedAugmentedRootSignature>>)> {
+    if inline_samplers.is_empty() {
+        return Ok((base_id, None));
+    }
+    let key = (rs_meta.encode(), inline_samplers.to_vec());
+    let mut cache = dev
+        .state
+        .inline_sampler_root_sigs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(owned) = cache.get(&key) {
+        return Ok((owned.id(), Some(Arc::clone(owned))));
+    }
+    let id = rs_meta.create_augmented_on_host(dev.state.host.as_ref(), inline_samplers)?;
+    let owned = Arc::new(OwnedAugmentedRootSignature::new(
+        Arc::clone(&dev.state.host),
+        id,
+    ));
+    cache.insert(key, Arc::clone(&owned));
+    Ok((id, Some(owned)))
+}
+
 unsafe fn create_compute_pipeline_state_object_with_budget(
     dev: &ID3D12Device,
     desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
@@ -2316,8 +2363,32 @@ unsafe fn create_compute_pipeline_state_object_with_budget(
         }
         return Err(E_FAIL);
     }
-    let mut pipe_desc = ComputePipelineDesc::new(
+    let (effective_root_signature, _augmented_rs) = match get_or_create_augmented_root_signature(
+        dev,
         root_signature,
+        &rs_meta,
+        &compiled.inline_static_samplers,
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            if let (Some(ord), Some(t0)) = (ordinal, started) {
+                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Compute,
+                    duration_us,
+                    cache_hit: compiled.cache_hit,
+                    category: PsoFailureCategory::HostPipelineError,
+                    error: classify_host_pipeline_error(&err),
+                    ok_count,
+                });
+            }
+            return Err(E_FAIL);
+        }
+    };
+    let mut pipe_desc = ComputePipelineDesc::new(
+        effective_root_signature,
         ShaderDesc::new(
             ShaderStage::Compute,
             ShaderCode::Spirv(&compiled.words),
@@ -2557,26 +2628,108 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     };
     let trace_on = d3d12_trace_enabled();
     let ordinal = trace_on.then(next_pso_ordinal);
-    let vs_started = trace_on.then(std::time::Instant::now);
-    let vs_compiled = match dev
+    // Compile PS first so VS receives exact `force_sampler_table` and a
+    // non-overlapping `inline_sampler_base_offset`; if PS had no sampler table
+    // and VS discovers inline samplers, recompile PS with `force_sampler_table = true`
+    // so both stages emit strictly identical push-constant blocks.
+    let ps_started = trace_on.then(std::time::Instant::now);
+    let mut ps_compiled = match dev
         .state
         .shader_cache
-        .get_or_compile_with_root_info_and_budget(
-            vs_bytes,
-            ShaderStage::Vertex,
+        .get_or_compile_with_root_options_and_budget(
+            ps_bytes,
+            ShaderStage::Fragment,
             Some(&rs_meta),
+            ShaderCompileOptions::default(),
             max_spirv_words,
         ) {
         Ok(res) => res,
         Err(err) => {
-            if let (Some(ord), Some(t0)) = (ordinal, vs_started) {
+            if let (Some(ord), Some(t0)) = (ordinal, ps_started) {
                 let (category, error) = classify_shader_bridge_error(&err);
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-                let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let ps_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Pixel,
+                    duration_us: ps_us,
+                    cache_hit: false,
+                    category,
+                    error,
+                    ok_count,
+                });
+            }
+            return Err(E_FAIL);
+        }
+    };
+    let mut ps_duration_us =
+        ps_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+    let mut ps_cache_hit = ps_compiled.cache_hit;
+    let ps_exceeded = ps_compiled.exceeded_budget_words.or_else(|| {
+        exceeds_host_spirv_word_budget(ps_compiled.words.len(), max_spirv_words)
+            .then_some(ps_compiled.words.len())
+    });
+    if let Some(word_count) = ps_exceeded {
+        if let (Some(ord), Some(ps_us)) = (ordinal, ps_duration_us) {
+            let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+            trace_pso_spirv_budget_exceeded(ord, PsoTraceStage::Pixel, word_count, max_spirv_words);
+            trace_pso_diag(PsoDiagEvent {
+                ordinal: ord,
+                stage: PsoTraceStage::Pixel,
+                duration_us: ps_us,
+                cache_hit: ps_cache_hit,
+                category: PsoFailureCategory::UnsupportedShader,
+                error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+                ok_count,
+            });
+        }
+        return Err(E_FAIL);
+    }
+
+    let ps_has_table =
+        !rs_meta.static_samplers.is_empty() || !ps_compiled.inline_static_samplers.is_empty();
+    let Some(vs_base_offset) = rs_meta
+        .static_samplers
+        .len()
+        .checked_add(ps_compiled.inline_static_samplers.len())
+        .and_then(|n| u32::try_from(n).ok())
+    else {
+        return Err(E_FAIL);
+    };
+    let vs_opts = ShaderCompileOptions {
+        force_sampler_table: ps_has_table,
+        inline_sampler_base_offset: Some(vs_base_offset),
+    };
+    let vs_started = trace_on.then(std::time::Instant::now);
+    let vs_compiled = match dev
+        .state
+        .shader_cache
+        .get_or_compile_with_root_options_and_budget(
+            vs_bytes,
+            ShaderStage::Vertex,
+            Some(&rs_meta),
+            vs_opts,
+            max_spirv_words,
+        ) {
+        Ok(res) => res,
+        Err(err) => {
+            if let (Some(ord), Some(ps_us), Some(t0)) = (ordinal, ps_duration_us, vs_started) {
+                let (category, error) = classify_shader_bridge_error(&err);
+                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                let vs_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Pixel,
+                    duration_us: ps_us,
+                    cache_hit: ps_cache_hit,
+                    category: PsoFailureCategory::Ok,
+                    error: "none",
+                    ok_count,
+                });
                 trace_pso_diag(PsoDiagEvent {
                     ordinal: ord,
                     stage: PsoTraceStage::Vertex,
-                    duration_us,
+                    duration_us: vs_us,
                     cache_hit: false,
                     category,
                     error,
@@ -2594,7 +2747,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             .then_some(vs_compiled.words.len())
     });
     if let Some(word_count) = vs_exceeded {
-        if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
+        if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us) {
             let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
             trace_pso_spirv_budget_exceeded(
                 ord,
@@ -2602,6 +2755,15 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                 word_count,
                 max_spirv_words,
             );
+            trace_pso_diag(PsoDiagEvent {
+                ordinal: ord,
+                stage: PsoTraceStage::Pixel,
+                duration_us: ps_us,
+                cache_hit: ps_cache_hit,
+                category: PsoFailureCategory::Ok,
+                error: "none",
+                ok_count,
+            });
             trace_pso_diag(PsoDiagEvent {
                 ordinal: ord,
                 stage: PsoTraceStage::Vertex,
@@ -2615,22 +2777,69 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         return Err(E_FAIL);
     }
 
-    let ps_started = trace_on.then(std::time::Instant::now);
-    let ps_compiled = match dev
-        .state
-        .shader_cache
-        .get_or_compile_with_root_info_and_budget(
-            ps_bytes,
-            ShaderStage::Fragment,
-            Some(&rs_meta),
-            max_spirv_words,
-        ) {
-        Ok(res) => res,
-        Err(err) => {
-            if let (Some(ord), Some(vs_us), Some(t0)) = (ordinal, vs_duration_us, ps_started) {
-                let (category, error) = classify_shader_bridge_error(&err);
+    if !ps_has_table && !vs_compiled.inline_static_samplers.is_empty() {
+        let ps_retry_started = trace_on.then(std::time::Instant::now);
+        let ps_retry_opts = ShaderCompileOptions {
+            force_sampler_table: true,
+            inline_sampler_base_offset: None,
+        };
+        ps_compiled = match dev
+            .state
+            .shader_cache
+            .get_or_compile_with_root_options_and_budget(
+                ps_bytes,
+                ShaderStage::Fragment,
+                Some(&rs_meta),
+                ps_retry_opts,
+                max_spirv_words,
+            ) {
+            Ok(res) => res,
+            Err(err) => {
+                if let (Some(ord), Some(vs_us), Some(t0)) =
+                    (ordinal, vs_duration_us, ps_retry_started)
+                {
+                    let (category, error) = classify_shader_bridge_error(&err);
+                    let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                    let ps_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    trace_pso_diag(PsoDiagEvent {
+                        ordinal: ord,
+                        stage: PsoTraceStage::Vertex,
+                        duration_us: vs_us,
+                        cache_hit: vs_cache_hit,
+                        category: PsoFailureCategory::Ok,
+                        error: "none",
+                        ok_count,
+                    });
+                    trace_pso_diag(PsoDiagEvent {
+                        ordinal: ord,
+                        stage: PsoTraceStage::Pixel,
+                        duration_us: ps_us,
+                        cache_hit: false,
+                        category,
+                        error,
+                        ok_count,
+                    });
+                }
+                return Err(E_FAIL);
+            }
+        };
+        ps_duration_us =
+            ps_retry_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        ps_cache_hit = ps_compiled.cache_hit;
+        let ps_retry_exceeded = ps_compiled.exceeded_budget_words.or_else(|| {
+            exceeds_host_spirv_word_budget(ps_compiled.words.len(), max_spirv_words)
+                .then_some(ps_compiled.words.len())
+        });
+        if let Some(word_count) = ps_retry_exceeded {
+            if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us)
+            {
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-                let ps_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                trace_pso_spirv_budget_exceeded(
+                    ord,
+                    PsoTraceStage::Pixel,
+                    word_count,
+                    max_spirv_words,
+                );
                 trace_pso_diag(PsoDiagEvent {
                     ordinal: ord,
                     stage: PsoTraceStage::Vertex,
@@ -2644,47 +2853,22 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                     ordinal: ord,
                     stage: PsoTraceStage::Pixel,
                     duration_us: ps_us,
-                    cache_hit: false,
-                    category,
-                    error,
+                    cache_hit: ps_cache_hit,
+                    category: PsoFailureCategory::UnsupportedShader,
+                    error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
                     ok_count,
                 });
             }
             return Err(E_FAIL);
         }
-    };
-    let ps_duration_us =
-        ps_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
-    let ps_cache_hit = ps_compiled.cache_hit;
-    let ps_exceeded = ps_compiled.exceeded_budget_words.or_else(|| {
-        exceeds_host_spirv_word_budget(ps_compiled.words.len(), max_spirv_words)
-            .then_some(ps_compiled.words.len())
-    });
-    if let Some(word_count) = ps_exceeded {
-        if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us) {
-            let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-            trace_pso_spirv_budget_exceeded(ord, PsoTraceStage::Pixel, word_count, max_spirv_words);
-            trace_pso_diag(PsoDiagEvent {
-                ordinal: ord,
-                stage: PsoTraceStage::Vertex,
-                duration_us: vs_us,
-                cache_hit: vs_cache_hit,
-                category: PsoFailureCategory::Ok,
-                error: "none",
-                ok_count,
-            });
-            trace_pso_diag(PsoDiagEvent {
-                ordinal: ord,
-                stage: PsoTraceStage::Pixel,
-                duration_us: ps_us,
-                cache_hit: ps_cache_hit,
-                category: PsoFailureCategory::UnsupportedShader,
-                error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
-                ok_count,
-            });
-        }
-        return Err(E_FAIL);
     }
+
+    let mut combined_inline_samplers = Vec::with_capacity(
+        ps_compiled.inline_static_samplers.len() + vs_compiled.inline_static_samplers.len(),
+    );
+    combined_inline_samplers.extend_from_slice(&ps_compiled.inline_static_samplers);
+    combined_inline_samplers.extend_from_slice(&vs_compiled.inline_static_samplers);
+
     let vs_subgroup_size = vs_compiled.required_subgroup_size;
     let ps_subgroup_size = ps_compiled.required_subgroup_size;
     let vs_words = vs_compiled.words;
@@ -2783,8 +2967,45 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     let raster = d3d12_raster_to_gantry(&d.rasterizer_state);
     let sample_count = d.sample_desc.count.max(1);
 
+    let (effective_root_signature, augmented_root_signature) =
+        match get_or_create_augmented_root_signature(
+            dev,
+            rs.state.id,
+            &rs_meta,
+            &combined_inline_samplers,
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                if let (Some(ord), Some(vs_us), Some(ps_us)) =
+                    (ordinal, vs_duration_us, ps_duration_us)
+                {
+                    let err_name = classify_host_pipeline_error(&err);
+                    let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                    trace_pso_diag(PsoDiagEvent {
+                        ordinal: ord,
+                        stage: PsoTraceStage::Vertex,
+                        duration_us: vs_us,
+                        cache_hit: vs_cache_hit,
+                        category: PsoFailureCategory::Ok,
+                        error: "none",
+                        ok_count,
+                    });
+                    trace_pso_diag(PsoDiagEvent {
+                        ordinal: ord,
+                        stage: PsoTraceStage::Pixel,
+                        duration_us: ps_us,
+                        cache_hit: ps_cache_hit,
+                        category: PsoFailureCategory::HostPipelineError,
+                        error: err_name,
+                        ok_count,
+                    });
+                }
+                return Err(E_FAIL);
+            }
+        };
+
     let pipe_desc = GraphicsPipelineDesc {
-        root_signature: rs.state.id,
+        root_signature: effective_root_signature,
         vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&vs_words), "main"),
         fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&ps_words), "main"),
         vertices: &vertices,
@@ -2870,7 +3091,8 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     let mut variants = HashMap::new();
     variants.insert(base_topology, id);
     let template = GraphicsPipelineTemplate {
-        root_signature: rs.state.id,
+        root_signature: effective_root_signature,
+        augmented_root_signature,
         vs_words,
         ps_words,
         vertices,
@@ -14061,6 +14283,7 @@ pub(crate) mod tests {
                 xbox_virtual_mappings: Mutex::new(Vec::new()),
                 uma_importer,
                 active_host_imports,
+                inline_sampler_root_sigs: Mutex::new(HashMap::new()),
                 com_this: AtomicUsize::new(0),
             }
         };
@@ -15062,8 +15285,8 @@ pub(crate) mod tests {
             Err(E_FAIL)
         ));
         assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 0);
-        // Oversized VS caches only its word count (negative budget entry).
-        assert_eq!(dev_ref.state.shader_cache.len(), 2);
+        // In-budget PS (+1) and oversized VS budget entry (+1).
+        assert_eq!(dev_ref.state.shader_cache.len(), 3);
 
         let mut gfx_big_ps = gfx_base;
         gfx_big_ps.vs = D3D12_SHADER_BYTECODE {
@@ -15079,7 +15302,7 @@ pub(crate) mod tests {
             Err(E_FAIL)
         ));
         assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 0);
-        // In-budget VS (+1) and oversized PS budget entry (+1).
+        // Oversized PS budget entry (+1).
         assert_eq!(dev_ref.state.shader_cache.len(), 4);
 
         assert!(
@@ -15087,14 +15310,15 @@ pub(crate) mod tests {
                 .is_ok()
         );
         assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(dev_ref.state.shader_cache.len(), 4);
+        // In-budget small VS (+1); large PS replaces its budget-exceeded entry.
+        assert_eq!(dev_ref.state.shader_cache.len(), 5);
 
         assert!(
             unsafe { create_graphics_pipeline_state_object_with_budget(dev_ref, &gfx_big_ps, 0) }
                 .is_ok()
         );
         assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 2);
-        assert_eq!(dev_ref.state.shader_cache.len(), 4);
+        assert_eq!(dev_ref.state.shader_cache.len(), 5);
     }
 
     #[test]
@@ -25432,5 +25656,456 @@ pub(crate) mod tests {
             .descriptors
             .sync_heap_range(&*dev.state.host, &placed.state.entry, 0, 4, "table");
         host.destroy_buffer(buf_id);
+    }
+
+    #[test]
+    fn augmented_root_signature_ex_fallback_space_collision_and_drop_cleanup() {
+        use crate::session_host::SessionHostGpu;
+        use gantry_host_api::command::{
+            Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+            DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants,
+            RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+        };
+        use gantry_host_api::descriptor::{SamplerDesc, SamplerReduction};
+        use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+        use gantry_host_api::mock::MockHost;
+        use gantry_host_api::pipeline::{RootSignatureDesc, RootSignatureDescEx, StaticSampler};
+        use gantry_host_api::{
+            CommandListId, ComputePipelineId, FenceId, GpuAddress, GpuResult, GraphicsPipelineId,
+            MappedRange,
+        };
+
+        struct RecordingHost {
+            inner: MockHost,
+            extended: bool,
+            calls: Mutex<Vec<(bool, Vec<(u32, u32)>, Vec<SamplerReduction>)>>,
+        }
+
+        impl HostGpu for RecordingHost {
+            fn adapter_info(&self) -> &AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &Features {
+                static FEAT_EX: OnceLock<Features> = OnceLock::new();
+                static FEAT_NO: OnceLock<Features> = OnceLock::new();
+                if self.extended {
+                    FEAT_EX.get_or_init(|| {
+                        let mut f = *MockHost::new().features();
+                        f.extended_samplers = true;
+                        f.sampler_reduction = true;
+                        f
+                    })
+                } else {
+                    FEAT_NO.get_or_init(|| {
+                        let mut f = *MockHost::new().features();
+                        f.extended_samplers = false;
+                        f
+                    })
+                }
+            }
+            fn create_buffer(&self, d: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(d)
+            }
+            fn destroy_buffer(&self, b: BufferId) {
+                self.inner.destroy_buffer(b);
+            }
+            fn buffer_desc(&self, b: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(b)
+            }
+            fn buffer_address(&self, b: BufferId) -> GpuResult<GpuAddress> {
+                self.inner.buffer_address(b)
+            }
+            fn map_buffer(&self, b: BufferId, off: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+                self.inner.map_buffer(b, off, size)
+            }
+            fn unmap_buffer(&self, range: MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(&self, d: &TextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_texture(d)
+            }
+            fn destroy_texture(&self, t: TextureId) {
+                self.inner.destroy_texture(t);
+            }
+            fn texture_desc(&self, t: TextureId) -> GpuResult<TextureDesc> {
+                self.inner.texture_desc(t)
+            }
+            fn create_texture_view(&self, d: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                self.inner.create_texture_view(d)
+            }
+            fn destroy_texture_view(&self, v: TextureViewId) {
+                self.inner.destroy_texture_view(v);
+            }
+            fn create_descriptor_heap(
+                &self,
+                d: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(d)
+            }
+            fn destroy_descriptor_heap(&self, h: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(h);
+            }
+            fn write_descriptors(
+                &self,
+                h: DescriptorHeapId,
+                first: u32,
+                descs: &[Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(h, first, descs)
+            }
+            fn copy_descriptors(&self, c: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(c)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                d: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                let regs = d
+                    .static_samplers
+                    .iter()
+                    .map(|s| (s.register_space, s.shader_register))
+                    .collect();
+                let reds = d
+                    .static_samplers
+                    .iter()
+                    .map(|_| SamplerReduction::WeightedAverage)
+                    .collect();
+                self.calls.lock().unwrap().push((false, regs, reds));
+                self.inner.create_root_signature(d)
+            }
+            fn create_root_signature_ex(
+                &self,
+                d: &RootSignatureDescEx<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                let regs = d
+                    .static_samplers
+                    .iter()
+                    .map(|s| (s.register_space, s.shader_register))
+                    .collect();
+                let reds = d.static_samplers.iter().map(|s| s.desc.reduction).collect();
+                self.calls.lock().unwrap().push((true, regs, reds));
+                let legacy: Vec<StaticSampler> = d
+                    .static_samplers
+                    .iter()
+                    .map(|s| StaticSampler {
+                        shader_register: s.shader_register,
+                        register_space: s.register_space,
+                        desc: SamplerDesc::default(),
+                    })
+                    .collect();
+                self.inner.create_root_signature(
+                    &RootSignatureDesc::new(d.parameters).with_static_samplers(&legacy),
+                )
+            }
+            fn destroy_root_signature(&self, id: RootSignatureId) {
+                self.inner.destroy_root_signature(id);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                d: &GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(d)
+            }
+            fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(id);
+            }
+            fn create_compute_pipeline(
+                &self,
+                d: &ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.inner.create_compute_pipeline(d)
+            }
+            fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(id);
+            }
+            fn create_command_list(&self, k: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(k)
+            }
+            fn destroy_command_list(&self, id: CommandListId) {
+                self.inner.destroy_command_list(id);
+            }
+            fn begin_command_list(&self, id: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(id)
+            }
+            fn end_command_list(&self, id: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(id)
+            }
+            fn reset_command_list(&self, id: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(id)
+            }
+            fn barriers(&self, id: CommandListId, b: &[Barrier]) -> GpuResult<()> {
+                self.inner.barriers(id, b)
+            }
+            fn clear_render_target(
+                &self,
+                id: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(id, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                id: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(id, view, depth, stencil)
+            }
+            fn copy_buffer(&self, id: CommandListId, c: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(id, c)
+            }
+            fn copy_texture(&self, id: CommandListId, c: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(id, c)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                id: CommandListId,
+                c: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer_to_texture(id, c)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                id: CommandListId,
+                c: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(id, c)
+            }
+            fn begin_render_pass(
+                &self,
+                id: CommandListId,
+                d: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(id, d)
+            }
+            fn end_render_pass(&self, id: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(id)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                id: CommandListId,
+                p: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(id, p)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                id: CommandListId,
+                p: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(id, p)
+            }
+            fn set_root_constants(&self, id: CommandListId, c: RootConstants<'_>) -> GpuResult<()> {
+                self.inner.set_root_constants(id, c)
+            }
+            fn set_root_descriptor(&self, id: CommandListId, d: RootDescriptor) -> GpuResult<()> {
+                self.inner.set_root_descriptor(id, d)
+            }
+            fn set_descriptor_table(
+                &self,
+                id: CommandListId,
+                t: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(id, t)
+            }
+            fn set_viewports(&self, id: CommandListId, v: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(id, v)
+            }
+            fn set_scissors(&self, id: CommandListId, s: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(id, s)
+            }
+            fn set_vertex_buffers(
+                &self,
+                id: CommandListId,
+                first: u32,
+                v: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(id, first, v)
+            }
+            fn set_index_buffer(&self, id: CommandListId, v: IndexBufferView) -> GpuResult<()> {
+                self.inner.set_index_buffer(id, v)
+            }
+            fn draw(&self, id: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(id, args)
+            }
+            fn draw_indexed(&self, id: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(id, args)
+            }
+            fn dispatch(&self, id: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(id, args)
+            }
+            fn create_fence(&self, v: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(v)
+            }
+            fn destroy_fence(&self, f: FenceId) {
+                self.inner.destroy_fence(f);
+            }
+            fn fence_value(&self, f: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(f)
+            }
+            fn submit(&self, s: &SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(s)
+            }
+            fn wait_fence(&self, f: FenceId, v: u64, t: Option<u64>) -> GpuResult<()> {
+                self.inner.wait_fence(f, v, t)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(
+                &self,
+                d: &gantry_host_api::swapchain::SwapchainDesc,
+            ) -> GpuResult<gantry_host_api::SwapchainId> {
+                self.inner.create_swapchain(d)
+            }
+            fn destroy_swapchain(&self, id: gantry_host_api::SwapchainId) {
+                self.inner.destroy_swapchain(id);
+            }
+            fn swapchain_info(
+                &self,
+                id: gantry_host_api::SwapchainId,
+            ) -> GpuResult<gantry_host_api::SwapchainInfo> {
+                self.inner.swapchain_info(id)
+            }
+            fn acquire_next_image(
+                &self,
+                id: gantry_host_api::SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+                self.inner.acquire_next_image(id, timeout_ns)
+            }
+            fn present(
+                &self,
+                id: gantry_host_api::SwapchainId,
+                image: gantry_host_api::swapchain::AcquiredImage,
+            ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+                self.inner.present(id, image)
+            }
+            fn resize_swapchain(
+                &self,
+                id: gantry_host_api::SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<gantry_host_api::SwapchainInfo> {
+                self.inner.resize_swapchain(id, width, height)
+            }
+        }
+
+        // Base RS occupies space u32::MAX so synthetic space must pick u32::MAX - 1.
+        let rs_meta = NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: vec![StaticSampler {
+                shader_register: 0,
+                register_space: u32::MAX,
+                desc: SamplerDesc::default(),
+            }],
+        };
+
+        // 1. extended_samplers = true -> uses create_root_signature_ex and preserves Min reduction.
+        let rec_ex = Arc::new(RecordingHost {
+            inner: MockHost::new(),
+            extended: true,
+            calls: Mutex::new(Vec::new()),
+        });
+        let session = Arc::new(SessionHostGpu::new(rec_ex.clone() as Arc<dyn HostGpu>));
+        let dev = create_device(Arc::clone(&session) as Arc<dyn HostGpu>);
+        let base_id = rs_meta.create_on_host(dev.state.host.as_ref()).unwrap();
+        let inline_min = [InlineStaticSampler {
+            words: [1u32 << 29, 0, 0, 0], // Min reduction
+            is_compare: false,
+        }];
+        let (aug1_id, aug1_owned) =
+            get_or_create_augmented_root_signature(&dev, base_id, &rs_meta, &inline_min)
+                .expect("augmented RS ex succeeds");
+        let (aug2_id, aug2_owned) =
+            get_or_create_augmented_root_signature(&dev, base_id, &rs_meta, &inline_min)
+                .expect("cached augmented RS ex hits");
+        assert_eq!(aug1_id, aug2_id);
+        let aug1_owned = aug1_owned.expect("owned augmented root signature");
+        assert!(Arc::ptr_eq(&aug1_owned, aug2_owned.as_ref().unwrap()));
+        {
+            let calls = rec_ex.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2); // base + 1 cached augmented
+            assert!(calls[1].0, "expected create_root_signature_ex");
+            assert_eq!(calls[1].1, vec![(u32::MAX, 0), (u32::MAX - 1, 0)]);
+            assert_eq!(
+                calls[1].2,
+                vec![SamplerReduction::WeightedAverage, SamplerReduction::Min]
+            );
+        }
+        // Build a GraphicsPipelineTemplate retaining the augmented RS past device drop.
+        let tmpl = GraphicsPipelineTemplate {
+            root_signature: aug1_id,
+            augmented_root_signature: Some(Arc::clone(&aug1_owned)),
+            vs_words: Arc::new(vec![crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0]),
+            ps_words: Arc::new(vec![crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0]),
+            vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
+            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: gantry_host_api::pipeline::RasterState::default(),
+            sample_count: 1,
+            base_topology: gantry_host_api::pipeline::PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: None,
+            fragment_subgroup_size: None,
+            variants: Mutex::new(HashMap::new()),
+        };
+        drop(aug1_owned);
+        drop(aug2_owned);
+        dev.state.host.destroy_root_signature(base_id);
+        drop(dev);
+        // Device is gone, but the live template still owns the augmented signature so
+        // lazy per-topology variant creation succeeds without hitting a destroyed ID.
+        assert_eq!(
+            session.resource_stats().root_signatures.live,
+            1,
+            "augmented RootSignatureId must stay alive while referenced by a live PSO template"
+        );
+        let variant_id = tmpl
+            .get_or_create(
+                session.as_ref(),
+                gantry_host_api::pipeline::PrimitiveTopology::TriangleStrip,
+            )
+            .expect("lazy per-topology variant succeeds after device drop");
+        session.destroy_graphics_pipeline(variant_id);
+        drop(tmpl);
+        assert_eq!(
+            session.resource_stats().root_signatures.live,
+            0,
+            "dropping the last referencing PSO template must destroy the augmented RootSignatureId"
+        );
+
+        // 2. extended_samplers = false with legacy-compatible sampler -> falls back to create_root_signature.
+        let rec_no = Arc::new(RecordingHost {
+            inner: MockHost::new(),
+            extended: false,
+            calls: Mutex::new(Vec::new()),
+        });
+        let inline_legacy = [InlineStaticSampler {
+            words: [0x0000_0092, 0x00F0_0000, 0x0850_0000, 0],
+            is_compare: false,
+        }];
+        let leg_id = rs_meta
+            .create_augmented_on_host(rec_no.as_ref(), &inline_legacy)
+            .expect("legacy fallback succeeds");
+        {
+            let calls = rec_no.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(
+                !calls[0].0,
+                "expected lossless create_root_signature fallback"
+            );
+            assert_eq!(calls[0].1, vec![(u32::MAX, 0), (u32::MAX - 1, 0)]);
+        }
+        rec_no.destroy_root_signature(leg_id);
     }
 }
