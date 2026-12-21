@@ -19,8 +19,10 @@ use super::roots::{
     cmd_set_graphics_root_descriptor_table, cmd_set_graphics_root_signature, ffi_array,
 };
 use super::uma::{
-    MAX_UMA_NO_IMPORT_FALLBACK_COUNT, MAX_UMA_OVERLAP_FALLBACK_COUNT,
-    MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES, OverlapFallbackBuffer, effective_uma_max_window,
+    MAX_UMA_NO_IMPORT_FALLBACK_COUNT, MAX_UMA_NO_IMPORT_FALLBACK_SINGLE_BYTES,
+    MAX_UMA_NO_IMPORT_FALLBACK_TOTAL_BYTES, MAX_UMA_OVERLAP_FALLBACK_COUNT,
+    MAX_UMA_OVERLAP_FALLBACK_SINGLE_BYTES, MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES,
+    OverlapFallbackBuffer, effective_uma_max_window, uma_fallback_caps,
 };
 use super::vtable::CMDLIST_VTBL;
 use super::xbox_slots::{
@@ -5529,6 +5531,10 @@ fn uma_import_overlap_fallback_creates_coherent_guest_va_sync_buffer_and_drops_s
     {
         let mut st = fail_uma.imported_regions.lock().unwrap();
         assert_eq!(st.fallback_buffers.len(), 1);
+        assert_eq!(st.overlap_fallback_count, 1);
+        assert_eq!(st.overlap_fallback_bytes, PAGE as u64);
+        assert_eq!(st.no_import_fallback_count, 0);
+        assert_eq!(st.no_import_fallback_bytes, 0);
         let dummy = Arc::clone(&st.fallback_buffers[0].resource_inner);
         let dummy_id = st.fallback_buffers[0].buf_id;
         while st.fallback_buffers.len() < MAX_UMA_OVERLAP_FALLBACK_COUNT {
@@ -5538,6 +5544,7 @@ fn uma_import_overlap_fallback_creates_coherent_guest_va_sync_buffer_and_drops_s
                 buf_id: dummy_id,
                 resource_inner: Arc::clone(&dummy),
             });
+            st.overlap_fallback_count += 1;
         }
     }
     assert_eq!(
@@ -5783,6 +5790,9 @@ fn uma_no_import_align_fallback_cmdlist_ib_vb_root_cbv_and_sync() {
     // 3. Cap exhaustion returns original `no_import_align` token (not `import_overlap`).
     {
         let mut st = uma.imported_regions.lock().unwrap();
+        assert_eq!(st.no_import_fallback_count, 3);
+        assert_eq!(st.overlap_fallback_count, 0);
+        assert_eq!(st.overlap_fallback_bytes, 0);
         let dummy = Arc::clone(&st.fallback_buffers[0].resource_inner);
         let dummy_id = st.fallback_buffers[0].buf_id;
         while st.fallback_buffers.len() < MAX_UMA_NO_IMPORT_FALLBACK_COUNT {
@@ -5792,6 +5802,7 @@ fn uma_no_import_align_fallback_cmdlist_ib_vb_root_cbv_and_sync() {
                 buf_id: dummy_id,
                 resource_inner: Arc::clone(&dummy),
             });
+            st.no_import_fallback_count += 1;
         }
     }
     assert_eq!(
@@ -5802,7 +5813,8 @@ fn uma_no_import_align_fallback_cmdlist_ib_vb_root_cbv_and_sync() {
     {
         let mut st = uma.imported_regions.lock().unwrap();
         st.fallback_buffers.truncate(3);
-        st.fallback_total_bytes = MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES;
+        st.no_import_fallback_count = 3;
+        st.no_import_fallback_bytes = MAX_UMA_NO_IMPORT_FALLBACK_TOTAL_BYTES;
     }
     assert_eq!(
         uma.resolve_or_auto_import_buffer(base_va_u64 + (4 * PAGE) as u64, 64),
@@ -5980,6 +5992,253 @@ fn uma_import_unsupported_falls_back_immediately_without_bisection() {
         Err("import_unsupported")
     );
     assert_eq!(small_host.created_buffers.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn uma_fallback_caps_split_and_isolated_by_kind() {
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+    use crate::resource::{ActiveHostImportRegistry, UploadTracker};
+
+    const MIB: u64 = 1024 * 1024;
+    const KIB: usize = 1024;
+    const PAGE: usize = 4 * KIB;
+    const ALIGN: usize = 64 * KIB;
+    const ARENA_SIZE: usize = 4 * ALIGN;
+    const PAGE_READWRITE: u32 = 0x04;
+
+    // 1. Verify exact cap constants and `host.features().max_buffer_bytes` clamping.
+    assert_eq!(MAX_UMA_OVERLAP_FALLBACK_SINGLE_BYTES, 64 * MIB);
+    assert_eq!(MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES, 256 * MIB);
+    assert_eq!(MAX_UMA_OVERLAP_FALLBACK_COUNT, 64);
+    assert_eq!(
+        MAX_UMA_NO_IMPORT_FALLBACK_SINGLE_BYTES,
+        (256 * MIB).min(usize::MAX as u64)
+    );
+    assert_eq!(
+        MAX_UMA_NO_IMPORT_FALLBACK_TOTAL_BYTES,
+        (2048 * MIB).min(usize::MAX as u64)
+    );
+    assert_eq!(MAX_UMA_NO_IMPORT_FALLBACK_COUNT, 1024);
+
+    assert_eq!(uma_fallback_caps(true, 0), (64 * MIB, 256 * MIB, 64));
+    assert_eq!(
+        uma_fallback_caps(true, 512 * MIB),
+        (64 * MIB, 256 * MIB, 64)
+    );
+    assert_eq!(
+        uma_fallback_caps(true, 128 * MIB),
+        (64 * MIB, 256 * MIB, 64)
+    );
+    assert_eq!(
+        uma_fallback_caps(true, 64 * KIB as u64),
+        (64 * KIB as u64, 256 * MIB, 64)
+    );
+    assert_eq!(
+        uma_fallback_caps(false, 0),
+        (
+            MAX_UMA_NO_IMPORT_FALLBACK_SINGLE_BYTES,
+            MAX_UMA_NO_IMPORT_FALLBACK_TOTAL_BYTES,
+            MAX_UMA_NO_IMPORT_FALLBACK_COUNT,
+        )
+    );
+    assert_eq!(
+        uma_fallback_caps(false, 512 * MIB),
+        (
+            MAX_UMA_NO_IMPORT_FALLBACK_SINGLE_BYTES,
+            MAX_UMA_NO_IMPORT_FALLBACK_TOTAL_BYTES,
+            MAX_UMA_NO_IMPORT_FALLBACK_COUNT,
+        )
+    );
+    assert_eq!(
+        uma_fallback_caps(false, 128 * MIB),
+        (
+            (128 * MIB).min(MAX_UMA_NO_IMPORT_FALLBACK_SINGLE_BYTES),
+            MAX_UMA_NO_IMPORT_FALLBACK_TOTAL_BYTES,
+            MAX_UMA_NO_IMPORT_FALLBACK_COUNT,
+        )
+    );
+    assert_eq!(
+        uma_fallback_caps(false, 64 * KIB as u64),
+        (
+            64 * KIB as u64,
+            MAX_UMA_NO_IMPORT_FALLBACK_TOTAL_BYTES,
+            MAX_UMA_NO_IMPORT_FALLBACK_COUNT,
+        )
+    );
+
+    struct NoopPin;
+    impl GuestMemoryPin for NoopPin {}
+    struct NoopPinner;
+    impl GuestMemoryPinner for NoopPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            Some(Box::new(NoopPin))
+        }
+    }
+
+    let backing = vec![0u8; ARENA_SIZE + ALIGN];
+    let base_va = (backing.as_ptr() as usize + (ALIGN - 1)) & !(ALIGN - 1);
+    let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+        (base_va..base_va + ARENA_SIZE)
+            .contains(&addr)
+            .then_some(GuestVirtualAllocation {
+                allocation_base: base_va,
+                allocation_size: ARENA_SIZE,
+                region_base: base_va,
+                region_size: ARENA_SIZE,
+                committed: true,
+                protection: PAGE_READWRITE,
+            })
+    });
+
+    // 2. `import_overlap` enforces 256 MiB / 64 caps, unaffected by exhausted no-import pool.
+    let active_imports = Arc::new(ActiveHostImportRegistry::default());
+    let _blocker = active_imports
+        .try_reserve(base_va, ALIGN)
+        .expect("reserve conflicting import");
+    let overlap_host = Arc::new(ReplayTestHost::new());
+    *overlap_host.import_align.lock().unwrap() = Some(ALIGN as u64);
+    let overlap_uma = UmaAutoImporter::new(
+        overlap_host,
+        Arc::new(BufferAddressRegistry::default()),
+        Some(Arc::clone(&query)),
+        Some(Arc::new(NoopPinner)),
+        true,
+    )
+    .with_active_host_imports(active_imports)
+    .with_upload_tracker(Arc::new(UploadTracker::default()))
+    .with_max_window_for_test(ARENA_SIZE as u64);
+    {
+        let mut st = overlap_uma.imported_regions.lock().unwrap();
+        st.no_import_fallback_bytes = MAX_UMA_NO_IMPORT_FALLBACK_TOTAL_BYTES;
+        st.no_import_fallback_count = MAX_UMA_NO_IMPORT_FALLBACK_COUNT;
+    }
+    assert!(
+        overlap_uma
+            .resolve_or_auto_import_buffer((base_va + 64) as u64, 128)
+            .is_ok(),
+        "exhausted no-import pool must not starve import_overlap"
+    );
+    {
+        let st = overlap_uma.imported_regions.lock().unwrap();
+        assert_eq!(st.overlap_fallback_count, 1);
+        assert_eq!(st.overlap_fallback_bytes, PAGE as u64);
+    }
+    {
+        let mut st = overlap_uma.imported_regions.lock().unwrap();
+        st.overlap_fallback_bytes = MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES;
+    }
+    assert_eq!(
+        overlap_uma.resolve_or_auto_import_buffer((base_va + PAGE + 64) as u64, 128),
+        Err("import_overlap")
+    );
+    {
+        let mut st = overlap_uma.imported_regions.lock().unwrap();
+        st.overlap_fallback_bytes = PAGE as u64;
+        st.overlap_fallback_count = MAX_UMA_OVERLAP_FALLBACK_COUNT;
+    }
+    assert_eq!(
+        overlap_uma.resolve_or_auto_import_buffer((base_va + 2 * PAGE + 64) as u64, 128),
+        Err("import_overlap")
+    );
+
+    // 3. `no_import_align` succeeds past overlap caps & when overlap pool is exhausted, and fails
+    //    at 2 GiB / 1024.
+    let no_align_host = Arc::new(ReplayTestHost::new());
+    let no_align_uma = UmaAutoImporter::new(
+        no_align_host,
+        Arc::new(BufferAddressRegistry::default()),
+        Some(Arc::clone(&query)),
+        Some(Arc::new(NoopPinner)),
+        true,
+    )
+    .with_upload_tracker(Arc::new(UploadTracker::default()))
+    .with_max_window_for_test(ARENA_SIZE as u64);
+    {
+        let mut st = no_align_uma.imported_regions.lock().unwrap();
+        st.overlap_fallback_bytes = MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES;
+        st.overlap_fallback_count = MAX_UMA_OVERLAP_FALLBACK_COUNT;
+        st.no_import_fallback_bytes = MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES;
+        st.no_import_fallback_count = MAX_UMA_OVERLAP_FALLBACK_COUNT;
+    }
+    assert!(
+        no_align_uma
+            .resolve_or_auto_import_buffer((base_va + 64) as u64, 128)
+            .is_ok(),
+        "no_import_align must succeed past overlap caps and with exhausted overlap pool"
+    );
+    {
+        let st = no_align_uma.imported_regions.lock().unwrap();
+        assert_eq!(
+            st.no_import_fallback_count,
+            MAX_UMA_OVERLAP_FALLBACK_COUNT + 1
+        );
+        assert_eq!(
+            st.no_import_fallback_bytes,
+            MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES + PAGE as u64
+        );
+    }
+    {
+        let mut st = no_align_uma.imported_regions.lock().unwrap();
+        st.no_import_fallback_bytes = MAX_UMA_NO_IMPORT_FALLBACK_TOTAL_BYTES;
+    }
+    assert_eq!(
+        no_align_uma.resolve_or_auto_import_buffer((base_va + PAGE + 64) as u64, 128),
+        Err("no_import_align")
+    );
+    {
+        let mut st = no_align_uma.imported_regions.lock().unwrap();
+        st.no_import_fallback_bytes = PAGE as u64;
+        st.no_import_fallback_count = MAX_UMA_NO_IMPORT_FALLBACK_COUNT;
+    }
+    assert_eq!(
+        no_align_uma.resolve_or_auto_import_buffer((base_va + 2 * PAGE + 64) as u64, 128),
+        Err("no_import_align")
+    );
+
+    // 4. `import_unsupported` succeeds past overlap caps & when overlap pool is exhausted, and
+    //    fails at 2 GiB / 1024.
+    let unsup_host = Arc::new(ReplayTestHost::new());
+    *unsup_host.import_align.lock().unwrap() = Some(ALIGN as u64);
+    unsup_host.import_unsupported.store(true, Ordering::Relaxed);
+    let unsup_uma = UmaAutoImporter::new(
+        unsup_host,
+        Arc::new(BufferAddressRegistry::default()),
+        Some(query),
+        Some(Arc::new(NoopPinner)),
+        true,
+    )
+    .with_upload_tracker(Arc::new(UploadTracker::default()))
+    .with_max_window_for_test(ARENA_SIZE as u64);
+    {
+        let mut st = unsup_uma.imported_regions.lock().unwrap();
+        st.overlap_fallback_bytes = MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES;
+        st.overlap_fallback_count = MAX_UMA_OVERLAP_FALLBACK_COUNT;
+        st.no_import_fallback_bytes = MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES;
+        st.no_import_fallback_count = MAX_UMA_OVERLAP_FALLBACK_COUNT;
+    }
+    assert!(
+        unsup_uma
+            .resolve_or_auto_import_buffer((base_va + 64) as u64, 128)
+            .is_ok(),
+        "import_unsupported must succeed past overlap caps and with exhausted overlap pool"
+    );
+    {
+        let mut st = unsup_uma.imported_regions.lock().unwrap();
+        st.no_import_fallback_bytes = MAX_UMA_NO_IMPORT_FALLBACK_TOTAL_BYTES;
+    }
+    assert_eq!(
+        unsup_uma.resolve_or_auto_import_buffer((base_va + PAGE + 64) as u64, 128),
+        Err("import_unsupported")
+    );
+    {
+        let mut st = unsup_uma.imported_regions.lock().unwrap();
+        st.no_import_fallback_bytes = PAGE as u64;
+        st.no_import_fallback_count = MAX_UMA_NO_IMPORT_FALLBACK_COUNT;
+    }
+    assert_eq!(
+        unsup_uma.resolve_or_auto_import_buffer((base_va + 2 * PAGE + 64) as u64, 128),
+        Err("import_unsupported")
+    );
 }
 
 #[test]

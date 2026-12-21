@@ -102,20 +102,72 @@ pub(crate) const MAX_UMA_AUTO_IMPORT_WINDOW: u64 = 4 * 1024 * 1024 * 1024;
 const UMA_AUTO_IMPORT_GRANULARITY: u64 = 64 * 1024;
 /// Maximum number of contiguous committed+readable runs coalesced in each direction.
 const MAX_UMA_COALESCE_RUNS: usize = 4096;
-/// Maximum single buffer size for a UMA `GuestVaSync` fallback buffer (64 MiB).
-const MAX_UMA_OVERLAP_FALLBACK_SINGLE_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum total bytes across all UMA `GuestVaSync` fallback buffers per device (256 MiB).
+/// Maximum single buffer size for an `import_overlap` UMA `GuestVaSync` fallback buffer (64 MiB).
+pub(super) const MAX_UMA_OVERLAP_FALLBACK_SINGLE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum total bytes across all `import_overlap` UMA `GuestVaSync` fallback buffers per device
+/// (256 MiB).
 pub(super) const MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum count of `import_overlap` `GuestVaSync` fallback buffers per device.
 pub(super) const MAX_UMA_OVERLAP_FALLBACK_COUNT: usize = 64;
+/// Upper bound of `usize` as `u64` for clamping fallback byte caps on 32-bit targets.
+const MAX_USIZE_AS_U64: u64 = usize::MAX as u64;
+/// Maximum single buffer size for a `GuestVaSync` fallback buffer when host memory import is
+/// unavailable (`no_import_align` / `import_unsupported`) (256 MiB, clamped on 32-bit targets and
+/// by `host.features().max_buffer_bytes`).
+pub(super) const MAX_UMA_NO_IMPORT_FALLBACK_SINGLE_BYTES: u64 = {
+    let cap = 256u64 * 1024 * 1024;
+    if cap < MAX_USIZE_AS_U64 {
+        cap
+    } else {
+        MAX_USIZE_AS_U64
+    }
+};
+/// Maximum total bytes across all `GuestVaSync` fallback buffers per device when host memory
+/// import is unavailable (`no_import_align` / `import_unsupported`) (2 GiB, clamped on 32-bit
+/// targets).
+pub(super) const MAX_UMA_NO_IMPORT_FALLBACK_TOTAL_BYTES: u64 = {
+    let cap = 2u64 * 1024 * 1024 * 1024;
+    if cap < MAX_USIZE_AS_U64 {
+        cap
+    } else {
+        MAX_USIZE_AS_U64
+    }
+};
 /// Maximum count of `GuestVaSync` fallback buffers per device when host memory import is
 /// unavailable (`no_import_align` / `import_unsupported`).
 ///
-/// Still bounded by [`MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES`] and well below Vulkan's minimum
+/// Still bounded by [`MAX_UMA_NO_IMPORT_FALLBACK_TOTAL_BYTES`] and well below Vulkan's minimum
 /// `maxMemoryAllocationCount` (4096).
-pub(super) const MAX_UMA_NO_IMPORT_FALLBACK_COUNT: usize = 256;
+pub(super) const MAX_UMA_NO_IMPORT_FALLBACK_COUNT: usize = 1024;
 /// Page alignment attempted for UMA `GuestVaSync` fallback buffers (4 KiB).
 const UMA_OVERLAP_FALLBACK_PAGE_ALIGN: u64 = 4096;
+
+/// Return `(single_cap, total_cap, max_count)` for a UMA `GuestVaSync` fallback pool.
+///
+/// `is_overlap` selects the tight `import_overlap` bounds; otherwise the higher no-import
+/// (`no_import_align` / `import_unsupported`) bounds apply. Both single-buffer caps are clamped
+/// by `host_max_buffer_bytes` when non-zero.
+pub(super) fn uma_fallback_caps(is_overlap: bool, host_max_buffer_bytes: u64) -> (u64, u64, usize) {
+    let (default_single, total_cap, max_count) = if is_overlap {
+        (
+            MAX_UMA_OVERLAP_FALLBACK_SINGLE_BYTES,
+            MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES,
+            MAX_UMA_OVERLAP_FALLBACK_COUNT,
+        )
+    } else {
+        (
+            MAX_UMA_NO_IMPORT_FALLBACK_SINGLE_BYTES,
+            MAX_UMA_NO_IMPORT_FALLBACK_TOTAL_BYTES,
+            MAX_UMA_NO_IMPORT_FALLBACK_COUNT,
+        )
+    };
+    let single_cap = if host_max_buffer_bytes != 0 {
+        default_single.min(host_max_buffer_bytes)
+    } else {
+        default_single
+    };
+    (single_cap, total_cap, max_count)
+}
 
 #[inline]
 fn align_down_u64(val: u64, align: u64) -> u64 {
@@ -362,7 +414,10 @@ pub(super) struct OverlapFallbackBuffer {
 pub(super) struct UmaImporterState {
     pub(super) slabs: Vec<ImportedUmaSlab>,
     pub(super) fallback_buffers: Vec<OverlapFallbackBuffer>,
-    pub(super) fallback_total_bytes: u64,
+    pub(super) overlap_fallback_bytes: u64,
+    pub(super) overlap_fallback_count: usize,
+    pub(super) no_import_fallback_bytes: u64,
+    pub(super) no_import_fallback_count: usize,
 }
 
 /// Shared Xbox UMA guest-VA auto-importer owning the lifetime pins of imported host buffers.
@@ -617,20 +672,12 @@ impl UmaAutoImporter {
         if !is_committed_readable_guest_range(query, guest_va, min_span) {
             return Err("unreadable");
         }
-        let host_max = self.host.features().max_buffer_bytes;
-        let single_cap = if host_max != 0 {
-            MAX_UMA_OVERLAP_FALLBACK_SINGLE_BYTES.min(host_max)
-        } else {
-            MAX_UMA_OVERLAP_FALLBACK_SINGLE_BYTES
-        };
+        let is_overlap = reason == "import_overlap";
+        let (single_cap, total_cap, max_count) =
+            uma_fallback_caps(is_overlap, self.host.features().max_buffer_bytes);
         if min_span == 0 || min_span > single_cap {
             return Err(reason);
         }
-        let max_count = if reason == "import_overlap" {
-            MAX_UMA_OVERLAP_FALLBACK_COUNT
-        } else {
-            MAX_UMA_NO_IMPORT_FALLBACK_COUNT
-        };
         let aligned_start = align_down_u64(guest_va, UMA_OVERLAP_FALLBACK_PAGE_ALIGN);
         let aligned_range = guest_va
             .checked_add(min_span)
@@ -662,13 +709,21 @@ impl UmaAutoImporter {
         if usize::try_from(fb_end).is_err() {
             return Err("unaligned");
         }
-        if state.fallback_buffers.len() >= max_count {
+        let (cur_count, cur_bytes) = if is_overlap {
+            (state.overlap_fallback_count, state.overlap_fallback_bytes)
+        } else {
+            (
+                state.no_import_fallback_count,
+                state.no_import_fallback_bytes,
+            )
+        };
+        if cur_count >= max_count {
             return Err(reason);
         }
-        let Some(new_total) = state.fallback_total_bytes.checked_add(fb_size) else {
+        let Some(new_total) = cur_bytes.checked_add(fb_size) else {
             return Err(reason);
         };
-        if new_total > MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES {
+        if new_total > total_cap {
             return Err(reason);
         }
         // Pin readable BEFORE reading guest RAM or constructing `GuestVaSync`.
@@ -732,7 +787,13 @@ impl UmaAutoImporter {
             buf_id,
             resource_inner,
         });
-        state.fallback_total_bytes = new_total;
+        if is_overlap {
+            state.overlap_fallback_bytes = new_total;
+            state.overlap_fallback_count = cur_count.saturating_add(1);
+        } else {
+            state.no_import_fallback_bytes = new_total;
+            state.no_import_fallback_count = cur_count.saturating_add(1);
+        }
         self.buffer_addrs.insert(fb_start, fb_size, buf_id);
         crate::trace::trace_uma_overlap_fallback(fb_size);
         Ok((fb_start, fb_size, buf_id))
