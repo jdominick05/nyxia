@@ -14039,3 +14039,194 @@ fn owned_committed_allocation_query_enforces_exact_bounds() {
     let overflow = owned_committed_allocation_query(usize::MAX - 16, 64);
     assert!(overflow(usize::MAX - 16).is_none());
 }
+
+#[test]
+fn small_resource_4k_windows_ignores_larger_host_alignment_and_checks_12bpp_fallback() {
+    use gantry_host_api::resource::MemoryRequirements;
+
+    struct LargeTexAlignHost {
+        inner: MockHost,
+    }
+    impl HostGpu for LargeTexAlignHost {
+        forward_hostgpu_rest!();
+
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_memory_requirements(
+            &self,
+            _desc: &TextureDesc,
+        ) -> GpuResult<MemoryRequirements> {
+            Ok(MemoryRequirements {
+                size: 0x10000,
+                alignment: 0x10000,
+            })
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissor: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissor)
+        }
+        fn set_root_constants(
+            &self,
+            list: CommandListId,
+            constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_root_constants(list, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            list: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+    }
+
+    let host = LargeTexAlignHost {
+        inner: MockHost::new(),
+    };
+    let mut small_128x4 = D3D12_RESOURCE_DESC::texture_2d(
+        crate::types::DXGI_FORMAT_R16G16B16A16_UNORM,
+        128,
+        4,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    small_128x4.alignment = 0x1000;
+
+    // Xbox origin skips host alignment inflation and returns architectural (0x4000, 0x1000).
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &small_128x4),
+        Some((0x4000, 0x1000))
+    );
+    // Windows origin honors host alignment/size requirements when the host requires > 4 KiB
+    // (matching `alloc_info_xbox_uses_architectural_placement_while_standard_honors_inflated_host`),
+    // and still returns micro-tile-padded (0x4000, 0x1000) when the host reports <= 4 KiB alignment.
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Windows, &small_128x4),
+        Some((0x10000, 0x10000))
+    );
+    assert_eq!(
+        resource_alloc_info_for_desc(&MockHost::new(), DeviceOrigin::Windows, &small_128x4),
+        Some((0x4000, 0x1000))
+    );
+
+    // 12 B/px R32G32B32_UINT (7) and R32G32B32_SINT (8) report exact 12 B/px block info and
+    // reject 4 KiB small-resource alignment on both origins.
+    for fmt in [5u32, 6, 7, 8] {
+        assert_eq!(xbox_fallback_format_block_info(fmt), Some((1, 12)));
+        let mut rd = D3D12_RESOURCE_DESC::texture_2d(fmt, 16, 16, D3D12_RESOURCE_FLAG_NONE);
+        rd.alignment = 0x1000;
+        assert_eq!(estimate_texture_size(&rd), Some(16 * 16 * 12));
+        assert_eq!(
+            resource_alloc_info_for_desc(&MockHost::new(), DeviceOrigin::Windows, &rd),
+            Some((0x10000, 0x10000))
+        );
+        assert_eq!(
+            resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &rd),
+            Some((0x10000, 0x10000))
+        );
+    }
+
+    // Ineligible RT flag falls back to 64 KiB on both origins.
+    let mut rt = small_128x4;
+    rt.flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    assert_eq!(
+        resource_alloc_info_for_desc(&MockHost::new(), DeviceOrigin::Windows, &rt),
+        Some((0x10000, 0x10000))
+    );
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &rt),
+        Some((0x10000, 0x10000))
+    );
+}
