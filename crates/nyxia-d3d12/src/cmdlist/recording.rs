@@ -1,0 +1,1473 @@
+//! Command-list recording state, segments, replay log, and lazy root flushing.
+
+use crate::heap::{CpuDescriptorSlot, HeapEntry};
+use crate::pipeline::GraphicsPipelineTemplate;
+use crate::resource::{ResourceInner, XboxTextureGuestBacking, is_committed_readable_guest_range};
+use crate::root_sig::RootParamMeta;
+use crate::trace::{d3d12_trace_enabled, opaque_texture_id};
+use crate::types::{
+    D3D_PRIMITIVE_TOPOLOGY, D3D12_COMMAND_LIST_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW,
+    dxgi_to_index_format,
+};
+use gantry_host_api::command::{
+    Barrier, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, ColorAttachment,
+    CommandListKind, DepthAttachment, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs,
+    IndexBufferView, IndexFormat, LoadOp, Rect, RenderPassDesc, RootConstants, RootDescriptor,
+    ScissorRect, StoreOp, TextureCopy, TextureResolve, VertexBufferView, Viewport,
+};
+use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorRange, SamplerDesc};
+use gantry_host_api::pipeline::{PrimitiveTopology, VertexElement};
+use gantry_host_api::resource::{BufferUsage, ResourceState, SubresourceRange};
+use gantry_host_api::{
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, GpuError, GpuResult,
+    GraphicsPipelineId, HostGpu, TextureId, TextureViewId,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+
+use super::draws::{
+    TopoLowerOutcome, build_quadlist_u32_indices, expand_quadlist_indices,
+    expand_rectlist_vertex_data, upload_temp_buffer,
+};
+use super::readback::PendingB4g4r4a4Readback;
+
+/// Owned replay record for one `HostGpu` command-list recording call.
+///
+/// Replayed onto a fresh one-shot [`CommandListId`] only when a closed D3D12 command list is
+/// resubmitted (or appears more than once in the same `ExecuteCommandLists` batch), keeping the
+/// first submit zero-overhead.
+#[derive(Clone, Debug)]
+pub(super) enum ReplayOp {
+    Barriers(Vec<Barrier>),
+    CopyBuffer(BufferCopy),
+    CopyTexture(TextureCopy),
+    CopyBufferToTexture(BufferTextureCopy),
+    CopyTextureToBuffer(BufferTextureCopy),
+    FillBuffer(BufferFill),
+    ClearColorTexture {
+        texture: TextureId,
+        subresource: SubresourceRange,
+        color: ClearColor,
+    },
+    ClearRenderTarget {
+        view: TextureViewId,
+        color: [f32; 4],
+    },
+    ClearDepthStencil {
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    },
+    ClearDepthStencilPlanes {
+        view: TextureViewId,
+        depth: Option<f32>,
+        stencil: Option<u8>,
+    },
+    ResolveTexture(TextureResolve),
+    BeginRenderPass {
+        colors: Vec<ColorAttachment>,
+        depth: Option<DepthAttachment>,
+        area: Option<Rect>,
+    },
+    EndRenderPass,
+    SetDescriptorHeaps(Vec<DescriptorHeapId>),
+    BindGraphicsPipeline(GraphicsPipelineId),
+    BindComputePipeline(ComputePipelineId),
+    SetRootConstants {
+        parameter: u32,
+        data: Vec<u32>,
+    },
+    SetRootDescriptor(RootDescriptor),
+    SetDescriptorTable {
+        parameter: u32,
+        ranges: Vec<DescriptorRange>,
+    },
+    SetViewports(Vec<Viewport>),
+    SetScissors(Vec<ScissorRect>),
+    SetBlendFactor([f32; 4]),
+    SetStencilReference(u32),
+    SetVertexBuffers {
+        first_slot: u32,
+        views: Vec<VertexBufferView>,
+    },
+    SetIndexBuffer(IndexBufferView),
+    Draw(DrawArgs),
+    DrawIndexed(DrawIndexedArgs),
+    Dispatch(DispatchArgs),
+}
+
+impl ReplayOp {
+    pub(super) fn replay(&self, host: &dyn HostGpu, cmd: CommandListId) -> GpuResult<()> {
+        match self {
+            ReplayOp::Barriers(barriers) => host.barriers(cmd, barriers),
+            ReplayOp::CopyBuffer(copy) => host.copy_buffer(cmd, copy),
+            ReplayOp::CopyTexture(copy) => host.copy_texture(cmd, copy),
+            ReplayOp::CopyBufferToTexture(copy) => host.copy_buffer_to_texture(cmd, copy),
+            ReplayOp::CopyTextureToBuffer(copy) => host.copy_texture_to_buffer(cmd, copy),
+            ReplayOp::FillBuffer(fill) => host.fill_buffer(cmd, fill),
+            ReplayOp::ClearColorTexture {
+                texture,
+                subresource,
+                color,
+            } => host.clear_color_texture(cmd, *texture, *subresource, *color),
+            ReplayOp::ClearRenderTarget { view, color } => {
+                host.clear_render_target(cmd, *view, *color)
+            }
+            ReplayOp::ClearDepthStencil {
+                view,
+                depth,
+                stencil,
+            } => host.clear_depth_stencil(cmd, *view, *depth, *stencil),
+            ReplayOp::ClearDepthStencilPlanes {
+                view,
+                depth,
+                stencil,
+            } => host.clear_depth_stencil_planes(cmd, *view, *depth, *stencil),
+            ReplayOp::ResolveTexture(resolve) => host.resolve_texture(cmd, resolve),
+            ReplayOp::BeginRenderPass {
+                colors,
+                depth,
+                area,
+            } => {
+                let mut desc = RenderPassDesc::color(colors);
+                if let Some(d) = *depth {
+                    desc = desc.with_depth(d);
+                }
+                if let Some(r) = *area {
+                    desc = desc.in_area(r);
+                }
+                host.begin_render_pass(cmd, &desc)
+            }
+            ReplayOp::EndRenderPass => host.end_render_pass(cmd),
+            ReplayOp::SetDescriptorHeaps(heaps) => host.set_descriptor_heaps(cmd, heaps),
+            ReplayOp::BindGraphicsPipeline(pipe) => host.bind_graphics_pipeline(cmd, *pipe),
+            ReplayOp::BindComputePipeline(pipe) => host.bind_compute_pipeline(cmd, *pipe),
+            ReplayOp::SetRootConstants { parameter, data } => {
+                host.set_root_constants(cmd, RootConstants::new(*parameter, data))
+            }
+            ReplayOp::SetRootDescriptor(desc) => host.set_root_descriptor(cmd, *desc),
+            ReplayOp::SetDescriptorTable { parameter, ranges } => {
+                host.set_descriptor_table(cmd, DescriptorTable::new(*parameter, ranges))
+            }
+            ReplayOp::SetViewports(viewports) => host.set_viewports(cmd, viewports),
+            ReplayOp::SetScissors(scissors) => host.set_scissors(cmd, scissors),
+            ReplayOp::SetBlendFactor(factor) => host.set_blend_factor(cmd, *factor),
+            ReplayOp::SetStencilReference(reference) => host.set_stencil_reference(cmd, *reference),
+            ReplayOp::SetVertexBuffers { first_slot, views } => {
+                host.set_vertex_buffers(cmd, *first_slot, views)
+            }
+            ReplayOp::SetIndexBuffer(view) => host.set_index_buffer(cmd, *view),
+            ReplayOp::Draw(args) => host.draw(cmd, *args),
+            ReplayOp::DrawIndexed(args) => host.draw_indexed(cmd, *args),
+            ReplayOp::Dispatch(args) => host.dispatch(cmd, *args),
+        }
+    }
+}
+
+/// Process-wide cap on `NYXIA_TRACE_D3D12`-gated `cmdlist_resubmit` trace lines.
+const CMDLIST_RESUBMIT_TRACE_CAP: usize = 64;
+
+/// Process-wide counter for `cmdlist_resubmit` trace lines; touched only when trace is enabled.
+static CMDLIST_RESUBMIT_TRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn trace_cmdlist_resubmit(ops: usize, empty: bool, status: &str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if CMDLIST_RESUBMIT_TRACE_COUNT.load(Ordering::Relaxed) >= CMDLIST_RESUBMIT_TRACE_CAP {
+        return;
+    }
+    if CMDLIST_RESUBMIT_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= CMDLIST_RESUBMIT_TRACE_CAP {
+        return;
+    }
+    eprintln!("[nyxia-d3d12] cmdlist_resubmit ops={ops} empty={empty} status={status}");
+}
+
+pub(super) struct Segment {
+    pub(super) id: CommandListId,
+    pub(super) kind: CommandListKind,
+    pub(super) ended: bool,
+    pub(super) replay_ops: Vec<ReplayOp>,
+}
+
+const SPARSE_NULL_WRITE_CHUNK: usize = 4096;
+
+pub(super) struct BoundTable {
+    pub(super) heap: Arc<HeapEntry>,
+    pub(super) ranges: Vec<DescriptorRange>,
+}
+
+/// Lazily populate any still-`Empty` slots in `ranges` with a heap-type-appropriate null
+/// descriptor before passing the ranges to `host.set_descriptor_table`.
+///
+/// The read-locked fast path allocates nothing and issues no host calls when every slot in
+/// `ranges` is already populated. On the slow path the write lock is acquired and each slot is
+/// re-checked so concurrently populated descriptors are never overwritten.
+pub(super) fn ensure_table_ranges_written(
+    host: &dyn HostGpu,
+    heap: &HeapEntry,
+    ranges: &[DescriptorRange],
+) -> GpuResult<()> {
+    let Some(host_heap) = heap.host_heap else {
+        return Ok(());
+    };
+    let null_desc = match heap.desc.ty {
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => Descriptor::Buffer(BufferView::raw(0, 0)),
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => Descriptor::Sampler(SamplerDesc::default()),
+        _ => return Ok(()),
+    };
+    let has_empty = {
+        let slots = heap.slots.read().unwrap_or_else(|p| p.into_inner());
+        let cap = (heap.desc.num_descriptors as usize).min(slots.len());
+        let mut found = false;
+        'scan: for range in ranges {
+            let start = range.first as usize;
+            let Some(end) = start.checked_add(range.count as usize) else {
+                continue;
+            };
+            if end > cap {
+                continue;
+            }
+            if slots[start..end]
+                .iter()
+                .any(|slot| matches!(slot, CpuDescriptorSlot::Empty))
+            {
+                found = true;
+                break 'scan;
+            }
+        }
+        found
+    };
+    if !has_empty {
+        return Ok(());
+    }
+
+    let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
+    let cap = (heap.desc.num_descriptors as usize).min(slots.len());
+    let mut nulls: Vec<Descriptor> = Vec::new();
+    for range in ranges {
+        let start = range.first as usize;
+        let Some(end) = start.checked_add(range.count as usize) else {
+            continue;
+        };
+        if end > cap {
+            continue;
+        }
+        let mut idx = start;
+        while idx < end {
+            if !matches!(slots[idx], CpuDescriptorSlot::Empty) {
+                idx += 1;
+                continue;
+            }
+            let run_start = idx;
+            while idx < end && matches!(slots[idx], CpuDescriptorSlot::Empty) {
+                idx += 1;
+            }
+            let mut cursor = run_start;
+            while cursor < idx {
+                let chunk_len = (idx - cursor).min(SPARSE_NULL_WRITE_CHUNK);
+                if nulls.len() < chunk_len {
+                    nulls.resize(chunk_len, null_desc);
+                }
+                let chunk_start_u32 = cursor as u32;
+                let chunk_len_u32 = chunk_len as u32;
+                host.write_descriptors(host_heap, chunk_start_u32, &nulls[..chunk_len])?;
+                host.descriptors_written(DescriptorRange::new(
+                    host_heap,
+                    chunk_start_u32,
+                    chunk_len_u32,
+                ));
+                for slot in &mut slots[cursor..cursor + chunk_len] {
+                    *slot = CpuDescriptorSlot::Shader(null_desc);
+                }
+                cursor += chunk_len;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct PhaseRootState {
+    pub(super) bound: bool,
+    pub(super) params: Vec<RootParamMeta>,
+    pub(super) constants: HashMap<u32, Vec<u32>>,
+    pub(super) descriptors: HashMap<u32, (u64, u64)>,
+    pub(super) tables: HashMap<u32, BoundTable>,
+    pub(super) dirty: bool,
+}
+
+impl PhaseRootState {
+    pub(super) fn clear(&mut self) {
+        self.bound = false;
+        self.params.clear();
+        self.constants.clear();
+        self.descriptors.clear();
+        self.tables.clear();
+        self.dirty = false;
+    }
+
+    pub(super) fn replay(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        phase_name: &'static str,
+        replay_ops: &mut Vec<ReplayOp>,
+    ) -> GpuResult<()> {
+        let mut first_err: Option<gantry_host_api::GpuError> = None;
+        for (&param, words) in &self.constants {
+            match host.set_root_constants(cmd, RootConstants::new(param, words)) {
+                Ok(()) => replay_ops.push(ReplayOp::SetRootConstants {
+                    parameter: param,
+                    data: words.clone(),
+                }),
+                Err(e) => {
+                    crate::trace::trace_cmdlist_root_flush_err(
+                        phase_name,
+                        "constants",
+                        param,
+                        crate::trace::classify_host_pipeline_error(&e),
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        for (&param, &(address, size)) in &self.descriptors {
+            let desc = RootDescriptor {
+                parameter: param,
+                address,
+                size,
+            };
+            match host.set_root_descriptor(cmd, desc) {
+                Ok(()) => replay_ops.push(ReplayOp::SetRootDescriptor(desc)),
+                Err(e) => {
+                    crate::trace::trace_cmdlist_root_flush_err(
+                        phase_name,
+                        "descriptor",
+                        param,
+                        crate::trace::classify_host_pipeline_error(&e),
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        for (&param, bound) in &self.tables {
+            if let Err(e) = ensure_table_ranges_written(host, &bound.heap, &bound.ranges) {
+                crate::trace::trace_cmdlist_root_flush_err(
+                    phase_name,
+                    "table",
+                    param,
+                    crate::trace::classify_host_pipeline_error(&e),
+                );
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                continue;
+            }
+            match host.set_descriptor_table(cmd, DescriptorTable::new(param, &bound.ranges)) {
+                Ok(()) => replay_ops.push(ReplayOp::SetDescriptorTable {
+                    parameter: param,
+                    ranges: bound.ranges.clone(),
+                }),
+                Err(e) => {
+                    crate::trace::trace_cmdlist_root_flush_err(
+                        phase_name,
+                        "table",
+                        param,
+                        crate::trace::classify_host_pipeline_error(&e),
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => {
+                self.dirty = false;
+                Ok(())
+            }
+        }
+    }
+}
+/// Deferred bottom-of-pipe guest-memory store recorded on Xbox command-list slots 71 and 72.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingBottomOfPipeWrite {
+    /// Atomic 32-bit `Release` store (`Write32BitValueBottomOfPipeX`, slot 71).
+    U32 { address: u64, value: u32 },
+    /// Atomic 64-bit `Release` store (`Write64BitValueBottomOfPipeX`, slot 72).
+    U64 { address: u64, value: u64 },
+}
+pub(super) struct Recording {
+    pub(super) list_type: D3D12_COMMAND_LIST_TYPE,
+    pub(super) segments: Vec<Segment>,
+    /// Temporary upload staging buffers referenced by recorded commands (e.g. `ClearUAV`,
+    /// `RECTLIST`/`QUADLIST` draw lowering, and `CopyTextureRegion`).
+    ///
+    /// Kept alive until `Reset` or `Drop`, then retired non-blockingly on the submitting queue's
+    /// monotonic timeline fence (or destroyed immediately if never submitted).
+    pub(super) scratch_buffers: Vec<BufferId>,
+    /// Per-queue `(reaper, latest_ticket)` pairs for submissions that executed this recording
+    /// while `scratch_buffers` was non-empty.
+    pub(super) scratch_retire_tickets: Vec<(Arc<crate::queue::ScratchBufferReaper>, u64)>,
+    /// Deferred `B8G8R8A8_UNORM` -> `DXGI_FORMAT_B4G4R4A4_UNORM` texture-to-buffer repacks.
+    ///
+    /// Retained until `Reset` or `Drop` (matching `scratch_buffers`) so closed command-list
+    /// resubmission repacks consistently after each execution.
+    pub(super) pending_b4g4r4a4_readbacks: Vec<PendingB4g4r4a4Readback>,
+    /// Xbox placed texture state transitions recorded on this command list, applied only after
+    /// `HostGpu::submit` succeeds so unsubmitted or reset barriers never corrupt tracked state.
+    pub(super) pending_xbox_texture_transitions:
+        Vec<(Arc<XboxTextureGuestBacking>, Option<u32>, ResourceState)>,
+    /// Per-resource subresource-0 texture layout/state transitions recorded on this command list,
+    /// committed only after `HostGpu::submit` succeeds so unsubmitted or reset lists never
+    /// mutate live `ResourceInner` state. Stored as `Weak` so unsubmitted or un-reset command
+    /// lists never keep destroyed resources alive.
+    pub(super) pending_texture_state_transitions: Vec<(Weak<ResourceInner>, ResourceState)>,
+    /// Bottom-of-pipe guest-memory writes recorded via Xbox slots 71 and 72.
+    ///
+    /// Snapshotted on submit (so resubmission re-triggers them) and cleared on `Reset`,
+    /// `ClearState`, and `Drop`.
+    pub(super) pending_bop_writes: Vec<PendingBottomOfPipeWrite>,
+    /// Shader-visible descriptor table ranges bound on Xbox-origin command lists.
+    ///
+    /// Cleared on `Reset` and `ClearState`; mirrored immediately in `record_root_table` and
+    /// again (alongside full shader-visible heap scans) before `HostGpu::submit`.
+    pub(super) bound_table_ranges: Vec<(Arc<HeapEntry>, u32, u32)>,
+    pub(super) closed: bool,
+    pub(super) submitted_since_reset: bool,
+    pub(super) in_pass: bool,
+    pub(super) bound_rtvs: Vec<TextureViewId>,
+    pub(super) bound_rtv0_dims: Option<(u32, u32)>,
+    pub(super) bound_rtv0_tex_id: Option<TextureId>,
+    pub(super) last_drawn_rtv0: Option<Weak<ResourceInner>>,
+    pub(super) bound_dsv: Option<TextureViewId>,
+    pub(super) compute_root: PhaseRootState,
+    pub(super) graphics_root: PhaseRootState,
+    pub(super) compute_pso: Option<ComputePipelineId>,
+    pub(super) graphics_pso: Option<Arc<GraphicsPipelineTemplate>>,
+    pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,
+    pub(super) topology: Option<PrimitiveTopology>,
+    pub(super) raw_topology: D3D_PRIMITIVE_TOPOLOGY,
+    pub(super) descriptor_heaps: Vec<DescriptorHeapId>,
+    pub(super) viewports: Vec<Viewport>,
+    pub(super) scissors: Vec<ScissorRect>,
+    pub(super) stencil_ref: Option<u32>,
+    pub(super) blend_factor: Option<[f32; 4]>,
+    pub(super) vertex_buffers: Vec<(u32, Vec<VertexBufferView>)>,
+    pub(super) guest_vertex_buffers: BTreeMap<u32, (VertexBufferView, D3D12_VERTEX_BUFFER_VIEW)>,
+    pub(super) index_buffer: Option<IndexBufferView>,
+    pub(super) guest_index_buffer: Option<(IndexBufferView, D3D12_INDEX_BUFFER_VIEW)>,
+    pub(super) last_error: Option<gantry_host_api::GpuError>,
+    /// Last validated slot-131 scalar flag pair, or `None` after creation/reset/clear.
+    pub(super) ext_slot_131: Option<(u32, u32)>,
+    /// Last validated slot-132 scalar flag word, or `None` after creation/reset/clear.
+    pub(super) ext_slot_132: Option<u32>,
+    /// Accepted slot-131 call count since creation/reset/clear.
+    pub(super) ext_slot_131_accepted: u64,
+    /// Accepted slot-132 call count since creation/reset/clear.
+    pub(super) ext_slot_132_accepted: u64,
+}
+
+impl Recording {
+    pub(super) fn active_segment(&self) -> Option<&Segment> {
+        self.segments.last()
+    }
+
+    pub(super) fn record_err(&mut self, res: GpuResult<()>) {
+        if let Err(e) = res {
+            if self.last_error.is_none() {
+                self.last_error = Some(e);
+            }
+        }
+    }
+
+    pub(super) fn push_replay_op(&mut self, op: ReplayOp) {
+        if let Some(seg) = self.segments.last_mut() {
+            seg.replay_ops.push(op);
+        }
+    }
+
+    pub(super) fn record_op(&mut self, res: GpuResult<()>, op: ReplayOp) {
+        if res.is_ok() {
+            self.push_replay_op(op);
+        } else {
+            self.record_err(res);
+        }
+    }
+
+    pub(super) fn flush_graphics_root(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+    ) -> Result<(), &'static str> {
+        if self.graphics_pso.is_none() {
+            return Err("no_graphics_pipeline");
+        }
+        if !self.graphics_root.dirty {
+            return Ok(());
+        }
+        let mut ops = Vec::new();
+        let res = self.graphics_root.replay(host, cmd, "graphics", &mut ops);
+        if let Some(seg) = self.segments.last_mut() {
+            seg.replay_ops.extend(ops);
+        }
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                self.record_err(Err(e));
+                Err(reason)
+            }
+        }
+    }
+
+    pub(super) fn flush_compute_root(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+    ) -> Result<(), &'static str> {
+        if self.compute_pso.is_none() {
+            return Err("no_compute_pipeline");
+        }
+        if !self.compute_root.dirty {
+            return Ok(());
+        }
+        let mut ops = Vec::new();
+        let res = self.compute_root.replay(host, cmd, "compute", &mut ops);
+        if let Some(seg) = self.segments.last_mut() {
+            seg.replay_ops.extend(ops);
+        }
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let reason = crate::trace::classify_host_pipeline_error(&e);
+                self.record_err(Err(e));
+                Err(reason)
+            }
+        }
+    }
+
+    pub(super) fn ensure_graphics_variant(&mut self, host: &dyn HostGpu, cmd: CommandListId) {
+        let Some(tmpl) = &self.graphics_pso else {
+            return;
+        };
+        let wanted_topo = self.topology.unwrap_or(tmpl.base_topology);
+        match tmpl.get_or_create(host, wanted_topo) {
+            Ok(pipe_id) => {
+                if self.bound_graphics_variant != Some(pipe_id) {
+                    let r = host.bind_graphics_pipeline(cmd, pipe_id);
+                    self.record_op(r, ReplayOp::BindGraphicsPipeline(pipe_id));
+                    self.bound_graphics_variant = Some(pipe_id);
+                    self.graphics_root.dirty = true;
+                }
+            }
+            Err(e) => self.record_err(Err(e)),
+        }
+    }
+
+    fn replay_dynamic_om_state(&mut self, host: &dyn HostGpu, cmd: CommandListId) {
+        let features = host.features();
+        if let Some(f) = self.blend_factor
+            && features.blend_factor
+        {
+            let r = host.set_blend_factor(cmd, f);
+            self.record_op(r, ReplayOp::SetBlendFactor(f));
+        }
+        if let Some(s) = self.stencil_ref
+            && features.stencil_reference
+        {
+            let r = host.set_stencil_reference(cmd, s);
+            self.record_op(r, ReplayOp::SetStencilReference(s));
+        }
+    }
+
+    pub(super) fn ensure_segment_kind(
+        &mut self,
+        host: &dyn HostGpu,
+        wanted: CommandListKind,
+    ) -> Option<CommandListId> {
+        if self.closed {
+            return None;
+        }
+        if let Some(seg) = self.segments.last() {
+            if seg.kind == wanted && !seg.ended {
+                return Some(seg.id);
+            }
+        }
+        // End current pass and current segment if switching kind on a DIRECT list.
+        if self.in_pass {
+            if let Some(seg) = self.segments.last() {
+                let r = host.end_render_pass(seg.id);
+                self.record_op(r, ReplayOp::EndRenderPass);
+            }
+            self.in_pass = false;
+        }
+        if let Some(seg) = self.segments.last_mut() {
+            if !seg.ended {
+                let seg_id = seg.id;
+                seg.ended = true;
+                let r = host.end_command_list(seg_id);
+                self.record_err(r);
+            }
+        }
+        match host.create_command_list(wanted) {
+            Ok(id) => {
+                if let Err(e) = host.begin_command_list(id) {
+                    self.record_err(Err(e));
+                    host.destroy_command_list(id);
+                    return None;
+                }
+                self.segments.push(Segment {
+                    id,
+                    kind: wanted,
+                    ended: false,
+                    replay_ops: Vec::new(),
+                });
+                // Replay retained state onto the newly created segment.
+                if !self.descriptor_heaps.is_empty() && host.features().descriptor_heap_roots {
+                    let r = host.set_descriptor_heaps(id, &self.descriptor_heaps);
+                    if r.is_ok() {
+                        let heaps = self.descriptor_heaps.clone();
+                        self.push_replay_op(ReplayOp::SetDescriptorHeaps(heaps));
+                    } else {
+                        self.record_err(r);
+                    }
+                }
+                match wanted {
+                    CommandListKind::Compute => {
+                        if let Some(pso) = self.compute_pso {
+                            let r = host.bind_compute_pipeline(id, pso);
+                            self.record_op(r, ReplayOp::BindComputePipeline(pso));
+                        }
+                        self.compute_root.dirty = true;
+                    }
+                    CommandListKind::Graphics => {
+                        self.bound_graphics_variant = None;
+                        self.ensure_graphics_variant(host, id);
+                        self.graphics_root.dirty = true;
+                        if !self.viewports.is_empty() {
+                            let r = host.set_viewports(id, &self.viewports);
+                            if r.is_ok() {
+                                let vps = self.viewports.clone();
+                                self.push_replay_op(ReplayOp::SetViewports(vps));
+                            } else {
+                                self.record_err(r);
+                            }
+                        }
+                        if !self.scissors.is_empty() {
+                            let r = host.set_scissors(id, &self.scissors);
+                            if r.is_ok() {
+                                let scs = self.scissors.clone();
+                                self.push_replay_op(ReplayOp::SetScissors(scs));
+                            } else {
+                                self.record_err(r);
+                            }
+                        }
+                        self.replay_dynamic_om_state(host, id);
+                        let mut vb_err = None;
+                        let mut ok_vbs = Vec::new();
+                        for (slot, views) in &self.vertex_buffers {
+                            match host.set_vertex_buffers(id, *slot, views) {
+                                Ok(()) => ok_vbs.push(ReplayOp::SetVertexBuffers {
+                                    first_slot: *slot,
+                                    views: views.clone(),
+                                }),
+                                Err(e) => {
+                                    vb_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(seg) = self.segments.last_mut() {
+                            seg.replay_ops.extend(ok_vbs);
+                        }
+                        if let Some(e) = vb_err {
+                            self.record_err(Err(e));
+                        }
+                        if let Some(ib) = self.index_buffer {
+                            let r = host.set_index_buffer(id, ib);
+                            self.record_op(r, ReplayOp::SetIndexBuffer(ib));
+                        }
+                    }
+                    CommandListKind::Copy => {}
+                }
+                Some(id)
+            }
+            Err(e) => {
+                self.record_err(Err(e));
+                None
+            }
+        }
+    }
+
+    pub(super) fn end_pass_if_active(&mut self, host: &dyn HostGpu) {
+        if self.in_pass {
+            if let Some(seg) = self.active_segment() {
+                let r = host.end_render_pass(seg.id);
+                self.record_op(r, ReplayOp::EndRenderPass);
+            }
+            self.in_pass = false;
+        }
+    }
+
+    pub(super) fn ensure_pass_open(&mut self, host: &dyn HostGpu) -> Option<CommandListId> {
+        let cmd = self.ensure_segment_kind(host, CommandListKind::Graphics)?;
+        self.ensure_graphics_variant(host, cmd);
+        if !self.in_pass {
+            if self.bound_rtvs.is_empty() && self.bound_dsv.is_none() {
+                return Some(cmd);
+            }
+            let colors: Vec<ColorAttachment> = self
+                .bound_rtvs
+                .iter()
+                .map(|&v| ColorAttachment::load(v))
+                .collect();
+            let depth = self.bound_dsv.map(|v| DepthAttachment {
+                view: v,
+                depth_load: LoadOp::Load,
+                depth_store: StoreOp::Store,
+                stencil_load: LoadOp::Load,
+                stencil_store: StoreOp::Store,
+                clear_depth: 0.0,
+                clear_stencil: 0,
+                read_only: false,
+                stencil_read_only: None,
+            });
+            let mut desc = RenderPassDesc::color(&colors);
+            if let Some(d) = depth {
+                desc = desc.with_depth(d);
+            }
+            if let Err(e) = host.begin_render_pass(cmd, &desc) {
+                self.record_err(Err(e));
+                return None;
+            }
+            self.push_replay_op(ReplayOp::BeginRenderPass {
+                colors,
+                depth,
+                area: None,
+            });
+            self.in_pass = true;
+            // Re-apply dynamic viewport/scissor state inside the newly opened render pass.
+            if !self.viewports.is_empty() {
+                let r = host.set_viewports(cmd, &self.viewports);
+                if r.is_ok() {
+                    let vps = self.viewports.clone();
+                    self.push_replay_op(ReplayOp::SetViewports(vps));
+                } else {
+                    self.record_err(r);
+                }
+            }
+            if !self.scissors.is_empty() {
+                let r = host.set_scissors(cmd, &self.scissors);
+                if r.is_ok() {
+                    let scs = self.scissors.clone();
+                    self.push_replay_op(ReplayOp::SetScissors(scs));
+                } else {
+                    self.record_err(r);
+                }
+            }
+            self.replay_dynamic_om_state(host, cmd);
+        }
+        Some(cmd)
+    }
+
+    fn vb_slot_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (start_slot, views) in &self.vertex_buffers {
+            for i in 0..views.len() {
+                if let Some(slot) = start_slot.checked_add(i as u32) {
+                    if slot < 32 {
+                        mask |= 1u32 << slot;
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    pub(super) fn draw_diag_info(
+        &self,
+        kind: &'static str,
+        ordinal: u64,
+        count: u32,
+        instance_count: u32,
+        first: u32,
+        base_vertex: i32,
+    ) -> crate::trace::DrawDiagInfo {
+        let (cull, front_ccw, depth_test, stencil_test, blend0, wmask0, int_vfmt) =
+            if let Some(pso) = self.graphics_pso.as_ref() {
+                let cull = match pso.raster.cull {
+                    gantry_host_api::pipeline::CullMode::None => "none",
+                    gantry_host_api::pipeline::CullMode::Front => "front",
+                    gantry_host_api::pipeline::CullMode::Back => "back",
+                };
+                let front_ccw =
+                    pso.raster.front_face == gantry_host_api::pipeline::FrontFace::CounterClockwise;
+                let (blend0, wmask0) = pso
+                    .render_targets
+                    .first()
+                    .map_or((false, 0), |rt| (rt.blend.enabled, rt.write_mask.bits()));
+                let int_vfmt = pso.vertices.iter().any(|v| {
+                    use gantry_host_api::pipeline::VertexFormat as Vf;
+                    matches!(
+                        v.format,
+                        Vf::Uint8x2
+                            | Vf::Sint8x2
+                            | Vf::Uint8x4
+                            | Vf::Sint8x4
+                            | Vf::Uint16
+                            | Vf::Sint16
+                            | Vf::Uint16x2
+                            | Vf::Sint16x2
+                            | Vf::Uint16x4
+                            | Vf::Sint16x4
+                            | Vf::Uint32
+                            | Vf::Uint32x2
+                            | Vf::Uint32x3
+                            | Vf::Uint32x4
+                            | Vf::Sint32
+                            | Vf::Sint32x2
+                            | Vf::Sint32x3
+                            | Vf::Sint32x4
+                    )
+                });
+                (
+                    cull,
+                    front_ccw,
+                    pso.depth.test,
+                    pso.depth.stencil.is_some(),
+                    blend0,
+                    wmask0,
+                    int_vfmt,
+                )
+            } else {
+                ("none", false, false, false, false, 0, false)
+            };
+        let vp0 = self.viewports.first().map(|vp| {
+            (
+                vp.x as i32,
+                vp.y as i32,
+                vp.width.max(0.0) as u32,
+                vp.height.max(0.0) as u32,
+            )
+        });
+        let sc0 = self
+            .scissors
+            .first()
+            .map(|sc| (sc.x, sc.y, sc.width, sc.height));
+        crate::trace::DrawDiagInfo {
+            kind,
+            ordinal,
+            count,
+            instance_count,
+            first,
+            base_vertex,
+            has_pipeline: self.graphics_pso.is_some(),
+            has_root_sig: self.graphics_root.bound,
+            rtv_count: u8::try_from(self.bound_rtvs.len()).unwrap_or(u8::MAX),
+            has_dsv: self.bound_dsv.is_some(),
+            vb_slot_mask: self.vb_slot_mask(),
+            has_ib: self.index_buffer.is_some(),
+            viewport_count: u8::try_from(self.viewports.len()).unwrap_or(u8::MAX),
+            scissor_count: u8::try_from(self.scissors.len()).unwrap_or(u8::MAX),
+            root_constants_count: u8::try_from(self.graphics_root.constants.len())
+                .unwrap_or(u8::MAX),
+            root_descriptors_count: u8::try_from(self.graphics_root.descriptors.len())
+                .unwrap_or(u8::MAX),
+            root_tables_count: u8::try_from(self.graphics_root.tables.len()).unwrap_or(u8::MAX),
+            first_rtv_dims: self.bound_rtv0_dims,
+            cull,
+            front_ccw,
+            depth_test,
+            stencil_test,
+            stencil_ref: self.stencil_ref.unwrap_or(0),
+            blend0,
+            wmask0,
+            int_vfmt,
+            raw_topo: self.raw_topology,
+            vp0,
+            sc0,
+            rtv0_tex_id: self.bound_rtv0_tex_id.map(opaque_texture_id),
+        }
+    }
+
+    pub(super) fn dispatch_diag_info(
+        &self,
+        ordinal: u64,
+        x: u32,
+        y: u32,
+        z: u32,
+    ) -> crate::trace::DispatchDiagInfo {
+        crate::trace::DispatchDiagInfo {
+            ordinal,
+            x,
+            y,
+            z,
+            has_pipeline: self.compute_pso.is_some(),
+            has_root_sig: self.compute_root.bound,
+            root_constants_count: u8::try_from(self.compute_root.constants.len())
+                .unwrap_or(u8::MAX),
+            root_descriptors_count: u8::try_from(self.compute_root.descriptors.len())
+                .unwrap_or(u8::MAX),
+            root_tables_count: u8::try_from(self.compute_root.tables.len()).unwrap_or(u8::MAX),
+        }
+    }
+
+    fn collect_rectlist_vb_slots(&self) -> (Vec<u32>, Vec<VertexElement>) {
+        let Some(pso) = self.graphics_pso.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut slots = Vec::new();
+        // Always include slot 0 when bound so callers with empty or slot-0 input layouts lower.
+        if self.guest_vertex_buffers.contains_key(&0) && !pso.per_instance_slots.contains(&0) {
+            slots.push(0);
+        }
+        for elem in &pso.vertices {
+            if !pso.per_instance_slots.contains(&elem.buffer_slot)
+                && !slots.contains(&elem.buffer_slot)
+                && self.guest_vertex_buffers.contains_key(&elem.buffer_slot)
+            {
+                slots.push(elem.buffer_slot);
+            }
+        }
+        (slots, pso.vertices.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_and_draw_expanded_rectlist(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        expanded_slots: Vec<(u32, VertexBufferView, Vec<u8>)>,
+        expanded_vertex_count: u32,
+        instance_count: u32,
+        first_instance: u32,
+    ) -> TopoLowerOutcome {
+        let mut staged: Vec<(u32, VertexBufferView, BufferId, u64)> =
+            Vec::with_capacity(expanded_slots.len());
+        for (slot, orig_vb, data) in expanded_slots {
+            let Ok(byte_len) = u64::try_from(data.len()) else {
+                for (_, _, buf_id, _) in staged {
+                    host.destroy_buffer(buf_id);
+                }
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            match upload_temp_buffer(
+                host,
+                BufferUsage {
+                    vertex: true,
+                    ..BufferUsage::NONE
+                },
+                &data,
+            ) {
+                Ok(buf_id) => staged.push((slot, orig_vb, buf_id, byte_len)),
+                Err(_) => {
+                    for (_, _, buf_id, _) in staged {
+                        host.destroy_buffer(buf_id);
+                    }
+                    return TopoLowerOutcome::Fallback("temp_buffer_alloc_failed");
+                }
+            }
+        }
+        // Retain all temporary vertex buffers until `Reset`/`Drop` (guarded by `wait_idle`)
+        // so closed command-list resubmission remains valid and `VkHost` never destroys in-flight
+        // buffers prematurely.
+        for &(_, _, buf_id, _) in &staged {
+            self.scratch_buffers.push(buf_id);
+        }
+
+        let mut bound_for_restore: Vec<(u32, VertexBufferView)> = Vec::with_capacity(staged.len());
+        let mut bind_err: Option<GpuError> = None;
+        for (slot, orig_vb, buf_id, byte_len) in staged {
+            let temp_vb = VertexBufferView {
+                buffer: buf_id,
+                offset: 0,
+                stride: orig_vb.stride,
+                size: byte_len,
+            };
+            let res = host.set_vertex_buffers(cmd, slot, &[temp_vb]);
+            match res {
+                Ok(()) => {
+                    self.push_replay_op(ReplayOp::SetVertexBuffers {
+                        first_slot: slot,
+                        views: vec![temp_vb],
+                    });
+                    bound_for_restore.push((slot, orig_vb));
+                }
+                Err(e) => {
+                    bind_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        let draw_res = if let Some(e) = bind_err {
+            Err(e)
+        } else {
+            let args = DrawArgs {
+                vertex_count: expanded_vertex_count,
+                instance_count,
+                first_vertex: 0,
+                first_instance,
+            };
+            let res = host.draw(cmd, args);
+            if res.is_ok() {
+                self.push_replay_op(ReplayOp::Draw(args));
+            }
+            res
+        };
+
+        // Immediately restore every overwritten VB slot on both live host and replay ops.
+        for (slot, orig_vb) in bound_for_restore {
+            let restore_res = host.set_vertex_buffers(cmd, slot, &[orig_vb]);
+            if restore_res.is_ok() {
+                self.push_replay_op(ReplayOp::SetVertexBuffers {
+                    first_slot: slot,
+                    views: vec![orig_vb],
+                });
+            } else {
+                self.record_err(restore_res);
+            }
+        }
+
+        TopoLowerOutcome::Handled(draw_res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_draw_xbox_rectlist_instanced(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        query: Option<&crate::exports::VirtualAllocationQueryCallback>,
+        vertex_count: u32,
+        instance_count: u32,
+        start_vertex: u32,
+        start_instance: u32,
+    ) -> TopoLowerOutcome {
+        if vertex_count < 3 || !vertex_count.is_multiple_of(3) {
+            return TopoLowerOutcome::Fallback("invalid_vertex_count");
+        }
+        let Some(expanded_vertex_count) = vertex_count.checked_mul(2) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(query) = query else {
+            return TopoLowerOutcome::Fallback("no_virtual_query");
+        };
+        let (slots, elements) = self.collect_rectlist_vb_slots();
+        if !slots.contains(&0) {
+            return TopoLowerOutcome::Fallback("no_readable_vb");
+        }
+        let rect_count = (vertex_count / 3) as usize;
+        let max_buf = host.features().max_buffer_bytes;
+        let mut expanded_slots = Vec::with_capacity(slots.len());
+        for slot in slots {
+            let Some(&(orig_vb, guest_vb)) = self.guest_vertex_buffers.get(&slot) else {
+                return TopoLowerOutcome::Fallback("no_readable_vb");
+            };
+            let stride = guest_vb.stride_in_bytes;
+            if stride == 0 {
+                return TopoLowerOutcome::Fallback("zero_stride");
+            }
+            let Some(start_off) = u64::from(start_vertex).checked_mul(u64::from(stride)) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            let Some(src_len) = u64::from(vertex_count).checked_mul(u64::from(stride)) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            let Some(src_end) = start_off.checked_add(src_len) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            if src_end > u64::from(guest_vb.size_in_bytes) {
+                return TopoLowerOutcome::Fallback("vb_out_of_bounds");
+            }
+            let Some(expanded_len) =
+                u64::from(expanded_vertex_count).checked_mul(u64::from(stride))
+            else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            if expanded_len > max_buf {
+                return TopoLowerOutcome::Fallback("temp_buffer_too_large");
+            }
+            let Some(base_va) = guest_vb.buffer_location.checked_add(start_off) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            if !is_committed_readable_guest_range(query, base_va, src_len) {
+                return TopoLowerOutcome::Fallback("no_readable_vb");
+            }
+            let Ok(base_addr) = usize::try_from(base_va) else {
+                return TopoLowerOutcome::Fallback("no_readable_vb");
+            };
+            let Ok(src_len_usize) = usize::try_from(src_len) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            // SAFETY: `is_committed_readable_guest_range` verified that
+            // `[base_addr .. base_addr + src_len_usize)` is committed, CPU-readable, and bounded
+            // by `isize::MAX`.
+            let src = unsafe { std::slice::from_raw_parts(base_addr as *const u8, src_len_usize) };
+            let slot_elems: Vec<VertexElement> = elements
+                .iter()
+                .copied()
+                .filter(|e| e.buffer_slot == slot)
+                .collect();
+            let Some(expanded) =
+                expand_rectlist_vertex_data(src, stride as usize, rect_count, &slot_elems)
+            else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            expanded_slots.push((slot, orig_vb, expanded));
+        }
+        self.bind_and_draw_expanded_rectlist(
+            host,
+            cmd,
+            expanded_slots,
+            expanded_vertex_count,
+            instance_count,
+            start_instance,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_draw_xbox_rectlist_indexed(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        query: Option<&crate::exports::VirtualAllocationQueryCallback>,
+        index_count: u32,
+        instance_count: u32,
+        start_index: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    ) -> TopoLowerOutcome {
+        if index_count < 3 || !index_count.is_multiple_of(3) {
+            return TopoLowerOutcome::Fallback("invalid_index_count");
+        }
+        let Some(expanded_vertex_count) = index_count.checked_mul(2) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(query) = query else {
+            return TopoLowerOutcome::Fallback("no_virtual_query");
+        };
+        let Some((_, guest_ib)) = self.guest_index_buffer else {
+            return TopoLowerOutcome::Fallback("no_readable_ib");
+        };
+        let Some(idx_fmt) = dxgi_to_index_format(guest_ib.format) else {
+            return TopoLowerOutcome::Fallback("unsupported_index_format");
+        };
+        let idx_size = match idx_fmt {
+            IndexFormat::Uint16 => 2u64,
+            IndexFormat::Uint32 => 4u64,
+        };
+        let Some(ib_start_off) = u64::from(start_index).checked_mul(idx_size) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(ib_len) = u64::from(index_count).checked_mul(idx_size) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(ib_end) = ib_start_off.checked_add(ib_len) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        if ib_end > u64::from(guest_ib.size_in_bytes) {
+            return TopoLowerOutcome::Fallback("ib_out_of_bounds");
+        }
+        let Some(ib_va) = guest_ib.buffer_location.checked_add(ib_start_off) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        if !is_committed_readable_guest_range(query, ib_va, ib_len) {
+            return TopoLowerOutcome::Fallback("no_readable_ib");
+        }
+        let Ok(ib_addr) = usize::try_from(ib_va) else {
+            return TopoLowerOutcome::Fallback("no_readable_ib");
+        };
+        let Ok(ib_len_usize) = usize::try_from(ib_len) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        // SAFETY: `is_committed_readable_guest_range` verified that
+        // `[ib_addr .. ib_addr + ib_len_usize)` is committed, CPU-readable, and bounded by
+        // `isize::MAX`.
+        let ib_bytes = unsafe { std::slice::from_raw_parts(ib_addr as *const u8, ib_len_usize) };
+        let mut indices = Vec::with_capacity(index_count as usize);
+        let mut max_vidx = 0u32;
+        match idx_fmt {
+            IndexFormat::Uint16 => {
+                for chunk in ib_bytes.chunks_exact(2) {
+                    let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    let vidx_i64 = i64::from(raw) + i64::from(base_vertex);
+                    let Ok(vidx) = u32::try_from(vidx_i64) else {
+                        return TopoLowerOutcome::Fallback("index_out_of_bounds");
+                    };
+                    max_vidx = max_vidx.max(vidx);
+                    indices.push(vidx);
+                }
+            }
+            IndexFormat::Uint32 => {
+                for chunk in ib_bytes.chunks_exact(4) {
+                    let raw = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let vidx_i64 = i64::from(raw) + i64::from(base_vertex);
+                    let Ok(vidx) = u32::try_from(vidx_i64) else {
+                        return TopoLowerOutcome::Fallback("index_out_of_bounds");
+                    };
+                    max_vidx = max_vidx.max(vidx);
+                    indices.push(vidx);
+                }
+            }
+        }
+
+        let (slots, elements) = self.collect_rectlist_vb_slots();
+        if !slots.contains(&0) {
+            return TopoLowerOutcome::Fallback("no_readable_vb");
+        }
+        let Some(needed_verts) = u64::from(max_vidx).checked_add(1) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let rect_count = (index_count / 3) as usize;
+        let max_buf = host.features().max_buffer_bytes;
+        let mut expanded_slots = Vec::with_capacity(slots.len());
+        for slot in slots {
+            let Some(&(orig_vb, guest_vb)) = self.guest_vertex_buffers.get(&slot) else {
+                return TopoLowerOutcome::Fallback("no_readable_vb");
+            };
+            let stride = guest_vb.stride_in_bytes;
+            if stride == 0 {
+                return TopoLowerOutcome::Fallback("zero_stride");
+            }
+            let Some(src_len) = needed_verts.checked_mul(u64::from(stride)) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            if src_len > u64::from(guest_vb.size_in_bytes) {
+                return TopoLowerOutcome::Fallback("vb_out_of_bounds");
+            }
+            let Some(expanded_len) =
+                u64::from(expanded_vertex_count).checked_mul(u64::from(stride))
+            else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            if expanded_len > max_buf {
+                return TopoLowerOutcome::Fallback("temp_buffer_too_large");
+            }
+            if !is_committed_readable_guest_range(query, guest_vb.buffer_location, src_len) {
+                return TopoLowerOutcome::Fallback("no_readable_vb");
+            }
+            let Ok(base_addr) = usize::try_from(guest_vb.buffer_location) else {
+                return TopoLowerOutcome::Fallback("no_readable_vb");
+            };
+            let Ok(src_len_usize) = usize::try_from(src_len) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            // SAFETY: `is_committed_readable_guest_range` verified that
+            // `[base_addr .. base_addr + src_len_usize)` is committed, CPU-readable, and bounded
+            // by `isize::MAX`.
+            let src = unsafe { std::slice::from_raw_parts(base_addr as *const u8, src_len_usize) };
+            let stride_usize = stride as usize;
+            let Some(gathered_len) = (index_count as usize).checked_mul(stride_usize) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            let mut gathered = Vec::with_capacity(gathered_len);
+            for &vidx in &indices {
+                let off = (vidx as usize) * stride_usize;
+                gathered.extend_from_slice(&src[off..off + stride_usize]);
+            }
+            let slot_elems: Vec<VertexElement> = elements
+                .iter()
+                .copied()
+                .filter(|e| e.buffer_slot == slot)
+                .collect();
+            let Some(expanded) =
+                expand_rectlist_vertex_data(&gathered, stride_usize, rect_count, &slot_elems)
+            else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            expanded_slots.push((slot, orig_vb, expanded));
+        }
+        self.bind_and_draw_expanded_rectlist(
+            host,
+            cmd,
+            expanded_slots,
+            expanded_vertex_count,
+            instance_count,
+            start_instance,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_and_draw_temp_ib(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        idx_bytes: &[u8],
+        format: IndexFormat,
+        index_count: u32,
+        instance_count: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    ) -> TopoLowerOutcome {
+        let Ok(byte_len) = u64::try_from(idx_bytes.len()) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        if byte_len > host.features().max_buffer_bytes {
+            return TopoLowerOutcome::Fallback("temp_buffer_too_large");
+        }
+        let Ok(ib_buf_id) = upload_temp_buffer(
+            host,
+            BufferUsage {
+                index: true,
+                ..BufferUsage::NONE
+            },
+            idx_bytes,
+        ) else {
+            return TopoLowerOutcome::Fallback("temp_buffer_alloc_failed");
+        };
+        // Retain the temporary index buffer until `Reset`/`Drop` (guarded by `wait_idle`).
+        self.scratch_buffers.push(ib_buf_id);
+        let temp_ib = IndexBufferView {
+            buffer: ib_buf_id,
+            offset: 0,
+            size: byte_len,
+            format,
+        };
+        let bind_res = host.set_index_buffer(cmd, temp_ib);
+        let draw_res = match bind_res {
+            Ok(()) => {
+                self.push_replay_op(ReplayOp::SetIndexBuffer(temp_ib));
+                let args = DrawIndexedArgs {
+                    index_count,
+                    instance_count,
+                    first_index: 0,
+                    base_vertex,
+                    first_instance: start_instance,
+                };
+                let res = host.draw_indexed(cmd, args);
+                if res.is_ok() {
+                    self.push_replay_op(ReplayOp::DrawIndexed(args));
+                }
+                if let Some(orig_ib) = self.index_buffer {
+                    let restore_res = host.set_index_buffer(cmd, orig_ib);
+                    if restore_res.is_ok() {
+                        self.push_replay_op(ReplayOp::SetIndexBuffer(orig_ib));
+                    } else {
+                        self.record_err(restore_res);
+                    }
+                }
+                res
+            }
+            Err(e) => Err(e),
+        };
+        TopoLowerOutcome::Handled(draw_res)
+    }
+
+    pub(super) fn try_draw_xbox_quadlist_instanced(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        vertex_count: u32,
+        instance_count: u32,
+        start_vertex: u32,
+        start_instance: u32,
+    ) -> TopoLowerOutcome {
+        if vertex_count < 4 || !vertex_count.is_multiple_of(4) {
+            return TopoLowerOutcome::Fallback("invalid_vertex_count");
+        }
+        let Ok(base_vertex) = i32::try_from(start_vertex) else {
+            return TopoLowerOutcome::Fallback("start_vertex_overflow");
+        };
+        let quads = vertex_count / 4;
+        let Some(index_count) = quads.checked_mul(6) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(idx_bytes) = build_quadlist_u32_indices(quads) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        self.bind_and_draw_temp_ib(
+            host,
+            cmd,
+            &idx_bytes,
+            IndexFormat::Uint32,
+            index_count,
+            instance_count,
+            base_vertex,
+            start_instance,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_draw_xbox_quadlist_indexed(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        query: Option<&crate::exports::VirtualAllocationQueryCallback>,
+        index_count: u32,
+        instance_count: u32,
+        start_index: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    ) -> TopoLowerOutcome {
+        if index_count < 4 || !index_count.is_multiple_of(4) {
+            return TopoLowerOutcome::Fallback("invalid_index_count");
+        }
+        let quads = index_count / 4;
+        let Some(expanded_index_count) = quads.checked_mul(6) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(query) = query else {
+            return TopoLowerOutcome::Fallback("no_virtual_query");
+        };
+        let Some((_, guest_ib)) = self.guest_index_buffer else {
+            return TopoLowerOutcome::Fallback("no_readable_ib");
+        };
+        let Some(idx_fmt) = dxgi_to_index_format(guest_ib.format) else {
+            return TopoLowerOutcome::Fallback("unsupported_index_format");
+        };
+        let idx_size = match idx_fmt {
+            IndexFormat::Uint16 => 2u64,
+            IndexFormat::Uint32 => 4u64,
+        };
+        let Some(ib_start_off) = u64::from(start_index).checked_mul(idx_size) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(ib_len) = u64::from(index_count).checked_mul(idx_size) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(ib_end) = ib_start_off.checked_add(ib_len) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        if ib_end > u64::from(guest_ib.size_in_bytes) {
+            return TopoLowerOutcome::Fallback("ib_out_of_bounds");
+        }
+        let Some(ib_va) = guest_ib.buffer_location.checked_add(ib_start_off) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        if !is_committed_readable_guest_range(query, ib_va, ib_len) {
+            return TopoLowerOutcome::Fallback("no_readable_ib");
+        }
+        let Ok(ib_addr) = usize::try_from(ib_va) else {
+            return TopoLowerOutcome::Fallback("no_readable_ib");
+        };
+        let Ok(ib_len_usize) = usize::try_from(ib_len) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        // SAFETY: `is_committed_readable_guest_range` verified that
+        // `[ib_addr .. ib_addr + ib_len_usize)` is committed, CPU-readable, and bounded by
+        // `isize::MAX`.
+        let ib_bytes = unsafe { std::slice::from_raw_parts(ib_addr as *const u8, ib_len_usize) };
+        let Some(expanded_bytes) = expand_quadlist_indices(ib_bytes, idx_fmt, quads) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        self.bind_and_draw_temp_ib(
+            host,
+            cmd,
+            &expanded_bytes,
+            idx_fmt,
+            expanded_index_count,
+            instance_count,
+            base_vertex,
+            start_instance,
+        )
+    }
+}

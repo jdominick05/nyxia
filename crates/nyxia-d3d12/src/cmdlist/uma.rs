@@ -1,0 +1,1057 @@
+//! `BufferAddressRegistry`, `UmaAutoImporter`, `GuestVaSync` fallback, and UMA slab aliasing.
+
+use crate::resource::{
+    ResourceInner, is_committed_readable_guest_range, is_readable_page_protection,
+};
+use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
+use gantry_host_api::{BufferId, GpuError, HostGpu};
+use std::sync::{Arc, Mutex, RwLock};
+
+use super::copy::align_up_u64;
+
+/// Registry of live buffer GPU virtual address ranges for `IASetVertexBuffers`,
+/// `IASetIndexBuffer`, and `Set*Root*View` resolution.
+#[derive(Default)]
+pub struct BufferAddressRegistry {
+    entries: RwLock<Vec<(u64, u64, BufferId)>>,
+}
+
+impl BufferAddressRegistry {
+    /// Register a buffer's `(gpu_address, size, id)`.
+    pub fn insert(&self, address: u64, size: u64, id: BufferId) {
+        if address != 0 && size != 0 {
+            self.entries
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((address, size, id));
+        }
+    }
+
+    /// Resolve a GPU virtual address to `(BufferId, offset, remaining_size)`.
+    pub fn resolve(&self, address: u64) -> Option<(BufferId, u64, u64)> {
+        let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        for &(base, size, id) in guard.iter().rev() {
+            if address >= base && address < base.saturating_add(size) {
+                let offset = address - base;
+                return Some((id, offset, size - offset));
+            }
+        }
+        None
+    }
+
+    /// Resolve a GPU virtual address to `(BufferId, offset, remaining_size)`, preferring the
+    /// newest entry whose `remaining_size >= min_span`.
+    pub fn resolve_covering(&self, address: u64, min_span: u64) -> Option<(BufferId, u64, u64)> {
+        let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        for &(base, size, id) in guard.iter().rev() {
+            if address >= base && address < base.saturating_add(size) {
+                let offset = address - base;
+                let rem = size - offset;
+                if rem >= min_span {
+                    return Some((id, offset, rem));
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve a guest GPU virtual address to its live host buffer device address and remaining
+    /// byte count.
+    ///
+    /// Returns `None` if `gpu_va` is unregistered, the host reports an error or zero device
+    /// address for the backing buffer, or `base + offset` overflows.
+    pub fn resolve_host_address(&self, host: &dyn HostGpu, gpu_va: u64) -> Option<(u64, u64)> {
+        let (buf_id, offset, rem) = self.resolve(gpu_va)?;
+        let base = host.buffer_address(buf_id).ok().filter(|&b| b != 0)?;
+        base.checked_add(offset).map(|addr| (addr, rem))
+    }
+
+    /// Resolve a guest GPU virtual address to its live host buffer device address and remaining
+    /// byte count, preferring the newest entry whose `remaining_size >= min_span`.
+    pub fn resolve_host_address_covering(
+        &self,
+        host: &dyn HostGpu,
+        gpu_va: u64,
+        min_span: u64,
+    ) -> Option<(u64, u64)> {
+        let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        for &(base, size, id) in guard.iter().rev() {
+            if gpu_va >= base && gpu_va < base.saturating_add(size) {
+                let offset = gpu_va - base;
+                let rem = size - offset;
+                if rem >= min_span
+                    && let Ok(host_base) = host.buffer_address(id)
+                    && host_base != 0
+                    && let Some(addr) = host_base.checked_add(offset)
+                {
+                    return Some((addr, rem));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Maximum default byte span of an Xbox UMA auto-import slab window (4 GiB).
+///
+/// Clamped at runtime in [`UmaAutoImporter::new`] by `host.features().max_buffer_bytes` (aligned
+/// down to granularity when non-zero) so contiguous committed Xbox UMA arenas import as a single
+/// slab instead of fragmenting.
+pub(crate) const MAX_UMA_AUTO_IMPORT_WINDOW: u64 = 4 * 1024 * 1024 * 1024;
+/// Default alignment granularity for bounded Xbox UMA auto-import subrange windows (64 KiB).
+const UMA_AUTO_IMPORT_GRANULARITY: u64 = 64 * 1024;
+/// Maximum number of contiguous committed+readable runs coalesced in each direction.
+const MAX_UMA_COALESCE_RUNS: usize = 4096;
+/// Maximum single buffer size for a UMA `GuestVaSync` fallback buffer (64 MiB).
+const MAX_UMA_OVERLAP_FALLBACK_SINGLE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum total bytes across all UMA `GuestVaSync` fallback buffers per device (256 MiB).
+pub(super) const MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum count of `import_overlap` `GuestVaSync` fallback buffers per device.
+pub(super) const MAX_UMA_OVERLAP_FALLBACK_COUNT: usize = 64;
+/// Maximum count of `GuestVaSync` fallback buffers per device when host memory import is
+/// unavailable (`no_import_align` / `import_unsupported`).
+///
+/// Still bounded by [`MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES`] and well below Vulkan's minimum
+/// `maxMemoryAllocationCount` (4096).
+pub(super) const MAX_UMA_NO_IMPORT_FALLBACK_COUNT: usize = 256;
+/// Page alignment attempted for UMA `GuestVaSync` fallback buffers (4 KiB).
+const UMA_OVERLAP_FALLBACK_PAGE_ALIGN: u64 = 4096;
+
+#[inline]
+fn align_down_u64(val: u64, align: u64) -> u64 {
+    (val / align) * align
+}
+
+/// Coalesce contiguous committed+readable `VirtualAllocationQueryCallback` runs forward and
+/// backward around `guest_va`.
+///
+/// Walks forward from `query(guest_va)` across contiguous committed+readable `query(cur_end)`
+/// runs (stopping when `cur_end - cur_start` would exceed `max_window.max(min_span)` once
+/// `[guest_va .. guest_va + min_span)` is covered, or after [`MAX_UMA_COALESCE_RUNS`] runs), then
+/// walks backward from `cur_start.saturating_sub(1)` while total span stays
+/// `<= max_window.max(min_span)`.
+pub(crate) fn contiguous_committed_readable_span(
+    query: &crate::exports::VirtualAllocationQueryCallback,
+    guest_va: u64,
+    min_span: u64,
+    max_window: u64,
+) -> Result<(u64, u64), &'static str> {
+    if guest_va == 0 {
+        return Err("zero_va");
+    }
+    let guest_va_usize = usize::try_from(guest_va).map_err(|_| "unmapped_va")?;
+    let info = query(guest_va_usize).ok_or("unmapped_va")?;
+    if !info.committed {
+        return Err("uncommitted");
+    }
+    if !is_readable_page_protection(info.protection) {
+        return Err("unreadable");
+    }
+    if info.region_base == 0 || info.region_size == 0 {
+        return Err("unmapped_va");
+    }
+    let mut span_start = info.region_base as u64;
+    let mut span_end = span_start
+        .checked_add(info.region_size as u64)
+        .ok_or("unmapped_va")?;
+    if guest_va < span_start || guest_va >= span_end {
+        return Err("unmapped_va");
+    }
+
+    let req_span = min_span.max(1);
+    let req_end = guest_va.saturating_add(req_span);
+    let limit = max_window.max(req_span);
+
+    let mut fwd_iters = 0usize;
+    while fwd_iters < MAX_UMA_COALESCE_RUNS
+        && (span_end < req_end || span_end.saturating_sub(span_start) < limit)
+    {
+        let Ok(next_usize) = usize::try_from(span_end) else {
+            break;
+        };
+        let Some(next) = query(next_usize) else {
+            break;
+        };
+        if !next.committed
+            || !is_readable_page_protection(next.protection)
+            || next.region_base == 0
+            || next.region_size == 0
+        {
+            break;
+        }
+        let next_start = next.region_base as u64;
+        let Some(next_end) = next_start.checked_add(next.region_size as u64) else {
+            break;
+        };
+        if next_start != span_end || next_end <= span_end {
+            break;
+        }
+        if span_end >= req_end && next_end.saturating_sub(span_start) > limit {
+            break;
+        }
+        span_end = next_end;
+        fwd_iters += 1;
+    }
+
+    let mut back_iters = 0usize;
+    while back_iters < MAX_UMA_COALESCE_RUNS && span_end.saturating_sub(span_start) < limit {
+        let probe = span_start.saturating_sub(1);
+        if probe == 0 {
+            break;
+        }
+        let Ok(probe_usize) = usize::try_from(probe) else {
+            break;
+        };
+        let Some(prev) = query(probe_usize) else {
+            break;
+        };
+        if !prev.committed
+            || !is_readable_page_protection(prev.protection)
+            || prev.region_base == 0
+            || prev.region_size == 0
+        {
+            break;
+        }
+        let prev_start = prev.region_base as u64;
+        let Some(prev_end) = prev_start.checked_add(prev.region_size as u64) else {
+            break;
+        };
+        if prev_end != span_start || prev_start >= span_start {
+            break;
+        }
+        if span_end.saturating_sub(prev_start) > limit {
+            break;
+        }
+        span_start = prev_start;
+        back_iters += 1;
+    }
+
+    Ok((span_start, span_end - span_start))
+}
+
+/// Compute the runtime UMA auto-import window cap clamped by `host_max_buffer_bytes`.
+pub(super) fn effective_uma_max_window(
+    default_cap: u64,
+    host_max_buffer_bytes: u64,
+    align: u64,
+) -> u64 {
+    if align == 0 || default_cap == 0 {
+        return default_cap;
+    }
+    if host_max_buffer_bytes == 0 {
+        return default_cap;
+    }
+    let gran = align_up_u64(UMA_AUTO_IMPORT_GRANULARITY.min(default_cap), align).unwrap_or(align);
+    let clamped = host_max_buffer_bytes.min(default_cap);
+    let aligned_gran = align_down_u64(clamped, gran);
+    if aligned_gran >= gran {
+        aligned_gran
+    } else if clamped >= align {
+        align_down_u64(clamped, align)
+    } else {
+        0
+    }
+}
+
+/// Compute a bounded, host-import-aligned `(win_start, win_size)` subrange window inside
+/// `[region_base .. region_base + region_size)` covering `guest_va` (and up to `min_span` bytes).
+///
+/// For normal regions `<= MAX_UMA_AUTO_IMPORT_WINDOW` whose base and size are already multiples of
+/// `align`, the full region is returned directly. For larger coalesced arenas or unaligned region
+/// bounds, a bounded window aligned to at least `max(align, 64 KiB)` (and always an exact multiple
+/// of `align`) is returned, expanded up to [`MAX_UMA_AUTO_IMPORT_WINDOW`] within the region so
+/// neighboring views reuse the cached import.
+#[cfg(test)]
+pub(crate) fn compute_uma_auto_import_window(
+    guest_va: u64,
+    min_span: u64,
+    region_base: u64,
+    region_size: u64,
+    align: u64,
+) -> Option<(u64, u64)> {
+    compute_uma_auto_import_window_with_cap(
+        guest_va,
+        min_span,
+        region_base,
+        region_size,
+        align,
+        MAX_UMA_AUTO_IMPORT_WINDOW,
+    )
+}
+
+fn compute_uma_auto_import_window_with_cap(
+    guest_va: u64,
+    min_span: u64,
+    region_base: u64,
+    region_size: u64,
+    align: u64,
+    max_window: u64,
+) -> Option<(u64, u64)> {
+    if guest_va == 0 || region_base == 0 || region_size == 0 || align == 0 || max_window == 0 {
+        return None;
+    }
+    let region_end = region_base.checked_add(region_size)?;
+    if guest_va < region_base || guest_va >= region_end {
+        return None;
+    }
+    if region_size <= max_window && region_base % align == 0 && region_size % align == 0 {
+        return Some((region_base, region_size));
+    }
+
+    let region_base_up = align_up_u64(region_base, align)?;
+    let region_end_down = align_down_u64(region_end, align);
+    if region_base_up >= region_end_down || guest_va < region_base_up || guest_va >= region_end_down
+    {
+        return None;
+    }
+
+    // Ensure `gran` is at least 64 KiB (when representable) and always an exact multiple of `align`.
+    let gran = align_up_u64(UMA_AUTO_IMPORT_GRANULARITY.min(max_window), align).unwrap_or(align);
+    let default_cap = align_down_u64(max_window, align).max(gran);
+    let req_span = min_span.max(1);
+    let req_end = guest_va.saturating_add(req_span).min(region_end_down);
+    let win_start = if region_size > max_window {
+        let rel = guest_va - region_base_up;
+        let grid_start = region_base_up.saturating_add((rel / default_cap) * default_cap);
+        let grid_end = grid_start.saturating_add(default_cap).min(region_end_down);
+        if grid_start <= guest_va && req_end <= grid_end && grid_start % align == 0 {
+            grid_start
+        } else {
+            align_down_u64(guest_va, gran).max(region_base_up)
+        }
+    } else {
+        align_down_u64(guest_va, gran).max(region_base_up)
+    };
+    if win_start > guest_va || win_start % align != 0 {
+        return None;
+    }
+
+    let req_span_aligned = align_up_u64(req_end.saturating_sub(win_start), align)
+        .unwrap_or(region_end_down - win_start);
+    let max_span = default_cap.max(req_span_aligned);
+    let win_end = align_down_u64(
+        win_start.saturating_add(max_span).min(region_end_down),
+        align,
+    );
+    let win_size = win_end.checked_sub(win_start)?;
+    if win_size == 0 || win_size % align != 0 || guest_va >= win_end {
+        return None;
+    }
+    Some((win_start, win_size))
+}
+
+pub(super) struct ImportedUmaSlab {
+    pub(super) base: u64,
+    pub(super) size: u64,
+    pub(super) buf_id: BufferId,
+    pub(super) pin: Box<dyn crate::exports::GuestMemoryPin>,
+    pub(super) range_guard: crate::resource::HostImportRangeGuard,
+}
+
+pub(super) struct OverlapFallbackBuffer {
+    #[allow(dead_code)]
+    pub(super) base: u64,
+    #[allow(dead_code)]
+    pub(super) size: u64,
+    #[allow(dead_code)]
+    pub(super) buf_id: BufferId,
+    pub(super) resource_inner: Arc<ResourceInner>,
+}
+
+#[derive(Default)]
+pub(super) struct UmaImporterState {
+    pub(super) slabs: Vec<ImportedUmaSlab>,
+    pub(super) fallback_buffers: Vec<OverlapFallbackBuffer>,
+    pub(super) fallback_total_bytes: u64,
+}
+
+/// Shared Xbox UMA guest-VA auto-importer owning the lifetime pins of imported host buffers.
+///
+/// Shared via `Arc` between `DeviceState` and Xbox-origin `CommandListState` instances so every
+/// imported `(BufferId, Box<dyn GuestMemoryPin>)` stays pinned until after `wait_idle()` and
+/// `destroy_buffer()` complete when the last owner drops (or is leaked via `std::mem::forget` if
+/// `wait_idle()` fails).
+pub struct UmaAutoImporter {
+    pub(super) host: Arc<dyn HostGpu>,
+    pub(super) buffer_addrs: Arc<BufferAddressRegistry>,
+    pub(super) virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+    pub(super) memory_pinner: Option<Arc<dyn crate::exports::GuestMemoryPinner>>,
+    pub(super) is_xbox: bool,
+    pub(super) max_window: u64,
+    pub(super) active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
+    pub(super) upload_tracker: Option<Arc<crate::resource::UploadTracker>>,
+    /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss, paired
+    /// with their base/size, lifetime pins, and non-overlap range reservations, plus bounded
+    /// `GuestVaSync` fallback buffers for `import_overlap`, `no_import_align`, and
+    /// `import_unsupported` spans. Also serializes concurrent auto-imports.
+    pub(super) imported_regions: Mutex<UmaImporterState>,
+}
+
+impl UmaAutoImporter {
+    /// Construct a new shared UMA auto-importer.
+    pub fn new(
+        host: Arc<dyn HostGpu>,
+        buffer_addrs: Arc<BufferAddressRegistry>,
+        virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+        memory_pinner: Option<Arc<dyn crate::exports::GuestMemoryPinner>>,
+        is_xbox: bool,
+    ) -> Self {
+        let align = host
+            .host_memory_import_alignment()
+            .filter(|&a| a != 0 && a.is_power_of_two())
+            .unwrap_or(UMA_AUTO_IMPORT_GRANULARITY);
+        let max_window = effective_uma_max_window(
+            MAX_UMA_AUTO_IMPORT_WINDOW,
+            host.features().max_buffer_bytes,
+            align,
+        );
+        Self {
+            host,
+            buffer_addrs,
+            virtual_allocation_query,
+            memory_pinner,
+            is_xbox,
+            max_window,
+            active_host_imports: Arc::new(crate::resource::ActiveHostImportRegistry::default()),
+            upload_tracker: None,
+            imported_regions: Mutex::new(UmaImporterState::default()),
+        }
+    }
+
+    /// Share a device-level [`crate::resource::ActiveHostImportRegistry`] so auto-imported
+    /// windows never overlap committed or placed host buffer imports.
+    pub(crate) fn with_active_host_imports(
+        mut self,
+        active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
+    ) -> Self {
+        self.active_host_imports = active_host_imports;
+        self
+    }
+
+    /// Share the device-level [`crate::resource::UploadTracker`] so `import_overlap`,
+    /// `no_import_align`, and `import_unsupported` spans can fall back to bounded, coherent
+    /// `GuestVaSync` upload buffers.
+    pub(crate) fn with_upload_tracker(
+        mut self,
+        upload_tracker: Arc<crate::resource::UploadTracker>,
+    ) -> Self {
+        self.upload_tracker = Some(upload_tracker);
+        self
+    }
+
+    pub(crate) fn virtual_allocation_query(
+        &self,
+    ) -> Option<&crate::exports::VirtualAllocationQueryCallback> {
+        self.virtual_allocation_query.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_max_window_for_test(mut self, max_window: u64) -> Self {
+        self.max_window = max_window;
+        self
+    }
+
+    fn find_covering_slab(
+        slabs: &[ImportedUmaSlab],
+        va: u64,
+        size: u64,
+    ) -> Option<(BufferId, u64)> {
+        let req_end = va.checked_add(size)?;
+        for slab in slabs.iter().rev() {
+            let slab_end = slab.base.saturating_add(slab.size);
+            if va >= slab.base && req_end <= slab_end {
+                return Some((slab.buf_id, va - slab.base));
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_import_clamped_slab_locked(
+        &self,
+        imported: &mut Vec<ImportedUmaSlab>,
+        guest_va_usize: usize,
+        clamp_min_len: u64,
+        win_start: u64,
+        win_end: u64,
+        align: u64,
+    ) -> Result<(u64, u64, BufferId), &'static str> {
+        let (Ok(_win_start_usize), Ok(_win_end_usize), Ok(align_usize), Ok(clamp_min_usize)) = (
+            usize::try_from(win_start),
+            usize::try_from(win_end),
+            usize::try_from(align),
+            usize::try_from(clamp_min_len.max(1)),
+        ) else {
+            return Err("unaligned");
+        };
+        let Some(pinner) = self.memory_pinner.as_ref() else {
+            return Err("no_pinner");
+        };
+        let guest_va = guest_va_usize as u64;
+        let required_start = align_down_u64(guest_va, align);
+        let Some(required_end) = guest_va
+            .checked_add(clamp_min_len.max(1))
+            .and_then(|e| align_up_u64(e, align))
+        else {
+            return Err("unaligned");
+        };
+        let min_req_len = required_end.saturating_sub(required_start).max(align);
+        let desc_usage = BufferUsage {
+            copy_source: true,
+            copy_dest: true,
+            vertex: true,
+            index: true,
+            constant: true,
+            shader_read: true,
+            unordered_access: true,
+            indirect: true,
+        };
+        let mut cur_start = win_start;
+        let mut cur_end = win_end;
+        loop {
+            let (Ok(cur_start_usize), Ok(cur_end_usize)) =
+                (usize::try_from(cur_start), usize::try_from(cur_end))
+            else {
+                return Err("unaligned");
+            };
+            let Some((clamped_start_usize, clamped_end_usize, range_guard)) =
+                self.active_host_imports.try_reserve_clamped(
+                    guest_va_usize,
+                    clamp_min_usize,
+                    cur_start_usize,
+                    cur_end_usize,
+                    align_usize,
+                )
+            else {
+                return Err("import_overlap");
+            };
+            let Some(clamped_size_usize) = clamped_end_usize.checked_sub(clamped_start_usize)
+            else {
+                drop(range_guard);
+                return Err("unaligned");
+            };
+            let clamped_start = clamped_start_usize as u64;
+            let clamped_end = clamped_end_usize as u64;
+            let clamped_size = clamped_size_usize as u64;
+            let Some(pin) = pinner.pin_readable(clamped_start_usize, clamped_size_usize) else {
+                drop(range_guard);
+                return Err("pin_failed");
+            };
+            let desc = BufferDesc::new(clamped_size, desc_usage).in_memory(MemoryClass::Upload);
+            // SAFETY: `is_committed_readable_guest_range` verified coverage for
+            // `[win_start .. win_end)` which contains `[clamped_start .. clamped_end)`,
+            // `range_guard` atomically reserved the clamped interval via `try_reserve_clamped`
+            // against overlapping live host imports across the device, `pin` guarantees that the
+            // clamped range stays committed and CPU-readable until after `wait_idle()` and
+            // `destroy_buffer()` in `UmaAutoImporter::drop` (both are leaked via `mem::forget` if
+            // `wait_idle()` fails), and both clamped base and size are multiples of
+            // `host_memory_import_alignment()`.
+            match unsafe { self.host.import_host_buffer(&desc, clamped_start_usize) } {
+                Ok(buf_id) => {
+                    imported.push(ImportedUmaSlab {
+                        base: clamped_start,
+                        size: clamped_size,
+                        buf_id,
+                        pin,
+                        range_guard,
+                    });
+                    self.buffer_addrs
+                        .insert(clamped_start, clamped_size, buf_id);
+                    return Ok((clamped_start, clamped_size, buf_id));
+                }
+                Err(GpuError::Unsupported(_)) => {
+                    drop(pin);
+                    drop(range_guard);
+                    return Err("import_unsupported");
+                }
+                Err(_) => {
+                    drop(pin);
+                    drop(range_guard);
+                    if clamped_size <= min_req_len
+                        || clamped_start > required_start
+                        || clamped_end < required_end
+                    {
+                        return Err("import_failed");
+                    }
+                    let next_len = align_down_u64(clamped_size / 2, align).max(min_req_len);
+                    if next_len >= clamped_size {
+                        return Err("import_failed");
+                    }
+                    let max_start = required_start.min(clamped_end.saturating_sub(next_len));
+                    let min_start = clamped_start.max(required_end.saturating_sub(next_len));
+                    let slack_half =
+                        align_down_u64(next_len.saturating_sub(min_req_len) / 2, align);
+                    let centered = required_start.saturating_sub(slack_half);
+                    let next_start =
+                        align_down_u64(centered.clamp(min_start, max_start), align).max(min_start);
+                    let Some(next_end) = next_start.checked_add(next_len) else {
+                        return Err("import_failed");
+                    };
+                    if next_start > required_start
+                        || next_end < required_end
+                        || next_end > clamped_end
+                    {
+                        return Err("import_failed");
+                    }
+                    cur_start = next_start;
+                    cur_end = next_end;
+                }
+            }
+        }
+    }
+
+    fn try_create_guest_va_sync_fallback_locked(
+        &self,
+        state: &mut UmaImporterState,
+        guest_va: u64,
+        min_span: u64,
+        query: &crate::exports::VirtualAllocationQueryCallback,
+        reason: &'static str,
+    ) -> Result<(u64, u64, BufferId), &'static str> {
+        let Some(upload_tracker) = self.upload_tracker.as_ref() else {
+            return Err(reason);
+        };
+        let Some(pinner) = self.memory_pinner.as_ref() else {
+            return Err("no_pinner");
+        };
+        if !is_committed_readable_guest_range(query, guest_va, min_span) {
+            return Err("unreadable");
+        }
+        let host_max = self.host.features().max_buffer_bytes;
+        let single_cap = if host_max != 0 {
+            MAX_UMA_OVERLAP_FALLBACK_SINGLE_BYTES.min(host_max)
+        } else {
+            MAX_UMA_OVERLAP_FALLBACK_SINGLE_BYTES
+        };
+        if min_span == 0 || min_span > single_cap {
+            return Err(reason);
+        }
+        let max_count = if reason == "import_overlap" {
+            MAX_UMA_OVERLAP_FALLBACK_COUNT
+        } else {
+            MAX_UMA_NO_IMPORT_FALLBACK_COUNT
+        };
+        let aligned_start = align_down_u64(guest_va, UMA_OVERLAP_FALLBACK_PAGE_ALIGN);
+        let aligned_range = guest_va
+            .checked_add(min_span)
+            .and_then(|end| align_up_u64(end, UMA_OVERLAP_FALLBACK_PAGE_ALIGN))
+            .and_then(|aligned_end| {
+                aligned_end
+                    .checked_sub(aligned_start)
+                    .map(|sz| (aligned_start, sz))
+            })
+            .filter(|&(start, sz)| {
+                sz > 0 && sz <= single_cap && is_committed_readable_guest_range(query, start, sz)
+            });
+        let (fb_start, fb_size) = if let Some(pair) = aligned_range {
+            pair
+        } else {
+            let rounded_4 = align_up_u64(min_span, 4).filter(|&sz| {
+                sz <= single_cap && is_committed_readable_guest_range(query, guest_va, sz)
+            });
+            (guest_va, rounded_4.unwrap_or(min_span))
+        };
+        let (Ok(fb_start_usize), Ok(fb_size_usize)) =
+            (usize::try_from(fb_start), usize::try_from(fb_size))
+        else {
+            return Err("unaligned");
+        };
+        let Some(fb_end) = fb_start.checked_add(fb_size) else {
+            return Err("unaligned");
+        };
+        if usize::try_from(fb_end).is_err() {
+            return Err("unaligned");
+        }
+        if state.fallback_buffers.len() >= max_count {
+            return Err(reason);
+        }
+        let Some(new_total) = state.fallback_total_bytes.checked_add(fb_size) else {
+            return Err(reason);
+        };
+        if new_total > MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES {
+            return Err(reason);
+        }
+        // Pin readable BEFORE reading guest RAM or constructing `GuestVaSync`.
+        let Some(pin) = pinner.pin_readable(fb_start_usize, fb_size_usize) else {
+            return Err("pin_failed");
+        };
+        if !is_committed_readable_guest_range(query, fb_start, fb_size) {
+            drop(pin);
+            return Err("unreadable");
+        }
+        let desc_usage = BufferUsage {
+            copy_source: true,
+            copy_dest: true,
+            vertex: true,
+            index: true,
+            constant: true,
+            shader_read: true,
+            unordered_access: true,
+            indirect: true,
+        };
+        let desc = BufferDesc::new(fb_size, desc_usage).in_memory(MemoryClass::Upload);
+        let Ok(buf_id) = self.host.create_buffer(&desc) else {
+            drop(pin);
+            return Err("import_failed");
+        };
+        let Ok(mut mapped) = self.host.map_buffer(buf_id, 0, fb_size) else {
+            self.host.destroy_buffer(buf_id);
+            drop(pin);
+            return Err("import_failed");
+        };
+        // SAFETY: `pin` keeps `[fb_start_usize .. fb_start_usize + fb_size_usize)` committed and
+        // CPU-readable, and `is_committed_readable_guest_range` verified the entire span.
+        let initial =
+            unsafe { std::slice::from_raw_parts(fb_start_usize as *const u8, fb_size_usize) }
+                .to_vec();
+        let write_res = mapped.write(0, &initial);
+        self.host.unmap_buffer(mapped);
+        if write_res.is_err() {
+            self.host.destroy_buffer(buf_id);
+            drop(pin);
+            return Err("import_failed");
+        }
+        let guest_va_sync = crate::resource::GuestVaSync::with_initial_and_pin(
+            fb_start_usize,
+            fb_size_usize,
+            Arc::clone(query),
+            initial,
+            pin,
+        );
+        let resource_inner = crate::resource::new_guest_va_sync_buffer_inner(
+            Arc::clone(&self.host),
+            buf_id,
+            fb_size,
+            fb_start,
+            upload_tracker,
+            guest_va_sync,
+        );
+        state.fallback_buffers.push(OverlapFallbackBuffer {
+            base: fb_start,
+            size: fb_size,
+            buf_id,
+            resource_inner,
+        });
+        state.fallback_total_bytes = new_total;
+        self.buffer_addrs.insert(fb_start, fb_size, buf_id);
+        crate::trace::trace_uma_overlap_fallback(fb_size);
+        Ok((fb_start, fb_size, buf_id))
+    }
+
+    pub(super) fn ensure_imported<T: Copy>(
+        &self,
+        guest_va: u64,
+        min_span_bytes: u64,
+        require_full_span: bool,
+        resolve_covering: impl Fn(&BufferAddressRegistry, &dyn HostGpu, u64, u64) -> Option<(T, u64)>,
+        resolve_any: impl Fn(&BufferAddressRegistry, &dyn HostGpu, u64) -> Option<(T, u64)>,
+    ) -> Result<(T, u64), &'static str> {
+        let min_span = min_span_bytes.max(1);
+        if let Some(res) = resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span) {
+            return Ok(res);
+        }
+        let existing = resolve_any(&self.buffer_addrs, &*self.host, guest_va);
+        let fallback_existing = |err: &'static str| {
+            if require_full_span {
+                if existing.is_some() {
+                    Err("span_exceeds_buffer")
+                } else {
+                    Err(err)
+                }
+            } else if let Some(ex) = existing {
+                Ok(ex)
+            } else {
+                Err(err)
+            }
+        };
+        if guest_va == 0 {
+            return Err("zero_va");
+        }
+        if !self.is_xbox {
+            return fallback_existing("unmapped_va");
+        }
+        let Some(query) = self.virtual_allocation_query.as_ref() else {
+            return fallback_existing("no_query");
+        };
+        let Ok(guest_va_usize) = usize::try_from(guest_va) else {
+            return fallback_existing("unmapped_va");
+        };
+        let (span_base, span_size) =
+            match contiguous_committed_readable_span(query, guest_va, min_span, self.max_window) {
+                Ok(span) => span,
+                Err(err) => return fallback_existing(err),
+            };
+        if self.memory_pinner.is_none() {
+            return fallback_existing("no_pinner");
+        }
+        let Some(align) = self
+            .host
+            .host_memory_import_alignment()
+            .filter(|&a| a != 0 && a.is_power_of_two())
+        else {
+            if self.upload_tracker.is_none() {
+                return fallback_existing("no_import_align");
+            }
+            let span_end = span_base.saturating_add(span_size);
+            let span_rem = span_end.saturating_sub(guest_va);
+            if require_full_span && span_rem < min_span {
+                return Err("span_exceeds_buffer");
+            }
+            if let Some((_, existing_rem)) = existing
+                && span_rem <= existing_rem
+            {
+                return if require_full_span {
+                    Err("span_exceeds_buffer")
+                } else {
+                    Ok(existing.expect("checked Some"))
+                };
+            }
+            let clamp_min_len = if require_full_span {
+                min_span
+            } else {
+                min_span.min(span_rem).max(1)
+            };
+            let mut state = self
+                .imported_regions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(res) =
+                resolve_covering(&self.buffer_addrs, &*self.host, guest_va, clamp_min_len)
+            {
+                return Ok(res);
+            }
+            if self
+                .try_create_guest_va_sync_fallback_locked(
+                    &mut state,
+                    guest_va,
+                    clamp_min_len,
+                    query,
+                    "no_import_align",
+                )
+                .is_err()
+            {
+                return fallback_existing("no_import_align");
+            }
+            drop(state);
+            return if require_full_span {
+                resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
+                    .ok_or("span_exceeds_buffer")
+            } else {
+                resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
+                    .or_else(|| resolve_any(&self.buffer_addrs, &*self.host, guest_va))
+                    .ok_or("import_failed")
+            };
+        };
+        let Some((win_start, win_size)) = compute_uma_auto_import_window_with_cap(
+            guest_va,
+            min_span,
+            span_base,
+            span_size,
+            align,
+            self.max_window,
+        ) else {
+            return fallback_existing("unaligned");
+        };
+        let Some(win_end) = win_start.checked_add(win_size) else {
+            return fallback_existing("unaligned");
+        };
+        let win_rem = win_end.saturating_sub(guest_va);
+        if require_full_span && win_rem < min_span {
+            return Err("span_exceeds_buffer");
+        }
+        if let Some((_, existing_rem)) = existing
+            && win_rem <= existing_rem
+        {
+            // No wider committed window extends past the existing buffer; keep the existing
+            // entry (for best-effort callers) or fail closed (for exact-span callers).
+            return if require_full_span {
+                Err("span_exceeds_buffer")
+            } else {
+                Ok(existing.expect("checked Some"))
+            };
+        }
+        if !is_committed_readable_guest_range(query, win_start, win_size) {
+            return fallback_existing("unreadable");
+        }
+        let clamp_min_len = if require_full_span {
+            min_span
+        } else {
+            min_span.min(win_rem).max(1)
+        };
+        let mut state = self
+            .imported_regions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // Double-checked locking prevents duplicate concurrent imports of the same region.
+        if let Some(res) = resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span) {
+            return Ok(res);
+        }
+        if let Err(err) = self.try_import_clamped_slab_locked(
+            &mut state.slabs,
+            guest_va_usize,
+            clamp_min_len,
+            win_start,
+            win_end,
+            align,
+        ) {
+            if !matches!(err, "import_overlap" | "import_unsupported")
+                || self
+                    .try_create_guest_va_sync_fallback_locked(
+                        &mut state,
+                        guest_va,
+                        clamp_min_len,
+                        query,
+                        err,
+                    )
+                    .is_err()
+            {
+                return fallback_existing(err);
+            }
+        }
+        drop(state);
+        if require_full_span {
+            resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
+                .ok_or("span_exceeds_buffer")
+        } else {
+            resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
+                .or_else(|| resolve_any(&self.buffer_addrs, &*self.host, guest_va))
+                .ok_or("import_failed")
+        }
+    }
+
+    /// Resolve a covering host slab strictly owned by `self` for `[va .. va + size)`, or
+    /// auto-import a gap-clamped committed readable Xbox UMA slab covering it.
+    ///
+    /// Returns `Some((slab_buf_id, va - slab_base))` only when `slab_buf_id` is owned by `self`,
+    /// guaranteeing that any resource retaining `Arc<UmaAutoImporter>` strictly outlives the
+    /// underlying host buffer. Never aliases unrelated entries in `BufferAddressRegistry`.
+    pub(crate) fn resolve_or_import_slab(&self, va: u64, size: u64) -> Option<(BufferId, u64)> {
+        if !self.is_xbox || va == 0 || size == 0 || size > self.max_window {
+            return None;
+        }
+        let _ = va.checked_add(size)?;
+        let align = self
+            .host
+            .host_memory_import_alignment()
+            .filter(|&a| a != 0 && a.is_power_of_two())?;
+        {
+            let state = self
+                .imported_regions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(hit) = Self::find_covering_slab(&state.slabs, va, size) {
+                return Some(hit);
+            }
+        }
+        let query = self.virtual_allocation_query.as_ref()?;
+        self.memory_pinner.as_ref()?;
+        let va_usize = usize::try_from(va).ok()?;
+        let (span_base, span_size) =
+            contiguous_committed_readable_span(query, va, size, self.max_window).ok()?;
+        let (win_start, win_size) = compute_uma_auto_import_window_with_cap(
+            va,
+            size,
+            span_base,
+            span_size,
+            align,
+            self.max_window,
+        )?;
+        let win_end = win_start.checked_add(win_size)?;
+        if win_end.saturating_sub(va) < size {
+            return None;
+        }
+        if !is_committed_readable_guest_range(query, win_start, win_size) {
+            return None;
+        }
+        let mut state = self
+            .imported_regions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(hit) = Self::find_covering_slab(&state.slabs, va, size) {
+            return Some(hit);
+        }
+        let (slab_base, _slab_size, buf_id) = self
+            .try_import_clamped_slab_locked(
+                &mut state.slabs,
+                va_usize,
+                size,
+                win_start,
+                win_end,
+                align,
+            )
+            .ok()?;
+        Some((buf_id, va - slab_base))
+    }
+
+    /// Resolve a guest VA to `(BufferId, offset, remaining_size)` covering at least
+    /// `min_span_bytes`, auto-importing a covering committed readable Xbox UMA window on miss.
+    pub fn resolve_or_auto_import_buffer(
+        &self,
+        guest_va: u64,
+        min_span_bytes: u64,
+    ) -> Result<(BufferId, u64, u64), &'static str> {
+        self.ensure_imported(
+            guest_va,
+            min_span_bytes,
+            true,
+            |reg, _host, va, span| {
+                reg.resolve_covering(va, span)
+                    .map(|(id, off, rem)| ((id, off), rem))
+            },
+            |reg, _host, va| reg.resolve(va).map(|(id, off, rem)| ((id, off), rem)),
+        )
+        .map(|((id, off), rem)| (id, off, rem))
+    }
+
+    /// Resolve a guest VA to `(host_device_address, remaining_size)`, auto-importing a committed
+    /// readable Xbox UMA window on miss or when a prior capped window ends before `min_span_bytes`
+    /// inside a larger committed guest region.
+    pub fn resolve_or_auto_import_host_address(
+        &self,
+        guest_va: u64,
+        min_span_bytes: u64,
+    ) -> Result<(u64, u64), &'static str> {
+        self.ensure_imported(
+            guest_va,
+            min_span_bytes,
+            false,
+            |reg, host, va, span| reg.resolve_host_address_covering(host, va, span),
+            |reg, host, va| reg.resolve_host_address(host, va),
+        )
+    }
+}
+
+impl Drop for UmaAutoImporter {
+    fn drop(&mut self) {
+        let state = self
+            .imported_regions
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
+        if !state.slabs.is_empty() || !state.fallback_buffers.is_empty() {
+            if self.host.wait_idle().is_ok() {
+                // Dropping `OverlapFallbackBuffer` drops `Arc<ResourceInner>`, which destroys the
+                // host Upload buffer before dropping `GuestVaSync`'s pin (or defers both until any
+                // in-flight `UploadTracker::flush_all_mapped` releases its temporary `Arc`).
+                for fb in state.fallback_buffers.drain(..) {
+                    drop(fb.resource_inner);
+                }
+                for slab in state.slabs.drain(..) {
+                    self.host.destroy_buffer(slab.buf_id);
+                    drop(slab.pin);
+                    drop(slab.range_guard);
+                }
+            } else {
+                // Wait failed: leak both fallback `Arc<ResourceInner>` (which owns both the host
+                // buffer handle and the `GuestVaSync` pin) and slab pins/guards so no live GPU
+                // buffer or pinned guest range is torn down prematurely.
+                for fb in state.fallback_buffers.drain(..) {
+                    std::mem::forget(fb);
+                }
+                for slab in state.slabs.drain(..) {
+                    std::mem::forget(slab.pin);
+                    std::mem::forget(slab.range_guard);
+                }
+            }
+        }
+    }
+}

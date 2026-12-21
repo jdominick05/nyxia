@@ -1,0 +1,976 @@
+//! `ID3D12GraphicsCommandList` COM object with lazy Vulkan 1.3 dynamic render pass scoping.
+
+mod barriers;
+mod copy;
+mod draws;
+mod readback;
+mod recording;
+mod roots;
+mod uma;
+mod vtable;
+mod xbox_slots;
+
+#[cfg(test)]
+mod tests;
+
+use crate::com::{
+    ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, GUID, HRESULT, IID_ID3D12COMMAND_LIST,
+    IID_ID3D12DEVICE_CHILD, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12OBJECT, S_OK,
+};
+#[cfg(test)]
+use crate::enhanced_barriers::D3D12_BARRIER_TYPE_TEXTURE;
+#[cfg(test)]
+use crate::heap::CpuDescriptorSlot;
+use crate::heap::{DescriptorRegistry, HeapEntry};
+#[cfg(test)]
+use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState};
+use crate::resource::{DualDepthUavRegistry, ResourceInner};
+#[cfg(test)]
+use crate::resource::{DualDepthUavState, ResourceHandle};
+#[cfg(test)]
+use crate::root_sig::RootParamMeta;
+#[cfg(test)]
+use crate::trace::opaque_buffer_id;
+#[cfg(test)]
+use crate::types::{
+    D3D_PRIMITIVE_TOPOLOGY_XBOX_QUADLIST, D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST, D3D12_BOX,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+    D3D12_INDEX_BUFFER_VIEW, D3D12_RECT, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, DXGI_FORMAT_B4G4R4A4_UNORM, DXGI_FORMAT_UNKNOWN,
+};
+use crate::types::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
+};
+use gantry_host_api::command::CommandListKind;
+#[cfg(test)]
+use gantry_host_api::command::{
+    Barrier, BufferCopy, BufferTextureCopy, DescriptorTable, DispatchArgs, DrawArgs,
+    DrawIndexedArgs, Extent3, IndexBufferView, Offset3, RenderPassDesc, RootConstants,
+    RootDescriptor, ScissorRect, TextureCopy, VertexBufferView, Viewport,
+};
+#[cfg(test)]
+use gantry_host_api::descriptor::{Descriptor, DescriptorKind, DescriptorRange};
+#[cfg(test)]
+use gantry_host_api::pipeline::{PrimitiveTopology, VertexElement, VertexFormat};
+#[cfg(test)]
+use gantry_host_api::resource::{
+    BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect,
+};
+use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, HostGpu};
+#[cfg(test)]
+use gantry_host_api::{
+    ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId, TextureId, TextureViewId,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::c_void;
+#[cfg(test)]
+use std::mem::{align_of, size_of};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+
+use draws::cmd_set_pipeline_state;
+use readback::flush_b4g4r4a4_readbacks_for_staging;
+use recording::{PhaseRootState, Recording, ReplayOp, Segment, trace_cmdlist_resubmit};
+use vtable::{CMDLIST_VTBL, XBOX_CMDLIST_VTBL};
+
+pub(crate) use readback::{
+    PendingB4g4r4a4Readback, destroy_retired_buffers_after_b4g4r4a4,
+    drop_b4g4r4a4_readbacks_for_fence, enqueue_b4g4r4a4_readbacks_shared,
+    flush_b4g4r4a4_readbacks_for_buffer, flush_b4g4r4a4_readbacks_for_fence,
+    flush_ready_b4g4r4a4_readbacks, has_pending_b4g4r4a4_readbacks,
+};
+pub(crate) use recording::PendingBottomOfPipeWrite;
+#[cfg(test)]
+pub(crate) use uma::compute_uma_auto_import_window;
+pub use uma::{BufferAddressRegistry, UmaAutoImporter};
+#[allow(unused_imports)]
+pub(crate) use uma::{MAX_UMA_AUTO_IMPORT_WINDOW, contiguous_committed_readable_span};
+pub use vtable::{
+    ID3D12GraphicsCommandListVtbl, ID3D12XboxGraphicsCommandListVtbl, XBOX_CMDLIST_EXT_BASE_SLOT,
+    XBOX_CMDLIST_EXT_SLOT_COUNT, XBOX_CMDLIST_PRE_HEAPS_BASE_SLOT,
+    XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT, XBOX_CMDLIST_TAIL_BASE_SLOT, XBOX_CMDLIST_TAIL_SLOT_COUNT,
+    XboxGraphicsCommandListExtensionFn,
+};
+pub use xbox_slots::{
+    format_xbox_cmdlist_ext_slot_trace, format_xbox_cmdlist_pre_heaps_slot_trace,
+};
+
+/// Process-wide pointer-value-only registry of live `ID3D12GraphicsCommandList` COM objects.
+///
+/// The registry stores only `usize` pointer values. It is a leaf lock: no pointer is
+/// dereferenced, no guest input is allocated from, and no host call or trace formatting happens
+/// while the lock is held. Poisoned locks are recovered with `into_inner`.
+static ACTIVE_CMDLISTS: OnceLock<RwLock<HashSet<usize>>> = OnceLock::new();
+
+fn active_cmdlists() -> &'static RwLock<HashSet<usize>> {
+    ACTIVE_CMDLISTS.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn register_cmdlist(this: *mut c_void) {
+    let key = this as usize;
+    if key == 0 {
+        return;
+    }
+    active_cmdlists()
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key);
+}
+
+fn unregister_cmdlist(this: *mut c_void) {
+    let key = this as usize;
+    if key == 0 {
+        return;
+    }
+    active_cmdlists()
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&key);
+}
+
+fn is_active_cmdlist(this: *const c_void) -> bool {
+    let key = this as usize;
+    if key == 0 {
+        return false;
+    }
+    active_cmdlists()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&key)
+}
+/// Read-only diagnostic snapshot of tracked Xbox command-list extension slot 131/132 state.
+///
+/// Mirrors only decoded, bounded scalar state observed on live console command-list calls. It
+/// contains no guest pointers or raw addresses and has no setter; tracked values and counters
+/// are cleared on list creation, `Reset`, and `ClearState`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XboxCmdlistExtStateSnapshot {
+    /// Last accepted slot-131 first consumed scalar word (`rdx` low 32 bits), if any.
+    pub slot_131_a1: Option<u32>,
+    /// Last accepted slot-131 second consumed scalar word (`r8` low 32 bits), if any.
+    pub slot_131_a2: Option<u32>,
+    /// Last accepted slot-132 consumed scalar flag word (`rdx` low 32 bits), if any.
+    pub slot_132_a1: Option<u32>,
+    /// Accepted slot-131 call count since creation, reset, or clear-state.
+    pub slot_131_accepted: u64,
+    /// Accepted slot-132 call count since creation, reset, or clear-state.
+    pub slot_132_accepted: u64,
+}
+
+/// Inner state of `ID3D12GraphicsCommandList`.
+#[repr(C)]
+pub struct CommandListState {
+    /// Zeroed inline-header scratchpad mapped to COM object offsets `+0x10..+0x810`.
+    ///
+    /// Inline fast paths compare the `u64` at `[this + 0x18]` against the `u64` at `[this + 0x30]`
+    /// and fall back to virtual dispatch when `0 >= 0`, while higher offsets (including `+0x140`
+    /// and `+0x544..+0x564`) absorb inline state writes without corrupting Rust fields.
+    inline_header_scratch: [AtomicU64; 256],
+    /// Host GPU handle.
+    pub host: Arc<dyn HostGpu>,
+    /// Descriptor registry.
+    pub descriptors: Arc<DescriptorRegistry>,
+    /// Buffer VA registry.
+    pub buffer_addrs: Arc<BufferAddressRegistry>,
+    /// Live Xbox slot-133 dual depth+UAV texture registry.
+    pub dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
+    /// Shared Xbox UMA guest-VA auto-importer retaining pins past `DeviceState` drop.
+    pub uma_importer: Option<Arc<UmaAutoImporter>>,
+    /// True for Xbox-origin command lists (fail-closed guest-VA translation).
+    is_xbox: bool,
+    recording: Mutex<Recording>,
+    /// Exact COM object address of this instance (zero before registration).
+    com_this: AtomicUsize,
+}
+
+impl CommandListState {
+    /// Re-zero the inline-header scratchpad so `[this + 0x18]` and `[this + 0x30]` stay `0`
+    /// across command-list reuse.
+    fn zero_inline_header_scratch(&self) {
+        for word in &self.inline_header_scratch {
+            word.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Collect closed [`CommandListId`] segments for `ExecuteCommandLists`.
+    pub fn collect_closed_segments(&self) -> Option<Vec<CommandListId>> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.closed {
+            return None;
+        }
+        Some(guard.segments.iter().map(|s| s.id).collect())
+    }
+
+    /// Collect closed [`CommandListId`] segments for `ExecuteCommandLists` together with
+    /// whether this command list had already been handed to `HostGpu::submit` since creation or
+    /// its last `Reset`.
+    ///
+    /// Does not mutate `submitted_since_reset`; callers must invoke [`Self::mark_submitted`]
+    /// only after the entire submission batch has been validated and is being submitted.
+    pub fn collect_closed_segments_with_resubmit(&self) -> Option<(Vec<CommandListId>, bool)> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.closed {
+            return None;
+        }
+        Some((
+            guard.segments.iter().map(|s| s.id).collect(),
+            guard.submitted_since_reset,
+        ))
+    }
+
+    /// Record that this command list has been handed to `HostGpu::submit` since creation or
+    /// its last `Reset`.
+    pub fn mark_submitted(&self) {
+        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.submitted_since_reset = true;
+    }
+
+    /// Return whether this command list holds temporary scratch buffers requiring timeline-fence
+    /// retirement after queue submission.
+    pub(crate) fn has_scratch_buffers(&self) -> bool {
+        !self
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .scratch_buffers
+            .is_empty()
+    }
+
+    /// Record that this command list's current scratch buffers were submitted on `reaper`'s queue
+    /// at monotonic timeline `ticket`. Repeated submissions on the same queue advance `ticket`
+    /// in place to the latest submission.
+    pub(crate) fn record_scratch_retire(
+        &self,
+        reaper: Arc<crate::queue::ScratchBufferReaper>,
+        ticket: u64,
+    ) {
+        let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.scratch_buffers.is_empty() {
+            return;
+        }
+        if let Some((_, existing)) = guard
+            .scratch_retire_tickets
+            .iter_mut()
+            .find(|(r, _)| Arc::ptr_eq(r, &reaper))
+        {
+            *existing = (*existing).max(ticket);
+        } else {
+            guard.scratch_retire_tickets.push((reaper, ticket));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_scratch_buffer_for_test(&self, buf_id: BufferId) {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .scratch_buffers
+            .push(buf_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_b4g4r4a4_readback_for_test(
+        &self,
+        staging_id: BufferId,
+        dst_res: Arc<ResourceInner>,
+        dst_buf_id: BufferId,
+        width: u32,
+        height: u32,
+    ) {
+        let staging_row_pitch = width * 4;
+        let staging_slice_pitch = staging_row_pitch * height;
+        let dst_row_pitch = width * 2;
+        let dst_slice_pitch = u64::from(dst_row_pitch) * u64::from(height);
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending_b4g4r4a4_readbacks
+            .push(PendingB4g4r4a4Readback {
+                staging_id,
+                staging_row_pitch,
+                staging_slice_pitch,
+                dst_res,
+                dst_buf_id,
+                dst_base_off: 0,
+                dst_row_pitch,
+                dst_slice_pitch,
+                extent: Extent3 {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            });
+    }
+
+    /// Snapshot any pending texture-to-buffer `DXGI_FORMAT_B4G4R4A4_UNORM` readback repacks
+    /// recorded on this command list so resubmission enqueues them per submission without
+    /// blocking `ExecuteCommandLists`.
+    pub(crate) fn snapshot_pending_b4g4r4a4_readbacks(&self) -> Vec<PendingB4g4r4a4Readback> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending_b4g4r4a4_readbacks.clone()
+    }
+
+    /// Apply recorded Xbox placed texture state transitions after `HostGpu::submit` succeeds.
+    pub(crate) fn apply_xbox_texture_state_transitions(&self) {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        for (backing, sub_opt, after) in &guard.pending_xbox_texture_transitions {
+            backing.update_tracked_state_range(*sub_opt, *after);
+        }
+    }
+
+    /// Apply recorded per-resource subresource-0 texture layout/state transitions after
+    /// `HostGpu::submit` succeeds.
+    pub(crate) fn apply_texture_state_transitions(&self) {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        for (inner_weak, after) in &guard.pending_texture_state_transitions {
+            if let Some(inner) = inner_weak.upgrade() {
+                inner.set_tracked_texture_state(*after);
+            }
+        }
+    }
+
+    /// Return a weak reference to the last RTV0 resource drawn on this command list (trace-only).
+    pub(crate) fn last_drawn_rtv0(&self) -> Option<Weak<ResourceInner>> {
+        if !crate::trace::d3d12_trace_enabled() {
+            return None;
+        }
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_drawn_rtv0
+            .clone()
+    }
+
+    /// Snapshot shader-visible descriptor table ranges bound on this Xbox command list so
+    /// `queue_execute_command_lists` can mirror post-bind CPU copies with `source=table` before
+    /// the full shader-visible heap scan.
+    pub(crate) fn snapshot_bound_table_ranges(&self) -> Vec<(Arc<HeapEntry>, u32, u32)> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.bound_table_ranges.clone()
+    }
+
+    /// Snapshot pending bottom-of-pipe guest-memory writes so closed command-list resubmission
+    /// re-triggers them after each execution completes on the GPU.
+    pub(crate) fn snapshot_pending_bop_writes(&self) -> Vec<PendingBottomOfPipeWrite> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending_bop_writes.clone()
+    }
+
+    /// Resolve the active `GuestMemoryPinner` from the command list's Xbox UMA importer or the
+    /// current `D3D12RuntimeContext` so deferred bottom-of-pipe writes hold a live writable pin.
+    pub(crate) fn memory_pinner(&self) -> Option<Arc<dyn crate::exports::GuestMemoryPinner>> {
+        self.uma_importer
+            .as_ref()
+            .and_then(|u| u.memory_pinner.clone())
+            .or_else(|| {
+                crate::exports::D3D12RuntimeContext::current()
+                    .and_then(|ctx| ctx.memory_pinner.clone())
+            })
+    }
+
+    /// Materialize fresh one-shot [`CommandListId`] segments by replaying the recorded host
+    /// command stream onto newly created command lists.
+    ///
+    /// For closed empty command lists (no recorded host operations), materializes a single fresh
+    /// empty one-shot command list (`create` + `begin` + `end`) so D3D12 submission and
+    /// device-lost/failure semantics are preserved without double-submitting a spent handle.
+    /// On error, any command lists created during this call are destroyed before returning.
+    ///
+    /// Returned handles are not retained on this command list; callers must destroy every
+    /// returned handle via [`HostGpu::destroy_command_list`] immediately after submitting them
+    /// (or if the batch is aborted prior to submission).
+    pub fn materialize_replay_segments(&self) -> GpuResult<Vec<CommandListId>> {
+        let (snapshot, total_ops, empty): (Vec<(CommandListKind, Vec<ReplayOp>)>, usize, bool) = {
+            let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            if !guard.closed {
+                return Err(GpuError::InvalidArgument("command list is not closed"));
+            }
+            let non_empty: Vec<(CommandListKind, Vec<ReplayOp>)> = guard
+                .segments
+                .iter()
+                .filter(|s| !s.replay_ops.is_empty())
+                .map(|s| (s.kind, s.replay_ops.clone()))
+                .collect();
+            let total_ops: usize = non_empty.iter().map(|(_, ops)| ops.len()).sum();
+            if non_empty.is_empty() {
+                let kind = guard
+                    .segments
+                    .first()
+                    .map(|s| s.kind)
+                    .unwrap_or_else(|| default_kind_for_type(guard.list_type));
+                (vec![(kind, Vec::new())], 0, true)
+            } else {
+                (non_empty, total_ops, false)
+            }
+        };
+        let host = &*self.host;
+        let mut created: Vec<CommandListId> = Vec::with_capacity(snapshot.len());
+        for (kind, ops) in snapshot {
+            let id = match host.create_command_list(kind) {
+                Ok(id) => id,
+                Err(e) => {
+                    for prev in created {
+                        host.destroy_command_list(prev);
+                    }
+                    trace_cmdlist_resubmit(
+                        total_ops,
+                        empty,
+                        crate::trace::classify_host_pipeline_error(&e),
+                    );
+                    return Err(e);
+                }
+            };
+            let replay_res = (|| -> GpuResult<()> {
+                host.begin_command_list(id)?;
+                for op in &ops {
+                    op.replay(host, id)?;
+                }
+                host.end_command_list(id)?;
+                Ok(())
+            })();
+            if let Err(e) = replay_res {
+                host.destroy_command_list(id);
+                for prev in created {
+                    host.destroy_command_list(prev);
+                }
+                trace_cmdlist_resubmit(
+                    total_ops,
+                    empty,
+                    crate::trace::classify_host_pipeline_error(&e),
+                );
+                return Err(e);
+            }
+            created.push(id);
+        }
+        trace_cmdlist_resubmit(total_ops, empty, "ok");
+        Ok(created)
+    }
+
+    /// Return a read-only snapshot of tracked Xbox extension slot 131/132 state.
+    #[must_use]
+    pub fn xbox_ext_state_snapshot(&self) -> XboxCmdlistExtStateSnapshot {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        XboxCmdlistExtStateSnapshot {
+            slot_131_a1: guard.ext_slot_131.map(|(a1, _)| a1),
+            slot_131_a2: guard.ext_slot_131.map(|(_, a2)| a2),
+            slot_132_a1: guard.ext_slot_132,
+            slot_131_accepted: guard.ext_slot_131_accepted,
+            slot_132_accepted: guard.ext_slot_132_accepted,
+        }
+    }
+}
+
+impl Drop for CommandListState {
+    fn drop(&mut self) {
+        let this = self.com_this.load(Ordering::Acquire);
+        if this != 0 {
+            unregister_cmdlist(this as *mut c_void);
+        }
+        let (segs, pending, was_submitted, mut retire_tickets) = {
+            let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            let segs: Vec<Segment> = guard.segments.drain(..).collect();
+            let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
+            let retire_tickets = std::mem::take(&mut guard.scratch_retire_tickets);
+            guard.pending_b4g4r4a4_readbacks.clear();
+            guard.pending_xbox_texture_transitions.clear();
+            guard.pending_texture_state_transitions.clear();
+            guard.pending_bop_writes.clear();
+            guard.bound_table_ranges.clear();
+            (segs, pending, guard.submitted_since_reset, retire_tickets)
+        };
+        for seg in segs {
+            self.host.destroy_command_list(seg.id);
+        }
+        if !pending.is_empty() {
+            if let Some((last_reaper, last_ticket)) = retire_tickets.pop() {
+                let mut earlier_ok = true;
+                for (reaper, ticket) in retire_tickets {
+                    if reaper.wait_and_reap_ticket(ticket).is_err() {
+                        earlier_ok = false;
+                        break;
+                    }
+                }
+                if earlier_ok {
+                    last_reaper.retire(last_ticket, pending);
+                }
+            } else if was_submitted {
+                // Fallback for command lists submitted directly via raw `HostGpu::submit` outside
+                // `CommandQueue`: confirm GPU quiescence before destroying scratch buffers. On
+                // failure (e.g. device loss) skip destroying potentially in-flight handles.
+                if self.host.wait_idle().is_ok() {
+                    flush_b4g4r4a4_readbacks_for_staging(&self.host, &pending);
+                    for buf_id in pending {
+                        self.host.destroy_buffer(buf_id);
+                    }
+                }
+            } else {
+                // Never submitted: destroy scratch buffers immediately with zero `wait_idle()`.
+                for buf_id in pending {
+                    self.host.destroy_buffer(buf_id);
+                }
+            }
+        }
+    }
+}
+
+impl ComImpl for CommandListState {
+    const IIDS: &'static [GUID] = &[
+        IID_ID3D12OBJECT,
+        IID_ID3D12DEVICE_CHILD,
+        IID_ID3D12COMMAND_LIST,
+        IID_ID3D12GRAPHICS_COMMAND_LIST,
+    ];
+}
+
+/// `ID3D12GraphicsCommandList` COM object type.
+pub type ID3D12GraphicsCommandList = ComObject<ID3D12GraphicsCommandListVtbl, CommandListState>;
+fn default_kind_for_type(ty: D3D12_COMMAND_LIST_TYPE) -> CommandListKind {
+    match ty {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE => CommandListKind::Compute,
+        D3D12_COMMAND_LIST_TYPE_COPY => CommandListKind::Copy,
+        _ => CommandListKind::Graphics,
+    }
+}
+
+/// Create a new desktop `ID3D12GraphicsCommandList` COM object in the recording state.
+pub fn new_command_list(
+    host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    initial_pso: *mut c_void,
+) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
+    new_command_list_with_vtbl(
+        &CMDLIST_VTBL,
+        host,
+        descriptors,
+        buffer_addrs,
+        Arc::new(RwLock::new(HashMap::new())),
+        None,
+        list_type,
+        initial_pso,
+        false,
+    )
+}
+
+/// Create a new Xbox-origin `ID3D12GraphicsCommandList` COM object using
+/// [`ID3D12XboxGraphicsCommandListVtbl`] (`XBOX_CMDLIST_VTBL`) in the recording state.
+pub fn new_xbox_command_list(
+    host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    initial_pso: *mut c_void,
+) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
+    new_xbox_command_list_with_uma(
+        host,
+        descriptors,
+        buffer_addrs,
+        dual_depth_uav_textures,
+        None,
+        list_type,
+        initial_pso,
+    )
+}
+
+/// Create a new Xbox-origin `ID3D12GraphicsCommandList` COM object with an optional shared
+/// [`UmaAutoImporter`] for zero-copy UMA guest-VA buffer resolution.
+pub fn new_xbox_command_list_with_uma(
+    host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
+    uma_importer: Option<Arc<UmaAutoImporter>>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    initial_pso: *mut c_void,
+) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
+    // SAFETY: `ID3D12XboxGraphicsCommandListVtbl` and `ID3D12GraphicsCommandListVtbl` are both
+    // `#[repr(C)]` structs of exactly 256 non-null `extern "win64"` function pointers (verified by
+    // compile-time assertions above). `ComObject::new` stores the pointer (or copies 256 `usize`
+    // words when wrapping), and `IUnknown` slots `0..=2` use
+    // `unknown_vtbl::<ID3D12GraphicsCommandListVtbl, CommandListState>()` so `Release` drops the
+    // exact same `ComObject<ID3D12GraphicsCommandListVtbl, CommandListState>` allocation. No Rust
+    // code dereferences shifted desktop fields through `obj.vtbl` on an Xbox command list.
+    let vtbl: &'static ID3D12GraphicsCommandListVtbl = unsafe {
+        &*(&XBOX_CMDLIST_VTBL as *const ID3D12XboxGraphicsCommandListVtbl
+            as *const ID3D12GraphicsCommandListVtbl)
+    };
+    new_command_list_with_vtbl(
+        vtbl,
+        host,
+        descriptors,
+        buffer_addrs,
+        dual_depth_uav_textures,
+        uma_importer,
+        list_type,
+        initial_pso,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn new_command_list_with_vtbl(
+    vtbl: &'static ID3D12GraphicsCommandListVtbl,
+    host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
+    uma_importer: Option<Arc<UmaAutoImporter>>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    initial_pso: *mut c_void,
+    is_xbox: bool,
+) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
+    let kind = default_kind_for_type(list_type);
+    let id = host.create_command_list(kind)?;
+    if let Err(e) = host.begin_command_list(id) {
+        host.destroy_command_list(id);
+        return Err(e);
+    }
+    let rec = Recording {
+        list_type,
+        segments: vec![Segment {
+            id,
+            kind,
+            ended: false,
+            replay_ops: Vec::new(),
+        }],
+        scratch_buffers: Vec::new(),
+        scratch_retire_tickets: Vec::new(),
+        pending_b4g4r4a4_readbacks: Vec::new(),
+        pending_xbox_texture_transitions: Vec::new(),
+        pending_texture_state_transitions: Vec::new(),
+        pending_bop_writes: Vec::new(),
+        bound_table_ranges: Vec::new(),
+        closed: false,
+        submitted_since_reset: false,
+        in_pass: false,
+        bound_rtvs: Vec::new(),
+        bound_rtv0_dims: None,
+        bound_rtv0_tex_id: None,
+        last_drawn_rtv0: None,
+        bound_dsv: None,
+        compute_root: PhaseRootState::default(),
+        graphics_root: PhaseRootState::default(),
+        compute_pso: None,
+        graphics_pso: None,
+        bound_graphics_variant: None,
+        topology: None,
+        raw_topology: 0,
+        descriptor_heaps: Vec::new(),
+        viewports: Vec::new(),
+        scissors: Vec::new(),
+        stencil_ref: None,
+        blend_factor: None,
+        vertex_buffers: Vec::new(),
+        guest_vertex_buffers: BTreeMap::new(),
+        index_buffer: None,
+        guest_index_buffer: None,
+        last_error: None,
+        ext_slot_131: None,
+        ext_slot_132: None,
+        ext_slot_131_accepted: 0,
+        ext_slot_132_accepted: 0,
+    };
+    let ptr = ComObject::new(
+        vtbl,
+        CommandListState {
+            inline_header_scratch: std::array::from_fn(|_| AtomicU64::new(0)),
+            host,
+            descriptors,
+            buffer_addrs,
+            dual_depth_uav_textures,
+            uma_importer,
+            is_xbox,
+            recording: Mutex::new(rec),
+            com_this: AtomicUsize::new(0),
+        },
+    );
+    let this = ptr.as_void_ptr();
+    ptr.state.com_this.store(this as usize, Ordering::Release);
+    register_cmdlist(this);
+    if !initial_pso.is_null() {
+        // SAFETY: Caller passed a valid `ID3D12PipelineState` or null.
+        unsafe { cmd_set_pipeline_state(ptr.as_void_ptr(), initial_pso) };
+    }
+    Ok(ptr)
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn cmd_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+    // SAFETY: Valid command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        return 0;
+    };
+    obj.state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .list_type
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
+    // SAFETY: Valid command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        crate::trace::record_cmdlist_close_error();
+        crate::trace::trace_cmdlist_lifecycle_error("Close", "null_this");
+        return E_INVALIDARG;
+    };
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if rec.closed {
+        crate::trace::record_cmdlist_close_error();
+        crate::trace::trace_cmdlist_lifecycle_error("Close", "already_closed");
+        return E_INVALIDARG;
+    }
+    rec.end_pass_if_active(&*obj.state.host);
+    if let Some(seg) = rec.segments.last_mut() {
+        if !seg.ended {
+            let r = obj.state.host.end_command_list(seg.id);
+            seg.ended = true;
+            rec.record_err(r);
+        }
+    }
+    rec.closed = true;
+    if let Some(err) = rec.last_error.as_ref() {
+        crate::trace::record_cmdlist_close_error();
+        crate::trace::trace_cmdlist_lifecycle_error(
+            "Close",
+            crate::trace::classify_host_pipeline_error(err),
+        );
+        E_FAIL
+    } else {
+        S_OK
+    }
+}
+}
+
+/// Shared reset implementation for standard `ID3D12GraphicsCommandList::Reset` (slot 10) and
+/// Xbox `ResetX` (slot 139).
+unsafe fn cmd_reset_inner(
+    this: *mut c_void,
+    _allocator: *mut c_void,
+    initial_pso: *mut c_void,
+) -> HRESULT {
+    // SAFETY: Valid command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        crate::trace::record_cmdlist_reset_error();
+        crate::trace::trace_cmdlist_lifecycle_error("Reset", "null_this");
+        return E_INVALIDARG;
+    };
+    let (has_scratch, was_submitted, earlier_tickets) = {
+        let rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let has_scratch = !rec.scratch_buffers.is_empty();
+        let earlier = if has_scratch && rec.scratch_retire_tickets.len() > 1 {
+            rec.scratch_retire_tickets[..rec.scratch_retire_tickets.len() - 1].to_vec()
+        } else {
+            Vec::new()
+        };
+        (
+            has_scratch,
+            rec.submitted_since_reset && rec.scratch_retire_tickets.is_empty(),
+            earlier,
+        )
+    };
+    if has_scratch {
+        if !earlier_tickets.is_empty() {
+            // Multi-queue resubmission: wait only on earlier queues' fences before retiring
+            // scratch buffers onto the last queue's reaper. On failure, leave the list intact.
+            for (reaper, ticket) in earlier_tickets {
+                if reaper.wait_and_reap_ticket(ticket).is_err() {
+                    crate::trace::record_cmdlist_reset_error();
+                    crate::trace::trace_cmdlist_lifecycle_error(
+                        "Reset",
+                        "scratch_fence_wait_failed",
+                    );
+                    return E_FAIL;
+                }
+            }
+        } else if was_submitted {
+            // Fallback for command lists submitted directly via raw `HostGpu::submit` outside
+            // `CommandQueue`: wait for GPU quiescence before resetting/destroying scratch buffers.
+            if obj.state.host.wait_idle().is_err() {
+                crate::trace::record_cmdlist_reset_error();
+                crate::trace::trace_cmdlist_lifecycle_error("Reset", "wait_idle_failed");
+                return E_FAIL;
+            }
+        }
+    }
+    let (drained, retire_tickets, submitted_without_tickets, begin_err) = {
+        let mut rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for seg in rec.segments.drain(1..) {
+            obj.state.host.destroy_command_list(seg.id);
+        }
+        let wanted = default_kind_for_type(rec.list_type);
+        let seg_id = if let Some(seg) = rec.segments.first_mut() {
+            let _ = obj.state.host.reset_command_list(seg.id);
+            seg.ended = false;
+            seg.replay_ops.clear();
+            seg.id
+        } else {
+            let Ok(id) = obj.state.host.create_command_list(wanted) else {
+                crate::trace::record_cmdlist_reset_error();
+                crate::trace::trace_cmdlist_lifecycle_error("Reset", "create_segment_failed");
+                return E_FAIL;
+            };
+            rec.segments.push(Segment {
+                id,
+                kind: wanted,
+                ended: false,
+                replay_ops: Vec::new(),
+            });
+            id
+        };
+        let drained: Vec<BufferId> = rec.scratch_buffers.drain(..).collect();
+        let retire_tickets = std::mem::take(&mut rec.scratch_retire_tickets);
+        let submitted_without_tickets = rec.submitted_since_reset && retire_tickets.is_empty();
+        rec.pending_b4g4r4a4_readbacks.clear();
+        rec.pending_xbox_texture_transitions.clear();
+        rec.pending_texture_state_transitions.clear();
+        rec.pending_bop_writes.clear();
+        rec.bound_table_ranges.clear();
+        let begin_err = obj.state.host.begin_command_list(seg_id).is_err();
+        if !begin_err {
+            rec.closed = false;
+            rec.submitted_since_reset = false;
+            rec.in_pass = false;
+            rec.bound_rtvs.clear();
+            rec.bound_rtv0_dims = None;
+            rec.bound_rtv0_tex_id = None;
+            rec.last_drawn_rtv0 = None;
+            rec.bound_dsv = None;
+            rec.compute_root.clear();
+            rec.graphics_root.clear();
+            rec.compute_pso = None;
+            rec.graphics_pso = None;
+            rec.bound_graphics_variant = None;
+            rec.topology = None;
+            rec.raw_topology = 0;
+            rec.descriptor_heaps.clear();
+            rec.viewports.clear();
+            rec.scissors.clear();
+            rec.stencil_ref = None;
+            rec.blend_factor = None;
+            rec.vertex_buffers.clear();
+            rec.guest_vertex_buffers.clear();
+            rec.index_buffer = None;
+            rec.guest_index_buffer = None;
+            rec.last_error = None;
+            rec.ext_slot_131 = None;
+            rec.ext_slot_132 = None;
+            rec.ext_slot_131_accepted = 0;
+            rec.ext_slot_132_accepted = 0;
+            obj.state.zero_inline_header_scratch();
+        }
+        (
+            drained,
+            retire_tickets,
+            submitted_without_tickets,
+            begin_err,
+        )
+    };
+    if !drained.is_empty() {
+        let mut retire_tickets = retire_tickets;
+        if let Some((last_reaper, last_ticket)) = retire_tickets.pop() {
+            last_reaper.retire(last_ticket, drained);
+        } else if submitted_without_tickets {
+            flush_b4g4r4a4_readbacks_for_staging(&obj.state.host, &drained);
+            for buf_id in drained {
+                obj.state.host.destroy_buffer(buf_id);
+            }
+        } else {
+            for buf_id in drained {
+                obj.state.host.destroy_buffer(buf_id);
+            }
+        }
+    }
+    if begin_err {
+        crate::trace::record_cmdlist_reset_error();
+        crate::trace::trace_cmdlist_lifecycle_error("Reset", "begin_failed");
+        return E_FAIL;
+    }
+    if !initial_pso.is_null() {
+        // SAFETY: Valid `ID3D12PipelineState` or null.
+        unsafe { cmd_set_pipeline_state(this, initial_pso) };
+    }
+    S_OK
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn cmd_reset(
+    this: *mut c_void,
+    allocator: *mut c_void,
+    initial_pso: *mut c_void,
+) -> HRESULT {
+    // SAFETY: Caller passes a valid command list pointer and optional PSO pointer.
+    unsafe { cmd_reset_inner(this, allocator, initial_pso) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
+    // SAFETY: Valid command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        return;
+    };
+    {
+        let mut rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        rec.end_pass_if_active(&*obj.state.host);
+        rec.bound_rtvs.clear();
+        rec.bound_rtv0_dims = None;
+        rec.bound_rtv0_tex_id = None;
+        rec.last_drawn_rtv0 = None;
+        rec.bound_dsv = None;
+        rec.compute_root.clear();
+        rec.graphics_root.clear();
+        rec.compute_pso = None;
+        rec.graphics_pso = None;
+        rec.bound_graphics_variant = None;
+        rec.topology = None;
+        rec.raw_topology = 0;
+        rec.descriptor_heaps.clear();
+        rec.stencil_ref = None;
+        rec.blend_factor = None;
+        rec.vertex_buffers.clear();
+        rec.guest_vertex_buffers.clear();
+        rec.index_buffer = None;
+        rec.guest_index_buffer = None;
+        rec.ext_slot_131 = None;
+        rec.ext_slot_132 = None;
+        rec.ext_slot_131_accepted = 0;
+        rec.ext_slot_132_accepted = 0;
+        rec.pending_texture_state_transitions.clear();
+        rec.pending_bop_writes.clear();
+        rec.bound_table_ranges.clear();
+        obj.state.zero_inline_header_scratch();
+    }
+    if !pso.is_null() {
+        // SAFETY: Valid PSO pointer.
+        unsafe { cmd_set_pipeline_state(this, pso) };
+    }
+}
+}
