@@ -24,6 +24,8 @@ use std::time::Duration;
 
 #[test]
 fn boot_probe_map_init_and_entry_stages_work_on_synthetic_szvd() {
+    #[cfg(target_arch = "x86_64")]
+    let _trace_lock = TRACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = std::env::temp_dir().join(format!("nyxia-boot-probe-test-{}", std::process::id()));
     let src_dir = tmp.join("src");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -138,6 +140,7 @@ fn boot_probe_map_init_and_entry_stages_work_on_synthetic_szvd() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn boot_probe_entry_get_module_handle_null_returns_pe_lfanew() {
+    let _trace_lock = TRACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp =
         std::env::temp_dir().join(format!("nyxia-boot-probe-gmh-test-{}", std::process::id()));
     let src_dir = tmp.join("src");

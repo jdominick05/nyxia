@@ -195,6 +195,15 @@ pub(crate) fn build_launch_probe_summary(
     }
 }
 
+/// Bounded wait for in-flight cache saves during `--launch` close/timeout teardown.
+///
+/// `CacheSaverSlots::wait_for_active_flush` returns immediately via condvar once active flushes
+/// reach zero, so small or fast saves exit without waiting for this full budget. The larger bound
+/// allows multi-GiB `VkPipelineCache` writes to finish atomic persistence instead of abandoning
+/// them mid-write on CLI exit (at the explicit tradeoff that a stuck flush delays exit by up to
+/// 60 seconds).
+pub(crate) const CLI_LAUNCH_CACHE_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Idempotently stop a `--launch` session, flush caches and readbacks, finalize requested PNG
 /// dumps, and write `--probe-summary-json` when configured.
 ///
@@ -226,7 +235,7 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
     win.session.frame_sink.flush_pending_readbacks();
     win.session.stop();
     let _ = win.session.wait_for_teardown(Duration::from_secs(5));
-    let _ = win.session.flush_caches(Duration::from_secs(2));
+    let _ = win.session.flush_caches(CLI_LAUNCH_CACHE_FLUSH_TIMEOUT);
 
     let nonblack_outcome = if let Some(mut dumper) = cli_state.nonblack_dumper.take() {
         let mut res = dumper.finish();
