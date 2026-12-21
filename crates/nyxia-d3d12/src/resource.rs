@@ -10,7 +10,8 @@ use std::time::Instant;
 
 use gantry_host_api::command::Extent3;
 use gantry_host_api::resource::{
-    Format, MemoryClass, ResourceState as GpuResourceState, TextureDesc, TextureUsage,
+    BufferDesc, BufferUsage, Format, MemoryClass, ResourceState as GpuResourceState, TextureAspect,
+    TextureDesc, TextureUsage,
 };
 use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu, TextureId};
 
@@ -58,7 +59,8 @@ pub type DualDepthUavRegistry = RwLock<HashMap<TextureId, Arc<DualDepthUavState>
 pub struct DualDepthUavState {
     /// Primary depth texture ID (created without `unordered_access`).
     pub depth_id: TextureId,
-    /// Primary depth format (`Format::D16Unorm` or `Format::D32Float`).
+    /// Primary depth format (`Format::D16Unorm`, `Format::D32Float`, `Format::D24UnormS8Uint`,
+    /// or `Format::D32FloatS8Uint`).
     pub depth_format: Format,
     /// Texture dimension (`D3D12_RESOURCE_DIMENSION_TEXTURE1D` or `TEXTURE2D`).
     pub dimension: u32,
@@ -72,6 +74,8 @@ pub struct DualDepthUavState {
     pub mip_levels: u32,
     /// Lazily created, format-locked storage companion texture `(id, format)`.
     pub storage: Mutex<Option<(TextureId, Format)>>,
+    /// Lazily created device-local staging buffer for combined depth-stencil plane sync copies.
+    pub staging_buffer: Mutex<Option<BufferId>>,
     /// Whether at least one depth-format SRV has been written against `depth_id`.
     pub has_depth_srv: AtomicBool,
     /// Whether at least one color-format SRV has been written against `storage_id`.
@@ -117,26 +121,36 @@ impl DualDepthUavState {
             depth_or_array: layers,
             mip_levels: mips,
             storage: Mutex::new(None),
+            staging_buffer: Mutex::new(None),
             has_depth_srv: AtomicBool::new(false),
             has_storage_srv: AtomicBool::new(false),
             coherence: Mutex::new(coherence),
         }
     }
 
+    /// Return the single texture aspect copied between `depth_format` and `storage_fmt`,
+    /// or `None` when `storage_fmt` is not a compatible companion format for `depth_format`.
+    pub const fn storage_sync_aspect(
+        depth_format: Format,
+        storage_fmt: Format,
+    ) -> Option<TextureAspect> {
+        match (depth_format, storage_fmt) {
+            (Format::D16Unorm, Format::R16Unorm | Format::R16Uint | Format::R16Float)
+            | (Format::D32Float, Format::R32Float | Format::R32Uint | Format::R32Sint)
+            | (Format::D32FloatS8Uint, Format::R32Float | Format::R32Uint | Format::R32Sint)
+            | (Format::D24UnormS8Uint, Format::R32Uint) => Some(TextureAspect::Depth),
+            (
+                Format::D32FloatS8Uint | Format::D24UnormS8Uint,
+                Format::R8Uint | Format::R8Unorm | Format::R8Sint,
+            ) => Some(TextureAspect::Stencil),
+            _ => None,
+        }
+    }
+
     /// Return `true` when `requested` is a valid bit-compatible color companion format for
     /// `depth_format`.
     pub const fn compatible_storage_format(depth_format: Format, requested: Format) -> bool {
-        match depth_format {
-            Format::D16Unorm => matches!(
-                requested,
-                Format::R16Unorm | Format::R16Uint | Format::R16Float
-            ),
-            Format::D32Float => matches!(
-                requested,
-                Format::R32Float | Format::R32Uint | Format::R32Sint
-            ),
-            _ => false,
-        }
+        Self::storage_sync_aspect(depth_format, requested).is_some()
     }
 
     /// Return the currently locked storage companion `(TextureId, Format)`, if allocated.
@@ -210,6 +224,52 @@ impl DualDepthUavState {
         })?;
         *guard = Some((id, requested_fmt));
         Ok((id, requested_fmt))
+    }
+
+    /// Lazily allocate a device-local staging buffer sized for one mip-0 slice of `copy_aspect`
+    /// when synchronizing a combined depth-stencil dual resource via buffer copies.
+    pub fn ensure_staging_buffer(
+        &self,
+        host: &dyn HostGpu,
+        copy_aspect: TextureAspect,
+    ) -> Result<BufferId, &'static str> {
+        let mut guard = self
+            .staging_buffer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(id) = *guard {
+            return Ok(id);
+        }
+        let unit = u64::from(
+            self.depth_format
+                .texel_size(copy_aspect)
+                .ok_or("unsupported_staging_aspect")?,
+        );
+        let size = u64::from(self.width)
+            .checked_mul(u64::from(self.height))
+            .and_then(|px| px.checked_mul(unit))
+            .ok_or("staging_size_overflow")?
+            .max(4)
+            .next_multiple_of(4);
+        let buf_desc = BufferDesc::new(
+            size,
+            BufferUsage {
+                copy_source: true,
+                copy_dest: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Device)
+        .starting_in(GpuResourceState::Common);
+        let id = host.create_buffer(&buf_desc).map_err(|err| match err {
+            GpuError::InvalidArgument(_) => "host_invalid_arg",
+            GpuError::Unsupported(_) => "host_unsupported",
+            GpuError::OutOfMemory => "host_oom",
+            GpuError::DeviceLost => "host_device_lost",
+            _ => "host_create_staging_failed",
+        })?;
+        *guard = Some(id);
+        Ok(id)
     }
 }
 
@@ -1034,6 +1094,14 @@ impl Drop for ResourceInner {
                         .take()
                     {
                         self.host.destroy_texture(storage_id);
+                    }
+                    if let Some(staging_id) = dual
+                        .staging_buffer
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                    {
+                        self.host.destroy_buffer(staging_id);
                     }
                 }
                 self.host.destroy_texture(id);
