@@ -279,6 +279,9 @@ fn drive_frame_present(
     request_stop: impl FnOnce(),
     emit: impl FnOnce(String),
 ) {
+    // Serialize state transitions together with Start/End FFI calls so concurrent presents
+    // cannot observe `End` acquiring the lock ahead of `Start`.
+    let op_guard = op_lock.lock().unwrap_or_else(|p| p.into_inner());
     let action = {
         let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
         guard.step(frame_index, total_draws, config)
@@ -290,11 +293,9 @@ fn drive_frame_present(
             total_draws,
             prev_frame_draws,
         } => {
-            // Serialize Start vs End without holding `state` across host waits or FFI calls.
-            let _op = op_lock.lock().unwrap_or_else(|p| p.into_inner());
             wait_idle();
             start_capture();
-            drop(_op);
+            drop(op_guard);
             emit(format!(
                 "[nyxia-d3d12] renderdoc_capture action=start frame_index={frame_index} total_draws={total_draws} prev_frame_draws={prev_frame_draws}"
             ));
@@ -304,10 +305,9 @@ fn drive_frame_present(
             start_frame,
             draws_in_frame,
         } => {
-            let _op = op_lock.lock().unwrap_or_else(|p| p.into_inner());
             wait_idle();
             let result = end_capture();
-            drop(_op);
+            drop(op_guard);
             let file_display = result.path.as_deref().unwrap_or("<none>");
             emit(format!(
                 "[nyxia-d3d12] renderdoc_capture action=end ok={} start_frame={start_frame} frame_index={frame_index} draws_in_frame={draws_in_frame} num_captures={} file={file_display}",
