@@ -20915,6 +20915,329 @@ mod tests {
                 assert_eq!(coh[0].stencil_plane.dirty, DirtyState::DepthDirty);
             }
 
+            // Regression (#471 P1): CopyDest pre-sync + per-plane CopyTextureRegion destination
+            // marking must preserve untouched plane's pending StorageDirty sync in both directions.
+            {
+                use crate::types::{
+                    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD,
+                    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DIMENSION_BUFFER,
+                    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
+                    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                };
+
+                let upload_props = D3D12_HEAP_PROPERTIES {
+                    ty: D3D12_HEAP_TYPE_UPLOAD,
+                    ..Default::default()
+                };
+                let upload_desc = D3D12_RESOURCE_DESC {
+                    dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    alignment: 0,
+                    width: 4096,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: DXGI_FORMAT_UNKNOWN,
+                    sample_desc: DXGI_SAMPLE_DESC {
+                        count: 1,
+                        quality: 0,
+                    },
+                    layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    flags: 0,
+                };
+                let mut upload_buf: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    unsafe {
+                        ((*dev.vtbl).create_committed_resource)(
+                            dev_ptr,
+                            &upload_props,
+                            0,
+                            &upload_desc,
+                            D3D12_RESOURCE_STATE_GENERIC_READ,
+                            std::ptr::null(),
+                            &crate::com::IID_ID3D12RESOURCE,
+                            &mut upload_buf,
+                        )
+                    },
+                    S_OK
+                );
+                let src_loc_depth = D3D12_TEXTURE_COPY_LOCATION::placed_footprint(
+                    upload_buf,
+                    D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        offset: 0,
+                        format: DXGI_FORMAT_R32_FLOAT,
+                        width: 8,
+                        height: 8,
+                        depth: 1,
+                        row_pitch: 256,
+                    },
+                );
+                let src_loc_stencil = D3D12_TEXTURE_COPY_LOCATION::placed_footprint(
+                    upload_buf,
+                    D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        offset: 0,
+                        format: DXGI_FORMAT_R8_UINT,
+                        width: 8,
+                        height: 8,
+                        depth: 1,
+                        row_pitch: 256,
+                    },
+                );
+                let dst_loc_depth = D3D12_TEXTURE_COPY_LOCATION::subresource(res_s_first, 0);
+                let dst_loc_stencil = D3D12_TEXTURE_COPY_LOCATION::subresource(res_s_first, 1);
+                let to_copy_dest = D3D12_RESOURCE_BARRIER::transition(
+                    res_s_first,
+                    0,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                let back_to_uav = D3D12_RESOURCE_BARRIER::transition(
+                    res_s_first,
+                    0,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+
+                // (1) Stencil StorageDirty + CopyDest barrier + depth-plane CopyTextureRegion -> UAV.
+                host.rec().ops.clear();
+                {
+                    let mut coh = dual_s_first.coherence.lock().unwrap();
+                    coh[0].depth_state = ResourceState::DepthStencilWrite;
+                    coh[0].depth_plane.dirty = DirtyState::Clean;
+                    coh[0].depth_plane.storage_state = ResourceState::UnorderedAccess;
+                    coh[0].stencil_plane.dirty = DirtyState::StorageDirty;
+                    coh[0].stencil_plane.storage_state = ResourceState::UnorderedAccess;
+                }
+                unsafe {
+                    (xbox_plane_vtbl.resource_barrier)(plane_list_ptr, 1, &to_copy_dest);
+                    (xbox_plane_vtbl.copy_texture_region)(
+                        plane_list_ptr,
+                        &dst_loc_depth,
+                        0,
+                        0,
+                        0,
+                        &src_loc_depth,
+                        std::ptr::null(),
+                    );
+                    (xbox_plane_vtbl.resource_barrier)(plane_list_ptr, 1, &back_to_uav);
+                }
+                {
+                    let rec = host.rec();
+                    let stencil_pull_idx = rec
+                        .ops
+                        .iter()
+                        .position(|op| {
+                            matches!(
+                                op,
+                                HostOp::CopyBufToTex(c)
+                                    if c.buffer == plane_staging_id
+                                        && c.texture.texture == dual_s_first.depth_id
+                                        && c.texture.subresource.aspect == TextureAspect::Stencil
+                            )
+                        })
+                        .expect("CopyDest must pre-sync pending stencil StorageDirty -> depth_id");
+                    let depth_copy_idx = rec
+                        .ops
+                        .iter()
+                        .position(|op| {
+                            matches!(
+                                op,
+                                HostOp::CopyBufToTex(c)
+                                    if c.buffer != plane_staging_id
+                                        && c.texture.texture == dual_s_first.depth_id
+                                        && c.texture.subresource.aspect == TextureAspect::Depth
+                            )
+                        })
+                        .expect("expected depth-plane buffer->texture CopyTextureRegion");
+                    assert!(
+                        stencil_pull_idx < depth_copy_idx,
+                        "stencil pre-sync must precede depth copy"
+                    );
+                    assert!(rec.ops[depth_copy_idx + 1..].iter().any(|op| matches!(
+                        op,
+                        HostOp::CopyBufToTex(c)
+                            if c.buffer == plane_staging_id
+                                && c.texture.texture == sf_stencil_id
+                                && c.texture.subresource.aspect == TextureAspect::Color
+                    )));
+                    assert!(rec.ops[depth_copy_idx + 1..].iter().any(|op| matches!(
+                        op,
+                        HostOp::CopyBufToTex(c)
+                            if c.buffer == plane_staging_id
+                                && c.texture.texture == sf_depth_id
+                                && c.texture.subresource.aspect == TextureAspect::Color
+                    )));
+                }
+
+                // (2) Symmetric: depth StorageDirty + CopyDest barrier + stencil-plane CopyTextureRegion -> UAV.
+                host.rec().ops.clear();
+                {
+                    let mut coh = dual_s_first.coherence.lock().unwrap();
+                    coh[0].depth_state = ResourceState::DepthStencilWrite;
+                    coh[0].depth_plane.dirty = DirtyState::StorageDirty;
+                    coh[0].depth_plane.storage_state = ResourceState::UnorderedAccess;
+                    coh[0].stencil_plane.dirty = DirtyState::Clean;
+                    coh[0].stencil_plane.storage_state = ResourceState::UnorderedAccess;
+                }
+                unsafe {
+                    (xbox_plane_vtbl.resource_barrier)(plane_list_ptr, 1, &to_copy_dest);
+                    (xbox_plane_vtbl.copy_texture_region)(
+                        plane_list_ptr,
+                        &dst_loc_stencil,
+                        0,
+                        0,
+                        0,
+                        &src_loc_stencil,
+                        std::ptr::null(),
+                    );
+                    (xbox_plane_vtbl.resource_barrier)(plane_list_ptr, 1, &back_to_uav);
+                }
+                {
+                    let rec = host.rec();
+                    let depth_pull_idx = rec
+                        .ops
+                        .iter()
+                        .position(|op| {
+                            matches!(
+                                op,
+                                HostOp::CopyBufToTex(c)
+                                    if c.buffer == plane_staging_id
+                                        && c.texture.texture == dual_s_first.depth_id
+                                        && c.texture.subresource.aspect == TextureAspect::Depth
+                            )
+                        })
+                        .expect("CopyDest must pre-sync pending depth StorageDirty -> depth_id");
+                    let stencil_copy_idx = rec
+                        .ops
+                        .iter()
+                        .position(|op| {
+                            matches!(
+                                op,
+                                HostOp::CopyBufToTex(c)
+                                    if c.buffer != plane_staging_id
+                                        && c.texture.texture == dual_s_first.depth_id
+                                        && c.texture.subresource.aspect == TextureAspect::Stencil
+                            )
+                        })
+                        .expect("expected stencil-plane buffer->texture CopyTextureRegion");
+                    assert!(
+                        depth_pull_idx < stencil_copy_idx,
+                        "depth pre-sync must precede stencil copy"
+                    );
+                    assert!(rec.ops[stencil_copy_idx + 1..].iter().any(|op| matches!(
+                        op,
+                        HostOp::CopyBufToTex(c)
+                            if c.buffer == plane_staging_id
+                                && c.texture.texture == sf_depth_id
+                                && c.texture.subresource.aspect == TextureAspect::Color
+                    )));
+                    assert!(rec.ops[stencil_copy_idx + 1..].iter().any(|op| matches!(
+                        op,
+                        HostOp::CopyBufToTex(c)
+                            if c.buffer == plane_staging_id
+                                && c.texture.texture == sf_stencil_id
+                                && c.texture.subresource.aspect == TextureAspect::Color
+                    )));
+                }
+
+                // (3) Without intervening CopyDest barrier, single-plane CopyTextureRegion marks ONLY
+                //     the copied plane DepthDirty and leaves the untouched plane's StorageDirty intact.
+                host.rec().ops.clear();
+                {
+                    let mut coh = dual_s_first.coherence.lock().unwrap();
+                    coh[0].depth_state = ResourceState::CopyDest;
+                    coh[0].depth_plane.dirty = DirtyState::Clean;
+                    coh[0].stencil_plane.dirty = DirtyState::StorageDirty;
+                }
+                unsafe {
+                    (xbox_plane_vtbl.copy_texture_region)(
+                        plane_list_ptr,
+                        &dst_loc_depth,
+                        0,
+                        0,
+                        0,
+                        &src_loc_depth,
+                        std::ptr::null(),
+                    );
+                }
+                {
+                    let coh = dual_s_first.coherence.lock().unwrap();
+                    assert_eq!(coh[0].depth_plane.dirty, DirtyState::DepthDirty);
+                    assert_eq!(coh[0].stencil_plane.dirty, DirtyState::StorageDirty);
+                }
+                assert!(!host.rec().ops.iter().any(|op| matches!(
+                    op,
+                    HostOp::CopyTexToBuf(c) if c.texture.texture == sf_stencil_id
+                )));
+
+                host.rec().ops.clear();
+                {
+                    let mut coh = dual_s_first.coherence.lock().unwrap();
+                    coh[0].depth_state = ResourceState::CopyDest;
+                    coh[0].depth_plane.dirty = DirtyState::StorageDirty;
+                    coh[0].stencil_plane.dirty = DirtyState::Clean;
+                }
+                unsafe {
+                    (xbox_plane_vtbl.copy_texture_region)(
+                        plane_list_ptr,
+                        &dst_loc_stencil,
+                        0,
+                        0,
+                        0,
+                        &src_loc_stencil,
+                        std::ptr::null(),
+                    );
+                }
+                {
+                    let coh = dual_s_first.coherence.lock().unwrap();
+                    assert_eq!(coh[0].depth_plane.dirty, DirtyState::StorageDirty);
+                    assert_eq!(coh[0].stencil_plane.dirty, DirtyState::DepthDirty);
+                }
+                assert!(!host.rec().ops.iter().any(|op| matches!(
+                    op,
+                    HostOp::CopyTexToBuf(c) if c.texture.texture == sf_depth_id
+                )));
+
+                // (4) CopyResource destination pre-syncs pending stencil StorageDirty before copying.
+                host.rec().ops.clear();
+                {
+                    let mut coh = dual_s_first.coherence.lock().unwrap();
+                    coh[0].depth_state = ResourceState::Common;
+                    coh[0].depth_plane.dirty = DirtyState::Clean;
+                    coh[0].stencil_plane.dirty = DirtyState::StorageDirty;
+                    coh[0].stencil_plane.storage_state = ResourceState::UnorderedAccess;
+                }
+                unsafe {
+                    (xbox_plane_vtbl.copy_resource)(plane_list_ptr, res_s_first, res_d_first);
+                }
+                {
+                    let rec = host.rec();
+                    let stencil_pull_idx = rec
+                        .ops
+                        .iter()
+                        .position(|op| {
+                            matches!(
+                                op,
+                                HostOp::CopyBufToTex(c)
+                                    if c.buffer == plane_staging_id
+                                        && c.texture.texture == dual_s_first.depth_id
+                                        && c.texture.subresource.aspect == TextureAspect::Stencil
+                            )
+                        })
+                        .expect("CopyResource dst must pre-sync pending stencil StorageDirty");
+                    let copy_idx = rec
+                        .ops
+                        .iter()
+                        .position(|op| matches!(op, HostOp::CopyTex))
+                        .expect("expected CopyResource CopyTex");
+                    assert!(
+                        stencil_pull_idx < copy_idx,
+                        "dst stencil pre-sync must precede CopyResource CopyTex"
+                    );
+                }
+
+                release_com(upload_buf);
+            }
+
             assert_eq!(unsafe { ((*plane_list.vtbl).close)(plane_list_ptr) }, S_OK);
             release_com(plane_list_ptr);
             release_com(res_s_first);

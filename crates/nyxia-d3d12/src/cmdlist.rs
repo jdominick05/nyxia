@@ -3977,6 +3977,20 @@ fn apply_dual_transition(
             );
         }
         ResourceState::CopyDest => {
+            synced = sync_dual_range_storage_to_depth(
+                host,
+                rec,
+                cmd,
+                dual,
+                "ResourceBarrierTransition",
+                rd,
+                base_mip,
+                mip_count,
+                base_layer,
+                layer_count,
+                Some(ResourceState::CopyDest),
+                None,
+            );
             transition_dual_backing_range(
                 host,
                 rec,
@@ -4306,6 +4320,45 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                 dst_sub_index,
                 true,
             );
+            if let Some(dual) = dst_res.state.inner.dual_depth_uav.as_ref() {
+                let dst_aspect = dst_sub.subresource.aspect;
+                if matches!(dst_aspect, TextureAspect::Depth | TextureAspect::Stencil) {
+                    if let Some((storage_id, storage_fmt)) = dual.storage_for_aspect(dst_aspect) {
+                        sync_dual_plane_storage_to_depth(
+                            &*obj.state.host,
+                            &mut rec,
+                            cmd,
+                            dual,
+                            dst_aspect,
+                            storage_id,
+                            storage_fmt,
+                            "CopyTextureRegion",
+                            &dst_res.state.inner.desc,
+                            dst_sub.subresource.base_mip,
+                            1,
+                            dst_sub.subresource.base_layer,
+                            1,
+                            Some(ResourceState::CopyDest),
+                            None,
+                        );
+                    }
+                } else {
+                    sync_dual_range_storage_to_depth(
+                        &*obj.state.host,
+                        &mut rec,
+                        cmd,
+                        dual,
+                        "CopyTextureRegion",
+                        &dst_res.state.inner.desc,
+                        dst_sub.subresource.base_mip,
+                        1,
+                        dst_sub.subresource.base_layer,
+                        1,
+                        Some(ResourceState::CopyDest),
+                        None,
+                    );
+                }
+            }
             emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
             emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
             // SAFETY: `src.ty == PLACED_FOOTPRINT`.
@@ -4462,16 +4515,31 @@ unsafe extern "win64" fn cmd_copy_texture_region(
             let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
             rec.record_op(r, ReplayOp::CopyBufferToTexture(copy));
             if let Some(dual) = dst_res.state.inner.dual_depth_uav.as_ref() {
-                mark_dual_range_dirty(
-                    dual,
-                    dst_sub.subresource.base_mip,
-                    1,
-                    dst_sub.subresource.base_layer,
-                    1,
-                    DirtyState::DepthDirty,
-                    Some(ResourceState::CopyDest),
-                    None,
-                );
+                let dst_aspect = dst_sub.subresource.aspect;
+                if matches!(dst_aspect, TextureAspect::Depth | TextureAspect::Stencil) {
+                    mark_dual_plane_dirty(
+                        dual,
+                        dst_aspect,
+                        dst_sub.subresource.base_mip,
+                        1,
+                        dst_sub.subresource.base_layer,
+                        1,
+                        DirtyState::DepthDirty,
+                        Some(ResourceState::CopyDest),
+                        None,
+                    );
+                } else {
+                    mark_dual_range_dirty(
+                        dual,
+                        dst_sub.subresource.base_mip,
+                        1,
+                        dst_sub.subresource.base_layer,
+                        1,
+                        DirtyState::DepthDirty,
+                        Some(ResourceState::CopyDest),
+                        None,
+                    );
+                }
             }
         }
         // Texture -> Texture
@@ -4520,6 +4588,45 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                     None,
                 );
             }
+            if let Some(dual) = dst_res.state.inner.dual_depth_uav.as_ref() {
+                let dst_aspect = dst_sub.subresource.aspect;
+                if matches!(dst_aspect, TextureAspect::Depth | TextureAspect::Stencil) {
+                    if let Some((storage_id, storage_fmt)) = dual.storage_for_aspect(dst_aspect) {
+                        sync_dual_plane_storage_to_depth(
+                            &*obj.state.host,
+                            &mut rec,
+                            cmd,
+                            dual,
+                            dst_aspect,
+                            storage_id,
+                            storage_fmt,
+                            "CopyTextureRegion",
+                            &dst_res.state.inner.desc,
+                            dst_sub.subresource.base_mip,
+                            1,
+                            dst_sub.subresource.base_layer,
+                            1,
+                            Some(ResourceState::CopyDest),
+                            None,
+                        );
+                    }
+                } else {
+                    sync_dual_range_storage_to_depth(
+                        &*obj.state.host,
+                        &mut rec,
+                        cmd,
+                        dual,
+                        "CopyTextureRegion",
+                        &dst_res.state.inner.desc,
+                        dst_sub.subresource.base_mip,
+                        1,
+                        dst_sub.subresource.base_layer,
+                        1,
+                        Some(ResourceState::CopyDest),
+                        None,
+                    );
+                }
+            }
             emit_copy_trace(&dst_res.state.inner.desc, dst, "CopyDest", "copy_dst");
             emit_copy_trace(&src_res.state.inner.desc, src, "CopySource", "copy_src");
             let extent = box_extent.unwrap_or_else(|| {
@@ -4533,16 +4640,31 @@ unsafe extern "win64" fn cmd_copy_texture_region(
             let r = obj.state.host.copy_texture(cmd, &copy);
             rec.record_op(r, ReplayOp::CopyTexture(copy));
             if let Some(dual) = dst_res.state.inner.dual_depth_uav.as_ref() {
-                mark_dual_range_dirty(
-                    dual,
-                    dst_sub.subresource.base_mip,
-                    1,
-                    dst_sub.subresource.base_layer,
-                    1,
-                    DirtyState::DepthDirty,
-                    Some(ResourceState::CopyDest),
-                    None,
-                );
+                let dst_aspect = dst_sub.subresource.aspect;
+                if matches!(dst_aspect, TextureAspect::Depth | TextureAspect::Stencil) {
+                    mark_dual_plane_dirty(
+                        dual,
+                        dst_aspect,
+                        dst_sub.subresource.base_mip,
+                        1,
+                        dst_sub.subresource.base_layer,
+                        1,
+                        DirtyState::DepthDirty,
+                        Some(ResourceState::CopyDest),
+                        None,
+                    );
+                } else {
+                    mark_dual_range_dirty(
+                        dual,
+                        dst_sub.subresource.base_mip,
+                        1,
+                        dst_sub.subresource.base_layer,
+                        1,
+                        DirtyState::DepthDirty,
+                        Some(ResourceState::CopyDest),
+                        None,
+                    );
+                }
             }
         }
         _ => {}
@@ -4606,6 +4728,22 @@ unsafe extern "win64" fn cmd_copy_resource(
                     0,
                     dual.depth_or_array,
                     Some(ResourceState::CopySource),
+                    None,
+                );
+            }
+            if let Some(dual) = dst.state.inner.dual_depth_uav.as_ref() {
+                sync_dual_range_storage_to_depth(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    dual,
+                    "CopyResource",
+                    &dst.state.inner.desc,
+                    0,
+                    dual.mip_levels,
+                    0,
+                    dual.depth_or_array,
+                    Some(ResourceState::CopyDest),
                     None,
                 );
             }
