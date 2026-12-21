@@ -11,10 +11,11 @@ use crate::gdk::{E_INVALIDARG, S_OK};
 use crate::kernel::KernelContext;
 
 use super::gameinput::{
-    GAMEINPUT_ASYNC_ENUMERATION, GAMEINPUT_BLOCKING_ENUMERATION, GAMEINPUT_DEVICE_CONNECTED,
-    GAMEINPUT_DEVICE_INPUT_ENABLED, GAMEINPUT_E_DEVICE_DISCONNECTED, GAMEINPUT_E_DEVICE_NOT_FOUND,
-    GAMEINPUT_E_READING_NOT_FOUND, GAMEINPUT_E_REFERENCE_TOO_OLD, GAMEINPUT_KIND_GAMEPAD,
-    GAMEINPUT_KIND_KEYBOARD, GAMEINPUT_KIND_RACING_WHEEL, GAMEINPUT_NO_ENUMERATION,
+    GAMEINPUT_ASYNC_ENUMERATION, GAMEINPUT_BATTERY_NOT_PRESENT, GAMEINPUT_BLOCKING_ENUMERATION,
+    GAMEINPUT_DEVICE_CONNECTED, GAMEINPUT_DEVICE_INPUT_ENABLED, GAMEINPUT_E_DEVICE_DISCONNECTED,
+    GAMEINPUT_E_DEVICE_NOT_FOUND, GAMEINPUT_E_READING_NOT_FOUND, GAMEINPUT_E_REFERENCE_TOO_OLD,
+    GAMEINPUT_FAMILY_VIRTUAL, GAMEINPUT_KIND_GAMEPAD, GAMEINPUT_KIND_KEYBOARD,
+    GAMEINPUT_KIND_RACING_WHEEL, GAMEINPUT_NO_ENUMERATION, GameInputBatteryState,
     GameInputDeviceInfo, GameInputGamepadState, GameInputObject, IGameInputDeviceVtbl,
     IGameInputVtbl, win64_game_input_create,
 };
@@ -464,10 +465,19 @@ fn game_input_callback_token_skips_zero_and_active_tokens_on_wrap() {
 
 #[test]
 fn game_input_device_abi_info_and_find_device_from_id() {
+    assert_eq!(std::mem::size_of::<GameInputDeviceInfo>(), 0x140);
     assert_eq!(std::mem::offset_of!(GameInputDeviceInfo, device_id), 0x20);
     assert_eq!(
+        std::mem::offset_of!(GameInputDeviceInfo, supported_input),
+        0x68
+    );
+    assert_eq!(
+        std::mem::offset_of!(GameInputDeviceInfo, display_name),
+        0x128
+    );
+    assert_eq!(
         std::mem::size_of::<IGameInputDeviceVtbl>(),
-        21 * std::mem::size_of::<usize>()
+        22 * std::mem::size_of::<usize>()
     );
 
     unsafe {
@@ -496,14 +506,38 @@ fn game_input_device_abi_info_and_find_device_from_id() {
         );
         let info = (d_vtbl.get_device_info)(dev1);
         assert!(!info.is_null());
-        assert_eq!(
-            (*info).info_size as usize,
-            std::mem::size_of::<GameInputDeviceInfo>()
-        );
-        assert_eq!((*info).supported_input, GAMEINPUT_KIND_GAMEPAD);
-        assert_eq!((*info).device_family, 0);
 
-        // Safe no-op / stub checks.
+        // Raw byte-offset assertions against the public GDK v0 `GameInputDeviceInfo` layout.
+        let raw = info as *const u8;
+        assert_eq!((raw.add(0x00) as *const u32).read_unaligned(), 0x140);
+        assert_eq!(
+            (raw.add(0x60) as *const i32).read_unaligned(),
+            GAMEINPUT_FAMILY_VIRTUAL
+        );
+        assert_eq!((raw.add(0x64) as *const u32).read_unaligned(), 0); // capabilities
+        assert_eq!(
+            (raw.add(0x68) as *const u32).read_unaligned(),
+            GAMEINPUT_KIND_GAMEPAD
+        );
+        assert_eq!((raw.add(0x6C) as *const u32).read_unaligned(), 0); // supportedRumbleMotors
+        assert_eq!((raw.add(0x128) as *const usize).read_unaligned(), 0); // displayName
+        assert_eq!((raw.add(0x138) as *const usize).read_unaligned(), 0); // deviceDescriptorData
+
+        // GetBatteryState initializes the full 20-byte struct.
+        let mut battery = GameInputBatteryState {
+            charge_rate: 1.0,
+            max_charge_rate: 2.0,
+            remaining_capacity: 3.0,
+            full_charge_capacity: 4.0,
+            status: -1,
+        };
+        (d_vtbl.get_battery_state)(dev1, &mut battery);
+        assert_eq!(battery.status, GAMEINPUT_BATTERY_NOT_PRESENT);
+        assert_eq!(battery.charge_rate, 0.0);
+        assert_eq!(battery.remaining_capacity, 0.0);
+        assert_eq!(battery.full_charge_capacity, 0.0);
+
+        // Safe no-op / stub checks (including v0 slot 21 ReleaseExclusiveRawDeviceAccess).
         (d_vtbl.set_rumble_state)(dev1, std::ptr::null());
         assert!(!(d_vtbl.is_force_feedback_motor_powered_on)(dev1, 0));
         assert_eq!(
@@ -517,6 +551,7 @@ fn game_input_device_abi_info_and_find_device_from_id() {
         );
         assert!(raw_out.is_null());
         assert!(!(d_vtbl.acquire_exclusive_raw_device_access)(dev1, 0));
+        (d_vtbl.release_exclusive_raw_device_access)(dev1);
 
         // FindDeviceFromId resolves the exact same device pointer (AddRef'd).
         let mut dev2 = std::ptr::null_mut();
@@ -726,7 +761,24 @@ fn game_input_reading_history_progression_clamping_and_eviction() {
         assert_eq!(gp1.left_thumbstick_y, 1.0);
         assert_eq!(gp1.right_thumbstick_y, -1.0);
 
-        // No change -> GetCurrentReading returns the same sequence number.
+        // Re-setting identical payload via `set_gamepad_state` bumps `packet_number` only
+        // and must NOT advance the GameInput sequence number or append a duplicate entry.
+        kctx.input()
+            .set_gamepad_state(
+                0,
+                GamepadState {
+                    connected: true,
+                    packet_number: 99,
+                    buttons: 0x1000, // A
+                    left_trigger: 255,
+                    right_trigger: 0,
+                    thumb_lx: i16::MIN,
+                    thumb_ly: i16::MAX,
+                    thumb_rx: 0,
+                    thumb_ry: i16::MIN,
+                },
+            )
+            .expect("re-set identical state");
         let mut r1_dup = std::ptr::null_mut();
         assert_eq!(
             (vtbl.get_current_reading)(

@@ -49,6 +49,11 @@ pub const GAMEINPUT_ASYNC_ENUMERATION: u32 = 1;
 /// `GameInputBlockingEnumeration`.
 pub const GAMEINPUT_BLOCKING_ENUMERATION: u32 = 2;
 
+/// `GameInputFamilyVirtual` (`-1`).
+pub const GAMEINPUT_FAMILY_VIRTUAL: i32 = -1;
+/// `GameInputBatteryNotPresent` (`0`).
+pub const GAMEINPUT_BATTERY_NOT_PRESENT: i32 = 0;
+
 /// Number of gamepad reading snapshots retained per `IGameInput` instance.
 const READING_HISTORY_CAPACITY: usize = 128;
 
@@ -83,37 +88,42 @@ static VIRTUAL_GAMEPAD_INFO: LazyLock<GameInputDeviceInfo> =
         },
         device_id: VIRTUAL_GAMEPAD_DEVICE_ID,
         device_root_id: VIRTUAL_GAMEPAD_DEVICE_ID,
-        device_family: 0, // GameInputFamilyVirtual
+        device_family: GAMEINPUT_FAMILY_VIRTUAL,
+        capabilities: 0,
         supported_input: GAMEINPUT_KIND_GAMEPAD,
         supported_rumble_motors: 0,
-        supported_system_buttons: 0,
-        container_id: [0u8; 16],
-        display_name: std::ptr::null(),
-        pnp_path: std::ptr::null(),
+        input_report_count: 0,
+        output_report_count: 0,
+        feature_report_count: 0,
+        controller_axis_count: 0,
+        controller_button_count: 0,
+        controller_switch_count: 0,
+        touch_point_count: 0,
+        touch_sensor_count: 0,
+        force_feedback_motor_count: 0,
+        haptic_feedback_motor_count: 0,
+        device_string_count: 0,
+        device_descriptor_size: 0,
+        input_report_info: std::ptr::null(),
+        output_report_info: std::ptr::null(),
+        feature_report_info: std::ptr::null(),
+        controller_axis_info: std::ptr::null(),
+        controller_button_info: std::ptr::null(),
+        controller_switch_info: std::ptr::null(),
         keyboard_info: std::ptr::null(),
         mouse_info: std::ptr::null(),
-        sensors_info: std::ptr::null(),
-        controller_info: std::ptr::null(),
+        touch_sensor_info: std::ptr::null(),
+        motion_info: std::ptr::null(),
         arcade_stick_info: std::ptr::null(),
         flight_stick_info: std::ptr::null(),
         gamepad_info: std::ptr::null(),
         racing_wheel_info: std::ptr::null(),
         ui_navigation_info: std::ptr::null(),
-        force_feedback_motor_count: 0,
-        _pad_dc: 0,
         force_feedback_motor_info: std::ptr::null(),
-        haptic_feedback_motor_count: 0,
-        _pad_ec: 0,
         haptic_feedback_motor_info: std::ptr::null(),
-        input_report_count: 0,
-        _pad_fc: 0,
-        input_report_info: std::ptr::null(),
-        output_report_count: 0,
-        _pad_10c: 0,
-        output_report_info: std::ptr::null(),
-        feature_report_count: 0,
-        _pad_11c: 0,
-        feature_report_info: std::ptr::null(),
+        display_name: std::ptr::null(),
+        device_strings: std::ptr::null(),
+        device_descriptor_data: std::ptr::null(),
     });
 
 // ============================================================================
@@ -144,7 +154,23 @@ pub struct GameInputVersion {
     pub revision: u16,
 }
 
-/// Clean-room `GameInputDeviceInfo` matching the public GDK v0/v1 prefix layout.
+/// Clean-room `GameInputBatteryState` (`#[repr(C)]`, 20 bytes) matching public GDK v0.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GameInputBatteryState {
+    /// Charge rate in watt-hours (`0.0` when not present).
+    pub charge_rate: f32,
+    /// Maximum charge rate in watt-hours (`0.0` when not present).
+    pub max_charge_rate: f32,
+    /// Remaining capacity in watt-hours (`0.0` when not present).
+    pub remaining_capacity: f32,
+    /// Full charge capacity in watt-hours (`0.0` when not present).
+    pub full_charge_capacity: f32,
+    /// `GameInputBatteryStatus` value (`0` = `GameInputBatteryNotPresent`).
+    pub status: i32,
+}
+
+/// Clean-room `GameInputDeviceInfo` matching the public GDK v0 layout (`0x140` bytes).
 #[repr(C)]
 pub struct GameInputDeviceInfo {
     /// Total byte size of this `GameInputDeviceInfo` structure (`0x00`).
@@ -169,63 +195,78 @@ pub struct GameInputDeviceInfo {
     pub device_id: [u8; 32],
     /// Application-local 256-bit root device ID (`0x40`).
     pub device_root_id: [u8; 32],
-    /// `GameInputDeviceFamily` value (`0x60`; `0` = virtual).
-    pub device_family: u32,
-    /// Bitmask of supported `GameInputKind` flags (`0x64`).
+    /// `GameInputDeviceFamily` value (`0x60`; `-1` = `GameInputFamilyVirtual`).
+    pub device_family: i32,
+    /// `GameInputDeviceCapabilities` bitmask (`0x64`).
+    pub capabilities: u32,
+    /// Bitmask of supported `GameInputKind` flags (`0x68`).
     pub supported_input: u32,
-    /// Bitmask of supported rumble motors (`0x68`).
+    /// Bitmask of supported rumble motors (`0x6C`).
     pub supported_rumble_motors: u32,
-    /// Bitmask of supported system buttons (`0x6C`).
-    pub supported_system_buttons: u32,
-    /// Device container GUID (`0x70`).
-    pub container_id: [u8; 16],
-    /// Optional display name pointer (`0x80`; null on virtual device).
-    pub display_name: *const u8,
-    /// Optional PnP path pointer (`0x88`; null on virtual device).
-    pub pnp_path: *const u8,
-    /// Optional keyboard info pointer (`0x90`).
-    pub keyboard_info: *const c_void,
-    /// Optional mouse info pointer (`0x98`).
-    pub mouse_info: *const c_void,
-    /// Optional sensors info pointer (`0xA0`).
-    pub sensors_info: *const c_void,
-    /// Optional controller info pointer (`0xA8`).
-    pub controller_info: *const c_void,
-    /// Optional arcade stick info pointer (`0xB0`).
-    pub arcade_stick_info: *const c_void,
-    /// Optional flight stick info pointer (`0xB8`).
-    pub flight_stick_info: *const c_void,
-    /// Optional gamepad info pointer (`0xC0`).
-    pub gamepad_info: *const c_void,
-    /// Optional racing wheel info pointer (`0xC8`).
-    pub racing_wheel_info: *const c_void,
-    /// Optional UI navigation info pointer (`0xD0`).
-    pub ui_navigation_info: *const c_void,
-    /// Number of force-feedback motors (`0xD8`).
-    pub force_feedback_motor_count: u32,
-    _pad_dc: u32,
-    /// Optional force-feedback motor info array (`0xE0`).
-    pub force_feedback_motor_info: *const c_void,
-    /// Number of haptic feedback motors (`0xE8`).
-    pub haptic_feedback_motor_count: u32,
-    _pad_ec: u32,
-    /// Optional haptic feedback motor info array (`0xF0`).
-    pub haptic_feedback_motor_info: *const c_void,
-    /// Number of raw input reports (`0xF8`).
+    /// Number of raw input reports (`0x70`).
     pub input_report_count: u32,
-    _pad_fc: u32,
-    /// Optional raw input report info array (`0x100`).
-    pub input_report_info: *const c_void,
-    /// Number of raw output reports (`0x108`).
+    /// Number of raw output reports (`0x74`).
     pub output_report_count: u32,
-    _pad_10c: u32,
-    /// Optional raw output report info array (`0x110`).
-    pub output_report_info: *const c_void,
-    /// Number of raw feature reports (`0x118`).
+    /// Number of raw feature reports (`0x78`).
     pub feature_report_count: u32,
-    _pad_11c: u32,
-    /// Optional raw feature report info array (`0x120`).
+    /// Number of raw controller axes (`0x7C`).
+    pub controller_axis_count: u32,
+    /// Number of raw controller buttons (`0x80`).
+    pub controller_button_count: u32,
+    /// Number of raw controller switches (`0x84`).
+    pub controller_switch_count: u32,
+    /// Number of simultaneous touch points (`0x88`).
+    pub touch_point_count: u32,
+    /// Number of touch sensors (`0x8C`).
+    pub touch_sensor_count: u32,
+    /// Number of force-feedback motors (`0x90`).
+    pub force_feedback_motor_count: u32,
+    /// Number of haptic feedback motors (`0x94`).
+    pub haptic_feedback_motor_count: u32,
+    /// Number of device strings (`0x98`).
+    pub device_string_count: u32,
+    /// Size in bytes of raw device descriptor data (`0x9C`).
+    pub device_descriptor_size: u32,
+    /// Optional raw input report info array (`0xA0`).
+    pub input_report_info: *const c_void,
+    /// Optional raw output report info array (`0xA8`).
+    pub output_report_info: *const c_void,
+    /// Optional raw feature report info array (`0xB0`).
     pub feature_report_info: *const c_void,
+    /// Optional raw controller axis info array (`0xB8`).
+    pub controller_axis_info: *const c_void,
+    /// Optional raw controller button info array (`0xC0`).
+    pub controller_button_info: *const c_void,
+    /// Optional raw controller switch info array (`0xC8`).
+    pub controller_switch_info: *const c_void,
+    /// Optional keyboard info pointer (`0xD0`).
+    pub keyboard_info: *const c_void,
+    /// Optional mouse info pointer (`0xD8`).
+    pub mouse_info: *const c_void,
+    /// Optional touch sensor info array (`0xE0`).
+    pub touch_sensor_info: *const c_void,
+    /// Optional motion info pointer (`0xE8`).
+    pub motion_info: *const c_void,
+    /// Optional arcade stick info pointer (`0xF0`).
+    pub arcade_stick_info: *const c_void,
+    /// Optional flight stick info pointer (`0xF8`).
+    pub flight_stick_info: *const c_void,
+    /// Optional gamepad info pointer (`0x100`).
+    pub gamepad_info: *const c_void,
+    /// Optional racing wheel info pointer (`0x108`).
+    pub racing_wheel_info: *const c_void,
+    /// Optional UI navigation info pointer (`0x110`).
+    pub ui_navigation_info: *const c_void,
+    /// Optional force-feedback motor info array (`0x118`).
+    pub force_feedback_motor_info: *const c_void,
+    /// Optional haptic feedback motor info array (`0x120`).
+    pub haptic_feedback_motor_info: *const c_void,
+    /// Optional `GameInputString*` display name pointer (`0x128`).
+    pub display_name: *const c_void,
+    /// Optional `GameInputString*` device strings array (`0x130`).
+    pub device_strings: *const c_void,
+    /// Optional raw device descriptor data pointer (`0x138`).
+    pub device_descriptor_data: *const c_void,
 }
 
 // SAFETY: `VIRTUAL_GAMEPAD_INFO` holds only null pointers and immutable scalar data.
@@ -234,11 +275,17 @@ unsafe impl Send for GameInputDeviceInfo {}
 unsafe impl Sync for GameInputDeviceInfo {}
 
 const _: () = {
+    assert!(std::mem::size_of::<GameInputBatteryState>() == 20);
+    assert!(std::mem::size_of::<GameInputDeviceInfo>() == 0x140);
     assert!(std::mem::offset_of!(GameInputDeviceInfo, info_size) == 0x00);
     assert!(std::mem::offset_of!(GameInputDeviceInfo, device_id) == 0x20);
     assert!(std::mem::offset_of!(GameInputDeviceInfo, device_root_id) == 0x40);
     assert!(std::mem::offset_of!(GameInputDeviceInfo, device_family) == 0x60);
-    assert!(std::mem::offset_of!(GameInputDeviceInfo, supported_input) == 0x64);
+    assert!(std::mem::offset_of!(GameInputDeviceInfo, capabilities) == 0x64);
+    assert!(std::mem::offset_of!(GameInputDeviceInfo, supported_input) == 0x68);
+    assert!(std::mem::offset_of!(GameInputDeviceInfo, supported_rumble_motors) == 0x6C);
+    assert!(std::mem::offset_of!(GameInputDeviceInfo, display_name) == 0x128);
+    assert!(std::mem::offset_of!(GameInputDeviceInfo, device_descriptor_data) == 0x138);
 };
 
 /// Clean-room `GameInputGamepadState` (`#[repr(C)]`, 28 bytes).
@@ -264,7 +311,7 @@ pub struct GameInputGamepadState {
 type GameInputDeviceCallbackFn =
     nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u64, *mut c_void, *mut c_void, u64, u32, u32));
 
-/// 21-slot `IGameInputDevice` vtable matching the public GDK `GameInput.h` v0/v1 layout.
+/// 22-slot `IGameInputDevice` vtable matching the public GDK `GameInput.h` v0 layout.
 #[repr(C)]
 pub(super) struct IGameInputDeviceVtbl {
     pub(super) query_interface: nyxia_guest_fn_ptr!(
@@ -276,7 +323,7 @@ pub(super) struct IGameInputDeviceVtbl {
         nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> *const GameInputDeviceInfo),
     pub(super) get_device_status: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
     pub(super) get_battery_state:
-        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut u8)),
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut GameInputBatteryState)),
     pub(super) create_force_feedback_effect: nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> i32
     ),
@@ -318,10 +365,12 @@ pub(super) struct IGameInputDeviceVtbl {
     ),
     pub(super) acquire_exclusive_raw_device_access:
         nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u64) -> bool),
+    pub(super) release_exclusive_raw_device_access:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void)),
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<IGameInputDeviceVtbl>() == 21 * std::mem::size_of::<usize>());
+    assert!(std::mem::size_of::<IGameInputDeviceVtbl>() == 22 * std::mem::size_of::<usize>());
 };
 
 #[repr(C)]
@@ -443,10 +492,23 @@ pub(super) struct ReadingHistory {
     oldest_evicted_seq: u64,
 }
 
+/// Compare gamepad payload fields while ignoring `packet_number`, which
+/// `VirtualInput::set_gamepad_state` bumps unconditionally on every frame update.
+fn gamepad_payload_eq(a: &GamepadState, b: &GamepadState) -> bool {
+    a.connected == b.connected
+        && a.buttons == b.buttons
+        && a.left_trigger == b.left_trigger
+        && a.right_trigger == b.right_trigger
+        && a.thumb_lx == b.thumb_lx
+        && a.thumb_ly == b.thumb_ly
+        && a.thumb_rx == b.thumb_rx
+        && a.thumb_ry == b.thumb_ry
+}
+
 impl ReadingHistory {
     fn sample_and_record(&mut self, gp: GamepadState, timestamp_us: u64) -> ReadingSnapshot {
         if let Some(latest) = self.entries.back()
-            && latest.gamepad == gp
+            && gamepad_payload_eq(&latest.gamepad, &gp)
         {
             return *latest;
         }
@@ -602,7 +664,6 @@ pub(super) struct GameInputObject {
     pub(super) focus_policy: AtomicU32,
     pub(super) next_callback_token: AtomicU64,
     pub(super) registered_callbacks: Mutex<HashMap<u64, Arc<CallbackState>>>,
-    pub(super) retired_callbacks: Mutex<Vec<Arc<CallbackState>>>,
     pub(super) reading_history: Mutex<ReadingHistory>,
     pub(super) gamepad_device: *mut GameInputDeviceObject,
 }
@@ -628,7 +689,6 @@ impl GameInputObject {
             focus_policy: AtomicU32::new(0),
             next_callback_token: AtomicU64::new(1),
             registered_callbacks: Mutex::new(HashMap::new()),
-            retired_callbacks: Mutex::new(Vec::new()),
             reading_history: Mutex::new(ReadingHistory::default()),
             gamepad_device: device,
         }
@@ -693,14 +753,7 @@ impl Drop for GameInputObject {
                 .unwrap_or_else(|e| e.into_inner());
             callbacks.drain().map(|(_, state)| state).collect()
         };
-        let retired: Vec<Arc<CallbackState>> = {
-            let mut retired = self
-                .retired_callbacks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *retired)
-        };
-        for state in active.into_iter().chain(retired) {
+        for state in active {
             state.stopped.store(true, Ordering::Release);
             let _ = state.wait_and_join(None);
         }
@@ -923,7 +976,23 @@ unsafe extern "win64" fn gid_get_device_status(_this: *mut c_void) -> u32 {
 }
 
 nyxia_guest_fn! {
-unsafe extern "win64" fn gid_get_battery_state(_this: *mut c_void, _state: *mut u8) {}
+unsafe extern "win64" fn gid_get_battery_state(
+    _this: *mut c_void,
+    state: *mut GameInputBatteryState,
+) {
+    if !state.is_null() {
+        // SAFETY: caller guarantees non-null `state` is writable for `GameInputBatteryState`.
+        unsafe {
+            *state = GameInputBatteryState {
+                charge_rate: 0.0,
+                max_charge_rate: 0.0,
+                remaining_capacity: 0.0,
+                full_charge_capacity: 0.0,
+                status: GAMEINPUT_BATTERY_NOT_PRESENT,
+            };
+        }
+    }
+}
 }
 
 nyxia_guest_fn! {
@@ -1072,6 +1141,10 @@ unsafe extern "win64" fn gid_acquire_exclusive_raw_device_access(
 }
 }
 
+nyxia_guest_fn! {
+unsafe extern "win64" fn gid_release_exclusive_raw_device_access(_this: *mut c_void) {}
+}
+
 fn game_input_device_vtbl() -> &'static IGameInputDeviceVtbl {
     static VTBL: std::sync::OnceLock<IGameInputDeviceVtbl> = std::sync::OnceLock::new();
     VTBL.get_or_init(|| {
@@ -1097,6 +1170,7 @@ fn game_input_device_vtbl() -> &'static IGameInputDeviceVtbl {
             send_raw_device_output_with_response: gid_send_raw_device_output_with_response,
             execute_raw_device_io_control: gid_execute_raw_device_io_control,
             acquire_exclusive_raw_device_access: gid_acquire_exclusive_raw_device_access,
+            release_exclusive_raw_device_access: gid_release_exclusive_raw_device_access,
         };
         // SAFETY: `IGameInputDeviceVtbl` is a `#[repr(C)]` struct of fn pointers.
         unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
@@ -1557,7 +1631,8 @@ unsafe extern "win64" fn gi_unregister_callback(
         .registered_callbacks
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&token)
+        .get(&token)
+        .cloned()
     else {
         return false;
     };
@@ -1568,13 +1643,14 @@ unsafe extern "win64" fn gi_unregister_callback(
         None
     };
     if !state.wait_and_join(timeout) {
-        obj.retired_callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(state);
+        // Keep the token registered so callers can retry `UnregisterCallback` after timeout.
         return false;
     }
-    true
+    obj.registered_callbacks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&token)
+        .is_some()
 }
 }
 
