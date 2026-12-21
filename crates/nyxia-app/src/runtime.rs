@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::mem::offset_of;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -180,7 +180,10 @@ pub struct LaunchSession {
     pub bench_settings: Option<Arc<Mutex<BenchSessionSettings>>>,
     pub bench_paused: Option<Arc<AtomicBool>>,
     pub audio_muted: Arc<AtomicBool>,
+    pub audio_volume: Arc<AtomicU32>,
     session_host: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    shader_cache: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
+    session_started_at: Instant,
     audio_stream: Option<AudioPlaybackStream>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -259,7 +262,10 @@ impl LaunchSession {
             bench_settings: None,
             bench_paused: None,
             audio_muted: Arc::new(AtomicBool::new(false)),
+            audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host: Arc::new(Mutex::new(None)),
+            shader_cache: Arc::new(Mutex::new(None)),
+            session_started_at: Instant::now(),
             audio_stream: None,
             join_handle: Some(handle),
         }
@@ -284,9 +290,11 @@ impl LaunchSession {
             RingBufferAudio::new(48_000, 2, 16_384).expect("valid 48kHz stereo ring buffer"),
         );
         let audio_muted = Arc::new(AtomicBool::new(false));
-        let audio_stream = Some(AudioPlaybackStream::start(
+        let audio_volume = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let audio_stream = Some(AudioPlaybackStream::start_with_volume(
             Arc::clone(&audio_ring),
             Arc::clone(&audio_muted),
+            Arc::clone(&audio_volume),
         ));
 
         let sink_bg = Arc::clone(&frame_sink);
@@ -328,7 +336,10 @@ impl LaunchSession {
             bench_settings: Some(settings),
             bench_paused: Some(pause_flag),
             audio_muted,
+            audio_volume,
             session_host: Arc::new(Mutex::new(None)),
+            shader_cache: Arc::new(Mutex::new(None)),
+            session_started_at: Instant::now(),
             audio_stream,
             join_handle: Some(handle),
         }
@@ -397,6 +408,77 @@ impl LaunchSession {
         self.audio_muted.store(muted, Ordering::Release);
     }
 
+    /// Return the master host audio volume in `0.0..=1.0`.
+    #[must_use]
+    pub fn audio_volume(&self) -> f32 {
+        let v = f32::from_bits(self.audio_volume.load(Ordering::Acquire));
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Set the master host audio volume, clamping finite values into `0.0..=1.0`.
+    pub fn set_audio_volume(&self, volume: f32) {
+        let norm = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.audio_volume.store(norm.to_bits(), Ordering::Release);
+    }
+
+    /// Instant when this session was spawned (used for startup elapsed timer).
+    #[must_use]
+    pub fn session_started_at(&self) -> Instant {
+        self.session_started_at
+    }
+
+    /// Return whether safe pause/resume is supported for this session kind.
+    #[must_use]
+    pub fn can_pause(&self) -> bool {
+        self.bench_paused.is_some()
+    }
+
+    /// Return whether this session is currently paused (always `false` if unsupported).
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.bench_paused
+            .as_ref()
+            .is_some_and(|p| p.load(Ordering::Acquire))
+    }
+
+    /// Request pause or resume when safely supported; returns `false` if unsupported.
+    pub fn set_paused(&self, paused: bool) -> bool {
+        if let Some(flag) = &self.bench_paused {
+            flag.store(paused, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Snapshot live/peak [`nyxia_d3d12::SessionHostResourceStats`] if the host proxy is active.
+    #[must_use]
+    pub fn resource_stats(&self) -> Option<nyxia_d3d12::SessionHostResourceStats> {
+        self.session_host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|h| h.resource_stats())
+    }
+
+    /// Snapshot live [`nyxia_d3d12::ShaderCacheStats`] if the session's shader cache is attached.
+    #[must_use]
+    pub fn shader_cache_stats(&self) -> Option<nyxia_d3d12::ShaderCacheStats> {
+        self.shader_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|sc| sc.stats())
+    }
+
     fn spawn_session(
         title_name: String,
         title_path: Option<PathBuf>,
@@ -419,6 +501,7 @@ impl LaunchSession {
         let val_errs = Arc::new(AtomicUsize::new(0));
         let frame_cap = Arc::new(AtomicU8::new(frame_cap_to_u8(frame_cap_mode)));
         let session_host = Arc::new(Mutex::new(None));
+        let shader_cache_slot = Arc::new(Mutex::new(None));
 
         let sink_bg = Arc::clone(&frame_sink);
         let input_bg = Arc::clone(&input_target);
@@ -427,6 +510,7 @@ impl LaunchSession {
         let val_bg = Arc::clone(&val_errs);
         let cap_bg = Arc::clone(&frame_cap);
         let session_host_bg = Arc::clone(&session_host);
+        let shader_cache_bg = Arc::clone(&shader_cache_slot);
 
         let handle = std::thread::Builder::new()
             .name("nyxia-guest-runtime".to_string())
@@ -446,6 +530,7 @@ impl LaunchSession {
                     val_bg,
                     cap_bg,
                     session_host_bg,
+                    shader_cache_bg,
                 );
             })
             .expect("spawn guest runtime thread");
@@ -462,7 +547,10 @@ impl LaunchSession {
             bench_settings: None,
             bench_paused: None,
             audio_muted: Arc::new(AtomicBool::new(false)),
+            audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host,
+            shader_cache: shader_cache_slot,
+            session_started_at: Instant::now(),
             audio_stream: None,
             join_handle: Some(handle),
         }
@@ -716,6 +804,7 @@ pub fn run_homebrew_demo_cli(
 
     let cap = Arc::new(AtomicU8::new(frame_cap_to_u8(FrameCapMode::Uncapped)));
     let session_host = Arc::new(Mutex::new(None));
+    let shader_cache_slot = Arc::new(Mutex::new(None));
     let handle = std::thread::Builder::new()
         .name("nyxia-homebrew-cli".to_string())
         .stack_size(8 * 1024 * 1024)
@@ -734,6 +823,7 @@ pub fn run_homebrew_demo_cli(
                 val_bg,
                 cap,
                 session_host,
+                shader_cache_slot,
             );
         })
         .context("spawn headless homebrew thread")?;
@@ -808,6 +898,7 @@ fn run_session_thread(
     val_errs: Arc<AtomicUsize>,
     frame_cap: Arc<AtomicU8>,
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    shader_cache_slot: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
 ) {
     let logs_for_cache = Arc::clone(&logs);
     let logs_for_shader_cache = Arc::clone(&logs);
@@ -890,6 +981,7 @@ fn run_session_thread(
         val_errs,
         frame_cap,
         session_host_slot,
+        shader_cache_slot,
     );
 }
 
@@ -906,6 +998,7 @@ fn run_session_with_host(
     frame_cap: Arc<AtomicU8>,
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
 ) {
+    let shader_cache_slot = Arc::new(Mutex::new(None));
     run_session_thread_with_init_and_shader_cache(
         title_path,
         move || Ok((raw_host, None)),
@@ -918,6 +1011,7 @@ fn run_session_with_host(
         val_errs,
         frame_cap,
         session_host_slot,
+        shader_cache_slot,
     );
 }
 
@@ -934,6 +1028,7 @@ fn run_session_thread_with_init_and_shader_cache<F>(
     val_errs: Arc<AtomicUsize>,
     frame_cap: Arc<AtomicU8>,
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    shader_cache_slot: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
 ) where
     F: FnOnce() -> Result<(Arc<dyn HostGpu>, Option<PipelineCacheSaver>)>,
 {
@@ -949,6 +1044,7 @@ fn run_session_thread_with_init_and_shader_cache<F>(
         &state,
         &frame_cap,
         &session_host_slot,
+        &shader_cache_slot,
     );
     let errs = validation_errors().saturating_sub(baseline);
     val_errs.store(errs, Ordering::Release);
@@ -1022,6 +1118,7 @@ fn run_session_inner<F>(
     state: &Arc<Mutex<RuntimeState>>,
     frame_cap: &Arc<AtomicU8>,
     session_host_slot: &Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
+    shader_cache_slot: &Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
 ) -> Result<()>
 where
     F: FnOnce() -> Result<(Arc<dyn HostGpu>, Option<PipelineCacheSaver>)>,
@@ -1142,9 +1239,11 @@ where
         Some(event_signaler),
         &kernel,
     );
-    if let Some(sc) = shader_cache {
-        d3d_ctx = d3d_ctx.with_shader_cache(sc);
-    }
+    let active_shader_cache =
+        shader_cache.unwrap_or_else(|| Arc::new(nyxia_d3d12::ShaderCache::new()));
+    *shader_cache_slot.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(Arc::clone(&active_shader_cache));
+    d3d_ctx = d3d_ctx.with_shader_cache(active_shader_cache);
 
     let _kernel_guard = KernelContext::enter(&kernel);
     let _d3d_guard = d3d_ctx.enter();
@@ -3768,7 +3867,10 @@ mod tests {
             bench_settings: None,
             bench_paused: None,
             audio_muted: Arc::new(AtomicBool::new(false)),
+            audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host: Arc::clone(&slot),
+            shader_cache: Arc::new(Mutex::new(None)),
+            session_started_at: Instant::now(),
             audio_stream: None,
             join_handle: Some(join_handle),
         };
@@ -3782,6 +3884,50 @@ mod tests {
         assert!(slot.lock().unwrap().is_none());
         assert!(frame_sink.is_stop_requested());
         assert_eq!(*state.lock().unwrap(), RuntimeState::Stopped);
+    }
+
+    #[test]
+    fn launch_session_audio_volume_mute_and_pause_helpers() {
+        let frame_sink = Arc::new(FrameSink::new());
+        let session_host = Arc::new(Mutex::new(None));
+        let session = LaunchSession {
+            title_name: "Helper Test".to_string(),
+            frame_sink,
+            input_target: Arc::new(Mutex::new(None)),
+            logs: Arc::new(Mutex::new(Vec::new())),
+            state: Arc::new(Mutex::new(RuntimeState::Stopped)),
+            validation_errors: Arc::new(AtomicUsize::new(0)),
+            frame_cap: Arc::new(AtomicU8::new(frame_cap_to_u8(FrameCapMode::Fps60))),
+            demo3d_settings: None,
+            bench_settings: None,
+            bench_paused: None,
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            session_host,
+            shader_cache: Arc::new(Mutex::new(None)),
+            session_started_at: Instant::now(),
+            audio_stream: None,
+            join_handle: None,
+        };
+
+        assert!(!session.is_audio_muted());
+        session.set_audio_muted(true);
+        assert!(session.is_audio_muted());
+
+        assert!((session.audio_volume() - 1.0).abs() < 1e-6);
+        session.set_audio_volume(0.35);
+        assert!((session.audio_volume() - 0.35).abs() < 1e-6);
+        session.set_audio_volume(f32::NAN);
+        assert!((session.audio_volume() - 1.0).abs() < 1e-6);
+        session.set_audio_volume(-1.0);
+        assert_eq!(session.audio_volume(), 0.0);
+        session.set_audio_volume(2.0);
+        assert_eq!(session.audio_volume(), 1.0);
+
+        // Live guest sessions without `bench_paused` must report pause unsupported.
+        assert!(!session.can_pause());
+        assert!(!session.is_paused());
+        assert!(!session.set_paused(true));
     }
 
     #[test]

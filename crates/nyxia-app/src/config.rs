@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::perf_hud::PerfOverlayLevel;
 use crate::theme::ThemeId;
 use crate::upscale::{FrameCapMode, UpscalerBackend, UpscalerQuality};
 
@@ -22,6 +23,128 @@ const fn default_true() -> bool {
 
 const fn default_sharpness() -> f32 {
     0.35
+}
+
+const fn default_window_width() -> f32 {
+    1280.0
+}
+
+const fn default_window_height() -> f32 {
+    720.0
+}
+
+const fn default_volume() -> f32 {
+    1.0
+}
+
+/// Configurable shortcut to release mouse capture inside the game window.
+///
+/// Note: `Shift+Tab` always opens the overlay and releases mouse capture regardless of this setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MouseReleaseShortcut {
+    #[default]
+    CtrlAlt,
+    F10,
+    ScrollLock,
+}
+
+impl MouseReleaseShortcut {
+    /// All supported release shortcuts.
+    pub const ALL: [Self; 3] = [Self::CtrlAlt, Self::F10, Self::ScrollLock];
+
+    /// Short human-readable label for UI selectors.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CtrlAlt => "Ctrl+Alt",
+            Self::F10 => "F10",
+            Self::ScrollLock => "Scroll Lock",
+        }
+    }
+}
+
+/// Persistent preferences for the chrome-free pop-out game window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameWindowConfig {
+    /// Last saved outer window X coordinate in logical points.
+    pub pos_x: Option<f32>,
+    /// Last saved outer window Y coordinate in logical points.
+    pub pos_y: Option<f32>,
+    /// Last saved inner window width in logical points.
+    #[serde(default = "default_window_width")]
+    pub width: f32,
+    /// Last saved inner window height in logical points.
+    #[serde(default = "default_window_height")]
+    pub height: f32,
+    /// Launch or toggle in borderless fullscreen mode.
+    pub borderless_fullscreen: bool,
+    /// Keep the pop-out game window above other desktop windows.
+    pub always_on_top: bool,
+    /// Preserve guest aspect ratio with pure-black letterboxing.
+    #[serde(default = "default_true")]
+    pub preserve_aspect_ratio: bool,
+    /// Active `F3` performance HUD tier.
+    pub perf_overlay: PerfOverlayLevel,
+    /// Master host audio gain (`0.0..=1.0`).
+    #[serde(default = "default_volume")]
+    pub audio_volume: f32,
+    /// Host audio mute state.
+    pub audio_muted: bool,
+    /// Enable click-to-capture mouse lock while gameplay is focused.
+    pub mouse_capture: bool,
+    /// Configurable shortcut to release mouse capture.
+    pub mouse_release_shortcut: MouseReleaseShortcut,
+    /// Optional custom screenshot output directory (defaults to portable `screenshots/`).
+    pub screenshots_dir: Option<PathBuf>,
+}
+
+impl Default for GameWindowConfig {
+    fn default() -> Self {
+        Self {
+            pos_x: None,
+            pos_y: None,
+            width: default_window_width(),
+            height: default_window_height(),
+            borderless_fullscreen: false,
+            always_on_top: false,
+            preserve_aspect_ratio: true,
+            perf_overlay: PerfOverlayLevel::default(),
+            audio_volume: default_volume(),
+            audio_muted: false,
+            mouse_capture: false,
+            mouse_release_shortcut: MouseReleaseShortcut::default(),
+            screenshots_dir: None,
+        }
+    }
+}
+
+impl GameWindowConfig {
+    /// Clamp numeric values to sane desktop window and audio gain ranges.
+    pub fn normalize(&mut self) {
+        if !self.width.is_finite() {
+            self.width = default_window_width();
+        } else {
+            self.width = self.width.clamp(560.0, 7680.0);
+        }
+        if !self.height.is_finite() {
+            self.height = default_window_height();
+        } else {
+            self.height = self.height.clamp(360.0, 4320.0);
+        }
+        self.pos_x = self.pos_x.filter(|v| v.is_finite() && v.abs() <= 32768.0);
+        self.pos_y = self.pos_y.filter(|v| v.is_finite() && v.abs() <= 32768.0);
+        if !self.audio_volume.is_finite() {
+            self.audio_volume = default_volume();
+        } else {
+            self.audio_volume = self.audio_volume.clamp(0.0, 1.0);
+        }
+        if let Some(dir) = &self.screenshots_dir
+            && dir.as_os_str().is_empty()
+        {
+            self.screenshots_dir = None;
+        }
+    }
 }
 
 /// Library display layout mode (`List` or `Grid`).
@@ -89,6 +212,9 @@ pub struct NyxiaConfig {
     /// Release tag dismissed from the top update reminder banner.
     #[serde(default)]
     pub dismissed_update_tag: Option<String>,
+    /// Persistent pop-out game window, HUD, audio, and screenshot settings.
+    #[serde(default)]
+    pub game_window: GameWindowConfig,
 }
 
 impl Default for NyxiaConfig {
@@ -115,6 +241,7 @@ impl Default for NyxiaConfig {
             include_prereleases: true,
             shader_cache_enabled: true,
             dismissed_update_tag: None,
+            game_window: GameWindowConfig::default(),
         }
     }
 }
@@ -140,6 +267,7 @@ impl NyxiaConfig {
             .take()
             .map(|tag| tag.trim().to_string())
             .filter(|tag| !tag.is_empty());
+        self.game_window.normalize();
     }
 }
 
@@ -295,6 +423,21 @@ mod tests {
             include_prereleases: false,
             shader_cache_enabled: false,
             dismissed_update_tag: Some("v0.2.0-alpha.1".to_string()),
+            game_window: GameWindowConfig {
+                pos_x: Some(120.0),
+                pos_y: Some(80.0),
+                width: 1440.0,
+                height: 810.0,
+                borderless_fullscreen: true,
+                always_on_top: true,
+                preserve_aspect_ratio: false,
+                perf_overlay: PerfOverlayLevel::Developer,
+                audio_volume: 0.65,
+                audio_muted: true,
+                mouse_capture: true,
+                mouse_release_shortcut: MouseReleaseShortcut::F10,
+                screenshots_dir: Some(PathBuf::from("./shots")),
+            },
         };
         save_config(&path, &cfg).expect("save config");
         let (loaded, status) = load_config(&path);
@@ -364,5 +507,24 @@ mod tests {
             ConfigStorageStatus::PortableLoaded(path.clone())
         );
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn game_window_config_normalizes_invalid_values_and_defaults_missing() {
+        let mut cfg: NyxiaConfig =
+            serde_json::from_str(r#"{"game_window":{"width":10.0,"audio_volume":5.0,"pos_x":999999.0,"screenshots_dir":""}}"#)
+                .expect("parse partial game_window");
+        cfg.normalize();
+        assert_eq!(cfg.game_window.width, 560.0);
+        assert_eq!(cfg.game_window.height, 720.0);
+        assert_eq!(cfg.game_window.audio_volume, 1.0);
+        assert_eq!(cfg.game_window.pos_x, None);
+        assert_eq!(cfg.game_window.screenshots_dir, None);
+        assert!(cfg.game_window.preserve_aspect_ratio);
+        assert_eq!(cfg.game_window.perf_overlay, PerfOverlayLevel::Off);
+
+        // Old config JSON with no `game_window` key loads cleanly.
+        let old: NyxiaConfig = serde_json::from_str(r#"{"version":1}"#).expect("parse old config");
+        assert_eq!(old.game_window, GameWindowConfig::default());
     }
 }

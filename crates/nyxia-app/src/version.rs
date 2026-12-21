@@ -8,6 +8,8 @@ pub const RELEASE_TAG: &str = env!("NYXIA_RELEASE_TAG");
 pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Short 7-character Git commit SHA embedded at build time, or `"unknown"`.
 pub const GIT_SHA: &str = env!("NYXIA_GIT_SHA");
+/// Short 7-character pinned Gantry Git commit SHA extracted from workspace `Cargo.toml`.
+pub const GANTRY_GIT_SHA: &str = env!("NYXIA_GANTRY_SHA");
 /// Static CLI `--version` string combining release tag and short Git SHA.
 pub const CLI_VERSION: &str = concat!(env!("NYXIA_RELEASE_TAG"), " (", env!("NYXIA_GIT_SHA"), ")");
 
@@ -55,6 +57,13 @@ mod tests {
         assert!(!RELEASE_TAG.is_empty());
         assert!(!PKG_VERSION.is_empty());
         assert!(!GIT_SHA.is_empty());
+        assert!(!GANTRY_GIT_SHA.is_empty());
+        assert!(
+            GANTRY_GIT_SHA == "unknown"
+                || (GANTRY_GIT_SHA.len() == 7
+                    && GANTRY_GIT_SHA.bytes().all(|b| b.is_ascii_hexdigit())),
+            "unexpected GANTRY_GIT_SHA: `{GANTRY_GIT_SHA}`"
+        );
     }
 
     #[test]

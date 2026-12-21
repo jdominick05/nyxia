@@ -1,0 +1,1103 @@
+//! Chrome-free pop-out game window, hotkeys, aspect-ratio letterboxing, screenshot capture,
+//! mouse capture management, and window-geometry persistence.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use egui::{
+    Color32, ColorImage, CursorGrab, Image, Key, Margin, Pos2, Rect, RichText, ScrollArea, Vec2,
+    ViewportBuilder, ViewportCommand, WindowLevel,
+};
+use nyxia_d3d12::dxgi::PresentedFrame;
+use nyxia_d3d12::trace::{GpuExecutionMilestonesSnapshot, snapshot_gpu_execution_milestones};
+use nyxia_d3d12::{FssmEmitCounters, fssm_emit_counters};
+use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS, merge_gamepad_with_keyboard};
+
+use crate::artwork;
+use crate::bench::BenchPage;
+use crate::boot_summary::write_bytes_atomic;
+use crate::config::{GameWindowConfig, MouseReleaseShortcut};
+use crate::headless_png::encode_rgba_png;
+use crate::library::LibraryEntry;
+use crate::overlay::{
+    self, OverlayParams, OverlayState, ToastNotification, render_in_game_overlay,
+    render_startup_pipeline_screen, render_toast,
+};
+use crate::perf_hud::{
+    FrameTimeHistory, PerfHudSnapshot, fssm_counters_delta, query_memory_snapshot, render_perf_hud,
+};
+use crate::runtime::{LaunchSession, RuntimeState};
+use crate::theme::{self, ThemePalette};
+use crate::ui::{TitleWindowSession, open_external_https_url};
+use crate::upscale::{FrameCapMode, UpscalerBackend, UpscalerQuality};
+use crate::version;
+
+/// Target descriptor retained on [`TitleWindowSession`] so `Restart title` can relaunch cleanly.
+#[derive(Debug, Clone)]
+pub enum LaunchTarget {
+    HomebrewDemo,
+    Homebrew3dDemo,
+    Bench,
+    Title(LibraryEntry),
+}
+
+/// Per-window UI state for the chrome-free game viewport.
+pub struct GameWindowState {
+    pub overlay: OverlayState,
+    pub frame_history: FrameTimeHistory,
+    pub baseline_milestones: GpuExecutionMilestonesSnapshot,
+    pub baseline_fssm: FssmEmitCounters,
+    pub fullscreen: bool,
+    pub always_on_top: bool,
+    pub mouse_captured: bool,
+    pub applied_fullscreen: Option<bool>,
+    pub applied_always_on_top: Option<bool>,
+    pub applied_mouse_capture: Option<bool>,
+    pub toast: Option<ToastNotification>,
+    pub last_window_rect: Option<[f32; 4]>,
+    pub screenshot_seq: u32,
+}
+
+impl GameWindowState {
+    /// Initialize per-window state from persisted [`GameWindowConfig`].
+    #[must_use]
+    pub fn from_config(cfg: &GameWindowConfig) -> Self {
+        Self {
+            overlay: OverlayState::default(),
+            frame_history: FrameTimeHistory::default(),
+            baseline_milestones: snapshot_gpu_execution_milestones(),
+            baseline_fssm: fssm_emit_counters(),
+            fullscreen: cfg.borderless_fullscreen,
+            always_on_top: cfg.always_on_top,
+            mouse_captured: false,
+            applied_fullscreen: None,
+            applied_always_on_top: None,
+            applied_mouse_capture: None,
+            toast: None,
+            last_window_rect: cfg
+                .pos_x
+                .zip(cfg.pos_y)
+                .map(|(x, y)| [x, y, cfg.width, cfg.height]),
+            screenshot_seq: 0,
+        }
+    }
+}
+
+/// Compute the destination rectangle for rendering a guest frame inside `avail`.
+///
+/// When `preserve_aspect` is `true`, scales uniformly to fit inside `avail` and centers
+/// symmetrically so surrounding space renders as pure-black letterboxing. When `false`,
+/// stretches to fill `avail`.
+#[must_use]
+pub fn compute_aspect_letterbox_rect(avail: Rect, frame_size: Vec2, preserve_aspect: bool) -> Rect {
+    if !avail.is_finite() || avail.width() <= 0.0 || avail.height() <= 0.0 {
+        return avail;
+    }
+    if !preserve_aspect || !frame_size.is_finite() || frame_size.x <= 0.0 || frame_size.y <= 0.0 {
+        return avail;
+    }
+    let scale = (avail.width() / frame_size.x).min(avail.height() / frame_size.y);
+    let draw_size = frame_size * scale;
+    Rect::from_center_size(avail.center(), draw_size)
+}
+
+/// Check whether the configured mouse-release shortcut fired in this frame's input state.
+#[must_use]
+pub fn mouse_release_shortcut_pressed(
+    shortcut: MouseReleaseShortcut,
+    input: &egui::InputState,
+) -> bool {
+    match shortcut {
+        MouseReleaseShortcut::CtrlAlt => input.modifiers.ctrl && input.modifiers.alt,
+        MouseReleaseShortcut::F10 => input.key_pressed(Key::F10),
+        MouseReleaseShortcut::ScrollLock => input.key_pressed(Key::ScrollLock),
+    }
+}
+
+/// Resolve the screenshot destination directory, defaulting to portable `screenshots/`
+/// beside the running executable when no override is configured.
+#[must_use]
+pub fn resolve_screenshots_dir(config_override: Option<&Path>) -> PathBuf {
+    if let Some(dir) = config_override
+        && !dir.as_os_str().is_empty()
+    {
+        return dir.to_path_buf();
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        return parent.join("screenshots");
+    }
+    std::env::current_dir().map_or_else(
+        |_| PathBuf::from("screenshots"),
+        |cwd| cwd.join("screenshots"),
+    )
+}
+
+/// Convert UNIX epoch seconds into UTC `(year, month, day, hour, min, sec)`.
+fn unix_secs_to_utc(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = (rem / 3600) as u32;
+    let min = ((rem % 3600) / 60) as u32;
+    let sec = (rem % 60) as u32;
+
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32, hour, min, sec)
+}
+
+/// Format a collision-safe screenshot filename `nyxia_YYYYMMDD_HHMMSS[_N].png`.
+#[must_use]
+pub fn format_screenshot_filename(epoch_secs: u64, seq: u32) -> String {
+    let (year, month, day, hour, min, sec) = unix_secs_to_utc(epoch_secs);
+    if seq == 0 {
+        format!("nyxia_{year:04}{month:02}{day:02}_{hour:02}{min:02}{sec:02}.png")
+    } else {
+        format!("nyxia_{year:04}{month:02}{day:02}_{hour:02}{min:02}{sec:02}_{seq}.png")
+    }
+}
+
+/// Encode `frame` as RGBA8 PNG and write it atomically into `dir`.
+pub fn save_frame_screenshot_atomic(
+    dir: &Path,
+    frame: &PresentedFrame,
+    seq: &mut u32,
+) -> Result<PathBuf, String> {
+    let expected = (frame.width as usize)
+        .checked_mul(frame.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "screenshot dimensions overflow".to_string())?;
+    if frame.width == 0 || frame.height == 0 || frame.rgba8.len() != expected {
+        return Err("invalid presented frame dimensions or buffer length".to_string());
+    }
+    let png = encode_rgba_png(frame.width as usize, frame.height as usize, &frame.rgba8)
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    let epoch_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut candidate = dir.join(format_screenshot_filename(epoch_secs, *seq));
+    while candidate.exists() {
+        *seq = seq.saturating_add(1);
+        candidate = dir.join(format_screenshot_filename(epoch_secs, *seq));
+    }
+    *seq = seq.saturating_add(1);
+    write_bytes_atomic(&candidate, &png, "F12 screenshot", true)
+        .map_err(|e| format!("save failed: {e}"))?;
+    Ok(candidate)
+}
+
+/// Outcome returned by [`show_launch_viewports`] so `NyxiaApp` can apply config changes,
+/// close stopped sessions, and relaunch restarted titles cleanly.
+#[derive(Debug, Default)]
+pub struct LaunchViewportOutcome {
+    pub to_remove: Vec<usize>,
+    pub restart_targets: Vec<LaunchTarget>,
+    pub config_dirty: bool,
+}
+
+/// Shared config/context bundle passed to [`show_launch_viewports`].
+pub struct LaunchViewportEnv<'a> {
+    pub palette: &'a ThemePalette,
+    pub selected_device: usize,
+    pub upscaler_backend: &'a mut UpscalerBackend,
+    pub upscaler_quality: &'a mut UpscalerQuality,
+    pub upscaler_sharpness: &'a mut f32,
+    pub frame_cap_mode: &'a mut FrameCapMode,
+    pub game_window_cfg: &'a mut GameWindowConfig,
+    pub hw_slots: &'a [GamepadState; MAX_GAMEPAD_SLOTS],
+}
+
+/// Render all popped-out game window viewports with chrome-free surfaces, overlays, and HUDs.
+pub fn show_launch_viewports(
+    ctx: &egui::Context,
+    title_windows: &mut [TitleWindowSession],
+    mut env: LaunchViewportEnv<'_>,
+) -> LaunchViewportOutcome {
+    let mut outcome = LaunchViewportOutcome::default();
+    if title_windows.is_empty() {
+        return outcome;
+    }
+
+    let icon = Arc::new(artwork::build_nx_window_icon(env.palette));
+    let single_window = title_windows.len() == 1;
+    let palette = env.palette;
+
+    for (idx, win) in title_windows.iter_mut().enumerate() {
+        let mut close_requested = false;
+        let mut return_to_library = false;
+        let mut restart_title = false;
+        let vp_title = format!("Nyxia — {}", win.session.title_name);
+        let init_size = Vec2::new(
+            env.game_window_cfg.width.max(560.0),
+            env.game_window_cfg.height.max(360.0),
+        );
+        let mut builder = ViewportBuilder::default()
+            .with_title(vp_title)
+            .with_inner_size(init_size)
+            .with_min_inner_size([560.0, 360.0])
+            .with_icon(Arc::clone(&icon));
+        if let (Some(x), Some(y)) = (env.game_window_cfg.pos_x, env.game_window_cfg.pos_y) {
+            builder = builder.with_position(Pos2::new(x, y));
+        }
+        if win.game_window.always_on_top {
+            builder = builder.with_window_level(WindowLevel::AlwaysOnTop);
+        }
+
+        ctx.show_viewport_immediate(win.viewport_id, builder, |vp_ctx, _class| {
+            theme::apply_nyxia_theme(vp_ctx, palette, false);
+            if *env.frame_cap_mode == FrameCapMode::Uncapped {
+                vp_ctx.request_repaint();
+            } else {
+                vp_ctx.request_repaint_after(Duration::from_millis(8));
+            }
+
+            // Record window geometry while windowed (not fullscreen)
+            let vp_info = vp_ctx.input(|i| i.viewport().clone());
+            if vp_info.close_requested() {
+                close_requested = true;
+            }
+            if !win.game_window.fullscreen
+                && let Some(inner) = vp_info.inner_rect
+                && inner.width() >= 560.0
+                && inner.height() >= 360.0
+            {
+                let pos = vp_info.outer_rect.map_or(inner.min, |r| r.min);
+                win.game_window.last_window_rect = Some([pos.x, pos.y, inner.width(), inner.height()]);
+            }
+
+            // Poll background Hardware Report runner if active
+            if let Some(rx) = &win.bench_report_rx
+                && let Ok(res) = rx.try_recv()
+            {
+                win.bench_report_running = false;
+                win.bench_report_rx = None;
+                let _ = win.session.set_paused(false);
+                match res {
+                    Ok(report) => {
+                        let md = report.to_markdown();
+                        let copied = arboard::Clipboard::new()
+                            .and_then(|mut cb| cb.set_text(md.clone()))
+                            .is_ok();
+                        vp_ctx.copy_text(md);
+                        win.bench_report = Some(report);
+                        let msg = if copied {
+                            "Hardware report copied to clipboard!".to_string()
+                        } else {
+                            "Hardware report generated (click Copy if clipboard blocked)".to_string()
+                        };
+                        win.game_window.toast = Some(ToastNotification::new(
+                            msg.clone(),
+                            false,
+                            Instant::now(),
+                        ));
+                        win.bench_report_status = Some(Ok(msg));
+                    }
+                    Err(err) => {
+                        win.game_window.toast = Some(ToastNotification::new(
+                            format!("Hardware report failed: {err}"),
+                            true,
+                            Instant::now(),
+                        ));
+                        win.bench_report_status = Some(Err(err));
+                    }
+                }
+            }
+
+            // Hotkeys & keyboard forwarding
+            let vp_focused = vp_ctx.input(|i| i.focused);
+            let mut kb_buttons: u32 = 0;
+            let mut direct_page: Option<BenchPage> = None;
+            let mut take_screenshot_now = false;
+            if vp_focused {
+                vp_ctx.input(|i| {
+                    // Shift+Tab toggles translucent overlay and ALWAYS releases mouse capture.
+                    if i.modifiers.shift && i.key_pressed(Key::Tab) {
+                        win.game_window.overlay.toggle();
+                        if win.game_window.overlay.open {
+                            win.game_window.mouse_captured = false;
+                        }
+                    }
+
+                    // Escape closes overlay when open (never hard-stops live game sessions).
+                    if i.key_pressed(Key::Escape) && win.game_window.overlay.open {
+                        win.game_window.overlay.close();
+                    }
+
+                    // Alt+Enter or F11 toggles borderless fullscreen.
+                    if i.key_pressed(Key::F11) || (i.modifiers.alt && i.key_pressed(Key::Enter)) {
+                        win.game_window.fullscreen = !win.game_window.fullscreen;
+                        env.game_window_cfg.borderless_fullscreen = win.game_window.fullscreen;
+                        outcome.config_dirty = true;
+                    }
+
+                    // F3 cycles performance HUD tier.
+                    if i.key_pressed(Key::F3) {
+                        env.game_window_cfg.perf_overlay = env.game_window_cfg.perf_overlay.cycle();
+                        outcome.config_dirty = true;
+                    }
+
+                    // F12 captures native-resolution PNG screenshot atomically.
+                    if i.key_pressed(Key::F12) {
+                        take_screenshot_now = true;
+                    }
+
+                    // Configured mouse-capture release shortcut.
+                    if win.game_window.mouse_captured
+                        && mouse_release_shortcut_pressed(
+                            env.game_window_cfg.mouse_release_shortcut,
+                            i,
+                        )
+                    {
+                        win.game_window.mouse_captured = false;
+                    }
+
+                    // Forward gameplay keys only when overlay is closed.
+                    if !win.game_window.overlay.open {
+                        if i.key_pressed(Key::Q) {
+                            kb_buttons |= 0x0100; // LB
+                        }
+                        if i.key_pressed(Key::E) {
+                            kb_buttons |= 0x0200; // RB
+                        }
+                        if i.key_pressed(Key::Num1) {
+                            direct_page = Some(BenchPage::Compute);
+                        } else if i.key_pressed(Key::Num2) {
+                            direct_page = Some(BenchPage::Raster3d);
+                        } else if i.key_pressed(Key::Num3) {
+                            direct_page = Some(BenchPage::Textures);
+                        } else if i.key_pressed(Key::Num4) {
+                            direct_page = Some(BenchPage::Temporal);
+                        } else if i.key_pressed(Key::Num5) {
+                            direct_page = Some(BenchPage::Io);
+                        } else if i.key_pressed(Key::Num6) {
+                            direct_page = Some(BenchPage::BvhRt);
+                        } else if i.key_pressed(Key::Num7) {
+                            direct_page = Some(BenchPage::DxilSm6);
+                        } else if i.key_pressed(Key::Num8) {
+                            direct_page = Some(BenchPage::Fsr4Fg);
+                        } else if i.key_pressed(Key::Num9) {
+                            direct_page = Some(BenchPage::XboxGdk);
+                        } else if i.key_pressed(Key::Num0) {
+                            direct_page = Some(BenchPage::DxilSm66);
+                        }
+                        if i.key_down(Key::ArrowUp) || i.key_down(Key::W) {
+                            kb_buttons |= 0x0001;
+                        }
+                        if i.key_down(Key::ArrowDown) || i.key_down(Key::S) {
+                            kb_buttons |= 0x0002;
+                        }
+                        if i.key_down(Key::ArrowLeft) || i.key_down(Key::A) {
+                            kb_buttons |= 0x0004;
+                        }
+                        if i.key_down(Key::ArrowRight) || i.key_down(Key::D) {
+                            kb_buttons |= 0x0008;
+                        }
+                        if i.key_down(Key::Space) {
+                            kb_buttons |= 0x1000; // A
+                        }
+                        if i.key_down(Key::Enter) && !i.modifiers.alt {
+                            kb_buttons |= 0x0010; // Start
+                        }
+                    }
+                });
+            } else {
+                // Always release mouse capture on focus loss.
+                win.game_window.mouse_captured = false;
+            }
+
+            // Forward merged physical XInput + keyboard gamepad input when overlay is closed.
+            if (single_window || vp_focused) && !win.game_window.overlay.open {
+                let kb_state = GamepadState {
+                    connected: true,
+                    buttons: kb_buttons,
+                    ..Default::default()
+                };
+                let merged_slot0 = merge_gamepad_with_keyboard(env.hw_slots[0], kb_state);
+                let newly_pressed = merged_slot0.buttons & !win.prev_gamepad_buttons;
+                win.prev_gamepad_buttons = merged_slot0.buttons;
+
+                if let Some(bench_cfg) = &win.session.bench_settings {
+                    let mut cfg = bench_cfg.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(p) = direct_page {
+                        cfg.active_page = p;
+                    } else if newly_pressed & 0x0100 != 0 {
+                        cfg.active_page = cfg.active_page.prev();
+                    } else if newly_pressed & 0x0200 != 0 {
+                        cfg.active_page = cfg.active_page.next();
+                    }
+                }
+
+                if let Some(input) = win.session.input() {
+                    let _ = input.set_gamepad_state(0, merged_slot0);
+                    for (slot_idx, gp) in env.hw_slots.iter().enumerate().skip(1) {
+                        let _ = input.set_gamepad_state(slot_idx as u8, *gp);
+                    }
+                }
+            } else {
+                win.prev_gamepad_buttons = env.hw_slots[0].buttons;
+                if let Some(input) = win.session.input() {
+                    for slot_idx in 0..MAX_GAMEPAD_SLOTS {
+                        let _ = input.set_gamepad_state(slot_idx as u8, GamepadState::default());
+                    }
+                }
+            }
+
+            // Upload newest PresentedFrame into this window's TextureHandle & frametime ring buffer
+            let latest = win.session.frame_sink.latest_frame();
+            if let Some(frame) = &latest
+                && win.last_frame_index != Some(frame.frame_index)
+            {
+                let now = Instant::now();
+                if let (Some(prev_time), Some(prev_idx)) =
+                    (win.last_frame_instant, win.last_frame_index)
+                {
+                    let dt_secs = now.duration_since(prev_time).as_secs_f32();
+                    let delta_frames = frame.frame_index.saturating_sub(prev_idx).max(1) as f32;
+                    if dt_secs > 0.0001 {
+                        let frame_ms = (dt_secs * 1000.0) / delta_frames;
+                        win.game_window.frame_history.push_frame_ms(frame_ms);
+                        let inst_fps = delta_frames / dt_secs;
+                        win.fps_ema = if win.fps_ema == 0.0 {
+                            inst_fps
+                        } else {
+                            win.fps_ema * 0.85 + inst_fps * 0.15
+                        };
+                    }
+                }
+                win.last_frame_instant = Some(now);
+                win.last_frame_index = Some(frame.frame_index);
+
+                let img = ColorImage::from_rgba_unmultiplied(
+                    [frame.width as usize, frame.height as usize],
+                    &frame.rgba8,
+                );
+                match &mut win.texture {
+                    Some(tex) => tex.set(img, TextureOptions_nearest()),
+                    None => {
+                        win.texture = Some(vp_ctx.load_texture(
+                            format!("nyxia-title-viewport-{}", win.session_id),
+                            img,
+                            TextureOptions_nearest(),
+                        ));
+                    }
+                }
+            }
+
+            let runtime_state = win
+                .session
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let frame_count = win.session.frame_sink.frame_count();
+            let res_stats = win.session.resource_stats();
+            let cache_stats = win.session.shader_cache_stats();
+            let val_errs = win.session.validation_errors.load(Ordering::Acquire);
+            let logs_snapshot = win
+                .session
+                .logs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+
+            // Pure chrome-free full-window black game surface
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(Color32::BLACK).inner_margin(Margin::ZERO))
+                .show(vp_ctx, |ui| match &runtime_state {
+                    RuntimeState::Diagnostics(diag) => {
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            theme::card_frame(palette).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Unsupported / Unresolved Guest Imports")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(palette.badge_warn_fg),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Executable: {} | Entry RVA: 0x{:08X} | ImageBase: 0x{:016X}",
+                                        diag.executable_path,
+                                        diag.entry_point_rva,
+                                        diag.image_base
+                                    ))
+                                    .size(11.5)
+                                    .color(palette.text_secondary),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Sections: {} | Imported DLLs: {} | Unresolved APIs: {}",
+                                        diag.sections.len(),
+                                        diag.imported_dlls.len(),
+                                        diag.unresolved.len()
+                                    ))
+                                    .size(11.5)
+                                    .color(palette.text_secondary),
+                                );
+                                ui.add_space(6.0);
+                                ScrollArea::vertical().show(ui, |ui| {
+                                    for (dll, sym) in &diag.unresolved {
+                                        ui.label(
+                                            RichText::new(format!("• {dll} ! {sym}"))
+                                                .size(11.5)
+                                                .color(palette.text_primary),
+                                        );
+                                    }
+                                });
+                            });
+                        });
+                    }
+                    RuntimeState::Failed(err) => {
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            theme::card_frame(palette).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Guest Runtime Error")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(palette.badge_warn_fg),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(12.0)
+                                        .color(palette.text_secondary),
+                                );
+                            });
+                        });
+                    }
+                    _ if frame_count == 0 && win.texture.is_none() => {
+                        let (gfx_psos, comp_psos) = res_stats.map_or_else(
+                            || {
+                                let m = snapshot_gpu_execution_milestones()
+                                    .saturating_sub(win.game_window.baseline_milestones);
+                                (m.successful_graphics_psos, m.successful_compute_psos)
+                            },
+                            |r| (r.graphics_pipelines.live, r.compute_pipelines.live),
+                        );
+                        let (hits, misses) = cache_stats.map_or((0, 0), |c| (c.hits, c.misses));
+                        render_startup_pipeline_screen(
+                            ui,
+                            palette,
+                            win.session.session_started_at().elapsed(),
+                            gfx_psos,
+                            comp_psos,
+                            hits,
+                            misses,
+                        );
+                    }
+                    _ => {
+                        let avail = ui.max_rect();
+                        if let Some(tex) = &win.texture {
+                            let target_rect = compute_aspect_letterbox_rect(
+                                avail,
+                                tex.resolution_vec2(),
+                                env.game_window_cfg.preserve_aspect_ratio,
+                            );
+                            let resp = ui.put(
+                                target_rect,
+                                Image::new((tex.id(), target_rect.size())).sense(egui::Sense::click()),
+                            );
+                            if resp.clicked()
+                                && env.game_window_cfg.mouse_capture
+                                && !win.game_window.overlay.open
+                            {
+                                win.game_window.mouse_captured = true;
+                            }
+                        }
+                    }
+                });
+
+            // 3-tier F3 performance HUD
+            let perf_level = env.game_window_cfg.perf_overlay;
+            if perf_level != crate::perf_hud::PerfOverlayLevel::Off {
+                let milestones = snapshot_gpu_execution_milestones()
+                    .saturating_sub(win.game_window.baseline_milestones);
+                let fssm = fssm_counters_delta(fssm_emit_counters(), win.game_window.baseline_fssm);
+                let snap = PerfHudSnapshot {
+                    fps: if win.game_window.frame_history.is_empty() {
+                        win.fps_ema
+                    } else {
+                        win.game_window.frame_history.fps()
+                    },
+                    frame_time_ms: win.game_window.frame_history.latest_ms(),
+                    one_percent_low_fps: win.game_window.frame_history.one_percent_low_fps(),
+                    cpu_frame_ms: (!win.game_window.frame_history.is_empty())
+                        .then_some(win.game_window.frame_history.mean_ms()),
+                    gpu_frame_ms: None,
+                    gpu_util_pct: None,
+                    system_mem: query_memory_snapshot(),
+                    milestones,
+                    resources: res_stats,
+                    shader_cache: cache_stats,
+                    fssm_fallbacks: fssm,
+                    validation_errors: val_errs,
+                    nyxia_sha: version::GIT_SHA,
+                    gantry_sha: version::GANTRY_GIT_SHA,
+                };
+                render_perf_hud(
+                    vp_ctx,
+                    win.session_id,
+                    perf_level,
+                    palette,
+                    &win.game_window.frame_history,
+                    &snap,
+                );
+            }
+
+            // Translucent Shift+Tab in-game overlay
+            let adapter_name = match &runtime_state {
+                RuntimeState::Running { adapter_name } => adapter_name.as_str(),
+                RuntimeState::Starting => "Starting...",
+                RuntimeState::Diagnostics(_) => "PE32+ Diagnostics",
+                RuntimeState::Failed(_) => "Failed",
+                RuntimeState::Stopped => "Stopped",
+            };
+            let bench_active_page = win
+                .session
+                .bench_settings
+                .as_ref()
+                .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).active_page);
+            let overlay_params = OverlayParams {
+                session_id: win.session_id,
+                title_name: &win.session.title_name,
+                adapter_name,
+                fullscreen: win.game_window.fullscreen,
+                always_on_top: win.game_window.always_on_top,
+                preserve_aspect_ratio: env.game_window_cfg.preserve_aspect_ratio,
+                mouse_capture_enabled: env.game_window_cfg.mouse_capture,
+                mouse_captured: win.game_window.mouse_captured,
+                mouse_release_shortcut: env.game_window_cfg.mouse_release_shortcut,
+                frame_cap_mode: *env.frame_cap_mode,
+                upscaler_backend: *env.upscaler_backend,
+                upscaler_quality: *env.upscaler_quality,
+                upscaler_sharpness: *env.upscaler_sharpness,
+                perf_level: env.game_window_cfg.perf_overlay,
+                audio_volume: if win.session.has_audio() {
+                    win.session.audio_volume()
+                } else {
+                    env.game_window_cfg.audio_volume
+                },
+                audio_muted: if win.session.has_audio() {
+                    win.session.is_audio_muted()
+                } else {
+                    env.game_window_cfg.audio_muted
+                },
+                has_audio: win.session.has_audio(),
+                can_pause: win.session.can_pause(),
+                is_paused: win.session.is_paused(),
+                hw_slots: env.hw_slots,
+                bench_active_page,
+                bench_report_running: win.bench_report_running,
+                bench_report_status: win.bench_report_status.as_ref(),
+                bench_report: win.bench_report.as_ref(),
+                open_issue_status: win.open_issue_status.as_ref(),
+                show_runtime_logs: win.show_runtime_logs,
+                logs_snapshot: &logs_snapshot,
+            };
+            let act = render_in_game_overlay(
+                vp_ctx,
+                palette,
+                &mut win.game_window.overlay,
+                &overlay_params,
+            );
+            apply_overlay_actions(
+                win,
+                act,
+                &mut env,
+                &mut outcome,
+                &mut take_screenshot_now,
+                &mut restart_title,
+                &mut return_to_library,
+            );
+
+            // Handle F12 / overlay screenshot action
+            if take_screenshot_now {
+                if let Some(frame) = &latest {
+                    let dir = resolve_screenshots_dir(env.game_window_cfg.screenshots_dir.as_deref());
+                    let toast = match save_frame_screenshot_atomic(
+                        &dir,
+                        frame,
+                        &mut win.game_window.screenshot_seq,
+                    ) {
+                        Ok(saved) => {
+                            let name = saved
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("screenshot.png");
+                            ToastNotification::new(
+                                format!("Saved screenshot: {name}"),
+                                false,
+                                Instant::now(),
+                            )
+                        }
+                        Err(err) => ToastNotification::new(
+                            format!("Screenshot failed: {err}"),
+                            true,
+                            Instant::now(),
+                        ),
+                    };
+                    win.game_window.toast = Some(toast);
+                } else {
+                    win.game_window.toast = Some(ToastNotification::new(
+                        "No frame available yet to capture",
+                        true,
+                        Instant::now(),
+                    ));
+                }
+            }
+
+            // Render active corner toast notification
+            let now = Instant::now();
+            if let Some(toast) = &win.game_window.toast {
+                if toast.is_active(now) {
+                    render_toast(vp_ctx, win.session_id, palette, toast, now);
+                } else {
+                    win.game_window.toast = None;
+                }
+            }
+
+            // Send ViewportCommand transitions only when state changes (not every frame)
+            if win.game_window.applied_fullscreen != Some(win.game_window.fullscreen) {
+                vp_ctx.send_viewport_cmd(ViewportCommand::Fullscreen(win.game_window.fullscreen));
+                win.game_window.applied_fullscreen = Some(win.game_window.fullscreen);
+            }
+            if win.game_window.applied_always_on_top != Some(win.game_window.always_on_top) {
+                let lvl = if win.game_window.always_on_top {
+                    WindowLevel::AlwaysOnTop
+                } else {
+                    WindowLevel::Normal
+                };
+                vp_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(lvl));
+                win.game_window.applied_always_on_top = Some(win.game_window.always_on_top);
+            }
+            if win.game_window.applied_mouse_capture != Some(win.game_window.mouse_captured) {
+                let grab = if win.game_window.mouse_captured {
+                    CursorGrab::Confined
+                } else {
+                    CursorGrab::None
+                };
+                vp_ctx.send_viewport_cmd(ViewportCommand::CursorGrab(grab));
+                vp_ctx.send_viewport_cmd(ViewportCommand::CursorVisible(
+                    !win.game_window.mouse_captured,
+                ));
+                win.game_window.applied_mouse_capture = Some(win.game_window.mouse_captured);
+            }
+        });
+
+        if close_requested || return_to_library || restart_title {
+            // Release cursor grab before tearing down viewport
+            if win.game_window.mouse_captured {
+                ctx.send_viewport_cmd_to(
+                    win.viewport_id,
+                    ViewportCommand::CursorGrab(CursorGrab::None),
+                );
+                ctx.send_viewport_cmd_to(win.viewport_id, ViewportCommand::CursorVisible(true));
+            }
+            if let Some([x, y, w, h]) = win.game_window.last_window_rect {
+                env.game_window_cfg.pos_x = Some(x);
+                env.game_window_cfg.pos_y = Some(y);
+                env.game_window_cfg.width = w;
+                env.game_window_cfg.height = h;
+                outcome.config_dirty = true;
+            }
+            if restart_title {
+                outcome.restart_targets.push(win.launch_target.clone());
+            }
+            win.session.stop();
+            outcome.to_remove.push(idx);
+        }
+    }
+
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_overlay_actions(
+    win: &mut TitleWindowSession,
+    act: overlay::OverlayAction,
+    env: &mut LaunchViewportEnv<'_>,
+    outcome: &mut LaunchViewportOutcome,
+    take_screenshot_now: &mut bool,
+    restart_title: &mut bool,
+    return_to_library: &mut bool,
+) {
+    if act.resume {
+        win.game_window.overlay.close();
+    }
+    if act.toggle_pause {
+        let cur = win.session.is_paused();
+        let _ = win.session.set_paused(!cur);
+    }
+    if act.toggle_fullscreen {
+        win.game_window.fullscreen = !win.game_window.fullscreen;
+        env.game_window_cfg.borderless_fullscreen = win.game_window.fullscreen;
+        outcome.config_dirty = true;
+    }
+    if act.toggle_always_on_top {
+        win.game_window.always_on_top = !win.game_window.always_on_top;
+        env.game_window_cfg.always_on_top = win.game_window.always_on_top;
+        outcome.config_dirty = true;
+    }
+    if act.toggle_preserve_aspect {
+        env.game_window_cfg.preserve_aspect_ratio = !env.game_window_cfg.preserve_aspect_ratio;
+        outcome.config_dirty = true;
+    }
+    if act.toggle_mouse_capture {
+        env.game_window_cfg.mouse_capture = !env.game_window_cfg.mouse_capture;
+        if !env.game_window_cfg.mouse_capture {
+            win.game_window.mouse_captured = false;
+        }
+        outcome.config_dirty = true;
+    }
+    if let Some(sc) = act.new_mouse_release_shortcut {
+        env.game_window_cfg.mouse_release_shortcut = sc;
+        outcome.config_dirty = true;
+    }
+    if let Some(cap) = act.new_frame_cap {
+        *env.frame_cap_mode = cap;
+        win.session.set_frame_cap(cap);
+        outcome.config_dirty = true;
+    }
+    if let Some(backend) = act.new_upscaler_backend {
+        *env.upscaler_backend = backend;
+        sync_upscaler_settings(
+            &win.session,
+            backend,
+            *env.upscaler_quality,
+            *env.upscaler_sharpness,
+        );
+        outcome.config_dirty = true;
+    }
+    if let Some(quality) = act.new_upscaler_quality {
+        *env.upscaler_quality = quality;
+        sync_upscaler_settings(
+            &win.session,
+            *env.upscaler_backend,
+            quality,
+            *env.upscaler_sharpness,
+        );
+        outcome.config_dirty = true;
+    }
+    if let Some(sharp) = act.new_upscaler_sharpness {
+        *env.upscaler_sharpness = sharp;
+        sync_upscaler_settings(
+            &win.session,
+            *env.upscaler_backend,
+            *env.upscaler_quality,
+            sharp,
+        );
+        outcome.config_dirty = true;
+    }
+    if let Some(level) = act.new_perf_level {
+        env.game_window_cfg.perf_overlay = level;
+        outcome.config_dirty = true;
+    }
+    if let Some(vol) = act.new_audio_volume {
+        env.game_window_cfg.audio_volume = vol.clamp(0.0, 1.0);
+        win.session
+            .set_audio_volume(env.game_window_cfg.audio_volume);
+        outcome.config_dirty = true;
+    }
+    if let Some(muted) = act.new_audio_muted {
+        env.game_window_cfg.audio_muted = muted;
+        win.session.set_audio_muted(muted);
+        outcome.config_dirty = true;
+    }
+    if let Some(page) = act.select_bench_page
+        && let Some(bench_cfg) = &win.session.bench_settings
+    {
+        bench_cfg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_page = page;
+    }
+    if act.run_bench_report && !win.bench_report_running {
+        if let Some(bench_cfg) = &win.session.bench_settings {
+            win.bench_report_running = true;
+            win.bench_report_status = None;
+            let _ = win.session.set_paused(true);
+            let (tx, rx) = std::sync::mpsc::channel();
+            win.bench_report_rx = Some(rx);
+            let dev = Some(env.selected_device);
+            let backend = *env.upscaler_backend;
+            let quality = *env.upscaler_quality;
+            let workload = bench_cfg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .workload_level;
+            std::thread::spawn(move || {
+                let res = crate::bench::run_bench_suite(
+                    &BenchPage::ALL,
+                    100,
+                    None,
+                    dev,
+                    true,
+                    None,
+                    backend,
+                    quality,
+                    workload,
+                )
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+            });
+        }
+    }
+    if act.open_hardware_issue {
+        let url = "https://github.com/jdominick05/nyxia/issues/new?template=hardware_report.yml";
+        win.open_issue_status = Some(
+            open_external_https_url(url)
+                .map(|()| "Opened hardware issue form in browser.".to_string()),
+        );
+    }
+    if act.toggle_logs {
+        win.show_runtime_logs = !win.show_runtime_logs;
+    }
+    if act.take_screenshot {
+        *take_screenshot_now = true;
+    }
+    if act.restart_title {
+        *restart_title = true;
+    }
+    if act.return_to_library {
+        *return_to_library = true;
+    }
+}
+
+fn sync_upscaler_settings(
+    session: &LaunchSession,
+    backend: UpscalerBackend,
+    quality: UpscalerQuality,
+    sharpness: f32,
+) {
+    if let Some(d3d_cfg) = &session.demo3d_settings {
+        let mut cfg = d3d_cfg.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.backend = backend;
+        cfg.quality = quality;
+        cfg.sharpness = sharpness;
+    }
+    if let Some(bench_cfg) = &session.bench_settings {
+        let mut cfg = bench_cfg.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.backend = backend;
+        cfg.quality = quality;
+        cfg.sharpness = sharpness;
+    }
+}
+
+#[allow(non_snake_case)]
+fn TextureOptions_nearest() -> egui::TextureOptions {
+    egui::TextureOptions::NEAREST
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aspect_letterbox_preserves_ratio_and_centers_with_black_bars() {
+        // 16:9 frame inside 4:3 window -> pillarboxed horizontally? Wait: 16:9 inside 1000x1000 -> letterboxed top/bottom
+        let avail = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 1000.0));
+        let dst = compute_aspect_letterbox_rect(avail, Vec2::new(1280.0, 720.0), true);
+        assert!((dst.width() - 1000.0).abs() < 0.01);
+        assert!((dst.height() - 562.5).abs() < 0.01);
+        assert!((dst.center().x - 500.0).abs() < 0.01);
+        assert!((dst.center().y - 500.0).abs() < 0.01);
+
+        // 4:3 frame inside 1920x1080 window -> pillarboxed left/right
+        let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let dst2 = compute_aspect_letterbox_rect(wide, Vec2::new(640.0, 480.0), true);
+        assert!((dst2.height() - 1080.0).abs() < 0.01);
+        assert!((dst2.width() - 1440.0).abs() < 0.01);
+        assert!((dst2.left() - 240.0).abs() < 0.01);
+
+        // preserve_aspect = false stretches to fill
+        let stretched = compute_aspect_letterbox_rect(wide, Vec2::new(640.0, 480.0), false);
+        assert_eq!(stretched, wide);
+
+        // Zero frame size safely returns avail
+        assert_eq!(compute_aspect_letterbox_rect(wide, Vec2::ZERO, true), wide);
+    }
+
+    #[test]
+    fn screenshot_filename_and_utc_conversion_are_deterministic() {
+        assert_eq!(
+            format_screenshot_filename(0, 0),
+            "nyxia_19700101_000000.png"
+        );
+        assert_eq!(
+            format_screenshot_filename(1_700_000_000, 0),
+            "nyxia_20231114_221320.png"
+        );
+        assert_eq!(
+            format_screenshot_filename(1_700_000_000, 2),
+            "nyxia_20231114_221320_2.png"
+        );
+    }
+
+    #[test]
+    fn save_frame_screenshot_atomic_writes_valid_png_and_avoids_overwrite() {
+        let dir =
+            std::env::temp_dir().join(format!("nyxia-screenshot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let frame = PresentedFrame {
+            frame_index: 1,
+            width: 4,
+            height: 4,
+            elapsed_ms: 0.0,
+            rgba8: vec![255u8; 4 * 4 * 4],
+        };
+        let mut seq = 0;
+        let p1 = save_frame_screenshot_atomic(&dir, &frame, &mut seq).expect("first screenshot");
+        let p2 = save_frame_screenshot_atomic(&dir, &frame, &mut seq).expect("second screenshot");
+        assert_ne!(p1, p2);
+        let bytes = std::fs::read(&p1).expect("read png");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_screenshots_dir_honors_override_and_portable_default() {
+        let custom = Path::new("custom_shots");
+        assert_eq!(resolve_screenshots_dir(Some(custom)), custom);
+        let default = resolve_screenshots_dir(None);
+        assert_eq!(
+            default.file_name().and_then(|s| s.to_str()),
+            Some("screenshots")
+        );
+    }
+
+    #[test]
+    fn mouse_release_shortcut_matches_expected_inputs() {
+        let mut input = egui::InputState::default();
+        assert!(!mouse_release_shortcut_pressed(
+            MouseReleaseShortcut::CtrlAlt,
+            &input
+        ));
+        input.modifiers.ctrl = true;
+        assert!(!mouse_release_shortcut_pressed(
+            MouseReleaseShortcut::CtrlAlt,
+            &input
+        ));
+        input.modifiers.alt = true;
+        assert!(mouse_release_shortcut_pressed(
+            MouseReleaseShortcut::CtrlAlt,
+            &input
+        ));
+    }
+}

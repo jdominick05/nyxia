@@ -1,0 +1,902 @@
+//! Live startup pipeline-preparation screen, translucent `Shift+Tab` in-game overlay,
+//! and corner toast notifications for the pop-out game window.
+
+use std::time::{Duration, Instant};
+
+use egui::{
+    Align2, Area, Color32, CornerRadius, Margin, Order, RichText, ScrollArea, Sense, Stroke, Vec2,
+};
+use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS};
+
+use crate::bench::{BenchPage, BenchSuiteReport};
+use crate::config::MouseReleaseShortcut;
+use crate::perf_hud::PerfOverlayLevel;
+use crate::theme::{self, AnimatedButton, ButtonVariant, ThemePalette};
+use crate::upscale::{FrameCapMode, UpscalerBackend, UpscalerQuality};
+
+/// Sub-page currently displayed inside the `Shift+Tab` overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayPage {
+    #[default]
+    Menu,
+    Display,
+    Graphics,
+    Audio,
+    Controller,
+    Performance,
+}
+
+/// Interactive state for one pop-out window's `Shift+Tab` overlay.
+#[derive(Debug, Clone, Default)]
+pub struct OverlayState {
+    pub open: bool,
+    pub page: OverlayPage,
+}
+
+impl OverlayState {
+    /// Toggle overlay visibility, returning to the main menu whenever opened.
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+        if self.open {
+            self.page = OverlayPage::Menu;
+        }
+    }
+
+    /// Close the overlay and reset its active page.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.page = OverlayPage::Menu;
+    }
+}
+
+/// Non-intrusive corner toast notification (e.g. screenshot saved).
+#[derive(Debug, Clone)]
+pub struct ToastNotification {
+    pub message: String,
+    pub is_error: bool,
+    pub expires_at: Instant,
+}
+
+impl ToastNotification {
+    /// Default display duration for screenshot/status toasts.
+    pub const DURATION: Duration = Duration::from_millis(2500);
+
+    /// Construct a new toast expiring after [`Self::DURATION`].
+    #[must_use]
+    pub fn new(message: impl Into<String>, is_error: bool, now: Instant) -> Self {
+        Self {
+            message: message.into(),
+            is_error,
+            expires_at: now + Self::DURATION,
+        }
+    }
+
+    /// Return whether the toast is still active at `now`.
+    #[must_use]
+    pub fn is_active(&self, now: Instant) -> bool {
+        now < self.expires_at
+    }
+}
+
+/// Actions emitted by [`render_in_game_overlay`] during one UI frame.
+#[derive(Debug, Default)]
+pub struct OverlayAction {
+    pub resume: bool,
+    pub restart_title: bool,
+    pub return_to_library: bool,
+    pub toggle_fullscreen: bool,
+    pub toggle_always_on_top: bool,
+    pub toggle_preserve_aspect: bool,
+    pub toggle_mouse_capture: bool,
+    pub toggle_pause: bool,
+    pub take_screenshot: bool,
+    pub new_frame_cap: Option<FrameCapMode>,
+    pub new_perf_level: Option<PerfOverlayLevel>,
+    pub new_audio_volume: Option<f32>,
+    pub new_audio_muted: Option<bool>,
+    pub new_mouse_release_shortcut: Option<MouseReleaseShortcut>,
+    pub new_upscaler_backend: Option<UpscalerBackend>,
+    pub new_upscaler_quality: Option<UpscalerQuality>,
+    pub new_upscaler_sharpness: Option<f32>,
+    pub select_bench_page: Option<BenchPage>,
+    pub run_bench_report: bool,
+    pub toggle_logs: bool,
+    pub open_hardware_issue: bool,
+}
+
+/// Read-only view of window/session state supplied to [`render_in_game_overlay`].
+pub struct OverlayParams<'a> {
+    pub session_id: u64,
+    pub title_name: &'a str,
+    pub adapter_name: &'a str,
+    pub fullscreen: bool,
+    pub always_on_top: bool,
+    pub preserve_aspect_ratio: bool,
+    pub mouse_capture_enabled: bool,
+    pub mouse_captured: bool,
+    pub mouse_release_shortcut: MouseReleaseShortcut,
+    pub frame_cap_mode: FrameCapMode,
+    pub upscaler_backend: UpscalerBackend,
+    pub upscaler_quality: UpscalerQuality,
+    pub upscaler_sharpness: f32,
+    pub perf_level: PerfOverlayLevel,
+    pub audio_volume: f32,
+    pub audio_muted: bool,
+    pub has_audio: bool,
+    pub can_pause: bool,
+    pub is_paused: bool,
+    pub hw_slots: &'a [GamepadState; MAX_GAMEPAD_SLOTS],
+    pub bench_active_page: Option<BenchPage>,
+    pub bench_report_running: bool,
+    pub bench_report_status: Option<&'a Result<String, String>>,
+    pub bench_report: Option<&'a BenchSuiteReport>,
+    pub open_issue_status: Option<&'a Result<String, String>>,
+    pub show_runtime_logs: bool,
+    pub logs_snapshot: &'a [String],
+}
+
+/// Format an elapsed duration as `MM:SS` (expanding minutes past 99 naturally).
+#[must_use]
+pub fn format_elapsed_mm_ss(elapsed: Duration) -> String {
+    let total_secs = elapsed.as_secs();
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins:02}:{secs:02}")
+}
+
+/// Format the startup pipeline count line: `<N> graphics · <M> compute`.
+#[must_use]
+pub fn format_pipeline_counts(gfx_pipelines: u64, compute_pipelines: u64) -> String {
+    format!("{gfx_pipelines} graphics · {compute_pipelines} compute")
+}
+
+/// Render the clean centered startup pipeline-preparation screen while `frame_count == 0`.
+pub fn render_startup_pipeline_screen(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    elapsed: Duration,
+    gfx_pipelines: u64,
+    compute_pipelines: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+) {
+    let card_bg = Color32::from_rgb(12, 15, 22);
+    let text_dim = Color32::from_rgb(156, 168, 186);
+    let text_hi = Color32::from_rgb(238, 243, 248);
+
+    ui.vertical_centered(|ui| {
+        let avail_h = ui.available_height();
+        ui.add_space((avail_h * 0.5 - 92.0).max(16.0));
+        egui::Frame::NONE
+            .fill(card_bg)
+            .stroke(Stroke::new(1.0, palette.border_subtle))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(36, 28))
+            .show(ui, |ui| {
+                ui.set_min_width(320.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Preparing graphics pipelines")
+                            .size(19.0)
+                            .strong()
+                            .color(text_hi),
+                    );
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(format_pipeline_counts(gfx_pipelines, compute_pipelines))
+                            .size(14.0)
+                            .monospace()
+                            .color(palette.accent_bright),
+                    );
+                    ui.add_space(8.0);
+                    let cache_line = if cache_misses > 0 {
+                        format!("Shader cache hits: {cache_hits} · misses: {cache_misses}")
+                    } else {
+                        format!("Shader cache hits: {cache_hits}")
+                    };
+                    ui.label(
+                        RichText::new(cache_line)
+                            .size(12.5)
+                            .monospace()
+                            .color(text_dim),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("Elapsed: {}", format_elapsed_mm_ss(elapsed)))
+                            .size(12.5)
+                            .monospace()
+                            .color(text_dim),
+                    );
+                });
+            });
+    });
+}
+
+/// Render the full-window translucent `Shift+Tab` overlay and return user actions.
+pub fn render_in_game_overlay(
+    ctx: &egui::Context,
+    palette: &ThemePalette,
+    state: &mut OverlayState,
+    params: &OverlayParams<'_>,
+) -> OverlayAction {
+    let mut action = OverlayAction::default();
+    if !state.open {
+        return action;
+    }
+
+    let screen = ctx.content_rect();
+    Area::new(egui::Id::unique((
+        "nyxia_overlay_backdrop",
+        params.session_id,
+    )))
+    .order(Order::Middle)
+    .fixed_pos(screen.min)
+    .show(ctx, |ui| {
+        let (rect, _resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 178),
+        );
+    });
+
+    Area::new(egui::Id::unique(("nyxia_overlay_panel", params.session_id)))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            let max_w = (screen.width() - 48.0).clamp(320.0, 560.0);
+            let max_h = (screen.height() - 48.0).clamp(280.0, 680.0);
+            egui::Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(15, 19, 27, 242))
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(24, 20))
+                .show(ui, |ui| {
+                    ui.set_min_width(max_w.min(440.0));
+                    ui.set_max_width(max_w);
+                    ui.set_max_height(max_h);
+
+                    // Header row
+                    ui.horizontal(|ui| {
+                        if state.page != OverlayPage::Menu
+                            && ui
+                                .add(theme::animated_button("← Back", palette).small())
+                                .clicked()
+                        {
+                            state.page = OverlayPage::Menu;
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(params.title_name)
+                                    .size(16.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(240, 244, 248)),
+                            );
+                            let sub = match state.page {
+                                OverlayPage::Menu => {
+                                    format!("{} · Shift+Tab or Esc to resume", params.adapter_name)
+                                }
+                                OverlayPage::Display => "Display settings".to_string(),
+                                OverlayPage::Graphics => "Graphics settings".to_string(),
+                                OverlayPage::Audio => "Audio settings".to_string(),
+                                OverlayPage::Controller => "Controller settings".to_string(),
+                                OverlayPage::Performance => "Performance monitoring".to_string(),
+                            };
+                            ui.label(
+                                RichText::new(sub)
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(160, 174, 194)),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    ScrollArea::vertical()
+                        .id_salt(("nyxia_overlay_scroll", params.session_id, state.page as u8))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| match state.page {
+                            OverlayPage::Menu => {
+                                render_menu_page(ui, palette, state, params, &mut action);
+                            }
+                            OverlayPage::Display => {
+                                render_display_page(ui, palette, params, &mut action);
+                            }
+                            OverlayPage::Graphics => {
+                                render_graphics_page(ui, palette, params, &mut action);
+                            }
+                            OverlayPage::Audio => {
+                                render_audio_page(ui, palette, params, &mut action);
+                            }
+                            OverlayPage::Controller => {
+                                render_controller_page(ui, palette, params);
+                            }
+                            OverlayPage::Performance => {
+                                render_performance_page(ui, palette, params, &mut action);
+                            }
+                        });
+                });
+        });
+
+    action
+}
+
+fn menu_button<'a>(
+    label: &'a str,
+    variant: ButtonVariant,
+    palette: &'a ThemePalette,
+) -> AnimatedButton<'a> {
+    AnimatedButton::new(RichText::new(label).size(13.0).strong(), variant, palette)
+        .min_size(Vec2::new(260.0, 32.0))
+}
+
+fn render_menu_page(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    state: &mut OverlayState,
+    params: &OverlayParams<'_>,
+    action: &mut OverlayAction,
+) {
+    ui.vertical_centered_justified(|ui| {
+        if ui
+            .add(menu_button("Resume", ButtonVariant::Accent, palette))
+            .clicked()
+        {
+            action.resume = true;
+        }
+        ui.add_space(4.0);
+
+        if params.can_pause {
+            let pause_label = if params.is_paused {
+                "Resume emulation"
+            } else {
+                "Pause emulation"
+            };
+            if ui
+                .add(menu_button(pause_label, ButtonVariant::Standard, palette))
+                .clicked()
+            {
+                action.toggle_pause = true;
+            }
+        } else {
+            ui.add_enabled(
+                false,
+                menu_button(
+                    "Pause unsupported for live guest",
+                    ButtonVariant::Standard,
+                    palette,
+                ),
+            );
+        }
+
+        ui.add_space(8.0);
+        if ui
+            .add(menu_button(
+                "Display settings",
+                ButtonVariant::Standard,
+                palette,
+            ))
+            .clicked()
+        {
+            state.page = OverlayPage::Display;
+        }
+        if ui
+            .add(menu_button(
+                "Graphics settings",
+                ButtonVariant::Standard,
+                palette,
+            ))
+            .clicked()
+        {
+            state.page = OverlayPage::Graphics;
+        }
+        if ui
+            .add(menu_button(
+                "Audio settings",
+                ButtonVariant::Standard,
+                palette,
+            ))
+            .clicked()
+        {
+            state.page = OverlayPage::Audio;
+        }
+        if ui
+            .add(menu_button(
+                "Controller settings",
+                ButtonVariant::Standard,
+                palette,
+            ))
+            .clicked()
+        {
+            state.page = OverlayPage::Controller;
+        }
+        if ui
+            .add(menu_button(
+                "Performance monitoring",
+                ButtonVariant::Standard,
+                palette,
+            ))
+            .clicked()
+        {
+            state.page = OverlayPage::Performance;
+        }
+        ui.add_space(4.0);
+        if ui
+            .add(menu_button(
+                "Take screenshot (F12)",
+                ButtonVariant::Standard,
+                palette,
+            ))
+            .clicked()
+        {
+            action.take_screenshot = true;
+        }
+        ui.add_space(8.0);
+        if ui
+            .add(menu_button(
+                "Restart title",
+                ButtonVariant::Standard,
+                palette,
+            ))
+            .clicked()
+        {
+            action.restart_title = true;
+        }
+        if ui
+            .add(menu_button(
+                "Return to library",
+                ButtonVariant::Danger,
+                palette,
+            ))
+            .clicked()
+        {
+            action.return_to_library = true;
+        }
+    });
+}
+
+fn render_display_page(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    params: &OverlayParams<'_>,
+    action: &mut OverlayAction,
+) {
+    let mut fs = params.fullscreen;
+    if ui
+        .checkbox(&mut fs, "Borderless fullscreen (Alt+Enter / F11)")
+        .changed()
+    {
+        action.toggle_fullscreen = true;
+    }
+    ui.add_space(4.0);
+    let mut aspect = params.preserve_aspect_ratio;
+    if ui
+        .checkbox(
+            &mut aspect,
+            "Preserve guest aspect ratio (black letterboxing)",
+        )
+        .changed()
+    {
+        action.toggle_preserve_aspect = true;
+    }
+    ui.add_space(4.0);
+    let mut on_top = params.always_on_top;
+    if ui.checkbox(&mut on_top, "Always on top").changed() {
+        action.toggle_always_on_top = true;
+    }
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Mouse Capture")
+            .size(12.5)
+            .strong()
+            .color(palette.text_primary),
+    );
+    let mut cap = params.mouse_capture_enabled;
+    if ui
+        .checkbox(&mut cap, "Capture cursor inside game window when focused")
+        .changed()
+    {
+        action.toggle_mouse_capture = true;
+    }
+    let cap_status = if params.mouse_captured {
+        "Active (Shift+Tab always releases)"
+    } else if params.mouse_capture_enabled {
+        "Armed — click game surface to capture (Shift+Tab always releases)"
+    } else {
+        "Disabled"
+    };
+    ui.label(
+        RichText::new(cap_status)
+            .size(11.0)
+            .color(palette.text_muted),
+    );
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new("Release shortcut:")
+            .size(11.5)
+            .color(palette.text_secondary),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for sc in MouseReleaseShortcut::ALL {
+            let selected = params.mouse_release_shortcut == sc;
+            let btn = theme::animated_pill_button(sc.label(), selected, palette).small();
+            if ui.add(btn).clicked() && !selected {
+                action.new_mouse_release_shortcut = Some(sc);
+            }
+        }
+    });
+}
+
+fn render_graphics_page(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    params: &OverlayParams<'_>,
+    action: &mut OverlayAction,
+) {
+    ui.label(
+        RichText::new("Frame Pacing / VSync")
+            .size(12.5)
+            .strong()
+            .color(palette.text_primary),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for cap in FrameCapMode::ALL {
+            let selected = params.frame_cap_mode == cap;
+            let btn = theme::animated_pill_button(cap.label(), selected, palette).small();
+            if ui.add(btn).clicked() && !selected {
+                action.new_frame_cap = Some(cap);
+            }
+        }
+    });
+
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new("Upscaling")
+            .size(12.5)
+            .strong()
+            .color(palette.text_primary),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for backend in UpscalerBackend::ALL {
+            let selected = params.upscaler_backend == backend;
+            let btn = theme::animated_pill_button(backend.label(), selected, palette).small();
+            if ui.add(btn).clicked() && !selected {
+                action.new_upscaler_backend = Some(backend);
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        for q in UpscalerQuality::ALL {
+            let selected = params.upscaler_quality == q;
+            let btn = theme::animated_pill_button(q.label(), selected, palette).small();
+            if ui.add(btn).clicked() && !selected {
+                action.new_upscaler_quality = Some(q);
+            }
+        }
+    });
+    ui.add_space(4.0);
+    let mut sharp = params.upscaler_sharpness;
+    if ui
+        .add(egui::Slider::new(&mut sharp, 0.0..=1.0).text("Sharpness"))
+        .changed()
+    {
+        action.new_upscaler_sharpness = Some(sharp);
+    }
+
+    if let Some(active_page) = params.bench_active_page {
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!("Capability Bench — {}", active_page.title()))
+                .size(12.5)
+                .strong()
+                .color(palette.text_primary),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for page in BenchPage::ALL {
+                let selected = active_page == page;
+                let btn =
+                    theme::animated_pill_button(page.short_label(), selected, palette).small();
+                if ui.add(btn).clicked() && !selected {
+                    action.select_bench_page = Some(page);
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let run_label = if params.bench_report_running {
+                "Running All 10..."
+            } else {
+                "Run All 10 & Copy Report"
+            };
+            if ui
+                .add_enabled(
+                    !params.bench_report_running,
+                    theme::animated_accent_button(run_label, palette).small(),
+                )
+                .clicked()
+            {
+                action.run_bench_report = true;
+            }
+            if ui
+                .add(theme::animated_button("Open Hardware Issue", palette).small())
+                .clicked()
+            {
+                action.open_hardware_issue = true;
+            }
+        });
+        if let Some(status) = params.bench_report_status {
+            let (msg, color) = match status {
+                Ok(m) => (m.as_str(), palette.badge_ok_fg),
+                Err(e) => (e.as_str(), palette.badge_warn_fg),
+            };
+            ui.label(RichText::new(msg).size(11.0).color(color));
+        }
+        if let Some(issue_status) = params.open_issue_status {
+            let (msg, color) = match issue_status {
+                Ok(m) => (m.as_str(), palette.badge_ok_fg),
+                Err(e) => (e.as_str(), palette.badge_warn_fg),
+            };
+            ui.label(RichText::new(msg).size(11.0).color(color));
+        }
+        if let Some(report) = params.bench_report {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} ({} / {}) — {} page(s)",
+                    report.adapter_name,
+                    report.os,
+                    report.arch,
+                    report.pages.len()
+                ))
+                .size(11.0)
+                .color(palette.text_secondary),
+            );
+        }
+    }
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+    let log_label = if params.show_runtime_logs {
+        "Hide HLE Logs"
+    } else {
+        "Show HLE Logs"
+    };
+    if ui
+        .add(theme::animated_button(log_label, palette).small())
+        .clicked()
+    {
+        action.toggle_logs = true;
+    }
+    if params.show_runtime_logs {
+        ui.add_space(4.0);
+        ScrollArea::vertical()
+            .id_salt(("nyxia_overlay_logs", params.session_id))
+            .max_height(140.0)
+            .show(ui, |ui| {
+                for line in params.logs_snapshot {
+                    ui.label(
+                        RichText::new(line)
+                            .size(10.5)
+                            .monospace()
+                            .color(palette.text_secondary),
+                    );
+                }
+            });
+    }
+}
+
+fn render_audio_page(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    params: &OverlayParams<'_>,
+    action: &mut OverlayAction,
+) {
+    let mut muted = params.audio_muted;
+    if ui.checkbox(&mut muted, "Mute host audio output").changed() {
+        action.new_audio_muted = Some(muted);
+    }
+    ui.add_space(8.0);
+    let mut vol_pct = (params.audio_volume * 100.0).round().clamp(0.0, 100.0);
+    if ui
+        .add(
+            egui::Slider::new(&mut vol_pct, 0.0..=100.0)
+                .suffix("%")
+                .text("Master volume"),
+        )
+        .changed()
+    {
+        action.new_audio_volume = Some((vol_pct / 100.0).clamp(0.0, 1.0));
+    }
+    if !params.has_audio {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "No active audio stream for this session — settings are saved for future sessions.",
+            )
+            .size(11.0)
+            .color(palette.text_muted),
+        );
+    }
+}
+
+fn render_controller_page(ui: &mut egui::Ui, palette: &ThemePalette, params: &OverlayParams<'_>) {
+    let connected_count = params.hw_slots.iter().filter(|s| s.connected).count();
+    ui.label(
+        RichText::new(if connected_count == 0 {
+            "No physical controllers detected — keyboard fallback active"
+        } else if connected_count == 1 {
+            "1 controller connected (hot-plug active)"
+        } else {
+            "Multiple controllers connected (hot-plug active)"
+        })
+        .size(12.5)
+        .strong()
+        .color(palette.text_primary),
+    );
+    ui.add_space(8.0);
+    for (idx, slot) in params.hw_slots.iter().enumerate() {
+        ui.horizontal(|ui| {
+            let status = if slot.connected {
+                "Connected"
+            } else {
+                "Disconnected"
+            };
+            ui.label(
+                RichText::new(format!("Controller Slot {}", idx + 1))
+                    .size(12.0)
+                    .color(palette.text_secondary),
+            );
+            theme::pill_badge(
+                ui,
+                status,
+                if slot.connected {
+                    palette.badge_ok_bg
+                } else {
+                    palette.bg_card_elevated
+                },
+                if slot.connected {
+                    palette.badge_ok_fg
+                } else {
+                    palette.text_muted
+                },
+                if slot.connected {
+                    palette.accent
+                } else {
+                    palette.border_subtle
+                },
+            );
+        });
+    }
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new(
+            "Keyboard fallback: WASD / Arrows = D-Pad · Space = A · Enter = Start · Q/E = LB/RB",
+        )
+        .size(11.0)
+        .color(palette.text_muted),
+    );
+}
+
+fn render_performance_page(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    params: &OverlayParams<'_>,
+    action: &mut OverlayAction,
+) {
+    ui.label(
+        RichText::new("Performance HUD tier (press F3 in-game to cycle):")
+            .size(12.5)
+            .color(palette.text_secondary),
+    );
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        for tier in PerfOverlayLevel::ALL {
+            let selected = params.perf_level == tier;
+            let btn = theme::animated_pill_button(tier.label(), selected, palette);
+            if ui.add(btn).clicked() && !selected {
+                action.new_perf_level = Some(tier);
+            }
+        }
+    });
+    ui.add_space(10.0);
+    let desc = match params.perf_level {
+        PerfOverlayLevel::Off => "Overlay hidden.",
+        PerfOverlayLevel::Minimal => "FPS and frame time (ms).",
+        PerfOverlayLevel::Detailed => {
+            "FPS, 1% lows, frametime sparkline, CPU/GPU times, GPU/host memory, and RAM."
+        }
+        PerfOverlayLevel::Developer => {
+            "Everything in Detailed plus draw/dispatch counts, live pipelines, shader cache stats, resources, errors, shader fallbacks, and build hashes."
+        }
+    };
+    ui.label(RichText::new(desc).size(11.5).color(palette.text_muted));
+}
+
+/// Render a non-intrusive bottom-right corner toast notification when active.
+pub fn render_toast(
+    ctx: &egui::Context,
+    session_id: u64,
+    palette: &ThemePalette,
+    toast: &ToastNotification,
+    now: Instant,
+) {
+    if !toast.is_active(now) {
+        return;
+    }
+    let border = if toast.is_error {
+        palette.danger
+    } else {
+        palette.accent
+    };
+    let fg = if toast.is_error {
+        palette.badge_warn_fg
+    } else {
+        Color32::from_rgb(238, 243, 248)
+    };
+    Area::new(egui::Id::unique(("nyxia_toast", session_id)))
+        .order(Order::Tooltip)
+        .interactable(false)
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(12, 16, 22, 232))
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(14, 9))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(&toast.message).size(12.0).color(fg));
+                });
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_elapsed_mm_ss_formats_zero_seconds_and_long_runs() {
+        assert_eq!(format_elapsed_mm_ss(Duration::from_secs(0)), "00:00");
+        assert_eq!(format_elapsed_mm_ss(Duration::from_secs(9)), "00:09");
+        assert_eq!(format_elapsed_mm_ss(Duration::from_secs(65)), "01:05");
+        assert_eq!(format_elapsed_mm_ss(Duration::from_secs(6005)), "100:05");
+    }
+
+    #[test]
+    fn format_pipeline_counts_matches_expected_contract() {
+        assert_eq!(format_pipeline_counts(12, 4), "12 graphics · 4 compute");
+        assert_eq!(format_pipeline_counts(0, 0), "0 graphics · 0 compute");
+    }
+
+    #[test]
+    fn overlay_state_toggle_resets_to_menu_on_open() {
+        let mut st = OverlayState::default();
+        assert!(!st.open);
+        st.toggle();
+        assert!(st.open);
+        assert_eq!(st.page, OverlayPage::Menu);
+        st.page = OverlayPage::Audio;
+        st.toggle();
+        assert!(!st.open);
+        st.toggle();
+        assert!(st.open);
+        assert_eq!(st.page, OverlayPage::Menu);
+        st.close();
+        assert!(!st.open);
+    }
+
+    #[test]
+    fn toast_expires_after_duration() {
+        let start = Instant::now();
+        let toast = ToastNotification::new("Saved", false, start);
+        assert!(toast.is_active(start));
+        assert!(toast.is_active(start + Duration::from_millis(2499)));
+        assert!(!toast.is_active(start + ToastNotification::DURATION));
+    }
+}
