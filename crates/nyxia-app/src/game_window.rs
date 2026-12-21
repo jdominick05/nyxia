@@ -49,6 +49,8 @@ pub struct GameWindowState {
     pub frame_history: FrameTimeHistory,
     pub baseline_milestones: GpuExecutionMilestonesSnapshot,
     pub baseline_fssm: FssmEmitCounters,
+    pub initial_pos: Option<Pos2>,
+    pub initial_size: Vec2,
     pub fullscreen: bool,
     pub always_on_top: bool,
     pub mouse_captured: bool,
@@ -64,11 +66,15 @@ impl GameWindowState {
     /// Initialize per-window state from persisted [`GameWindowConfig`].
     #[must_use]
     pub fn from_config(cfg: &GameWindowConfig) -> Self {
+        let initial_pos = cfg.pos_x.zip(cfg.pos_y).map(|(x, y)| Pos2::new(x, y));
+        let initial_size = Vec2::new(cfg.width.max(560.0), cfg.height.max(360.0));
         Self {
             overlay: OverlayState::default(),
             frame_history: FrameTimeHistory::default(),
             baseline_milestones: snapshot_gpu_execution_milestones(),
             baseline_fssm: fssm_emit_counters(),
+            initial_pos,
+            initial_size,
             fullscreen: cfg.borderless_fullscreen,
             always_on_top: cfg.always_on_top,
             mouse_captured: false,
@@ -240,17 +246,13 @@ pub fn show_launch_viewports(
         let mut return_to_library = false;
         let mut restart_title = false;
         let vp_title = format!("Nyxia — {}", win.session.title_name);
-        let init_size = Vec2::new(
-            env.game_window_cfg.width.max(560.0),
-            env.game_window_cfg.height.max(360.0),
-        );
         let mut builder = ViewportBuilder::default()
             .with_title(vp_title)
-            .with_inner_size(init_size)
+            .with_inner_size(win.game_window.initial_size)
             .with_min_inner_size([560.0, 360.0])
             .with_icon(Arc::clone(&icon));
-        if let (Some(x), Some(y)) = (env.game_window_cfg.pos_x, env.game_window_cfg.pos_y) {
-            builder = builder.with_position(Pos2::new(x, y));
+        if let Some(pos) = win.game_window.initial_pos {
+            builder = builder.with_position(pos);
         }
         if win.game_window.always_on_top {
             builder = builder.with_window_level(WindowLevel::AlwaysOnTop);
@@ -582,6 +584,31 @@ pub fn show_launch_viewports(
                             });
                         });
                     }
+                    RuntimeState::Stopped if frame_count == 0 && win.texture.is_none() => {
+                        ui.vertical_centered(|ui| {
+                            let avail_h = ui.available_height();
+                            ui.add_space((avail_h * 0.5 - 56.0).max(16.0));
+                            theme::card_frame(palette).show(ui, |ui| {
+                                ui.set_min_width(300.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("Session stopped before first frame")
+                                            .size(15.0)
+                                            .strong()
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Press Shift+Tab to restart or return to library.",
+                                        )
+                                        .size(12.0)
+                                        .color(palette.text_secondary),
+                                    );
+                                });
+                            });
+                        });
+                    }
                     _ if frame_count == 0 && win.texture.is_none() => {
                         let (gfx_psos, comp_psos) = res_stats.map_or_else(
                             || {
@@ -789,7 +816,7 @@ pub fn show_launch_viewports(
             }
             if win.game_window.applied_mouse_capture != Some(win.game_window.mouse_captured) {
                 let grab = if win.game_window.mouse_captured {
-                    CursorGrab::Confined
+                    CursorGrab::Locked
                 } else {
                     CursorGrab::None
                 };

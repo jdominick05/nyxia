@@ -2979,6 +2979,10 @@ impl NyxiaApp {
                         )
                         .changed()
                     {
+                        for win in &mut self.title_windows {
+                            win.game_window.fullscreen =
+                                self.config.game_window.borderless_fullscreen;
+                        }
                         changed = true;
                     }
                     if ui
@@ -2994,6 +2998,9 @@ impl NyxiaApp {
                         .checkbox(&mut self.config.game_window.always_on_top, "Always on top")
                         .changed()
                     {
+                        for win in &mut self.title_windows {
+                            win.game_window.always_on_top = self.config.game_window.always_on_top;
+                        }
                         changed = true;
                     }
                 });

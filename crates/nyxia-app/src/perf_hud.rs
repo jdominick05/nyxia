@@ -158,12 +158,37 @@ pub struct SystemMemorySnapshot {
     pub system_ram_total_bytes: Option<u64>,
 }
 
-/// Query host system (and on Linux, process RSS) memory usage without adding new crates.
+/// Query host system and process RAM usage without adding new crates.
 #[must_use]
 pub fn query_memory_snapshot() -> SystemMemorySnapshot {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut std::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+
         let mut status = MEMORYSTATUSEX {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
             dwMemoryLoad: 0,
@@ -177,15 +202,37 @@ pub fn query_memory_snapshot() -> SystemMemorySnapshot {
         };
         // SAFETY: `status.dwLength` is initialized to the exact struct size as required by Win32.
         let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
-        if ok && status.ullTotalPhys > 0 {
-            let used = status.ullTotalPhys.saturating_sub(status.ullAvailPhys);
-            return SystemMemorySnapshot {
-                process_ram_bytes: None,
-                system_ram_used_bytes: Some(used),
-                system_ram_total_bytes: Some(status.ullTotalPhys),
-            };
+        let (used, total) = if ok && status.ullTotalPhys > 0 {
+            (
+                Some(status.ullTotalPhys.saturating_sub(status.ullAvailPhys)),
+                Some(status.ullTotalPhys),
+            )
+        } else {
+            (None, None)
+        };
+
+        let mut pmc = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        // SAFETY: `pmc.cb` is initialized to the exact size of `PROCESS_MEMORY_COUNTERS`.
+        let proc_ok =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) } != 0;
+        let process_ram_bytes = proc_ok.then_some(pmc.working_set_size as u64);
+
+        SystemMemorySnapshot {
+            process_ram_bytes,
+            system_ram_used_bytes: used,
+            system_ram_total_bytes: total,
         }
-        SystemMemorySnapshot::default()
     }
     #[cfg(target_os = "linux")]
     {
@@ -204,9 +251,16 @@ pub fn query_memory_snapshot() -> SystemMemorySnapshot {
             (Some(t), Some(a)) => Some(t.saturating_sub(a)),
             _ => None,
         };
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and returns the kernel page size.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_bytes = if page_size > 0 {
+            page_size as u64
+        } else {
+            4096
+        };
         let rss = std::fs::read_to_string("/proc/self/statm")
             .ok()
-            .and_then(|s| parse_proc_statm_rss_bytes(&s, 4096));
+            .and_then(|s| parse_proc_statm_rss_bytes(&s, page_bytes));
         SystemMemorySnapshot {
             process_ram_bytes: rss,
             system_ram_used_bytes: used,
@@ -687,6 +741,18 @@ mod tests {
         assert_eq!(format_bytes_short(2 * 1024 * 1024 * 1024), "2.00 GiB");
         assert_eq!(parse_proc_kib_to_bytes("16384 kB"), Some(16_777_216));
         assert_eq!(parse_proc_statm_rss_bytes("100 25 10", 4096), Some(102_400));
+        assert_eq!(
+            parse_proc_statm_rss_bytes("100 25 10", 16_384),
+            Some(409_600)
+        );
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn query_memory_snapshot_reports_live_process_and_system_ram() {
+        let snap = query_memory_snapshot();
+        assert!(snap.process_ram_bytes.unwrap_or(0) > 0);
+        assert!(snap.system_ram_total_bytes.unwrap_or(0) > 0);
     }
 
     #[test]
