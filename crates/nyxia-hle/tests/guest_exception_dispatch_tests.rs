@@ -1430,6 +1430,85 @@ fn span_lookup_overflow_and_concurrent_dispatch() {
 }
 
 #[test]
+#[allow(unused_assignments)]
+fn span_lookup_higher_slot_survives_lower_slot_churn() {
+    let _lock = test_lock();
+    SPAN_CALLS.store(0, Ordering::SeqCst);
+
+    // Occupy lower slots first so `stable_span` lands at a higher slot index,
+    // then drop the fillers so concurrent churn repeatedly mutates lower slots
+    // scanned before `stable_span`.
+    let fillers: Vec<_> = (0..16usize)
+        .map(|index| nyxia_hle::seh::register_module_span(0x2_8000_0000 + index * 0x1000, 0x800))
+        .collect();
+    let stable_base = 0x2_9000_0000usize;
+    let stable_rip = stable_base + 0x40;
+    let stable_span = nyxia_hle::seh::register_module_span(stable_base, 0x2000);
+    drop(fillers);
+
+    let mut record = new_record(EXCEPTION_BREAKPOINT, stable_rip);
+    let mut context = new_context(stable_rip);
+    let mut ptrs = ExceptionPointers {
+        exception_record: &raw mut record,
+        context_record: &raw mut context as *mut c_void,
+    };
+    let mut handles = RemoveGuard::new();
+    let handle = handles.add(register_vectored_exception_handler(
+        false,
+        span_handler as *const () as usize,
+    ));
+    assert_ne!(handle, 0);
+
+    let start_barrier = Arc::new(std::sync::Barrier::new(5));
+    let stop = Arc::new(AtomicBool::new(false));
+    let churn_threads: Vec<_> = (0..4usize)
+        .map(|tid| {
+            let barrier = Arc::clone(&start_barrier);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let base = 0x2_A000_0000usize + tid * 0x10_0000;
+                barrier.wait();
+                let mut iter = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let _guard =
+                        nyxia_hle::seh::register_module_span(base + (iter & 0xF) * 0x1000, 0x800);
+                    iter = iter.wrapping_add(1);
+                }
+            })
+        })
+        .collect();
+
+    start_barrier.wait();
+    let dispatches = 500usize;
+    for index in 0..dispatches {
+        context.rip = (stable_rip + (index & 0x3F)) as u64;
+        let result = unsafe { dispatch_vectored_exception(&raw mut ptrs) };
+        assert_eq!(result, EXCEPTION_CONTINUE_SEARCH);
+    }
+    stop.store(true, Ordering::Release);
+    for thread in churn_threads {
+        thread.join().expect("lower-slot churn thread join");
+    }
+
+    assert_eq!(
+        SPAN_CALLS.load(Ordering::SeqCst),
+        dispatches as u32,
+        "unrelated lower-slot churn must not cause false-negative drops"
+    );
+    assert_eq!(
+        nyxia_hle::lookup_module_base_for_pc(stable_rip),
+        Some(stable_base)
+    );
+
+    drop(stable_span);
+    context.rip = stable_rip as u64;
+    let result = unsafe { dispatch_vectored_exception(&raw mut ptrs) };
+    assert_eq!(result, EXCEPTION_CONTINUE_SEARCH);
+    assert_eq!(SPAN_CALLS.load(Ordering::SeqCst), dispatches as u32);
+    assert_eq!(nyxia_hle::lookup_module_base_for_pc(stable_rip), None);
+}
+
+#[test]
 fn host_exception_dispatch_guard_install_drop_and_deferred_exports() {
     let _lock = test_lock();
     let first = HostExceptionDispatchGuard::install();

@@ -87,6 +87,7 @@ fn read_span_slot(slot: &AtomicSpanSlot) -> SpanSlotRead {
     for _ in 0..SPAN_SLOT_READ_RETRIES {
         let seq1 = slot.seq.load(Ordering::SeqCst);
         if seq1 & 1 != 0 {
+            std::hint::spin_loop();
             continue;
         }
         let active = slot.active.load(Ordering::SeqCst);
@@ -100,6 +101,7 @@ fn read_span_slot(slot: &AtomicSpanSlot) -> SpanSlotRead {
                 SpanSlotRead::StableInactive
             };
         }
+        std::hint::spin_loop();
     }
     SpanSlotRead::Unstable
 }
@@ -164,17 +166,20 @@ const SPAN_TABLE_LOOKUP_RETRIES: usize = 4;
 
 /// Lock-free, allocation-free module span lookup for the exception-dispatch path.
 ///
-/// Returns `Some(base)` only for a coherent active span covering `pc` whose table
-/// generation did not change across the scan. Returns `None` for `pc == 0`, not found,
-/// table generation churn beyond the bounded retry count, unstable/torn slot retry
-/// exhaustion, or table overflow (fail closed). Never takes a mutex.
+/// Returns `Some(base)` for a coherent active span covering `pc` verified by its per-slot
+/// seqlock when table overflow is not observed before or after the scan; unrelated slot
+/// churn or an unstable other slot does not discard a coherent match. Table generation
+/// stability is required only for negative results (retried up to the bounded retry
+/// count if an unstable slot or generation change was seen). Returns `None` for
+/// `pc == 0`, not found, negative-scan retry exhaustion, or table overflow (fail closed).
+/// Never takes a mutex.
 pub(crate) fn lookup_module_base_for_pc_for_exception(pc: usize) -> Option<usize> {
     if pc == 0 {
         return None;
     }
     for _ in 0..SPAN_TABLE_LOOKUP_RETRIES {
         let generation_before = SPAN_TABLE_GENERATION.load(Ordering::SeqCst);
-        if SPAN_TABLE_OVERFLOW.load(Ordering::Acquire) {
+        if SPAN_TABLE_OVERFLOW.load(Ordering::SeqCst) {
             return None;
         }
         let mut matched = None;
@@ -195,20 +200,20 @@ pub(crate) fn lookup_module_base_for_pc_for_exception(pc: usize) -> Option<usize
                 SpanSlotRead::StableInactive => {}
                 SpanSlotRead::Unstable => {
                     unstable = true;
-                    break;
                 }
             }
         }
-        if unstable {
+        if SPAN_TABLE_OVERFLOW.load(Ordering::SeqCst) {
             return None;
         }
-        if SPAN_TABLE_GENERATION.load(Ordering::SeqCst) != generation_before {
+        if let Some(base) = matched {
+            return Some(base);
+        }
+        if unstable || SPAN_TABLE_GENERATION.load(Ordering::SeqCst) != generation_before {
+            std::hint::spin_loop();
             continue;
         }
-        if SPAN_TABLE_OVERFLOW.load(Ordering::Acquire) {
-            return None;
-        }
-        return matched;
+        return None;
     }
     None
 }
