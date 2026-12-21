@@ -20,12 +20,13 @@ use crate::types::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_SIGNATURE_DESC,
     D3D12_FENCE_FLAGS, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_QUERY_HEAP_DESC,
     D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_ALLOCATION_INFO1, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+    D3D12_RESOURCE_DIMENSION, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED, D3D12_SHADER_CACHE_FLAG_USE_WORKING_DIR,
     D3D12_SHADER_CACHE_MODE_DISK, D3D12_SHADER_CACHE_MODE_MEMORY, D3D12_SHADER_CACHE_SESSION_DESC,
-    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, DXGI_FORMAT,
-    dxgi_format_block_info, is_linear_texture_layout,
+    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT, dxgi_format_block_info, is_linear_texture_layout,
 };
 use gantry_host_api::HostGpu;
 use gantry_host_api::resource::{MemoryClass, MemoryHeapDesc};
@@ -529,7 +530,7 @@ pub(super) fn xbox_fallback_format_block_info(fmt: DXGI_FORMAT) -> Option<(u64, 
         // Standard typeless and depth/stencil view DXGI formats not covered by
         // `dxgi_format_block_info`.
         1 => Some((1, 16)),              // DXGI_FORMAT_R32G32B32A32_TYPELESS
-        5 => Some((1, 12)),              // DXGI_FORMAT_R32G32B32_TYPELESS
+        5 | 7 | 8 => Some((1, 12)),      // DXGI_FORMAT_R32G32B32_{TYPELESS,UINT,SINT}
         9 => Some((1, 8)),               // DXGI_FORMAT_R16G16B16A16_TYPELESS
         15 => Some((1, 8)),              // DXGI_FORMAT_R32G32_TYPELESS
         19 => Some((1, 8)),              // DXGI_FORMAT_R32G8X24_TYPELESS
@@ -629,12 +630,111 @@ pub(super) fn estimate_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
     total.checked_mul(array)
 }
 
+const D3D12_SMALL_ALIGNMENT: u64 = 0x1000;
+const D3D12_SMALL_RESOURCE_MAX_TILES: u64 = 16;
+
+fn small_resource_tile_shape(
+    dimension: D3D12_RESOURCE_DIMENSION,
+    block_bytes: u64,
+) -> Option<(u64, u64, u64)> {
+    if !matches!(block_bytes, 1 | 2 | 4 | 8 | 16) {
+        return None;
+    }
+    match dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => Some((D3D12_SMALL_ALIGNMENT / block_bytes, 1, 1)),
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => Some(match block_bytes {
+            1 => (64, 64, 1),
+            2 => (64, 32, 1),
+            4 => (32, 32, 1),
+            8 => (32, 16, 1),
+            16 => (16, 16, 1),
+            _ => unreachable!(),
+        }),
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => Some(match block_bytes {
+            1 => (16, 16, 16),
+            2 => (16, 16, 8),
+            4 => (16, 8, 8),
+            8 => (8, 8, 8),
+            16 => (8, 8, 4),
+            _ => unreachable!(),
+        }),
+        _ => None,
+    }
+}
+
+/// Compute the D3D12 4 KiB micro-tile-padded size for an eligible small texture, or `None` when
+/// the descriptor is ineligible or exceeds the 16-tile (64 KiB) small-resource cap.
+///
+/// Uses conservative per-mip micro-tile rounding so multi-mip chains never underestimate; returns
+/// `None` to fall back cleanly to default (64 KiB) or MSAA placement rules.
+fn small_resource_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    if rd.alignment != D3D12_SMALL_ALIGNMENT
+        || rd.width == 0
+        || rd.sample_desc.count > 1
+        || is_linear_texture_layout(rd.layout)
+        || !(rd.layout == D3D12_TEXTURE_LAYOUT_UNKNOWN || (0x101..=0x1FF).contains(&rd.layout))
+        || (rd.flags
+            & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+            != 0
+    {
+        return None;
+    }
+
+    let (block_dim, block_bytes) = xbox_fallback_format_block_info(rd.format)?;
+    let (tile_w, tile_h, tile_d) = small_resource_tile_shape(rd.dimension, block_bytes)?;
+    let is_1d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    let is_3d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let base_w = rd.width;
+    let base_h = if is_1d {
+        1
+    } else {
+        u64::from(rd.height).max(1)
+    };
+    let base_d = if is_3d {
+        u64::from(rd.depth_or_array_size).max(1)
+    } else {
+        1
+    };
+    let array = if is_3d {
+        1
+    } else {
+        u64::from(rd.depth_or_array_size).max(1)
+    };
+    let mip_count = expanded_mip_count(rd);
+    let mut tiles_per_slice = 0u64;
+    for mip in 0..mip_count {
+        let (w, h, d) = if mip >= 64 {
+            (1, 1, 1)
+        } else {
+            (
+                (base_w >> mip).max(1),
+                (base_h >> mip).max(1),
+                if is_3d { (base_d >> mip).max(1) } else { 1 },
+            )
+        };
+        let blocks_w = w.div_ceil(block_dim);
+        let blocks_h = h.div_ceil(block_dim);
+        let tiles_w = blocks_w.div_ceil(tile_w);
+        let tiles_h = blocks_h.div_ceil(tile_h);
+        let tiles_d = d.div_ceil(tile_d);
+        let mip_tiles = tiles_w.checked_mul(tiles_h)?.checked_mul(tiles_d)?;
+        tiles_per_slice = tiles_per_slice.checked_add(mip_tiles)?;
+        if tiles_per_slice > D3D12_SMALL_RESOURCE_MAX_TILES {
+            return None;
+        }
+    }
+    let total_tiles = tiles_per_slice.checked_mul(array)?;
+    if total_tiles > D3D12_SMALL_RESOURCE_MAX_TILES {
+        return None;
+    }
+    total_tiles.checked_mul(D3D12_SMALL_ALIGNMENT)
+}
+
 pub(super) fn resource_alloc_info_for_desc(
     host: &dyn HostGpu,
     origin: DeviceOrigin,
     rd: &D3D12_RESOURCE_DESC,
 ) -> Option<(u64, u64)> {
-    const D3D12_SMALL_ALIGNMENT: u64 = 0x1000;
     const D3D12_DEFAULT_ALIGNMENT: u64 = MemoryHeapDesc::DEFAULT_ALIGNMENT;
     const D3D12_DEFAULT_MSAA_ALIGNMENT: u64 = 0x40_0000;
 
@@ -675,22 +775,19 @@ pub(super) fn resource_alloc_info_for_desc(
         return None;
     }
 
+    let small_size = small_resource_texture_size(rd);
     let is_msaa = rd.sample_desc.count > 1;
     if origin == DeviceOrigin::Xbox {
+        if let Some(size) = small_size {
+            return Some((size, D3D12_SMALL_ALIGNMENT));
+        }
         let raw_size = estimate_texture_size(rd)?;
-        let want_small = rd.alignment == D3D12_SMALL_ALIGNMENT
-            && !is_msaa
-            && raw_size <= D3D12_DEFAULT_ALIGNMENT;
-        let align = if want_small {
-            D3D12_SMALL_ALIGNMENT
+        let base_default = if is_msaa && rd.alignment >= D3D12_DEFAULT_MSAA_ALIGNMENT {
+            D3D12_DEFAULT_MSAA_ALIGNMENT
         } else {
-            let base_default = if is_msaa && rd.alignment >= D3D12_DEFAULT_MSAA_ALIGNMENT {
-                D3D12_DEFAULT_MSAA_ALIGNMENT
-            } else {
-                D3D12_DEFAULT_ALIGNMENT
-            };
-            normalize_pow2_align(rd.alignment.max(base_default))?
+            D3D12_DEFAULT_ALIGNMENT
         };
+        let align = normalize_pow2_align(rd.alignment.max(base_default))?;
         let size = align_up_checked(raw_size.max(1), align)?;
         return Some((size, align));
     }
@@ -708,18 +805,19 @@ pub(super) fn resource_alloc_info_for_desc(
             GantryResourceDesc::Buffer(_) => None,
         });
 
-    let est_size = estimate_texture_size(rd);
+    let arch_size = small_size.or_else(|| estimate_texture_size(rd));
     let (raw_size, host_align) = match host_req {
         Some(req) if req.size > 0 => (
-            est_size.map_or(req.size, |s| req.size.max(s)),
+            arch_size.map_or(req.size, |s| req.size.max(s)),
             req.alignment,
         ),
-        _ => (est_size?, 0),
+        _ => (arch_size?, 0),
     };
 
-    let want_small =
-        rd.alignment == D3D12_SMALL_ALIGNMENT && !is_msaa && raw_size <= D3D12_DEFAULT_ALIGNMENT;
-    let align = if want_small && host_align <= D3D12_SMALL_ALIGNMENT {
+    let want_small = small_size.is_some()
+        && raw_size <= D3D12_DEFAULT_ALIGNMENT
+        && host_align <= D3D12_SMALL_ALIGNMENT;
+    let align = if want_small {
         D3D12_SMALL_ALIGNMENT
     } else {
         let base_default = if is_msaa && rd.alignment >= D3D12_DEFAULT_MSAA_ALIGNMENT {
