@@ -1,0 +1,701 @@
+//! Upload tracking, shadow buffers, dirty-range flushing, guest-VA sync, and host-import guards.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Instant;
+
+use gantry_host_api::resource::MemoryClass;
+use gantry_host_api::{GpuError, GpuResult, HostGpu};
+
+use super::ResourceInner;
+use super::xbox_texture::XboxTextureGuestBacking;
+use crate::exports::{
+    DirtyPageTracker, GuestMemoryPin, GuestResourceAllocator, VirtualAllocationQueryCallback,
+    WatchedBufferMemory,
+};
+use crate::types::D3D12_RANGE;
+
+/// Minimum shadow-buffer size (16 KiB) eligible for OS dirty-page write watching.
+pub const DIRTY_PAGE_WATCH_MIN_BYTES: usize = 16 * 1024;
+
+/// Parse the `NYXIA_UPLOAD_FORCE_FULL_FLUSH` kill-switch value (`"1"` enables full-range flushes).
+#[must_use]
+pub fn parse_force_full_flush_env(value: Option<&OsStr>) -> bool {
+    value == Some(OsStr::new("1"))
+}
+
+/// Returns `true` when `NYXIA_UPLOAD_FORCE_FULL_FLUSH=1` forces conservative full-range upload
+/// flushes for A/B bisection.
+#[must_use]
+pub fn upload_force_full_flush() -> bool {
+    static FORCE_FULL: OnceLock<bool> = OnceLock::new();
+    *FORCE_FULL.get_or_init(|| {
+        parse_force_full_flush_env(std::env::var_os("NYXIA_UPLOAD_FORCE_FULL_FLUSH").as_deref())
+    })
+}
+
+/// Normalize an optional `D3D12_RANGE` written range against `size`.
+///
+/// - `None` (null pointer) conservatively yields `Some(0..size)` (or `None` when `size == 0`).
+/// - `end <= begin` (including `{0, 0}`) or `begin >= size` yields `None` (0 bytes written).
+/// - Otherwise returns `Some(begin..end.min(size))`.
+pub(crate) fn normalize_written_range(
+    range: Option<D3D12_RANGE>,
+    size: usize,
+) -> Option<Range<usize>> {
+    if size == 0 {
+        return None;
+    }
+    let Some(r) = range else {
+        return Some(0..size);
+    };
+    if r.end <= r.begin || r.begin >= size {
+        return None;
+    }
+    let end = r.end.min(size);
+    (end > r.begin).then_some(r.begin..end)
+}
+
+pub(super) fn union_range(
+    a: Option<Range<usize>>,
+    b: Option<Range<usize>>,
+) -> Option<Range<usize>> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(ra), Some(rb)) => Some(ra.start.min(rb.start)..ra.end.max(rb.end)),
+    }
+}
+
+/// Sort and merge overlapping or contiguous dirty byte-offset spans.
+pub(super) fn merge_spans(spans: &mut Vec<Range<usize>>) {
+    if spans.len() <= 1 {
+        return;
+    }
+    spans.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut write = 0usize;
+    for read in 1..spans.len() {
+        let next = spans[read].clone();
+        if next.start <= spans[write].end {
+            spans[write].end = spans[write].end.max(next.end);
+        } else {
+            write += 1;
+            spans[write] = next;
+        }
+    }
+    spans.truncate(write + 1);
+}
+
+/// Convert OS dirty page base virtual addresses into sorted, coalesced byte-offset spans clamped
+/// to `[0..logical_size)`.
+///
+/// Returns `None` if `page_size` is invalid or any reported address falls outside
+/// `[base_addr..base_addr + region_capacity)`, signalling the caller to fall back to a full flush.
+pub(crate) fn coalesce_dirty_pages(
+    dirty_addrs: &mut [usize],
+    base_addr: usize,
+    region_capacity: usize,
+    page_size: usize,
+    logical_size: usize,
+) -> Option<Vec<Range<usize>>> {
+    if logical_size == 0 {
+        return Some(Vec::new());
+    }
+    if page_size == 0 || !page_size.is_power_of_two() {
+        return None;
+    }
+    if dirty_addrs.is_empty() {
+        return Some(Vec::new());
+    }
+    let region_end = base_addr.checked_add(region_capacity)?;
+    dirty_addrs.sort_unstable();
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for &addr in dirty_addrs.iter() {
+        if addr < base_addr || addr >= region_end {
+            return None;
+        }
+        let offset = (addr - base_addr) & !(page_size - 1);
+        if offset >= logical_size {
+            continue;
+        }
+        let end = offset.saturating_add(page_size).min(logical_size);
+        if let Some(last) = spans.last_mut()
+            && offset <= last.end
+        {
+            last.end = last.end.max(end);
+            continue;
+        }
+        spans.push(offset..end);
+    }
+    Some(spans)
+}
+
+pub(super) enum ShadowBacking {
+    Heap(Box<[u8]>),
+    Watched {
+        memory: Box<dyn WatchedBufferMemory>,
+        logical_size: usize,
+    },
+}
+
+impl ShadowBacking {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            ShadowBacking::Heap(data) => data.len(),
+            ShadowBacking::Watched { logical_size, .. } => *logical_size,
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            ShadowBacking::Heap(data) => data,
+            ShadowBacking::Watched {
+                memory,
+                logical_size,
+            } => {
+                if *logical_size == 0 {
+                    return &[];
+                }
+                // SAFETY: `WatchedBufferMemory` guarantees `[base_addr..base_addr + capacity)`
+                // is committed, readable, and `capacity >= logical_size` until dropped.
+                unsafe {
+                    std::slice::from_raw_parts(memory.base_addr() as *const u8, *logical_size)
+                }
+            }
+        }
+    }
+
+    pub(super) fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self {
+            ShadowBacking::Heap(data) => data.as_mut_ptr(),
+            ShadowBacking::Watched { memory, .. } => memory.base_addr() as *mut u8,
+        }
+    }
+}
+
+pub(super) struct ShadowBuffer {
+    pub(super) backing: ShadowBacking,
+    pub(super) map_count: u32,
+    pub(super) pending_dirty: Option<Range<usize>>,
+}
+
+/// Per-resource outcome returned by [`ResourceInner::flush_upload_detailed`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UploadFlushOutcome {
+    pub(crate) buffers: u64,
+    pub(crate) shadow_bytes: u64,
+    pub(crate) guest_va_sync_bytes: u64,
+    pub(crate) skipped_clean: u64,
+}
+
+impl UploadFlushOutcome {
+    pub(super) const fn skipped_clean() -> Self {
+        Self {
+            buffers: 0,
+            shadow_bytes: 0,
+            guest_va_sync_bytes: 0,
+            skipped_clean: 1,
+        }
+    }
+}
+
+/// Device-wide registry tracking live host-imported virtual address ranges `[base, end)`.
+///
+/// Enforces Gantry's `import_host_buffer` non-overlap precondition across committed buffer
+/// imports, Xbox placed page-rounded buffer imports, and `UmaAutoImporter` windows.
+#[derive(Clone, Default)]
+pub struct ActiveHostImportRegistry {
+    ranges: Arc<Mutex<BTreeMap<usize, usize>>>,
+}
+
+impl ActiveHostImportRegistry {
+    /// Atomically reserve `[base .. base + size)` if it is non-empty, does not overflow, and
+    /// does not overlap any currently live imported host buffer range.
+    #[must_use]
+    pub fn try_reserve(&self, base: usize, size: usize) -> Option<HostImportRangeGuard> {
+        if base == 0 || size == 0 {
+            return None;
+        }
+        let end = base.checked_add(size)?;
+        let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, &prev_end)) = ranges.range(..end).next_back()
+            && prev_end > base
+        {
+            return None;
+        }
+        ranges.insert(base, end);
+        Some(HostImportRangeGuard {
+            ranges: Arc::clone(&self.ranges),
+            base,
+        })
+    }
+
+    /// Atomically reserve the maximal `align`-rounded free interval `[clamped_start, clamped_end)`
+    /// inside `[desired_start, desired_end)` that fully covers `[va, va + min_len)` without
+    /// overlapping any currently live imported host buffer range.
+    #[must_use]
+    pub fn try_reserve_clamped(
+        &self,
+        va: usize,
+        min_len: usize,
+        desired_start: usize,
+        desired_end: usize,
+        align: usize,
+    ) -> Option<(usize, usize, HostImportRangeGuard)> {
+        if va == 0 || min_len == 0 || align == 0 || !align.is_power_of_two() {
+            return None;
+        }
+        let va_end = va.checked_add(min_len)?;
+        if desired_start == 0
+            || desired_start > va
+            || va_end > desired_end
+            || !desired_start.is_multiple_of(align)
+            || !desired_end.is_multiple_of(align)
+        {
+            return None;
+        }
+        let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
+        let start = if let Some((_, &prev_end)) = ranges.range(..=va).next_back() {
+            if prev_end > va {
+                return None;
+            }
+            desired_start.max(prev_end.checked_next_multiple_of(align)?)
+        } else {
+            desired_start
+        };
+        let end = if let Some((&next_start, _)) = ranges
+            .range((std::ops::Bound::Excluded(va), std::ops::Bound::Unbounded))
+            .next()
+        {
+            if next_start < va_end {
+                return None;
+            }
+            desired_end.min(next_start & !(align - 1))
+        } else {
+            desired_end
+        };
+        if start > va
+            || va_end > end
+            || start >= end
+            || !start.is_multiple_of(align)
+            || !end.is_multiple_of(align)
+        {
+            return None;
+        }
+        ranges.insert(start, end);
+        Some((
+            start,
+            end,
+            HostImportRangeGuard {
+                ranges: Arc::clone(&self.ranges),
+                base: start,
+            },
+        ))
+    }
+}
+
+/// RAII guard releasing an [`ActiveHostImportRegistry`] reservation when dropped.
+///
+/// Must be dropped only after `host.destroy_buffer()` completes (or leaked via
+/// `std::mem::forget` if `wait_idle()` fails so the still-live GPU import stays reserved).
+pub struct HostImportRangeGuard {
+    ranges: Arc<Mutex<BTreeMap<usize, usize>>>,
+    base: usize,
+}
+
+impl Drop for HostImportRangeGuard {
+    fn drop(&mut self) {
+        let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
+        ranges.remove(&self.base);
+    }
+}
+
+/// Owned guest allocation paired with the allocator that produced it.
+///
+/// Constructed only for a non-zero successful [`GuestResourceAllocator::allocate`] result
+/// and freed exactly once when its owning [`ResourceInner`] drops.
+pub(crate) struct GuestAllocation {
+    allocator: Arc<dyn GuestResourceAllocator>,
+    pub(super) address: usize,
+    attributes: u64,
+    pub(super) imported: bool,
+    import_range: Option<HostImportRangeGuard>,
+}
+
+impl GuestAllocation {
+    pub(crate) fn new(
+        allocator: Arc<dyn GuestResourceAllocator>,
+        address: usize,
+        attributes: u64,
+        imported: bool,
+    ) -> Self {
+        Self {
+            allocator,
+            address,
+            attributes,
+            imported,
+            import_range: None,
+        }
+    }
+
+    pub(crate) fn new_imported(
+        allocator: Arc<dyn GuestResourceAllocator>,
+        address: usize,
+        attributes: u64,
+        import_range: HostImportRangeGuard,
+    ) -> Self {
+        Self {
+            allocator,
+            address,
+            attributes,
+            imported: true,
+            import_range: Some(import_range),
+        }
+    }
+
+    pub(super) fn free(mut self) {
+        // Release the active-import range reservation after `destroy_buffer()` has already run
+        // and before handing the address back to the guest allocator.
+        drop(self.import_range.take());
+        self.allocator.free(self.address, self.attributes);
+    }
+}
+
+/// Public WinNT `PAGE_NOACCESS` base protection.
+const PAGE_NOACCESS: u32 = 0x01;
+/// Public WinNT `PAGE_READWRITE` base protection.
+const PAGE_READWRITE: u32 = 0x04;
+/// Public WinNT `PAGE_WRITECOPY` base protection.
+const PAGE_WRITECOPY: u32 = 0x08;
+/// Public WinNT `PAGE_EXECUTE` base protection (not CPU-readable).
+const PAGE_EXECUTE: u32 = 0x10;
+/// Public WinNT `PAGE_EXECUTE_READWRITE` base protection.
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+/// Public WinNT `PAGE_EXECUTE_WRITECOPY` base protection.
+const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+/// Public WinNT `PAGE_GUARD` modifier.
+const PAGE_GUARD: u32 = 0x100;
+/// Mask extracting the base WinNT page protection value.
+const PAGE_PROTECTION_MASK: u32 = 0xFF;
+
+/// Return `true` when `protection` denotes a CPU-readable, non-guarded Win32 page protection.
+pub(crate) fn is_readable_page_protection(protection: u32) -> bool {
+    let base = protection & PAGE_PROTECTION_MASK;
+    base != 0 && base != PAGE_NOACCESS && base != PAGE_EXECUTE && (protection & PAGE_GUARD) == 0
+}
+
+/// Return `true` when `protection` denotes a CPU-writable, non-guarded Win32 page protection.
+pub(crate) fn is_writable_page_protection(protection: u32) -> bool {
+    let base = protection & PAGE_PROTECTION_MASK;
+    (protection & PAGE_GUARD) == 0
+        && matches!(
+            base,
+            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        )
+}
+
+fn is_committed_guest_range_with(
+    query: &VirtualAllocationQueryCallback,
+    addr: u64,
+    size: u64,
+    protect_ok: impl Fn(u32) -> bool,
+) -> bool {
+    if addr == 0 || size == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(size) else {
+        return false;
+    };
+    if usize::try_from(addr).is_err()
+        || usize::try_from(size).is_err()
+        || usize::try_from(end).is_err()
+    {
+        return false;
+    }
+    let mut cursor = addr;
+    while cursor < end {
+        let Ok(cursor_usize) = usize::try_from(cursor) else {
+            return false;
+        };
+        let Some(info) = query(cursor_usize) else {
+            return false;
+        };
+        if !info.committed || !protect_ok(info.protection) || info.region_size == 0 {
+            return false;
+        }
+        let region_base = info.region_base as u64;
+        let Some(region_end) = region_base.checked_add(info.region_size as u64) else {
+            return false;
+        };
+        if cursor < region_base || region_end <= cursor {
+            return false;
+        }
+        cursor = region_end;
+    }
+    true
+}
+
+/// Verify that `[addr .. addr + size)` is completely covered by committed, CPU-readable guest
+/// virtual regions reported by `query`.
+///
+/// Rejects zero addresses, zero sizes, arithmetic overflow, addresses/sizes that do not fit in
+/// `usize`, zero-sized or non-progressing regions, uncommitted regions, and non-readable or
+/// guarded Win32 page protections.
+pub(crate) fn is_committed_readable_guest_range(
+    query: &VirtualAllocationQueryCallback,
+    addr: u64,
+    size: u64,
+) -> bool {
+    is_committed_guest_range_with(query, addr, size, is_readable_page_protection)
+}
+
+/// Verify that `[addr .. addr + size)` is completely covered by committed, CPU-writable guest
+/// virtual regions reported by `query`.
+pub(crate) fn is_committed_writable_guest_range(
+    query: &VirtualAllocationQueryCallback,
+    addr: u64,
+    size: u64,
+) -> bool {
+    is_committed_guest_range_with(query, addr, size, is_writable_page_protection)
+}
+
+/// Non-owning guest UMA virtual-memory range synchronized into a host `Upload` buffer on submit.
+pub(crate) struct GuestVaSync {
+    pub(super) addr: usize,
+    pub(super) size: usize,
+    pub(super) query: VirtualAllocationQueryCallback,
+    pub(super) last_flushed: Mutex<Option<Vec<u8>>>,
+    /// Optional lifetime pin keeping `[addr .. addr + size)` committed and readable until after
+    /// `ResourceInner::drop` destroys the host buffer (or leaked on `wait_idle()` failure).
+    _pin: Option<Box<dyn GuestMemoryPin>>,
+}
+
+impl GuestVaSync {
+    /// Create a new guest-VA sync source covering `[addr .. addr + size)`.
+    pub(crate) fn new(addr: usize, size: usize, query: VirtualAllocationQueryCallback) -> Self {
+        Self {
+            addr,
+            size,
+            query,
+            last_flushed: Mutex::new(None),
+            _pin: None,
+        }
+    }
+
+    /// Create a new guest-VA sync source pre-seeded with the exact bytes already uploaded to the
+    /// host buffer at creation time.
+    ///
+    /// Falls back to an unseeded snapshot (`None`) when `initial.len() != size`.
+    pub(crate) fn with_initial(
+        addr: usize,
+        size: usize,
+        query: VirtualAllocationQueryCallback,
+        initial: Vec<u8>,
+    ) -> Self {
+        let last_flushed = (initial.len() == size).then_some(initial);
+        Self {
+            addr,
+            size,
+            query,
+            last_flushed: Mutex::new(last_flushed),
+            _pin: None,
+        }
+    }
+
+    /// Create a new guest-VA sync source pre-seeded with `initial` bytes and owning a lifetime
+    /// [`GuestMemoryPin`] that remains active until after `ResourceInner::drop` destroys the host
+    /// buffer.
+    pub(crate) fn with_initial_and_pin(
+        addr: usize,
+        size: usize,
+        query: VirtualAllocationQueryCallback,
+        initial: Vec<u8>,
+        pin: Box<dyn GuestMemoryPin>,
+    ) -> Self {
+        let last_flushed = (initial.len() == size).then_some(initial);
+        Self {
+            addr,
+            size,
+            query,
+            last_flushed: Mutex::new(last_flushed),
+            _pin: Some(pin),
+        }
+    }
+}
+
+/// Device-wide tracker of live Upload resources for persistent-map flushing on submit.
+pub struct UploadTracker {
+    pub(super) uploads: Mutex<Vec<Weak<ResourceInner>>>,
+    inline_xbox_textures: Mutex<Vec<(Weak<XboxTextureGuestBacking>, Weak<dyn HostGpu>)>>,
+    dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
+    force_full_flush: Arc<AtomicBool>,
+}
+
+impl Default for UploadTracker {
+    fn default() -> Self {
+        Self::with_dirty_page_tracker(None)
+    }
+}
+
+impl UploadTracker {
+    /// Construct an [`UploadTracker`] with an optional OS dirty-page tracker factory.
+    #[must_use]
+    pub fn with_dirty_page_tracker(dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>) -> Self {
+        Self {
+            uploads: Mutex::new(Vec::new()),
+            inline_xbox_textures: Mutex::new(Vec::new()),
+            dirty_page_tracker,
+            force_full_flush: Arc::new(AtomicBool::new(upload_force_full_flush())),
+        }
+    }
+
+    pub(crate) fn dirty_page_tracker(&self) -> Option<Arc<dyn DirtyPageTracker>> {
+        self.dirty_page_tracker.clone()
+    }
+
+    pub(crate) fn force_full_flush_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.force_full_flush)
+    }
+
+    /// Override the full-range flush kill-switch for this tracker (used in tests and benchmarks).
+    pub fn set_force_full_flush(&self, force: bool) {
+        self.force_full_flush.store(force, Ordering::Relaxed);
+    }
+
+    /// Register an Upload resource or an Xbox UMA placed texture with guest backing.
+    pub fn register(&self, res: &Arc<ResourceInner>) {
+        if res.memory_class == MemoryClass::Upload || res.xbox_texture_backing.is_some() {
+            self.uploads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Arc::downgrade(res));
+        }
+    }
+
+    /// Register a non-UAV linear inline Xbox UMA texture backing for dirty-subresource flushing
+    /// on submit without extending the lifetime of either the backing or the host.
+    pub(crate) fn register_inline_xbox_texture(
+        &self,
+        host: &Arc<dyn HostGpu>,
+        backing: &Arc<XboxTextureGuestBacking>,
+    ) {
+        self.inline_xbox_textures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((Arc::downgrade(backing), Arc::downgrade(host)));
+    }
+
+    /// Flush all currently-mapped Upload resources and live linear Xbox UMA textures to `HostGpu`.
+    ///
+    /// Snapshots alive `Arc` entries before dropping each mutex so host calls never run under a
+    /// lock and a flush `Err` never discards remaining live entries.
+    pub fn flush_all_mapped(&self) -> GpuResult<()> {
+        let started = Instant::now();
+        let snapshot: Vec<Arc<ResourceInner>> = {
+            let mut guard = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
+            let mut alive = Vec::with_capacity(guard.len());
+            guard.retain(|weak| {
+                if let Some(res) = weak.upgrade() {
+                    alive.push(res);
+                    true
+                } else {
+                    false
+                }
+            });
+            alive
+        };
+        let inline_snapshot: Vec<(Arc<XboxTextureGuestBacking>, Arc<dyn HostGpu>)> = {
+            let mut guard = self
+                .inline_xbox_textures
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut alive = Vec::with_capacity(guard.len());
+            guard.retain(|(weak_backing, weak_host)| {
+                if let (Some(backing), Some(host)) = (weak_backing.upgrade(), weak_host.upgrade()) {
+                    if backing.is_destroyed() {
+                        false
+                    } else {
+                        alive.push((backing, host));
+                        true
+                    }
+                } else {
+                    false
+                }
+            });
+            alive
+        };
+        let mut buffers = 0u64;
+        let mut shadow_bytes = 0u64;
+        let mut guest_va_sync_bytes = 0u64;
+        let mut skipped_clean = 0u64;
+        let mut first_err: Option<GpuError> = None;
+        for res in snapshot {
+            match res.flush_upload_detailed() {
+                Ok(outcome) => {
+                    buffers = buffers.saturating_add(outcome.buffers);
+                    shadow_bytes = shadow_bytes.saturating_add(outcome.shadow_bytes);
+                    guest_va_sync_bytes =
+                        guest_va_sync_bytes.saturating_add(outcome.guest_va_sync_bytes);
+                    skipped_clean = skipped_clean.saturating_add(outcome.skipped_clean);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        for (backing, host) in inline_snapshot {
+            match backing.upload_dirty_subresources(&host) {
+                Ok(uploaded_bytes) => {
+                    if uploaded_bytes > 0 {
+                        buffers = buffers.saturating_add(1);
+                        guest_va_sync_bytes = guest_va_sync_bytes.saturating_add(uploaded_bytes);
+                        let (w, h) = backing.trace_dims();
+                        crate::trace::trace_xbox_uma_tex_flush(
+                            crate::trace::opaque_texture_id(backing.tex_id),
+                            w,
+                            h,
+                            backing.guest_dxgi_format,
+                            uploaded_bytes,
+                            true,
+                        );
+                    } else {
+                        skipped_clean = skipped_clean.saturating_add(1);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if buffers > 0 || skipped_clean > 0 {
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let total_bytes = shadow_bytes.saturating_add(guest_va_sync_bytes);
+            crate::trace::upload_flush_stats().record_submit_batch(
+                buffers,
+                shadow_bytes,
+                guest_va_sync_bytes,
+                elapsed_us,
+                skipped_clean,
+            );
+            crate::trace::trace_upload_flush(
+                "submit",
+                buffers,
+                total_bytes,
+                shadow_bytes,
+                guest_va_sync_bytes,
+                skipped_clean,
+                elapsed_us,
+            );
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
