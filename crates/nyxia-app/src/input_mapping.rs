@@ -477,13 +477,35 @@ pub const fn reserved_hotkey_reason(
     }
 }
 
-/// Return a short note when `key` participates in a guarded emulator hotkey chord.
+/// Return a short note when `key` participates in a guarded hotkey chord,
+/// multi-key mouse-release shortcut, or bench-only page-switch shortcut.
 #[must_use]
-pub const fn contextual_hotkey_note(key: BindableKey) -> Option<&'static str> {
+pub const fn contextual_hotkey_note(
+    key: BindableKey,
+    release_shortcut: MouseReleaseShortcut,
+) -> Option<&'static str> {
     match key {
         BindableKey::Tab => Some("Shift+Tab opens overlay"),
         BindableKey::Enter => Some("Alt+Enter toggles fullscreen"),
         BindableKey::Escape => Some("Closes overlay when open"),
+        BindableKey::Num0
+        | BindableKey::Num1
+        | BindableKey::Num2
+        | BindableKey::Num3
+        | BindableKey::Num4
+        | BindableKey::Num5
+        | BindableKey::Num6
+        | BindableKey::Num7
+        | BindableKey::Num8
+        | BindableKey::Num9 => Some("Switches page in Bench mode"),
+        BindableKey::ControlLeft
+        | BindableKey::ControlRight
+        | BindableKey::AltLeft
+        | BindableKey::AltRight
+            if matches!(release_shortcut, MouseReleaseShortcut::CtrlAlt) =>
+        {
+            Some("Part of Ctrl+Alt mouse release")
+        }
         _ => None,
     }
 }
@@ -1074,6 +1096,27 @@ mod tests {
         custom.rebind_slot(ControlSlot::RightStickUp, BindableKey::U);
         let partial_rows = custom.overlay_binding_rows();
         assert_eq!(partial_rows[4].1, "U / Left / Down / Right");
+    }
+
+    #[test]
+    fn contextual_hotkey_notes_cover_bench_digits_and_ctrl_alt_components() {
+        assert!(contextual_hotkey_note(BindableKey::Num1, MouseReleaseShortcut::CtrlAlt).is_some());
+        assert!(contextual_hotkey_note(BindableKey::Num0, MouseReleaseShortcut::F10).is_some());
+        assert!(
+            contextual_hotkey_note(BindableKey::ControlLeft, MouseReleaseShortcut::CtrlAlt)
+                .is_some()
+        );
+        assert!(
+            contextual_hotkey_note(BindableKey::AltRight, MouseReleaseShortcut::CtrlAlt).is_some()
+        );
+        assert_eq!(
+            contextual_hotkey_note(BindableKey::ControlLeft, MouseReleaseShortcut::F10),
+            None
+        );
+        assert_eq!(
+            contextual_hotkey_note(BindableKey::G, MouseReleaseShortcut::CtrlAlt),
+            None
+        );
     }
 
     #[test]

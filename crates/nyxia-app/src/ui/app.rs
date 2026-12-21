@@ -296,8 +296,14 @@ impl NyxiaApp {
             .show(ui, |ui| {
                 self.render_update_banner(ui, &palette);
                 match self.active_tab {
-                    Tab::Library => self.render_library_tab(ui, &palette),
-                    Tab::Packer => self.render_packer_tab(ui, &palette),
+                    Tab::Library => {
+                        self.capturing_control = None;
+                        self.render_library_tab(ui, &palette);
+                    }
+                    Tab::Packer => {
+                        self.capturing_control = None;
+                        self.render_packer_tab(ui, &palette);
+                    }
                     Tab::Settings => self.render_settings_tab(ui, &palette),
                 }
             });

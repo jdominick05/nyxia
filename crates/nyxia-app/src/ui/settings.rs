@@ -1022,7 +1022,9 @@ impl NyxiaApp {
                                             palette.danger,
                                             palette.danger,
                                         );
-                                    } else if let Some(note) = contextual_hotkey_note(bk) {
+                                    } else if let Some(note) =
+                                        contextual_hotkey_note(bk, release_shortcut)
+                                    {
                                         ui.label(
                                             RichText::new(note)
                                                 .size(11.0)
