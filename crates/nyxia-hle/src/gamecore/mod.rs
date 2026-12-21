@@ -21,6 +21,9 @@ pub use self::xg_types::{
     XGMipLevelLayout, XGPackedMipInfo, XGPlaneLayout, XGResourceDesc, XGResourceLayout,
     XGSubresourceTiling, XGTileShape,
 };
+pub(crate) use self::xmem::{
+    PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, read_physical_pages, write_physical_pages,
+};
 pub use self::xmem::{
     XMemTitleHookAllocOutcome, XMemWorkingSetStatistics, xmem_alloc_guest,
     xmem_alloc_through_title_hooks, xmem_free_guest,

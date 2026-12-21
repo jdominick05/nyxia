@@ -9,6 +9,7 @@ pub mod clock;
 pub mod error;
 pub mod input;
 pub mod memory;
+pub mod physical;
 pub mod stubs;
 pub mod sync;
 pub mod thread;
@@ -27,7 +28,10 @@ pub use error::{OsError, OsResult};
 pub use input::{
     GamepadState, HostGamepadPoller, MAX_GAMEPAD_SLOTS, VirtualInput, merge_gamepad_with_keyboard,
 };
-pub use memory::{ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, VirtualRegion};
+pub use memory::{
+    ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping, VirtualRegion,
+};
+pub use physical::PhysicalSection;
 pub use stubs::{HostAudio, HostInput, InputEvent, ThreadPriority};
 pub use sync::{
     AddressWaitTable, EventResetMode, HostEvent, HostMutex, HostSemaphore, MultiWaitResult,

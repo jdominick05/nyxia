@@ -1766,8 +1766,14 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
         );
 
         // Multi-page map, partial unmap tracking split, then full unmap.
+        let mut two_count = 2u64;
+        let mut two_ids = [0u64; 2];
+        assert_eq!(xmem_alloc_phys(0, &mut two_count, two_ids.as_mut_ptr()), 1);
         let partial = base.cast::<u8>().add(8 * PAGE_SIZE);
-        assert_eq!(xmem_map_phys(partial.cast(), 2, &one_id), partial.cast());
+        assert_eq!(
+            xmem_map_phys(partial.cast(), 2, two_ids.as_ptr()),
+            partial.cast()
+        );
         let mut stats_two = XMemWorkingSetStatistics::default();
         assert_eq!(xmem_stats(0x2000_000A, &mut stats_two), 1);
         assert_eq!(stats_two.active_mappings, base_mappings + 1);
@@ -1984,6 +1990,7 @@ fn xmem_working_set_statistics_layout_and_abi_refusals() {
             xmem_map_phys(pf_va2.cast(), 1, std::ptr::null()),
             pf_va2.cast()
         );
+        assert_eq!(xmem_free_phys(2, two_ids.as_ptr()), 1);
         assert_eq!(xmem_free_phys(1, &one_id), 1);
         assert!(ctx.virtual_free(base as usize, 0, MEM_RELEASE));
 
@@ -4227,5 +4234,212 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
         let uvt = load_vtbl(ucomp);
         assert_eq!((uvt.get_size)(ucomp), 393_216);
         assert_eq!((uvt.release)(ucomp), 0);
+    }
+}
+
+#[test]
+fn xmem_physical_pages_aliasing_scatter_and_query() {
+    use nyxia_hle::kernel::{
+        MEM_DECOMMIT, MEM_PHYSICAL, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+    };
+
+    const PHYS_PAGE: usize = 65_536;
+    const CHUNK_CROSS_PAGES: usize = 1030;
+
+    let _xmem_lock = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("xmem-phys-alias");
+    let ctx = test_ctx(&dir);
+    let _guard = KernelContext::enter(&ctx);
+
+    let registry = make_registry();
+    let resolve = |name: &str| {
+        registry
+            .resolve(
+                "xmem.dll",
+                &ImportSymbol::Name {
+                    name: name.to_string(),
+                    hint: 0,
+                },
+            )
+            .unwrap_or_else(|| panic!("missing xmem!{name}"))
+    };
+    let xmem_valloc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
+    let xmem_alloc_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
+    let xmem_free_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *const u64) -> i32) =
+        unsafe { std::mem::transmute(resolve("XMemFreePhysicalPages")) };
+    let xmem_map_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
+    let xmem_map_scatter: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const *mut c_void, usize, *const u64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemMapPhysicalPagesScatter")) };
+
+    unsafe {
+        let va1 = xmem_valloc(
+            std::ptr::null_mut(),
+            4 * PHYS_PAGE,
+            MEM_RESERVE | MEM_PHYSICAL,
+            0,
+            PAGE_NOACCESS,
+        );
+        let va2 = xmem_valloc(
+            std::ptr::null_mut(),
+            4 * PHYS_PAGE,
+            MEM_RESERVE | MEM_PHYSICAL,
+            0,
+            PAGE_NOACCESS,
+        );
+        let va3 = xmem_valloc(
+            std::ptr::null_mut(),
+            2 * PHYS_PAGE,
+            MEM_RESERVE | MEM_PHYSICAL,
+            0,
+            PAGE_NOACCESS,
+        );
+        assert!(!va1.is_null() && !va2.is_null() && !va3.is_null());
+
+        let info_unmapped = ctx.query_virtual_allocation(va1 as usize).unwrap();
+        assert!(!info_unmapped.committed);
+        assert_eq!(info_unmapped.protection, PAGE_NOACCESS);
+
+        let mut count = 4u64;
+        let mut pfns = [0u64; 4];
+        assert_eq!(xmem_alloc_phys(0, &mut count, pfns.as_mut_ptr()), 1);
+
+        // Coalesced 4-page map into VA1, alias page 0 into VA2.
+        assert_eq!(xmem_map_phys(va1, 4, pfns.as_ptr()), va1);
+        assert_eq!(xmem_map_phys(va2, 1, pfns.as_ptr()), va2);
+
+        let info_mapped = ctx.query_virtual_allocation(va1 as usize).unwrap();
+        assert!(info_mapped.committed);
+        assert_eq!(info_mapped.protection, PAGE_READWRITE);
+
+        // Write through VA1, read immediately through VA2.
+        let pat = [0x41u8, 0x42, 0x43, 0x44, 0xAA, 0xBB, 0xCC, 0xDD];
+        std::ptr::copy_nonoverlapping(pat.as_ptr(), va1.cast::<u8>(), pat.len());
+        let mut seen = [0u8; 8];
+        std::ptr::copy_nonoverlapping(va2.cast::<u8>(), seen.as_mut_ptr(), seen.len());
+        assert_eq!(seen, pat);
+
+        // Mark outer pages 0 and 3, then unmap middle pages 1..3.
+        *va1.cast::<u8>().add(3 * PHYS_PAGE) = 0x33;
+        let mid = va1.cast::<u8>().add(PHYS_PAGE);
+        assert_eq!(xmem_map_phys(mid.cast(), 2, std::ptr::null()), mid.cast());
+        assert!(
+            !ctx.query_virtual_allocation(mid as usize)
+                .unwrap()
+                .committed
+        );
+        assert!(
+            ctx.query_virtual_allocation(va1 as usize)
+                .unwrap()
+                .committed
+        );
+        assert!(
+            ctx.query_virtual_allocation(va1 as usize + 3 * PHYS_PAGE)
+                .unwrap()
+                .committed
+        );
+        assert_eq!(*va1.cast::<u8>().add(3 * PHYS_PAGE), 0x33);
+
+        // Direct VirtualFree(MEM_DECOMMIT) on a mapped physical page unmaps it.
+        assert!(ctx.virtual_free(va1 as usize + 3 * PHYS_PAGE, PHYS_PAGE, MEM_DECOMMIT));
+        assert!(
+            !ctx.query_virtual_allocation(va1 as usize + 3 * PHYS_PAGE)
+                .unwrap()
+                .committed
+        );
+
+        // Unmap VA1 page 0; VA2 still sees the bytes. Unmap VA2, remap into VA3, verify persistence.
+        assert_eq!(xmem_map_phys(va1, 1, std::ptr::null()), va1);
+        std::ptr::copy_nonoverlapping(va2.cast::<u8>(), seen.as_mut_ptr(), seen.len());
+        assert_eq!(seen, pat);
+        assert_eq!(xmem_map_phys(va2, 1, std::ptr::null()), va2);
+        assert_eq!(xmem_map_phys(va3, 1, pfns.as_ptr()), va3);
+        std::ptr::copy_nonoverlapping(va3.cast::<u8>(), seen.as_mut_ptr(), seen.len());
+        assert_eq!(seen, pat);
+
+        // Scatter with mixed PFNs (contiguous + out-of-order) and zero unmap entry.
+        let s_vas = [
+            va2.cast::<u8>().add(0 * PHYS_PAGE).cast::<c_void>(),
+            va2.cast::<u8>().add(1 * PHYS_PAGE).cast::<c_void>(),
+            va2.cast::<u8>().add(2 * PHYS_PAGE).cast::<c_void>(),
+            va3.cast::<u8>().cast::<c_void>(),
+        ];
+        let s_pfns = [pfns[2], pfns[3], pfns[0], 0];
+        assert_eq!(xmem_map_scatter(s_vas.as_ptr(), 4, s_pfns.as_ptr()), 1);
+        assert!(
+            !ctx.query_virtual_allocation(va3 as usize)
+                .unwrap()
+                .committed
+        );
+        assert_eq!(*va2.cast::<u8>().add(PHYS_PAGE), 0x33);
+        let mut s_seen = [0u8; 8];
+        std::ptr::copy_nonoverlapping(
+            va2.cast::<u8>().add(2 * PHYS_PAGE),
+            s_seen.as_mut_ptr(),
+            s_seen.len(),
+        );
+        assert_eq!(s_seen, pat);
+
+        // Free-while-mapped: freeing a mapped PFN succeeds, existing VA remains safe,
+        // and subsequent map of the freed PFN fails closed.
+        assert_eq!(xmem_free_phys(4, pfns.as_ptr()), 1);
+        assert_eq!(*va2.cast::<u8>().add(PHYS_PAGE), 0x33);
+        assert!(xmem_map_phys(va3, 1, pfns.as_ptr()).is_null());
+
+        // Cross-chunk (>1024 pages = >64 MiB) lazy allocation & contiguous mapping across boundary.
+        let mut big_count = CHUNK_CROSS_PAGES as u64;
+        let mut big_pfns = vec![0u64; CHUNK_CROSS_PAGES];
+        assert_eq!(xmem_alloc_phys(0, &mut big_count, big_pfns.as_mut_ptr()), 1);
+        let boundary_va1 = xmem_valloc(
+            std::ptr::null_mut(),
+            4 * PHYS_PAGE,
+            MEM_RESERVE | MEM_PHYSICAL,
+            0,
+            PAGE_NOACCESS,
+        );
+        let boundary_va2 = xmem_valloc(
+            std::ptr::null_mut(),
+            4 * PHYS_PAGE,
+            MEM_RESERVE | MEM_PHYSICAL,
+            0,
+            PAGE_NOACCESS,
+        );
+        assert!(!boundary_va1.is_null() && !boundary_va2.is_null());
+        let cross_slice = &big_pfns[1022..1026];
+        assert_eq!(
+            xmem_map_phys(boundary_va1, 4, cross_slice.as_ptr()),
+            boundary_va1
+        );
+        assert_eq!(
+            xmem_map_phys(boundary_va2, 4, cross_slice.as_ptr()),
+            boundary_va2
+        );
+        let cross_off = 2 * PHYS_PAGE - 64;
+        let cross_pat = [0x99u8; 128];
+        std::ptr::copy_nonoverlapping(
+            cross_pat.as_ptr(),
+            boundary_va1.cast::<u8>().add(cross_off),
+            cross_pat.len(),
+        );
+        let mut cross_seen = [0u8; 128];
+        std::ptr::copy_nonoverlapping(
+            boundary_va2.cast::<u8>().add(cross_off),
+            cross_seen.as_mut_ptr(),
+            cross_seen.len(),
+        );
+        assert_eq!(cross_seen, cross_pat);
+
+        assert_eq!(xmem_free_phys(CHUNK_CROSS_PAGES, big_pfns.as_ptr()), 1);
+        assert!(ctx.virtual_free(boundary_va2 as usize, 0, MEM_RELEASE));
+        assert!(ctx.virtual_free(boundary_va1 as usize, 0, MEM_RELEASE));
+        assert!(ctx.virtual_free(va3 as usize, 0, MEM_RELEASE));
+        assert!(ctx.virtual_free(va2 as usize, 0, MEM_RELEASE));
+        assert!(ctx.virtual_free(va1 as usize, 0, MEM_RELEASE));
     }
 }

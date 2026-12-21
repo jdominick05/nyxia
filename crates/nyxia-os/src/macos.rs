@@ -46,16 +46,120 @@
 //! observable. Replacing the subrange also resets its backing and protection
 //! state without disturbing neighboring mappings or the reservation's base/size.
 
-use std::ffi::c_void;
+use std::ffi::{CString, c_void};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::clock::HostClock;
 use crate::error::{OsError, OsResult};
 use crate::memory::{
-    ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, VirtualRegion, validate_reserve_args,
-    validate_subrange,
+    ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping, VirtualRegion,
+    validate_physical_runs, validate_reserve_args, validate_subrange,
 };
 use crate::watch::{PageWatch, WatchCallback, WatchHandle};
+
+static NEXT_SHM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// macOS `shm_open` + immediate `shm_unlink` anonymous shared memory section.
+#[derive(Debug)]
+pub(crate) struct DarwinPhysicalSection {
+    fd: libc::c_int,
+    view: *mut u8,
+    size: usize,
+}
+
+// SAFETY: The POSIX shm file descriptor and MAP_SHARED linear view are process-wide and
+// safe to share across threads; callers synchronize conflicting byte accesses.
+unsafe impl Send for DarwinPhysicalSection {}
+unsafe impl Sync for DarwinPhysicalSection {}
+
+impl DarwinPhysicalSection {
+    pub(crate) fn allocate(size: usize) -> OsResult<Self> {
+        let len_off = libc::off_t::try_from(size)
+            .map_err(|_| OsError::InvalidArgument("physical section size overflows off_t"))?;
+        let pid = std::process::id();
+        let mut fd = -1;
+        for _ in 0..16 {
+            let seq = NEXT_SHM_ID.fetch_add(1, Ordering::Relaxed);
+            // Keep name strictly under Darwin's 31-byte `PSHMNAMLEN` limit (including NUL).
+            let name = format!("/nxp-{pid:x}-{seq:x}");
+            let c_name = CString::new(name)
+                .map_err(|_| OsError::InvalidArgument("invalid shm object name"))?;
+            // SAFETY: creating a unique private POSIX shared memory object.
+            let candidate = unsafe {
+                libc::shm_open(
+                    c_name.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                    0o600,
+                )
+            };
+            if candidate >= 0 {
+                // Immediately unlink so the object cannot leak a name on crash.
+                // SAFETY: `c_name` is the object we just created above.
+                unsafe { libc::shm_unlink(c_name.as_ptr()) };
+                fd = candidate;
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(OsError::Io(err));
+            }
+        }
+        if fd < 0 {
+            return Err(OsError::OutOfMemory);
+        }
+        // SAFETY: sizing our freshly created shm fd to `size` bytes.
+        if unsafe { libc::ftruncate(fd, len_off) } != 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: closing the fd we just opened before returning the error.
+            unsafe { libc::close(fd) };
+            return Err(OsError::Io(err));
+        }
+        // SAFETY: mapping the entire shm object as a shared read/write host linear view.
+        let view = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if view == libc::MAP_FAILED {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: closing the fd we just opened before returning the error.
+            unsafe { libc::close(fd) };
+            return Err(OsError::Io(err));
+        }
+        Ok(Self {
+            fd,
+            view: view.cast::<u8>(),
+            size,
+        })
+    }
+
+    pub(crate) fn view_ptr(&self) -> *mut u8 {
+        self.view
+    }
+
+    pub(crate) fn fd(&self) -> libc::c_int {
+        self.fd
+    }
+}
+
+impl Drop for DarwinPhysicalSection {
+    fn drop(&mut self) {
+        if !self.view.is_null() && self.size > 0 {
+            // SAFETY: `self.view` was returned by `mmap(..., self.size, ...)` in `allocate`.
+            unsafe { libc::munmap(self.view.cast::<c_void>(), self.size) };
+        }
+        if self.fd >= 0 {
+            // SAFETY: `self.fd` was returned by `shm_open` in `allocate`.
+            unsafe { libc::close(self.fd) };
+        }
+    }
+}
 
 fn query_page_size() -> usize {
     // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is always safe to call.
@@ -376,6 +480,77 @@ impl HostMemory for DarwinMemory {
         let rc = unsafe { libc::mprotect(addr as *mut c_void, size, to_darwin_prot(prot)) };
         if rc != 0 {
             return Err(map_mprotect_error(prot, std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    fn reserve_physical_at(
+        &self,
+        preferred_base: Option<usize>,
+        size: usize,
+        alignment: usize,
+    ) -> OsResult<VirtualRegion> {
+        self.reserve_at(preferred_base, size, alignment)
+    }
+
+    fn map_physical_runs(
+        &self,
+        region: &VirtualRegion,
+        offset: usize,
+        len: usize,
+        runs: &[PhysicalMapping],
+    ) -> OsResult<()> {
+        let _ = validate_physical_runs(region, offset, len, runs)?;
+
+        // First clear the entire target subrange back to anonymous PROT_NONE so any
+        // gaps between runs remain unmapped.
+        self.unmap_physical(region, offset, len)?;
+
+        for run in runs {
+            let run_va = region
+                .base()
+                .checked_add(run.va_offset)
+                .ok_or(OsError::InvalidAddress)?;
+            let sec_off = libc::off_t::try_from(run.section_offset)
+                .map_err(|_| OsError::InvalidArgument("section offset overflows off_t"))?;
+            // SAFETY: `[run_va, run_va + run.len)` lies strictly inside `region` on
+            // 64 KiB boundaries and `run.section_offset + run.len <= run.section.size()`.
+            let mapped = unsafe {
+                libc::mmap(
+                    run_va as *mut c_void,
+                    run.len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    run.section.inner().fd(),
+                    sec_off,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                let err = std::io::Error::last_os_error();
+                let _ = self.unmap_physical(region, offset, len);
+                return Err(OsError::Io(err));
+            }
+        }
+        Ok(())
+    }
+
+    fn unmap_physical(&self, region: &VirtualRegion, offset: usize, len: usize) -> OsResult<()> {
+        let addr = validate_subrange(region, offset, len, ALLOCATION_GRANULARITY)?;
+        // SAFETY: `[addr, addr + len)` lies strictly inside `region` on 64 KiB boundaries.
+        // Replacing it with private anonymous PROT_NONE unmaps shared pages while preserving
+        // the virtual reservation.
+        let raw = unsafe {
+            libc::mmap(
+                addr as *mut c_void,
+                len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(OsError::Io(std::io::Error::last_os_error()));
         }
         Ok(())
     }

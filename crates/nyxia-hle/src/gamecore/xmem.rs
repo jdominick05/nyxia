@@ -5,15 +5,21 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use nyxia_os::{ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, VirtualRegion};
-
-use crate::kernel::{
-    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_DECOMMIT,
-    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_EXECUTE, PAGE_EXECUTE_READ,
-    PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, set_last_error,
+use nyxia_os::{
+    ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping, PhysicalSection,
+    VirtualRegion,
 };
 
-pub(super) const XMEM_PAGE_SIZE_DEFAULT: usize = 65_536; // 64 KiB
+use crate::kernel::{
+    ERROR_INVALID_PARAMETER, ERROR_SUCCESS, KernelContext, MEM_COMMIT, MEM_DECOMMIT, MEM_PHYSICAL,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PhysicalMapTargetOutcome,
+    set_last_error,
+};
+
+pub(crate) const XMEM_PAGE_SIZE_DEFAULT: usize = 65_536; // 64 KiB
+/// Maximum number of 64 KiB pages grouped into a single OS physical backing section (64 MiB).
+const PHYS_CHUNK_PAGES: usize = 1024;
 const XMEM_ALIGNMENT: usize = 64;
 const XMEM_PAGE_CLASS_MASK: u64 = 0xC000;
 const XMEM_PAGE_CLASS_64K: u64 = 0x4000;
@@ -69,10 +75,110 @@ struct XMemAllocationRecord {
     backing: XMemBacking,
 }
 
+/// Error returned by direct physical-page scatter/gather I/O helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PhysicalPageIoError {
+    /// A referenced PFN was zero, never allocated, or already freed.
+    InvalidPfn,
+    /// The PFN array was too short for `byte_offset + len` (or arithmetic overflowed).
+    OutOfBounds,
+    /// The host OS failed to allocate physical backing memory.
+    AllocationFailed,
+}
+
+/// Lazily-allocated anonymous shared memory section backing up to [`PHYS_CHUNK_PAGES`] pages.
+struct LazyPhysicalSection {
+    page_count: usize,
+    section: Mutex<Option<Arc<PhysicalSection>>>,
+}
+
+impl LazyPhysicalSection {
+    fn new(page_count: usize) -> Self {
+        Self {
+            page_count,
+            section: Mutex::new(None),
+        }
+    }
+
+    fn existing(&self) -> Option<Arc<PhysicalSection>> {
+        self.section
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    fn get_or_alloc(&self) -> Result<Arc<PhysicalSection>, PhysicalPageIoError> {
+        let mut guard = self.section.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sec) = guard.as_ref() {
+            return Ok(Arc::clone(sec));
+        }
+        let bytes = self
+            .page_count
+            .checked_mul(XMEM_PAGE_SIZE_DEFAULT)
+            .ok_or(PhysicalPageIoError::AllocationFailed)?;
+        let sec = Arc::new(
+            PhysicalSection::allocate(bytes).map_err(|_| PhysicalPageIoError::AllocationFailed)?,
+        );
+        *guard = Some(Arc::clone(&sec));
+        Ok(sec)
+    }
+}
+
+struct PhysicalChunkEntry {
+    start_pfn: u64,
+    page_count: usize,
+    /// 1 bit per page: set while the PFN is allocated and live.
+    live_bitmap: Vec<u64>,
+    live_count: usize,
+    backing: Arc<LazyPhysicalSection>,
+}
+
+impl PhysicalChunkEntry {
+    fn new(start_pfn: u64, page_count: usize) -> Self {
+        let words = page_count.div_ceil(64);
+        let mut live_bitmap = vec![u64::MAX; words];
+        let rem = page_count % 64;
+        if rem != 0
+            && let Some(last) = live_bitmap.last_mut()
+        {
+            *last = (1u64 << rem) - 1;
+        }
+        Self {
+            start_pfn,
+            page_count,
+            live_bitmap,
+            live_count: page_count,
+            backing: Arc::new(LazyPhysicalSection::new(page_count)),
+        }
+    }
+
+    fn contains_live(&self, pfn: u64) -> Option<usize> {
+        let rel = pfn.checked_sub(self.start_pfn)?;
+        let idx = usize::try_from(rel).ok()?;
+        if idx >= self.page_count {
+            return None;
+        }
+        let word = self.live_bitmap.get(idx / 64)?;
+        ((word & (1u64 << (idx % 64))) != 0).then_some(idx)
+    }
+
+    fn free_pfn(&mut self, pfn: u64) -> bool {
+        let Some(idx) = self.contains_live(pfn) else {
+            return false;
+        };
+        self.live_bitmap[idx / 64] &= !(1u64 << (idx % 64));
+        self.live_count = self.live_count.saturating_sub(1);
+        true
+    }
+}
+
 #[derive(Default)]
 pub(super) struct XMemState {
     allocs: HashMap<usize, XMemAllocationRecord>,
-    physical_pages: HashMap<u64, usize>,
+    /// Disjoint physical-page chunks keyed by `start_pfn`.
+    physical_chunks: BTreeMap<u64, PhysicalChunkEntry>,
+    active_physical_pages: u64,
     /// Non-empty disjoint mapped intervals (`base -> len`).
     pub(super) mappings: BTreeMap<usize, usize>,
     next_page_id: u64,
@@ -90,6 +196,191 @@ impl XMemState {
             self.peak_allocated_bytes = total;
         }
     }
+
+    fn lookup_pfn(&self, pfn: u64) -> Option<(Arc<LazyPhysicalSection>, usize)> {
+        if pfn == 0 {
+            return None;
+        }
+        let (_, chunk) = self.physical_chunks.range(..=pfn).next_back()?;
+        let page_idx = chunk.contains_live(pfn)?;
+        Some((Arc::clone(&chunk.backing), page_idx))
+    }
+
+    fn free_pfn(&mut self, pfn: u64) -> bool {
+        if pfn == 0 {
+            return false;
+        }
+        let Some((&start_pfn, chunk)) = self.physical_chunks.range_mut(..=pfn).next_back() else {
+            return false;
+        };
+        if !chunk.free_pfn(pfn) {
+            return false;
+        }
+        if chunk.live_count == 0 {
+            self.physical_chunks.remove(&start_pfn);
+        }
+        self.active_physical_pages = self.active_physical_pages.saturating_sub(1);
+        self.allocated_physical_bytes = self
+            .allocated_physical_bytes
+            .saturating_sub(XMEM_PAGE_SIZE_DEFAULT as u64);
+        true
+    }
+}
+
+/// Write `src` across the 64 KiB physical pages listed in `pfns`, starting at `byte_offset`.
+///
+/// Validates all touched PFNs and ensures backing sections are allocated before copying
+/// any bytes, so errors leave destination pages unmodified.
+pub(crate) fn write_physical_pages(
+    pfns: &[u64],
+    byte_offset: usize,
+    src: &[u8],
+) -> Result<(), PhysicalPageIoError> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    let end_off = byte_offset
+        .checked_add(src.len())
+        .ok_or(PhysicalPageIoError::OutOfBounds)?;
+    let start_page = byte_offset / XMEM_PAGE_SIZE_DEFAULT;
+    let end_page = end_off.div_ceil(XMEM_PAGE_SIZE_DEFAULT);
+    if end_page > pfns.len() {
+        return Err(PhysicalPageIoError::OutOfBounds);
+    }
+
+    // Level 1 lock only: snapshot live chunk handles without touching OS allocations.
+    let resolved: Vec<(Arc<LazyPhysicalSection>, usize)> = {
+        let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(end_page - start_page);
+        for &pfn in &pfns[start_page..end_page] {
+            let entry = guard
+                .lookup_pfn(pfn)
+                .ok_or(PhysicalPageIoError::InvalidPfn)?;
+            out.push(entry);
+        }
+        out
+    };
+
+    // Level 2 lock: ensure all backing sections exist before mutating any page.
+    let mut sections: Vec<(Arc<PhysicalSection>, usize)> = Vec::with_capacity(resolved.len());
+    for (lazy, page_idx) in resolved {
+        let sec = lazy.get_or_alloc()?;
+        sections.push((sec, page_idx));
+    }
+
+    let mut src_pos = 0usize;
+    let mut cur_page_off = byte_offset % XMEM_PAGE_SIZE_DEFAULT;
+    for (sec, page_idx) in sections {
+        let avail = XMEM_PAGE_SIZE_DEFAULT - cur_page_off;
+        let take = avail.min(src.len() - src_pos);
+        let sec_off = page_idx
+            .checked_mul(XMEM_PAGE_SIZE_DEFAULT)
+            .and_then(|base| base.checked_add(cur_page_off))
+            .ok_or(PhysicalPageIoError::OutOfBounds)?;
+        sec.write_at(sec_off, &src[src_pos..src_pos + take])
+            .map_err(|_| PhysicalPageIoError::OutOfBounds)?;
+        src_pos += take;
+        cur_page_off = 0;
+    }
+    Ok(())
+}
+
+/// Read `dst.len()` bytes across the 64 KiB physical pages listed in `pfns`, starting at `byte_offset`.
+///
+/// Pages whose backing chunk has never been mapped or written read as zeros without
+/// allocating OS memory.
+pub(crate) fn read_physical_pages(
+    pfns: &[u64],
+    byte_offset: usize,
+    dst: &mut [u8],
+) -> Result<(), PhysicalPageIoError> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let end_off = byte_offset
+        .checked_add(dst.len())
+        .ok_or(PhysicalPageIoError::OutOfBounds)?;
+    let start_page = byte_offset / XMEM_PAGE_SIZE_DEFAULT;
+    let end_page = end_off.div_ceil(XMEM_PAGE_SIZE_DEFAULT);
+    if end_page > pfns.len() {
+        return Err(PhysicalPageIoError::OutOfBounds);
+    }
+
+    // Level 1 lock only: snapshot live chunk handles.
+    let resolved: Vec<(Arc<LazyPhysicalSection>, usize)> = {
+        let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(end_page - start_page);
+        for &pfn in &pfns[start_page..end_page] {
+            let entry = guard
+                .lookup_pfn(pfn)
+                .ok_or(PhysicalPageIoError::InvalidPfn)?;
+            out.push(entry);
+        }
+        out
+    };
+
+    let mut dst_pos = 0usize;
+    let mut cur_page_off = byte_offset % XMEM_PAGE_SIZE_DEFAULT;
+    for (lazy, page_idx) in resolved {
+        let avail = XMEM_PAGE_SIZE_DEFAULT - cur_page_off;
+        let take = avail.min(dst.len() - dst_pos);
+        if let Some(sec) = lazy.existing() {
+            let sec_off = page_idx
+                .checked_mul(XMEM_PAGE_SIZE_DEFAULT)
+                .and_then(|base| base.checked_add(cur_page_off))
+                .ok_or(PhysicalPageIoError::OutOfBounds)?;
+            sec.read_at(sec_off, &mut dst[dst_pos..dst_pos + take])
+                .map_err(|_| PhysicalPageIoError::OutOfBounds)?;
+        } else {
+            dst[dst_pos..dst_pos + take].fill(0);
+        }
+        dst_pos += take;
+        cur_page_off = 0;
+    }
+    Ok(())
+}
+
+/// Resolve a slice of non-zero PFNs into allocated `PhysicalSection` handles.
+/// Returns `None` if any PFN is invalid/freed or OS section allocation fails.
+fn resolve_physical_pfns(pfns: &[u64]) -> Option<Vec<(Arc<PhysicalSection>, usize)>> {
+    let lazy_refs: Vec<(Arc<LazyPhysicalSection>, usize)> = {
+        let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(pfns.len());
+        for &pfn in pfns {
+            out.push(guard.lookup_pfn(pfn)?);
+        }
+        out
+    };
+    let mut out = Vec::with_capacity(lazy_refs.len());
+    for (lazy, page_idx) in lazy_refs {
+        let sec = lazy.get_or_alloc().ok()?;
+        out.push((sec, page_idx));
+    }
+    Some(out)
+}
+
+/// Coalesce consecutive pages from the same `PhysicalSection` into [`PhysicalMapping`] runs.
+fn coalesce_physical_runs(resolved: Vec<(Arc<PhysicalSection>, usize)>) -> Vec<PhysicalMapping> {
+    let mut runs: Vec<PhysicalMapping> = Vec::new();
+    for (idx, (section, page_idx)) in resolved.into_iter().enumerate() {
+        let va_offset = idx * XMEM_PAGE_SIZE_DEFAULT;
+        let sec_offset = (page_idx as u64) * (XMEM_PAGE_SIZE_DEFAULT as u64);
+        if let Some(last) = runs.last_mut()
+            && Arc::ptr_eq(&last.section, &section)
+            && last.va_offset + last.len == va_offset
+            && last.section_offset + last.len as u64 == sec_offset
+        {
+            last.len += XMEM_PAGE_SIZE_DEFAULT;
+            continue;
+        }
+        runs.push(PhysicalMapping {
+            va_offset,
+            len: XMEM_PAGE_SIZE_DEFAULT,
+            section,
+            section_offset: sec_offset,
+        });
+    }
+    runs
 }
 
 pub(super) static XMEM_STATE: LazyLock<Mutex<XMemState>> = LazyLock::new(|| {
@@ -582,7 +873,6 @@ pub(super) unsafe extern "win64" fn win64_xmem_allocate_physical_pages(
         });
         return 0;
     }
-    let page_size = XMEM_PAGE_SIZE_DEFAULT;
     let ids: Vec<u64> = {
         let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(end_id) = guard.next_page_id.checked_add(count) else {
@@ -596,13 +886,20 @@ pub(super) unsafe extern "win64" fn win64_xmem_allocate_physical_pages(
         };
         let start_id = guard.next_page_id;
         guard.next_page_id = end_id;
-        let ids: Vec<u64> = (0..count).map(|offset| start_id + offset).collect();
-        for &id in &ids {
-            guard.physical_pages.insert(id, page_size);
+        let mut cursor = start_id;
+        let mut remaining = count as usize;
+        while remaining > 0 {
+            let chunk_pages = remaining.min(PHYS_CHUNK_PAGES);
+            guard
+                .physical_chunks
+                .insert(cursor, PhysicalChunkEntry::new(cursor, chunk_pages));
+            cursor += chunk_pages as u64;
+            remaining -= chunk_pages;
         }
+        guard.active_physical_pages = guard.active_physical_pages.saturating_add(count);
         guard.allocated_physical_bytes = guard.allocated_physical_bytes.saturating_add(total_bytes);
         guard.update_peak();
-        ids
+        (0..count).map(|offset| start_id + offset).collect()
     };
     for (index, id) in ids.iter().enumerate() {
         // SAFETY: caller guarantees `page_numbers` holds `count` writable `u64` elements.
@@ -648,14 +945,11 @@ pub(super) unsafe extern "win64" fn win64_xmem_free_physical_pages(
     let mut freed_count = 0usize;
     {
         let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut freed_bytes = 0u64;
         for id in ids {
-            if let Some(page_size) = guard.physical_pages.remove(&id) {
+            if guard.free_pfn(id) {
                 freed_count += 1;
-                freed_bytes = freed_bytes.saturating_add(page_size as u64);
             }
         }
-        guard.allocated_physical_bytes = guard.allocated_physical_bytes.saturating_sub(freed_bytes);
     }
     let ok = i32::from(freed_count == num_pages);
     xmem_trace(|| {
@@ -701,15 +995,68 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages(
     if page_numbers.is_null() {
         // Public contract: a NULL PageArray unmaps/decommits the range while
         // preserving the underlying reservation.
-        if !ctx.virtual_free(va, total_size, MEM_DECOMMIT) {
+        match ctx.unmap_physical_range(va, total_size) {
+            PhysicalMapTargetOutcome::Mapped => {
+                xmem_apply_mapping_ops(&[XMemMappingOp::Unmap { start: va, end }]);
+                trace_result(va);
+                return va as *mut c_void;
+            }
+            PhysicalMapTargetOutcome::NotPhysical => {
+                if !ctx.virtual_free(va, total_size, MEM_DECOMMIT) {
+                    trace_result(0);
+                    return std::ptr::null_mut();
+                }
+                xmem_apply_mapping_ops(&[XMemMappingOp::Unmap { start: va, end }]);
+                trace_result(va);
+                return va as *mut c_void;
+            }
+            PhysicalMapTargetOutcome::Failed => {
+                trace_result(0);
+                return std::ptr::null_mut();
+            }
+        }
+    }
+    let Some(is_physical) = ctx.is_physical_range(va, total_size) else {
+        trace_result(0);
+        return std::ptr::null_mut();
+    };
+    if is_physical {
+        if !va.is_multiple_of(ALLOCATION_GRANULARITY) {
+            set_last_error(ERROR_INVALID_PARAMETER);
             trace_result(0);
             return std::ptr::null_mut();
         }
-        xmem_apply_mapping_ops(&[XMemMappingOp::Unmap { start: va, end }]);
-        trace_result(va);
-        return va as *mut c_void;
+        let pfns: Vec<u64> = (0..num_pages)
+            // SAFETY: caller guarantees `page_numbers` has `num_pages` readable `u64` elements.
+            .map(|index| unsafe { *page_numbers.add(index) })
+            .collect();
+        let Some(resolved) = resolve_physical_pfns(&pfns) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            trace_result(0);
+            return std::ptr::null_mut();
+        };
+        let runs = coalesce_physical_runs(resolved);
+        match ctx.map_physical_runs(va, total_size, &runs) {
+            PhysicalMapTargetOutcome::Mapped => {
+                let mut ops = Vec::with_capacity(runs.len() + 1);
+                ops.push(XMemMappingOp::Unmap { start: va, end });
+                for run in &runs {
+                    ops.push(XMemMappingOp::Map {
+                        start: va + run.va_offset,
+                        len: run.len,
+                    });
+                }
+                xmem_apply_mapping_ops(&ops);
+                trace_result(va);
+                return va as *mut c_void;
+            }
+            PhysicalMapTargetOutcome::NotPhysical | PhysicalMapTargetOutcome::Failed => {
+                trace_result(0);
+                return std::ptr::null_mut();
+            }
+        }
     }
-    // Non-NULL PageArray: unmap existing pages first, then commit the range.
+    // Non-physical reservation fallback: unmap existing pages first, then commit the range.
     if !ctx.virtual_free(va, total_size, MEM_DECOMMIT) {
         trace_result(0);
         return std::ptr::null_mut();
@@ -767,29 +1114,146 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
                 .collect(),
         )
     };
-    let mut ops: Vec<XMemMappingOp> = Vec::with_capacity(num_pages);
+    // Pre-resolve physical-page entries so invalid/freed PFNs or misaligned physical VAs fail
+    // before mutating physical mappings, while preserving per-entry partial-failure semantics
+    // for non-physical fallback targets.
+    let mut resolved_sections: Vec<Option<(Arc<PhysicalSection>, usize)>> = vec![None; num_pages];
+    let mut target_kinds: Vec<Option<bool>> = Vec::with_capacity(num_pages);
     let mut failed = false;
-    for (index, va) in vas.into_iter().enumerate() {
-        if va == 0 {
+    for (index, &va) in vas.iter().enumerate() {
+        if va == 0 || va.checked_add(XMEM_PAGE_SIZE_DEFAULT).is_none() {
+            target_kinds.push(None);
+            continue;
+        }
+        let kind = ctx.is_physical_range(va, XMEM_PAGE_SIZE_DEFAULT);
+        target_kinds.push(kind);
+        if kind != Some(true) {
+            continue;
+        }
+        if !va.is_multiple_of(ALLOCATION_GRANULARITY) {
             failed = true;
             break;
         }
+        if let Some(entries) = &pfns
+            && entries[index] != 0
+        {
+            let pfn = entries[index];
+            let lazy = {
+                let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                guard.lookup_pfn(pfn)
+            };
+            let Some((lazy_sec, page_idx)) = lazy else {
+                failed = true;
+                break;
+            };
+            let Ok(sec) = lazy_sec.get_or_alloc() else {
+                failed = true;
+                break;
+            };
+            resolved_sections[index] = Some((sec, page_idx));
+        }
+    }
+    if failed {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        trace_result(0);
+        return 0;
+    }
+
+    let mut ops: Vec<XMemMappingOp> = Vec::with_capacity(num_pages);
+    let mut i = 0usize;
+    while i < num_pages {
+        let va = vas[i];
+        let is_phys = target_kinds[i].unwrap_or(false);
+        let pfn = pfns.as_ref().map_or(0, |entries| entries[i]);
+
+        if is_phys {
+            if pfn == 0 {
+                let mut run_len = XMEM_PAGE_SIZE_DEFAULT;
+                let mut j = i + 1;
+                while j < num_pages
+                    && target_kinds[j] == Some(true)
+                    && pfns.as_ref().map_or(0, |entries| entries[j]) == 0
+                    && vas[j] == va.saturating_add(run_len)
+                {
+                    run_len += XMEM_PAGE_SIZE_DEFAULT;
+                    j += 1;
+                }
+                match ctx.unmap_physical_range(va, run_len) {
+                    PhysicalMapTargetOutcome::Mapped => {
+                        ops.push(XMemMappingOp::Unmap {
+                            start: va,
+                            end: va + run_len,
+                        });
+                    }
+                    _ => {
+                        failed = true;
+                        break;
+                    }
+                }
+                i = j;
+                continue;
+            }
+            let Some((sec, page_idx)) = resolved_sections[i].take() else {
+                failed = true;
+                break;
+            };
+            let sec_offset = (page_idx as u64) * (XMEM_PAGE_SIZE_DEFAULT as u64);
+            let mut run_len = XMEM_PAGE_SIZE_DEFAULT;
+            let mut j = i + 1;
+            while j < num_pages && target_kinds[j] == Some(true) {
+                if vas[j] != va.saturating_add(run_len) {
+                    break;
+                }
+                let Some((next_sec, next_idx)) = resolved_sections[j].as_ref() else {
+                    break;
+                };
+                let next_off = (*next_idx as u64) * (XMEM_PAGE_SIZE_DEFAULT as u64);
+                if Arc::ptr_eq(&sec, next_sec) && next_off == sec_offset + run_len as u64 {
+                    run_len += XMEM_PAGE_SIZE_DEFAULT;
+                    resolved_sections[j] = None;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let run = PhysicalMapping {
+                va_offset: 0,
+                len: run_len,
+                section: sec,
+                section_offset: sec_offset,
+            };
+            match ctx.map_physical_runs(va, run_len, &[run]) {
+                PhysicalMapTargetOutcome::Mapped => {
+                    ops.push(XMemMappingOp::Map {
+                        start: va,
+                        len: run_len,
+                    });
+                }
+                _ => {
+                    failed = true;
+                    break;
+                }
+            }
+            i = j;
+            continue;
+        }
+
         let Some(end) = va.checked_add(XMEM_PAGE_SIZE_DEFAULT) else {
             failed = true;
             break;
         };
-        let unmap_only = match &pfns {
-            None => true,
-            Some(entries) => entries[index] == 0,
-        };
-        if unmap_only {
+        if target_kinds[i].is_none() {
+            failed = true;
+            break;
+        }
+        if pfn == 0 {
             if !ctx.virtual_free(va, XMEM_PAGE_SIZE_DEFAULT, MEM_DECOMMIT) {
                 failed = true;
                 break;
             }
             ops.push(XMemMappingOp::Unmap { start: va, end });
         } else {
-            // Non-zero PFN: unmap any existing page first, then commit the new mapping.
+            // Non-physical reservation fallback: unmap existing page first, then commit.
             if !ctx.virtual_free(va, XMEM_PAGE_SIZE_DEFAULT, MEM_DECOMMIT) {
                 failed = true;
                 break;
@@ -805,6 +1269,7 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
                 len: XMEM_PAGE_SIZE_DEFAULT,
             });
         }
+        i += 1;
     }
     // Apply operations recorded for every entry that succeeded before any failure so
     // tracked mappings stay consistent with the committed/decommitted kernel state.
@@ -958,6 +1423,23 @@ pub(super) unsafe extern "win64" fn win64_xmem_virtual_alloc(
             return std::ptr::null_mut();
         };
         let ptr = ctx.virtual_alloc_placeholder(preferred, dw_size, xmem_flags);
+        trace_xmem_virtual_alloc(
+            preferred,
+            dw_size,
+            fl_allocation_type,
+            xmem_flags,
+            fl_protect,
+            ptr,
+        );
+        return ptr as *mut c_void;
+    }
+
+    if (fl_allocation_type & MEM_PHYSICAL) != 0
+        && (fl_allocation_type & MEM_RESERVE) != 0
+        && (fl_allocation_type & MEM_COMMIT) == 0
+        && let Some(ctx) = KernelContext::current()
+    {
+        let ptr = ctx.virtual_alloc_physical(preferred, dw_size, xmem_flags);
         trace_xmem_virtual_alloc(
             preferred,
             dw_size,
@@ -1129,7 +1611,7 @@ pub(super) unsafe extern "win64" fn win64_xmem_get_working_set_statistics(
             guard.allocated_physical_bytes,
             guard.allocated_virtual_bytes,
             guard.peak_allocated_bytes,
-            guard.physical_pages.len() as u64,
+            guard.active_physical_pages,
             guard.mappings.len() as u64,
         )
     };
