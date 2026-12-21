@@ -2,8 +2,8 @@ use nyxia_hle::{nyxia_guest_fn, nyxia_guest_fn_ptr};
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nyxia_hle::dstorage::{
@@ -14,18 +14,23 @@ use nyxia_hle::dstorage::{
     IDStorageQueueVtbl, IDStorageStatusArrayVtbl,
 };
 use nyxia_hle::gdk::{
-    E_ABORT, E_INSUFFICIENT_BUFFER, E_INVALIDARG, E_NOINTERFACE, E_PENDING, E_POINTER, GdkGuid,
-    S_OK, SYNTHETIC_XBOX_TITLE_ID, SYNTHETIC_XUID, XAsyncBlock, XGameRuntimeOptions,
-    XSYSTEM_DEVICE_TYPE_XBOX_SERIES_S, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XTaskQueueDispatchMode,
-    XTaskQueueHandle, XTaskQueuePort, XUSER_STATE_SIGNED_IN, XUserHandle,
-    win64_initialize_api_impl, win64_initialize_api_impl_ex, win64_initialize_api_impl_ex2,
-    win64_query_api_impl, win64_uninitialize_api_impl, win64_xasync_cancel,
-    win64_xasync_get_result_size, win64_xasync_get_status, win64_xasync_wait, win64_xerror_report,
-    win64_xerror_set_callback, win64_xerror_set_options, win64_xgame_get_xbox_title_id,
-    win64_xgame_runtime_initialize, win64_xgame_runtime_initialize_internal,
-    win64_xgame_runtime_initialize_with_options, win64_xgame_runtime_uninitialize,
-    win64_xsystem_get_analytics_info, win64_xsystem_get_app_specific_device_id,
-    win64_xsystem_get_console_id, win64_xsystem_get_device_type, win64_xsystem_get_installation_id,
+    DEFAULT_USER_GAMERTAG, DEFAULT_USER_LOCAL_ID, DEFAULT_USER_XUID, E_ABORT,
+    E_INSUFFICIENT_BUFFER, E_INVALIDARG, E_NOINTERFACE, E_PENDING, E_POINTER, GdkGuid,
+    LocalUserProfile, MAX_USER_GAMERTAG_BYTES, S_OK, SYNTHETIC_XBOX_TITLE_ID, SYNTHETIC_XUID,
+    XAsyncBlock, XGameRuntimeOptions, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_S,
+    XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XTaskQueueDispatchMode, XTaskQueueHandle, XTaskQueuePort,
+    XUSER_GAMERTAG_COMPONENT_CLASSIC, XUSER_GAMERTAG_COMPONENT_MODERN,
+    XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX, XUSER_GAMERTAG_COMPONENT_UNIQUE_MODERN,
+    XUSER_STATE_SIGNED_IN, XUserHandle, local_user_profile, sanitize_user_gamertag,
+    set_local_user_profile, win64_initialize_api_impl, win64_initialize_api_impl_ex,
+    win64_initialize_api_impl_ex2, win64_query_api_impl, win64_uninitialize_api_impl,
+    win64_xasync_cancel, win64_xasync_get_result_size, win64_xasync_get_status, win64_xasync_wait,
+    win64_xerror_report, win64_xerror_set_callback, win64_xerror_set_options,
+    win64_xgame_get_xbox_title_id, win64_xgame_runtime_initialize,
+    win64_xgame_runtime_initialize_internal, win64_xgame_runtime_initialize_with_options,
+    win64_xgame_runtime_uninitialize, win64_xsystem_get_analytics_info,
+    win64_xsystem_get_app_specific_device_id, win64_xsystem_get_console_id,
+    win64_xsystem_get_device_type, win64_xsystem_get_installation_id,
     win64_xsystem_get_xbox_live_sandbox_id, win64_xtask_queue_close_handle,
     win64_xtask_queue_create, win64_xtask_queue_dispatch, win64_xtask_queue_duplicate_handle,
     win64_xtask_queue_get_current_process_task_queue,
@@ -76,8 +81,21 @@ struct ComObject<V> {
     lp_vtbl: *const V,
 }
 
+static PROFILE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct RestoreProfileGuard(LocalUserProfile);
+
+impl Drop for RestoreProfileGuard {
+    fn drop(&mut self) {
+        set_local_user_profile(self.0.clone());
+    }
+}
+
 #[test]
 fn gdk_runtime_task_queue_async_user_and_system_info() {
+    let _profile_guard = PROFILE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = RestoreProfileGuard(local_user_profile());
+    set_local_user_profile(LocalUserProfile::default());
     assert_eq!(win64_xgame_runtime_initialize(), S_OK);
 
     // 1. Export registry includes xgameruntime, xaudio2_9, xaudio2_9redist, and dstorage.
@@ -201,12 +219,12 @@ fn gdk_runtime_task_queue_async_user_and_system_info() {
             win64_xuser_get_gamertag(user, 0, small_buf.len(), small_buf.as_mut_ptr(), &mut used),
             E_INSUFFICIENT_BUFFER
         );
-        assert_eq!(used, b"NyxiaPlayer\0".len());
+        assert_eq!(used, DEFAULT_USER_GAMERTAG.len() + 1);
         assert_eq!(
             win64_xuser_get_gamertag(user, 0, tag_buf.len(), tag_buf.as_mut_ptr(), &mut used),
             S_OK
         );
-        assert_eq!(&tag_buf[..used], b"NyxiaPlayer\0");
+        assert_eq!(&tag_buf[..used], b"Nyxia User\0");
     }
 
     let mut dup_user: XUserHandle = std::ptr::null_mut();
@@ -1045,5 +1063,84 @@ fn gdk_api_impl_and_xerror_report() {
             0
         );
         assert_eq!(win64_xerror_report(-2147467259, long_msg.as_ptr()), 0);
+    }
+}
+
+#[test]
+fn local_user_profile_sanitizes_and_serves_gamertag_components() {
+    let _profile_guard = PROFILE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = RestoreProfileGuard(local_user_profile());
+
+    // Blank / whitespace falls back to default; zero xuid/local_id fall back to defaults.
+    assert_eq!(sanitize_user_gamertag(""), DEFAULT_USER_GAMERTAG);
+    assert_eq!(sanitize_user_gamertag("   \t\n  "), DEFAULT_USER_GAMERTAG);
+    let sanitized = set_local_user_profile(LocalUserProfile {
+        gamertag: "   ".to_string(),
+        xuid: 0,
+        local_id: 0,
+    });
+    assert_eq!(sanitized.gamertag, DEFAULT_USER_GAMERTAG);
+    assert_eq!(sanitized.xuid, DEFAULT_USER_XUID);
+    assert_eq!(sanitized.local_id, DEFAULT_USER_LOCAL_ID);
+
+    // UTF-8 clamping never splits a multibyte code point.
+    let multibyte = "é".repeat(20); // 40 UTF-8 bytes
+    let clamped = sanitize_user_gamertag(&multibyte);
+    assert!(clamped.len() <= MAX_USER_GAMERTAG_BYTES);
+    assert_eq!(clamped, "é".repeat(16));
+
+    // Custom profile flows through XUserAddAsync -> XUserGetId & XUserGetGamertag.
+    let custom_xuid = 0x0009_0000_0000_1234u64;
+    let custom_tag = "  Custom Player  ";
+    let installed = set_local_user_profile(LocalUserProfile {
+        gamertag: custom_tag.to_string(),
+        xuid: custom_xuid,
+        local_id: 7,
+    });
+    assert_eq!(installed.gamertag, "Custom Player");
+    assert_eq!(installed.xuid, custom_xuid);
+    assert_eq!(installed.local_id, 7);
+
+    let mut async_block = XAsyncBlock::default();
+    let mut user: XUserHandle = std::ptr::null_mut();
+    let mut xuid = 0u64;
+    let mut buf = [0u8; 64];
+    let mut used: usize;
+    unsafe {
+        assert_eq!(win64_xuser_add_async(0, &mut async_block), S_OK);
+        assert_eq!(win64_xuser_add_result(&mut async_block, &mut user), S_OK);
+        assert_eq!(win64_xuser_get_id(user, &mut xuid), S_OK);
+        assert_eq!(xuid, custom_xuid);
+
+        for comp in [
+            XUSER_GAMERTAG_COMPONENT_CLASSIC,
+            XUSER_GAMERTAG_COMPONENT_MODERN,
+            XUSER_GAMERTAG_COMPONENT_UNIQUE_MODERN,
+        ] {
+            used = 0;
+            buf.fill(0xAA);
+            assert_eq!(
+                win64_xuser_get_gamertag(user, comp, buf.len(), buf.as_mut_ptr(), &mut used),
+                S_OK
+            );
+            assert_eq!(&buf[..used], b"Custom Player\0");
+        }
+
+        used = 0;
+        buf.fill(0xAA);
+        assert_eq!(
+            win64_xuser_get_gamertag(
+                user,
+                XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX,
+                buf.len(),
+                buf.as_mut_ptr(),
+                &mut used
+            ),
+            S_OK
+        );
+        assert_eq!(used, 1);
+        assert_eq!(&buf[..used], b"\0");
+
+        win64_xuser_close_handle(user);
     }
 }

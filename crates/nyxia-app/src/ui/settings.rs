@@ -5,7 +5,9 @@ use egui::{CornerRadius, Margin, ProgressBar, RichText, ScrollArea, Stroke, Ui};
 use super::NyxiaApp;
 use super::widgets::{accent_button, text_input_with_menu, theme_swatch_button};
 use crate::artwork;
-use crate::config::{ConfigStorageStatus, MouseReleaseShortcut, NyxiaConfig, default_thread_count};
+use crate::config::{
+    ConfigStorageStatus, MouseReleaseShortcut, NyxiaConfig, UserProfileConfig, default_thread_count,
+};
 use crate::library;
 use crate::perf_hud::PerfOverlayLevel;
 use crate::theme::{self, ThemeId, ThemePalette};
@@ -744,7 +746,83 @@ impl NyxiaApp {
 
             ui.add_space(5.0);
             self.render_game_window_settings_card(ui, palette);
+
+            ui.add_space(5.0);
+            self.render_user_profile_card(ui, palette);
         });
+    }
+
+    fn render_user_profile_card(&mut self, ui: &mut Ui, palette: &ThemePalette) {
+        theme::card_frame(palette)
+            .inner_margin(Margin::symmetric(13, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("User Profile")
+                            .size(15.0)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                    theme::pill_badge(
+                        ui,
+                        "OFFLINE",
+                        palette.accent_soft_bg,
+                        palette.accent_soft,
+                        palette.border,
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme::animated_button("Reset to Nyxia User", palette))
+                            .clicked()
+                        {
+                            self.config.user_profile = UserProfileConfig::default();
+                            if !self.deterministic {
+                                self.persist_config();
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Gamertag:")
+                            .size(12.5)
+                            .strong()
+                            .color(palette.text_secondary),
+                    );
+                    let resp = text_input_with_menu(
+                        ui,
+                        palette,
+                        &mut self.config.user_profile.gamertag,
+                        220.0,
+                        nyxia_hle::DEFAULT_USER_GAMERTAG,
+                        false,
+                    );
+                    if resp.lost_focus() && !self.deterministic {
+                        self.config.user_profile.normalize();
+                        self.persist_config();
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "(max {} UTF-8 bytes)",
+                            nyxia_hle::MAX_USER_GAMERTAG_BYTES
+                        ))
+                        .size(11.0)
+                        .color(palette.text_muted),
+                    );
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!(
+                        "XUID: 0x{:016X} · Local ID: {}",
+                        self.config.user_profile.xuid,
+                        nyxia_hle::DEFAULT_USER_LOCAL_ID
+                    ))
+                    .size(11.5)
+                    .color(palette.text_muted),
+                );
+            });
     }
 
     fn render_game_window_settings_card(&mut self, ui: &mut Ui, palette: &ThemePalette) {

@@ -31,6 +31,7 @@ impl NyxiaApp {
     ) -> Self {
         let config_path = resolve_portable_config_path();
         let (config, config_status) = config::load_config(&config_path);
+        Self::sync_user_profile_to_hle(&config.user_profile);
         let palette = config.theme.palette();
         theme::apply_nyxia_theme(&cc.egui_ctx, &palette, false);
 
@@ -374,7 +375,19 @@ impl NyxiaApp {
         }
     }
 
+    pub(super) fn sync_user_profile_to_hle(profile: &config::UserProfileConfig) {
+        nyxia_hle::set_local_user_profile(nyxia_hle::LocalUserProfile {
+            gamertag: profile.gamertag.clone(),
+            xuid: profile.xuid,
+            local_id: nyxia_hle::DEFAULT_USER_LOCAL_ID,
+        });
+    }
+
     pub(super) fn persist_config(&mut self) {
+        self.config.user_profile.normalize();
+        if !self.deterministic {
+            Self::sync_user_profile_to_hle(&self.config.user_profile);
+        }
         let path = self.config_status.path().to_path_buf();
         match config::save_config(&path, &self.config) {
             Ok(()) => {

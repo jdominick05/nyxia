@@ -37,6 +37,45 @@ const fn default_volume() -> f32 {
     1.0
 }
 
+fn default_user_gamertag() -> String {
+    nyxia_hle::DEFAULT_USER_GAMERTAG.to_string()
+}
+
+const fn default_user_xuid() -> u64 {
+    nyxia_hle::DEFAULT_USER_XUID
+}
+
+/// Persistent offline Xbox/GDK local user profile served to guest titles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserProfileConfig {
+    /// Display gamertag returned by `XUserGetGamertag` (sanitized to <= 32 UTF-8 bytes).
+    #[serde(default = "default_user_gamertag")]
+    pub gamertag: String,
+    /// Synthetic offline XUID (`0` normalizes to [`nyxia_hle::DEFAULT_USER_XUID`]).
+    #[serde(default = "default_user_xuid")]
+    pub xuid: u64,
+}
+
+impl Default for UserProfileConfig {
+    fn default() -> Self {
+        Self {
+            gamertag: default_user_gamertag(),
+            xuid: default_user_xuid(),
+        }
+    }
+}
+
+impl UserProfileConfig {
+    /// Normalize gamertag and XUID through the shared `nyxia-hle` sanitizer.
+    pub fn normalize(&mut self) {
+        self.gamertag = nyxia_hle::sanitize_user_gamertag(&self.gamertag);
+        if self.xuid == 0 {
+            self.xuid = nyxia_hle::DEFAULT_USER_XUID;
+        }
+    }
+}
+
 /// Configurable shortcut to release mouse capture inside the game window.
 ///
 /// Note: `Shift+Tab` always opens the overlay and releases mouse capture regardless of this setting.
@@ -219,6 +258,9 @@ pub struct NyxiaConfig {
     /// Persistent pop-out game window, HUD, audio, and screenshot settings.
     #[serde(default)]
     pub game_window: GameWindowConfig,
+    /// Configurable offline Xbox/GDK local user profile.
+    #[serde(default)]
+    pub user_profile: UserProfileConfig,
 }
 
 impl Default for NyxiaConfig {
@@ -246,6 +288,7 @@ impl Default for NyxiaConfig {
             shader_cache_enabled: true,
             dismissed_update_tag: None,
             game_window: GameWindowConfig::default(),
+            user_profile: UserProfileConfig::default(),
         }
     }
 }
@@ -272,6 +315,7 @@ impl NyxiaConfig {
             .map(|tag| tag.trim().to_string())
             .filter(|tag| !tag.is_empty());
         self.game_window.normalize();
+        self.user_profile.normalize();
     }
 }
 
@@ -443,6 +487,10 @@ mod tests {
                 screenshots_dir: Some(PathBuf::from("./shots")),
                 native_vulkan_present: false,
             },
+            user_profile: UserProfileConfig {
+                gamertag: "Custom Tag".to_string(),
+                xuid: 0x0009_0000_0000_0042,
+            },
         };
         save_config(&path, &cfg).expect("save config");
         let (loaded, status) = load_config(&path);
@@ -532,5 +580,29 @@ mod tests {
         // Old config JSON with no `game_window` key loads cleanly.
         let old: NyxiaConfig = serde_json::from_str(r#"{"version":1}"#).expect("parse old config");
         assert_eq!(old.game_window, GameWindowConfig::default());
+        assert_eq!(old.user_profile, UserProfileConfig::default());
+    }
+
+    #[test]
+    fn user_profile_config_normalizes_blank_long_and_zero_xuid() {
+        let mut blank: NyxiaConfig =
+            serde_json::from_str(r#"{"user_profile":{"gamertag":"   ","xuid":0}}"#)
+                .expect("parse blank profile");
+        blank.normalize();
+        assert_eq!(
+            blank.user_profile.gamertag,
+            nyxia_hle::DEFAULT_USER_GAMERTAG
+        );
+        assert_eq!(blank.user_profile.xuid, nyxia_hle::DEFAULT_USER_XUID);
+
+        let long_utf8 = format!(
+            r#"{{"user_profile":{{"gamertag":"{}","xuid":123}}}}"#,
+            "é".repeat(20)
+        );
+        let mut long: NyxiaConfig = serde_json::from_str(&long_utf8).expect("parse long profile");
+        long.normalize();
+        assert!(long.user_profile.gamertag.len() <= nyxia_hle::MAX_USER_GAMERTAG_BYTES);
+        assert_eq!(long.user_profile.gamertag.len() % 2, 0);
+        assert_eq!(long.user_profile.xuid, 123);
     }
 }
