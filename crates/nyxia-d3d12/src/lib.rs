@@ -38,6 +38,7 @@ pub mod pipeline;
 mod placement;
 pub mod query_heap;
 pub mod queue;
+mod renderdoc;
 pub mod resource;
 pub mod root_sig;
 pub mod session_host;
@@ -66,6 +67,7 @@ pub use exports::{
     win64_d3d12_xbox_create_device,
 };
 pub use nobc_fssm::{FssmEmitCounters, fssm_emit_counters};
+pub use renderdoc::init_renderdoc_capture_hook;
 pub use session_host::{ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats};
 pub use shader::{
     CachedShaderErrorKind, NYXS_MAGIC, NYXS_VERSION, NyxsExport, NyxsExportTarget, NyxsInput,

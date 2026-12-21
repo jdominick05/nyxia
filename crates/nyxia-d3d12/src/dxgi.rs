@@ -2236,12 +2236,13 @@ unsafe extern "win64" fn swap_chain_present(
                 sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
             }
         }
-        let _ = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
+        let frame_index = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
         crate::trace::record_presented_frame();
         sink.advance_without_readback();
         sc.state
             .current_index
             .store((idx + 1) % count, Ordering::Release);
+        crate::renderdoc::notify_frame_presented(sc.state.host.as_ref(), frame_index, Some(sink));
         return S_OK;
     }
 
@@ -2328,6 +2329,7 @@ unsafe extern "win64" fn swap_chain_present(
         sc.state
             .current_index
             .store((idx + 1) % count, Ordering::Release);
+        crate::renderdoc::notify_frame_presented(sc.state.host.as_ref(), frame_index, Some(sink));
         return S_OK;
     }
 
@@ -2416,7 +2418,7 @@ unsafe extern "win64" fn swap_chain_present(
     }
     sc.state.ensure_readback_flusher();
 
-    let _ = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
+    let frame_index = sc.state.frame_counter.fetch_add(1, Ordering::AcqRel);
     crate::trace::record_presented_frame();
     for h in harvested.into_iter().flatten() {
         sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
@@ -2424,6 +2426,7 @@ unsafe extern "win64" fn swap_chain_present(
     sc.state
         .current_index
         .store((idx + 1) % count, Ordering::Release);
+    crate::renderdoc::notify_frame_presented(sc.state.host.as_ref(), frame_index, Some(sink));
     S_OK
 }
 }
