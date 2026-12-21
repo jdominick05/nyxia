@@ -1271,8 +1271,9 @@ pub(super) unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
         }
         i += 1;
     }
-    // Apply operations recorded for every entry that succeeded before any failure so
-    // tracked mappings stay consistent with the committed/decommitted kernel state.
+    // Commit operations recorded before any mid-loop failure (non-physical fallback entries or
+    // host OS errors) so tracked mappings stay consistent with kernel state. Physical targets
+    // with invalid/freed PFNs or misaligned VAs were rejected during pre-validation above.
     xmem_apply_mapping_ops(&ops);
     if failed {
         trace_result(0);

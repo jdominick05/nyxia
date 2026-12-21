@@ -322,4 +322,88 @@ mod tests {
 
         mem.free(region).unwrap();
     }
+
+    #[test]
+    fn physical_unmap_flanked_by_free_placeholders_coalesces_cleanly() {
+        let mem = default_memory();
+        let total = 3 * ALLOCATION_GRANULARITY;
+        let sec = Arc::new(PhysicalSection::allocate(total).unwrap());
+        let region = mem
+            .reserve_physical_at(None, total, ALLOCATION_GRANULARITY)
+            .unwrap();
+
+        // Map only the middle page (page 1), leaving free placeholders on both sides (pages 0 and 2).
+        let mid_run = PhysicalMapping {
+            va_offset: ALLOCATION_GRANULARITY,
+            len: ALLOCATION_GRANULARITY,
+            section: Arc::clone(&sec),
+            section_offset: 0,
+        };
+        mem.map_physical_runs(
+            &region,
+            ALLOCATION_GRANULARITY,
+            ALLOCATION_GRANULARITY,
+            &[mid_run],
+        )
+        .unwrap();
+        // SAFETY: page 1 is mapped RW.
+        unsafe {
+            *region.as_mut_ptr().add(ALLOCATION_GRANULARITY) = 0x5E;
+        }
+
+        // Unmapping page 1 merges left + middle + right pairwise back into one free placeholder.
+        mem.unmap_physical(&region, ALLOCATION_GRANULARITY, ALLOCATION_GRANULARITY)
+            .unwrap();
+
+        // Mapping all 3 pages as a single run succeeds only if coalescing restored the full span.
+        let full_run = PhysicalMapping {
+            va_offset: 0,
+            len: total,
+            section: Arc::clone(&sec),
+            section_offset: 0,
+        };
+        mem.map_physical_runs(&region, 0, total, &[full_run])
+            .unwrap();
+        // SAFETY: page 0 now aliases `sec[0..64K)`, which still holds `0x5E`.
+        unsafe {
+            assert_eq!(*region.as_ptr(), 0x5E);
+        }
+
+        mem.free(region).unwrap();
+    }
+
+    #[test]
+    fn physical_private_commit_decommit_then_map() {
+        use crate::memory::MemoryProtection;
+
+        let mem = default_memory();
+        let size = ALLOCATION_GRANULARITY;
+        let sec = Arc::new(PhysicalSection::allocate(size).unwrap());
+        let region = mem
+            .reserve_physical_at(None, size, ALLOCATION_GRANULARITY)
+            .unwrap();
+
+        // Commit privately, write, decommit back to free placeholder, then map physical section.
+        mem.commit(&region, 0, size, MemoryProtection::ReadWrite)
+            .unwrap();
+        // SAFETY: `region` is privately committed RW.
+        unsafe {
+            *region.as_mut_ptr() = 0x11;
+        }
+        mem.decommit(&region, 0, size).unwrap();
+
+        sec.write_at(0, &[0x7A]).unwrap();
+        let run = PhysicalMapping {
+            va_offset: 0,
+            len: size,
+            section: Arc::clone(&sec),
+            section_offset: 0,
+        };
+        mem.map_physical_runs(&region, 0, size, &[run]).unwrap();
+        // SAFETY: `region` now aliases `sec[0..size)`.
+        unsafe {
+            assert_eq!(*region.as_ptr(), 0x7A);
+        }
+        mem.free(region).unwrap();
+    }
 }

@@ -229,47 +229,64 @@ impl PlaceholderReservation {
         }
     }
 
-    /// Insert a free placeholder `[base, base + len)` and coalesce it with any
-    /// immediately adjacent free placeholders in the Windows kernel.
+    /// Insert a free placeholder `[base, base + len)` and coalesce it pairwise with any
+    /// immediately adjacent left and/or right free placeholders in the Windows kernel.
+    ///
+    /// `[base, base + len)` is recorded in `free_placeholders` before calling `VirtualFree`,
+    /// and neighbor entries are only merged after the kernel call succeeds, so a failed
+    /// coalesce can never lose tracking of existing placeholders.
     fn insert_and_coalesce_free(&mut self, base: usize, len: usize) -> OsResult<()> {
         if len == 0 {
             return Ok(());
         }
+        self.free_placeholders.insert(base, len);
         let mut merged_base = base;
         let mut merged_len = len;
-        let mut pieces = 1usize;
 
+        // Pairwise coalesce with immediate left neighbor if contiguous.
         if let Some((&prev_base, &prev_len)) = self.free_placeholders.range(..base).next_back()
             && prev_base.saturating_add(prev_len) == merged_base
         {
-            self.free_placeholders.remove(&prev_base);
-            merged_base = prev_base;
-            merged_len = merged_len.saturating_add(prev_len);
-            pieces += 1;
-        }
-        let merged_end = merged_base.saturating_add(merged_len);
-        if let Some((&next_base, &next_len)) = self.free_placeholders.range(merged_end..).next()
-            && next_base == merged_end
-        {
-            self.free_placeholders.remove(&next_base);
-            merged_len = merged_len.saturating_add(next_len);
-            pieces += 1;
-        }
-        if pieces >= 2 {
-            // SAFETY: `[merged_base, merged_base + merged_len)` is a contiguous span of
-            // `pieces >= 2` adjacent free placeholders belonging to this reservation.
+            let combined_len = prev_len.saturating_add(merged_len);
+            // SAFETY: `[prev_base, prev_base + combined_len)` consists of exactly two
+            // adjacent free placeholders belonging to this reservation.
             let ok = unsafe {
                 VirtualFree(
-                    merged_base as *mut c_void,
-                    merged_len,
+                    prev_base as *mut c_void,
+                    combined_len,
                     MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
                 )
             };
             if ok == 0 {
                 return Err(OsError::Io(std::io::Error::last_os_error()));
             }
+            self.free_placeholders.remove(&merged_base);
+            self.free_placeholders.insert(prev_base, combined_len);
+            merged_base = prev_base;
+            merged_len = combined_len;
         }
-        self.free_placeholders.insert(merged_base, merged_len);
+
+        // Pairwise coalesce with immediate right neighbor if contiguous.
+        let merged_end = merged_base.saturating_add(merged_len);
+        if let Some((&next_base, &next_len)) = self.free_placeholders.range(merged_end..).next()
+            && next_base == merged_end
+        {
+            let combined_len = merged_len.saturating_add(next_len);
+            // SAFETY: `[merged_base, merged_base + combined_len)` consists of exactly two
+            // adjacent free placeholders belonging to this reservation.
+            let ok = unsafe {
+                VirtualFree(
+                    merged_base as *mut c_void,
+                    combined_len,
+                    MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+                )
+            };
+            if ok == 0 {
+                return Err(OsError::Io(std::io::Error::last_os_error()));
+            }
+            self.free_placeholders.remove(&next_base);
+            self.free_placeholders.insert(merged_base, combined_len);
+        }
         Ok(())
     }
 
@@ -504,6 +521,7 @@ impl PlaceholderReservation {
         for (r_base, r_len, r_sec, r_off) in to_remap {
             self.carve_and_map_view(api, r_base, r_len, r_sec, r_off)?;
         }
+        self.release_contained_private_blocks(target_start, target_end)?;
         Ok(dropped_sections)
     }
 
@@ -520,7 +538,7 @@ impl PlaceholderReservation {
 
     /// Unmap all active views, release all private blocks, and coalesce back to a single
     /// reservation placeholder before freeing the reservation.
-    fn release_all(mut self, api: &Win32PhysicalApi) -> OsResult<Vec<Arc<PhysicalSection>>> {
+    fn release_all(&mut self, api: &Win32PhysicalApi) -> OsResult<Vec<Arc<PhysicalSection>>> {
         let keys: Vec<usize> = self.mapped_views.keys().copied().collect();
         let mut dropped = Vec::with_capacity(keys.len());
         for v_base in keys {
@@ -571,6 +589,51 @@ impl PlaceholderReservation {
             return Err(OsError::Io(std::io::Error::last_os_error()));
         }
         Ok(dropped)
+    }
+
+    /// Revert any private committed block fully contained within `[target_start, target_end)`
+    /// back to a free placeholder so the range can be remapped with physical pages.
+    fn release_contained_private_blocks(
+        &mut self,
+        target_start: usize,
+        target_end: usize,
+    ) -> OsResult<()> {
+        let pb_keys: Vec<(usize, usize)> = self
+            .private_blocks
+            .range(target_start..target_end)
+            .filter_map(|(&b, &l)| {
+                (b >= target_start && b.saturating_add(l) <= target_end).then_some((b, l))
+            })
+            .collect();
+        for (pb_base, pb_len) in pb_keys {
+            self.private_blocks.remove(&pb_base);
+            // SAFETY: `pb_base` is the exact base of a private block replacing a placeholder.
+            let ok = unsafe {
+                VirtualFree(
+                    pb_base as *mut c_void,
+                    pb_len,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                )
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                self.private_blocks.insert(pb_base, pb_len);
+                return Err(OsError::Io(err));
+            }
+            self.insert_and_coalesce_free(pb_base, pb_len)?;
+        }
+        Ok(())
+    }
+
+    /// Return `true` if any private committed block overlaps `[start, start + len)`.
+    fn overlaps_private_block(&self, start: usize, len: usize) -> bool {
+        let end = start.saturating_add(len);
+        if let Some((&prev_base, &prev_len)) = self.private_blocks.range(..start).next_back()
+            && prev_base.saturating_add(prev_len) > start
+        {
+            return true;
+        }
+        self.private_blocks.range(start..end).next().is_some()
     }
 }
 
@@ -765,11 +828,33 @@ impl HostMemory for WindowsMemory {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&region.base())
                 .is_some_and(|res| res.overlaps_mapped_view(addr, size));
-            if has_mapped_view {
+            if has_mapped_view
+                && addr.is_multiple_of(ALLOCATION_GRANULARITY)
+                && size.is_multiple_of(ALLOCATION_GRANULARITY)
+            {
                 return self.unmap_physical(region, offset, size);
             }
+            if !has_mapped_view
+                && addr.is_multiple_of(ALLOCATION_GRANULARITY)
+                && size.is_multiple_of(ALLOCATION_GRANULARITY)
+            {
+                let still_private = {
+                    let mut guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(res) = guard.get_mut(&region.base()) {
+                        res.release_contained_private_blocks(addr, addr.saturating_add(size))?;
+                        res.overlaps_private_block(addr, size)
+                    } else {
+                        false
+                    }
+                };
+                if !still_private {
+                    return Ok(());
+                }
+            }
             let mut old: PAGE_PROTECTION_FLAGS = 0;
-            // SAFETY: `[addr, addr + size)` lies inside private committed blocks of this placeholder.
+            // SAFETY: `[addr, addr + size)` lies inside committed private blocks or mapped views
+            // of this placeholder; sub-64 KiB decommit downgrades protection to `PAGE_NOACCESS`
+            // without unmapping neighboring pages (matching Unix behavior).
             let ok =
                 unsafe { VirtualProtect(addr as *const c_void, size, PAGE_NOACCESS, &mut old) };
             if ok == 0 {
@@ -951,14 +1036,23 @@ impl HostMemory for WindowsMemory {
         if region.base() == 0 {
             return Err(OsError::InvalidAddress);
         }
-        let placeholder = self
+        let is_placeholder = self
             .placeholders
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&region.base());
-        if let Some(res) = placeholder {
+            .contains_key(&region.base());
+        if is_placeholder {
             let api = load_physical_api()?;
-            let dropped = res.release_all(api)?;
+            let dropped = {
+                let mut guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
+                let res = guard
+                    .get_mut(&region.base())
+                    .ok_or(OsError::InvalidAddress)?;
+                let dropped = res.release_all(api)?;
+                // Only remove tracking after the entire reservation has been released.
+                guard.remove(&region.base());
+                dropped
+            };
             drop(dropped);
             return Ok(());
         }
