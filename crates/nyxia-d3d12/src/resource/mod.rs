@@ -46,8 +46,9 @@ pub use vtable::{
 pub(crate) use vtable::{
     new_guest_va_sync_buffer_inner, new_resource_with_aliased_host_import,
     new_resource_with_drop_hook, new_resource_with_dual_depth_uav,
-    new_resource_with_external_host_import, new_resource_with_guest_allocation,
-    new_resource_with_guest_va_sync, new_resource_with_xbox_texture_backing,
+    new_resource_with_external_host_import,
+    new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
+    new_resource_with_xbox_texture_backing,
 };
 pub(crate) use xbox_texture::{
     XboxTextureGuestBacking, compute_xbox_texture_layout, has_any_nonzero_byte,
@@ -113,7 +114,7 @@ pub struct ResourceInner {
     aliased_host_import_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Optional guest-VA sync source for unaligned console placed upload buffers.
     guest_va_sync: Option<GuestVaSync>,
-    /// Optional guest UMA backing metadata for Xbox placed color textures.
+    /// Optional guest UMA backing metadata for Xbox placed or committed color textures.
     pub(crate) xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
     /// Optional dual depth+UAV companion state for Xbox-origin slot-133 depth+UAV resources.
     pub dual_depth_uav: Option<Arc<DualDepthUavState>>,
@@ -239,9 +240,10 @@ impl ResourceInner {
         if backing.is_destroyed() {
             return Ok(UploadFlushOutcome::default());
         }
-        let auto_flush_linear = is_linear_texture_layout(self.desc.layout)
-            && (self.desc.flags & GPU_WRITABLE_FLAGS) == 0;
-        if backing.map_count.load(Ordering::Acquire) == 0 && !auto_flush_linear {
+        let auto_flush_eligible = (self.desc.flags & GPU_WRITABLE_FLAGS) == 0
+            && (is_linear_texture_layout(self.desc.layout)
+                || backing.ever_mapped.load(Ordering::Acquire));
+        if backing.map_count.load(Ordering::Acquire) == 0 && !auto_flush_eligible {
             return Ok(UploadFlushOutcome::default());
         }
         let total_size = backing.layout.total_size;
@@ -509,6 +511,7 @@ impl ResourceInner {
                     return E_FAIL;
                 };
                 backing.map_count.fetch_add(1, Ordering::AcqRel);
+                backing.ever_mapped.store(true, Ordering::Release);
                 if !pp_data.is_null() {
                     // SAFETY: `is_committed_readable_guest_range` verified that
                     // `[base_addr .. base_addr + total_size)` is committed and CPU-readable,
@@ -623,12 +626,15 @@ impl ResourceInner {
                 let Some(backing) = self.xbox_texture_backing.as_ref() else {
                     return;
                 };
-                let _ =
+                let decremented =
                     backing
                         .map_count
                         .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                            Some(count.saturating_sub(1))
+                            count.checked_sub(1)
                         });
+                if decremented.is_err() {
+                    return;
+                }
                 if let Some(r) = written_range
                     && r.end <= r.begin
                 {

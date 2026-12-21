@@ -13987,3 +13987,55 @@ fn augmented_root_signature_ex_fallback_space_collision_and_drop_cleanup() {
     }
     rec_no.destroy_root_signature(leg_id);
 }
+
+#[test]
+fn owned_committed_allocation_query_enforces_exact_bounds() {
+    use crate::device::resources::owned_committed_allocation_query;
+    use crate::resource::is_committed_readable_guest_range;
+
+    let base = 0x2000_0000usize;
+    let size = 4096usize;
+    let query = owned_committed_allocation_query(base, size);
+
+    assert!(is_committed_readable_guest_range(
+        &query,
+        base as u64,
+        size as u64
+    ));
+    assert!(is_committed_readable_guest_range(
+        &query,
+        base as u64 + 64,
+        128
+    ));
+    assert!(!is_committed_readable_guest_range(&query, 0, 16));
+    assert!(!is_committed_readable_guest_range(&query, base as u64, 0));
+    assert!(!is_committed_readable_guest_range(
+        &query,
+        (base - 1) as u64,
+        16
+    ));
+    assert!(!is_committed_readable_guest_range(
+        &query,
+        base as u64,
+        (size + 1) as u64
+    ));
+    assert!(!is_committed_readable_guest_range(
+        &query,
+        (base + size - 16) as u64,
+        32
+    ));
+    assert!(!is_committed_readable_guest_range(
+        &query,
+        (base + size) as u64,
+        1
+    ));
+    assert!(!is_committed_readable_guest_range(&query, u64::MAX - 4, 16));
+
+    // Zero base / zero size / overflowing extent always fail closed.
+    let zero_base = owned_committed_allocation_query(0, 64);
+    assert!(zero_base(0).is_none());
+    let zero_size = owned_committed_allocation_query(base, 0);
+    assert!(zero_size(base).is_none());
+    let overflow = owned_committed_allocation_query(usize::MAX - 16, 64);
+    assert!(overflow(usize::MAX - 16).is_none());
+}

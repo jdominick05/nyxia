@@ -12,7 +12,7 @@ use crate::resource::{
     compute_xbox_texture_layout, has_any_nonzero_byte, is_committed_readable_guest_range,
     new_resource, new_resource_with_aliased_host_import, new_resource_with_drop_hook,
     new_resource_with_dual_depth_uav, new_resource_with_external_host_import,
-    new_resource_with_guest_allocation, new_resource_with_guest_va_sync,
+    new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
     new_resource_with_xbox_texture_backing,
 };
 use crate::trace::{
@@ -69,12 +69,13 @@ use super::pipelines::{
     validate_compute_pipeline_state,
 };
 use super::resources::{
-    CommittedBackingError, GantryResourceDesc, classify_committed_heap_flags,
-    create_committed_buffer_with_guest, create_committed_texture_with_guest,
-    d3d12_resource_desc_to_gantry_with_state, fail_resource_create, fail_resource_create_host,
-    map_resource_host_error, read_resource_desc_prefix, resolve_or_create_xbox_texture,
-    validate_committed_heap_properties, validate_committed_resource_shape,
-    validate_resource_barrier_layout,
+    CommittedBackingError, GantryResourceDesc, build_committed_xbox_texture_backing,
+    classify_committed_heap_flags, create_committed_buffer_with_guest,
+    create_committed_texture_with_guest, d3d12_resource_desc_to_gantry_with_state,
+    fail_resource_create, fail_resource_create_host, map_resource_host_error,
+    read_resource_desc_prefix, resolve_or_create_xbox_texture, validate_committed_heap_properties,
+    validate_committed_resource_shape, validate_resource_barrier_layout,
+    xbox_committed_texture_layout_and_footprint,
 };
 use super::{
     DeviceOrigin, ID3D12Device, TextureVaEntry, XboxVirtualMemoryMapping, is_active_device,
@@ -2424,13 +2425,6 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     .cloned()
                     .and_then(|query| {
                         let layout = compute_xbox_texture_layout(&rd)?;
-                        if !is_committed_readable_guest_range(
-                            &query,
-                            resource_location,
-                            layout.total_size as u64,
-                        ) {
-                            return None;
-                        }
                         Some((query, layout))
                     })
             } else {
@@ -2791,31 +2785,85 @@ unsafe fn xbox_create_committed_resource3_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    let Some(footprint) = d3d12_committed_resource_footprint(&rd) else {
+    let Some(base_footprint) = d3d12_committed_resource_footprint(&rd) else {
         return fail_resource_create(&mut diag, "footprint_overflow", E_OUTOFMEMORY);
     };
+    let (xbox_tex_layout, footprint) =
+        xbox_committed_texture_layout_and_footprint(dev.state.device_origin, &rd, base_footprint);
     diag.footprint_bytes = Some(footprint);
     let attributes = d3d12_guest_committed_resource_attributes(footprint);
     let allocator = dev.state.resource_allocator.as_ref();
-    let (handle, gpu_address, buffer_registration, guest_allocation, initial_tex_state) =
-        match gantry_desc {
-            GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
+    let (
+        handle,
+        gpu_address,
+        buffer_registration,
+        guest_allocation,
+        xbox_backing,
+        initial_tex_state,
+    ) = match gantry_desc {
+        GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
+            &dev.state.host,
+            allocator,
+            &dev.state.active_host_imports,
+            &buf_desc,
+            footprint,
+            attributes,
+        ) {
+            Ok((buf_id, guest)) => {
+                let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+                trace.backing = "buffer";
+                (
+                    ResourceHandle::Buffer(buf_id),
+                    addr,
+                    Some((addr, rd.width, buf_id)),
+                    guest,
+                    None,
+                    gantry_host_api::resource::ResourceState::Common,
+                )
+            }
+            Err(CommittedBackingError::OutOfMemory) => {
+                return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
+            }
+            Err(CommittedBackingError::Host(error)) => {
+                return fail_resource_create_host(
+                    &mut diag,
+                    "host_create_buffer_failed",
+                    error,
+                    map_resource_host_error(error),
+                );
+            }
+        },
+        GantryResourceDesc::Texture(mut tex_desc, format) => {
+            if let Some(ref layout) = xbox_tex_layout
+                && rd.mip_levels == 0
+            {
+                tex_desc.mip_levels = layout.mip_levels;
+            }
+            match create_committed_texture_with_guest(
                 &dev.state.host,
                 allocator,
-                &dev.state.active_host_imports,
-                &buf_desc,
+                &tex_desc,
                 footprint,
                 attributes,
             ) {
-                Ok((buf_id, guest)) => {
-                    let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
-                    trace.backing = "buffer";
+                Ok((tex_id, guest)) => {
+                    let xbox_backing = build_committed_xbox_texture_backing(
+                        guest.as_ref(),
+                        xbox_tex_layout,
+                        footprint,
+                        &rd,
+                        format,
+                        tex_id,
+                        tex_desc.initial_state,
+                    );
+                    trace.backing = "texture";
                     (
-                        ResourceHandle::Buffer(buf_id),
-                        addr,
-                        Some((addr, rd.width, buf_id)),
+                        ResourceHandle::Texture { id: tex_id, format },
+                        0,
+                        None,
                         guest,
-                        gantry_host_api::resource::ResourceState::Common,
+                        xbox_backing,
+                        tex_desc.initial_state,
                     )
                 }
                 Err(CommittedBackingError::OutOfMemory) => {
@@ -2824,45 +2872,15 @@ unsafe fn xbox_create_committed_resource3_inner(
                 Err(CommittedBackingError::Host(error)) => {
                     return fail_resource_create_host(
                         &mut diag,
-                        "host_create_buffer_failed",
+                        "host_create_texture_failed",
                         error,
                         map_resource_host_error(error),
                     );
                 }
-            },
-            GantryResourceDesc::Texture(tex_desc, format) => {
-                match create_committed_texture_with_guest(
-                    &dev.state.host,
-                    allocator,
-                    &tex_desc,
-                    footprint,
-                    attributes,
-                ) {
-                    Ok((tex_id, guest)) => {
-                        trace.backing = "texture";
-                        (
-                            ResourceHandle::Texture { id: tex_id, format },
-                            0,
-                            None,
-                            guest,
-                            tex_desc.initial_state,
-                        )
-                    }
-                    Err(CommittedBackingError::OutOfMemory) => {
-                        return fail_resource_create(&mut diag, "guest_alloc_oom", E_OUTOFMEMORY);
-                    }
-                    Err(CommittedBackingError::Host(error)) => {
-                        return fail_resource_create_host(
-                            &mut diag,
-                            "host_create_texture_failed",
-                            error,
-                            map_resource_host_error(error),
-                        );
-                    }
-                }
             }
-        };
-    let res = new_resource_with_guest_allocation(
+        }
+    };
+    let res = new_resource_with_guest_allocation_and_xbox_texture_backing(
         Arc::clone(&dev.state.host),
         handle,
         rd,
@@ -2873,6 +2891,7 @@ unsafe fn xbox_create_committed_resource3_inner(
         &dev.state.upload_tracker,
         false,
         guest_allocation,
+        xbox_backing,
     );
     res.state.inner.set_tracked_texture_state(initial_tex_state);
     let hr = return_com_interface(res, riid_ptr, ppv_resource);

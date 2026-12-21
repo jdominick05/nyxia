@@ -809,3 +809,131 @@ fn inline_xbox_texture_dirty_sync_and_drop_safety() {
     tracker.flush_all_mapped().unwrap();
     assert_eq!(state.lock().unwrap().captured_copies.len(), 1);
 }
+
+#[test]
+fn mapped_once_nonlinear_xbox_texture_auto_flushes_after_unmap() {
+    use crate::types::{D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let rd = make_tex_desc(
+        4,
+        2,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    );
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let mut guest = vec![0u8; layout.total_size];
+    let (res, _) = make_placed_xbox_tex(
+        Arc::clone(&host),
+        &tracker,
+        &guest,
+        rd,
+        Format::R8G8B8A8Unorm,
+        GpuResourceState::ShaderResource,
+    );
+    let backing = Arc::clone(res.state.inner.xbox_texture_backing.as_ref().unwrap());
+    assert!(!backing.ever_mapped.load(Ordering::Acquire));
+
+    // Before the first Map(), a non-linear texture does not auto-flush.
+    guest[0..4].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+    tracker.flush_all_mapped().unwrap();
+    assert!(state.lock().unwrap().captured_copies.is_empty());
+
+    // Map -> write -> Unmap uploads the initial bytes and latches ever_mapped.
+    let mut p: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { ((*res.vtbl).map)(res.as_void_ptr(), 0, std::ptr::null(), &mut p) },
+        S_OK
+    );
+    assert!(backing.ever_mapped.load(Ordering::Acquire));
+    guest[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    unsafe { ((*res.vtbl).unmap)(res.as_void_ptr(), 0, std::ptr::null()) };
+    assert_eq!(backing.map_count.load(Ordering::Acquire), 0);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 1);
+        assert_eq!(&st.captured_copies[0].1[0..4], &[0x11, 0x22, 0x33, 0x44]);
+    }
+
+    // Subsequent flush with no edits skips upload.
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(state.lock().unwrap().captured_copies.len(), 1);
+
+    // Post-Unmap CPU write auto-flushes because ever_mapped == true and not GPU-writable.
+    guest[0..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+    tracker.flush_all_mapped().unwrap();
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 2);
+        assert_eq!(&st.captured_copies[1].1[0..4], &[0xAA, 0xBB, 0xCC, 0xDD]);
+    }
+
+    // Clean re-flush skips upload again.
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(state.lock().unwrap().captured_copies.len(), 2);
+}
+
+#[test]
+fn mapped_once_gpu_writable_xbox_texture_does_not_auto_flush() {
+    use crate::types::{
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+
+    for flags in [
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    ] {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let mut rd = make_tex_desc(
+            4,
+            2,
+            1,
+            1,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        );
+        rd.flags = flags;
+        let layout = compute_xbox_texture_layout(&rd).unwrap();
+        let mut guest = vec![0u8; layout.total_size];
+        let (res, _) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            &guest,
+            rd,
+            Format::R8G8B8A8Unorm,
+            GpuResourceState::Common,
+        );
+        let backing = Arc::clone(res.state.inner.xbox_texture_backing.as_ref().unwrap());
+
+        let mut p: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res.as_void_ptr(), 0, std::ptr::null(), &mut p) },
+            S_OK
+        );
+        assert!(backing.ever_mapped.load(Ordering::Acquire));
+        unsafe { ((*res.vtbl).unmap)(res.as_void_ptr(), 0, std::ptr::null()) };
+        assert_eq!(backing.map_count.load(Ordering::Acquire), 0);
+        state.lock().unwrap().captured_copies.clear();
+
+        // After Unmap, a GPU-writable texture must NOT auto-flush CPU bytes over GPU output,
+        // and a redundant Unmap while map_count == 0 must also be ignored.
+        guest[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        tracker.flush_all_mapped().unwrap();
+        assert!(
+            state.lock().unwrap().captured_copies.is_empty(),
+            "flags={flags:#x} must NOT auto-flush after Unmap when map_count == 0"
+        );
+        unsafe { ((*res.vtbl).unmap)(res.as_void_ptr(), 0, std::ptr::null()) };
+        assert!(
+            state.lock().unwrap().captured_copies.is_empty(),
+            "flags={flags:#x} redundant Unmap at map_count == 0 must NOT upload"
+        );
+    }
+}
