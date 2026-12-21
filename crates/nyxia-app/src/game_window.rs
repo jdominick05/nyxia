@@ -333,6 +333,7 @@ pub struct GameWindowState {
     pub toast: Option<ToastNotification>,
     pub last_window_rect: Option<[f32; 4]>,
     pub screenshot_seq: u32,
+    pub suppressed_hotkey_keys: SuppressedHotkeyKeys,
 }
 
 impl GameWindowState {
@@ -360,6 +361,7 @@ impl GameWindowState {
                 .zip(cfg.pos_y)
                 .map(|(x, y)| [x, y, cfg.width, cfg.height]),
             screenshot_seq: 0,
+            suppressed_hotkey_keys: SuppressedHotkeyKeys::default(),
         }
     }
 }
@@ -380,6 +382,169 @@ pub fn compute_aspect_letterbox_rect(avail: Rect, frame_size: Vec2, preserve_asp
     let scale = (avail.width() / frame_size.x).min(avail.height() / frame_size.y);
     let draw_size = frame_size * scale;
     Rect::from_center_size(avail.center(), draw_size)
+}
+
+const BTN_DPAD_UP: u32 = 0x0001;
+const BTN_DPAD_DOWN: u32 = 0x0002;
+const BTN_DPAD_LEFT: u32 = 0x0004;
+const BTN_DPAD_RIGHT: u32 = 0x0008;
+const BTN_START: u32 = 0x0010;
+const BTN_BACK: u32 = 0x0020;
+const BTN_LEFT_THUMB: u32 = 0x0040;
+const BTN_RIGHT_THUMB: u32 = 0x0080;
+const BTN_LEFT_SHOULDER: u32 = 0x0100;
+const BTN_RIGHT_SHOULDER: u32 = 0x0200;
+const BTN_A: u32 = 0x1000;
+const BTN_B: u32 = 0x2000;
+const BTN_X: u32 = 0x4000;
+const BTN_Y: u32 = 0x8000;
+
+fn digital_axis(neg: bool, pos: bool) -> i16 {
+    match (neg, pos) {
+        (true, false) => -32_767,
+        (false, true) => 32_767,
+        _ => 0,
+    }
+}
+
+/// Keys consumed by window hotkeys that remain suppressed from guest gamepad forwarding
+/// until released.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SuppressedHotkeyKeys {
+    pub escape: bool,
+    pub tab: bool,
+    pub enter: bool,
+}
+
+impl SuppressedHotkeyKeys {
+    /// Clear each latch once its corresponding key is no longer held.
+    pub fn release_inactive(&mut self, input: &egui::InputState) {
+        if self.escape && !input.key_down(Key::Escape) {
+            self.escape = false;
+        }
+        if self.tab && !input.key_down(Key::Tab) {
+            self.tab = false;
+        }
+        if self.enter && !input.key_down(Key::Enter) {
+            self.enter = false;
+        }
+    }
+
+    /// Latch hotkey-owned keys across overlay transitions or `Alt+Enter`.
+    pub fn latch_from_transition(
+        &mut self,
+        input: &egui::InputState,
+        shift_tab_fired: bool,
+        escape_closed_overlay: bool,
+        alt_enter_fired: bool,
+        overlay_closed_this_frame: bool,
+    ) {
+        if escape_closed_overlay {
+            self.escape = true;
+        }
+        if shift_tab_fired {
+            self.tab = true;
+        }
+        if alt_enter_fired {
+            self.enter = true;
+        }
+        if overlay_closed_this_frame {
+            self.escape |= input.key_down(Key::Escape);
+            self.tab |= input.key_down(Key::Tab);
+            self.enter |= input.key_down(Key::Enter);
+        }
+    }
+}
+
+/// Translate held keyboard keys into a virtual [`GamepadState`].
+///
+/// Guards `Tab` with `!modifiers.shift` and `Enter` with `!modifiers.alt` so window
+/// hotkeys (`Shift+Tab`, `Alt+Enter`) do not leak into guest controller input.
+#[must_use]
+pub fn keyboard_to_gamepad_state(input: &egui::InputState) -> GamepadState {
+    keyboard_to_gamepad_state_suppressed(input, SuppressedHotkeyKeys::default())
+}
+
+/// Translate held keyboard keys into a virtual [`GamepadState`], ignoring any hotkey-owned
+/// keys that are still latched in `suppressed` until released.
+#[must_use]
+pub fn keyboard_to_gamepad_state_suppressed(
+    input: &egui::InputState,
+    suppressed: SuppressedHotkeyKeys,
+) -> GamepadState {
+    let mut buttons: u32 = 0;
+
+    // Face buttons
+    if input.key_down(Key::Space)
+        || (input.key_down(Key::Enter) && !input.modifiers.alt && !suppressed.enter)
+    {
+        buttons |= BTN_A;
+    }
+    if input.key_down(Key::Backspace) {
+        buttons |= BTN_B;
+    }
+    if input.key_down(Key::X) {
+        buttons |= BTN_X;
+    }
+    if input.key_down(Key::Y) {
+        buttons |= BTN_Y;
+    }
+
+    // Menu / View
+    if input.key_down(Key::Escape) && !suppressed.escape {
+        buttons |= BTN_START;
+    }
+    if input.key_down(Key::Tab) && !input.modifiers.shift && !suppressed.tab {
+        buttons |= BTN_BACK;
+    }
+
+    // D-Pad
+    if input.key_down(Key::ArrowUp) {
+        buttons |= BTN_DPAD_UP;
+    }
+    if input.key_down(Key::ArrowDown) {
+        buttons |= BTN_DPAD_DOWN;
+    }
+    if input.key_down(Key::ArrowLeft) {
+        buttons |= BTN_DPAD_LEFT;
+    }
+    if input.key_down(Key::ArrowRight) {
+        buttons |= BTN_DPAD_RIGHT;
+    }
+
+    // Bumpers and stick clicks (sampled with key_down so holding works continuously)
+    if input.key_down(Key::Q) {
+        buttons |= BTN_LEFT_SHOULDER;
+    }
+    if input.key_down(Key::E) {
+        buttons |= BTN_RIGHT_SHOULDER;
+    }
+    if input.key_down(Key::F) {
+        buttons |= BTN_LEFT_THUMB;
+    }
+    if input.key_down(Key::H) {
+        buttons |= BTN_RIGHT_THUMB;
+    }
+
+    let left_trigger = if input.key_down(Key::Z) { 255 } else { 0 };
+    let right_trigger = if input.key_down(Key::C) { 255 } else { 0 };
+
+    let thumb_lx = digital_axis(input.key_down(Key::A), input.key_down(Key::D));
+    let thumb_ly = digital_axis(input.key_down(Key::S), input.key_down(Key::W));
+    let thumb_rx = digital_axis(input.key_down(Key::J), input.key_down(Key::L));
+    let thumb_ry = digital_axis(input.key_down(Key::K), input.key_down(Key::I));
+
+    GamepadState {
+        connected: true,
+        packet_number: 0,
+        buttons,
+        left_trigger,
+        right_trigger,
+        thumb_lx,
+        thumb_ly,
+        thumb_rx,
+        thumb_ry,
+    }
 }
 
 /// Check whether the configured mouse-release shortcut fired in this frame's input state.
@@ -611,13 +776,20 @@ pub fn show_launch_viewports(
 
             // Hotkeys & keyboard forwarding
             let vp_focused = vp_ctx.input(|i| i.focused);
-            let mut kb_buttons: u32 = 0;
+            let mut kb_state = GamepadState {
+                connected: true,
+                ..Default::default()
+            };
             let mut direct_page: Option<BenchPage> = None;
             let mut take_screenshot_now = false;
             if vp_focused {
                 vp_ctx.input(|i| {
+                    let overlay_was_open = win.game_window.overlay.open;
+                    win.game_window.suppressed_hotkey_keys.release_inactive(i);
+
                     // Shift+Tab toggles translucent overlay and ALWAYS releases mouse capture.
-                    if i.modifiers.shift && i.key_pressed(Key::Tab) {
+                    let shift_tab_fired = i.modifiers.shift && i.key_pressed(Key::Tab);
+                    if shift_tab_fired {
                         win.game_window.overlay.toggle();
                         if win.game_window.overlay.open {
                             win.game_window.mouse_captured = false;
@@ -625,16 +797,31 @@ pub fn show_launch_viewports(
                     }
 
                     // Escape closes overlay when open (never hard-stops live game sessions).
-                    if i.key_pressed(Key::Escape) && win.game_window.overlay.open {
+                    let escape_closed_overlay =
+                        i.key_pressed(Key::Escape) && win.game_window.overlay.open;
+                    if escape_closed_overlay {
                         win.game_window.overlay.close();
                     }
 
                     // Alt+Enter or F11 toggles borderless fullscreen.
-                    if i.key_pressed(Key::F11) || (i.modifiers.alt && i.key_pressed(Key::Enter)) {
+                    let alt_enter_fired = i.modifiers.alt && i.key_pressed(Key::Enter);
+                    if i.key_pressed(Key::F11) || alt_enter_fired {
                         win.game_window.fullscreen = !win.game_window.fullscreen;
                         env.game_window_cfg.borderless_fullscreen = win.game_window.fullscreen;
                         outcome.config_dirty = true;
                     }
+
+                    let overlay_closed_this_frame =
+                        overlay_was_open && !win.game_window.overlay.open;
+                    win.game_window
+                        .suppressed_hotkey_keys
+                        .latch_from_transition(
+                            i,
+                            shift_tab_fired,
+                            escape_closed_overlay,
+                            alt_enter_fired,
+                            overlay_closed_this_frame,
+                        );
 
                     // F3 cycles performance HUD tier.
                     if i.key_pressed(Key::F3) {
@@ -657,53 +844,36 @@ pub fn show_launch_viewports(
                         win.game_window.mouse_captured = false;
                     }
 
-                    // Forward gameplay keys only when overlay is closed.
-                    if !win.game_window.overlay.open {
-                        if i.key_pressed(Key::Q) {
-                            kb_buttons |= 0x0100; // LB
+                    // Forward gameplay keys only when overlay was and remains closed so closing
+                    // with Escape or opening with Shift+Tab never leaks into guest input.
+                    if !overlay_was_open && !win.game_window.overlay.open {
+                        if win.session.bench_settings.is_some() {
+                            if i.key_pressed(Key::Num1) {
+                                direct_page = Some(BenchPage::Compute);
+                            } else if i.key_pressed(Key::Num2) {
+                                direct_page = Some(BenchPage::Raster3d);
+                            } else if i.key_pressed(Key::Num3) {
+                                direct_page = Some(BenchPage::Textures);
+                            } else if i.key_pressed(Key::Num4) {
+                                direct_page = Some(BenchPage::Temporal);
+                            } else if i.key_pressed(Key::Num5) {
+                                direct_page = Some(BenchPage::Io);
+                            } else if i.key_pressed(Key::Num6) {
+                                direct_page = Some(BenchPage::BvhRt);
+                            } else if i.key_pressed(Key::Num7) {
+                                direct_page = Some(BenchPage::DxilSm6);
+                            } else if i.key_pressed(Key::Num8) {
+                                direct_page = Some(BenchPage::Fsr4Fg);
+                            } else if i.key_pressed(Key::Num9) {
+                                direct_page = Some(BenchPage::XboxGdk);
+                            } else if i.key_pressed(Key::Num0) {
+                                direct_page = Some(BenchPage::DxilSm66);
+                            }
                         }
-                        if i.key_pressed(Key::E) {
-                            kb_buttons |= 0x0200; // RB
-                        }
-                        if i.key_pressed(Key::Num1) {
-                            direct_page = Some(BenchPage::Compute);
-                        } else if i.key_pressed(Key::Num2) {
-                            direct_page = Some(BenchPage::Raster3d);
-                        } else if i.key_pressed(Key::Num3) {
-                            direct_page = Some(BenchPage::Textures);
-                        } else if i.key_pressed(Key::Num4) {
-                            direct_page = Some(BenchPage::Temporal);
-                        } else if i.key_pressed(Key::Num5) {
-                            direct_page = Some(BenchPage::Io);
-                        } else if i.key_pressed(Key::Num6) {
-                            direct_page = Some(BenchPage::BvhRt);
-                        } else if i.key_pressed(Key::Num7) {
-                            direct_page = Some(BenchPage::DxilSm6);
-                        } else if i.key_pressed(Key::Num8) {
-                            direct_page = Some(BenchPage::Fsr4Fg);
-                        } else if i.key_pressed(Key::Num9) {
-                            direct_page = Some(BenchPage::XboxGdk);
-                        } else if i.key_pressed(Key::Num0) {
-                            direct_page = Some(BenchPage::DxilSm66);
-                        }
-                        if i.key_down(Key::ArrowUp) || i.key_down(Key::W) {
-                            kb_buttons |= 0x0001;
-                        }
-                        if i.key_down(Key::ArrowDown) || i.key_down(Key::S) {
-                            kb_buttons |= 0x0002;
-                        }
-                        if i.key_down(Key::ArrowLeft) || i.key_down(Key::A) {
-                            kb_buttons |= 0x0004;
-                        }
-                        if i.key_down(Key::ArrowRight) || i.key_down(Key::D) {
-                            kb_buttons |= 0x0008;
-                        }
-                        if i.key_down(Key::Space) {
-                            kb_buttons |= 0x1000; // A
-                        }
-                        if i.key_down(Key::Enter) && !i.modifiers.alt {
-                            kb_buttons |= 0x0010; // Start
-                        }
+                        kb_state = keyboard_to_gamepad_state_suppressed(
+                            i,
+                            win.game_window.suppressed_hotkey_keys,
+                        );
                     }
                 });
             } else {
@@ -713,11 +883,6 @@ pub fn show_launch_viewports(
 
             // Forward merged physical XInput + keyboard gamepad input when overlay is closed.
             if (single_window || vp_focused) && !win.game_window.overlay.open {
-                let kb_state = GamepadState {
-                    connected: true,
-                    buttons: kb_buttons,
-                    ..Default::default()
-                };
                 let merged_slot0 = merge_gamepad_with_keyboard(env.hw_slots[0], kb_state);
                 let newly_pressed = merged_slot0.buttons & !win.prev_gamepad_buttons;
                 win.prev_gamepad_buttons = merged_slot0.buttons;
@@ -726,9 +891,9 @@ pub fn show_launch_viewports(
                     let mut cfg = bench_cfg.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(p) = direct_page {
                         cfg.active_page = p;
-                    } else if newly_pressed & 0x0100 != 0 {
+                    } else if newly_pressed & BTN_LEFT_SHOULDER != 0 {
                         cfg.active_page = cfg.active_page.prev();
-                    } else if newly_pressed & 0x0200 != 0 {
+                    } else if newly_pressed & BTN_RIGHT_SHOULDER != 0 {
                         cfg.active_page = cfg.active_page.next();
                     }
                 }
@@ -1503,6 +1668,208 @@ mod tests {
         assert_eq!(
             default.file_name().and_then(|s| s.to_str()),
             Some("screenshots")
+        );
+    }
+
+    #[test]
+    fn keyboard_to_gamepad_maps_buttons_triggers_and_sticks() {
+        fn state_with_keys(keys: &[Key], modifiers: egui::Modifiers) -> GamepadState {
+            let mut input = egui::InputState::default();
+            input.modifiers = modifiers;
+            input.keys_down = keys.iter().copied().collect();
+            keyboard_to_gamepad_state(&input)
+        }
+
+        // Idle keyboard returns connected neutral state.
+        let idle = state_with_keys(&[], egui::Modifiers::NONE);
+        assert!(idle.connected);
+        assert_eq!(idle.buttons, 0);
+        assert_eq!(idle.left_trigger, 0);
+        assert_eq!(idle.right_trigger, 0);
+        assert_eq!(
+            (idle.thumb_lx, idle.thumb_ly, idle.thumb_rx, idle.thumb_ry),
+            (0, 0, 0, 0)
+        );
+
+        // Digital buttons
+        for (key, expected) in [
+            (Key::Space, BTN_A),
+            (Key::Enter, BTN_A),
+            (Key::Backspace, BTN_B),
+            (Key::X, BTN_X),
+            (Key::Y, BTN_Y),
+            (Key::Escape, BTN_START),
+            (Key::Tab, BTN_BACK),
+            (Key::ArrowUp, BTN_DPAD_UP),
+            (Key::ArrowDown, BTN_DPAD_DOWN),
+            (Key::ArrowLeft, BTN_DPAD_LEFT),
+            (Key::ArrowRight, BTN_DPAD_RIGHT),
+            (Key::Q, BTN_LEFT_SHOULDER),
+            (Key::E, BTN_RIGHT_SHOULDER),
+            (Key::F, BTN_LEFT_THUMB),
+            (Key::H, BTN_RIGHT_THUMB),
+        ] {
+            let s = state_with_keys(&[key], egui::Modifiers::NONE);
+            assert_eq!(s.buttons, expected, "unexpected mapping for {key:?}");
+        }
+
+        // Triggers
+        assert_eq!(
+            state_with_keys(&[Key::Z], egui::Modifiers::NONE).left_trigger,
+            255
+        );
+        assert_eq!(
+            state_with_keys(&[Key::C], egui::Modifiers::NONE).right_trigger,
+            255
+        );
+
+        // Left stick axes and opposing-key cancellation
+        assert_eq!(
+            state_with_keys(&[Key::W], egui::Modifiers::NONE).thumb_ly,
+            32_767
+        );
+        assert_eq!(
+            state_with_keys(&[Key::S], egui::Modifiers::NONE).thumb_ly,
+            -32_767
+        );
+        assert_eq!(
+            state_with_keys(&[Key::W, Key::S], egui::Modifiers::NONE).thumb_ly,
+            0
+        );
+        assert_eq!(
+            state_with_keys(&[Key::D], egui::Modifiers::NONE).thumb_lx,
+            32_767
+        );
+        assert_eq!(
+            state_with_keys(&[Key::A], egui::Modifiers::NONE).thumb_lx,
+            -32_767
+        );
+        assert_eq!(
+            state_with_keys(&[Key::A, Key::D], egui::Modifiers::NONE).thumb_lx,
+            0
+        );
+
+        // Right stick axes and opposing-key cancellation
+        assert_eq!(
+            state_with_keys(&[Key::I], egui::Modifiers::NONE).thumb_ry,
+            32_767
+        );
+        assert_eq!(
+            state_with_keys(&[Key::K], egui::Modifiers::NONE).thumb_ry,
+            -32_767
+        );
+        assert_eq!(
+            state_with_keys(&[Key::I, Key::K], egui::Modifiers::NONE).thumb_ry,
+            0
+        );
+        assert_eq!(
+            state_with_keys(&[Key::L], egui::Modifiers::NONE).thumb_rx,
+            32_767
+        );
+        assert_eq!(
+            state_with_keys(&[Key::J], egui::Modifiers::NONE).thumb_rx,
+            -32_767
+        );
+        assert_eq!(
+            state_with_keys(&[Key::J, Key::L], egui::Modifiers::NONE).thumb_rx,
+            0
+        );
+
+        // Hotkey guards: Shift+Tab does not press View, Alt+Enter does not press A.
+        assert_eq!(
+            state_with_keys(&[Key::Tab], egui::Modifiers::SHIFT).buttons,
+            0
+        );
+        assert_eq!(
+            state_with_keys(&[Key::Enter], egui::Modifiers::ALT).buttons,
+            0
+        );
+        // Reserved function keys never press gamepad buttons.
+        assert_eq!(
+            state_with_keys(&[Key::F3, Key::F11, Key::F12], egui::Modifiers::NONE).buttons,
+            0
+        );
+    }
+
+    #[test]
+    fn hotkey_suppression_prevents_leak_until_key_released() {
+        fn input_with(keys: &[Key], modifiers: egui::Modifiers) -> egui::InputState {
+            let mut input = egui::InputState::default();
+            input.modifiers = modifiers;
+            input.keys_down = keys.iter().copied().collect();
+            input
+        }
+
+        // Frame 1: Escape closes overlay -> latch Escape.
+        let mut suppressed = SuppressedHotkeyKeys::default();
+        let f1 = input_with(&[Key::Escape], egui::Modifiers::NONE);
+        suppressed.release_inactive(&f1);
+        suppressed.latch_from_transition(&f1, false, true, false, true);
+        assert!(suppressed.escape);
+
+        // Frame 2: Overlay is now closed, Escape is STILL held -> Start must NOT fire.
+        let f2 = input_with(&[Key::Escape], egui::Modifiers::NONE);
+        suppressed.release_inactive(&f2);
+        assert!(suppressed.escape);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&f2, suppressed).buttons,
+            0
+        );
+
+        // Frame 3: Escape is released -> latch clears.
+        let f3 = input_with(&[], egui::Modifiers::NONE);
+        suppressed.release_inactive(&f3);
+        assert!(!suppressed.escape);
+
+        // Frame 4: Fresh Escape press -> Start now fires normally.
+        let f4 = input_with(&[Key::Escape], egui::Modifiers::NONE);
+        suppressed.release_inactive(&f4);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&f4, suppressed).buttons,
+            BTN_START
+        );
+
+        // Shift+Tab close -> Shift released while Tab stays held -> View must NOT leak.
+        let mut suppressed_tab = SuppressedHotkeyKeys::default();
+        let t1 = input_with(&[Key::Tab], egui::Modifiers::SHIFT);
+        suppressed_tab.latch_from_transition(&t1, true, false, false, true);
+        let t2 = input_with(&[Key::Tab], egui::Modifiers::NONE);
+        suppressed_tab.release_inactive(&t2);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&t2, suppressed_tab).buttons,
+            0
+        );
+        let t3 = input_with(&[], egui::Modifiers::NONE);
+        suppressed_tab.release_inactive(&t3);
+        let t4 = input_with(&[Key::Tab], egui::Modifiers::NONE);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&t4, suppressed_tab).buttons,
+            BTN_BACK
+        );
+
+        // Alt+Enter -> Alt released while Enter stays held -> Enter does not press A,
+        // but Space still presses A.
+        let mut suppressed_enter = SuppressedHotkeyKeys::default();
+        let e1 = input_with(&[Key::Enter], egui::Modifiers::ALT);
+        suppressed_enter.latch_from_transition(&e1, false, false, true, false);
+        let e2 = input_with(&[Key::Enter], egui::Modifiers::NONE);
+        suppressed_enter.release_inactive(&e2);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&e2, suppressed_enter).buttons,
+            0
+        );
+        let e2_with_space = input_with(&[Key::Enter, Key::Space], egui::Modifiers::NONE);
+        suppressed_enter.release_inactive(&e2_with_space);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&e2_with_space, suppressed_enter).buttons,
+            BTN_A
+        );
+        let e3 = input_with(&[], egui::Modifiers::NONE);
+        suppressed_enter.release_inactive(&e3);
+        let e4 = input_with(&[Key::Enter], egui::Modifiers::NONE);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(&e4, suppressed_enter).buttons,
+            BTN_A
         );
     }
 

@@ -750,6 +750,18 @@ fn render_audio_page(
     }
 }
 
+/// Read-only keyboard-to-gamepad control reference shown in the Controller overlay page.
+pub(crate) const KEYBOARD_GAMEPAD_BINDINGS: &[(&str, &str)] = &[
+    ("A / B / X / Y", "Space or Enter / Backspace / X / Y"),
+    ("Menu / View", "Esc / Tab"),
+    ("D-Pad", "Arrow keys"),
+    ("Left Stick", "W / A / S / D"),
+    ("Right Stick", "I / J / K / L"),
+    ("LB / RB", "Q / E"),
+    ("LT / RT", "Z / C"),
+    ("LS / RS Click", "F / H"),
+];
+
 fn render_controller_page(ui: &mut egui::Ui, palette: &ThemePalette, params: &OverlayParams<'_>) {
     let connected_count = params.hw_slots.iter().filter(|s| s.connected).count();
     ui.label(
@@ -799,9 +811,39 @@ fn render_controller_page(ui: &mut egui::Ui, palette: &ThemePalette, params: &Ov
         });
     }
     ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Keyboard Controls")
+            .size(12.5)
+            .strong()
+            .color(palette.text_primary),
+    );
+    ui.add_space(4.0);
+    egui::Grid::new(("nyxia_overlay_kb_controls", params.session_id))
+        .num_columns(2)
+        .spacing([18.0, 4.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for (control, keys) in KEYBOARD_GAMEPAD_BINDINGS {
+                ui.label(
+                    RichText::new(*control)
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                );
+                ui.label(
+                    RichText::new(*keys)
+                        .size(11.5)
+                        .monospace()
+                        .color(palette.text_primary),
+                );
+                ui.end_row();
+            }
+        });
+    ui.add_space(8.0);
     ui.label(
         RichText::new(
-            "Keyboard fallback: WASD / Arrows = D-Pad · Space = A · Enter = Start · Q/E = LB/RB",
+            "Hotkeys: Shift+Tab = Overlay · Alt+Enter / F11 = Fullscreen · F3 = Perf HUD · F12 = Screenshot",
         )
         .size(11.0)
         .color(palette.text_muted),
@@ -922,5 +964,37 @@ mod tests {
         assert!(toast.is_active(start));
         assert!(toast.is_active(start + Duration::from_millis(2499)));
         assert!(!toast.is_active(start + ToastNotification::DURATION));
+    }
+
+    #[test]
+    fn controller_binding_table_covers_all_controls() {
+        let joined = KEYBOARD_GAMEPAD_BINDINGS
+            .iter()
+            .map(|(c, k)| format!("{c}: {k}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in [
+            "A / B / X / Y",
+            "Space or Enter / Backspace / X / Y",
+            "Menu / View",
+            "Esc / Tab",
+            "D-Pad",
+            "Arrow keys",
+            "Left Stick",
+            "W / A / S / D",
+            "Right Stick",
+            "I / J / K / L",
+            "LB / RB",
+            "Q / E",
+            "LT / RT",
+            "Z / C",
+            "LS / RS Click",
+            "F / H",
+        ] {
+            assert!(
+                joined.contains(needle),
+                "missing binding entry `{needle}` in controller table"
+            );
+        }
     }
 }
