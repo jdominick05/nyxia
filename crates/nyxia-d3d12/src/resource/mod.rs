@@ -1,0 +1,980 @@
+//! `ID3D12Resource` COM object and sound `Map`/`Unmap` shadow-buffer staging.
+
+mod dual_depth_uav;
+mod upload;
+mod vtable;
+mod xbox_texture;
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::Instant;
+
+use gantry_host_api::resource::{Format, MemoryClass, ResourceState as GpuResourceState};
+use gantry_host_api::{BufferId, GpuResult, HostGpu, TextureId};
+
+use crate::com::{E_FAIL, E_INVALIDARG, HRESULT, S_OK};
+use crate::exports::{DirtyPagePoll, DirtyPageTracker, GuestMemoryPin};
+use crate::types::{
+    D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAGS, is_linear_texture_layout,
+};
+
+pub use dual_depth_uav::{
+    DirtyState, DualDepthUavRegistry, DualDepthUavState, DualPlaneCompanions, PlaneSync,
+    SubresourceSync,
+};
+#[allow(unused_imports)]
+pub(crate) use upload::is_writable_page_protection;
+pub use upload::{
+    ActiveHostImportRegistry, DIRTY_PAGE_WATCH_MIN_BYTES, HostImportRangeGuard, UploadTracker,
+    parse_force_full_flush_env, upload_force_full_flush,
+};
+pub(crate) use upload::{
+    GuestAllocation, GuestVaSync, UploadFlushOutcome, coalesce_dirty_pages,
+    is_committed_readable_guest_range, is_committed_writable_guest_range,
+    is_readable_page_protection, normalize_written_range,
+};
+use upload::{ShadowBacking, ShadowBuffer, merge_spans, union_range};
+pub use vtable::{
+    ID3D12Resource, ID3D12ResourceVtbl, ResourceState, new_reserved_resource, new_resource,
+};
+pub(crate) use vtable::{
+    new_guest_va_sync_buffer_inner, new_resource_with_aliased_host_import,
+    new_resource_with_drop_hook, new_resource_with_dual_depth_uav,
+    new_resource_with_external_host_import, new_resource_with_guest_allocation,
+    new_resource_with_guest_va_sync, new_resource_with_xbox_texture_backing,
+};
+pub(crate) use xbox_texture::{
+    XboxTextureGuestBacking, compute_xbox_texture_layout, has_any_nonzero_byte,
+};
+#[allow(unused_imports)]
+pub(crate) use xbox_texture::{XboxTextureLayout, XboxTextureSubresourceLayout};
+
+/// Underlying Gantry resource handle.
+#[derive(Clone, Copy, Debug)]
+pub enum ResourceHandle {
+    /// Buffer resource.
+    Buffer(BufferId),
+    /// Texture resource.
+    Texture {
+        /// Gantry texture ID.
+        id: TextureId,
+        /// Gantry texture format.
+        format: Format,
+    },
+}
+
+/// Shared inner resource state so `ID3D12CommandQueue::ExecuteCommandLists` can
+/// flush any persistently-mapped Upload buffers before `HostGpu::submit`.
+pub struct ResourceInner {
+    /// Host GPU handle.
+    pub host: Arc<dyn HostGpu>,
+    /// Underlying Gantry handle.
+    pub handle: ResourceHandle,
+    /// D3D12 resource description.
+    pub desc: D3D12_RESOURCE_DESC,
+    /// Heap properties.
+    pub heap_props: D3D12_HEAP_PROPERTIES,
+    /// Heap flags reported by `ID3D12Resource::GetHeapProperties`.
+    pub heap_flags: D3D12_HEAP_FLAGS,
+    /// Memory class (`Device`, `Upload`, or `Readback`).
+    pub memory_class: MemoryClass,
+    /// Cached GPU virtual address (`0` for textures).
+    pub gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    /// Whether this resource was created as a reserved resource (`GetHeapProperties` returns
+    /// `E_INVALIDARG` for reserved resources).
+    pub reserved: bool,
+    /// Safe heap-allocated shadow buffer for `Map`/`Unmap` (no lifetime-transmutation UB).
+    shadow: Mutex<Option<ShadowBuffer>>,
+    /// Active direct-map count for a zero-copy imported buffer.
+    imported_map_count: AtomicU32,
+    /// Optional guest allocation retained for exact-once release on drop.
+    guest_allocation: Option<GuestAllocation>,
+    /// Optional non-owning guest VA for externally host-imported placed buffers.
+    ///
+    /// Kept separate from [`Self::guest_allocation`] so drop never frees guest-owned memory.
+    external_host_import_addr: Option<usize>,
+    /// Lifetime pin preventing release, decommit, or readability revocation on an externally
+    /// host-imported guest range until after `wait_idle()` and `destroy_buffer()`.
+    external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
+    /// Active-import non-overlap reservation for an externally host-imported placed buffer.
+    external_host_import_range: Option<HostImportRangeGuard>,
+    /// Byte offset inside the underlying host `BufferId` (non-zero for aliased UMA slab views).
+    host_buffer_offset: u64,
+    /// Whether dropping this `ResourceInner` owns and destroys the underlying host `BufferId`.
+    owns_host_buffer: bool,
+    /// Retained shared owner keeping an aliased host-imported slab alive strictly longer than
+    /// this resource.
+    aliased_host_import_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Optional guest-VA sync source for unaligned console placed upload buffers.
+    guest_va_sync: Option<GuestVaSync>,
+    /// Optional guest UMA backing metadata for Xbox placed color textures.
+    pub(crate) xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
+    /// Optional dual depth+UAV companion state for Xbox-origin slot-133 depth+UAV resources.
+    pub dual_depth_uav: Option<Arc<DualDepthUavState>>,
+    /// Tracked subresource-0 layout/state for texture resources (initialized from creation state
+    /// and advanced only after `HostGpu::submit` succeeds on barrier-bearing command lists).
+    tracked_texture_state: Mutex<GpuResourceState>,
+    /// Optional OS dirty-page tracker factory for shadow-buffered upload buffers `>= 16 KiB`.
+    dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
+    /// Shared kill-switch forcing conservative full-range upload flushes.
+    force_full_flush: Arc<AtomicBool>,
+    /// Optional cleanup hook invoked before the host resource handle is destroyed on drop.
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl ResourceInner {
+    /// Byte offset inside the underlying host `BufferId` (zero for non-aliased resources).
+    #[inline]
+    pub(crate) fn host_buffer_offset(&self) -> u64 {
+        self.host_buffer_offset
+    }
+
+    /// Return the currently tracked subresource-0 layout/state for this texture resource.
+    #[inline]
+    pub(crate) fn current_texture_state(&self) -> GpuResourceState {
+        *self
+            .tracked_texture_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Update the tracked subresource-0 layout/state for this texture resource.
+    #[inline]
+    pub(crate) fn set_tracked_texture_state(&self, state: GpuResourceState) {
+        *self
+            .tracked_texture_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = state;
+    }
+
+    fn is_imported(&self) -> bool {
+        self.external_host_import_addr.is_some()
+            || self.aliased_host_import_owner.is_some()
+            || self
+                .guest_allocation
+                .as_ref()
+                .is_some_and(|allocation| allocation.imported)
+    }
+
+    fn flush_slice(&self, buf_id: BufferId, dst_offset: usize, data: &[u8]) -> GpuResult<u64> {
+        let len = data.len();
+        if len == 0 {
+            return Ok(0);
+        }
+        let mut mapped = self
+            .host
+            .map_buffer(buf_id, dst_offset as u64, len as u64)?;
+        let write_res = mapped.write(0, data);
+        self.host.unmap_buffer(mapped);
+        write_res?;
+        Ok(len as u64)
+    }
+
+    /// Write repacked CPU readback bytes into the host buffer and mirror into any active shadow
+    /// backing so both unmapped `Map()` calls and persistently mapped pointers observe the data.
+    pub(crate) fn write_readback_bytes(
+        &self,
+        buf_id: BufferId,
+        offset: u64,
+        data: &[u8],
+    ) -> GpuResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut mapped = self.host.map_buffer(buf_id, offset, data.len() as u64)?;
+        let write_res = mapped.write(0, data);
+        self.host.unmap_buffer(mapped);
+        write_res?;
+        let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(shadow) = guard.as_mut()
+            && shadow.map_count > 0
+            && let Ok(start) = usize::try_from(offset)
+            && let Some(end) = start.checked_add(data.len())
+            && end <= shadow.backing.len()
+        {
+            match &mut shadow.backing {
+                ShadowBacking::Heap(buf) => buf[start..end].copy_from_slice(data),
+                ShadowBacking::Watched { memory, .. } => {
+                    // SAFETY: `memory` is committed, writable, and `end <= backing.len()`.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (memory.base_addr() + start) as *mut u8,
+                            data.len(),
+                        )
+                    };
+                    dst.copy_from_slice(data);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_span(&self, buf_id: BufferId, data: &[u8], span: Range<usize>) -> GpuResult<u64> {
+        let len = span.end.saturating_sub(span.start);
+        if len == 0 {
+            return Ok(0);
+        }
+        self.flush_slice(buf_id, span.start, &data[span])
+    }
+
+    /// Flush shadow buffer or guest-VA UMA contents to the host Upload buffer if active.
+    pub fn flush_upload_if_mapped(&self) -> GpuResult<()> {
+        let _ = self.flush_upload_detailed()?;
+        Ok(())
+    }
+
+    fn flush_xbox_texture_detailed(&self) -> GpuResult<UploadFlushOutcome> {
+        const GPU_WRITABLE_FLAGS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+            | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+            | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let Some(backing) = self.xbox_texture_backing.as_ref() else {
+            return Ok(UploadFlushOutcome::default());
+        };
+        if backing.is_destroyed() {
+            return Ok(UploadFlushOutcome::default());
+        }
+        let auto_flush_linear = is_linear_texture_layout(self.desc.layout)
+            && (self.desc.flags & GPU_WRITABLE_FLAGS) == 0;
+        if backing.map_count.load(Ordering::Acquire) == 0 && !auto_flush_linear {
+            return Ok(UploadFlushOutcome::default());
+        }
+        let total_size = backing.layout.total_size;
+        if total_size == 0
+            || !is_committed_readable_guest_range(
+                &backing.query,
+                backing.base_addr as u64,
+                total_size as u64,
+            )
+        {
+            return Ok(UploadFlushOutcome::default());
+        }
+        let force_full = self.force_full_flush.load(Ordering::Relaxed);
+        let dirty_subresources: Vec<usize> = {
+            // SAFETY: `is_committed_readable_guest_range` verified that
+            // `[backing.base_addr .. backing.base_addr + total_size)` is committed, readable,
+            // and bounded by `isize::MAX`.
+            let src =
+                unsafe { std::slice::from_raw_parts(backing.base_addr as *const u8, total_size) };
+            if force_full {
+                (0..backing.layout.subresources.len()).collect()
+            } else {
+                let st = backing
+                    .upload_state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(prev) = st.last_flushed.as_ref()
+                    && prev.len() == total_size
+                {
+                    backing
+                        .layout
+                        .subresources
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, sub)| {
+                            let end = sub.offset + sub.size;
+                            (src[sub.offset..end] != prev[sub.offset..end]).then_some(i)
+                        })
+                        .collect()
+                } else {
+                    backing
+                        .layout
+                        .subresources
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, sub)| {
+                            let end = sub.offset + sub.size;
+                            has_any_nonzero_byte(&src[sub.offset..end]).then_some(i)
+                        })
+                        .collect()
+                }
+            }
+        };
+        if dirty_subresources.is_empty() {
+            return Ok(UploadFlushOutcome::skipped_clean());
+        }
+        let uploaded_bytes = backing.upload_subresources(&self.host, &dirty_subresources)?;
+        if self.current_texture_state() == GpuResourceState::Undefined
+            && backing.tracked_state(0) == Some(GpuResourceState::Common)
+        {
+            self.set_tracked_texture_state(GpuResourceState::Common);
+        }
+        if uploaded_bytes == 0 {
+            return Ok(UploadFlushOutcome::default());
+        }
+        let (w, h) = backing.trace_dims();
+        crate::trace::trace_xbox_uma_tex_flush(
+            crate::trace::opaque_texture_id(backing.tex_id),
+            w,
+            h,
+            backing.guest_dxgi_format,
+            uploaded_bytes,
+            false,
+        );
+        Ok(UploadFlushOutcome {
+            buffers: 1,
+            shadow_bytes: 0,
+            guest_va_sync_bytes: uploaded_bytes,
+            skipped_clean: 0,
+        })
+    }
+
+    pub(crate) fn flush_upload_detailed(&self) -> GpuResult<UploadFlushOutcome> {
+        let buf_id = match self.handle {
+            ResourceHandle::Buffer(buf_id) => buf_id,
+            ResourceHandle::Texture { .. } => return self.flush_xbox_texture_detailed(),
+        };
+        if self.memory_class != MemoryClass::Upload {
+            return Ok(UploadFlushOutcome::default());
+        }
+        if self.is_imported() {
+            // Imported Upload memory is coherent; direct Map writes need no staging copy.
+            return Ok(UploadFlushOutcome::default());
+        }
+        if let Some(sync) = self.guest_va_sync.as_ref() {
+            // Console UMA writes directly to `resource_location` without `Map()`.
+            // Re-verify before every copy so an unmapped/freed range is skipped cleanly.
+            if sync.size == 0
+                || !is_committed_readable_guest_range(
+                    &sync.query,
+                    sync.addr as u64,
+                    sync.size as u64,
+                )
+            {
+                return Ok(UploadFlushOutcome::default());
+            }
+            let force_full = self.force_full_flush.load(Ordering::Relaxed);
+            // SAFETY: `is_committed_readable_guest_range` verified that
+            // `[sync.addr .. sync.addr + sync.size)` is committed and CPU-readable.
+            let src = unsafe { std::slice::from_raw_parts(sync.addr as *const u8, sync.size) };
+            let mut guard = sync.last_flushed.lock().unwrap_or_else(|p| p.into_inner());
+            if !force_full
+                && let Some(prev) = guard.as_mut()
+                && prev.len() == sync.size
+            {
+                if src == prev.as_slice() {
+                    return Ok(UploadFlushOutcome::skipped_clean());
+                }
+                const CHUNK: usize = 4096;
+                let mut spans: Vec<Range<usize>> = Vec::new();
+                let mut offset = 0usize;
+                while offset < sync.size {
+                    let end = offset.saturating_add(CHUNK).min(sync.size);
+                    if src[offset..end] != prev[offset..end] {
+                        if let Some(last) = spans.last_mut()
+                            && last.end == offset
+                        {
+                            last.end = end;
+                        } else {
+                            spans.push(offset..end);
+                        }
+                    }
+                    offset = end;
+                }
+                if spans.is_empty() {
+                    return Ok(UploadFlushOutcome::skipped_clean());
+                }
+                let mut total_written = 0u64;
+                let mut staging = Vec::new();
+                for span in spans {
+                    staging.clear();
+                    staging.extend_from_slice(&src[span.clone()]);
+                    let bytes = self.flush_slice(buf_id, span.start, &staging)?;
+                    // Update snapshot from the exact bytes written to the host (TOCTOU-safe
+                    // against concurrent guest CPU writes and never hides failed flushes).
+                    prev[span].copy_from_slice(&staging);
+                    total_written = total_written.saturating_add(bytes);
+                }
+                return Ok(UploadFlushOutcome {
+                    buffers: 1,
+                    shadow_bytes: 0,
+                    guest_va_sync_bytes: total_written,
+                    skipped_clean: 0,
+                });
+            }
+            let staging = src.to_vec();
+            let bytes = self.flush_slice(buf_id, 0, &staging)?;
+            *guard = Some(staging);
+            return Ok(UploadFlushOutcome {
+                buffers: 1,
+                shadow_bytes: 0,
+                guest_va_sync_bytes: bytes,
+                skipped_clean: 0,
+            });
+        }
+        let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(shadow) = guard.as_mut() else {
+            return Ok(UploadFlushOutcome::default());
+        };
+        if shadow.map_count == 0 {
+            return Ok(UploadFlushOutcome::default());
+        }
+        let size = shadow.backing.len();
+        if size == 0 {
+            return Ok(UploadFlushOutcome::default());
+        }
+        let force_full = self.force_full_flush.load(Ordering::Relaxed);
+        if force_full {
+            shadow.pending_dirty = None;
+            let bytes = self.flush_span(buf_id, shadow.backing.as_slice(), 0..size)?;
+            return Ok(UploadFlushOutcome {
+                buffers: 1,
+                shadow_bytes: bytes,
+                guest_va_sync_bytes: 0,
+                skipped_clean: 0,
+            });
+        }
+        let pending = shadow.pending_dirty.take();
+        match &shadow.backing {
+            ShadowBacking::Heap(data) => {
+                let bytes = self.flush_span(buf_id, data, 0..size)?;
+                Ok(UploadFlushOutcome {
+                    buffers: 1,
+                    shadow_bytes: bytes,
+                    guest_va_sync_bytes: 0,
+                    skipped_clean: 0,
+                })
+            }
+            ShadowBacking::Watched {
+                memory,
+                logical_size,
+            } => {
+                // Soundness invariant (reset-before-read): poll with reset=true BEFORE reading
+                // any bytes so concurrent guest CPU stores re-arm the dirty bit for next submit.
+                let poll = memory.poll_dirty_pages(true);
+                let maybe_spans = match poll {
+                    DirtyPagePoll::Pages(mut addrs) => coalesce_dirty_pages(
+                        &mut addrs,
+                        memory.base_addr(),
+                        memory.capacity(),
+                        memory.page_size(),
+                        *logical_size,
+                    ),
+                    DirtyPagePoll::Overflow => None,
+                };
+                let Some(mut spans) = maybe_spans else {
+                    let bytes = self.flush_span(buf_id, shadow.backing.as_slice(), 0..size)?;
+                    return Ok(UploadFlushOutcome {
+                        buffers: 1,
+                        shadow_bytes: bytes,
+                        guest_va_sync_bytes: 0,
+                        skipped_clean: 0,
+                    });
+                };
+                if let Some(p) = pending {
+                    spans.push(p);
+                    merge_spans(&mut spans);
+                }
+                if spans.is_empty() {
+                    return Ok(UploadFlushOutcome::skipped_clean());
+                }
+                let src = shadow.backing.as_slice();
+                let mut total_bytes = 0u64;
+                for span in spans {
+                    total_bytes = total_bytes.saturating_add(self.flush_span(buf_id, src, span)?);
+                }
+                Ok(UploadFlushOutcome {
+                    buffers: 1,
+                    shadow_bytes: total_bytes,
+                    guest_va_sync_bytes: 0,
+                    skipped_clean: 0,
+                })
+            }
+        }
+    }
+
+    fn map(&self, subresource: u32, pp_data: *mut *mut c_void) -> HRESULT {
+        let buf_id = match self.handle {
+            ResourceHandle::Buffer(buf_id) => buf_id,
+            ResourceHandle::Texture { .. } => {
+                let Some(backing) = self.xbox_texture_backing.as_ref() else {
+                    return E_INVALIDARG;
+                };
+                let Some(sub) = backing.layout.subresources.get(subresource as usize) else {
+                    return E_INVALIDARG;
+                };
+                if !is_committed_readable_guest_range(
+                    &backing.query,
+                    backing.base_addr as u64,
+                    backing.layout.total_size as u64,
+                ) {
+                    return E_FAIL;
+                }
+                let Some(ptr) = backing.base_addr.checked_add(sub.offset) else {
+                    return E_FAIL;
+                };
+                backing.map_count.fetch_add(1, Ordering::AcqRel);
+                if !pp_data.is_null() {
+                    // SAFETY: `is_committed_readable_guest_range` verified that
+                    // `[base_addr .. base_addr + total_size)` is committed and CPU-readable,
+                    // and `sub.offset <= total_size`.
+                    unsafe { *pp_data = ptr as *mut c_void };
+                }
+                return S_OK;
+            }
+        };
+        if !self.memory_class.is_host_visible() {
+            return E_INVALIDARG;
+        }
+        if self.is_imported() {
+            let addr = self
+                .external_host_import_addr
+                .or_else(|| self.guest_allocation.as_ref().map(|a| a.address))
+                .unwrap_or(0);
+            if addr == 0 {
+                return E_FAIL;
+            }
+            self.imported_map_count.fetch_add(1, Ordering::AcqRel);
+            if !pp_data.is_null() {
+                // SAFETY: the guest allocation range is pinned/committed and CPU-accessible for
+                // its lifetime; caller receives a writable pointer into that imported range.
+                unsafe { *pp_data = addr as *mut c_void };
+            }
+            return S_OK;
+        }
+        if let Some(sync) = self.guest_va_sync.as_ref() {
+            if sync.addr == 0
+                || sync.size == 0
+                || !is_committed_readable_guest_range(
+                    &sync.query,
+                    sync.addr as u64,
+                    sync.size as u64,
+                )
+            {
+                return E_FAIL;
+            }
+            self.imported_map_count.fetch_add(1, Ordering::AcqRel);
+            if !pp_data.is_null() {
+                // SAFETY: `is_committed_readable_guest_range` verified that
+                // `[sync.addr .. sync.addr + sync.size)` is committed and CPU-readable.
+                // Mapping directly exposes live guest UMA bytes and syncs writes on Unmap/submit.
+                unsafe { *pp_data = sync.addr as *mut c_void };
+            }
+            return S_OK;
+        }
+        let size = self.desc.width;
+        let size_usize = size as usize;
+        if self.memory_class == MemoryClass::Readback {
+            // Wait only on pending B4G4R4A4 readback submissions targeting this buffer before
+            // taking `self.shadow` so we never deadlock or nest locks.
+            let _ = crate::cmdlist::flush_b4g4r4a4_readbacks_for_buffer(&self.host, buf_id);
+        }
+        let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
+        let shadow = guard.get_or_insert_with(|| {
+            let backing = if self.memory_class == MemoryClass::Upload
+                && size_usize >= DIRTY_PAGE_WATCH_MIN_BYTES
+                && let Some(tracker) = self.dirty_page_tracker.as_ref()
+                && let Some(memory) = tracker.allocate_watched(size_usize)
+                && memory.capacity() >= size_usize
+            {
+                ShadowBacking::Watched {
+                    memory,
+                    logical_size: size_usize,
+                }
+            } else {
+                ShadowBacking::Heap(vec![0u8; size_usize].into_boxed_slice())
+            };
+            ShadowBuffer {
+                backing,
+                map_count: 0,
+                pending_dirty: None,
+            }
+        });
+        if self.memory_class == MemoryClass::Readback && shadow.map_count == 0 && size > 0 {
+            let Ok(mut mapped) = self.host.map_buffer(buf_id, 0, size) else {
+                return E_FAIL;
+            };
+            let dst = match &mut shadow.backing {
+                ShadowBacking::Heap(data) => data.as_mut(),
+                ShadowBacking::Watched {
+                    memory,
+                    logical_size,
+                } => {
+                    // SAFETY: `memory` is committed, writable, and has capacity >= logical_size.
+                    unsafe {
+                        std::slice::from_raw_parts_mut(memory.base_addr() as *mut u8, *logical_size)
+                    }
+                }
+            };
+            if mapped.read(0, dst).is_err() {
+                self.host.unmap_buffer(mapped);
+                return E_FAIL;
+            }
+            self.host.unmap_buffer(mapped);
+        }
+        shadow.map_count = shadow.map_count.saturating_add(1);
+        if !pp_data.is_null() {
+            // SAFETY: Caller passed a valid output pointer; `shadow.backing` stays at a stable
+            // heap/virtual address for the lifetime of `ResourceInner`.
+            unsafe { *pp_data = shadow.backing.as_mut_ptr() as *mut c_void };
+        }
+        S_OK
+    }
+
+    fn unmap(&self, subresource: u32, written_range: Option<D3D12_RANGE>) {
+        let buf_id = match self.handle {
+            ResourceHandle::Buffer(buf_id) => buf_id,
+            ResourceHandle::Texture { .. } => {
+                let Some(backing) = self.xbox_texture_backing.as_ref() else {
+                    return;
+                };
+                let _ =
+                    backing
+                        .map_count
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                            Some(count.saturating_sub(1))
+                        });
+                if let Some(r) = written_range
+                    && r.end <= r.begin
+                {
+                    return;
+                }
+                let total_subs = backing.layout.subresources.len();
+                let targets: Vec<usize> = if subresource == 0 {
+                    if let Some(r) = written_range {
+                        let mut matched: Vec<usize> = backing
+                            .layout
+                            .subresources
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, sub)| {
+                                let sub_start = sub.offset;
+                                let sub_end = sub.offset.saturating_add(sub.size);
+                                (sub_start < r.end && sub_end > r.begin).then_some(i)
+                            })
+                            .collect();
+                        if matched.is_empty() && total_subs > 0 {
+                            // Caller passed a subresource-local written range on subresource 0.
+                            matched.push(0);
+                        }
+                        matched
+                    } else {
+                        (0..total_subs).collect()
+                    }
+                } else if (subresource as usize) < total_subs {
+                    vec![subresource as usize]
+                } else {
+                    return;
+                };
+                if targets.is_empty() {
+                    return;
+                }
+                let _ = backing.upload_subresources(&self.host, &targets);
+                if self.current_texture_state() == GpuResourceState::Undefined
+                    && backing.tracked_state(0) == Some(GpuResourceState::Common)
+                {
+                    self.set_tracked_texture_state(GpuResourceState::Common);
+                }
+                return;
+            }
+        };
+        if !self.memory_class.is_host_visible() {
+            return;
+        }
+        if self.is_imported() {
+            let _ =
+                self.imported_map_count
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        count.checked_sub(1)
+                    });
+            return;
+        }
+        if self.guest_va_sync.is_some() {
+            let _ =
+                self.imported_map_count
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        count.checked_sub(1)
+                    });
+            let started = Instant::now();
+            if let Ok(outcome) = self.flush_upload_detailed()
+                && (outcome.buffers > 0 || outcome.skipped_clean > 0)
+            {
+                let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                crate::trace::upload_flush_stats().record_unmap_flush(
+                    outcome.buffers,
+                    outcome.shadow_bytes,
+                    outcome.guest_va_sync_bytes,
+                    elapsed_us,
+                    outcome.skipped_clean,
+                );
+                crate::trace::trace_upload_flush(
+                    "unmap",
+                    outcome.buffers,
+                    outcome
+                        .shadow_bytes
+                        .saturating_add(outcome.guest_va_sync_bytes),
+                    outcome.shadow_bytes,
+                    outcome.guest_va_sync_bytes,
+                    outcome.skipped_clean,
+                    elapsed_us,
+                );
+            }
+            return;
+        }
+        let started = Instant::now();
+        let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(shadow) = guard.as_mut() else {
+            return;
+        };
+        if shadow.map_count == 0 {
+            return;
+        }
+        shadow.map_count -= 1;
+        if self.memory_class != MemoryClass::Upload {
+            return;
+        }
+        let size = shadow.backing.len();
+        if size == 0 {
+            return;
+        }
+        if self.force_full_flush.load(Ordering::Relaxed) {
+            shadow.pending_dirty = None;
+            if let ShadowBacking::Watched { memory, .. } = &shadow.backing {
+                memory.reset_dirty_pages();
+            }
+            let bytes = self
+                .flush_span(buf_id, shadow.backing.as_slice(), 0..size)
+                .unwrap_or(0);
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            crate::trace::upload_flush_stats().record_unmap_flush(
+                u64::from(bytes > 0),
+                bytes,
+                0,
+                elapsed_us,
+                0,
+            );
+            crate::trace::trace_upload_flush(
+                "unmap",
+                u64::from(bytes > 0),
+                bytes,
+                bytes,
+                0,
+                0,
+                elapsed_us,
+            );
+            return;
+        }
+        let normalized = normalize_written_range(written_range, size);
+        shadow.pending_dirty = union_range(shadow.pending_dirty.take(), normalized);
+        if shadow.map_count > 0 {
+            // Preserve pending dirty bytes owed by remaining live mappings.
+            return;
+        }
+        let Some(span) = shadow.pending_dirty.take() else {
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            crate::trace::upload_flush_stats().record_unmap_flush(0, 0, 0, elapsed_us, 1);
+            crate::trace::trace_upload_flush("unmap", 0, 0, 0, 0, 1, elapsed_us);
+            return;
+        };
+        if span.start == 0
+            && span.end == size
+            && let ShadowBacking::Watched { memory, .. } = &shadow.backing
+        {
+            // Reset-before-read for full-buffer flush on final unmap.
+            memory.reset_dirty_pages();
+        }
+        let bytes = self
+            .flush_span(buf_id, shadow.backing.as_slice(), span)
+            .unwrap_or(0);
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let buffers = u64::from(bytes > 0);
+        crate::trace::upload_flush_stats().record_unmap_flush(buffers, bytes, 0, elapsed_us, 0);
+        crate::trace::trace_upload_flush("unmap", buffers, bytes, bytes, 0, 0, elapsed_us);
+    }
+}
+
+impl Drop for ResourceInner {
+    fn drop(&mut self) {
+        match self.handle {
+            ResourceHandle::Buffer(id) => {
+                if !self.owns_host_buffer {
+                    if let Some(on_drop) = self.on_drop.take() {
+                        on_drop();
+                    }
+                    // Shared host buffer is owned by `aliased_host_import_owner`, which drops
+                    // after `Drop::drop` finishes so the slab strictly outlives this resource.
+                } else if self.is_imported() {
+                    // The imported host range must stay valid through `destroy_buffer` and
+                    // every GPU submission that could access it; conservatively quiesce the
+                    // device first and skip both teardown steps (and leak the pin rather than
+                    // unpinning live GPU memory) on wait failure.
+                    if self.host.wait_idle().is_ok() {
+                        self.host.destroy_buffer(id);
+                        drop(self.external_host_import_pin.take());
+                        drop(self.external_host_import_range.take());
+                        if let Some(allocation) = self.guest_allocation.take() {
+                            allocation.free();
+                        }
+                    } else {
+                        if let Some(pin) = self.external_host_import_pin.take() {
+                            std::mem::forget(pin);
+                        }
+                        if let Some(range) = self.external_host_import_range.take() {
+                            std::mem::forget(range);
+                        }
+                        if let Some(allocation) = self.guest_allocation.take() {
+                            std::mem::forget(allocation);
+                        }
+                    }
+                } else {
+                    self.host.destroy_buffer(id);
+                    if let Some(allocation) = self.guest_allocation.take() {
+                        allocation.free();
+                    }
+                }
+            }
+            ResourceHandle::Texture { id, .. } => {
+                if let Some(on_drop) = self.on_drop.take() {
+                    on_drop();
+                }
+                unregister_trace_rtv_resource(&self.host, id);
+                let mut can_destroy_texture = true;
+                if let Some(backing) = self.xbox_texture_backing.take() {
+                    can_destroy_texture = backing.destroy_host_resources(self.host.as_ref());
+                }
+                if let Some(dual) = self.dual_depth_uav.take() {
+                    let companions = {
+                        let mut guard = dual.storage.lock().unwrap_or_else(|p| p.into_inner());
+                        std::mem::take(&mut *guard)
+                    };
+                    if let Some((depth_storage_id, _)) = companions.depth {
+                        self.host.destroy_texture(depth_storage_id);
+                    }
+                    if let Some((stencil_storage_id, _)) = companions.stencil {
+                        self.host.destroy_texture(stencil_storage_id);
+                    }
+                    if let Some(staging_id) = dual
+                        .staging_buffer
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                    {
+                        self.host.destroy_buffer(staging_id);
+                    }
+                }
+                if can_destroy_texture {
+                    self.host.destroy_texture(id);
+                }
+                if let Some(allocation) = self.guest_allocation.take() {
+                    allocation.free();
+                }
+            }
+        }
+    }
+}
+
+/// Process-wide registry of live `ID3D12Resource` COM object pointers.
+///
+/// Stores only integer addresses; pointers are never dereferenced while the lock is held.
+static ACTIVE_RESOURCES: OnceLock<RwLock<HashSet<usize>>> = OnceLock::new();
+
+fn active_resources() -> &'static RwLock<HashSet<usize>> {
+    ACTIVE_RESOURCES.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn register_resource(this: *mut c_void) {
+    let key = this as usize;
+    if key == 0 {
+        return;
+    }
+    active_resources()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key);
+}
+
+fn unregister_resource(this: *mut c_void) {
+    let key = this as usize;
+    if key == 0 {
+        return;
+    }
+    active_resources()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
+/// Return `true` if `this` currently refers to a live registered `ID3D12Resource`.
+#[must_use]
+pub fn is_active_resource(this: *const c_void) -> bool {
+    let key = this as usize;
+    if key == 0 {
+        return false;
+    }
+    active_resources()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+}
+
+/// Trace-only registry mapping `(host_ptr, TextureId)` to `Weak<ResourceInner>` for RTVs.
+///
+/// Never initialized or locked when `NYXIA_TRACE_D3D12` is disabled. Uses `Weak` so destroyed
+/// resources are never retained.
+static TRACE_RTV_RESOURCES: OnceLock<RwLock<HashMap<(usize, TextureId), Weak<ResourceInner>>>> =
+    OnceLock::new();
+
+fn trace_rtv_resources() -> &'static RwLock<HashMap<(usize, TextureId), Weak<ResourceInner>>> {
+    TRACE_RTV_RESOURCES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+#[inline]
+fn host_arc_key(host: &Arc<dyn HostGpu>) -> usize {
+    Arc::as_ptr(host) as *const () as usize
+}
+
+/// Record a weak reference to a texture resource with an RTV while `NYXIA_TRACE_D3D12` is active.
+pub(crate) fn register_trace_rtv_resource(
+    host: &Arc<dyn HostGpu>,
+    tex_id: TextureId,
+    inner: &Arc<ResourceInner>,
+) {
+    if !crate::trace::d3d12_trace_enabled() {
+        return;
+    }
+    let mut map = trace_rtv_resources()
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    if map.len() >= 1024 {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    map.insert((host_arc_key(host), tex_id), Arc::downgrade(inner));
+}
+
+/// Look up the weak resource reference for `tex_id` on `host` while `NYXIA_TRACE_D3D12` is active.
+pub(crate) fn lookup_trace_rtv_resource(
+    host: &Arc<dyn HostGpu>,
+    tex_id: TextureId,
+) -> Option<Weak<ResourceInner>> {
+    if !crate::trace::d3d12_trace_enabled() {
+        return None;
+    }
+    trace_rtv_resources()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(host_arc_key(host), tex_id))
+        .filter(|w| w.strong_count() > 0)
+        .cloned()
+}
+
+/// Remove a dropped texture resource's weak entry from the trace RTV registry when tracing is on.
+fn unregister_trace_rtv_resource(host: &Arc<dyn HostGpu>, tex_id: TextureId) {
+    if !crate::trace::d3d12_trace_enabled() {
+        return;
+    }
+    if let Some(map) = TRACE_RTV_RESOURCES.get() {
+        let mut guard = map.write().unwrap_or_else(|p| p.into_inner());
+        let key = (host_arc_key(host), tex_id);
+        if guard.get(&key).is_some_and(|w| w.strong_count() == 0) {
+            guard.remove(&key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
