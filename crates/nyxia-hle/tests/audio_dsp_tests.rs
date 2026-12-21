@@ -23,12 +23,11 @@ use nyxia_hle::audio_dsp::{
     win64_xdsp_disconnect, win64_xdsp_submit_command,
 };
 use nyxia_hle::dstorage::E_NOTIMPL;
-use nyxia_hle::gdk::{E_FAIL, E_INVALIDARG, E_POINTER, S_OK};
+use nyxia_hle::gdk::{E_FAIL, E_INVALIDARG, E_PENDING, E_POINTER, S_OK};
 use nyxia_hle::{KernelContext, KernelGuard};
 use nyxia_os::{default_clock, default_memory};
 use nyxia_vfs::{LooseDirVfs, TitleVfs};
 
-const S_FALSE: i32 = 1;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir(PathBuf);
@@ -274,60 +273,59 @@ fn xapu_session_lifecycle_and_validation() {
 
         // Enqueue validates handle & pointer, then returns honest E_NOTIMPL.
         let cmd = [0x11u8, 0x22, 0x33, 0x44];
-        assert_eq!(
-            win64_xapu_enqueue_command(handle, ptr::null(), 4),
-            E_POINTER
-        );
-        assert_eq!(
-            win64_xapu_enqueue_command(handle, ptr::null(), 0),
-            E_NOTIMPL
-        );
-        assert_eq!(
-            win64_xapu_enqueue_command(handle, cmd.as_ptr() as *const c_void, cmd.len() as u32),
-            E_NOTIMPL
-        );
-
-        // GetResultCount validates handle & p_count before writing `*p_count = 0`.
         let bogus = 0xDEAD_BEEFusize as *mut c_void;
-        let mut count = 99u32;
         assert_eq!(
-            win64_xapu_get_result_count(ptr::null_mut(), &mut count),
+            win64_xapu_enqueue_command(ptr::null_mut(), cmd.as_ptr() as *const c_void),
             E_INVALIDARG
         );
-        assert_eq!(count, 99);
-        assert_eq!(win64_xapu_get_result_count(bogus, &mut count), E_INVALIDARG);
-        assert_eq!(count, 99);
         assert_eq!(
-            win64_xapu_get_result_count(handle, ptr::null_mut()),
-            E_POINTER
+            win64_xapu_enqueue_command(bogus, cmd.as_ptr() as *const c_void),
+            E_INVALIDARG
         );
-        assert_eq!(win64_xapu_get_result_count(handle, &mut count), S_OK);
-        assert_eq!(count, 0);
+        assert_eq!(win64_xapu_enqueue_command(handle, ptr::null()), E_POINTER);
+        assert_eq!(
+            win64_xapu_enqueue_command(handle, cmd.as_ptr() as *const c_void),
+            E_NOTIMPL
+        );
+        // Exercise past the per-process trace limit (64) without failing.
+        for _ in 0..70 {
+            assert_eq!(
+                win64_xapu_enqueue_command(handle, cmd.as_ptr() as *const c_void),
+                E_NOTIMPL
+            );
+        }
 
-        // DequeueResult leaves caller buffer untouched and returns non-failing S_FALSE.
+        // GetResultCount returns u32 count directly and never dereferences options.
+        assert_eq!(win64_xapu_get_result_count(ptr::null_mut(), 0), 0);
+        assert_eq!(win64_xapu_get_result_count(ptr::null_mut(), 0xDEAD_BEEF), 0);
+        assert_eq!(win64_xapu_get_result_count(bogus, 0), 0);
+        assert_eq!(win64_xapu_get_result_count(bogus, 1), 0);
+        assert_eq!(win64_xapu_get_result_count(handle, 0), 0);
+        assert_eq!(win64_xapu_get_result_count(handle, 1), 0);
+        assert_eq!(win64_xapu_get_result_count(handle, 0xDEAD_BEEF), 0);
+        assert_eq!(win64_xapu_get_result_count(handle, u32::MAX), 0);
+
+        // DequeueResult validates handle/pointer, leaves caller buffer untouched,
+        // and returns failing E_PENDING on empty queue.
+        let mut result_buf = [0xAAu8; 16];
         assert_eq!(
-            win64_xapu_dequeue_result(handle, ptr::null_mut(), 8),
+            win64_xapu_dequeue_result(ptr::null_mut(), result_buf.as_mut_ptr() as *mut c_void),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            win64_xapu_dequeue_result(bogus, result_buf.as_mut_ptr() as *mut c_void),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            win64_xapu_dequeue_result(handle, ptr::null_mut()),
             E_POINTER
         );
-        let mut result_buf = [0xAAu8; 16];
-        let hr = win64_xapu_dequeue_result(
-            handle,
-            result_buf.as_mut_ptr() as *mut c_void,
-            result_buf.len() as u32,
-        );
-        assert_eq!(hr, S_FALSE);
-        assert!(hr >= 0);
+        let hr = win64_xapu_dequeue_result(handle, result_buf.as_mut_ptr() as *mut c_void);
+        assert_eq!(hr, E_PENDING);
+        assert!(hr < 0);
         assert!(result_buf.iter().all(|&b| b == 0xAA));
 
         // Invalid and null handles are rejected.
-        assert_eq!(
-            win64_xapu_enqueue_command(bogus, cmd.as_ptr() as *const c_void, 4),
-            E_INVALIDARG
-        );
-        assert_eq!(
-            win64_xapu_dequeue_result(bogus, result_buf.as_mut_ptr() as *mut c_void, 4),
-            E_INVALIDARG
-        );
         assert_eq!(win64_xapu_disconnect(ptr::null_mut()), E_INVALIDARG);
         assert_eq!(win64_xapu_disconnect(bogus), E_INVALIDARG);
 
@@ -335,19 +333,16 @@ fn xapu_session_lifecycle_and_validation() {
         assert_eq!(win64_xapu_disconnect(handle), S_OK);
         assert_eq!(win64_xapu_disconnect(handle), E_INVALIDARG);
         assert_eq!(
-            win64_xapu_enqueue_command(handle, ptr::null(), 0),
+            win64_xapu_enqueue_command(handle, cmd.as_ptr() as *const c_void),
             E_INVALIDARG
         );
-        count = 77;
+        assert_eq!(win64_xapu_get_result_count(handle, 0), 0);
+        assert_eq!(win64_xapu_get_result_count(handle, 0xDEAD_BEEF), 0);
         assert_eq!(
-            win64_xapu_get_result_count(handle, &mut count),
+            win64_xapu_dequeue_result(handle, result_buf.as_mut_ptr() as *mut c_void),
             E_INVALIDARG
         );
-        assert_eq!(count, 77);
-        assert_eq!(
-            win64_xapu_dequeue_result(handle, ptr::null_mut(), 0),
-            E_INVALIDARG
-        );
+        assert!(result_buf.iter().all(|&b| b == 0xAA));
     }
 }
 
@@ -675,7 +670,7 @@ fn xdsp_silent_dsp_session_lifecycle_and_validation() {
         for bad in [ptr::null_mut(), bogus] {
             assert_eq!(win64_xdsp_activate(bad, 0, 0, 0), E_INVALIDARG);
             assert_eq!(win64_xdsp_deactivate(bad), E_INVALIDARG);
-            assert_eq!(win64_xdsp_submit_command(bad, sentinel, 16), E_INVALIDARG);
+            assert_eq!(win64_xdsp_submit_command(bad, sentinel), E_INVALIDARG);
             assert_eq!(win64_xdsp_disconnect(bad), E_INVALIDARG);
         }
 
@@ -698,10 +693,9 @@ fn xdsp_silent_dsp_session_lifecycle_and_validation() {
         assert_eq!(win64_xdsp_deactivate(h1), E_FAIL);
 
         // SubmitCommand accepts control/setup commands on any connected session,
-        // validates null p_command with non-zero size, and never dereferences p_command.
-        assert_eq!(win64_xdsp_submit_command(h1, ptr::null(), 16), E_POINTER);
-        assert_eq!(win64_xdsp_submit_command(h1, ptr::null(), 0), S_OK);
-        assert_eq!(win64_xdsp_submit_command(h1, sentinel, 16), S_OK);
+        // rejects null p_command unconditionally with E_POINTER, and never dereferences p_command.
+        assert_eq!(win64_xdsp_submit_command(h1, ptr::null()), E_POINTER);
+        assert_eq!(win64_xdsp_submit_command(h1, sentinel), S_OK);
 
         // Activation is reference-counted: multiple Activate calls must be matched by Deactivate.
         assert_eq!(win64_xdsp_activate(h1, 0x2000, 0x3000, 0x4000), S_OK);
@@ -715,7 +709,7 @@ fn xdsp_silent_dsp_session_lifecycle_and_validation() {
         // Exercise past the per-process trace limit (64) without failing.
         for _ in 0..70 {
             assert_eq!(win64_xdsp_activate(h1, 0, 0, 0), S_OK);
-            assert_eq!(win64_xdsp_submit_command(h1, sentinel, 16), S_OK);
+            assert_eq!(win64_xdsp_submit_command(h1, sentinel), S_OK);
         }
 
         // Disconnecting h1 invalidates only h1; double-disconnect and post-disconnect calls fail.
@@ -723,10 +717,10 @@ fn xdsp_silent_dsp_session_lifecycle_and_validation() {
         assert_eq!(win64_xdsp_disconnect(h1), E_INVALIDARG);
         assert_eq!(win64_xdsp_activate(h1, 0, 0, 0), E_INVALIDARG);
         assert_eq!(win64_xdsp_deactivate(h1), E_INVALIDARG);
-        assert_eq!(win64_xdsp_submit_command(h1, sentinel, 16), E_INVALIDARG);
+        assert_eq!(win64_xdsp_submit_command(h1, sentinel), E_INVALIDARG);
 
         // h2 remains live and usable until disconnected.
-        assert_eq!(win64_xdsp_submit_command(h2, sentinel, 16), S_OK);
+        assert_eq!(win64_xdsp_submit_command(h2, sentinel), S_OK);
         assert_eq!(win64_xdsp_deactivate(h2), S_OK);
         assert_eq!(win64_xdsp_deactivate(h2), E_FAIL);
         assert_eq!(win64_xdsp_disconnect(h2), S_OK);
