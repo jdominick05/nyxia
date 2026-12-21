@@ -1,0 +1,206 @@
+//! Interactive and headless-capable `egui` UI for Nyxia.
+//!
+//! [`NyxiaApp`] implements both [`eframe::App`] (for the live desktop window)
+//! and [`NyxiaApp::render_ui`] (for deterministic headless PNG captures).
+
+mod app;
+mod launch;
+mod library;
+mod modals;
+mod packer;
+mod settings;
+mod sidebar;
+mod updates;
+mod url;
+mod widgets;
+
+#[cfg(test)]
+mod tests;
+
+pub use url::{open_external_https_url, validate_https_url};
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use egui::{TextureHandle, ViewportId};
+use nyxia_os::HostGamepadPoller;
+use nyxia_vfs::{TitleVfs, VfsDirEntry};
+
+use crate::bench::BenchSuiteReport;
+use crate::config::{self, ConfigStorageStatus, NyxiaConfig};
+use crate::game_window::{CliLaunchState, GameWindowState, LaunchRequest, LaunchTarget};
+use crate::jobs::JobManager;
+use crate::library::{LibraryEntry, LibraryKindFilter};
+use crate::native_surface::{
+    NativePresentStatus, NativePresentationSurface, PendingScreenshot, PendingSurfaceDestroy,
+};
+use crate::runtime::LaunchSession;
+use crate::smoke::{SmokeReport, VulkanDeviceSummary};
+use crate::theme::ThemeId;
+use crate::updater::UpdateCheckOutcome;
+use crate::upscale::FidelityFxProbeStatus;
+
+/// Primary navigation tabs in the Nyxia desktop shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Library,
+    Packer,
+    Settings,
+}
+
+/// Active operation mode inside the `.szvd` Packer & Delta Manager tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackerMode {
+    Pack,
+    Delta,
+    Verify,
+}
+
+impl PackerMode {
+    #[must_use]
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Pack => "Pack Folder -> .szvd",
+            Self::Delta => "Create Delta Patch",
+            Self::Verify => "Verify .szvd",
+        }
+    }
+}
+
+/// State for a dedicated popped-out native OS window hosting one launched title session.
+pub struct TitleWindowSession {
+    pub session_id: u64,
+    pub viewport_id: ViewportId,
+    pub launch_target: LaunchTarget,
+    pub session: LaunchSession,
+    pub game_window: GameWindowState,
+    pub launch_cli: Option<CliLaunchState>,
+    pub readback_guard: Option<nyxia_d3d12::dxgi::FrameSinkReadbackGuard>,
+    pub native_surface: Option<NativePresentationSurface>,
+    pub native_present_status: NativePresentStatus,
+    pub pending_screenshot: Option<PendingScreenshot>,
+    pub last_surface_extent: Option<(u32, u32)>,
+    pub last_surface_visible: Option<bool>,
+    pub texture: Option<TextureHandle>,
+    pub last_frame_index: Option<u64>,
+    pub fps_ema: f32,
+    pub last_frame_instant: Option<Instant>,
+    pub show_runtime_logs: bool,
+    pub bench_report: Option<BenchSuiteReport>,
+    pub bench_report_status: Option<Result<String, String>>,
+    pub bench_report_running: bool,
+    pub bench_report_rx: Option<std::sync::mpsc::Receiver<Result<BenchSuiteReport, String>>>,
+    pub open_issue_status: Option<Result<String, String>>,
+    pub prev_gamepad_buttons: u32,
+}
+
+impl TitleWindowSession {
+    fn new(
+        session_id: u64,
+        launch_target: LaunchTarget,
+        session: LaunchSession,
+        native_surface: Option<NativePresentationSurface>,
+        cfg: &config::GameWindowConfig,
+    ) -> Self {
+        session.set_audio_volume(cfg.audio_volume);
+        session.set_audio_muted(cfg.audio_muted);
+        let readback_guard = Some(session.frame_sink.acquire_continuous_readback());
+        let initial_status = session
+            .native_present_fallback()
+            .unwrap_or(NativePresentStatus::ReadbackStartup);
+        Self {
+            session_id,
+            viewport_id: ViewportId::from_hash_of(("nyxia_title_viewport", session_id)),
+            launch_target,
+            session,
+            game_window: GameWindowState::from_config(cfg),
+            launch_cli: None,
+            readback_guard,
+            native_surface,
+            native_present_status: initial_status,
+            pending_screenshot: None,
+            last_surface_extent: None,
+            last_surface_visible: None,
+            texture: None,
+            last_frame_index: None,
+            fps_ema: 0.0,
+            last_frame_instant: None,
+            show_runtime_logs: false,
+            bench_report: None,
+            bench_report_status: None,
+            bench_report_running: false,
+            bench_report_rx: None,
+            open_issue_status: None,
+            prev_gamepad_buttons: 0,
+        }
+    }
+}
+
+/// Main Nyxia application state shared between live `eframe` and headless PNG dumps.
+pub struct NyxiaApp {
+    pub active_tab: Tab,
+    pub config: NyxiaConfig,
+    pub config_status: ConfigStorageStatus,
+    pub config_feedback: Option<Result<String, String>>,
+
+    // Library state
+    pub library_entries: Vec<LibraryEntry>,
+    pub scan_warnings: Vec<String>,
+    pub search_query: String,
+    pub kind_filter: LibraryKindFilter,
+    pub new_dir_input: String,
+    pub inspect_entry: Option<LibraryEntry>,
+    pub inspect_vfs: Option<Arc<dyn TitleVfs>>,
+    pub inspect_vfs_path: String,
+    pub inspect_vfs_entries: Vec<VfsDirEntry>,
+    pub inspect_vfs_err: Option<String>,
+    pub title_windows: Vec<TitleWindowSession>,
+    pending_surface_destroys: Vec<PendingSurfaceDestroy>,
+    next_session_id: u64,
+    pub ffx_probe: FidelityFxProbeStatus,
+
+    // Cover artwork state
+    pub art_cache_dir: PathBuf,
+    pub art_textures: HashMap<PathBuf, TextureHandle>,
+    pub art_feedback: Option<String>,
+    pub show_sgdb_key: bool,
+
+    // Packer / Converter state
+    pub packer_mode: PackerMode,
+    pub pack_input_dir: String,
+    pub pack_output_szvd: String,
+    pub delta_base_szvd: String,
+    pub delta_updated_dir: String,
+    pub delta_output_szvd: String,
+    pub verify_target_szvd: String,
+    pub verify_base_szvd: String,
+    pub packer_chunk_kib: u32,
+    pub packer_zstd_level: i32,
+    pub packer_threads: usize,
+    pub packer_align_4k: bool,
+    pub packer_validation_err: Option<String>,
+
+    // Background workers & GPU diagnostics
+    pub jobs: JobManager,
+    pub devices: Vec<VulkanDeviceSummary>,
+    pub devices_probing: bool,
+    pub library_scanning: bool,
+    pub smoke_running: bool,
+    pub smoke_status: Option<Result<SmokeReport, String>>,
+    pub bundled_bench_path: Option<PathBuf>,
+    pub update_checking: bool,
+    pub update_status: Option<Result<UpdateCheckOutcome, String>>,
+    pub update_action_err: Option<String>,
+
+    // Deterministic capture mode disables background probing/timers for golden PNGs.
+    deterministic: bool,
+    applied_theme: Option<ThemeId>,
+    pipeline_cache_path: Option<PathBuf>,
+    shader_cache_path: Option<PathBuf>,
+    pending_launch: Option<LaunchRequest>,
+    shader_cache_snapshot: crate::pipeline_cache::DiskCacheSnapshot,
+    shader_cache_feedback: Option<String>,
+    gamepad_poller: HostGamepadPoller,
+}

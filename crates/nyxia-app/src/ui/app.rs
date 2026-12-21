@@ -1,0 +1,436 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use egui::{Margin, Ui};
+use nyxia_os::HostGamepadPoller;
+
+use super::{NyxiaApp, PackerMode, Tab};
+use crate::artwork;
+use crate::config::{
+    self, ConfigStorageStatus, LibraryViewMode, NyxiaConfig, resolve_portable_config_path,
+};
+use crate::game_window::{LaunchRequest, finalize_cli_launch_on_close};
+use crate::jobs::{JobCompletion, JobManager};
+use crate::library::{LibraryKindFilter, VerifyStatus, synthetic_showcase_entries};
+use crate::native_surface::PendingSurfaceDestroy;
+use crate::smoke::{SmokeReport, VulkanDeviceSummary};
+use crate::theme::{self, ThemeId, ThemePalette};
+use crate::upscale::{FidelityFxProbeStatus, probe_fidelityfx_sdk};
+
+impl NyxiaApp {
+    /// Construct the live desktop application, loading `nyxia-config.json` from
+    /// next to the executable and scanning configured library folders/files.
+    #[must_use]
+    pub fn new_live(
+        cc: &eframe::CreationContext<'_>,
+        pipeline_cache_path: Option<PathBuf>,
+        shader_cache_path: Option<PathBuf>,
+        launch_request: Option<LaunchRequest>,
+    ) -> Self {
+        let config_path = resolve_portable_config_path();
+        let (config, config_status) = config::load_config(&config_path);
+        let palette = config.theme.palette();
+        theme::apply_nyxia_theme(&cc.egui_ctx, &palette, false);
+
+        let config_feedback = match &config_status {
+            ConfigStorageStatus::InMemoryFallback { reason, .. } => {
+                Some(Err(format!("In-memory defaults ({reason})")))
+            }
+            _ => None,
+        };
+
+        let mut jobs = JobManager::new();
+        jobs.probe_devices_async();
+        let bundled_bench_path = crate::bench::resolve_or_materialize_bench_szvd().ok();
+        let mut scan_files = config.library_files.clone();
+        if let Some(bench_path) = &bundled_bench_path
+            && !scan_files.iter().any(|p| p == bench_path)
+        {
+            scan_files.push(bench_path.clone());
+        }
+        let library_scanning = !config.library_dirs.is_empty() || !scan_files.is_empty();
+        if library_scanning {
+            jobs.scan_library_async(config.library_dirs.clone(), scan_files);
+        }
+        let update_checking = config.check_updates_on_startup;
+        if update_checking {
+            jobs.check_updates_async(config.include_prereleases);
+        }
+
+        let (eff_pipeline_cache, eff_shader_cache) = crate::pipeline_cache::resolve_gui_cache_paths(
+            config.shader_cache_enabled,
+            pipeline_cache_path.clone(),
+            shader_cache_path.clone(),
+        );
+        let shader_cache_snapshot = crate::pipeline_cache::inspect_disk_caches(
+            eff_pipeline_cache.as_deref(),
+            eff_shader_cache.as_deref(),
+        );
+
+        Self {
+            active_tab: Tab::Library,
+            packer_chunk_kib: config.default_chunk_kib,
+            packer_zstd_level: config.default_zstd_level,
+            packer_threads: config.default_threads,
+            packer_align_4k: config.align_4k,
+            applied_theme: Some(config.theme),
+            config,
+            config_status,
+            config_feedback,
+            library_entries: Vec::new(),
+            scan_warnings: Vec::new(),
+            search_query: String::new(),
+            kind_filter: LibraryKindFilter::All,
+            new_dir_input: String::new(),
+            inspect_entry: None,
+            inspect_vfs: None,
+            inspect_vfs_path: String::new(),
+            inspect_vfs_entries: Vec::new(),
+            inspect_vfs_err: None,
+            title_windows: Vec::new(),
+            pending_surface_destroys: Vec::new(),
+            next_session_id: 1,
+            ffx_probe: probe_fidelityfx_sdk(),
+            art_cache_dir: artwork::resolve_art_cache_dir(),
+            art_textures: HashMap::new(),
+            art_feedback: None,
+            show_sgdb_key: false,
+            packer_mode: PackerMode::Pack,
+            pack_input_dir: String::new(),
+            pack_output_szvd: String::new(),
+            delta_base_szvd: String::new(),
+            delta_updated_dir: String::new(),
+            delta_output_szvd: String::new(),
+            verify_target_szvd: String::new(),
+            verify_base_szvd: String::new(),
+            packer_validation_err: None,
+            jobs,
+            devices: Vec::new(),
+            devices_probing: true,
+            library_scanning,
+            smoke_running: false,
+            smoke_status: None,
+            bundled_bench_path,
+            update_checking,
+            update_status: None,
+            update_action_err: None,
+            deterministic: false,
+            pipeline_cache_path,
+            shader_cache_path,
+            pending_launch: launch_request,
+            shader_cache_snapshot,
+            shader_cache_feedback: None,
+            gamepad_poller: HostGamepadPoller::new(),
+        }
+    }
+
+    /// Construct a deterministic synthetic showcase state for `--dump-ui-png`
+    /// golden PNG regression tests (zero real titles, network calls, or host GPUs).
+    #[must_use]
+    pub fn new_showcase(tab: Tab, theme_id: ThemeId) -> Self {
+        let mut jobs = JobManager::new();
+        let mut entries = synthetic_showcase_entries();
+        match tab {
+            Tab::Library => {
+                entries[1].verify_status = VerifyStatus::Verifying;
+                jobs.active_job = Some(crate::jobs::synthetic_showcase_verify_job());
+            }
+            Tab::Packer => {
+                jobs.active_job = Some(crate::jobs::synthetic_showcase_job());
+            }
+            Tab::Settings => {}
+        }
+
+        let showcase_cfg = NyxiaConfig {
+            version: config::CONFIG_VERSION,
+            library_dirs: vec![PathBuf::from("./library")],
+            library_files: vec![PathBuf::from("./standalone/demo_disc.szvd")],
+            theme: theme_id,
+            library_view: LibraryViewMode::default(),
+            allow_online_art: false,
+            steamgriddb_api_key: String::new(),
+            default_chunk_kib: 128,
+            default_zstd_level: 3,
+            default_threads: 8,
+            align_4k: false,
+            selected_device: 0,
+            ..NyxiaConfig::default()
+        };
+
+        let devices = vec![VulkanDeviceSummary {
+            index: 0,
+            name: "Reference Vulkan 1.3 GPU Adapter (Portable Profile)".to_string(),
+            vendor_id: 0x1002,
+            device_id: 0x744C,
+            api_version: (1, 3),
+            driver_version: (24, 1),
+            unified_memory: false,
+            memory_budget_mib: 16384,
+            timeline_fences: true,
+            dynamic_rendering: true,
+        }];
+
+        let smoke_status = Some(Ok(SmokeReport {
+            adapter_name: "Reference Vulkan 1.3 GPU Adapter (Portable Profile)".to_string(),
+            lanes: 64,
+            spirv_words: 78,
+            validation_errors: 0,
+            elapsed_ms: 4.20,
+        }));
+
+        Self {
+            active_tab: tab,
+            packer_chunk_kib: showcase_cfg.default_chunk_kib,
+            packer_zstd_level: showcase_cfg.default_zstd_level,
+            packer_threads: showcase_cfg.default_threads,
+            packer_align_4k: showcase_cfg.align_4k,
+            config: showcase_cfg,
+            config_status: ConfigStorageStatus::PortableLoaded(PathBuf::from(
+                "./nyxia-config.json",
+            )),
+            config_feedback: Some(Ok(
+                "Portable configuration ready beside executable.".to_string()
+            )),
+            library_entries: entries,
+            scan_warnings: Vec::new(),
+            search_query: String::new(),
+            kind_filter: LibraryKindFilter::All,
+            new_dir_input: "./homebrew_packs".to_string(),
+            inspect_entry: None,
+            inspect_vfs: None,
+            inspect_vfs_path: String::new(),
+            inspect_vfs_entries: Vec::new(),
+            inspect_vfs_err: None,
+            title_windows: Vec::new(),
+            pending_surface_destroys: Vec::new(),
+            next_session_id: 1,
+            ffx_probe: FidelityFxProbeStatus::MissingSdk {
+                searched_dirs: vec![PathBuf::from("./fidelityfx")],
+            },
+            art_cache_dir: PathBuf::from("./art-cache"),
+            art_textures: HashMap::new(),
+            art_feedback: None,
+            show_sgdb_key: false,
+            packer_mode: PackerMode::Pack,
+            pack_input_dir: "./samples/homebrew_demo".to_string(),
+            pack_output_szvd: "./library/homebrew_demo.szvd".to_string(),
+            delta_base_szvd: "./library/homebrew_sample.szvd".to_string(),
+            delta_updated_dir: "./samples/homebrew_sample_v1_2".to_string(),
+            delta_output_szvd: "./library/homebrew_v1.2_patch.szvd".to_string(),
+            verify_target_szvd: "./library/homebrew_sample.szvd".to_string(),
+            verify_base_szvd: String::new(),
+            packer_validation_err: None,
+            jobs,
+            devices,
+            devices_probing: false,
+            library_scanning: false,
+            smoke_running: false,
+            smoke_status,
+            bundled_bench_path: None,
+            update_checking: false,
+            update_status: None,
+            update_action_err: None,
+            deterministic: true,
+            applied_theme: None,
+            pipeline_cache_path: None,
+            shader_cache_path: None,
+            pending_launch: None,
+            shader_cache_snapshot: crate::pipeline_cache::DiskCacheSnapshot::default(),
+            shader_cache_feedback: None,
+            gamepad_poller: HostGamepadPoller::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn palette(&self) -> ThemePalette {
+        self.config.theme.palette()
+    }
+
+    pub(super) fn ensure_theme_applied(&mut self, ctx: &egui::Context) {
+        if self.applied_theme != Some(self.config.theme) {
+            let p = self.palette();
+            theme::apply_nyxia_theme(ctx, &p, self.deterministic);
+            if !self.deterministic {
+                let icon = artwork::build_nx_window_icon(&p);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
+            }
+            self.applied_theme = Some(self.config.theme);
+        }
+    }
+
+    /// Render the complete Nyxia UI into `ctx` (used by headless PNG capture
+    /// and shared with [`eframe::App::ui`]).
+    pub fn render_ui(&mut self, ctx: &egui::Context) {
+        self.ensure_theme_applied(ctx);
+        ctx.root_ui(|ui| self.render_ui_in(ui));
+    }
+
+    /// Render the Nyxia UI inside a root [`egui::Ui`].
+    pub fn render_ui_in(&mut self, ui: &mut Ui) {
+        self.ensure_theme_applied(ui.ctx());
+
+        if !self.deterministic {
+            self.poll_background(ui.ctx());
+            self.handle_drag_and_drop(ui.ctx());
+            if let Some(req) = self.pending_launch.take() {
+                self.start_launch_request(req);
+            }
+        }
+
+        let palette = self.palette();
+        self.render_sidebar(ui, &palette);
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.bg_canvas)
+                    .inner_margin(Margin::symmetric(22, 18)),
+            )
+            .show(ui, |ui| {
+                self.render_update_banner(ui, &palette);
+                match self.active_tab {
+                    Tab::Library => self.render_library_tab(ui, &palette),
+                    Tab::Packer => self.render_packer_tab(ui, &palette),
+                    Tab::Settings => self.render_settings_tab(ui, &palette),
+                }
+            });
+
+        self.render_modals(ui.ctx(), &palette);
+        if !self.deterministic {
+            self.render_drop_overlay(ui.ctx(), &palette);
+        }
+    }
+
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        let poll = self.jobs.poll();
+        if let Some(devs) = poll.probed_devices {
+            self.devices = devs;
+            self.devices_probing = false;
+        }
+        if let Some(res) = poll.smoke_result {
+            self.smoke_running = false;
+            self.smoke_status = Some(res);
+        }
+        if let Some(scan) = poll.library_scanned {
+            self.library_entries = scan.entries;
+            self.scan_warnings = scan.warnings;
+            self.library_scanning = false;
+            self.jobs
+                .resolve_local_art_async(self.library_entries.clone(), self.art_cache_dir.clone());
+        }
+        for (path, art) in poll.art_ready {
+            self.upload_art_texture(ctx, &path, &art);
+        }
+        if let Some(summary) = poll.art_batch_done {
+            self.art_feedback = Some(summary);
+        }
+        if let Some(res) = poll.update_checked {
+            self.update_checking = false;
+            self.update_status = Some(res);
+            self.update_action_err = None;
+        }
+        if let Some(res) = poll.update_installed {
+            match res {
+                Ok(new_exe) => match std::process::Command::new(&new_exe).spawn() {
+                    Ok(_) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => {
+                        self.update_action_err =
+                            Some(format!("Update installed, but relaunch failed: {e}"));
+                    }
+                },
+                Err(err) => {
+                    self.update_action_err = Some(err);
+                }
+            }
+        }
+        if let Some((Some(verified_path), completion)) = poll.verify_done
+            && let Some(entry) = self
+                .library_entries
+                .iter_mut()
+                .find(|e| e.path == verified_path)
+        {
+            entry.verify_status = match completion {
+                JobCompletion::Success(_) => VerifyStatus::Verified {
+                    root_prefix: entry.root_hash_prefix().to_string(),
+                },
+                JobCompletion::Cancelled => VerifyStatus::Unverified,
+                JobCompletion::Error(e) => VerifyStatus::Failed(e),
+            };
+        }
+
+        if self.jobs.is_job_running()
+            || self.jobs.is_art_fetching()
+            || self.jobs.is_update_installing()
+            || self.smoke_running
+            || self.devices_probing
+            || self.library_scanning
+            || self.update_checking
+        {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    pub(super) fn persist_config(&mut self) {
+        let path = self.config_status.path().to_path_buf();
+        match config::save_config(&path, &self.config) {
+            Ok(()) => {
+                self.config_status = ConfigStorageStatus::PortableLoaded(path.clone());
+                self.config_feedback = Some(Ok(format!("Saved {}", path.display())));
+            }
+            Err(err) => {
+                self.config_status = ConfigStorageStatus::InMemoryFallback {
+                    path,
+                    reason: err.clone(),
+                };
+                self.config_feedback = Some(Err(format!("In-memory only: {err}")));
+            }
+        }
+    }
+
+    pub(super) fn set_theme(&mut self, ctx: &egui::Context, new_theme: ThemeId) {
+        if self.config.theme != new_theme {
+            self.config.theme = new_theme;
+            self.applied_theme = None;
+            self.ensure_theme_applied(ctx);
+            if !self.deterministic {
+                self.persist_config();
+            }
+        }
+    }
+}
+
+impl Drop for NyxiaApp {
+    fn drop(&mut self) {
+        for mut win in self.title_windows.drain(..) {
+            if let Some(surface) = &mut win.native_surface {
+                surface.detach_to_hidden_popup();
+            }
+            win.readback_guard = None;
+            if win.launch_cli.is_some() {
+                finalize_cli_launch_on_close(&mut win, false);
+            } else {
+                win.session.stop();
+            }
+            if let Some(surface) = win.native_surface.take() {
+                self.pending_surface_destroys
+                    .push(PendingSurfaceDestroy::new(
+                        surface,
+                        win.session.native_teardown_done(),
+                    ));
+            }
+        }
+        for entry in self.pending_surface_destroys.drain(..) {
+            entry.wait_and_destroy(Duration::from_secs(2));
+        }
+    }
+}
+
+impl eframe::App for NyxiaApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_ui_in(ui);
+    }
+}
