@@ -165,13 +165,19 @@ pub(crate) const MAX_UMA_AUTO_IMPORT_WINDOW: u64 = 4 * 1024 * 1024 * 1024;
 const UMA_AUTO_IMPORT_GRANULARITY: u64 = 64 * 1024;
 /// Maximum number of contiguous committed+readable runs coalesced in each direction.
 const MAX_UMA_COALESCE_RUNS: usize = 4096;
-/// Maximum single buffer size for an `import_overlap` `GuestVaSync` fallback buffer (64 MiB).
+/// Maximum single buffer size for a UMA `GuestVaSync` fallback buffer (64 MiB).
 const MAX_UMA_OVERLAP_FALLBACK_SINGLE_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum total bytes across all `import_overlap` `GuestVaSync` fallback buffers per device (256 MiB).
+/// Maximum total bytes across all UMA `GuestVaSync` fallback buffers per device (256 MiB).
 const MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum count of `import_overlap` `GuestVaSync` fallback buffers per device.
 const MAX_UMA_OVERLAP_FALLBACK_COUNT: usize = 64;
-/// Page alignment attempted for `import_overlap` `GuestVaSync` fallback buffers (4 KiB).
+/// Maximum count of `GuestVaSync` fallback buffers per device when host memory import is
+/// unavailable (`no_import_align` / `import_unsupported`).
+///
+/// Still bounded by [`MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES`] and well below Vulkan's minimum
+/// `maxMemoryAllocationCount` (4096).
+const MAX_UMA_NO_IMPORT_FALLBACK_COUNT: usize = 256;
+/// Page alignment attempted for UMA `GuestVaSync` fallback buffers (4 KiB).
 const UMA_OVERLAP_FALLBACK_PAGE_ALIGN: u64 = 4096;
 
 #[inline]
@@ -435,8 +441,8 @@ pub struct UmaAutoImporter {
     upload_tracker: Option<Arc<crate::resource::UploadTracker>>,
     /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss, paired
     /// with their base/size, lifetime pins, and non-overlap range reservations, plus bounded
-    /// `GuestVaSync` fallback buffers for `import_overlap` spans. Also serializes concurrent
-    /// auto-imports.
+    /// `GuestVaSync` fallback buffers for `import_overlap`, `no_import_align`, and
+    /// `import_unsupported` spans. Also serializes concurrent auto-imports.
     imported_regions: Mutex<UmaImporterState>,
 }
 
@@ -481,8 +487,9 @@ impl UmaAutoImporter {
         self
     }
 
-    /// Share the device-level [`crate::resource::UploadTracker`] so `import_overlap` spans can
-    /// fall back to bounded, coherent `GuestVaSync` upload buffers.
+    /// Share the device-level [`crate::resource::UploadTracker`] so `import_overlap`,
+    /// `no_import_align`, and `import_unsupported` spans can fall back to bounded, coherent
+    /// `GuestVaSync` upload buffers.
     pub(crate) fn with_upload_tracker(
         mut self,
         upload_tracker: Arc<crate::resource::UploadTracker>,
@@ -611,6 +618,11 @@ impl UmaAutoImporter {
                         .insert(clamped_start, clamped_size, buf_id);
                     return Ok((clamped_start, clamped_size, buf_id));
                 }
+                Err(GpuError::Unsupported(_)) => {
+                    drop(pin);
+                    drop(range_guard);
+                    return Err("import_unsupported");
+                }
                 Err(_) => {
                     drop(pin);
                     drop(range_guard);
@@ -647,15 +659,16 @@ impl UmaAutoImporter {
         }
     }
 
-    fn try_create_overlap_fallback_locked(
+    fn try_create_guest_va_sync_fallback_locked(
         &self,
         state: &mut UmaImporterState,
         guest_va: u64,
         min_span: u64,
         query: &crate::exports::VirtualAllocationQueryCallback,
+        reason: &'static str,
     ) -> Result<(u64, u64, BufferId), &'static str> {
         let Some(upload_tracker) = self.upload_tracker.as_ref() else {
-            return Err("import_overlap");
+            return Err(reason);
         };
         let Some(pinner) = self.memory_pinner.as_ref() else {
             return Err("no_pinner");
@@ -670,8 +683,13 @@ impl UmaAutoImporter {
             MAX_UMA_OVERLAP_FALLBACK_SINGLE_BYTES
         };
         if min_span == 0 || min_span > single_cap {
-            return Err("import_overlap");
+            return Err(reason);
         }
+        let max_count = if reason == "import_overlap" {
+            MAX_UMA_OVERLAP_FALLBACK_COUNT
+        } else {
+            MAX_UMA_NO_IMPORT_FALLBACK_COUNT
+        };
         let aligned_start = align_down_u64(guest_va, UMA_OVERLAP_FALLBACK_PAGE_ALIGN);
         let aligned_range = guest_va
             .checked_add(min_span)
@@ -703,14 +721,14 @@ impl UmaAutoImporter {
         if usize::try_from(fb_end).is_err() {
             return Err("unaligned");
         }
-        if state.fallback_buffers.len() >= MAX_UMA_OVERLAP_FALLBACK_COUNT {
-            return Err("import_overlap");
+        if state.fallback_buffers.len() >= max_count {
+            return Err(reason);
         }
         let Some(new_total) = state.fallback_total_bytes.checked_add(fb_size) else {
-            return Err("import_overlap");
+            return Err(reason);
         };
         if new_total > MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES {
-            return Err("import_overlap");
+            return Err(reason);
         }
         // Pin readable BEFORE reading guest RAM or constructing `GuestVaSync`.
         let Some(pin) = pinner.pin_readable(fb_start_usize, fb_size_usize) else {
@@ -830,7 +848,58 @@ impl UmaAutoImporter {
             .host_memory_import_alignment()
             .filter(|&a| a != 0 && a.is_power_of_two())
         else {
-            return fallback_existing("no_import_align");
+            if self.upload_tracker.is_none() {
+                return fallback_existing("no_import_align");
+            }
+            let span_end = span_base.saturating_add(span_size);
+            let span_rem = span_end.saturating_sub(guest_va);
+            if require_full_span && span_rem < min_span {
+                return Err("span_exceeds_buffer");
+            }
+            if let Some((_, existing_rem)) = existing
+                && span_rem <= existing_rem
+            {
+                return if require_full_span {
+                    Err("span_exceeds_buffer")
+                } else {
+                    Ok(existing.expect("checked Some"))
+                };
+            }
+            let clamp_min_len = if require_full_span {
+                min_span
+            } else {
+                min_span.min(span_rem).max(1)
+            };
+            let mut state = self
+                .imported_regions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(res) =
+                resolve_covering(&self.buffer_addrs, &*self.host, guest_va, clamp_min_len)
+            {
+                return Ok(res);
+            }
+            if self
+                .try_create_guest_va_sync_fallback_locked(
+                    &mut state,
+                    guest_va,
+                    clamp_min_len,
+                    query,
+                    "no_import_align",
+                )
+                .is_err()
+            {
+                return fallback_existing("no_import_align");
+            }
+            drop(state);
+            return if require_full_span {
+                resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
+                    .ok_or("span_exceeds_buffer")
+            } else {
+                resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
+                    .or_else(|| resolve_any(&self.buffer_addrs, &*self.host, guest_va))
+                    .ok_or("import_failed")
+            };
         };
         let Some((win_start, win_size)) = compute_uma_auto_import_window_with_cap(
             guest_va,
@@ -884,9 +953,15 @@ impl UmaAutoImporter {
             win_end,
             align,
         ) {
-            if err != "import_overlap"
+            if !matches!(err, "import_overlap" | "import_unsupported")
                 || self
-                    .try_create_overlap_fallback_locked(&mut state, guest_va, clamp_min_len, query)
+                    .try_create_guest_va_sync_fallback_locked(
+                        &mut state,
+                        guest_va,
+                        clamp_min_len,
+                        query,
+                        err,
+                    )
                     .is_err()
             {
                 return fallback_existing(err);
@@ -13490,6 +13565,10 @@ mod tests {
         allow_deferred_waits: AtomicBool,
         deferred_waits: Mutex<Vec<(FenceId, u64)>>,
         import_align: Mutex<Option<u64>>,
+        import_unsupported: AtomicBool,
+        import_attempts: AtomicUsize,
+        created_buffers: AtomicUsize,
+        destroyed_buffers: AtomicUsize,
         imported_descs: Mutex<Vec<(BufferId, BufferDesc)>>,
         imported_ptrs: Mutex<Vec<(usize, u64)>>,
         captured_buffer_copies: Mutex<Vec<BufferCopy>>,
@@ -13518,6 +13597,10 @@ mod tests {
                 allow_deferred_waits: AtomicBool::new(false),
                 deferred_waits: Mutex::new(Vec::new()),
                 import_align: Mutex::new(None),
+                import_unsupported: AtomicBool::new(false),
+                import_attempts: AtomicUsize::new(0),
+                created_buffers: AtomicUsize::new(0),
+                destroyed_buffers: AtomicUsize::new(0),
                 imported_descs: Mutex::new(Vec::new()),
                 imported_ptrs: Mutex::new(Vec::new()),
                 captured_buffer_copies: Mutex::new(Vec::new()),
@@ -13571,9 +13654,11 @@ mod tests {
             &self.features
         }
         fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.created_buffers.fetch_add(1, Ordering::Relaxed);
             self.inner.create_buffer(desc)
         }
         fn destroy_buffer(&self, buffer: BufferId) {
+            self.destroyed_buffers.fetch_add(1, Ordering::Relaxed);
             self.lifecycle_events
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -13588,6 +13673,10 @@ mod tests {
             desc: &BufferDesc,
             host_ptr: usize,
         ) -> GpuResult<BufferId> {
+            self.import_attempts.fetch_add(1, Ordering::Relaxed);
+            if self.import_unsupported.load(Ordering::Relaxed) {
+                return Err(GpuError::Unsupported("external host memory unsupported"));
+            }
             let id = if self
                 .import_align
                 .lock()
@@ -18064,6 +18153,440 @@ mod tests {
         drop(fail_uma);
         assert_eq!(fail_destroyed.load(Ordering::Relaxed), 0);
         assert_eq!(fail_dropped_pins.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn uma_no_import_align_fallback_cmdlist_ib_vb_root_cbv_and_sync() {
+        use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+        use crate::resource::UploadTracker;
+        use crate::types::{D3D12_COMMAND_LIST_TYPE_DIRECT, DXGI_FORMAT_R16_UINT};
+        use gantry_host_api::device::Features;
+
+        const KIB: usize = 1024;
+        const PAGE: usize = 4 * KIB;
+        const ALIGN: usize = 64 * KIB;
+        const ARENA_SIZE: usize = 2 * ALIGN;
+        const PAGE_READWRITE: u32 = 0x04;
+        const PAGE_NOACCESS: u32 = 0x01;
+
+        struct TrackingPin(Arc<AtomicUsize>);
+        impl Drop for TrackingPin {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        impl GuestMemoryPin for TrackingPin {}
+
+        struct TrackingPinner {
+            pinned: AtomicUsize,
+            dropped: Arc<AtomicUsize>,
+        }
+        impl GuestMemoryPinner for TrackingPinner {
+            fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                self.pinned.fetch_add(1, Ordering::Relaxed);
+                Some(Box::new(TrackingPin(Arc::clone(&self.dropped))))
+            }
+        }
+
+        let mut backing = vec![0u8; ARENA_SIZE + ALIGN];
+        let base_va = (backing.as_ptr() as usize + (ALIGN - 1)) & !(ALIGN - 1);
+        let base_off = base_va - backing.as_ptr() as usize;
+        let base_va_u64 = base_va as u64;
+        let unreadable_va = base_va_u64 + 0x40_0000;
+
+        // Place IB, VB, and root CBV in separate 4 KiB pages to exercise multi-buffer fallback.
+        let ib_off = 0x0000 + 64;
+        let vb_off = PAGE + 128;
+        let cbv_off = 2 * PAGE + 256;
+        backing[base_off + ib_off..base_off + ib_off + 6].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+        backing[base_off + vb_off..base_off + vb_off + 8]
+            .copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        backing[base_off + cbv_off..base_off + cbv_off + 8]
+            .copy_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
+
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+            let va = addr as u64;
+            if (base_va..base_va + ARENA_SIZE).contains(&addr) {
+                Some(GuestVirtualAllocation {
+                    allocation_base: base_va,
+                    allocation_size: ARENA_SIZE,
+                    region_base: base_va,
+                    region_size: ARENA_SIZE,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                })
+            } else if va == unreadable_va {
+                Some(GuestVirtualAllocation {
+                    allocation_base: addr,
+                    allocation_size: PAGE,
+                    region_base: addr,
+                    region_size: PAGE,
+                    committed: true,
+                    protection: PAGE_NOACCESS,
+                })
+            } else {
+                None
+            }
+        });
+
+        // 1. Without upload_tracker, missing import alignment still fails closed with no_import_align.
+        let no_tracker_host: Arc<dyn HostGpu> = Arc::new(ReplayTestHost::new());
+        let no_tracker_uma = UmaAutoImporter::new(
+            Arc::clone(&no_tracker_host),
+            Arc::new(BufferAddressRegistry::default()),
+            Some(Arc::clone(&query)),
+            Some(Arc::new(TrackingPinner {
+                pinned: AtomicUsize::new(0),
+                dropped: Arc::new(AtomicUsize::new(0)),
+            })),
+            true,
+        );
+        assert_eq!(
+            no_tracker_uma.resolve_or_auto_import_buffer(base_va_u64 + ib_off as u64, 6),
+            Err("no_import_align")
+        );
+
+        // 2. With upload_tracker + memory_pinner and import_alignment == None, IB, VB, and root CBV
+        //    succeed through GuestVaSync fallback and mirror subsequent guest writes.
+        let host_impl = Arc::new(ReplayTestHost::new());
+        assert_eq!(host_impl.host_memory_import_alignment(), None);
+        let host_dyn: Arc<dyn HostGpu> = host_impl;
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let tracker = Arc::new(UploadTracker::default());
+        let dropped_pins = Arc::new(AtomicUsize::new(0));
+        let pinner = Arc::new(TrackingPinner {
+            pinned: AtomicUsize::new(0),
+            dropped: Arc::clone(&dropped_pins),
+        });
+        let uma = Arc::new(
+            UmaAutoImporter::new(
+                Arc::clone(&host_dyn),
+                Arc::clone(&buffer_addrs),
+                Some(Arc::clone(&query)),
+                Some(pinner.clone()),
+                true,
+            )
+            .with_upload_tracker(Arc::clone(&tracker)),
+        );
+
+        // Sibling `resolve_or_import_slab` stays zero-copy-only and returns None cleanly.
+        assert_eq!(
+            uma.resolve_or_import_slab(base_va_u64 + ib_off as u64, 6),
+            None
+        );
+
+        // Unreadable VA fails closed; `require_full_span` enforces span bounds.
+        assert_eq!(
+            uma.resolve_or_auto_import_buffer(unreadable_va, 16),
+            Err("unreadable")
+        );
+        assert_eq!(
+            uma.resolve_or_auto_import_buffer(base_va_u64 + ARENA_SIZE as u64 - 16, 64),
+            Err("span_exceeds_buffer")
+        );
+
+        let descriptors = Arc::new(DescriptorRegistry::new());
+        let cl = new_xbox_command_list_with_uma(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            Arc::clone(&buffer_addrs),
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(Arc::clone(&uma)),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("xbox cmdlist");
+        let rs_id = host_dyn
+            .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[
+                gantry_host_api::pipeline::RootParameter::Cbv {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            ]))
+            .expect("rs");
+        let rs = crate::root_sig::new_root_signature(
+            Arc::clone(&host_dyn),
+            rs_id,
+            vec![RootParamMeta::Cbv {
+                shader_register: 0,
+                register_space: 0,
+            }],
+            Vec::new(),
+        );
+
+        let ib_view = D3D12_INDEX_BUFFER_VIEW {
+            buffer_location: base_va_u64 + ib_off as u64,
+            size_in_bytes: 6,
+            format: DXGI_FORMAT_R16_UINT,
+        };
+        let vb_view = D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: base_va_u64 + vb_off as u64,
+            size_in_bytes: 8,
+            stride_in_bytes: 4,
+        };
+        let cl_ptr = cl.as_void_ptr();
+        let xvt = unsafe { &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+        unsafe {
+            (xvt.set_graphics_root_signature)(cl_ptr, rs.as_void_ptr());
+            (xvt.ia_set_index_buffer)(cl_ptr, &ib_view);
+            (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &vb_view);
+            (xvt.set_graphics_root_constant_buffer_view)(cl_ptr, 0, base_va_u64 + cbv_off as u64);
+        }
+
+        let (ib_buf, ib_bound_off, vb_buf, vb_bound_off, cbv_host_addr) = {
+            let rec = cl.state.recording.lock().unwrap();
+            let ib = rec.index_buffer.expect("index buffer bound");
+            let (_, vbs) = rec
+                .vertex_buffers
+                .iter()
+                .find(|(slot, _)| *slot == 0)
+                .expect("vertex buffer bound");
+            let (cbv_addr, cbv_rem) = rec
+                .graphics_root
+                .descriptors
+                .get(&0)
+                .copied()
+                .expect("root cbv bound");
+            assert!(cbv_rem >= 256);
+            (ib.buffer, ib.offset, vbs[0].buffer, vbs[0].offset, cbv_addr)
+        };
+        let (cbv_buf, cbv_bound_off, _) = buffer_addrs
+            .resolve(base_va_u64 + cbv_off as u64)
+            .expect("cbv registered");
+        assert_eq!(
+            host_dyn.buffer_address(cbv_buf).unwrap() + cbv_bound_off,
+            cbv_host_addr
+        );
+        assert_eq!(pinner.pinned.load(Ordering::Relaxed), 3);
+
+        let read_host = |buf: BufferId, off: u64, len: usize| {
+            let mut out = vec![0u8; len];
+            let mut mapped = host_dyn.map_buffer(buf, off, len as u64).unwrap();
+            mapped.read(0, &mut out).unwrap();
+            host_dyn.unmap_buffer(mapped);
+            out
+        };
+        assert_eq!(read_host(ib_buf, ib_bound_off, 6), [0, 0, 1, 0, 2, 0]);
+        assert_eq!(read_host(vb_buf, vb_bound_off, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            read_host(cbv_buf, cbv_bound_off, 8),
+            [10, 20, 30, 40, 50, 60, 70, 80]
+        );
+
+        // Mutate guest RAM and verify flush_all_mapped updates all three fallback buffers.
+        backing[base_off + ib_off..base_off + ib_off + 6].copy_from_slice(&[2, 0, 1, 0, 0, 0]);
+        backing[base_off + vb_off..base_off + vb_off + 8]
+            .copy_from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]);
+        backing[base_off + cbv_off..base_off + cbv_off + 8]
+            .copy_from_slice(&[80, 70, 60, 50, 40, 30, 20, 10]);
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(read_host(ib_buf, ib_bound_off, 6), [2, 0, 1, 0, 0, 0]);
+        assert_eq!(read_host(vb_buf, vb_bound_off, 8), [8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(
+            read_host(cbv_buf, cbv_bound_off, 8),
+            [80, 70, 60, 50, 40, 30, 20, 10]
+        );
+
+        // 3. Cap exhaustion returns original `no_import_align` token (not `import_overlap`).
+        {
+            let mut st = uma.imported_regions.lock().unwrap();
+            let dummy = Arc::clone(&st.fallback_buffers[0].resource_inner);
+            let dummy_id = st.fallback_buffers[0].buf_id;
+            while st.fallback_buffers.len() < MAX_UMA_NO_IMPORT_FALLBACK_COUNT {
+                st.fallback_buffers.push(OverlapFallbackBuffer {
+                    base: base_va_u64,
+                    size: PAGE as u64,
+                    buf_id: dummy_id,
+                    resource_inner: Arc::clone(&dummy),
+                });
+            }
+        }
+        assert_eq!(
+            uma.resolve_or_auto_import_buffer(base_va_u64 + (4 * PAGE) as u64, 64),
+            Err("no_import_align")
+        );
+        // Reset count and verify total-byte cap also returns `no_import_align`.
+        {
+            let mut st = uma.imported_regions.lock().unwrap();
+            st.fallback_buffers.truncate(3);
+            st.fallback_total_bytes = MAX_UMA_OVERLAP_FALLBACK_TOTAL_BYTES;
+        }
+        assert_eq!(
+            uma.resolve_or_auto_import_buffer(base_va_u64 + (4 * PAGE) as u64, 64),
+            Err("no_import_align")
+        );
+
+        drop(cl);
+        drop(uma);
+        assert_eq!(dropped_pins.load(Ordering::Relaxed), 3);
+
+        // 4. Single-buffer cap exceeding max_buffer_bytes preserves `no_import_align`.
+        let mut small_host = ReplayTestHost::new();
+        let mut small_features: Features = small_host.features.clone();
+        small_features.max_buffer_bytes = 64 * KIB as u64;
+        small_host.features = small_features;
+        let small_uma = UmaAutoImporter::new(
+            Arc::new(small_host),
+            Arc::new(BufferAddressRegistry::default()),
+            Some(query),
+            Some(Arc::new(TrackingPinner {
+                pinned: AtomicUsize::new(0),
+                dropped: Arc::new(AtomicUsize::new(0)),
+            })),
+            true,
+        )
+        .with_upload_tracker(Arc::new(UploadTracker::default()))
+        .with_max_window_for_test(ARENA_SIZE as u64);
+        assert_eq!(
+            small_uma.resolve_or_auto_import_buffer(base_va_u64, (96 * KIB) as u64),
+            Err("no_import_align")
+        );
+    }
+
+    #[test]
+    fn uma_import_unsupported_falls_back_immediately_without_bisection() {
+        use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+        use crate::resource::UploadTracker;
+
+        const KIB: usize = 1024;
+        const PAGE: usize = 4 * KIB;
+        const ALIGN: usize = 64 * KIB;
+        const ARENA_SIZE: usize = 4 * ALIGN;
+        const PAGE_READWRITE: u32 = 0x04;
+
+        struct TrackingPin(Arc<AtomicUsize>);
+        impl Drop for TrackingPin {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        impl GuestMemoryPin for TrackingPin {}
+
+        struct TrackingPinner {
+            pinned: AtomicUsize,
+            dropped: Arc<AtomicUsize>,
+        }
+        impl GuestMemoryPinner for TrackingPinner {
+            fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                self.pinned.fetch_add(1, Ordering::Relaxed);
+                Some(Box::new(TrackingPin(Arc::clone(&self.dropped))))
+            }
+        }
+
+        let mut backing = vec![0u8; ARENA_SIZE + ALIGN];
+        let base_va = (backing.as_ptr() as usize + (ALIGN - 1)) & !(ALIGN - 1);
+        let base_off = base_va - backing.as_ptr() as usize;
+        backing[base_off + 64..base_off + 72].copy_from_slice(&[11, 22, 33, 44, 55, 66, 77, 88]);
+
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+            (base_va..base_va + ARENA_SIZE)
+                .contains(&addr)
+                .then_some(GuestVirtualAllocation {
+                    allocation_base: base_va,
+                    allocation_size: ARENA_SIZE,
+                    region_base: base_va,
+                    region_size: ARENA_SIZE,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                })
+        });
+
+        let make_host = |max_buffer_bytes: u64| {
+            let mut host = ReplayTestHost::new();
+            host.features.max_buffer_bytes = max_buffer_bytes;
+            *host.import_align.lock().unwrap() = Some(ALIGN as u64);
+            host.import_unsupported.store(true, Ordering::Relaxed);
+            Arc::new(host)
+        };
+
+        // 1. Without upload_tracker, returns `import_unsupported` with exactly one import attempt.
+        let host_no_tracker = make_host(ARENA_SIZE as u64);
+        let uma_no_tracker = UmaAutoImporter::new(
+            host_no_tracker.clone(),
+            Arc::new(BufferAddressRegistry::default()),
+            Some(Arc::clone(&query)),
+            Some(Arc::new(TrackingPinner {
+                pinned: AtomicUsize::new(0),
+                dropped: Arc::new(AtomicUsize::new(0)),
+            })),
+            true,
+        );
+        assert_eq!(
+            uma_no_tracker.resolve_or_auto_import_buffer((base_va + 64) as u64, 128),
+            Err("import_unsupported")
+        );
+        assert_eq!(host_no_tracker.import_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(host_no_tracker.created_buffers.load(Ordering::Relaxed), 0);
+
+        // 2. With upload_tracker, falls back immediately on `Unsupported` with exactly one attempt.
+        let host = make_host(ARENA_SIZE as u64);
+        let tracker = Arc::new(UploadTracker::default());
+        let dropped_pins = Arc::new(AtomicUsize::new(0));
+        let pinner = Arc::new(TrackingPinner {
+            pinned: AtomicUsize::new(0),
+            dropped: Arc::clone(&dropped_pins),
+        });
+        let uma = UmaAutoImporter::new(
+            host.clone(),
+            Arc::new(BufferAddressRegistry::default()),
+            Some(Arc::clone(&query)),
+            Some(pinner.clone()),
+            true,
+        )
+        .with_upload_tracker(Arc::clone(&tracker));
+
+        // Sibling `resolve_or_import_slab` returns None cleanly with one import attempt.
+        assert_eq!(uma.resolve_or_import_slab((base_va + 64) as u64, 128), None);
+        assert_eq!(host.import_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(host.created_buffers.load(Ordering::Relaxed), 0);
+
+        let (buf_id, off, rem) = uma
+            .resolve_or_auto_import_buffer((base_va + 64) as u64, 128)
+            .expect("unsupported import falls back to GuestVaSync");
+        assert_eq!(host.import_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(host.created_buffers.load(Ordering::Relaxed), 1);
+        assert_eq!(off, 64);
+        assert!(rem >= 128);
+        assert_eq!(host.buffer_desc(buf_id).unwrap().size, PAGE as u64);
+
+        let mut readback = [0u8; 8];
+        let mut mapped = host.map_buffer(buf_id, 64, 8).unwrap();
+        mapped.read(0, &mut readback).unwrap();
+        host.unmap_buffer(mapped);
+        assert_eq!(readback, [11, 22, 33, 44, 55, 66, 77, 88]);
+
+        backing[base_off + 64..base_off + 72].copy_from_slice(&[88, 77, 66, 55, 44, 33, 22, 11]);
+        tracker.flush_all_mapped().unwrap();
+        let mut mapped = host.map_buffer(buf_id, 64, 8).unwrap();
+        mapped.read(0, &mut readback).unwrap();
+        host.unmap_buffer(mapped);
+        assert_eq!(readback, [88, 77, 66, 55, 44, 33, 22, 11]);
+
+        drop(uma);
+        assert_eq!(host.destroyed_buffers.load(Ordering::Relaxed), 1);
+        // 1 pin dropped immediately after failed import in resolve_or_import_slab,
+        // 1 pin dropped after failed import in ensure_imported, 1 pin owned by GuestVaSync.
+        assert_eq!(dropped_pins.load(Ordering::Relaxed), 3);
+
+        // 3. Over-cap request returns `import_unsupported` (not `import_overlap`).
+        let small_host = make_host(64 * KIB as u64);
+        let small_uma = UmaAutoImporter::new(
+            small_host.clone(),
+            Arc::new(BufferAddressRegistry::default()),
+            Some(query),
+            Some(Arc::new(TrackingPinner {
+                pinned: AtomicUsize::new(0),
+                dropped: Arc::new(AtomicUsize::new(0)),
+            })),
+            true,
+        )
+        .with_upload_tracker(Arc::new(UploadTracker::default()))
+        .with_max_window_for_test(ARENA_SIZE as u64);
+        assert_eq!(
+            small_uma.resolve_or_auto_import_buffer((base_va + 64) as u64, (96 * KIB) as u64),
+            Err("import_unsupported")
+        );
+        assert_eq!(small_host.created_buffers.load(Ordering::Relaxed), 0);
     }
 
     #[test]
