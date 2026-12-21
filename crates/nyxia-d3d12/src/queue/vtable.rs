@@ -13,11 +13,13 @@ use super::submit::{
     queue_get_timestamp_frequency, queue_signal, queue_wait, xbox_queue_execute_command_lists_x,
     xbox_queue_resume_x, xbox_queue_suspend_x,
 };
+use super::vm_map::xbox_queue_update_page_mappings_x;
 use super::{
-    CommandQueueState, XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX,
-    XBOX_QUEUE_EXT_SLOT_COUNT, XBOX_QUEUE_GET_CLOCK_CALIBRATION_DISCOVERY_INDEX,
-    XBOX_QUEUE_GET_DESC_DISCOVERY_INDEX, XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX,
-    XBOX_QUEUE_SUSPEND_X_DISCOVERY_INDEX,
+    CommandQueueState, D3D12XboxPageMappingRegion,
+    XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX, XBOX_QUEUE_EXT_SLOT_COUNT,
+    XBOX_QUEUE_GET_CLOCK_CALIBRATION_DISCOVERY_INDEX, XBOX_QUEUE_GET_DESC_DISCOVERY_INDEX,
+    XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX, XBOX_QUEUE_SUSPEND_X_DISCOVERY_INDEX,
+    XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX,
 };
 
 /// Win64 ABI signature for `ID3D12CommandQueue::GetTimestampFrequency`.
@@ -39,6 +41,21 @@ pub type QueueGetDescFn = nyxia_guest_fn_ptr!(
 /// they are never dereferenced.
 pub type XboxQueueExtensionFn =
     nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32);
+
+/// Win64 ABI signature for Xbox `ID3D12CommandQueue` slot `31` (`+0xF8`).
+///
+/// Parameters 5 and 6 (`backing_page_count`, `flags`) spill onto the stack on Win64;
+/// never bind this slot using the 4-argument [`XboxQueueExtensionFn`] signature.
+pub type XboxQueueUpdatePageMappingsXFn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        u32,
+        *const D3D12XboxPageMappingRegion,
+        u64,
+        u32,
+        u32,
+    ) -> HRESULT
+);
 
 /// One 8-byte vtable slot at offset `0x80` (slot `16`) in [`ID3D12CommandQueueVtbl`].
 #[repr(C)]
@@ -113,6 +130,8 @@ pub union XboxQueueDiscoverySlot {
     pub get_clock_calibration: QueueGetClockCalibrationFn,
     /// Xbox-origin slot `20` (`+0xA0`): dual-convention `ID3D12CommandQueue::GetDesc`.
     pub get_desc: QueueGetDescFn,
+    /// Xbox-origin slot `31` (`+0xF8`): virtual-memory page mapping updates (6 Win64 args).
+    pub update_page_mappings_x: XboxQueueUpdatePageMappingsXFn,
     /// Xbox-origin slot `35` (`+0x118`): `ID3D12CommandQueue::ExecuteCommandListsX`.
     pub execute_command_lists_x: nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, u64, u32) -> HRESULT
@@ -133,9 +152,9 @@ impl XboxQueueDiscoverySlot {
 /// Appended after slots `0..=18` in [`ID3D12CommandQueueVtbl`]; byte offset 152, size 256 bytes.
 /// On Windows-origin queues, slot `32` (index `13`, byte offset `0x100`) is bound to `PresentX`
 /// and the other 31 slots are distinct traced `E_NOTIMPL` stubs. On Xbox-origin queues, slots
-/// `19` (`GetClockCalibration`), `20` (`GetDesc`), `23` (`SuspendX`), `24` (`ResumeX`), `32`
-/// (`PresentX`), and `35` (`ExecuteCommandListsX`) are bound and the remaining slots are distinct
-/// traced `E_NOTIMPL` stubs.
+/// `19` (`GetClockCalibration`), `20` (`GetDesc`), `23` (`SuspendX`), `24` (`ResumeX`), `31`
+/// (virtual-memory page mappings), `32` (`PresentX`), and `35` (`ExecuteCommandListsX`) are bound
+/// and the remaining slots are distinct traced `E_NOTIMPL` stubs.
 #[repr(C)]
 pub struct ID3D12CommandQueueXboxDiscoveryVtbl {
     /// Discovery-tail entries for slots `19..=50`, offset by [`super::XBOX_QUEUE_EXT_BASE_SLOT`].
@@ -441,8 +460,8 @@ pub const fn discovery_vtbl() -> ID3D12CommandQueueXboxDiscoveryVtbl {
 /// Build the Xbox-origin discovery vtable for slots `19..=50`.
 ///
 /// Binds slot `19` (`GetClockCalibration`), slot `20` (`GetDesc`), slot `23` (`SuspendX`),
-/// slot `24` (`ResumeX`), slot `32` (`PresentX`), and slot `35` (`ExecuteCommandListsX`); every
-/// other slot remains a distinct traced `E_NOTIMPL` stub.
+/// slot `24` (`ResumeX`), slot `31` (virtual-memory page mappings), slot `32` (`PresentX`), and
+/// slot `35` (`ExecuteCommandListsX`); every other slot remains a distinct traced `E_NOTIMPL` stub.
 #[must_use]
 pub const fn discovery_vtbl_xbox() -> ID3D12CommandQueueXboxDiscoveryVtbl {
     let mut vtbl = discovery_vtbl();
@@ -457,6 +476,9 @@ pub const fn discovery_vtbl_xbox() -> ID3D12CommandQueueXboxDiscoveryVtbl {
     };
     vtbl.slots[XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX] = XboxQueueDiscoverySlot {
         ext: xbox_queue_resume_x,
+    };
+    vtbl.slots[XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX] = XboxQueueDiscoverySlot {
+        update_page_mappings_x: xbox_queue_update_page_mappings_x,
     };
     vtbl.slots[XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX] = XboxQueueDiscoverySlot {
         execute_command_lists_x: xbox_queue_execute_command_lists_x,

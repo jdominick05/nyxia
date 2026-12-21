@@ -13,8 +13,9 @@ use gantry_host_api::{GpuError, HostGpu};
 use nyxia_d3d12::{
     D3D12RuntimeContext, EventSignalerCallback, FrameSink, GuestAllocationOutcome, GuestMemoryPin,
     GuestMemoryPinner, GuestResourceAllocator, GuestVirtualAllocation, NativeSwapchainPresenter,
-    SessionHostGpu, VirtualAllocationQueryCallback,
+    SessionHostGpu, VirtualAllocationQueryCallback, XboxPageMappingOp, XboxVirtualMemoryMapper,
 };
+use nyxia_hle::kernel::PhysicalPageMappingOp;
 use nyxia_hle::{
     KernelContext, XMemTitleHookAllocOutcome, xmem_alloc_through_title_hooks, xmem_free_guest,
 };
@@ -102,8 +103,46 @@ pub(crate) fn kernel_guest_memory_pinner(
     })
 }
 
+struct KernelXboxVirtualMemoryMapper {
+    kernel: Arc<KernelContext>,
+}
+
+impl XboxVirtualMemoryMapper for KernelXboxVirtualMemoryMapper {
+    fn apply_page_mappings(&self, ops: &[XboxPageMappingOp]) -> bool {
+        let hle_ops: Vec<PhysicalPageMappingOp> = ops
+            .iter()
+            .map(|&op| match op {
+                XboxPageMappingOp::Map {
+                    dest_va,
+                    backing_va,
+                    byte_len,
+                } => PhysicalPageMappingOp::Map {
+                    dest_va,
+                    backing_va,
+                    byte_len,
+                },
+                XboxPageMappingOp::Unmap { dest_va, byte_len } => {
+                    PhysicalPageMappingOp::Unmap { dest_va, byte_len }
+                }
+            })
+            .collect();
+        self.kernel.apply_xbox_page_mappings(&hle_ops)
+    }
+}
+
+/// Adapt `KernelContext`'s per-context physical-page aliasing to Xbox `ID3D12CommandQueue`
+/// slot `31` (`+0xF8`).
+pub(crate) fn kernel_xbox_virtual_memory_mapper(
+    kernel: &Arc<KernelContext>,
+) -> Arc<dyn XboxVirtualMemoryMapper> {
+    Arc::new(KernelXboxVirtualMemoryMapper {
+        kernel: Arc::clone(kernel),
+    })
+}
+
 /// Build a D3D12 runtime context with the guest virtual-allocation query, the HLE-backed
-/// committed-resource guest allocator, and the guest virtual-memory pinner installed.
+/// committed-resource guest allocator, the guest virtual-memory pinner, and the Xbox
+/// virtual-memory page mapper installed.
 pub(crate) fn build_d3d12_runtime_context(
     host: Arc<dyn HostGpu>,
     frame_sink: Arc<FrameSink>,
@@ -114,6 +153,7 @@ pub(crate) fn build_d3d12_runtime_context(
         .with_virtual_allocation_query(kernel_virtual_allocation_query(kernel))
         .with_guest_resource_allocator(kernel_guest_resource_allocator(kernel))
         .with_guest_memory_pinner(kernel_guest_memory_pinner(kernel))
+        .with_xbox_virtual_memory_mapper(kernel_xbox_virtual_memory_mapper(kernel))
 }
 
 pub(super) struct TempDir(PathBuf);

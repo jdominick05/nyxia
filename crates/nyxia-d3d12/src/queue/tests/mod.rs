@@ -3674,3 +3674,351 @@ fn scratch_buffer_reaper_retires_nonblockingly_and_handles_resubmit_multiqueue_d
         drop(dst_res);
     }
 }
+
+#[test]
+fn xbox_queue_slot31_abi_validation_coalescing_and_origin_gating() {
+    use super::{
+        D3D12XboxPageMappingRange, D3D12XboxPageMappingRegion, XBOX_PAGE_MAPPING_OP_MAP,
+        XBOX_PAGE_MAPPING_OP_SKIP, XBOX_PAGE_MAPPING_OP_UNMAP, XBOX_QUEUE_PAGE_SIZE,
+        XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX, XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_SLOT,
+        discovery_vtbl, discovery_vtbl_xbox, new_command_queue_for_origin,
+    };
+    use crate::com::{E_FAIL, E_INVALIDARG, E_NOTIMPL, S_OK};
+    use crate::device::DeviceOrigin;
+    use crate::exports::{XboxPageMappingOp, XboxVirtualMemoryMapper};
+    use crate::resource::UploadTracker;
+    use gantry_host_api::mock::MockHost;
+    use std::mem::{align_of, offset_of, size_of};
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingMapper {
+        calls: Mutex<Vec<Vec<XboxPageMappingOp>>>,
+        return_ok: bool,
+    }
+
+    impl XboxVirtualMemoryMapper for RecordingMapper {
+        fn apply_page_mappings(&self, ops: &[XboxPageMappingOp]) -> bool {
+            self.calls.lock().unwrap().push(ops.to_vec());
+            self.return_ok
+        }
+    }
+
+    // ABI layout and vtable offset assertions.
+    assert_eq!(size_of::<D3D12XboxPageMappingRange>(), 12);
+    assert_eq!(align_of::<D3D12XboxPageMappingRange>(), 4);
+    assert_eq!(size_of::<D3D12XboxPageMappingRegion>(), 24);
+    assert_eq!(align_of::<D3D12XboxPageMappingRegion>(), 8);
+    assert_eq!(XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_SLOT, 31);
+    assert_eq!(XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX, 12);
+    assert_eq!(
+        offset_of!(super::ID3D12CommandQueueVtbl, xbox_discovery)
+            + XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX
+                * size_of::<super::XboxQueueDiscoverySlot>(),
+        0xF8
+    );
+
+    let win_vtbl = discovery_vtbl();
+    let xbox_vtbl = discovery_vtbl_xbox();
+    assert_ne!(
+        win_vtbl.slot_addr(XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX),
+        xbox_vtbl.slot_addr(XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX)
+    );
+
+    let host: Arc<dyn gantry_host_api::HostGpu> = Arc::new(MockHost::new());
+    let tracker = Arc::new(UploadTracker::default());
+    let win_q = new_command_queue_for_origin(
+        Arc::clone(&host),
+        Arc::clone(&tracker),
+        D3D12_COMMAND_QUEUE_DESC::default(),
+        DeviceOrigin::Windows,
+    );
+    let xbox_q = new_command_queue_for_origin(
+        Arc::clone(&host),
+        Arc::clone(&tracker),
+        D3D12_COMMAND_QUEUE_DESC::default(),
+        DeviceOrigin::Xbox,
+    );
+
+    let ok_mapper = Arc::new(RecordingMapper {
+        calls: Mutex::new(Vec::new()),
+        return_ok: true,
+    });
+    win_q.set_xbox_vm_mapper(Some(
+        Arc::clone(&ok_mapper) as Arc<dyn XboxVirtualMemoryMapper>
+    ));
+    // Windows-origin slot 31 returns E_NOTIMPL and never calls mapper.
+    assert_eq!(
+        unsafe {
+            let slot = (*win_q.vtbl).xbox_discovery.slots
+                [XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX];
+            (slot.update_page_mappings_x)(
+                win_q.as_void_ptr(),
+                0,
+                std::ptr::null(),
+                0x1000_0000,
+                8,
+                0xDEAD_BEEF,
+            )
+        },
+        E_NOTIMPL
+    );
+    assert!(ok_mapper.calls.lock().unwrap().is_empty());
+
+    // Invoke Xbox slot 31 through the actual vtable with 6 Win64 args (args 5 & 6 spill to stack).
+    let slot31 = unsafe {
+        (*xbox_q.vtbl).xbox_discovery.slots[XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX]
+            .update_page_mappings_x
+    };
+
+    // Inactive queue rejected.
+    assert_eq!(
+        unsafe { slot31(std::ptr::null_mut(), 0, std::ptr::null(), 0, 0, 0) },
+        E_INVALIDARG
+    );
+
+    // num_regions == 0 succeeds even without a mapper.
+    assert_eq!(
+        unsafe { slot31(xbox_q.as_void_ptr(), 0, std::ptr::null(), 0, 0, 0x1234) },
+        S_OK
+    );
+
+    // Skip-only batch succeeds even without a mapper.
+    let skip_ranges = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_SKIP,
+        phys_page_index: 99,
+        num_pages: 4,
+    }];
+    let skip_region = [D3D12XboxPageMappingRegion {
+        va: 0x2000_0000,
+        num_ranges: skip_ranges.len() as u32,
+        _pad: 0,
+        p_ranges: skip_ranges.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe { slot31(xbox_q.as_void_ptr(), 1, skip_region.as_ptr(), 0, 0, 0) },
+        S_OK
+    );
+
+    // Non-empty map batch with no mapper returns E_NOTIMPL.
+    let map_ranges = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_MAP,
+        phys_page_index: 0,
+        num_pages: 1,
+    }];
+    let map_region = [D3D12XboxPageMappingRegion {
+        va: 0x2000_0000,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: map_ranges.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe {
+            slot31(
+                xbox_q.as_void_ptr(),
+                1,
+                map_region.as_ptr(),
+                0x3000_0000,
+                4,
+                0,
+            )
+        },
+        E_NOTIMPL
+    );
+
+    // Attach recording mapper.
+    xbox_q.set_xbox_vm_mapper(Some(
+        Arc::clone(&ok_mapper) as Arc<dyn XboxVirtualMemoryMapper>
+    ));
+
+    // Null p_regions with num_regions > 0 -> E_INVALIDARG.
+    assert_eq!(
+        unsafe { slot31(xbox_q.as_void_ptr(), 1, std::ptr::null(), 0x3000_0000, 4, 0) },
+        E_INVALIDARG
+    );
+    // Misaligned p_regions -> E_INVALIDARG.
+    let unaligned_region = (map_region.as_ptr() as usize + 1) as *const D3D12XboxPageMappingRegion;
+    assert_eq!(
+        unsafe { slot31(xbox_q.as_void_ptr(), 1, unaligned_region, 0x3000_0000, 4, 0) },
+        E_INVALIDARG
+    );
+    // Misaligned destination VA -> E_INVALIDARG.
+    let bad_va = [D3D12XboxPageMappingRegion {
+        va: 0x2000_1000,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: map_ranges.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe { slot31(xbox_q.as_void_ptr(), 1, bad_va.as_ptr(), 0x3000_0000, 4, 0) },
+        E_INVALIDARG
+    );
+    // OOB phys_page_index + num_pages > backing_page_count (proves stack arg 5 arrived).
+    let oob_ranges = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_MAP,
+        phys_page_index: 3,
+        num_pages: 2,
+    }];
+    let oob_region = [D3D12XboxPageMappingRegion {
+        va: 0x2000_0000,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: oob_ranges.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe {
+            slot31(
+                xbox_q.as_void_ptr(),
+                1,
+                oob_region.as_ptr(),
+                0x3000_0000,
+                4,
+                0,
+            )
+        },
+        E_INVALIDARG
+    );
+    // Overflowing phys_page_index + num_pages -> E_INVALIDARG.
+    let ovf_ranges = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_MAP,
+        phys_page_index: u32::MAX,
+        num_pages: 1,
+    }];
+    let ovf_region = [D3D12XboxPageMappingRegion {
+        va: 0x2000_0000,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: ovf_ranges.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe {
+            slot31(
+                xbox_q.as_void_ptr(),
+                1,
+                ovf_region.as_ptr(),
+                0x3000_0000,
+                u32::MAX,
+                0,
+            )
+        },
+        E_INVALIDARG
+    );
+    // Unknown op in trailing region rejects whole batch without invoking mapper.
+    let bad_op_ranges = [D3D12XboxPageMappingRange {
+        op: 99,
+        phys_page_index: 0,
+        num_pages: 1,
+    }];
+    let mixed_regions = [
+        D3D12XboxPageMappingRegion {
+            va: 0x2000_0000,
+            num_ranges: 1,
+            _pad: 0,
+            p_ranges: map_ranges.as_ptr(),
+        },
+        D3D12XboxPageMappingRegion {
+            va: 0x2010_0000,
+            num_ranges: 1,
+            _pad: 0,
+            p_ranges: bad_op_ranges.as_ptr(),
+        },
+    ];
+    assert_eq!(
+        unsafe {
+            slot31(
+                xbox_q.as_void_ptr(),
+                2,
+                mixed_regions.as_ptr(),
+                0x3000_0000,
+                8,
+                0,
+            )
+        },
+        E_INVALIDARG
+    );
+    assert!(ok_mapper.calls.lock().unwrap().is_empty());
+
+    // Valid batch with coalescing, op=0 cursor skip, and non-zero reserved flags.
+    let batch_ranges = [
+        D3D12XboxPageMappingRange {
+            op: XBOX_PAGE_MAPPING_OP_MAP,
+            phys_page_index: 0,
+            num_pages: 2,
+        },
+        D3D12XboxPageMappingRange {
+            op: XBOX_PAGE_MAPPING_OP_MAP,
+            phys_page_index: 2,
+            num_pages: 1,
+        },
+        D3D12XboxPageMappingRange {
+            op: XBOX_PAGE_MAPPING_OP_SKIP,
+            phys_page_index: 0,
+            num_pages: 1,
+        },
+        D3D12XboxPageMappingRange {
+            op: XBOX_PAGE_MAPPING_OP_UNMAP,
+            phys_page_index: 7,
+            num_pages: 1,
+        },
+        D3D12XboxPageMappingRange {
+            op: XBOX_PAGE_MAPPING_OP_UNMAP,
+            phys_page_index: 0,
+            num_pages: 1,
+        },
+    ];
+    let batch_region = [D3D12XboxPageMappingRegion {
+        va: 0x2000_0000,
+        num_ranges: batch_ranges.len() as u32,
+        _pad: 0,
+        p_ranges: batch_ranges.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe {
+            slot31(
+                xbox_q.as_void_ptr(),
+                1,
+                batch_region.as_ptr(),
+                0x3000_0000,
+                4,
+                0xCAFE_BABE,
+            )
+        },
+        S_OK
+    );
+    let recorded = ok_mapper.calls.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0],
+        vec![
+            XboxPageMappingOp::Map {
+                dest_va: 0x2000_0000,
+                backing_va: 0x3000_0000,
+                byte_len: 3 * XBOX_QUEUE_PAGE_SIZE,
+            },
+            XboxPageMappingOp::Unmap {
+                dest_va: 0x2000_0000 + 4 * XBOX_QUEUE_PAGE_SIZE,
+                byte_len: 2 * XBOX_QUEUE_PAGE_SIZE,
+            },
+        ]
+    );
+    drop(recorded);
+
+    // Mapper failure returns E_FAIL.
+    let fail_mapper = Arc::new(RecordingMapper {
+        calls: Mutex::new(Vec::new()),
+        return_ok: false,
+    });
+    xbox_q.set_xbox_vm_mapper(Some(fail_mapper));
+    assert_eq!(
+        unsafe {
+            slot31(
+                xbox_q.as_void_ptr(),
+                1,
+                map_region.as_ptr(),
+                0x3000_0000,
+                4,
+                0,
+            )
+        },
+        E_FAIL
+    );
+}

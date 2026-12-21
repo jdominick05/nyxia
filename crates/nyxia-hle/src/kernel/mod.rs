@@ -11,7 +11,7 @@ pub mod abi;
 pub use self::exports::register_kernel_exports;
 pub use self::fs::translate_guest_path;
 pub(crate) use self::memory::PhysicalMapTargetOutcome;
-pub use self::memory::{VirtualAllocationInfo, VirtualRangePin};
+pub use self::memory::{PhysicalPageMappingOp, VirtualAllocationInfo, VirtualRangePin};
 pub(crate) use self::threads::WorkerContextGuard;
 #[cfg(test)]
 use self::threads::{MIN_GUEST_THREAD_STACK_BYTES, effective_guest_thread_stack_size};

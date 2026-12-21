@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
-use nyxia_os::{ALLOCATION_GRANULARITY, MemoryProtection, PhysicalMapping, VirtualRegion};
+use nyxia_os::{
+    ALLOCATION_GRANULARITY, MemoryProtection, PhysicalMapping, PhysicalSection, VirtualRegion,
+};
 
 use crate::error::{HleError, HleResult};
 
@@ -45,6 +47,39 @@ impl PageState {
     };
 }
 
+/// Single validated, coalesced Xbox GPU virtual-memory page mapping operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhysicalPageMappingOp {
+    /// Alias `byte_len` bytes from `[backing_va .. backing_va + byte_len)` into
+    /// `[dest_va .. dest_va + byte_len)`.
+    Map {
+        /// 64 KiB-aligned destination `MEM_PHYSICAL` guest virtual address.
+        dest_va: u64,
+        /// 64 KiB-aligned source `MEM_PHYSICAL` backing virtual address.
+        backing_va: u64,
+        /// Non-zero byte length (multiple of 64 KiB).
+        byte_len: u64,
+    },
+    /// Unmap `byte_len` bytes at `[dest_va .. dest_va + byte_len)` while preserving
+    /// the underlying `MEM_PHYSICAL` reservation.
+    Unmap {
+        /// 64 KiB-aligned destination `MEM_PHYSICAL` guest virtual address.
+        dest_va: u64,
+        /// Non-zero byte length (multiple of 64 KiB).
+        byte_len: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PhysicalBackingRun {
+    /// Length of this contiguous run in bytes (non-zero, multiple of 64 KiB).
+    pub(super) len: usize,
+    /// Shared anonymous backing section owning the physical pages.
+    pub(super) section: Arc<PhysicalSection>,
+    /// Byte offset inside `section` corresponding to this run's start VA (multiple of 64 KiB).
+    pub(super) section_offset: u64,
+}
+
 #[derive(Debug)]
 pub(super) struct GuestAllocation {
     pub(super) region: VirtualRegion,
@@ -61,6 +96,10 @@ pub(super) struct GuestAllocation {
     /// - When `page_count > 0`, `0` is always a key, every key is `< page_count`,
     ///   and no two adjacent entries share the same [`PageState`].
     pub(super) runs: BTreeMap<usize, PageState>,
+    /// Coalesced physical-section backing runs keyed by relative byte offset from
+    /// `region.base()` (always 64 KiB-aligned, pairwise disjoint, coalesced when
+    /// adjacent entries share the same `Arc<PhysicalSection>` and contiguous offset).
+    pub(super) physical_runs: BTreeMap<usize, PhysicalBackingRun>,
     pub(super) page_size: usize,
 }
 
@@ -89,6 +128,7 @@ impl GuestAllocation {
             xmem_flags,
             page_count,
             runs: Self::new_runs(page_count, PageState::UNCOMMITTED),
+            physical_runs: BTreeMap::new(),
             page_size,
         }
     }
@@ -245,6 +285,172 @@ impl GuestAllocation {
 
     pub(super) fn reset_uncommitted(&mut self) {
         self.runs = Self::new_runs(self.page_count, PageState::UNCOMMITTED);
+        self.physical_runs.clear();
+    }
+
+    /// Remove and split any tracked physical backing runs overlapping `[range_start, range_end)`.
+    pub(super) fn clear_physical_range(&mut self, range_start: usize, range_end: usize) {
+        if range_start >= range_end || self.physical_runs.is_empty() {
+            return;
+        }
+        let mut overlapping: Vec<(usize, PhysicalBackingRun)> = Vec::new();
+        if let Some((&prev_start, prev_run)) = self.physical_runs.range(..range_start).next_back()
+            && prev_start.saturating_add(prev_run.len) > range_start
+        {
+            overlapping.push((prev_start, prev_run.clone()));
+        }
+        for (&start, run) in self.physical_runs.range(range_start..range_end) {
+            overlapping.push((start, run.clone()));
+        }
+        for (start, run) in overlapping {
+            self.physical_runs.remove(&start);
+            let end = start.saturating_add(run.len);
+            if start < range_start {
+                self.physical_runs.insert(
+                    start,
+                    PhysicalBackingRun {
+                        len: range_start - start,
+                        section: Arc::clone(&run.section),
+                        section_offset: run.section_offset,
+                    },
+                );
+            }
+            if end > range_end {
+                let delta = (range_end - start) as u64;
+                self.physical_runs.insert(
+                    range_end,
+                    PhysicalBackingRun {
+                        len: end - range_end,
+                        section: run.section,
+                        section_offset: run.section_offset.saturating_add(delta),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Replace tracked physical backing runs in `[rel_offset, rel_offset + total_len)` with
+    /// `runs` (each `run.va_offset` relative to `rel_offset`), coalescing adjacent runs.
+    pub(super) fn set_physical_runs(
+        &mut self,
+        rel_offset: usize,
+        total_len: usize,
+        runs: &[PhysicalMapping],
+    ) {
+        let Some(range_end) = rel_offset.checked_add(total_len) else {
+            return;
+        };
+        self.clear_physical_range(rel_offset, range_end);
+        for run in runs {
+            if run.len == 0 {
+                continue;
+            }
+            let Some(key) = rel_offset.checked_add(run.va_offset) else {
+                continue;
+            };
+            self.physical_runs.insert(
+                key,
+                PhysicalBackingRun {
+                    len: run.len,
+                    section: Arc::clone(&run.section),
+                    section_offset: run.section_offset,
+                },
+            );
+            self.coalesce_physical_run_at(key);
+        }
+    }
+
+    fn coalesce_physical_run_at(&mut self, key: usize) {
+        let Some(cur) = self.physical_runs.get(&key).cloned() else {
+            return;
+        };
+        let mut merged_key = key;
+        let mut merged = cur;
+
+        if let Some((&prev_key, prev)) = self.physical_runs.range(..merged_key).next_back()
+            && prev_key.checked_add(prev.len) == Some(merged_key)
+            && Arc::ptr_eq(&prev.section, &merged.section)
+            && prev.section_offset.checked_add(prev.len as u64) == Some(merged.section_offset)
+        {
+            merged = PhysicalBackingRun {
+                len: prev.len + merged.len,
+                section: Arc::clone(&prev.section),
+                section_offset: prev.section_offset,
+            };
+            self.physical_runs.remove(&merged_key);
+            merged_key = prev_key;
+            self.physical_runs.insert(merged_key, merged.clone());
+        }
+
+        if let Some(merged_end) = merged_key.checked_add(merged.len)
+            && let Some((&next_key, next)) = self.physical_runs.range(merged_end..).next()
+            && next_key == merged_end
+            && Arc::ptr_eq(&merged.section, &next.section)
+            && merged.section_offset.checked_add(merged.len as u64) == Some(next.section_offset)
+        {
+            merged.len += next.len;
+            self.physical_runs.remove(&next_key);
+            self.physical_runs.insert(merged_key, merged);
+        }
+    }
+
+    /// Resolve `[rel_offset, rel_offset + total_len)` into coalesced [`PhysicalMapping`] runs
+    /// with `va_offset` relative to `rel_offset`.
+    ///
+    /// Returns `None` if this allocation is not `MEM_PHYSICAL`, is a placeholder, or if any
+    /// page in the requested range is unmapped or unreadable.
+    pub(super) fn resolve_physical_subrange(
+        &self,
+        rel_offset: usize,
+        total_len: usize,
+    ) -> Option<Vec<PhysicalMapping>> {
+        if !self.is_physical
+            || self.is_placeholder
+            || total_len == 0
+            || !rel_offset.is_multiple_of(ALLOCATION_GRANULARITY)
+            || !total_len.is_multiple_of(ALLOCATION_GRANULARITY)
+        {
+            return None;
+        }
+        let end = rel_offset.checked_add(total_len)?;
+        if end > self.region.size() {
+            return None;
+        }
+        let first_page = rel_offset / self.page_size;
+        let last_page = end / self.page_size;
+        if !self.is_range_committed_and_readable(first_page..last_page) {
+            return None;
+        }
+        let mut cursor = rel_offset;
+        let mut out: Vec<PhysicalMapping> = Vec::new();
+        while cursor < end {
+            let (&run_start, run) = self.physical_runs.range(..=cursor).next_back()?;
+            let run_end = run_start.checked_add(run.len)?;
+            if run_end <= cursor {
+                return None;
+            }
+            let slice_end = end.min(run_end);
+            let slice_len = slice_end - cursor;
+            let delta = (cursor - run_start) as u64;
+            let sec_offset = run.section_offset.checked_add(delta)?;
+            let va_offset = cursor - rel_offset;
+            if let Some(last) = out.last_mut()
+                && Arc::ptr_eq(&last.section, &run.section)
+                && last.va_offset.checked_add(last.len) == Some(va_offset)
+                && last.section_offset.checked_add(last.len as u64) == Some(sec_offset)
+            {
+                last.len += slice_len;
+            } else {
+                out.push(PhysicalMapping {
+                    va_offset,
+                    len: slice_len,
+                    section: Arc::clone(&run.section),
+                    section_offset: sec_offset,
+                });
+            }
+            cursor = slice_end;
+        }
+        Some(out)
     }
 }
 
@@ -438,6 +644,7 @@ impl KernelContext {
                 xmem_flags: 0,
                 page_count,
                 runs: GuestAllocation::new_runs(page_count, PageState::UNCOMMITTED),
+                physical_runs: BTreeMap::new(),
                 page_size,
             };
 
@@ -640,6 +847,7 @@ impl KernelContext {
             xmem_flags,
             page_count,
             runs: GuestAllocation::new_runs(page_count, PageState::UNCOMMITTED),
+            physical_runs: BTreeMap::new(),
             page_size,
         };
         let mut guard = self
@@ -751,6 +959,7 @@ impl KernelContext {
                 },
             );
         }
+        alloc.set_physical_runs(rel_offset, total_len, runs);
         set_last_error(ERROR_SUCCESS);
         PhysicalMapTargetOutcome::Mapped
     }
@@ -820,8 +1029,274 @@ impl KernelContext {
         let first_idx = rel_offset / page_size;
         let last_idx = (rel_offset + total_len) / page_size;
         alloc.set_range_state(first_idx..last_idx, PageState::UNCOMMITTED);
+        alloc.clear_physical_range(rel_offset, rel_offset + total_len);
         set_last_error(ERROR_SUCCESS);
         PhysicalMapTargetOutcome::Mapped
+    }
+
+    /// Resolve a 64 KiB-aligned backing range `[backing_va, backing_va + total_len)` inside a
+    /// `MEM_PHYSICAL` reservation into coalesced [`PhysicalMapping`] runs.
+    ///
+    /// Returns `None` if any page in the range is unmapped, unreadable, out of bounds, or not
+    /// backed by a `MEM_PHYSICAL` reservation.
+    #[must_use]
+    pub fn resolve_physical_runs(
+        &self,
+        backing_va: usize,
+        total_len: usize,
+    ) -> Option<Vec<PhysicalMapping>> {
+        if backing_va == 0
+            || total_len == 0
+            || !backing_va.is_multiple_of(ALLOCATION_GRANULARITY)
+            || !total_len.is_multiple_of(ALLOCATION_GRANULARITY)
+        {
+            return None;
+        }
+        backing_va.checked_add(total_len)?;
+        let guard = self
+            .virtual_memory
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let alloc = guard.find_containing(backing_va, total_len)?;
+        let rel_offset = backing_va - alloc.region.base();
+        alloc.resolve_physical_subrange(rel_offset, total_len)
+    }
+
+    /// Atomically validate and apply a batch of Xbox GPU virtual-memory page mapping operations.
+    ///
+    /// Every destination range and source backing range is validated and resolved under the
+    /// `virtual_memory` write lock before any OS mapping mutation occurs, so a failing trailing
+    /// operation leaves all prior mappings untouched.
+    pub fn apply_xbox_page_mappings(&self, ops: &[PhysicalPageMappingOp]) -> bool {
+        if ops.is_empty() {
+            return true;
+        }
+        enum PreparedOp {
+            Map {
+                dest_base: usize,
+                reservation_base: usize,
+                rel_offset: usize,
+                total_len: usize,
+                page_size: usize,
+                runs: Vec<PhysicalMapping>,
+            },
+            Unmap {
+                dest_base: usize,
+                reservation_base: usize,
+                rel_offset: usize,
+                total_len: usize,
+                page_size: usize,
+            },
+        }
+
+        let mut guard = self
+            .virtual_memory
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut prepared = Vec::with_capacity(ops.len());
+
+        for op in ops {
+            match *op {
+                PhysicalPageMappingOp::Map {
+                    dest_va,
+                    backing_va,
+                    byte_len,
+                } => {
+                    let (Ok(dest), Ok(backing), Ok(total_len)) = (
+                        usize::try_from(dest_va),
+                        usize::try_from(backing_va),
+                        usize::try_from(byte_len),
+                    ) else {
+                        set_last_error(ERROR_INVALID_PARAMETER);
+                        return false;
+                    };
+                    if dest == 0
+                        || backing == 0
+                        || total_len == 0
+                        || !dest.is_multiple_of(ALLOCATION_GRANULARITY)
+                        || !backing.is_multiple_of(ALLOCATION_GRANULARITY)
+                        || !total_len.is_multiple_of(ALLOCATION_GRANULARITY)
+                    {
+                        set_last_error(ERROR_INVALID_PARAMETER);
+                        return false;
+                    }
+                    let (Some(dest_end), Some(_)) =
+                        (dest.checked_add(total_len), backing.checked_add(total_len))
+                    else {
+                        set_last_error(ERROR_INVALID_PARAMETER);
+                        return false;
+                    };
+                    if guard.has_overlapping_pin(dest, dest_end) {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    }
+                    let Some((dest_base, reservation_base, page_size)) =
+                        guard.find_containing(dest, total_len).and_then(|a| {
+                            (a.is_physical && !a.is_placeholder).then_some((
+                                a.region.base(),
+                                a.reservation_base,
+                                a.page_size,
+                            ))
+                        })
+                    else {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    };
+                    if !guard.reservations.contains_key(&reservation_base) {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    }
+                    let Some(runs) = guard.find_containing(backing, total_len).and_then(|src| {
+                        let src_rel = backing - src.region.base();
+                        src.resolve_physical_subrange(src_rel, total_len)
+                    }) else {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    };
+                    prepared.push(PreparedOp::Map {
+                        dest_base,
+                        reservation_base,
+                        rel_offset: dest - dest_base,
+                        total_len,
+                        page_size,
+                        runs,
+                    });
+                }
+                PhysicalPageMappingOp::Unmap { dest_va, byte_len } => {
+                    let (Ok(dest), Ok(total_len)) =
+                        (usize::try_from(dest_va), usize::try_from(byte_len))
+                    else {
+                        set_last_error(ERROR_INVALID_PARAMETER);
+                        return false;
+                    };
+                    if dest == 0
+                        || total_len == 0
+                        || !dest.is_multiple_of(ALLOCATION_GRANULARITY)
+                        || !total_len.is_multiple_of(ALLOCATION_GRANULARITY)
+                    {
+                        set_last_error(ERROR_INVALID_PARAMETER);
+                        return false;
+                    }
+                    let Some(dest_end) = dest.checked_add(total_len) else {
+                        set_last_error(ERROR_INVALID_PARAMETER);
+                        return false;
+                    };
+                    if guard.has_overlapping_pin(dest, dest_end) {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    }
+                    let Some((dest_base, reservation_base, page_size)) =
+                        guard.find_containing(dest, total_len).and_then(|a| {
+                            (a.is_physical && !a.is_placeholder).then_some((
+                                a.region.base(),
+                                a.reservation_base,
+                                a.page_size,
+                            ))
+                        })
+                    else {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    };
+                    if !guard.reservations.contains_key(&reservation_base) {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    }
+                    prepared.push(PreparedOp::Unmap {
+                        dest_base,
+                        reservation_base,
+                        rel_offset: dest - dest_base,
+                        total_len,
+                        page_size,
+                    });
+                }
+            }
+        }
+
+        for op in prepared {
+            match op {
+                PreparedOp::Map {
+                    dest_base,
+                    reservation_base,
+                    rel_offset,
+                    total_len,
+                    page_size,
+                    runs,
+                } => {
+                    let Some(host_region) = guard.host_region_for(reservation_base) else {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    };
+                    let host_offset = (dest_base - reservation_base) + rel_offset;
+                    let host_runs: Vec<PhysicalMapping> = runs
+                        .iter()
+                        .map(|r| PhysicalMapping {
+                            va_offset: host_offset + r.va_offset,
+                            len: r.len,
+                            section: Arc::clone(&r.section),
+                            section_offset: r.section_offset,
+                        })
+                        .collect();
+                    if self
+                        .memory
+                        .map_physical_runs(&host_region, host_offset, total_len, &host_runs)
+                        .is_err()
+                    {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    }
+                    let Some(alloc) = guard.allocations.get_mut(&dest_base) else {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    };
+                    let first_idx = rel_offset / page_size;
+                    let last_idx = (rel_offset + total_len) / page_size;
+                    alloc.set_range_state(first_idx..last_idx, PageState::UNCOMMITTED);
+                    for run in &runs {
+                        let r_first = (rel_offset + run.va_offset) / page_size;
+                        let r_last = (rel_offset + run.va_offset + run.len) / page_size;
+                        alloc.set_range_state(
+                            r_first..r_last,
+                            PageState {
+                                committed: true,
+                                protection: PAGE_READWRITE,
+                            },
+                        );
+                    }
+                    alloc.set_physical_runs(rel_offset, total_len, &runs);
+                }
+                PreparedOp::Unmap {
+                    dest_base,
+                    reservation_base,
+                    rel_offset,
+                    total_len,
+                    page_size,
+                } => {
+                    let Some(host_region) = guard.host_region_for(reservation_base) else {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    };
+                    let host_offset = (dest_base - reservation_base) + rel_offset;
+                    if self
+                        .memory
+                        .unmap_physical(&host_region, host_offset, total_len)
+                        .is_err()
+                    {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    }
+                    let Some(alloc) = guard.allocations.get_mut(&dest_base) else {
+                        set_last_error(ERROR_INVALID_ADDRESS);
+                        return false;
+                    };
+                    let first_idx = rel_offset / page_size;
+                    let last_idx = (rel_offset + total_len) / page_size;
+                    alloc.set_range_state(first_idx..last_idx, PageState::UNCOMMITTED);
+                    alloc.clear_physical_range(rel_offset, rel_offset + total_len);
+                }
+            }
+        }
+        set_last_error(ERROR_SUCCESS);
+        true
     }
 
     /// Replace an exact placeholder piece for `XMemVirtualAlloc` with
@@ -1420,6 +1895,12 @@ impl KernelContext {
             }
             if let Some(alloc) = guard.allocations.get_mut(&base) {
                 alloc.set_range_state(first_idx..last_idx, PageState::UNCOMMITTED);
+                if alloc.is_physical
+                    && page_start.is_multiple_of(ALLOCATION_GRANULARITY)
+                    && page_end.is_multiple_of(ALLOCATION_GRANULARITY)
+                {
+                    alloc.clear_physical_range(page_start, page_end);
+                }
             }
             set_last_error(ERROR_SUCCESS);
             return true;
@@ -1450,4 +1931,227 @@ pub(super) fn align_down_usize(val: usize, align: usize) -> usize {
 pub(super) fn align_up_usize(val: usize, align: usize) -> Option<usize> {
     let mask = align - 1;
     val.checked_add(mask).map(|v| v & !mask)
+}
+
+#[cfg(test)]
+mod physical_backing_tests {
+    use std::sync::Arc;
+
+    use nyxia_os::{
+        ALLOCATION_GRANULARITY, HostClock, HostMemory, PhysicalMapping, PhysicalSection,
+        default_clock, default_memory,
+    };
+    use nyxia_vfs::{LooseDirVfs, TitleVfs};
+
+    use super::{
+        KernelContext, PAGE_NOACCESS, PAGE_READWRITE, PhysicalMapTargetOutcome,
+        PhysicalPageMappingOp,
+    };
+
+    fn test_kernel() -> Arc<KernelContext> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-hle-vm-map-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vfs: Arc<dyn TitleVfs> = Arc::new(LooseDirVfs::open(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let mem: Arc<dyn HostMemory> = Arc::from(default_memory());
+        let clock: Arc<dyn HostClock> = Arc::from(default_clock());
+        KernelContext::new(vfs, mem, clock)
+    }
+
+    #[test]
+    fn physical_backing_runs_split_coalesce_cross_section_and_release() {
+        let ctx = test_kernel();
+        let pages = 6usize;
+        let total = pages * ALLOCATION_GRANULARITY;
+
+        let backing = ctx.virtual_alloc_physical(0, total, 0);
+        let dest = ctx.virtual_alloc_physical(0, total, 0);
+        assert_ne!(backing, 0);
+        assert_ne!(dest, 0);
+
+        // Two distinct sections backing pages 0..3 and 3..6 (cross-section boundary).
+        let sec_a = Arc::new(PhysicalSection::allocate(3 * ALLOCATION_GRANULARITY).unwrap());
+        let sec_b = Arc::new(PhysicalSection::allocate(3 * ALLOCATION_GRANULARITY).unwrap());
+        let runs = [
+            PhysicalMapping {
+                va_offset: 0,
+                len: 3 * ALLOCATION_GRANULARITY,
+                section: Arc::clone(&sec_a),
+                section_offset: 0,
+            },
+            PhysicalMapping {
+                va_offset: 3 * ALLOCATION_GRANULARITY,
+                len: 3 * ALLOCATION_GRANULARITY,
+                section: Arc::clone(&sec_b),
+                section_offset: 0,
+            },
+        ];
+        assert_eq!(
+            ctx.map_physical_runs(backing, total, &runs),
+            PhysicalMapTargetOutcome::Mapped
+        );
+
+        // Resolving across the section boundary yields 2 contiguous runs tiling 0..4*64K.
+        let cross = ctx
+            .resolve_physical_runs(
+                backing + 2 * ALLOCATION_GRANULARITY,
+                3 * ALLOCATION_GRANULARITY,
+            )
+            .expect("cross-section backing span must resolve");
+        assert_eq!(cross.len(), 2);
+        assert_eq!(cross[0].va_offset, 0);
+        assert_eq!(cross[0].len, ALLOCATION_GRANULARITY);
+        assert_eq!(cross[0].section_offset, (2 * ALLOCATION_GRANULARITY) as u64);
+        assert!(Arc::ptr_eq(&cross[0].section, &sec_a));
+        assert_eq!(cross[1].va_offset, ALLOCATION_GRANULARITY);
+        assert_eq!(cross[1].len, 2 * ALLOCATION_GRANULARITY);
+        assert_eq!(cross[1].section_offset, 0);
+        assert!(Arc::ptr_eq(&cross[1].section, &sec_b));
+
+        // Alias all 6 pages into `dest`.
+        assert!(ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest as u64,
+            backing_va: backing as u64,
+            byte_len: total as u64,
+        }]));
+        for p in 0..pages {
+            unsafe {
+                *(backing as *mut u8).add(p * ALLOCATION_GRANULARITY) = 0x40 + p as u8;
+                assert_eq!(
+                    *(dest as *const u8).add(p * ALLOCATION_GRANULARITY),
+                    0x40 + p as u8
+                );
+            }
+        }
+
+        // Unmap interior slice (pages 2..4) and verify split geometry & surviving data.
+        assert!(
+            ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Unmap {
+                dest_va: (dest + 2 * ALLOCATION_GRANULARITY) as u64,
+                byte_len: (2 * ALLOCATION_GRANULARITY) as u64,
+            }])
+        );
+        let left = ctx.query_virtual_allocation(dest).unwrap();
+        assert_eq!(left.region_base, dest);
+        assert_eq!(left.region_size, 2 * ALLOCATION_GRANULARITY);
+        assert!(left.committed);
+        assert_eq!(left.protection, PAGE_READWRITE);
+        let hole = ctx
+            .query_virtual_allocation(dest + 2 * ALLOCATION_GRANULARITY)
+            .unwrap();
+        assert_eq!(hole.region_base, dest + 2 * ALLOCATION_GRANULARITY);
+        assert_eq!(hole.region_size, 2 * ALLOCATION_GRANULARITY);
+        assert!(!hole.committed);
+        assert_eq!(hole.protection, PAGE_NOACCESS);
+        let right = ctx
+            .query_virtual_allocation(dest + 4 * ALLOCATION_GRANULARITY)
+            .unwrap();
+        assert_eq!(right.region_base, dest + 4 * ALLOCATION_GRANULARITY);
+        assert_eq!(right.region_size, 2 * ALLOCATION_GRANULARITY);
+        assert!(right.committed);
+        assert_eq!(right.protection, PAGE_READWRITE);
+
+        // Surviving pages remain live-aliased.
+        for p in [0usize, 1, 4, 5] {
+            unsafe {
+                let marker = 0x90 + p as u8;
+                *(backing as *mut u8).add(p * ALLOCATION_GRANULARITY) = marker;
+                assert_eq!(*(dest as *const u8).add(p * ALLOCATION_GRANULARITY), marker);
+            }
+        }
+
+        // Check `physical_runs` splits cleanly inside `dest`.
+        {
+            let guard = ctx.virtual_memory.read().unwrap();
+            let alloc = guard.allocations.get(&dest).unwrap();
+            let keys: Vec<usize> = alloc.physical_runs.keys().copied().collect();
+            assert_eq!(
+                keys,
+                vec![0, 4 * ALLOCATION_GRANULARITY],
+                "interior unmap must leave prefix and suffix runs"
+            );
+            assert_eq!(alloc.physical_runs[&0].len, 2 * ALLOCATION_GRANULARITY);
+            assert!(Arc::ptr_eq(&alloc.physical_runs[&0].section, &sec_a));
+            assert_eq!(alloc.physical_runs[&0].section_offset, 0);
+            assert_eq!(
+                alloc.physical_runs[&(4 * ALLOCATION_GRANULARITY)].len,
+                2 * ALLOCATION_GRANULARITY
+            );
+            assert!(Arc::ptr_eq(
+                &alloc.physical_runs[&(4 * ALLOCATION_GRANULARITY)].section,
+                &sec_b
+            ));
+            assert_eq!(
+                alloc.physical_runs[&(4 * ALLOCATION_GRANULARITY)].section_offset,
+                ALLOCATION_GRANULARITY as u64
+            );
+        }
+
+        // Remap hole (pages 2..4) and verify coalescing back to exactly 2 section runs.
+        assert!(ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: (dest + 2 * ALLOCATION_GRANULARITY) as u64,
+            backing_va: (backing + 2 * ALLOCATION_GRANULARITY) as u64,
+            byte_len: (2 * ALLOCATION_GRANULARITY) as u64,
+        }]));
+        {
+            let guard = ctx.virtual_memory.read().unwrap();
+            let alloc = guard.allocations.get(&dest).unwrap();
+            let keys: Vec<usize> = alloc.physical_runs.keys().copied().collect();
+            assert_eq!(keys, vec![0, 3 * ALLOCATION_GRANULARITY]);
+        }
+
+        // Partial unmap of the backing pool (pages 1..3):
+        // - `dest` keeps its own Arc<PhysicalSection> refs and remains intact
+        // - unmapped backing hole fails `resolve_physical_runs`
+        // - atomic batch with valid op 0 + unmapped backing op 1 leaves `dest` untouched
+        assert_eq!(
+            ctx.unmap_physical_range(backing + ALLOCATION_GRANULARITY, 2 * ALLOCATION_GRANULARITY),
+            PhysicalMapTargetOutcome::Mapped
+        );
+        assert!(
+            ctx.resolve_physical_runs(backing + ALLOCATION_GRANULARITY, ALLOCATION_GRANULARITY)
+                .is_none()
+        );
+        assert!(
+            ctx.resolve_physical_runs(backing, ALLOCATION_GRANULARITY)
+                .is_some()
+        );
+        assert!(
+            ctx.resolve_physical_runs(
+                backing + 3 * ALLOCATION_GRANULARITY,
+                3 * ALLOCATION_GRANULARITY
+            )
+            .is_some()
+        );
+        assert!(!ctx.apply_xbox_page_mappings(&[
+            PhysicalPageMappingOp::Unmap {
+                dest_va: dest as u64,
+                byte_len: ALLOCATION_GRANULARITY as u64,
+            },
+            PhysicalPageMappingOp::Map {
+                dest_va: (dest + ALLOCATION_GRANULARITY) as u64,
+                backing_va: (backing + ALLOCATION_GRANULARITY) as u64,
+                byte_len: ALLOCATION_GRANULARITY as u64,
+            },
+        ]));
+        assert!(ctx.query_virtual_allocation(dest).unwrap().committed);
+        assert!(
+            ctx.query_virtual_allocation(dest + 2 * ALLOCATION_GRANULARITY)
+                .unwrap()
+                .committed
+        );
+
+        assert!(ctx.virtual_free(dest, 0, super::MEM_RELEASE));
+        assert!(ctx.virtual_free(backing, 0, super::MEM_RELEASE));
+        assert!(
+            ctx.resolve_physical_runs(backing, ALLOCATION_GRANULARITY)
+                .is_none()
+        );
+    }
 }
