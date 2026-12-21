@@ -149,6 +149,15 @@ struct Cli {
     #[arg(long = "dump-first-nonblack-frame", value_name = "PATH")]
     dump_first_nonblack_frame: Option<PathBuf>,
 
+    /// Save the final presented RGBA8 frame from --boot-probe as a PNG (persisted once at shutdown).
+    #[arg(long = "dump-last-frame", value_name = "PATH")]
+    dump_last_frame: Option<PathBuf>,
+
+    /// Save the first published RGBA8 frame with frame_index >= FRAME from --boot-probe as a PNG
+    /// (repeatable; format `<FRAME=PATH>`).
+    #[arg(long = "dump-frame-at", value_name = "FRAME=PATH")]
+    dump_frame_at: Vec<String>,
+
     /// Persist Vulkan VkPipelineCache bytes to PATH across --boot-probe or GUI sessions.
     #[arg(long = "pipeline-cache", value_name = "PATH")]
     pipeline_cache: Option<PathBuf>,
@@ -248,6 +257,7 @@ fn main() -> Result<()> {
         } else {
             boot_summary::BootVerbosity::Normal
         };
+        let dump_frame_at = parse_dump_frame_at_args(&cli.dump_frame_at)?;
         let opts = boot_cli::BootProbeCliOptions {
             path: &path,
             entry: cli.entry.as_deref(),
@@ -261,6 +271,8 @@ fn main() -> Result<()> {
             d3d12_trace_enabled,
             dump_first_frame: cli.dump_first_frame.as_deref(),
             dump_first_nonblack_frame: cli.dump_first_nonblack_frame.as_deref(),
+            dump_last_frame: cli.dump_last_frame.as_deref(),
+            dump_frame_at: &dump_frame_at,
             pipeline_cache: cli.pipeline_cache.as_deref(),
             shader_cache: cli.shader_cache.as_deref(),
         };
@@ -424,6 +436,31 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         validate_file_path(path, "--dump-first-nonblack-frame")?;
     }
 
+    if cli.dump_last_frame.is_some() && cli.boot_probe.is_none() {
+        bail!("--dump-last-frame requires --boot-probe");
+    }
+
+    if let Some(path) = &cli.dump_last_frame {
+        validate_file_path(path, "--dump-last-frame")?;
+    }
+
+    if !cli.dump_frame_at.is_empty() && cli.boot_probe.is_none() {
+        bail!("--dump-frame-at requires --boot-probe");
+    }
+
+    if !cli.dump_frame_at.is_empty() {
+        let parsed = parse_dump_frame_at_args(&cli.dump_frame_at)?;
+        if let Some(last_path) = &cli.dump_last_frame {
+            let last_key = normalize_output_path_key(last_path);
+            if parsed
+                .iter()
+                .any(|(_, p)| normalize_output_path_key(p) == last_key)
+            {
+                bail!("--dump-frame-at and --dump-last-frame must use distinct output paths");
+            }
+        }
+    }
+
     if cli.pipeline_cache.is_some() && modes > 0 && cli.boot_probe.is_none() {
         bail!("--pipeline-cache requires --boot-probe or GUI mode");
     }
@@ -441,6 +478,41 @@ fn validate_cli(cli: &Cli) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn normalize_output_path_key(path: &std::path::Path) -> PathBuf {
+    path.components()
+        .filter(|component| !matches!(component, std::path::Component::CurDir))
+        .collect()
+}
+
+fn parse_dump_frame_at_args(raw_args: &[String]) -> Result<Vec<(u64, PathBuf)>> {
+    let mut targets = Vec::with_capacity(raw_args.len());
+    for raw in raw_args {
+        let Some((frame_str, path_str)) = raw.split_once('=') else {
+            bail!("--dump-frame-at must use FRAME=PATH format");
+        };
+        if frame_str.is_empty() || !frame_str.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("--dump-frame-at frame index must be a valid u64");
+        }
+        let frame_index = frame_str
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("--dump-frame-at frame index must be a valid u64"))?;
+        let path = PathBuf::from(path_str);
+        validate_file_path(&path, "--dump-frame-at")?;
+        targets.push((frame_index, path));
+    }
+    targets.sort_by_key(|(frame_index, _)| *frame_index);
+    if targets.windows(2).any(|w| w[0].0 == w[1].0) {
+        bail!("--dump-frame-at contains duplicate frame index");
+    }
+    let mut seen_paths = std::collections::BTreeSet::new();
+    for (_, path) in &targets {
+        if !seen_paths.insert(normalize_output_path_key(path)) {
+            bail!("--dump-frame-at contains duplicate output path");
+        }
+    }
+    Ok(targets)
 }
 
 fn validate_file_path(path: &std::path::Path, flag: &str) -> Result<()> {
@@ -783,6 +855,8 @@ mod tests {
         assert!(text.contains("--probe-summary-json"), "{text}");
         assert!(text.contains("--dump-first-frame"), "{text}");
         assert!(text.contains("--dump-first-nonblack-frame"), "{text}");
+        assert!(text.contains("--dump-last-frame"), "{text}");
+        assert!(text.contains("--dump-frame-at"), "{text}");
         assert!(text.contains("--pipeline-cache"), "{text}");
         assert!(text.contains("--scan-dxil"), "{text}");
         assert!(text.contains("--spirv-val"), "{text}");
@@ -930,6 +1004,8 @@ mod tests {
             vec!["--probe-summary-json", "p.json"],
             vec!["--dump-first-frame", "f.png"],
             vec!["--dump-first-nonblack-frame", "nb.png"],
+            vec!["--dump-last-frame", "last.png"],
+            vec!["--dump-frame-at", "10=f10.png"],
             vec!["--pipeline-cache", "cache.bin"],
         ] {
             let mut args = vec!["nyxia-app", "--scan-dxil", "in.szvd"];
@@ -1088,6 +1164,259 @@ mod tests {
                 Some(PathBuf::from("nonblack.png"))
             );
         }
+    }
+
+    #[test]
+    fn cli_validates_dump_last_frame_flag() {
+        for args in [
+            vec!["nyxia-app", "--dump-last-frame", "last.png"],
+            vec![
+                "nyxia-app",
+                "--dry-run-boot",
+                "title.szvd",
+                "--dump-last-frame",
+                "last.png",
+            ],
+            vec!["nyxia-app", "--bench", "--dump-last-frame", "last.png"],
+        ] {
+            let cli = Cli::parse_from(args);
+            assert_eq!(
+                validate_cli(&cli).unwrap_err().to_string(),
+                "--dump-last-frame requires --boot-probe"
+            );
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "nyxia-app",
+                "--boot-probe",
+                "title.szvd",
+                "--dump-last-frame"
+            ])
+            .is_err()
+        );
+
+        let root = std::path::MAIN_SEPARATOR.to_string();
+        for bad in ["", root.as_str(), "out/dir/", "out\\dir\\", "/", "."] {
+            let mut cli = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd"]);
+            cli.dump_last_frame = Some(PathBuf::from(bad));
+            assert_eq!(
+                validate_cli(&cli).unwrap_err().to_string(),
+                "--dump-last-frame path must name a file",
+                "for {bad:?}"
+            );
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nyxia-cli-dump-last-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--dump-last-frame",
+            tmp_dir.to_str().unwrap(),
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--dump-last-frame path must name a file, not a directory"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        for stage in ["map", "init", "entry"] {
+            let cli = Cli::parse_from([
+                "nyxia-app",
+                "--boot-probe",
+                "title.szvd",
+                "--stage",
+                stage,
+                "--dump-last-frame",
+                "last.png",
+            ]);
+            assert!(validate_cli(&cli).is_ok(), "stage={stage}");
+            assert_eq!(cli.dump_last_frame, Some(PathBuf::from("last.png")));
+        }
+    }
+
+    #[test]
+    fn cli_validates_dump_frame_at_flag_and_parsing() {
+        for args in [
+            vec!["nyxia-app", "--dump-frame-at", "10=f10.png"],
+            vec![
+                "nyxia-app",
+                "--dry-run-boot",
+                "title.szvd",
+                "--dump-frame-at",
+                "10=f10.png",
+            ],
+            vec!["nyxia-app", "--bench", "--dump-frame-at", "10=f10.png"],
+        ] {
+            let cli = Cli::parse_from(args);
+            assert_eq!(
+                validate_cli(&cli).unwrap_err().to_string(),
+                "--dump-frame-at requires --boot-probe"
+            );
+        }
+
+        assert!(
+            Cli::try_parse_from(["nyxia-app", "--boot-probe", "title.szvd", "--dump-frame-at"])
+                .is_err()
+        );
+
+        for bad in ["10", "no_equals.png"] {
+            let cli = Cli::parse_from([
+                "nyxia-app",
+                "--boot-probe",
+                "title.szvd",
+                "--dump-frame-at",
+                bad,
+            ]);
+            assert_eq!(
+                validate_cli(&cli).unwrap_err().to_string(),
+                "--dump-frame-at must use FRAME=PATH format",
+                "for {bad:?}"
+            );
+        }
+
+        for bad in [
+            "=f.png",
+            "abc=f.png",
+            "-1=f.png",
+            "+1=f.png",
+            "18446744073709551616=f.png",
+            "10.5=f.png",
+        ] {
+            let cli = Cli::parse_from([
+                "nyxia-app",
+                "--boot-probe",
+                "title.szvd",
+                &format!("--dump-frame-at={bad}"),
+            ]);
+            assert_eq!(
+                validate_cli(&cli).unwrap_err().to_string(),
+                "--dump-frame-at frame index must be a valid u64",
+                "for {bad:?}"
+            );
+        }
+
+        let root = std::path::MAIN_SEPARATOR.to_string();
+        for bad in [
+            "5=",
+            &format!("5={root}"),
+            "5=out/dir/",
+            "5=out\\dir\\",
+            "5=/",
+            "5=.",
+        ] {
+            let cli = Cli::parse_from([
+                "nyxia-app",
+                "--boot-probe",
+                "title.szvd",
+                "--dump-frame-at",
+                bad,
+            ]);
+            assert_eq!(
+                validate_cli(&cli).unwrap_err().to_string(),
+                "--dump-frame-at path must name a file",
+                "for {bad:?}"
+            );
+        }
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("nyxia-cli-dump-at-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--dump-frame-at",
+            &format!("5={}", tmp_dir.to_str().unwrap()),
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--dump-frame-at path must name a file, not a directory"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Duplicate frame index rejected.
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--dump-frame-at",
+            "10=a.png",
+            "--dump-frame-at",
+            "10=b.png",
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--dump-frame-at contains duplicate frame index"
+        );
+
+        // Duplicate output paths across --dump-frame-at entries rejected.
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--dump-frame-at",
+            "10=out/same.png",
+            "--dump-frame-at",
+            "20=./out/same.png",
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--dump-frame-at contains duplicate output path"
+        );
+
+        // Output path shared between --dump-frame-at and --dump-last-frame rejected.
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--dump-last-frame",
+            "out/shared.png",
+            "--dump-frame-at",
+            "20=./out/shared.png",
+        ]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--dump-frame-at and --dump-last-frame must use distinct output paths"
+        );
+
+        // Valid repeatable args sort by target frame and preserve `=` inside file paths.
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--stage",
+            "entry",
+            "--dump-first-frame",
+            "f0.png",
+            "--dump-first-nonblack-frame",
+            "nb.png",
+            "--dump-last-frame",
+            "last.png",
+            "--dump-frame-at",
+            "500=out/a=b.png",
+            "--dump-frame-at",
+            "0=out/zero.png",
+            "--dump-frame-at",
+            "100=out/mid.png",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
+        let parsed = parse_dump_frame_at_args(&cli.dump_frame_at).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                (0, PathBuf::from("out/zero.png")),
+                (100, PathBuf::from("out/mid.png")),
+                (500, PathBuf::from("out/a=b.png")),
+            ]
+        );
     }
 
     #[test]

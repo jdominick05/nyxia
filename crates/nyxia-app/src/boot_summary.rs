@@ -380,6 +380,21 @@ impl ShaderCacheSummary {
     }
 }
 
+/// Privacy-safe summary entry for a single `--dump-frame-at <FRAME=PATH>` target.
+///
+/// Intentionally contains no host file path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FrameAtDumpSummary {
+    /// Requested minimum frame index (`FRAME` from `--dump-frame-at`).
+    pub(crate) target_frame: u64,
+    /// Whether this target was successfully persisted as a valid PNG.
+    pub(crate) dumped: bool,
+    /// Actual presented `frame_index` captured (`>= target_frame`), or `null` if not captured.
+    pub(crate) captured_frame_index: Option<u64>,
+    /// Pixel dimensions `[width, height]` of the captured frame, or `null` if not captured.
+    pub(crate) dimensions: Option<[u32; 2]>,
+}
+
 /// Deterministic, privacy-safe summary written by `--probe-summary-json <PATH>` (schema v1).
 ///
 /// Field declaration order is the JSON serialization order. The summary intentionally contains
@@ -427,6 +442,18 @@ pub(crate) struct BootProbeSummary {
     /// Zero-based presented frame index of the dumped first non-black frame, or `null` if none was dumped.
     #[serde(default)]
     pub(crate) first_nonblack_frame_index: Option<u64>,
+    /// Whether `--dump-last-frame` successfully persisted the final presented frame as a valid PNG.
+    #[serde(default)]
+    pub(crate) last_frame_dumped: bool,
+    /// Pixel dimensions `[width, height]` of the dumped final frame, or `null` if none was dumped.
+    #[serde(default)]
+    pub(crate) last_frame_dimensions: Option<[u32; 2]>,
+    /// Presented `frame_index` of the dumped final frame, or `null` if none was dumped.
+    #[serde(default)]
+    pub(crate) last_frame_index: Option<u64>,
+    /// Per-target privacy-safe outcomes for `--dump-frame-at <FRAME=PATH>` (no host file paths).
+    #[serde(default)]
+    pub(crate) frame_at_dumps: Vec<FrameAtDumpSummary>,
     /// GPU execution milestone counters observed during the probe.
     #[serde(default)]
     pub(crate) gpu_milestones: BootGpuMilestonesSummary,
@@ -479,6 +506,10 @@ impl BootProbeSummary {
             first_nonblack_frame_dumped: false,
             first_nonblack_frame_dimensions: None,
             first_nonblack_frame_index: None,
+            last_frame_dumped: false,
+            last_frame_dimensions: None,
+            last_frame_index: None,
+            frame_at_dumps: Vec::new(),
             gpu_milestones: BootGpuMilestonesSummary::default(),
             host_resources: None,
             fssm_shader_compilation: FssmShaderCompilationSummary::default(),
@@ -551,8 +582,26 @@ pub(crate) fn verbose_diagnostic_line(summary: &BootProbeSummary) -> String {
     } else {
         String::new()
     };
+    let last_suffix = if summary.last_frame_dumped {
+        let mut s = " last_frame_dumped=true".to_string();
+        if let Some([w, h]) = summary.last_frame_dimensions {
+            s.push_str(&format!(" last_frame_dims={w}x{h}"));
+        }
+        if let Some(idx) = summary.last_frame_index {
+            s.push_str(&format!(" last_frame_index={idx}"));
+        }
+        s
+    } else {
+        String::new()
+    };
+    let frame_at_suffix = if !summary.frame_at_dumps.is_empty() {
+        let dumped = summary.frame_at_dumps.iter().filter(|e| e.dumped).count();
+        format!(" frame_at_dumped={dumped}/{}", summary.frame_at_dumps.len())
+    } else {
+        String::new()
+    };
     format!(
-        "{BOOT_SUMMARY_TAG} diagnostic stage={} status={}{} timeout_ms={} elapsed_ms={} gpu_runtime={} host_fault_logs={} guest_faults={} guest_breakpoints={} d3d12_trace_enabled={} hle_trace_requested={} hle_recent_calls_retained={} frames_presented={} first_frame_dumped={}{dims_suffix}{nonblack_suffix}\n",
+        "{BOOT_SUMMARY_TAG} diagnostic stage={} status={}{} timeout_ms={} elapsed_ms={} gpu_runtime={} host_fault_logs={} guest_faults={} guest_breakpoints={} d3d12_trace_enabled={} hle_trace_requested={} hle_recent_calls_retained={} frames_presented={} first_frame_dumped={}{dims_suffix}{nonblack_suffix}{last_suffix}{frame_at_suffix}\n",
         summary.stage.as_str(),
         summary.status.as_str(),
         exit_code_suffix(summary),
@@ -781,6 +830,10 @@ mod tests {
             first_nonblack_frame_dumped: false,
             first_nonblack_frame_dimensions: None,
             first_nonblack_frame_index: None,
+            last_frame_dumped: false,
+            last_frame_dimensions: None,
+            last_frame_index: None,
+            frame_at_dumps: Vec::new(),
             gpu_milestones: BootGpuMilestonesSummary::default(),
             host_resources: None,
             fssm_shader_compilation: FssmShaderCompilationSummary::default(),
@@ -873,6 +926,10 @@ mod tests {
             assert_eq!(value["first_nonblack_frame_dumped"], false);
             assert!(value["first_nonblack_frame_dimensions"].is_null());
             assert!(value["first_nonblack_frame_index"].is_null());
+            assert_eq!(value["last_frame_dumped"], false);
+            assert!(value["last_frame_dimensions"].is_null());
+            assert!(value["last_frame_index"].is_null());
+            assert_eq!(value["frame_at_dumps"], serde_json::json!([]));
             assert_eq!(value["gpu_milestones"]["successful_compute_psos"], 0);
             assert_eq!(value["gpu_milestones"]["successful_graphics_psos"], 0);
             assert_eq!(value["gpu_milestones"]["compute_dispatches"], 0);
@@ -909,12 +966,16 @@ mod tests {
                     "first_nonblack_frame_dimensions",
                     "first_nonblack_frame_dumped",
                     "first_nonblack_frame_index",
+                    "frame_at_dumps",
                     "frames_presented",
                     "fssm_shader_compilation",
                     "gpu_milestones",
                     "gpu_runtime",
                     "hle",
                     "host_resources",
+                    "last_frame_dimensions",
+                    "last_frame_dumped",
+                    "last_frame_index",
                     "schema_version",
                     "stage",
                     "status",
@@ -1003,6 +1064,10 @@ mod tests {
         assert_eq!(err_value["first_nonblack_frame_dumped"], false);
         assert!(err_value["first_nonblack_frame_dimensions"].is_null());
         assert!(err_value["first_nonblack_frame_index"].is_null());
+        assert_eq!(err_value["last_frame_dumped"], false);
+        assert!(err_value["last_frame_dimensions"].is_null());
+        assert!(err_value["last_frame_index"].is_null());
+        assert_eq!(err_value["frame_at_dumps"], serde_json::json!([]));
         assert_eq!(err_value["gpu_milestones"]["successful_compute_psos"], 0);
         assert_eq!(err_value["gpu_milestones"]["successful_graphics_psos"], 0);
         assert_eq!(err_value["gpu_milestones"]["compute_dispatches"], 0);
@@ -1056,6 +1121,10 @@ mod tests {
         assert!(!legacy.first_nonblack_frame_dumped);
         assert_eq!(legacy.first_nonblack_frame_dimensions, None);
         assert_eq!(legacy.first_nonblack_frame_index, None);
+        assert!(!legacy.last_frame_dumped);
+        assert_eq!(legacy.last_frame_dimensions, None);
+        assert_eq!(legacy.last_frame_index, None);
+        assert!(legacy.frame_at_dumps.is_empty());
         assert_eq!(legacy.gpu_milestones, BootGpuMilestonesSummary::default());
         assert_eq!(legacy.host_resources, None);
         assert_eq!(
@@ -1202,6 +1271,10 @@ mod tests {
             "first_nonblack_frame_dumped",
             "first_nonblack_frame_dimensions",
             "first_nonblack_frame_index",
+            "last_frame_dumped",
+            "last_frame_dimensions",
+            "last_frame_index",
+            "frame_at_dumps",
             "gpu_milestones",
             "host_resources",
             "fssm_shader_compilation",
@@ -1293,6 +1366,30 @@ mod tests {
         assert_eq!(
             render_boot_probe_stdout("", &dumped_nb, BootVerbosity::Verbose),
             dumped_nb_footer
+        );
+
+        let mut dumped_late = dumped_nb.clone();
+        dumped_late.last_frame_dumped = true;
+        dumped_late.last_frame_dimensions = Some([128, 64]);
+        dumped_late.last_frame_index = Some(42);
+        dumped_late.frame_at_dumps = vec![
+            FrameAtDumpSummary {
+                target_frame: 10,
+                dumped: true,
+                captured_frame_index: Some(12),
+                dimensions: Some([128, 64]),
+            },
+            FrameAtDumpSummary {
+                target_frame: 50,
+                dumped: false,
+                captured_frame_index: None,
+                dimensions: None,
+            },
+        ];
+        let dumped_late_footer = "[nyxia-boot] diagnostic stage=entry status=EXITED exit_code=42 timeout_ms=5000 elapsed_ms=17 gpu_runtime=cpu_only_hle host_fault_logs=1 guest_faults=2 guest_breakpoints=3 d3d12_trace_enabled=true hle_trace_requested=true hle_recent_calls_retained=5 frames_presented=3 first_frame_dumped=true first_frame_dims=64x32 first_nonblack_frame_dumped=true first_nonblack_frame_dims=64x32 first_nonblack_frame_index=2 last_frame_dumped=true last_frame_dims=128x64 last_frame_index=42 frame_at_dumped=1/2\n";
+        assert_eq!(
+            render_boot_probe_stdout("", &dumped_late, BootVerbosity::Verbose),
+            dumped_late_footer
         );
 
         // Timeout/Map omit exit_code and render exact field order.
