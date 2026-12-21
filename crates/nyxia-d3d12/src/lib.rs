@@ -29,6 +29,7 @@ mod dxil_console_mem;
 mod dxil_i64;
 mod dxil_ops;
 pub mod dxil_scan;
+pub mod enhanced_barriers;
 pub mod exports;
 pub mod fence;
 pub mod heap;

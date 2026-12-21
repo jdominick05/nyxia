@@ -31,6 +31,11 @@ use crate::com::{
     IID_ID3D12COMMAND_LIST, IID_ID3D12DEVICE_CHILD, IID_ID3D12GRAPHICS_COMMAND_LIST,
     IID_ID3D12OBJECT, IUnknownVtbl, S_OK, unknown_vtbl,
 };
+use crate::enhanced_barriers::{
+    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_TYPE_BUFFER,
+    D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, barrier_access_to_buffer_state,
+    barrier_layout_to_resource_state, decode_barrier_subresource_range,
+};
 use crate::heap::{
     CpuDescriptorSlot, DescriptorRegistry, HeapEntry, UavTextureSubresource, decode_gpu_handle,
 };
@@ -1470,10 +1475,20 @@ pub(crate) struct PendingB4g4r4a4Readback {
     extent: Extent3,
 }
 
+/// Deferred bottom-of-pipe guest-memory store recorded on Xbox command-list slots 71 and 72.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingBottomOfPipeWrite {
+    /// Atomic 32-bit `Release` store (`Write32BitValueBottomOfPipeX`, slot 71).
+    U32 { address: u64, value: u32 },
+    /// Atomic 64-bit `Release` store (`Write64BitValueBottomOfPipeX`, slot 72).
+    U64 { address: u64, value: u64 },
+}
+
 struct PendingB4g4r4a4Submission {
     host: Arc<dyn HostGpu>,
     fence: FenceId,
     value: u64,
+    destroy_fence_on_done: bool,
     readbacks: Vec<PendingB4g4r4a4Readback>,
 }
 
@@ -1549,9 +1564,71 @@ pub(crate) fn enqueue_b4g4r4a4_readbacks(
         host,
         fence,
         value,
+        destroy_fence_on_done: true,
         readbacks,
     });
     PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
+}
+
+/// Register a submitted batch of `DXGI_FORMAT_B4G4R4A4_UNORM` readbacks bound to a queue-owned
+/// shared timeline fence that must not be destroyed when the readback entry drains.
+pub(crate) fn enqueue_b4g4r4a4_readbacks_shared(
+    host: Arc<dyn HostGpu>,
+    fence: FenceId,
+    value: u64,
+    readbacks: Vec<PendingB4g4r4a4Readback>,
+) {
+    if readbacks.is_empty() {
+        return;
+    }
+    let mut guard = pending_b4g4r4a4_submissions()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.push(PendingB4g4r4a4Submission {
+        host,
+        fence,
+        value,
+        destroy_fence_on_done: false,
+        readbacks,
+    });
+    PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
+}
+
+/// Drain and repack any pending `B4G4R4A4` readbacks bound to `(host, fence)` with
+/// `sub.value <= completed_value` after the caller has already confirmed fence completion.
+pub(crate) fn flush_b4g4r4a4_readbacks_for_fence(
+    host: &Arc<dyn HostGpu>,
+    fence: FenceId,
+    completed_value: u64,
+) {
+    if PENDING_B4G4R4A4_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let ready: Vec<PendingB4g4r4a4Submission> = {
+        let mut guard = pending_b4g4r4a4_submissions()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut i = 0;
+        let mut drained = Vec::new();
+        while i < guard.len() {
+            let hits = Arc::ptr_eq(&guard[i].host, host)
+                && guard[i].fence == fence
+                && guard[i].value <= completed_value;
+            if hits {
+                drained.push(guard.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
+        drained
+    };
+    for sub in ready {
+        let _ = repack_b4g4r4a4_readbacks(sub.host.as_ref(), &sub.readbacks);
+        if sub.destroy_fence_on_done {
+            sub.host.destroy_fence(sub.fence);
+        }
+    }
 }
 
 /// Non-blockingly repack and retire any pending `B4G4R4A4` readbacks on `host` whose submission
@@ -1583,7 +1660,9 @@ pub(crate) fn flush_ready_b4g4r4a4_readbacks(host: &Arc<dyn HostGpu>) {
     };
     for sub in ready {
         let _ = repack_b4g4r4a4_readbacks(sub.host.as_ref(), &sub.readbacks);
-        sub.host.destroy_fence(sub.fence);
+        if sub.destroy_fence_on_done {
+            sub.host.destroy_fence(sub.fence);
+        }
     }
 }
 
@@ -1634,7 +1713,9 @@ pub(crate) fn flush_b4g4r4a4_readbacks_for_buffer(
         {
             first_err = Some(e);
         }
-        sub.host.destroy_fence(sub.fence);
+        if sub.destroy_fence_on_done {
+            sub.host.destroy_fence(sub.fence);
+        }
     }
     match first_err {
         Some(e) => Err(e),
@@ -1671,7 +1752,9 @@ fn flush_b4g4r4a4_readbacks_for_staging(host: &Arc<dyn HostGpu>, staging_ids: &[
     };
     for sub in matching {
         let _ = repack_b4g4r4a4_readbacks(sub.host.as_ref(), &sub.readbacks);
-        sub.host.destroy_fence(sub.fence);
+        if sub.destroy_fence_on_done {
+            sub.host.destroy_fence(sub.fence);
+        }
     }
 }
 
@@ -1692,6 +1775,11 @@ struct Recording {
     /// `HostGpu::submit` succeeds so unsubmitted or reset barriers never corrupt tracked state.
     pending_xbox_texture_transitions:
         Vec<(Arc<XboxTextureGuestBacking>, Option<u32>, ResourceState)>,
+    /// Bottom-of-pipe guest-memory writes recorded via Xbox slots 71 and 72.
+    ///
+    /// Snapshotted on submit (so resubmission re-triggers them) and cleared on `Reset`,
+    /// `ClearState`, and `Drop`.
+    pending_bop_writes: Vec<PendingBottomOfPipeWrite>,
     closed: bool,
     submitted_since_reset: bool,
     in_pass: bool,
@@ -2156,6 +2244,27 @@ impl CommandListState {
         }
     }
 
+    /// Snapshot pending bottom-of-pipe guest-memory writes so closed command-list resubmission
+    /// re-triggers them after each execution completes on the GPU.
+    pub(crate) fn snapshot_pending_bop_writes(&self) -> Vec<PendingBottomOfPipeWrite> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending_bop_writes.clone()
+    }
+
+    /// Resolve the active `VirtualAllocationQueryCallback` from the command list's Xbox UMA
+    /// importer or the current `D3D12RuntimeContext`.
+    pub(crate) fn virtual_allocation_query(
+        &self,
+    ) -> Option<crate::exports::VirtualAllocationQueryCallback> {
+        self.uma_importer
+            .as_ref()
+            .and_then(|u| u.virtual_allocation_query.clone())
+            .or_else(|| {
+                crate::exports::D3D12RuntimeContext::current()
+                    .and_then(|ctx| ctx.virtual_allocation_query.clone())
+            })
+    }
+
     /// Materialize fresh one-shot [`CommandListId`] segments by replaying the recorded host
     /// command stream onto newly created command lists.
     ///
@@ -2260,6 +2369,7 @@ impl Drop for CommandListState {
             let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
             guard.pending_b4g4r4a4_readbacks.clear();
             guard.pending_xbox_texture_transitions.clear();
+            guard.pending_bop_writes.clear();
             (segs, pending, guard.closed)
         };
         let quiesced = if was_closed && !pending.is_empty() {
@@ -2553,6 +2663,7 @@ fn new_command_list_with_vtbl(
         scratch_buffers: Vec::new(),
         pending_b4g4r4a4_readbacks: Vec::new(),
         pending_xbox_texture_transitions: Vec::new(),
+        pending_bop_writes: Vec::new(),
         closed: false,
         submitted_since_reset: false,
         in_pass: false,
@@ -2717,6 +2828,7 @@ unsafe fn cmd_reset_inner(
         let drained: Vec<BufferId> = rec.scratch_buffers.drain(..).collect();
         rec.pending_b4g4r4a4_readbacks.clear();
         rec.pending_xbox_texture_transitions.clear();
+        rec.pending_bop_writes.clear();
         flush_b4g4r4a4_readbacks_for_staging(&obj.state.host, &drained);
         for buf_id in drained {
             obj.state.host.destroy_buffer(buf_id);
@@ -2797,6 +2909,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.ext_slot_132 = None;
         rec.ext_slot_131_accepted = 0;
         rec.ext_slot_132_accepted = 0;
+        rec.pending_bop_writes.clear();
         obj.state.zero_inline_header_scratch();
     }
     if !pso.is_null() {
@@ -3789,6 +3902,41 @@ fn apply_dual_transition(
                 decode_d3d12_subresource(subresource, dual.mip_levels, dual.depth_or_array);
             (mip, 1, layer, 1)
         };
+    apply_dual_transition_range(
+        host,
+        rec,
+        cmd,
+        dual,
+        rd,
+        subresource,
+        base_mip,
+        mip_count,
+        base_layer,
+        layer_count,
+        before,
+        after,
+        before_raw,
+        after_raw,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_dual_transition_range(
+    host: &dyn HostGpu,
+    rec: &mut Recording,
+    cmd: CommandListId,
+    dual: &DualDepthUavState,
+    rd: &D3D12_RESOURCE_DESC,
+    subresource: u32,
+    base_mip: u32,
+    mip_count: u32,
+    base_layer: u32,
+    layer_count: u32,
+    before: ResourceState,
+    after: ResourceState,
+    before_raw: u32,
+    after_raw: u32,
+) {
     let mut synced = false;
     match after {
         ResourceState::DepthStencilWrite | ResourceState::DepthStencilRead => {
@@ -9418,11 +9566,717 @@ const fn xbox_discovery_slots() -> [XboxGraphicsCommandListExtensionFn; XBOX_CMD
     ]
 }
 
+nyxia_guest_fn! {
+/// Xbox-origin `ID3D12GraphicsCommandList::Write32BitValueBottomOfPipeX` handler (slot 71).
+unsafe extern "win64" fn xbox_cmdlist_ext_slot_71(
+    this: *mut c_void,
+    address: usize,
+    value: usize,
+    flags: usize,
+) -> HRESULT {
+    record_xbox_bop_write(71, this, address as u64, value as u64, flags as u32, false)
+}
+}
+
+nyxia_guest_fn! {
+/// Xbox-origin `ID3D12GraphicsCommandList::Write64BitValueBottomOfPipeX` handler (slot 72).
+unsafe extern "win64" fn xbox_cmdlist_ext_slot_72(
+    this: *mut c_void,
+    address: usize,
+    value: usize,
+    flags: usize,
+) -> HRESULT {
+    record_xbox_bop_write(72, this, address as u64, value as u64, flags as u32, true)
+}
+}
+
+nyxia_guest_fn! {
+/// Xbox-origin `ID3D12GraphicsCommandList::Wait32BitValueX` handler (slot 73).
+unsafe extern "win64" fn xbox_cmdlist_ext_slot_73(
+    this: *mut c_void,
+    address: usize,
+    _value: usize,
+    flags: usize,
+) -> HRESULT {
+    validate_xbox_value_wait(73, this, address as u64, flags as u32, 4)
+}
+}
+
+nyxia_guest_fn! {
+/// Xbox-origin `ID3D12GraphicsCommandList::Wait64BitValueX` handler (slot 74).
+unsafe extern "win64" fn xbox_cmdlist_ext_slot_74(
+    this: *mut c_void,
+    address: usize,
+    _value: usize,
+    flags: usize,
+) -> HRESULT {
+    validate_xbox_value_wait(74, this, address as u64, flags as u32, 8)
+}
+}
+
+fn trace_xbox_ext_slot_status(slot: u32, this_label: &'static str, detail: &str, hr: HRESULT) {
+    static FIRST_HIT_MASK: AtomicU64 = AtomicU64::new(0);
+    static REFUSAL_COUNTS: [AtomicU64; 5] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    let idx = match slot {
+        71 => 0usize,
+        72 => 1usize,
+        73 => 2usize,
+        74 => 3usize,
+        146 => 4usize,
+        _ => return,
+    };
+    let bit = 1u64 << idx;
+    let first = FIRST_HIT_MASK.fetch_or(bit, Ordering::Relaxed) & bit == 0;
+    if !first && hr >= 0 {
+        return;
+    }
+    if hr < 0 && REFUSAL_COUNTS[idx].fetch_add(1, Ordering::Relaxed) >= 16 {
+        return;
+    }
+    eprintln!(
+        "[nyxia-d3d12] ID3D12GraphicsCommandListX.ext_slot[{slot}] (this={this_label}{detail}) -> hr={}",
+        crate::trace::format_hr(hr)
+    );
+}
+
+fn record_xbox_bop_write(
+    slot: u32,
+    this: *mut c_void,
+    address: u64,
+    value: u64,
+    flags: u32,
+    is_64: bool,
+) -> HRESULT {
+    if !is_active_cmdlist(this) {
+        let label = if this.is_null() {
+            "null"
+        } else {
+            "unregistered"
+        };
+        trace_xbox_ext_slot_status(slot, label, "", E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    let align = if is_64 { 8u64 } else { 4u64 };
+    if address == 0 || !address.is_multiple_of(align) || usize::try_from(address).is_err() {
+        trace_xbox_ext_slot_status(
+            slot,
+            "live",
+            &format!(", addr=invalid, flags={flags:#010x}"),
+            E_INVALIDARG,
+        );
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_cmdlist(this)` confirmed a live registered command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    let write = if is_64 {
+        PendingBottomOfPipeWrite::U64 { address, value }
+    } else {
+        PendingBottomOfPipeWrite::U32 {
+            address,
+            value: value as u32,
+        }
+    };
+    {
+        let mut rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if rec.closed {
+            trace_xbox_ext_slot_status(
+                slot,
+                "live",
+                &format!(", state=closed, flags={flags:#010x}"),
+                E_INVALIDARG,
+            );
+            return E_INVALIDARG;
+        }
+        rec.pending_bop_writes.push(write);
+    }
+    trace_xbox_ext_slot_status(
+        slot,
+        "live",
+        &format!(", width={}, flags={flags:#010x}", align * 8),
+        S_OK,
+    );
+    S_OK
+}
+
+fn validate_xbox_value_wait(
+    slot: u32,
+    this: *mut c_void,
+    address: u64,
+    flags: u32,
+    align: u64,
+) -> HRESULT {
+    if !is_active_cmdlist(this) {
+        let label = if this.is_null() {
+            "null"
+        } else {
+            "unregistered"
+        };
+        trace_xbox_ext_slot_status(slot, label, "", E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    if address == 0 || !address.is_multiple_of(align) || usize::try_from(address).is_err() {
+        trace_xbox_ext_slot_status(
+            slot,
+            "live",
+            &format!(", addr=invalid, flags={flags:#010x}"),
+            E_INVALIDARG,
+        );
+        return E_INVALIDARG;
+    }
+    trace_xbox_ext_slot_status(
+        slot,
+        "live",
+        &format!(", width={}, order=fifo, flags={flags:#010x}", align * 8),
+        S_OK,
+    );
+    S_OK
+}
+
+nyxia_guest_fn! {
+/// Xbox-origin `ID3D12GraphicsCommandList7::Barrier` Enhanced Barriers handler (slot 146).
+///
+/// Byte offset `0x490`. On Win64 `rcx = this`, `rdx = num_barrier_groups` (`u32`, upper bits
+/// ignored), `r8 = p_barrier_groups` (`*const D3D12_BARRIER_GROUP`). Lowers texture and buffer
+/// barriers onto Gantry while driving `DualDepthUavState` companion sync and
+/// `pending_xbox_texture_transitions` identically to legacy `ResourceBarrier`.
+unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
+    this: *mut c_void,
+    num_barrier_groups: usize,
+    p_barrier_groups: usize,
+    _reserved: usize,
+) -> HRESULT {
+    if !is_active_cmdlist(this) {
+        let label = if this.is_null() {
+            "null"
+        } else {
+            "unregistered"
+        };
+        trace_xbox_ext_slot_status(146, label, "", E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    let group_count = num_barrier_groups as u32;
+    if group_count == 0 {
+        return S_OK;
+    }
+    // SAFETY: Caller passes `group_count` valid `D3D12_BARRIER_GROUP` entries when accepted.
+    let Some(groups) = (unsafe { ffi_array(p_barrier_groups as *const D3D12_BARRIER_GROUP, group_count, u32::MAX) }) else {
+        trace_xbox_ext_slot_status(146, "live", ", groups=invalid", E_INVALIDARG);
+        return E_INVALIDARG;
+    };
+    // SAFETY: `is_active_cmdlist(this)` confirmed a live registered command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+
+    let mut global_count = 0u32;
+    let mut texture_count = 0u32;
+    let mut buffer_count = 0u32;
+    let mut skipped_count = 0u32;
+    let mut has_dual = false;
+
+    for g in groups {
+        match g.ty {
+            D3D12_BARRIER_TYPE_GLOBAL => {
+                // SAFETY: `g.ty == GLOBAL`.
+                let ptr = unsafe { g.u.p_global_barriers };
+                if g.num_barriers > 0 {
+                    // SAFETY: Caller supplies `g.num_barriers` global barriers.
+                    let Some(gs) = (unsafe { ffi_array(ptr, g.num_barriers, u32::MAX) }) else {
+                        trace_xbox_ext_slot_status(146, "live", ", global=invalid", E_INVALIDARG);
+                        return E_INVALIDARG;
+                    };
+                    global_count = global_count.saturating_add(gs.len() as u32);
+                }
+            }
+            D3D12_BARRIER_TYPE_TEXTURE => {
+                // SAFETY: `g.ty == TEXTURE`.
+                let ptr = unsafe { g.u.p_texture_barriers };
+                if g.num_barriers > 0 {
+                    // SAFETY: Caller supplies `g.num_barriers` texture barriers.
+                    let Some(ts) = (unsafe { ffi_array(ptr, g.num_barriers, u32::MAX) }) else {
+                        trace_xbox_ext_slot_status(146, "live", ", texture=invalid", E_INVALIDARG);
+                        return E_INVALIDARG;
+                    };
+                    if ts.iter().any(|tb| {
+                        // SAFETY: `from_raw` validates live object or returns `None`.
+                        unsafe { ID3D12Resource::from_raw(tb.p_resource) }
+                            .is_some_and(|r| r.state.inner.dual_depth_uav.is_some())
+                    }) {
+                        has_dual = true;
+                    }
+                    texture_count = texture_count.saturating_add(ts.len() as u32);
+                }
+            }
+            D3D12_BARRIER_TYPE_BUFFER => {
+                // SAFETY: `g.ty == BUFFER`.
+                let ptr = unsafe { g.u.p_buffer_barriers };
+                if g.num_barriers > 0 {
+                    // SAFETY: Caller supplies `g.num_barriers` buffer barriers.
+                    let Some(bs) = (unsafe { ffi_array(ptr, g.num_barriers, u32::MAX) }) else {
+                        trace_xbox_ext_slot_status(146, "live", ", buffer=invalid", E_INVALIDARG);
+                        return E_INVALIDARG;
+                    };
+                    buffer_count = buffer_count.saturating_add(bs.len() as u32);
+                }
+            }
+            _ => {
+                skipped_count = skipped_count.saturating_add(1);
+            }
+        }
+    }
+
+    if global_count > 0 {
+        static GLOBAL_TRACED: AtomicBool = AtomicBool::new(false);
+        if d3d12_trace_enabled() && !GLOBAL_TRACED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "[nyxia-d3d12] EnhancedBarrier global group validated (count={global_count}); pinned Gantry Barrier exposes Buffer/Texture targets only"
+            );
+        }
+    }
+
+    if texture_count == 0 && buffer_count == 0 {
+        trace_xbox_ext_slot_status(
+            146,
+            "live",
+            &format!(", groups={group_count}, global={global_count}, skipped={skipped_count}"),
+            S_OK,
+        );
+        return S_OK;
+    }
+
+    let mut translated = Vec::new();
+    let mut pending_tex_transitions: Vec<(
+        Arc<XboxTextureGuestBacking>,
+        Option<u32>,
+        ResourceState,
+    )> = Vec::new();
+
+    if !has_dual {
+        for g in groups {
+            match g.ty {
+                D3D12_BARRIER_TYPE_TEXTURE if g.num_barriers > 0 => {
+                    // SAFETY: Validated above.
+                    let Some(ts) = (unsafe { ffi_array(g.u.p_texture_barriers, g.num_barriers, u32::MAX) }) else {
+                        continue;
+                    };
+                    for tb in ts {
+                        // SAFETY: Valid `ID3D12Resource` pointer or null/invalid.
+                        let Some(res) = (unsafe { ID3D12Resource::from_raw(tb.p_resource) }) else {
+                            continue;
+                        };
+                        let ResourceHandle::Texture { id: tex_id, format } = res.state.inner.handle else {
+                            continue;
+                        };
+                        let (Some(before), Some(after)) = (
+                            barrier_layout_to_resource_state(tb.layout_before),
+                            barrier_layout_to_resource_state(tb.layout_after),
+                        ) else {
+                            skipped_count = skipped_count.saturating_add(1);
+                            continue;
+                        };
+                        if after == ResourceState::Undefined {
+                            skipped_count = skipped_count.saturating_add(1);
+                            continue;
+                        }
+                        let is_uav_barrier = before == ResourceState::UnorderedAccess
+                            && after == ResourceState::UnorderedAccess;
+                        if before == after && !is_uav_barrier {
+                            continue;
+                        }
+                        let rd = &res.state.inner.desc;
+                        let mip_levels = u32::from(rd.mip_levels).max(1);
+                        let array_layers = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                            1
+                        } else {
+                            u32::from(rd.depth_or_array_size).max(1)
+                        };
+                        let Some(decoded) = decode_barrier_subresource_range(
+                            tb.subresources,
+                            mip_levels,
+                            array_layers,
+                            format.has_stencil(),
+                        ) else {
+                            skipped_count = skipped_count.saturating_add(1);
+                            continue;
+                        };
+                        let sub_for_trace = decoded
+                            .single_subresource
+                            .unwrap_or(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
+                        if should_trace_depth_uav_transition(rd.format, rd.flags, before, after) {
+                            trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                                op: "EnhancedBarrierTexture",
+                                res_dxgi_fmt: rd.format,
+                                res_flags: rd.flags,
+                                subresource: sub_for_trace,
+                                before: resource_state_name(before),
+                                after: resource_state_name(after),
+                                before_raw: tb.layout_before,
+                                after_raw: tb.layout_after,
+                                sync_dir: if is_uav_barrier {
+                                    "uav_barrier"
+                                } else {
+                                    classify_depth_uav_sync_dir(before, after)
+                                },
+                            });
+                        }
+                        if let Some(backing) = res.state.inner.xbox_texture_backing.as_ref()
+                            && before != after
+                        {
+                            if decoded.is_whole {
+                                pending_tex_transitions.push((Arc::clone(backing), None, after));
+                            } else if let Some(idx) = decoded.single_subresource {
+                                pending_tex_transitions.push((
+                                    Arc::clone(backing),
+                                    Some(idx),
+                                    after,
+                                ));
+                            } else {
+                                for layer in
+                                    decoded.base_layer..decoded.base_layer + decoded.layer_count
+                                {
+                                    for mip in
+                                        decoded.base_mip..decoded.base_mip + decoded.mip_count
+                                    {
+                                        pending_tex_transitions.push((
+                                            Arc::clone(backing),
+                                            Some(layer * mip_levels + mip),
+                                            after,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        let range = SubresourceRange {
+                            aspect: format.aspect(),
+                            base_mip: decoded.base_mip,
+                            mip_count: decoded.mip_count,
+                            base_layer: decoded.base_layer,
+                            layer_count: decoded.layer_count,
+                        };
+                        translated.push(Barrier::texture(tex_id, range, before, after));
+                    }
+                }
+                D3D12_BARRIER_TYPE_BUFFER if g.num_barriers > 0 => {
+                    // SAFETY: Validated above.
+                    let Some(bs) = (unsafe { ffi_array(g.u.p_buffer_barriers, g.num_barriers, u32::MAX) }) else {
+                        continue;
+                    };
+                    for bb in bs {
+                        // SAFETY: Valid `ID3D12Resource` pointer or null/invalid.
+                        let Some(res) = (unsafe { ID3D12Resource::from_raw(bb.p_resource) }) else {
+                            continue;
+                        };
+                        let ResourceHandle::Buffer(buf_id) = res.state.inner.handle else {
+                            continue;
+                        };
+                        let before = barrier_access_to_buffer_state(bb.access_before);
+                        let after = barrier_access_to_buffer_state(bb.access_after);
+                        let is_uav_barrier = (bb.access_before & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                            != 0
+                            && bb.access_after & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS != 0)
+                            || (before == ResourceState::UnorderedAccess
+                                && after == ResourceState::UnorderedAccess);
+                        if before == after && !is_uav_barrier {
+                            continue;
+                        }
+                        translated.push(Barrier::buffer(buf_id, before, after));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !translated.is_empty() {
+            let mut rec = obj
+                .state
+                .recording
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            rec.end_pass_if_active(&*obj.state.host);
+            if let Some(seg) = rec.active_segment() {
+                let cmd = seg.id;
+                emit_barriers_with_tex_transitions(
+                    &*obj.state.host,
+                    &mut rec,
+                    cmd,
+                    translated,
+                    pending_tex_transitions,
+                );
+            }
+        }
+        trace_xbox_ext_slot_status(
+            146,
+            "live",
+            &format!(
+                ", groups={group_count}, global={global_count}, tex={texture_count}, buf={buffer_count}, skipped={skipped_count}"
+            ),
+            S_OK,
+        );
+        return S_OK;
+    }
+
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    rec.end_pass_if_active(&*obj.state.host);
+    let Some(seg) = rec.active_segment() else {
+        return S_OK;
+    };
+    let cmd = seg.id;
+
+    for g in groups {
+        match g.ty {
+            D3D12_BARRIER_TYPE_TEXTURE if g.num_barriers > 0 => {
+                // SAFETY: Validated above.
+                let Some(ts) = (unsafe { ffi_array(g.u.p_texture_barriers, g.num_barriers, u32::MAX) }) else {
+                    continue;
+                };
+                for tb in ts {
+                    // SAFETY: Valid `ID3D12Resource` pointer or null/invalid.
+                    let Some(res) = (unsafe { ID3D12Resource::from_raw(tb.p_resource) }) else {
+                        continue;
+                    };
+                    let ResourceHandle::Texture { id: tex_id, format } = res.state.inner.handle else {
+                        continue;
+                    };
+                    let (Some(before), Some(after)) = (
+                        barrier_layout_to_resource_state(tb.layout_before),
+                        barrier_layout_to_resource_state(tb.layout_after),
+                    ) else {
+                        skipped_count = skipped_count.saturating_add(1);
+                        continue;
+                    };
+                    if after == ResourceState::Undefined {
+                        skipped_count = skipped_count.saturating_add(1);
+                        continue;
+                    }
+                    let rd = &res.state.inner.desc;
+                    let mip_levels = u32::from(rd.mip_levels).max(1);
+                    let array_layers = if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                        1
+                    } else {
+                        u32::from(rd.depth_or_array_size).max(1)
+                    };
+                    let Some(decoded) = decode_barrier_subresource_range(
+                        tb.subresources,
+                        mip_levels,
+                        array_layers,
+                        format.has_stencil(),
+                    ) else {
+                        skipped_count = skipped_count.saturating_add(1);
+                        continue;
+                    };
+                    let sub_for_trace = decoded
+                        .single_subresource
+                        .unwrap_or(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
+                    let is_uav_barrier = before == ResourceState::UnorderedAccess
+                        && after == ResourceState::UnorderedAccess;
+                    if let Some(dual) = res.state.inner.dual_depth_uav.as_ref() {
+                        let pending = std::mem::take(&mut translated);
+                        let pending_tx = std::mem::take(&mut pending_tex_transitions);
+                        emit_barriers_with_tex_transitions(
+                            &*obj.state.host,
+                            &mut rec,
+                            cmd,
+                            pending,
+                            pending_tx,
+                        );
+                        if is_uav_barrier {
+                            let mut any_companion = false;
+                            for (aspect, storage_id, storage_fmt) in
+                                dual.storage_companions().into_iter().flatten()
+                            {
+                                any_companion = true;
+                                sync_dual_plane_depth_to_storage(
+                                    &*obj.state.host,
+                                    &mut rec,
+                                    cmd,
+                                    dual,
+                                    aspect,
+                                    storage_id,
+                                    storage_fmt,
+                                    "EnhancedBarrierUav",
+                                    rd,
+                                    decoded.base_mip,
+                                    decoded.mip_count,
+                                    decoded.base_layer,
+                                    decoded.layer_count,
+                                    None,
+                                    Some(ResourceState::UnorderedAccess),
+                                );
+                                let s_range = SubresourceRange {
+                                    aspect: storage_fmt.aspect(),
+                                    base_mip: decoded.base_mip,
+                                    mip_count: decoded.mip_count,
+                                    base_layer: decoded.base_layer,
+                                    layer_count: decoded.layer_count,
+                                };
+                                emit_barriers_op(
+                                    &*obj.state.host,
+                                    &mut rec,
+                                    cmd,
+                                    vec![Barrier::texture(
+                                        storage_id,
+                                        s_range,
+                                        ResourceState::UnorderedAccess,
+                                        ResourceState::UnorderedAccess,
+                                    )],
+                                );
+                            }
+                            if any_companion {
+                                trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                                    op: "EnhancedBarrierUav",
+                                    res_dxgi_fmt: rd.format,
+                                    res_flags: rd.flags,
+                                    subresource: sub_for_trace,
+                                    before: "UnorderedAccess",
+                                    after: "UnorderedAccess",
+                                    before_raw: tb.layout_before,
+                                    after_raw: tb.layout_after,
+                                    sync_dir: "uav_barrier",
+                                });
+                            }
+                        } else if before != after {
+                            apply_dual_transition_range(
+                                &*obj.state.host,
+                                &mut rec,
+                                cmd,
+                                dual,
+                                rd,
+                                sub_for_trace,
+                                decoded.base_mip,
+                                decoded.mip_count,
+                                decoded.base_layer,
+                                decoded.layer_count,
+                                before,
+                                after,
+                                tb.layout_before,
+                                tb.layout_after,
+                            );
+                        }
+                        continue;
+                    }
+                    if before == after && !is_uav_barrier {
+                        continue;
+                    }
+                    if should_trace_depth_uav_transition(rd.format, rd.flags, before, after) {
+                        trace_depth_uav_sync_op(&DepthUavSyncDiag {
+                            op: "EnhancedBarrierTexture",
+                            res_dxgi_fmt: rd.format,
+                            res_flags: rd.flags,
+                            subresource: sub_for_trace,
+                            before: resource_state_name(before),
+                            after: resource_state_name(after),
+                            before_raw: tb.layout_before,
+                            after_raw: tb.layout_after,
+                            sync_dir: if is_uav_barrier {
+                                "uav_barrier"
+                            } else {
+                                classify_depth_uav_sync_dir(before, after)
+                            },
+                        });
+                    }
+                    if let Some(backing) = res.state.inner.xbox_texture_backing.as_ref()
+                        && before != after
+                    {
+                        if decoded.is_whole {
+                            pending_tex_transitions.push((Arc::clone(backing), None, after));
+                        } else if let Some(idx) = decoded.single_subresource {
+                            pending_tex_transitions.push((Arc::clone(backing), Some(idx), after));
+                        } else {
+                            for layer in
+                                decoded.base_layer..decoded.base_layer + decoded.layer_count
+                            {
+                                for mip in decoded.base_mip..decoded.base_mip + decoded.mip_count {
+                                    pending_tex_transitions.push((
+                                        Arc::clone(backing),
+                                        Some(layer * mip_levels + mip),
+                                        after,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let range = SubresourceRange {
+                        aspect: format.aspect(),
+                        base_mip: decoded.base_mip,
+                        mip_count: decoded.mip_count,
+                        base_layer: decoded.base_layer,
+                        layer_count: decoded.layer_count,
+                    };
+                    translated.push(Barrier::texture(tex_id, range, before, after));
+                }
+            }
+            D3D12_BARRIER_TYPE_BUFFER if g.num_barriers > 0 => {
+                // SAFETY: Validated above.
+                let Some(bs) = (unsafe { ffi_array(g.u.p_buffer_barriers, g.num_barriers, u32::MAX) }) else {
+                    continue;
+                };
+                for bb in bs {
+                    // SAFETY: Valid `ID3D12Resource` pointer or null/invalid.
+                    let Some(res) = (unsafe { ID3D12Resource::from_raw(bb.p_resource) }) else {
+                        continue;
+                    };
+                    let ResourceHandle::Buffer(buf_id) = res.state.inner.handle else {
+                        continue;
+                    };
+                    let before = barrier_access_to_buffer_state(bb.access_before);
+                    let after = barrier_access_to_buffer_state(bb.access_after);
+                    let is_uav_barrier = (bb.access_before & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                        != 0
+                        && bb.access_after & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS != 0)
+                        || (before == ResourceState::UnorderedAccess
+                            && after == ResourceState::UnorderedAccess);
+                    if before == after && !is_uav_barrier {
+                        continue;
+                    }
+                    translated.push(Barrier::buffer(buf_id, before, after));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    emit_barriers_with_tex_transitions(
+        &*obj.state.host,
+        &mut rec,
+        cmd,
+        translated,
+        pending_tex_transitions,
+    );
+    trace_xbox_ext_slot_status(
+        146,
+        "live",
+        &format!(
+            ", groups={group_count}, global={global_count}, tex={texture_count}, buf={buffer_count}, skipped={skipped_count}"
+        ),
+        S_OK,
+    );
+    S_OK
+}
+}
+
 /// Build the Xbox-origin command-list tail for slots `62..=255`.
 ///
-/// Copies indices `2..` of [`xbox_discovery_slots`] verbatim so slots `62..=255` keep the exact
-/// same distinct traced `E_NOTIMPL` stubs and observed console-origin handlers at slots `131`,
-/// `132`, and `139` (`ResetX`).
+/// Copies indices `2..` of [`xbox_discovery_slots`] verbatim and overrides Xbox-specific slots
+/// `71` (`Write32BitValueBottomOfPipeX`), `72` (`Write64BitValueBottomOfPipeX`), `73`
+/// (`Wait32BitValueX`), `74` (`Wait64BitValueX`), and `146` (Enhanced Barriers `Barrier`).
 const fn xbox_cmdlist_tail_slots()
 -> [XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_TAIL_SLOT_COUNT] {
     let full = xbox_discovery_slots();
@@ -9433,6 +10287,11 @@ const fn xbox_cmdlist_tail_slots()
         tail[i] = full[i + 2];
         i += 1;
     }
+    tail[71 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize] = xbox_cmdlist_ext_slot_71;
+    tail[72 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize] = xbox_cmdlist_ext_slot_72;
+    tail[73 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize] = xbox_cmdlist_ext_slot_73;
+    tail[74 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize] = xbox_cmdlist_ext_slot_74;
+    tail[146 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize] = xbox_cmdlist_ext_slot_146;
     tail
 }
 
@@ -10323,6 +11182,7 @@ mod tests {
             scratch_buffers: Vec::new(),
             pending_b4g4r4a4_readbacks: Vec::new(),
             pending_xbox_texture_transitions: Vec::new(),
+            pending_bop_writes: Vec::new(),
             closed: false,
             submitted_since_reset: false,
             in_pass: false,
@@ -12601,5 +13461,744 @@ mod tests {
         drop(uma);
         host_dyn.destroy_buffer(explicit_buf);
         drop(backing);
+    }
+
+    #[test]
+    fn enhanced_barriers_lower_texture_buffer_global_dual_and_xbox_backing() {
+        use crate::enhanced_barriers::{
+            D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_UNION,
+            D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNDEFINED,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_SUBRESOURCE_RANGE,
+            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+            D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER,
+            D3D12_TEXTURE_BARRIER,
+        };
+        use crate::resource::{
+            ResourceHandle, UploadTracker, XboxTextureGuestBacking, compute_xbox_texture_layout,
+            new_resource, new_resource_with_dual_depth_uav, new_resource_with_xbox_texture_backing,
+        };
+        use crate::types::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_PROPERTIES, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        struct CaptureBarriersHost {
+            inner: gantry_host_api::mock::MockHost,
+            recorded: Mutex<Vec<Barrier>>,
+        }
+        impl HostGpu for CaptureBarriersHost {
+            fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &gantry_host_api::device::Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, id: BufferId) {
+                self.inner.destroy_buffer(id);
+            }
+            fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(id)
+            }
+            fn buffer_address(
+                &self,
+                id: BufferId,
+            ) -> GpuResult<gantry_host_api::resource::GpuAddress> {
+                self.inner.buffer_address(id)
+            }
+            fn map_buffer(
+                &self,
+                id: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+                self.inner.map_buffer(id, offset, size)
+            }
+            fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(
+                &self,
+                desc: &gantry_host_api::resource::TextureDesc,
+            ) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, id: TextureId) {
+                self.inner.destroy_texture(id);
+            }
+            fn texture_desc(
+                &self,
+                id: TextureId,
+            ) -> GpuResult<gantry_host_api::resource::TextureDesc> {
+                self.inner.texture_desc(id)
+            }
+            fn create_texture_view(
+                &self,
+                desc: &gantry_host_api::resource::TextureViewDesc,
+            ) -> GpuResult<TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, id: TextureViewId) {
+                self.inner.destroy_texture_view(id);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, id: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(id);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                first: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, first, descriptors)
+            }
+            fn copy_descriptors(
+                &self,
+                copies: &[gantry_host_api::descriptor::DescriptorCopy],
+            ) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+            ) -> GpuResult<gantry_host_api::RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, id: gantry_host_api::RootSignatureId) {
+                self.inner.destroy_root_signature(id);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(id);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(id);
+            }
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.inner.destroy_command_list(list);
+            }
+            fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+            fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+            fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+            fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.recorded.lock().unwrap().extend_from_slice(barriers);
+                self.inner.barriers(list, barriers)
+            }
+            fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+            fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(list, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer_to_texture(list, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(list, copy)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn set_viewports(&self, list: CommandListId, vps: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, vps)
+            }
+            fn set_scissors(&self, list: CommandListId, scs: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scs)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                p: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, p)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                p: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, p)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first, views)
+            }
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+            fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+            fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+            fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+            fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(initial)
+            }
+            fn destroy_fence(&self, id: FenceId) {
+                self.inner.destroy_fence(id);
+            }
+            fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(id)
+            }
+            fn wait_fence(
+                &self,
+                id: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(id, value, timeout_ns)
+            }
+            fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(desc)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(
+                &self,
+                desc: &gantry_host_api::swapchain::SwapchainDesc,
+            ) -> GpuResult<gantry_host_api::SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, id: gantry_host_api::SwapchainId) {
+                self.inner.destroy_swapchain(id);
+            }
+            fn swapchain_info(
+                &self,
+                id: gantry_host_api::SwapchainId,
+            ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+                self.inner.swapchain_info(id)
+            }
+            fn resize_swapchain(
+                &self,
+                id: gantry_host_api::SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+                self.inner.resize_swapchain(id, width, height)
+            }
+            fn acquire_next_image(
+                &self,
+                id: gantry_host_api::SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+                self.inner.acquire_next_image(id, timeout_ns)
+            }
+            fn present(
+                &self,
+                id: gantry_host_api::SwapchainId,
+                image: gantry_host_api::swapchain::AcquiredImage,
+            ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+                self.inner.present(id, image)
+            }
+        }
+
+        let host_impl = Arc::new(CaptureBarriersHost {
+            inner: gantry_host_api::mock::MockHost::new(),
+            recorded: Mutex::new(Vec::new()),
+        });
+        let host: Arc<dyn HostGpu> = host_impl.clone();
+
+        let tex_desc = gantry_host_api::resource::TextureDesc {
+            dimension: gantry_host_api::resource::TextureDimension::D2,
+            format: Format::R8G8B8A8Unorm,
+            width: 8,
+            height: 8,
+            depth: 1,
+            mip_levels: 2,
+            array_layers: 2,
+            sample_count: 1,
+            usage: gantry_host_api::resource::TextureUsage {
+                sampled: true,
+                unordered_access: true,
+                render_target: true,
+                copy_source: true,
+                copy_dest: true,
+                ..gantry_host_api::resource::TextureUsage::NONE
+            },
+            memory: MemoryClass::Device,
+            initial_state: ResourceState::Common,
+        };
+        let tex_id = host.create_texture(&tex_desc).expect("tex");
+        let buf_id = host
+            .create_buffer(&BufferDesc::new(
+                256,
+                BufferUsage {
+                    unordered_access: true,
+                    copy_source: true,
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+            .expect("buf");
+        let dummy_query: crate::exports::VirtualAllocationQueryCallback = Arc::new(|_| None);
+        let tex_rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 8,
+            height: 8,
+            depth_or_array_size: 2,
+            mip_levels: 2,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: 0,
+            flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        let layout = compute_xbox_texture_layout(&tex_rd).expect("layout");
+        let backing = Arc::new(XboxTextureGuestBacking::new(
+            0,
+            layout,
+            dummy_query,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format::R8G8B8A8Unorm,
+            tex_id,
+            ResourceState::Common,
+        ));
+        let upload_tracker = UploadTracker::default();
+        let tex_res = new_resource_with_xbox_texture_backing(
+            Arc::clone(&host),
+            ResourceHandle::Texture {
+                id: tex_id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            tex_rd,
+            D3D12_HEAP_PROPERTIES::default(),
+            0,
+            MemoryClass::Device,
+            0,
+            &upload_tracker,
+            Arc::clone(&backing),
+            Box::new(|| {}),
+        );
+        let buf_rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            width: 256,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            ..tex_rd
+        };
+        let buf_res = new_resource(
+            Arc::clone(&host),
+            ResourceHandle::Buffer(buf_id),
+            buf_rd,
+            D3D12_HEAP_PROPERTIES::default(),
+            0,
+            MemoryClass::Device,
+            0,
+            &upload_tracker,
+        );
+
+        // Dual depth+UAV texture with companion storage image.
+        let depth_desc = gantry_host_api::resource::TextureDesc {
+            format: Format::D32Float,
+            array_layers: 1,
+            mip_levels: 1,
+            usage: gantry_host_api::resource::TextureUsage {
+                depth_stencil: true,
+                sampled: true,
+                copy_source: true,
+                copy_dest: true,
+                ..gantry_host_api::resource::TextureUsage::NONE
+            },
+            initial_state: ResourceState::DepthStencilWrite,
+            ..tex_desc
+        };
+        let depth_id = host.create_texture(&depth_desc).expect("depth");
+        let dual_state = Arc::new(DualDepthUavState::new(
+            depth_id,
+            DXGI_FORMAT_D32_FLOAT,
+            Format::D32Float,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            8,
+            8,
+            1,
+            1,
+            ResourceState::DepthStencilWrite,
+        ));
+        let (storage_id, _) = dual_state
+            .ensure_storage(host.as_ref(), Format::R32Float)
+            .expect("companion storage");
+        let depth_rd = D3D12_RESOURCE_DESC {
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_D32_FLOAT,
+            flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..tex_rd
+        };
+        let depth_res = new_resource_with_dual_depth_uav(
+            Arc::clone(&host),
+            ResourceHandle::Texture {
+                id: depth_id,
+                format: Format::D32Float,
+            },
+            depth_rd,
+            D3D12_HEAP_PROPERTIES::default(),
+            0,
+            MemoryClass::Device,
+            0,
+            &upload_tracker,
+            Arc::clone(&dual_state),
+            Box::new(|| {}),
+        );
+
+        let cl = new_xbox_command_list(
+            Arc::clone(&host),
+            Arc::new(DescriptorRegistry::new()),
+            Arc::new(BufferAddressRegistry::default()),
+            Arc::new(RwLock::new(HashMap::new())),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("xbox cmdlist");
+        let cl_ptr = cl.as_void_ptr();
+
+        // Invalid this and invalid group pointers return E_INVALIDARG without panicking.
+        assert_eq!(
+            unsafe { xbox_cmdlist_ext_slot_146(std::ptr::null_mut(), 1, 0, 0) },
+            E_INVALIDARG
+        );
+        assert_eq!(
+            unsafe { xbox_cmdlist_ext_slot_146(cl_ptr, 1, 0, 0) },
+            E_INVALIDARG
+        );
+        assert_eq!(unsafe { xbox_cmdlist_ext_slot_146(cl_ptr, 0, 0, 0) }, S_OK);
+
+        let globals = [D3D12_GLOBAL_BARRIER {
+            sync_before: D3D12_BARRIER_SYNC_ALL,
+            sync_after: D3D12_BARRIER_SYNC_ALL,
+            access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        }];
+        let textures = [
+            // UNDEFINED -> RenderTarget on explicit clamped window (mip 1..2, layer 1..2 -> idx 3).
+            D3D12_TEXTURE_BARRIER {
+                sync_before: D3D12_BARRIER_SYNC_ALL,
+                sync_after: D3D12_BARRIER_SYNC_ALL,
+                access_before: 0,
+                access_after: 0,
+                layout_before: D3D12_BARRIER_LAYOUT_UNDEFINED,
+                layout_after: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                p_resource: tex_res.as_void_ptr(),
+                subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    index_or_first_mip_level: 1,
+                    num_mip_levels: 99,
+                    first_array_slice: 1,
+                    num_array_slices: 99,
+                    first_plane: 0,
+                    num_planes: 1,
+                },
+                flags: 0,
+            },
+            // No-op SHADER_RESOURCE -> SHADER_RESOURCE must be skipped.
+            D3D12_TEXTURE_BARRIER {
+                sync_before: D3D12_BARRIER_SYNC_ALL,
+                sync_after: D3D12_BARRIER_SYNC_ALL,
+                access_before: 0,
+                access_after: 0,
+                layout_before: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                layout_after: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                p_resource: tex_res.as_void_ptr(),
+                subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    index_or_first_mip_level: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    num_mip_levels: 0,
+                    ..Default::default()
+                },
+                flags: 0,
+            },
+            // UAV -> UAV barrier on all subresources must be emitted.
+            D3D12_TEXTURE_BARRIER {
+                sync_before: D3D12_BARRIER_SYNC_ALL,
+                sync_after: D3D12_BARRIER_SYNC_ALL,
+                access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                access_after: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                layout_before: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                layout_after: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                p_resource: tex_res.as_void_ptr(),
+                subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    index_or_first_mip_level: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    num_mip_levels: 0,
+                    ..Default::default()
+                },
+                flags: 0,
+            },
+        ];
+        let buffers = [
+            D3D12_BUFFER_BARRIER {
+                sync_before: D3D12_BARRIER_SYNC_ALL,
+                sync_after: D3D12_BARRIER_SYNC_ALL,
+                access_before: D3D12_BARRIER_ACCESS_COPY_DEST,
+                access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                p_resource: buf_res.as_void_ptr(),
+                offset: 0,
+                size: 256,
+            },
+            D3D12_BUFFER_BARRIER {
+                sync_before: D3D12_BARRIER_SYNC_ALL,
+                sync_after: D3D12_BARRIER_SYNC_ALL,
+                access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                access_after: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                p_resource: buf_res.as_void_ptr(),
+                offset: 0,
+                size: 256,
+            },
+        ];
+        let groups = [
+            D3D12_BARRIER_GROUP {
+                ty: D3D12_BARRIER_TYPE_GLOBAL,
+                num_barriers: globals.len() as u32,
+                u: D3D12_BARRIER_GROUP_UNION {
+                    p_global_barriers: globals.as_ptr(),
+                },
+            },
+            D3D12_BARRIER_GROUP {
+                ty: D3D12_BARRIER_TYPE_TEXTURE,
+                num_barriers: textures.len() as u32,
+                u: D3D12_BARRIER_GROUP_UNION {
+                    p_texture_barriers: textures.as_ptr(),
+                },
+            },
+            D3D12_BARRIER_GROUP {
+                ty: D3D12_BARRIER_TYPE_BUFFER,
+                num_barriers: buffers.len() as u32,
+                u: D3D12_BARRIER_GROUP_UNION {
+                    p_buffer_barriers: buffers.as_ptr(),
+                },
+            },
+        ];
+
+        assert_eq!(
+            unsafe { xbox_cmdlist_ext_slot_146(cl_ptr, groups.len(), groups.as_ptr() as usize, 0) },
+            S_OK
+        );
+
+        let recorded = host_impl.recorded.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0].before, ResourceState::Undefined);
+        assert_eq!(recorded[0].after, ResourceState::RenderTarget);
+        assert_eq!(
+            recorded[0].target,
+            gantry_host_api::command::BarrierTarget::Texture {
+                texture: tex_id,
+                subresource: SubresourceRange {
+                    aspect: TextureAspect::Color,
+                    base_mip: 1,
+                    mip_count: 1,
+                    base_layer: 1,
+                    layer_count: 1,
+                },
+            }
+        );
+        assert_eq!(recorded[1].before, ResourceState::UnorderedAccess);
+        assert_eq!(recorded[1].after, ResourceState::UnorderedAccess);
+        assert_eq!(
+            recorded[2],
+            Barrier::buffer(
+                buf_id,
+                ResourceState::CopyDest,
+                ResourceState::ShaderResource
+            )
+        );
+        assert_eq!(
+            recorded[3],
+            Barrier::buffer(
+                buf_id,
+                ResourceState::UnorderedAccess,
+                ResourceState::UnorderedAccess
+            )
+        );
+
+        // XboxTextureGuestBacking transition is queued on Recording and applied only on submit.
+        {
+            let rec = cl.state.recording.lock().unwrap();
+            assert_eq!(rec.pending_xbox_texture_transitions.len(), 1);
+            assert_eq!(rec.pending_xbox_texture_transitions[0].1, Some(3));
+            assert_eq!(
+                rec.pending_xbox_texture_transitions[0].2,
+                ResourceState::RenderTarget
+            );
+        }
+        cl.state.apply_xbox_texture_state_transitions();
+
+        // Dual depth+UAV companion sync via Enhanced Barriers.
+        host_impl.recorded.lock().unwrap().clear();
+        let dual_barriers = [
+            D3D12_TEXTURE_BARRIER {
+                sync_before: D3D12_BARRIER_SYNC_ALL,
+                sync_after: D3D12_BARRIER_SYNC_ALL,
+                access_before: 0,
+                access_after: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                layout_before: D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                layout_after: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                p_resource: depth_res.as_void_ptr(),
+                subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    index_or_first_mip_level: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    num_mip_levels: 0,
+                    ..Default::default()
+                },
+                flags: 0,
+            },
+            D3D12_TEXTURE_BARRIER {
+                sync_before: D3D12_BARRIER_SYNC_ALL,
+                sync_after: D3D12_BARRIER_SYNC_ALL,
+                access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                access_after: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                layout_before: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                layout_after: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                p_resource: depth_res.as_void_ptr(),
+                subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    index_or_first_mip_level: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    num_mip_levels: 0,
+                    ..Default::default()
+                },
+                flags: 0,
+            },
+        ];
+        let dual_group = [D3D12_BARRIER_GROUP {
+            ty: D3D12_BARRIER_TYPE_TEXTURE,
+            num_barriers: dual_barriers.len() as u32,
+            u: D3D12_BARRIER_GROUP_UNION {
+                p_texture_barriers: dual_barriers.as_ptr(),
+            },
+        }];
+        assert_eq!(
+            unsafe { xbox_cmdlist_ext_slot_146(cl_ptr, 1, dual_group.as_ptr() as usize, 0) },
+            S_OK
+        );
+        let dual_recorded = host_impl.recorded.lock().unwrap().clone();
+        assert!(dual_recorded.iter().any(|b| matches!(
+            b.target,
+            gantry_host_api::command::BarrierTarget::Texture { texture, .. } if texture == storage_id
+        )));
+
+        // Reset clears recorded bottom-of-pipe writes.
+        let mut slot = 0u32;
+        let slot_addr = (&mut slot as *mut u32) as usize;
+        assert_eq!(
+            unsafe { xbox_cmdlist_ext_slot_71(cl_ptr, slot_addr, 0xCAFE_BABE, 0) },
+            S_OK
+        );
+        assert_eq!(cl.state.snapshot_pending_bop_writes().len(), 1);
+        assert_eq!(
+            unsafe { cmd_reset(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+            S_OK
+        );
+        assert!(cl.state.snapshot_pending_bop_writes().is_empty());
+
+        drop(cl);
+        drop(depth_res);
+        drop(buf_res);
+        drop(tex_res);
     }
 }
