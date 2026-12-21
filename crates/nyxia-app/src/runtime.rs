@@ -188,9 +188,11 @@ pub struct LaunchSession {
     session_host: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
     shader_cache: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
     native_presenter: Arc<Mutex<Option<Weak<NativeSwapchainPresenter>>>>,
+    native_presenter_dropped: Arc<AtomicBool>,
     native_presenter_attached: Arc<AtomicBool>,
     native_present_fallback: Arc<Mutex<Option<NativePresentStatus>>>,
     native_teardown_done: Arc<AtomicBool>,
+    stop_initiated: AtomicBool,
     session_started_at: Instant,
     audio_stream: Option<AudioPlaybackStream>,
     join_handle: Option<JoinHandle<()>>,
@@ -276,11 +278,13 @@ impl LaunchSession {
             session_host: Arc::new(Mutex::new(None)),
             shader_cache: Arc::new(Mutex::new(None)),
             native_presenter: Arc::new(Mutex::new(None)),
+            native_presenter_dropped: Arc::new(AtomicBool::new(true)),
             native_presenter_attached: Arc::new(AtomicBool::new(false)),
             native_present_fallback: Arc::new(Mutex::new(Some(
                 NativePresentStatus::FallbackNoWindowTarget,
             ))),
             native_teardown_done: Arc::new(AtomicBool::new(false)),
+            stop_initiated: AtomicBool::new(false),
             session_started_at: Instant::now(),
             audio_stream: None,
             join_handle: Some(handle),
@@ -356,11 +360,13 @@ impl LaunchSession {
             session_host: Arc::new(Mutex::new(None)),
             shader_cache: Arc::new(Mutex::new(None)),
             native_presenter: Arc::new(Mutex::new(None)),
+            native_presenter_dropped: Arc::new(AtomicBool::new(true)),
             native_presenter_attached: Arc::new(AtomicBool::new(false)),
             native_present_fallback: Arc::new(Mutex::new(Some(
                 NativePresentStatus::FallbackNoWindowTarget,
             ))),
             native_teardown_done: Arc::new(AtomicBool::new(false)),
+            stop_initiated: AtomicBool::new(false),
             session_started_at: Instant::now(),
             audio_stream,
             join_handle: Some(handle),
@@ -579,6 +585,7 @@ impl LaunchSession {
         let session_host = Arc::new(Mutex::new(None));
         let shader_cache_slot = Arc::new(Mutex::new(None));
         let native_presenter = Arc::new(Mutex::new(None));
+        let native_presenter_dropped = Arc::new(AtomicBool::new(true));
         let native_presenter_attached = Arc::new(AtomicBool::new(false));
         let initial_fallback = native_window
             .is_none()
@@ -588,6 +595,7 @@ impl LaunchSession {
         let native_wiring = Some(NativePresentWiring {
             target: Arc::new(Mutex::new(native_window)),
             presenter_slot: Arc::clone(&native_presenter),
+            presenter_dropped: Arc::clone(&native_presenter_dropped),
             attached_flag: Arc::clone(&native_presenter_attached),
             fallback_slot: Arc::clone(&native_present_fallback),
         });
@@ -641,9 +649,11 @@ impl LaunchSession {
             session_host,
             shader_cache: shader_cache_slot,
             native_presenter,
+            native_presenter_dropped,
             native_presenter_attached,
             native_present_fallback,
             native_teardown_done,
+            stop_initiated: AtomicBool::new(false),
             session_started_at: Instant::now(),
             audio_stream: None,
             join_handle: Some(handle),
@@ -652,17 +662,25 @@ impl LaunchSession {
 
     /// Request a clean cooperative guest exit without blocking the UI thread.
     ///
+    /// Idempotent: only the first invocation takes handles, spawns the reaper thread, and owns
+    /// flipping `native_teardown_done` to `true` after teardown finishes (subsequent calls from
+    /// `Drop` return immediately without signalling early).
+    ///
     /// When a [`NativeSwapchainPresenter`] is attached, detaches it from [`FrameSink`] first and
     /// lets the reaper wait (bounded) for any in-flight `Present` clone to drop so
     /// `destroy_swapchain` runs while [`SessionHostGpu`] is still live, then revokes the host,
     /// joins the runtime thread, and flips `native_teardown_done` so the UI thread can safely
     /// call `DestroyWindow`.
     pub fn stop(&mut self) {
+        if self.stop_initiated.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.frame_sink.request_stop();
         self.audio_muted.store(true, Ordering::Release);
         if let Some(stream) = &self.audio_stream {
             stream.request_stop();
         }
+        let presenter_dropped = Arc::clone(&self.native_presenter_dropped);
         let weak_presenter = self
             .native_presenter
             .lock()
@@ -687,15 +705,20 @@ impl LaunchSession {
         let teardown_done = Arc::clone(&self.native_teardown_done);
         if audio_stream.is_some() || join_handle.is_some() || (had_native && session_host.is_some())
         {
-            let _ = std::thread::Builder::new()
+            let teardown_done_fallback = Arc::clone(&teardown_done);
+            let spawn_res = std::thread::Builder::new()
                 .name("nyxia-guest-reaper".to_string())
                 .spawn(move || {
                     if had_native {
-                        if let Some(weak) = weak_presenter {
-                            let deadline = Instant::now() + Duration::from_secs(2);
-                            while weak.strong_count() > 0 && Instant::now() < deadline {
-                                std::thread::sleep(Duration::from_millis(2));
-                            }
+                        // Wait until `NativeSwapchainPresenter::drop` has COMPLETELY returned
+                        // (tracked via `TrackedPresenterHost::drop`, which runs strictly after
+                        // `destroy_swapchain`) — NOT just `Weak::strong_count() == 0`, which
+                        // flips before `Drop::drop` finishes executing.
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !presenter_dropped.load(Ordering::Acquire)
+                            && Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(2));
                         }
                         if let Some(host) = session_host {
                             host.shutdown_quiesce(false);
@@ -707,6 +730,9 @@ impl LaunchSession {
                     }
                     teardown_done.store(true, Ordering::Release);
                 });
+            if spawn_res.is_err() {
+                teardown_done_fallback.store(true, Ordering::Release);
+            }
         } else {
             teardown_done.store(true, Ordering::Release);
         }
@@ -859,8 +885,389 @@ impl Drop for TempDir {
 struct NativePresentWiring {
     target: Arc<Mutex<Option<NativeWindowTarget>>>,
     presenter_slot: Arc<Mutex<Option<Weak<NativeSwapchainPresenter>>>>,
+    presenter_dropped: Arc<AtomicBool>,
     attached_flag: Arc<AtomicBool>,
     fallback_slot: Arc<Mutex<Option<NativePresentStatus>>>,
+}
+
+/// Thin `HostGpu` forwarding wrapper held by `NativeSwapchainPresenter`.
+///
+/// Rust drops struct fields strictly **after** `Drop::drop` returns, so setting `dropped` in
+/// `TrackedPresenterHost::drop` guarantees `destroy_swapchain` has fully completed before the
+/// reaper thread revokes [`SessionHostGpu`] — eliminating the `Weak::strong_count() == 0` race.
+struct TrackedPresenterHost {
+    inner: Arc<SessionHostGpu>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for TrackedPresenterHost {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
+impl HostGpu for TrackedPresenterHost {
+    fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &gantry_host_api::device::Features {
+        self.inner.features()
+    }
+    fn create_buffer(
+        &self,
+        desc: &gantry_host_api::resource::BufferDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::BufferId> {
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, buffer: gantry_host_api::BufferId) {
+        self.inner.destroy_buffer(buffer);
+    }
+    fn buffer_desc(
+        &self,
+        buffer: gantry_host_api::BufferId,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+    fn buffer_address(
+        &self,
+        buffer: gantry_host_api::BufferId,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+    fn map_buffer(
+        &self,
+        buffer: gantry_host_api::BufferId,
+        offset: u64,
+        size: u64,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+        self.inner.map_buffer(buffer, offset, size)
+    }
+    fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(
+        &self,
+        desc: &gantry_host_api::resource::TextureDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, texture: gantry_host_api::TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+    fn texture_desc(
+        &self,
+        texture: gantry_host_api::TextureId,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+    fn create_texture_view(
+        &self,
+        desc: &gantry_host_api::resource::TextureViewDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, view: gantry_host_api::TextureViewId) {
+        self.inner.destroy_texture_view(view);
+    }
+    fn create_descriptor_heap(
+        &self,
+        desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, heap: gantry_host_api::DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+    fn write_descriptors(
+        &self,
+        heap: gantry_host_api::DescriptorHeapId,
+        first: u32,
+        descriptors: &[gantry_host_api::descriptor::Descriptor],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.write_descriptors(heap, first, descriptors)
+    }
+    fn copy_descriptors(
+        &self,
+        copies: &[gantry_host_api::descriptor::DescriptorCopy],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn descriptors_written(&self, range: gantry_host_api::descriptor::DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn create_root_signature(
+        &self,
+        desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, signature: gantry_host_api::RootSignatureId) {
+        self.inner.destroy_root_signature(signature);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, pipeline: gantry_host_api::GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(pipeline);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, pipeline: gantry_host_api::ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(pipeline);
+    }
+    fn create_command_list(
+        &self,
+        kind: gantry_host_api::command::CommandListKind,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, list: gantry_host_api::CommandListId) {
+        self.inner.destroy_command_list(list);
+    }
+    fn begin_command_list(
+        &self,
+        list: gantry_host_api::CommandListId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(
+        &self,
+        list: gantry_host_api::CommandListId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+    fn reset_command_list(
+        &self,
+        list: gantry_host_api::CommandListId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+    fn barriers(
+        &self,
+        list: gantry_host_api::CommandListId,
+        barriers: &[gantry_host_api::command::Barrier],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn copy_buffer(
+        &self,
+        list: gantry_host_api::CommandListId,
+        copy: &gantry_host_api::command::BufferCopy,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(
+        &self,
+        list: gantry_host_api::CommandListId,
+        copy: &gantry_host_api::command::TextureCopy,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: gantry_host_api::CommandListId,
+        copy: &gantry_host_api::command::BufferTextureCopy,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: gantry_host_api::CommandListId,
+        copy: &gantry_host_api::command::BufferTextureCopy,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: gantry_host_api::CommandListId,
+        view: gantry_host_api::TextureViewId,
+        color: [f32; 4],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: gantry_host_api::CommandListId,
+        view: gantry_host_api::TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(
+        &self,
+        list: gantry_host_api::CommandListId,
+        desc: &gantry_host_api::command::RenderPassDesc<'_>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(
+        &self,
+        list: gantry_host_api::CommandListId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_viewports(
+        &self,
+        list: gantry_host_api::CommandListId,
+        viewports: &[gantry_host_api::command::Viewport],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(
+        &self,
+        list: gantry_host_api::CommandListId,
+        scissors: &[gantry_host_api::command::ScissorRect],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: gantry_host_api::CommandListId,
+        pipeline: gantry_host_api::GraphicsPipelineId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: gantry_host_api::CommandListId,
+        pipeline: gantry_host_api::ComputePipelineId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        list: gantry_host_api::CommandListId,
+        constants: gantry_host_api::command::RootConstants<'_>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: gantry_host_api::CommandListId,
+        descriptor: gantry_host_api::command::RootDescriptor,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: gantry_host_api::CommandListId,
+        table: gantry_host_api::command::DescriptorTable<'_>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: gantry_host_api::CommandListId,
+        first_slot: u32,
+        views: &[gantry_host_api::command::VertexBufferView],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(
+        &self,
+        list: gantry_host_api::CommandListId,
+        view: gantry_host_api::command::IndexBufferView,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::DrawArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::DrawIndexedArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+    fn dispatch(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::DispatchArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.dispatch(list, args)
+    }
+    fn create_fence(
+        &self,
+        initial_value: u64,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::FenceId> {
+        self.inner.create_fence(initial_value)
+    }
+    fn destroy_fence(&self, fence: gantry_host_api::FenceId) {
+        self.inner.destroy_fence(fence);
+    }
+    fn fence_value(&self, fence: gantry_host_api::FenceId) -> gantry_host_api::GpuResult<u64> {
+        self.inner.fence_value(fence)
+    }
+    fn submit(
+        &self,
+        desc: &gantry_host_api::command::SubmitDesc<'_>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_fence(
+        &self,
+        fence: gantry_host_api::FenceId,
+        value: u64,
+        timeout_ns: Option<u64>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> gantry_host_api::GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(
+        &self,
+        desc: &gantry_host_api::swapchain::SwapchainDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+        self.inner.destroy_swapchain(swapchain);
+    }
+    fn swapchain_info(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        image: gantry_host_api::swapchain::AcquiredImage,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
 }
 
 /// Try creating a [`NativeSwapchainPresenter`] using the ordered `PresentMode` candidates for
@@ -1424,11 +1831,12 @@ where
                 );
             } else {
                 let cap_mode = frame_cap_from_u8(frame_cap.load(Ordering::Acquire));
-                match try_create_native_presenter(
-                    Arc::clone(&session_host) as Arc<dyn HostGpu>,
-                    target,
-                    cap_mode,
-                ) {
+                wiring.presenter_dropped.store(false, Ordering::Release);
+                let tracked_host: Arc<dyn HostGpu> = Arc::new(TrackedPresenterHost {
+                    inner: Arc::clone(&session_host),
+                    dropped: Arc::clone(&wiring.presenter_dropped),
+                });
+                match try_create_native_presenter(tracked_host, target, cap_mode) {
                     Ok((presenter, mode)) => {
                         *wiring
                             .presenter_slot
@@ -4190,9 +4598,11 @@ mod tests {
             session_host: Arc::clone(&slot),
             shader_cache: Arc::new(Mutex::new(None)),
             native_presenter: Arc::new(Mutex::new(None)),
+            native_presenter_dropped: Arc::new(AtomicBool::new(true)),
             native_presenter_attached: Arc::new(AtomicBool::new(false)),
             native_present_fallback: Arc::new(Mutex::new(None)),
             native_teardown_done: Arc::new(AtomicBool::new(false)),
+            stop_initiated: AtomicBool::new(false),
             session_started_at: Instant::now(),
             audio_stream: None,
             join_handle: Some(join_handle),
@@ -4229,9 +4639,11 @@ mod tests {
             session_host,
             shader_cache: Arc::new(Mutex::new(None)),
             native_presenter: Arc::new(Mutex::new(None)),
+            native_presenter_dropped: Arc::new(AtomicBool::new(true)),
             native_presenter_attached: Arc::new(AtomicBool::new(false)),
             native_present_fallback: Arc::new(Mutex::new(None)),
             native_teardown_done: Arc::new(AtomicBool::new(false)),
+            stop_initiated: AtomicBool::new(false),
             session_started_at: Instant::now(),
             audio_stream: None,
             join_handle: None,
@@ -4483,12 +4895,15 @@ mod tests {
             initial_width: 640,
             initial_height: 360,
         };
-        let (presenter, _) = try_create_native_presenter(
-            Arc::clone(&session_host) as Arc<dyn HostGpu>,
-            target,
-            FrameCapMode::Fps60,
-        )
-        .expect("presenter created");
+        let presenter_dropped = Arc::new(AtomicBool::new(false));
+        let tracked_host: Arc<dyn HostGpu> = Arc::new(TrackedPresenterHost {
+            inner: Arc::clone(&session_host),
+            dropped: Arc::clone(&presenter_dropped),
+        });
+        let (presenter, _) = try_create_native_presenter(tracked_host, target, FrameCapMode::Fps60)
+            .expect("presenter created");
+        // Hold a clone simulating an in-flight `Present` when `stop()` + `drop()` run.
+        let in_flight_clone = Arc::clone(&presenter);
         let weak = Arc::downgrade(&presenter);
         let frame_sink = Arc::new(FrameSink::new());
         frame_sink.set_native_presenter(Some(presenter));
@@ -4513,15 +4928,28 @@ mod tests {
             session_host: Arc::clone(&slot),
             shader_cache: Arc::new(Mutex::new(None)),
             native_presenter: Arc::new(Mutex::new(Some(weak))),
+            native_presenter_dropped: Arc::clone(&presenter_dropped),
             native_presenter_attached: Arc::new(AtomicBool::new(true)),
             native_present_fallback: Arc::new(Mutex::new(None)),
             native_teardown_done: Arc::clone(&teardown_done),
+            stop_initiated: AtomicBool::new(false),
             session_started_at: Instant::now(),
             audio_stream: None,
             join_handle: None,
         };
 
+        // Call stop() then immediately drop(session), mirroring `title_windows.remove(idx)`.
         session.stop();
+        drop(session);
+
+        // Second stop() from Drop must NOT flip teardown_done while the reaper is still waiting
+        // for the in-flight Present clone to drop.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!teardown_done.load(Ordering::Acquire));
+        assert!(!session_host.is_revoked());
+        assert!(frame_sink.native_presenter().is_none());
+
+        drop(in_flight_clone);
         let deadline = Instant::now() + Duration::from_secs(2);
         while !teardown_done.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));

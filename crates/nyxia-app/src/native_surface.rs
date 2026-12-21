@@ -364,6 +364,8 @@ mod imp {
     const GWL_STYLE: i32 = -16;
     const SW_HIDE: i32 = 0;
     const SW_SHOWNA: i32 = 8;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
     const WM_PAINT: u32 = 0x000F;
@@ -543,6 +545,7 @@ mod imp {
     struct EnumSearchState<'a> {
         pid: u32,
         self_hwnd: HWND,
+        claimed_parents: &'a [usize],
         target_title: &'a [u16],
         found_visible: HWND,
         found_any: HWND,
@@ -551,7 +554,7 @@ mod imp {
     unsafe extern "system" fn enum_find_viewport(hwnd: HWND, lparam: LPARAM) -> i32 {
         // SAFETY: `lparam` points to the live `EnumSearchState` stack local during `EnumWindows`.
         let st = unsafe { &mut *(lparam as *mut EnumSearchState<'_>) };
-        if hwnd == st.self_hwnd {
+        if hwnd == st.self_hwnd || st.claimed_parents.contains(&(hwnd as usize)) {
             return 1;
         }
         let mut pid = 0u32;
@@ -656,8 +659,20 @@ mod imp {
             !self.parent_hwnd.is_null() && unsafe { IsWindow(self.parent_hwnd) != 0 }
         }
 
-        /// Locate this process's `eframe` game viewport matching `title` and reparent into it.
-        pub fn attach_to_viewport_by_title(&mut self, title: &str) -> bool {
+        /// Return the attached parent `eframe` viewport `HWND`, if any.
+        #[must_use]
+        pub fn parent_hwnd(&self) -> Option<usize> {
+            self.is_parent_attached()
+                .then_some(self.parent_hwnd as usize)
+        }
+
+        /// Locate this process's `eframe` game viewport matching `title` (skipping any
+        /// `claimed_parents` already bound to other sessions) and reparent into it.
+        pub fn attach_to_viewport_by_title(
+            &mut self,
+            title: &str,
+            claimed_parents: &[usize],
+        ) -> bool {
             if self.is_parent_attached() {
                 return true;
             }
@@ -670,6 +685,7 @@ mod imp {
             let mut st = EnumSearchState {
                 pid,
                 self_hwnd: self.hwnd,
+                claimed_parents,
                 target_title: &target_utf16,
                 found_visible: std::ptr::null_mut(),
                 found_any: std::ptr::null_mut(),
@@ -771,14 +787,34 @@ mod imp {
             }
         }
 
-        /// Immediately hide the child surface without blocking or destroying it.
-        pub fn hide(&self) {
-            if !self.hwnd.is_null() {
-                // SAFETY: `self.hwnd` is owned by this UI thread.
-                unsafe {
+        /// Hide and decouple the surface from its parent `eframe` viewport (`SetParent(hwnd, NULL)`
+        /// + restore `WS_POPUP`) while keeping the exact same `HWND` identity alive so `eframe`
+        /// closing its viewport cannot auto-destroy the `HWND` before `VkSurfaceKHR` teardown.
+        pub fn detach_to_hidden_popup(&mut self) {
+            if self.hwnd.is_null() {
+                return;
+            }
+            // SAFETY: Both `self.hwnd` and `self.parent_hwnd` belong to this creating UI thread.
+            unsafe {
+                if IsWindow(self.hwnd) != 0 {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    if !self.parent_hwnd.is_null() {
+                        let _ = SetParent(self.hwnd, std::ptr::null_mut());
+                        let popup_style = (WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) as i32;
+                        let _ = SetWindowLongW(self.hwnd, GWL_STYLE, popup_style);
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                        );
+                    }
                 }
             }
+            self.parent_hwnd = std::ptr::null_mut();
         }
     }
 
@@ -786,9 +822,12 @@ mod imp {
         fn drop(&mut self) {
             if !self.hwnd.is_null() {
                 // SAFETY: `DestroyWindow` runs on the creating UI thread after the runtime thread
-                // has exited and destroyed `NativeSwapchainPresenter` / `VkHost`.
+                // has exited and destroyed `NativeSwapchainPresenter` / `VkHost`; guard with
+                // `IsWindow` as defense in depth against any external destruction.
                 unsafe {
-                    let _ = DestroyWindow(self.hwnd);
+                    if IsWindow(self.hwnd) != 0 {
+                        let _ = DestroyWindow(self.hwnd);
+                    }
                 }
                 self.hwnd = std::ptr::null_mut();
             }
@@ -825,7 +864,16 @@ mod imp {
             false
         }
 
-        pub fn attach_to_viewport_by_title(&mut self, _title: &str) -> bool {
+        #[must_use]
+        pub fn parent_hwnd(&self) -> Option<usize> {
+            None
+        }
+
+        pub fn attach_to_viewport_by_title(
+            &mut self,
+            _title: &str,
+            _claimed_parents: &[usize],
+        ) -> bool {
             false
         }
 
@@ -836,7 +884,7 @@ mod imp {
 
         pub fn apply_sync(&self, _plan: SurfaceSyncPlan) {}
 
-        pub fn hide(&self) {}
+        pub fn detach_to_hidden_popup(&mut self) {}
     }
 }
 

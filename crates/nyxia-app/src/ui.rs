@@ -4022,8 +4022,8 @@ impl NyxiaApp {
 impl Drop for NyxiaApp {
     fn drop(&mut self) {
         for mut win in self.title_windows.drain(..) {
-            if let Some(surface) = &win.native_surface {
-                surface.hide();
+            if let Some(surface) = &mut win.native_surface {
+                surface.detach_to_hidden_popup();
             }
             win.readback_guard = None;
             win.session.stop();

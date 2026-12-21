@@ -246,6 +246,10 @@ pub fn show_launch_viewports(
     let icon = Arc::new(artwork::build_nx_window_icon(env.palette));
     let single_window = title_windows.len() == 1;
     let palette = env.palette;
+    let mut claimed_parents: Vec<usize> = title_windows
+        .iter()
+        .filter_map(|w| w.native_surface.as_ref()?.parent_hwnd())
+        .collect();
 
     for (idx, win) in title_windows.iter_mut().enumerate() {
         let mut close_requested = false;
@@ -789,15 +793,11 @@ pub fn show_launch_viewports(
                     save_frame_now = latest.as_ref();
                 } else if pending.is_timed_out(now) {
                     win.pending_screenshot = None;
-                    if let Some(frame) = &latest {
-                        save_frame_now = Some(frame);
-                    } else {
-                        win.game_window.toast = Some(ToastNotification::new(
-                            "Timed out waiting for frame to capture",
-                            true,
-                            now,
-                        ));
-                    }
+                    win.game_window.toast = Some(ToastNotification::new(
+                        "Timed out waiting for a fresh frame to capture",
+                        true,
+                        now,
+                    ));
                 }
             }
             if let Some(frame) = save_frame_now {
@@ -865,7 +865,10 @@ pub fn show_launch_viewports(
                     && !restart_title
                 {
                     let attach_title = format!("Nyxia — {}", win.session.title_name);
-                    if surface.attach_to_viewport_by_title(&attach_title) {
+                    if surface.attach_to_viewport_by_title(&attach_title, &claimed_parents) {
+                        if let Some(parent) = surface.parent_hwnd() {
+                            claimed_parents.push(parent);
+                        }
                         win.last_surface_extent = None;
                         win.last_surface_visible = None;
                     }
@@ -936,8 +939,11 @@ pub fn show_launch_viewports(
             if restart_title {
                 outcome.restart_targets.push(win.launch_target.clone());
             }
-            if let Some(surface) = &win.native_surface {
-                surface.hide();
+            if let Some(surface) = &mut win.native_surface {
+                if let Some(parent) = surface.parent_hwnd() {
+                    claimed_parents.retain(|&p| p != parent);
+                }
+                surface.detach_to_hidden_popup();
             }
             win.readback_guard = None;
             win.session.stop();
