@@ -214,6 +214,9 @@ pub struct NyxiaApp {
     deterministic: bool,
     applied_theme: Option<ThemeId>,
     pipeline_cache_path: Option<PathBuf>,
+    shader_cache_path: Option<PathBuf>,
+    shader_cache_snapshot: crate::pipeline_cache::DiskCacheSnapshot,
+    shader_cache_feedback: Option<String>,
     gamepad_poller: HostGamepadPoller,
 }
 
@@ -224,6 +227,7 @@ impl NyxiaApp {
     pub fn new_live(
         cc: &eframe::CreationContext<'_>,
         pipeline_cache_path: Option<PathBuf>,
+        shader_cache_path: Option<PathBuf>,
     ) -> Self {
         let config_path = resolve_portable_config_path();
         let (config, config_status) = config::load_config(&config_path);
@@ -254,6 +258,16 @@ impl NyxiaApp {
         if update_checking {
             jobs.check_updates_async(config.include_prereleases);
         }
+
+        let (eff_pipeline_cache, eff_shader_cache) = crate::pipeline_cache::resolve_gui_cache_paths(
+            config.shader_cache_enabled,
+            pipeline_cache_path.clone(),
+            shader_cache_path.clone(),
+        );
+        let shader_cache_snapshot = crate::pipeline_cache::inspect_disk_caches(
+            eff_pipeline_cache.as_deref(),
+            eff_shader_cache.as_deref(),
+        );
 
         Self {
             active_tab: Tab::Library,
@@ -303,6 +317,9 @@ impl NyxiaApp {
             update_action_err: None,
             deterministic: false,
             pipeline_cache_path,
+            shader_cache_path,
+            shader_cache_snapshot,
+            shader_cache_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
         }
     }
@@ -415,6 +432,9 @@ impl NyxiaApp {
             deterministic: true,
             applied_theme: None,
             pipeline_cache_path: None,
+            shader_cache_path: None,
+            shader_cache_snapshot: crate::pipeline_cache::DiskCacheSnapshot::default(),
+            shader_cache_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
         }
     }
@@ -2916,8 +2936,168 @@ impl NyxiaApp {
             });
 
             ui.add_space(5.0);
+            self.render_shader_cache_card(ui, palette);
+
+            ui.add_space(5.0);
             self.render_version_updates_card(ui, palette);
         });
+    }
+
+    fn effective_gui_cache_paths(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        crate::pipeline_cache::resolve_gui_cache_paths(
+            self.config.shader_cache_enabled,
+            self.pipeline_cache_path.clone(),
+            self.shader_cache_path.clone(),
+        )
+    }
+
+    fn refresh_shader_cache_snapshot(&mut self) {
+        let (pc, sc) = self.effective_gui_cache_paths();
+        self.shader_cache_snapshot =
+            crate::pipeline_cache::inspect_disk_caches(pc.as_deref(), sc.as_deref());
+    }
+
+    fn render_shader_cache_card(&mut self, ui: &mut Ui, palette: &ThemePalette) {
+        let session_active = !self.title_windows.is_empty();
+        theme::card_frame(palette)
+            .inner_margin(Margin::symmetric(13, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Shader & Pipeline Cache")
+                            .size(15.0)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                    let badge_text = if self.config.shader_cache_enabled {
+                        "ENABLED"
+                    } else {
+                        "DISABLED"
+                    };
+                    theme::pill_badge(
+                        ui,
+                        badge_text,
+                        if self.config.shader_cache_enabled {
+                            palette.accent_soft_bg
+                        } else {
+                            palette.badge_warn_bg
+                        },
+                        if self.config.shader_cache_enabled {
+                            palette.accent_soft
+                        } else {
+                            palette.badge_warn_fg
+                        },
+                        if self.config.shader_cache_enabled {
+                            palette.border
+                        } else {
+                            palette.badge_warn_border
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let clear_btn = ui.add_enabled(
+                            !session_active,
+                            theme::animated_button("Clear Shader Cache", palette),
+                        );
+                        let clear_btn = if session_active {
+                            clear_btn.on_disabled_hover_text(
+                                "Stop active guest sessions before clearing shader cache.",
+                            )
+                        } else {
+                            clear_btn
+                        };
+                        if clear_btn.clicked() && !self.deterministic {
+                            let (pc, sc) = crate::pipeline_cache::resolve_gui_cache_paths(
+                                true,
+                                self.pipeline_cache_path.clone(),
+                                self.shader_cache_path.clone(),
+                            );
+                            match crate::pipeline_cache::clear_disk_caches(
+                                pc.as_deref(),
+                                sc.as_deref(),
+                            ) {
+                                Ok((files, bytes)) => {
+                                    self.shader_cache_feedback = Some(format!(
+                                        "Cleared shader cache ({files} file(s), {}).",
+                                        crate::pipeline_cache::format_bytes_human(bytes)
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.shader_cache_feedback =
+                                        Some(format!("Clear failed: {err}"));
+                                }
+                            }
+                            self.refresh_shader_cache_snapshot();
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                let mut enabled = self.config.shader_cache_enabled;
+                if ui
+                    .checkbox(
+                        &mut enabled,
+                        RichText::new("Persist compiled SPIR-V shaders & Vulkan pipeline cache")
+                            .size(12.5)
+                            .color(palette.text_secondary),
+                    )
+                    .changed()
+                    && !self.deterministic
+                {
+                    self.config.shader_cache_enabled = enabled;
+                    self.persist_config();
+                    self.refresh_shader_cache_snapshot();
+                }
+
+                let snap = &self.shader_cache_snapshot;
+                ui.add_space(2.0);
+                if let Some(pc_path) = &snap.pipeline_path {
+                    ui.label(
+                        RichText::new(format!(
+                            "Vulkan Pipeline Cache: {} ({})",
+                            pc_path.display(),
+                            crate::pipeline_cache::format_bytes_human(snap.pipeline_bytes)
+                        ))
+                        .size(11.5)
+                        .color(palette.text_muted),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Vulkan Pipeline Cache: inactive")
+                            .size(11.5)
+                            .color(palette.text_muted),
+                    );
+                }
+                if let Some(sc_path) = &snap.shader_path {
+                    let entries_note = match (snap.shader_entries, snap.shader_matches_build) {
+                        (Some(count), Some(true)) => format!(", {count} entries"),
+                        (Some(count), Some(false)) => {
+                            format!(", {count} entries (stale build fingerprint)")
+                        }
+                        _ => String::new(),
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "SPIR-V Shader Cache: {} ({}{entries_note})",
+                            sc_path.display(),
+                            crate::pipeline_cache::format_bytes_human(snap.shader_bytes)
+                        ))
+                        .size(11.5)
+                        .color(palette.text_muted),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("SPIR-V Shader Cache: inactive")
+                            .size(11.5)
+                            .color(palette.text_muted),
+                    );
+                }
+
+                if let Some(msg) = &self.shader_cache_feedback {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(msg).size(11.5).color(palette.accent_soft));
+                }
+            });
     }
 
     fn render_update_banner(&mut self, ui: &mut Ui, palette: &ThemePalette) {
@@ -3505,6 +3685,8 @@ impl NyxiaApp {
             true,
             self.config.frame_cap_mode,
             self.pipeline_cache_path.clone(),
+            self.shader_cache_path.clone(),
+            self.config.shader_cache_enabled,
         );
         self.title_windows
             .push(TitleWindowSession::new(id, session));
@@ -3579,6 +3761,8 @@ impl NyxiaApp {
             true,
             self.config.frame_cap_mode,
             self.pipeline_cache_path.clone(),
+            self.shader_cache_path.clone(),
+            self.config.shader_cache_enabled,
         );
         self.title_windows
             .push(TitleWindowSession::new(id, session));
@@ -4269,8 +4453,12 @@ impl NyxiaApp {
             }
         }
 
+        let removed_any = !to_remove.is_empty();
         for idx in to_remove.into_iter().rev() {
             self.title_windows.remove(idx);
+        }
+        if removed_any && !self.deterministic {
+            self.refresh_shader_cache_snapshot();
         }
 
         if let Some(cap) = pending_frame_cap {

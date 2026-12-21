@@ -560,6 +560,234 @@ impl PipelineCacheSaver {
     }
 }
 
+/// Resolve the persistent SPIR-V shader cache path from explicit `--shader-cache` or sibling
+/// `<pipeline-cache>.spvcache` when `--pipeline-cache` is supplied.
+pub(crate) fn resolve_shader_cache_path(
+    shader_cache_override: Option<&Path>,
+    pipeline_cache_path: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = shader_cache_override {
+        return Some(explicit.to_path_buf());
+    }
+    pipeline_cache_path.map(nyxia_d3d12::sibling_shader_cache_path)
+}
+
+/// Resolve effective `(pipeline_cache_path, shader_cache_path)` for GUI launches.
+///
+/// Honors explicit CLI overrides even if the config toggle is off; otherwise uses
+/// `default_gui_pipeline_cache_path()` and its sibling `.spvcache` when `shader_cache_enabled` is
+/// `true`.
+pub(crate) fn resolve_gui_cache_paths(
+    shader_cache_enabled: bool,
+    pipeline_cache_override: Option<PathBuf>,
+    shader_cache_override: Option<PathBuf>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let pipeline_path = pipeline_cache_override.or_else(|| {
+        if shader_cache_enabled {
+            default_gui_pipeline_cache_path()
+        } else {
+            None
+        }
+    });
+    let shader_path = shader_cache_override.or_else(|| {
+        pipeline_path
+            .as_deref()
+            .map(nyxia_d3d12::sibling_shader_cache_path)
+    });
+    (pipeline_path, shader_path)
+}
+
+/// Format a concise, privacy-safe stderr diagnostic for loading a persistent `ShaderCache`.
+pub(crate) fn format_shader_cache_load_diagnostic(
+    outcome: nyxia_d3d12::ShaderDiskCacheLoadOutcome,
+) -> String {
+    format!(
+        "[nyxia-app] shader_cache load status={} file_bytes={} compiled={} exceeded_budget={} failed={}",
+        outcome.status.as_str(),
+        outcome.file_bytes,
+        outcome.loaded_compiled,
+        outcome.loaded_exceeded_budget,
+        outcome.loaded_failed,
+    )
+}
+
+/// Format a concise, privacy-safe stderr diagnostic for saving a persistent `ShaderCache`.
+pub(crate) fn format_shader_cache_save_diagnostic(
+    outcome: nyxia_d3d12::ShaderDiskCacheSaveOutcome,
+    stats: nyxia_d3d12::ShaderCacheStats,
+) -> String {
+    format!(
+        "[nyxia-app] shader_cache save saved={} entries={} bytes={} truncated={} hits={} misses={} negative_hits={} budget_hits={}",
+        outcome.saved,
+        outcome.saved_entries,
+        outcome.saved_bytes,
+        outcome.truncated_at_cap,
+        stats.hits,
+        stats.misses,
+        stats.negative_hits,
+        stats.budget_hits,
+    )
+}
+
+/// One-shot, idempotent persistent `ShaderCache` saver invoked during session teardown.
+pub(crate) struct ShaderCacheSaver {
+    path: PathBuf,
+    cache: Arc<nyxia_d3d12::ShaderCache>,
+    load_outcome: nyxia_d3d12::ShaderDiskCacheLoadOutcome,
+    saved_outcome: Option<nyxia_d3d12::ShaderDiskCacheSaveOutcome>,
+    did_save: bool,
+    warn_fn: PipelineCacheWarnFn,
+}
+
+impl ShaderCacheSaver {
+    /// Construct a saver that writes `cache` atomically to `path` and logs privacy-safe diagnostics
+    /// to stderr.
+    pub(crate) fn new(
+        path: PathBuf,
+        cache: Arc<nyxia_d3d12::ShaderCache>,
+        load_outcome: nyxia_d3d12::ShaderDiskCacheLoadOutcome,
+    ) -> Self {
+        Self::with_warn(path, cache, load_outcome, |msg| {
+            eprintln!("[nyxia-shader-cache] warning: {msg}");
+        })
+    }
+
+    /// Construct a saver routing privacy-safe warnings to `warn`.
+    pub(crate) fn with_warn<W>(
+        path: PathBuf,
+        cache: Arc<nyxia_d3d12::ShaderCache>,
+        load_outcome: nyxia_d3d12::ShaderDiskCacheLoadOutcome,
+        warn: W,
+    ) -> Self
+    where
+        W: FnMut(&str) + Send + 'static,
+    {
+        Self {
+            path,
+            cache,
+            load_outcome,
+            saved_outcome: None,
+            did_save: false,
+            warn_fn: Box::new(warn),
+        }
+    }
+
+    /// Persist the shader cache at most once if dirty.
+    pub(crate) fn save_once(&mut self) {
+        if self.did_save {
+            return;
+        }
+        self.did_save = true;
+        match self.cache.save_to_path(&self.path) {
+            Ok(outcome) => {
+                self.saved_outcome = Some(outcome);
+                let diag = format_shader_cache_save_diagnostic(outcome, self.cache.stats());
+                if std::env::var_os("NYXIA_TRACE").is_none() {
+                    eprintln!("{diag}");
+                }
+            }
+            Err(_) => {
+                (self.warn_fn)("failed to save shader cache");
+            }
+        }
+    }
+
+    /// Build a privacy-safe [`crate::boot_summary::ShaderCacheSummary`] reflecting current stats.
+    pub(crate) fn summary(&self) -> crate::boot_summary::ShaderCacheSummary {
+        crate::boot_summary::ShaderCacheSummary::from_outcomes(
+            self.load_outcome,
+            self.cache.stats(),
+            self.saved_outcome,
+        )
+    }
+}
+
+/// Snapshot of on-disk persistent shader & pipeline cache sizes for the GUI Settings tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DiskCacheSnapshot {
+    pub(crate) pipeline_path: Option<PathBuf>,
+    pub(crate) pipeline_bytes: u64,
+    pub(crate) shader_path: Option<PathBuf>,
+    pub(crate) shader_bytes: u64,
+    pub(crate) shader_entries: Option<u32>,
+    pub(crate) shader_matches_build: Option<bool>,
+}
+
+/// Inspect on-disk sizes and header metadata without loading cache payloads into memory.
+pub(crate) fn inspect_disk_caches(
+    pipeline_path: Option<&Path>,
+    shader_path: Option<&Path>,
+) -> DiskCacheSnapshot {
+    let pipeline_bytes = pipeline_path
+        .and_then(|p| std::fs::metadata(p).ok())
+        .filter(|m| m.is_file())
+        .map_or(0, |m| m.len());
+    let (shader_bytes, shader_entries, shader_matches_build) = match shader_path {
+        Some(p) => {
+            let bytes = std::fs::metadata(p)
+                .ok()
+                .filter(|m| m.is_file())
+                .map_or(0, |m| m.len());
+            let info = nyxia_d3d12::inspect_shader_cache_header(p);
+            (
+                bytes,
+                info.map(|i| i.entry_count),
+                info.map(|i| i.matches_current_build),
+            )
+        }
+        None => (0, None, None),
+    };
+    DiskCacheSnapshot {
+        pipeline_path: pipeline_path.map(Path::to_path_buf),
+        pipeline_bytes,
+        shader_path: shader_path.map(Path::to_path_buf),
+        shader_bytes,
+        shader_entries,
+        shader_matches_build,
+    }
+}
+
+/// Delete existing pipeline cache and SPIR-V shader cache files, returning `(files_removed, bytes_freed)`.
+pub(crate) fn clear_disk_caches(
+    pipeline_path: Option<&Path>,
+    shader_path: Option<&Path>,
+) -> std::result::Result<(usize, u64), String> {
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for path in [pipeline_path, shader_path].into_iter().flatten() {
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("failed to inspect cache file: {err}")),
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        std::fs::remove_file(path).map_err(|err| format!("failed to remove cache file: {err}"))?;
+        removed += 1;
+        freed = freed.saturating_add(len);
+    }
+    Ok((removed, freed))
+}
+
+/// Format a byte count into a compact human-readable string (`B`, `KiB`, `MiB`, `GiB`).
+pub(crate) fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GiB", b / GIB)
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", b / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1384,6 +1612,108 @@ mod tests {
             format_pipeline_cache_init_diagnostic(&driver_rejected),
             "[nyxia-app] pipeline_cache init status=driver_rejected_fallback supplied_bytes=2048 post_init_bytes=52 empty_baseline_bytes=none driver_retained_data=none replaced_with_empty=true vk_result=-3 load_outcome=loaded"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod shader_cache_helper_tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gantry_host_api::pipeline::ShaderStage;
+
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-shader-cache-helpers-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn resolve_paths_and_gui_toggle_behavior() {
+        let pc = PathBuf::from("cache/vk_pipeline_cache.bin");
+        let sc = PathBuf::from("custom/shaders.spvcache");
+
+        assert_eq!(
+            resolve_shader_cache_path(Some(&sc), Some(&pc)),
+            Some(sc.clone())
+        );
+        assert_eq!(
+            resolve_shader_cache_path(None, Some(&pc)),
+            Some(PathBuf::from("cache/vk_pipeline_cache.bin.spvcache"))
+        );
+        assert_eq!(resolve_shader_cache_path(None, None), None);
+
+        // Disabled with no explicit overrides skips both disk caches.
+        let (eff_pc, eff_sc) = resolve_gui_cache_paths(false, None, None);
+        assert_eq!(eff_pc, None);
+        assert_eq!(eff_sc, None);
+
+        // Disabled with explicit overrides still honors CLI overrides.
+        let (eff_pc, eff_sc) = resolve_gui_cache_paths(false, Some(pc.clone()), None);
+        assert_eq!(eff_pc, Some(pc.clone()));
+        assert_eq!(
+            eff_sc,
+            Some(PathBuf::from("cache/vk_pipeline_cache.bin.spvcache"))
+        );
+
+        let (eff_pc, eff_sc) = resolve_gui_cache_paths(false, None, Some(sc.clone()));
+        assert_eq!(eff_pc, None);
+        assert_eq!(eff_sc, Some(sc));
+    }
+
+    #[test]
+    fn inspect_clear_and_format_disk_caches() {
+        let dir = unique_temp_dir("inspect-clear");
+        let pc_path = dir.join("vk_pipeline_cache.bin");
+        let sc_path = dir.join("vk_pipeline_cache.bin.spvcache");
+
+        fs::write(&pc_path, vec![0xAAu8; 2048]).expect("write fake pipeline cache");
+        let cache = nyxia_d3d12::ShaderCache::new();
+        let words: [u32; 5] = [nyxia_d3d12::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0];
+        let mut blob = Vec::new();
+        for w in words {
+            blob.extend_from_slice(&w.to_le_bytes());
+        }
+        cache
+            .get_or_compile_with_root_info(&blob, ShaderStage::Compute, None)
+            .expect("compile synthetic spirv");
+        let saved = cache.save_to_path(&sc_path).expect("save shader cache");
+        assert!(saved.saved);
+
+        let snap = inspect_disk_caches(Some(&pc_path), Some(&sc_path));
+        assert_eq!(snap.pipeline_bytes, 2048);
+        assert_eq!(snap.shader_bytes, saved.saved_bytes);
+        assert_eq!(snap.shader_entries, Some(1));
+        assert_eq!(snap.shader_matches_build, Some(true));
+
+        let (removed, freed) =
+            clear_disk_caches(Some(&pc_path), Some(&sc_path)).expect("clear caches");
+        assert_eq!(removed, 2);
+        assert_eq!(freed, 2048 + saved.saved_bytes);
+        assert!(!pc_path.exists());
+        assert!(!sc_path.exists());
+
+        // Clearing again when files are missing is a clean no-op.
+        let (removed2, freed2) =
+            clear_disk_caches(Some(&pc_path), Some(&sc_path)).expect("clear missing");
+        assert_eq!(removed2, 0);
+        assert_eq!(freed2, 0);
+
+        assert_eq!(format_bytes_human(0), "0 B");
+        assert_eq!(format_bytes_human(512), "512 B");
+        assert_eq!(format_bytes_human(2048), "2.0 KiB");
+        assert_eq!(format_bytes_human(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(format_bytes_human(2 * 1024 * 1024 * 1024), "2.00 GiB");
 
         let _ = fs::remove_dir_all(&dir);
     }

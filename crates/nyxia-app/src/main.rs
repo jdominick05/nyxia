@@ -153,6 +153,11 @@ struct Cli {
     #[arg(long = "pipeline-cache", value_name = "PATH")]
     pipeline_cache: Option<PathBuf>,
 
+    /// Persist compiled SPIR-V ShaderCache entries to PATH across --boot-probe or GUI sessions
+    /// (defaults to `<pipeline-cache>.spvcache` when `--pipeline-cache` is supplied).
+    #[arg(long = "shader-cache", value_name = "PATH")]
+    shader_cache: Option<PathBuf>,
+
     /// Offline DXIL compatibility scanner for a file, directory, or .szvd virtual disk.
     #[arg(long = "scan-dxil", value_name = "PATH")]
     scan_dxil: Option<PathBuf>,
@@ -257,6 +262,7 @@ fn main() -> Result<()> {
             dump_first_frame: cli.dump_first_frame.as_deref(),
             dump_first_nonblack_frame: cli.dump_first_nonblack_frame.as_deref(),
             pipeline_cache: cli.pipeline_cache.as_deref(),
+            shader_cache: cli.shader_cache.as_deref(),
         };
         let stdout = std::io::stdout();
         let mut lock = stdout.lock();
@@ -274,7 +280,7 @@ fn main() -> Result<()> {
         );
     }
 
-    run_gui(cli.pipeline_cache)
+    run_gui(cli.pipeline_cache, cli.shader_cache)
 }
 
 pub(crate) fn write_report_and_flush<W: std::io::Write>(
@@ -424,6 +430,14 @@ fn validate_cli(cli: &Cli) -> Result<()> {
 
     if let Some(path) = &cli.pipeline_cache {
         validate_file_path(path, "--pipeline-cache")?;
+    }
+
+    if cli.shader_cache.is_some() && modes > 0 && cli.boot_probe.is_none() {
+        bail!("--shader-cache requires --boot-probe or GUI mode");
+    }
+
+    if let Some(path) = &cli.shader_cache {
+        validate_file_path(path, "--shader-cache")?;
     }
 
     Ok(())
@@ -1163,6 +1177,35 @@ mod tests {
     }
 
     #[test]
+    fn shader_cache_flag_validates_modes_and_paths() {
+        let cli_gui = Cli::parse_from(["nyxia-app", "--shader-cache", "shaders.spvcache"]);
+        assert!(validate_cli(&cli_gui).is_ok());
+
+        let cli_probe = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--shader-cache",
+            "shaders.spvcache",
+        ]);
+        assert!(validate_cli(&cli_probe).is_ok());
+
+        let cli_bad_mode =
+            Cli::parse_from(["nyxia-app", "--smoke", "--shader-cache", "s.spvcache"]);
+        assert_eq!(
+            validate_cli(&cli_bad_mode).unwrap_err().to_string(),
+            "--shader-cache requires --boot-probe or GUI mode"
+        );
+
+        let mut cli_empty = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd"]);
+        cli_empty.shader_cache = Some(PathBuf::from(""));
+        assert_eq!(
+            validate_cli(&cli_empty).unwrap_err().to_string(),
+            "--shader-cache path must name a file"
+        );
+    }
+
+    #[test]
     fn cli_version_flag_outputs_package_version_and_sha() {
         let err = Cli::try_parse_from(["nyxia-app", "--version"])
             .expect_err("--version exits via clap DisplayVersion");
@@ -1288,7 +1331,7 @@ mod tests {
     }
 }
 
-fn run_gui(pipeline_cache: Option<PathBuf>) -> Result<()> {
+fn run_gui(pipeline_cache: Option<PathBuf>, shader_cache: Option<PathBuf>) -> Result<()> {
     updater::cleanup_previous_update_artifacts();
     let config_path = config::resolve_portable_config_path();
     let (initial_cfg, _) = config::load_config(&config_path);
@@ -1308,7 +1351,13 @@ fn run_gui(pipeline_cache: Option<PathBuf>) -> Result<()> {
     eframe::run_native(
         "Nyxia",
         native_options,
-        Box::new(move |cc| Ok(Box::new(ui::NyxiaApp::new_live(cc, pipeline_cache)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ui::NyxiaApp::new_live(
+                cc,
+                pipeline_cache,
+                shader_cache,
+            )))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("eframe desktop UI failed: {e}"))
 }

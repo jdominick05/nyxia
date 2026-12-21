@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use crate::boot_summary::PipelineCacheSummary;
 use crate::pipeline_cache::{
-    PipelineCacheLoadOutcome, PipelineCacheSaver, default_gui_pipeline_cache_path,
-    format_pipeline_cache_init_diagnostic, load_pipeline_cache_bytes_with_outcome,
+    PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
+    format_pipeline_cache_init_diagnostic, format_shader_cache_load_diagnostic,
+    load_pipeline_cache_bytes_with_outcome, resolve_gui_cache_paths,
 };
 use anyhow::{Context as AnyhowContext, Result, anyhow, ensure};
 use gantry_host::context::{Context as GantryContext, validation_errors};
@@ -192,6 +193,8 @@ impl LaunchSession {
         validation: bool,
         frame_cap_mode: FrameCapMode,
         pipeline_cache_override: Option<PathBuf>,
+        shader_cache_override: Option<PathBuf>,
+        shader_cache_enabled: bool,
     ) -> Self {
         Self::spawn_session(
             "Nyxia D3D12 Homebrew Demo".to_string(),
@@ -200,6 +203,8 @@ impl LaunchSession {
             validation,
             frame_cap_mode,
             pipeline_cache_override,
+            shader_cache_override,
+            shader_cache_enabled,
         )
     }
 
@@ -338,6 +343,8 @@ impl LaunchSession {
         validation: bool,
         frame_cap_mode: FrameCapMode,
         pipeline_cache_override: Option<PathBuf>,
+        shader_cache_override: Option<PathBuf>,
+        shader_cache_enabled: bool,
     ) -> Self {
         Self::spawn_session(
             title_name,
@@ -346,6 +353,8 @@ impl LaunchSession {
             validation,
             frame_cap_mode,
             pipeline_cache_override,
+            shader_cache_override,
+            shader_cache_enabled,
         )
     }
 
@@ -395,8 +404,14 @@ impl LaunchSession {
         validation: bool,
         frame_cap_mode: FrameCapMode,
         pipeline_cache_override: Option<PathBuf>,
+        shader_cache_override: Option<PathBuf>,
+        shader_cache_enabled: bool,
     ) -> Self {
-        let pipeline_cache_path = pipeline_cache_override.or_else(default_gui_pipeline_cache_path);
+        let (pipeline_cache_path, shader_cache_path) = resolve_gui_cache_paths(
+            shader_cache_enabled,
+            pipeline_cache_override,
+            shader_cache_override,
+        );
         let frame_sink = Arc::new(FrameSink::new());
         let input_target = Arc::new(Mutex::new(None));
         let logs = Arc::new(Mutex::new(Vec::new()));
@@ -423,6 +438,7 @@ impl LaunchSession {
                     device,
                     validation,
                     pipeline_cache_path,
+                    shader_cache_path,
                     sink_bg,
                     input_bg,
                     logs_bg,
@@ -627,6 +643,7 @@ struct SessionHostShutdownGuard {
     host: Option<Arc<SessionHostGpu>>,
     slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
     pipeline_cache_saver: Option<PipelineCacheSaver>,
+    shader_cache_saver: Option<ShaderCacheSaver>,
     quiesce: bool,
 }
 
@@ -640,6 +657,9 @@ impl SessionHostShutdownGuard {
             }
         }
         if let Some(mut saver) = self.pipeline_cache_saver.take() {
+            saver.save_once();
+        }
+        if let Some(mut saver) = self.shader_cache_saver.take() {
             saver.save_once();
         }
     }
@@ -699,6 +719,7 @@ pub fn run_homebrew_demo_cli(
                 None,
                 device,
                 validation,
+                None,
                 None,
                 sink_bg,
                 input_bg,
@@ -773,6 +794,7 @@ fn run_session_thread(
     device: Option<usize>,
     validation: bool,
     pipeline_cache_path: Option<PathBuf>,
+    shader_cache_path: Option<PathBuf>,
     frame_sink: Arc<FrameSink>,
     input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
     logs: Arc<Mutex<Vec<String>>>,
@@ -782,7 +804,26 @@ fn run_session_thread(
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
 ) {
     let logs_for_cache = Arc::clone(&logs);
-    run_session_thread_with_init(
+    let logs_for_shader_cache = Arc::clone(&logs);
+    let shader_cache_setup = shader_cache_path.map(|sp| {
+        let (loaded, outcome) = nyxia_d3d12::ShaderCache::load_from_path(&sp);
+        let diag = format_shader_cache_load_diagnostic(outcome);
+        if std::env::var_os("NYXIA_TRACE").is_none() {
+            eprintln!("{diag}");
+        }
+        push_log(&logs_for_shader_cache, diag);
+        let cache = Arc::new(loaded);
+        let logs_for_saver = Arc::clone(&logs_for_shader_cache);
+        let saver = ShaderCacheSaver::with_warn(sp, Arc::clone(&cache), outcome, move |msg| {
+            push_log(&logs_for_saver, format!("Shader cache warning: {msg}"));
+        });
+        (cache, saver)
+    });
+    let (shader_cache, shader_cache_saver) = match shader_cache_setup {
+        Some((cache, saver)) => (Some(cache), Some(saver)),
+        None => (None, None),
+    };
+    run_session_thread_with_init_and_shader_cache(
         title_path,
         move || {
             let vk_ctx = GantryContext::new(validation, device, None)
@@ -834,6 +875,8 @@ fn run_session_thread(
                 Ok((vk_host as Arc<dyn HostGpu>, None))
             }
         },
+        shader_cache,
+        shader_cache_saver,
         frame_sink,
         input_target,
         logs,
@@ -857,9 +900,11 @@ fn run_session_with_host(
     frame_cap: Arc<AtomicU8>,
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
 ) {
-    run_session_thread_with_init(
+    run_session_thread_with_init_and_shader_cache(
         title_path,
         move || Ok((raw_host, None)),
+        None,
+        None,
         frame_sink,
         input_target,
         logs,
@@ -871,9 +916,11 @@ fn run_session_with_host(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_session_thread_with_init<F>(
+fn run_session_thread_with_init_and_shader_cache<F>(
     title_path: Option<PathBuf>,
     init_host: F,
+    shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
+    shader_cache_saver: Option<ShaderCacheSaver>,
     frame_sink: Arc<FrameSink>,
     input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
     logs: Arc<Mutex<Vec<String>>>,
@@ -888,6 +935,8 @@ fn run_session_thread_with_init<F>(
     let res = run_session_inner(
         title_path,
         init_host,
+        shader_cache,
+        shader_cache_saver,
         &frame_sink,
         &input_target,
         &logs,
@@ -959,6 +1008,8 @@ fn teardown_after_fault<G>(
 fn run_session_inner<F>(
     title_path: Option<PathBuf>,
     init_host: F,
+    shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
+    shader_cache_saver: Option<ShaderCacheSaver>,
     frame_sink: &Arc<FrameSink>,
     input_target: &Mutex<Option<Arc<VirtualInput>>>,
     logs: &Arc<Mutex<Vec<String>>>,
@@ -1030,6 +1081,7 @@ where
         host: Some(Arc::clone(&session_host)),
         slot: Arc::clone(session_host_slot),
         pipeline_cache_saver,
+        shader_cache_saver,
         quiesce: true,
     };
 
@@ -1078,12 +1130,15 @@ where
         let _ = kernel_for_events.set_event(handle_val);
     });
 
-    let d3d_ctx = build_d3d12_runtime_context(
+    let mut d3d_ctx = build_d3d12_runtime_context(
         Arc::clone(&session_host) as Arc<dyn HostGpu>,
         Arc::clone(frame_sink),
         Some(event_signaler),
         &kernel,
     );
+    if let Some(sc) = shader_cache {
+        d3d_ctx = d3d_ctx.with_shader_cache(sc);
+    }
 
     let _kernel_guard = KernelContext::enter(&kernel);
     let _d3d_guard = d3d_ctx.enter();

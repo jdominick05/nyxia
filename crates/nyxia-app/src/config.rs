@@ -83,6 +83,9 @@ pub struct NyxiaConfig {
     /// Include pre-release builds (alpha/beta) when checking for updates.
     #[serde(default = "default_true")]
     pub include_prereleases: bool,
+    /// Persist compiled SPIR-V shaders and Vulkan pipeline cache across sessions.
+    #[serde(default = "default_true")]
+    pub shader_cache_enabled: bool,
     /// Release tag dismissed from the top update reminder banner.
     #[serde(default)]
     pub dismissed_update_tag: Option<String>,
@@ -110,6 +113,7 @@ impl Default for NyxiaConfig {
             frame_cap_mode: FrameCapMode::default(),
             check_updates_on_startup: true,
             include_prereleases: true,
+            shader_cache_enabled: true,
             dismissed_update_tag: None,
         }
     }
@@ -289,6 +293,7 @@ mod tests {
             frame_cap_mode: FrameCapMode::Fps120,
             check_updates_on_startup: false,
             include_prereleases: false,
+            shader_cache_enabled: false,
             dismissed_update_tag: Some("v0.2.0-alpha.1".to_string()),
         };
         save_config(&path, &cfg).expect("save config");
@@ -314,6 +319,7 @@ mod tests {
         assert!(cfg.allow_online_art);
         assert!(cfg.check_updates_on_startup);
         assert!(cfg.include_prereleases);
+        assert!(cfg.shader_cache_enabled);
         assert_eq!(cfg.dismissed_update_tag, None);
         assert_eq!(cfg.default_chunk_kib, 128);
         assert_eq!(cfg.default_zstd_level, 19);

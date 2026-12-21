@@ -1194,6 +1194,29 @@ pub(crate) fn create_device_with_callbacks_and_origin(
     dirty_page_tracker: Option<Arc<dyn crate::exports::DirtyPageTracker>>,
     device_origin: DeviceOrigin,
 ) -> ComPtr<ID3D12Device> {
+    create_device_with_callbacks_and_origin_and_shader_cache(
+        host,
+        event_signaler,
+        virtual_allocation_query,
+        resource_allocator,
+        memory_pinner,
+        dirty_page_tracker,
+        None,
+        device_origin,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
+    host: Arc<dyn HostGpu>,
+    event_signaler: Option<FenceEventSignaler>,
+    virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+    resource_allocator: Option<Arc<dyn GuestResourceAllocator>>,
+    memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    dirty_page_tracker: Option<Arc<dyn crate::exports::DirtyPageTracker>>,
+    shader_cache: Option<Arc<ShaderCache>>,
+    device_origin: DeviceOrigin,
+) -> ComPtr<ID3D12Device> {
     let vtbl: &'static ID3D12DeviceVtbl = match device_origin {
         DeviceOrigin::Windows => &DEVICE_VTBL,
         DeviceOrigin::Xbox => &XBOX_DEVICE_VTBL,
@@ -1202,7 +1225,7 @@ pub(crate) fn create_device_with_callbacks_and_origin(
         vtbl,
         DeviceState {
             host,
-            shader_cache: Arc::new(ShaderCache::new()),
+            shader_cache: shader_cache.unwrap_or_else(|| Arc::new(ShaderCache::new())),
             descriptors: Arc::new(DescriptorRegistry::new()),
             upload_tracker: Arc::new(UploadTracker::with_dirty_page_tracker(dirty_page_tracker)),
             buffer_addrs: Arc::new(BufferAddressRegistry::default()),
@@ -2212,36 +2235,29 @@ unsafe fn create_compute_pipeline_state_object_with_budget(
             return Err(E_FAIL);
         }
     };
-    let mut pipe_desc = ComputePipelineDesc::new(
-        root_signature,
-        ShaderDesc::new(
-            ShaderStage::Compute,
-            ShaderCode::Spirv(&compiled.words),
-            "main",
-        ),
-    );
-    if let Some(size) = compiled.required_subgroup_size {
-        pipe_desc = pipe_desc.with_subgroup_size(size);
-    }
+    let exceeded_words = compiled.exceeded_budget_words.or_else(|| {
+        exceeds_host_spirv_word_budget(compiled.words.len(), max_spirv_words)
+            .then_some(compiled.words.len())
+    });
     if let (Some(ord), Some(t0)) = (ordinal, started) {
         let compile_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         trace_pso_slow_compile(
             ord,
             PsoTraceStage::Compute,
             compile_us,
-            compiled.words.len(),
+            exceeded_words.unwrap_or(compiled.words.len()),
             compiled.required_subgroup_size,
             compiled.cache_hit,
         );
     }
-    if exceeds_host_spirv_word_budget(compiled.words.len(), max_spirv_words) {
+    if let Some(word_count) = exceeded_words {
         if let (Some(ord), Some(t0)) = (ordinal, started) {
             let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
             let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
             trace_pso_spirv_budget_exceeded(
                 ord,
                 PsoTraceStage::Compute,
-                compiled.words.len(),
+                word_count,
                 max_spirv_words,
             );
             trace_pso_diag(PsoDiagEvent {
@@ -2255,6 +2271,17 @@ unsafe fn create_compute_pipeline_state_object_with_budget(
             });
         }
         return Err(E_FAIL);
+    }
+    let mut pipe_desc = ComputePipelineDesc::new(
+        root_signature,
+        ShaderDesc::new(
+            ShaderStage::Compute,
+            ShaderCode::Spirv(&compiled.words),
+            "main",
+        ),
+    );
+    if let Some(size) = compiled.required_subgroup_size {
+        pipe_desc = pipe_desc.with_subgroup_size(size);
     }
     let id = match dev.state.host.create_compute_pipeline(&pipe_desc) {
         Ok(id) => id,
@@ -2477,13 +2504,17 @@ unsafe fn create_graphics_pipeline_state_object_with_budget(
     let vs_duration_us =
         vs_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
     let vs_cache_hit = vs_compiled.cache_hit;
-    if exceeds_host_spirv_word_budget(vs_compiled.words.len(), max_spirv_words) {
+    let vs_exceeded = vs_compiled.exceeded_budget_words.or_else(|| {
+        exceeds_host_spirv_word_budget(vs_compiled.words.len(), max_spirv_words)
+            .then_some(vs_compiled.words.len())
+    });
+    if let Some(word_count) = vs_exceeded {
         if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
             let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
             trace_pso_spirv_budget_exceeded(
                 ord,
                 PsoTraceStage::Vertex,
-                vs_compiled.words.len(),
+                word_count,
                 max_spirv_words,
             );
             trace_pso_diag(PsoDiagEvent {
@@ -2540,15 +2571,14 @@ unsafe fn create_graphics_pipeline_state_object_with_budget(
     let ps_duration_us =
         ps_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
     let ps_cache_hit = ps_compiled.cache_hit;
-    if exceeds_host_spirv_word_budget(ps_compiled.words.len(), max_spirv_words) {
+    let ps_exceeded = ps_compiled.exceeded_budget_words.or_else(|| {
+        exceeds_host_spirv_word_budget(ps_compiled.words.len(), max_spirv_words)
+            .then_some(ps_compiled.words.len())
+    });
+    if let Some(word_count) = ps_exceeded {
         if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us) {
             let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-            trace_pso_spirv_budget_exceeded(
-                ord,
-                PsoTraceStage::Pixel,
-                ps_compiled.words.len(),
-                max_spirv_words,
-            );
+            trace_pso_spirv_budget_exceeded(ord, PsoTraceStage::Pixel, word_count, max_spirv_words);
             trace_pso_diag(PsoDiagEvent {
                 ordinal: ord,
                 stage: PsoTraceStage::Vertex,
@@ -14352,7 +14382,8 @@ mod tests {
             Err(E_FAIL)
         ));
         assert_eq!(host.compute_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(dev_ref.state.shader_cache.len(), 0);
+        // Oversized CS caches only its word count (negative budget entry).
+        assert_eq!(dev_ref.state.shader_cache.len(), 1);
 
         assert!(
             unsafe {
@@ -14401,8 +14432,8 @@ mod tests {
             Err(E_FAIL)
         ));
         assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 0);
-        // Oversized VS must not be retained in the shader cache.
-        assert_eq!(dev_ref.state.shader_cache.len(), 1);
+        // Oversized VS caches only its word count (negative budget entry).
+        assert_eq!(dev_ref.state.shader_cache.len(), 2);
 
         let mut gfx_big_ps = gfx_base;
         gfx_big_ps.vs = D3D12_SHADER_BYTECODE {
@@ -14418,22 +14449,22 @@ mod tests {
             Err(E_FAIL)
         ));
         assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 0);
-        // In-budget VS may be cached (+1), oversized PS must not be retained.
-        assert_eq!(dev_ref.state.shader_cache.len(), 2);
+        // In-budget VS (+1) and oversized PS budget entry (+1).
+        assert_eq!(dev_ref.state.shader_cache.len(), 4);
 
         assert!(
             unsafe { create_graphics_pipeline_state_object_with_budget(dev_ref, &gfx_big_ps, 8) }
                 .is_ok()
         );
         assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(dev_ref.state.shader_cache.len(), 3);
+        assert_eq!(dev_ref.state.shader_cache.len(), 4);
 
         assert!(
             unsafe { create_graphics_pipeline_state_object_with_budget(dev_ref, &gfx_big_ps, 0) }
                 .is_ok()
         );
         assert_eq!(host.graphics_calls.load(Ordering::Relaxed), 2);
-        assert_eq!(dev_ref.state.shader_cache.len(), 3);
+        assert_eq!(dev_ref.state.shader_cache.len(), 4);
     }
 
     #[test]

@@ -13,7 +13,8 @@ use crate::com::{
     S_FALSE, S_OK,
 };
 use crate::device::{
-    DeviceOrigin, DeviceState, ID3D12Device, create_device_with_callbacks_and_origin,
+    DeviceOrigin, DeviceState, ID3D12Device,
+    create_device_with_callbacks_and_origin_and_shader_cache,
 };
 use crate::dxgi::{FrameSink, create_dxgi_factory4};
 use crate::fence::FenceEventSignaler;
@@ -21,6 +22,7 @@ use crate::root_sig::{
     create_root_signature_deserializer, create_versioned_root_signature_deserializer,
     serialize_root_signature_desc, serialize_versioned_root_signature_desc,
 };
+use crate::shader::ShaderCache;
 use crate::trace::{d3d12_trace_enabled, format_iid_bytes, guid_to_bytes};
 use crate::types::{
     D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_ROOT_SIGNATURE_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
@@ -139,6 +141,8 @@ pub struct D3D12RuntimeContext {
     pub memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
     /// Optional OS dirty-page tracker for persistently mapped shadow upload buffers `>= 16 KiB`.
     pub dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
+    /// Optional shared [`ShaderCache`] (used to wire persistent disk caching across devices).
+    pub shader_cache: Option<Arc<ShaderCache>>,
 }
 
 thread_local! {
@@ -181,12 +185,13 @@ impl D3D12RuntimeContext {
             resource_allocator: None,
             memory_pinner: None,
             dirty_page_tracker: None,
+            shader_cache: None,
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// resource allocator, memory pinner, and dirty-page tracker with `query` installed.
-    /// Call before `enter()`.
+    /// resource allocator, memory pinner, dirty-page tracker, and shader cache with `query`
+    /// installed. Call before `enter()`.
     #[must_use]
     pub fn with_virtual_allocation_query(
         self: Arc<Self>,
@@ -200,12 +205,13 @@ impl D3D12RuntimeContext {
             resource_allocator: self.resource_allocator.clone(),
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
+            shader_cache: self.shader_cache.clone(),
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// virtual-allocation query, memory pinner, and dirty-page tracker with `allocator` installed.
-    /// Call before `enter()`.
+    /// virtual-allocation query, memory pinner, dirty-page tracker, and shader cache with
+    /// `allocator` installed. Call before `enter()`.
     #[must_use]
     pub fn with_guest_resource_allocator(
         self: Arc<Self>,
@@ -219,12 +225,13 @@ impl D3D12RuntimeContext {
             resource_allocator: Some(allocator),
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
+            shader_cache: self.shader_cache.clone(),
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// virtual-allocation query, resource allocator, and dirty-page tracker with `pinner`
-    /// installed. Call before `enter()`.
+    /// virtual-allocation query, resource allocator, dirty-page tracker, and shader cache with
+    /// `pinner` installed. Call before `enter()`.
     #[must_use]
     pub fn with_guest_memory_pinner(
         self: Arc<Self>,
@@ -238,12 +245,13 @@ impl D3D12RuntimeContext {
             resource_allocator: self.resource_allocator.clone(),
             memory_pinner: Some(pinner),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
+            shader_cache: self.shader_cache.clone(),
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// virtual-allocation query, resource allocator, and memory pinner with `tracker` installed.
-    /// Call before `enter()`.
+    /// virtual-allocation query, resource allocator, memory pinner, and shader cache with
+    /// `tracker` installed. Call before `enter()`.
     #[must_use]
     pub fn with_dirty_page_tracker(
         self: Arc<Self>,
@@ -257,6 +265,24 @@ impl D3D12RuntimeContext {
             resource_allocator: self.resource_allocator.clone(),
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: Some(tracker),
+            shader_cache: self.shader_cache.clone(),
+        })
+    }
+
+    /// Return a new context sharing this context's host, frame sink, event signaler,
+    /// virtual-allocation query, resource allocator, memory pinner, and dirty-page tracker with
+    /// `shader_cache` installed. Call before `enter()`.
+    #[must_use]
+    pub fn with_shader_cache(self: Arc<Self>, shader_cache: Arc<ShaderCache>) -> Arc<Self> {
+        Arc::new(Self {
+            host: Arc::clone(&self.host),
+            frame_sink: Arc::clone(&self.frame_sink),
+            event_signaler: self.event_signaler.clone(),
+            virtual_allocation_query: self.virtual_allocation_query.clone(),
+            resource_allocator: self.resource_allocator.clone(),
+            memory_pinner: self.memory_pinner.clone(),
+            dirty_page_tracker: self.dirty_page_tracker.clone(),
+            shader_cache: Some(shader_cache),
         })
     }
 
@@ -305,13 +331,14 @@ fn create_runtime_device(
             })
         });
 
-    create_device_with_callbacks_and_origin(
+    create_device_with_callbacks_and_origin_and_shader_cache(
         Arc::clone(&ctx.host),
         fence_signaler,
         ctx.virtual_allocation_query.clone(),
         ctx.resource_allocator.clone(),
         ctx.memory_pinner.clone(),
         ctx.dirty_page_tracker.clone(),
+        ctx.shader_cache.clone(),
         device_origin,
     )
 }
