@@ -1584,6 +1584,9 @@ pub struct ResourceInner {
     pub(crate) xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
     /// Optional dual depth+UAV companion state for Xbox-origin slot-133 depth+UAV resources.
     pub dual_depth_uav: Option<Arc<DualDepthUavState>>,
+    /// Tracked subresource-0 layout/state for texture resources (initialized from creation state
+    /// and advanced only after `HostGpu::submit` succeeds on barrier-bearing command lists).
+    tracked_texture_state: Mutex<GpuResourceState>,
     /// Optional OS dirty-page tracker factory for shadow-buffered upload buffers `>= 16 KiB`.
     dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
     /// Shared kill-switch forcing conservative full-range upload flushes.
@@ -1597,6 +1600,24 @@ impl ResourceInner {
     #[inline]
     pub(crate) fn host_buffer_offset(&self) -> u64 {
         self.host_buffer_offset
+    }
+
+    /// Return the currently tracked subresource-0 layout/state for this texture resource.
+    #[inline]
+    pub(crate) fn current_texture_state(&self) -> GpuResourceState {
+        *self
+            .tracked_texture_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Update the tracked subresource-0 layout/state for this texture resource.
+    #[inline]
+    pub(crate) fn set_tracked_texture_state(&self, state: GpuResourceState) {
+        *self
+            .tracked_texture_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = state;
     }
 
     fn is_imported(&self) -> bool {
@@ -2973,6 +2994,7 @@ fn new_resource_inner(
         guest_va_sync,
         xbox_texture_backing,
         dual_depth_uav,
+        tracked_texture_state: Mutex::new(GpuResourceState::Common),
         dirty_page_tracker: upload_tracker.dirty_page_tracker(),
         force_full_flush: upload_tracker.force_full_flush_flag(),
         on_drop,

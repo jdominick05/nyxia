@@ -733,8 +733,8 @@ impl Drop for CommandQueueState {
                     && !sink.is_stop_requested()
                     && let Ok(frames) = r.drain()
                 {
-                    for frame in frames.into_iter().flatten() {
-                        sink.publish(frame);
+                    for h in frames.into_iter().flatten() {
+                        sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
                     }
                 } else {
                     drop(r);
@@ -852,8 +852,8 @@ impl CommandQueueState {
         match res {
             Ok(frames) => {
                 if let Some(sink) = sink {
-                    for frame in frames.into_iter().flatten() {
-                        sink.publish(frame);
+                    for h in frames.into_iter().flatten() {
+                        sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
                     }
                 }
                 Ok(())
@@ -899,15 +899,17 @@ impl CommandQueueState {
 
     /// Validate and present a live [`ID3D12Resource`] directly to the effective [`FrameSink`].
     ///
-    /// Presentable textures are transitioned `ResourceState::Common -> CopySource -> Common`
-    /// during readback and must be created with `TextureUsage::copy_source = true` on backends
-    /// that enforce usage flags.
+    /// Presentable textures are transitioned from their tracked subresource-0 layout to
+    /// `CopySource` and back (omitting redundant barriers when already `CopySource`, and
+    /// promoting `Undefined` to `Common` after copy) and must be created with
+    /// `TextureUsage::copy_source = true` on backends that enforce usage flags.
     pub fn present_resource(&self, resource: &ID3D12Resource) -> HRESULT {
         let (tex_id, width, height, format) =
             match validate_presentable_resource(&self.host, resource) {
                 Ok(info) => info,
                 Err(hr) => return hr,
             };
+        let tex_state = resource.state.inner.current_texture_state();
 
         let Some(sink) = self.resolve_frame_sink() else {
             self.presented_frames.fetch_add(1, Ordering::AcqRel);
@@ -930,8 +932,8 @@ impl CommandQueueState {
                     guard.take().and_then(|mut r| r.drain().ok())
                 };
                 if let Some(frames) = drained {
-                    for frame in frames.into_iter().flatten() {
-                        sink.publish(frame);
+                    for h in frames.into_iter().flatten() {
+                        sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
                     }
                 }
             }
@@ -952,8 +954,8 @@ impl CommandQueueState {
                 None
             };
             if let Some(frames) = drained {
-                for frame in frames.into_iter().flatten() {
-                    sink.publish(frame);
+                for h in frames.into_iter().flatten() {
+                    sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
                 }
             }
 
@@ -969,7 +971,7 @@ impl CommandQueueState {
                 let Some(readback) = guard.as_mut() else {
                     return E_FAIL;
                 };
-                match readback.readback_texture_rgba8(tex_id, width, height, format) {
+                match readback.readback_texture_rgba8(tex_id, width, height, format, tex_state) {
                     Ok(pixels) => pixels,
                     Err(_) => {
                         // `wait_fence` uses an infinite timeout, so an error indicates device loss
@@ -980,17 +982,27 @@ impl CommandQueueState {
                     }
                 }
             };
+            if tex_state == gantry_host_api::resource::ResourceState::Undefined {
+                resource
+                    .state
+                    .inner
+                    .set_tracked_texture_state(gantry_host_api::resource::ResourceState::Common);
+            }
 
             let frame_index = self.presented_frames.fetch_add(1, Ordering::AcqRel);
             crate::trace::record_presented_frame();
             let elapsed_ms = self.created_at.elapsed().as_secs_f64() * 1000.0;
-            sink.publish(PresentedFrame {
-                width,
-                height,
-                rgba8,
-                frame_index,
-                elapsed_ms,
-            });
+            sink.publish_with_meta(
+                PresentedFrame {
+                    width,
+                    height,
+                    rgba8,
+                    frame_index,
+                    elapsed_ms,
+                },
+                Some(tex_id),
+                Some(tex_state),
+            );
             return S_OK;
         }
 
@@ -1025,7 +1037,15 @@ impl CommandQueueState {
             let Some(ring) = guard.as_mut() else {
                 return E_FAIL;
             };
-            match ring.submit_and_harvest(tex_id, width, height, format, frame_index, elapsed_ms) {
+            match ring.submit_and_harvest(
+                tex_id,
+                width,
+                height,
+                format,
+                tex_state,
+                frame_index,
+                elapsed_ms,
+            ) {
                 Ok(frames) => frames,
                 Err(_) => {
                     let _ = guard.take();
@@ -1036,11 +1056,17 @@ impl CommandQueueState {
                 }
             }
         };
+        if tex_state == gantry_host_api::resource::ResourceState::Undefined {
+            resource
+                .state
+                .inner
+                .set_tracked_texture_state(gantry_host_api::resource::ResourceState::Common);
+        }
 
         self.presented_frames.fetch_add(1, Ordering::AcqRel);
         crate::trace::record_presented_frame();
-        for frame in harvested.into_iter().flatten() {
-            sink.publish(frame);
+        for h in harvested.into_iter().flatten() {
+            sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
         }
         S_OK
     }
@@ -1731,6 +1757,7 @@ unsafe extern "win64" fn queue_execute_command_lists(
                 Ok(()) => {
                     for cl in &validated_lists {
                         cl.state.apply_xbox_texture_state_transitions();
+                        cl.state.apply_texture_state_transitions();
                     }
                     let has_shared_readbacks = !pending_rbs.is_empty();
                     if has_shared_readbacks {
@@ -1815,6 +1842,7 @@ unsafe extern "win64" fn queue_execute_command_lists(
                 // never corrupt the state observed by `Unmap` or `flush_all_mapped`.
                 for cl in &validated_lists {
                     cl.state.apply_xbox_texture_state_transitions();
+                    cl.state.apply_texture_state_transitions();
                 }
                 // Never call `wait_idle()` inside `ExecuteCommandLists` (could deadlock against
                 // a pre-enqueued cross-queue `Wait`). Ready `B4G4R4A4` readbacks are repacked

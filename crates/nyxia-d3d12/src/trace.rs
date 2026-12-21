@@ -3842,6 +3842,16 @@ pub fn rgba8_max_channels(rgba8: &[u8]) -> (u8, u8) {
     (max_rgb, max_alpha)
 }
 
+/// Pack an opaque host [`gantry_host_api::TextureId`] into a privacy-safe `u64` token.
+///
+/// Combines the generational counter (high 32 bits) and slot index (low 32 bits). Never encodes
+/// a guest pointer or virtual address.
+#[must_use]
+#[inline]
+pub(crate) const fn opaque_texture_id(id: gantry_host_api::TextureId) -> u64 {
+    ((id.generation() as u64) << 32) | (id.index() as u64)
+}
+
 /// Pure formatter for a bounded `present_readback` channel-maxima diagnostic trace line.
 #[must_use]
 pub fn format_present_readback_sample_trace(
@@ -3851,9 +3861,39 @@ pub fn format_present_readback_sample_trace(
     max_rgb: u8,
     max_alpha: u8,
 ) -> String {
-    format!(
-        "[nyxia-d3d12] present_readback frame={frame_index} dims={width}x{height} max_rgb={max_rgb} max_alpha={max_alpha}"
+    format_present_readback_sample_trace_with_meta(
+        frame_index,
+        width,
+        height,
+        max_rgb,
+        max_alpha,
+        None,
+        None,
     )
+}
+
+/// Pure formatter for a bounded `present_readback` trace line with optional opaque host
+/// texture ID and tracked layout/state token.
+#[must_use]
+pub(crate) fn format_present_readback_sample_trace_with_meta(
+    frame_index: u64,
+    width: u32,
+    height: u32,
+    max_rgb: u8,
+    max_alpha: u8,
+    tex_id: Option<u64>,
+    tex_state: Option<&'static str>,
+) -> String {
+    let mut line = format!(
+        "[nyxia-d3d12] present_readback frame={frame_index} dims={width}x{height} max_rgb={max_rgb} max_alpha={max_alpha}"
+    );
+    if let Some(id) = tex_id {
+        let _ = write!(&mut line, " tex_id={id}");
+    }
+    if let Some(state) = tex_state {
+        let _ = write!(&mut line, " state={state}");
+    }
+    line
 }
 
 /// Emit one `present_readback` sample trace line on frames `0`, `100`, `500`, `1000`, and `2000`
@@ -3861,13 +3901,37 @@ pub fn format_present_readback_sample_trace(
 ///
 /// Returns immediately without scanning `rgba8` when tracing is disabled or on non-sampled frames.
 pub fn trace_present_readback_sample(frame_index: u64, width: u32, height: u32, rgba8: &[u8]) {
+    trace_present_readback_sample_with_meta(frame_index, width, height, rgba8, None, None);
+}
+
+/// Emit one `present_readback` sample trace line with optional opaque host texture ID and tracked
+/// resource state token on sampled frames when `NYXIA_TRACE_D3D12` is active.
+///
+/// Returns immediately without scanning `rgba8` or allocating when tracing is disabled or on
+/// non-sampled frames.
+pub(crate) fn trace_present_readback_sample_with_meta(
+    frame_index: u64,
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+    tex_id: Option<u64>,
+    tex_state: Option<&'static str>,
+) {
     if !d3d12_trace_enabled() || !should_trace_present_readback_frame(frame_index) {
         return;
     }
     let (max_rgb, max_alpha) = rgba8_max_channels(rgba8);
     eprintln!(
         "{}",
-        format_present_readback_sample_trace(frame_index, width, height, max_rgb, max_alpha)
+        format_present_readback_sample_trace_with_meta(
+            frame_index,
+            width,
+            height,
+            max_rgb,
+            max_alpha,
+            tex_id,
+            tex_state,
+        )
     );
 }
 
@@ -3882,6 +3946,19 @@ pub fn format_va_translate_miss_trace(op: &'static str, reason: &'static str) ->
     format!("[nyxia-d3d12] va_translate_miss op={op} reason={reason}")
 }
 
+/// Pure formatter for a guest-VA-to-host-BDA translation miss trace line with scalar byte span.
+///
+/// Emits only static operation/reason tokens and scalar byte length; never formats raw addresses,
+/// pointers, or paths.
+#[must_use]
+pub(crate) fn format_va_translate_miss_trace_with_span(
+    op: &'static str,
+    reason: &'static str,
+    span: u64,
+) -> String {
+    format!("[nyxia-d3d12] va_translate_miss op={op} reason={reason} span={span}")
+}
+
 /// Emit one guest-VA-to-host-BDA translation miss trace line (capped at 32 total per process).
 ///
 /// The disabled path returns before formatting, touching atomics, or allocating.
@@ -3894,6 +3971,24 @@ pub fn trace_va_translate_miss(op: &'static str, reason: &'static str) {
         return;
     }
     eprintln!("{}", format_va_translate_miss_trace(op, reason));
+}
+
+/// Emit one guest-VA-to-host-BDA translation miss trace line with scalar byte `span`
+/// (sharing the 32-line process-wide cap with [`trace_va_translate_miss`]).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_va_translate_miss_with_span(op: &'static str, reason: &'static str, span: u64) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, VA_TRANSLATE_MISS_TRACE_CAP) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_va_translate_miss_trace_with_span(op, reason, span)
+    );
 }
 
 /// Process-wide cap on accepted draw diagnostic trace lines (`cmdlist_draw`).
@@ -3941,16 +4036,38 @@ pub(crate) struct DrawDiagInfo {
     pub(crate) root_tables_count: u8,
     /// Dimensions `(width, height)` in texels of RTV slot 0, if bound.
     pub(crate) first_rtv_dims: Option<(u32, u32)>,
+    /// Rasterizer face cull mode token (`"none"`, `"front"`, or `"back"`).
+    pub(crate) cull: &'static str,
+    /// Whether the bound PSO uses counter-clockwise front-face winding.
+    pub(crate) front_ccw: bool,
+    /// Whether the bound PSO enables depth testing.
+    pub(crate) depth_test: bool,
+    /// Whether the bound PSO enables stencil testing.
+    pub(crate) stencil_test: bool,
+    /// Dynamic stencil reference value (defaults to `0` when unset).
+    pub(crate) stencil_ref: u32,
+    /// Whether render target 0 enables blending on the bound PSO.
+    pub(crate) blend0: bool,
+    /// Render target 0 color write mask bitmask (4-bit RGBA mask).
+    pub(crate) wmask0: u8,
+    /// Whether any vertex input element in the bound PSO uses an integer (`Uint*`/`Sint*`) format.
+    pub(crate) int_vfmt: bool,
+    /// First bound viewport `(x, y, width, height)`, if any.
+    pub(crate) vp0: Option<(i32, i32, u32, u32)>,
+    /// First bound scissor rect `(x, y, width, height)`, if any.
+    pub(crate) sc0: Option<(i32, i32, u32, u32)>,
+    /// Opaque host texture ID of RTV slot 0 (packed generation/index), if bound.
+    pub(crate) rtv0_tex_id: Option<u64>,
 }
 
 /// Pure formatter for an accepted draw-call diagnostic trace line.
 ///
-/// Emits only static tokens, booleans, scalar counts, a 32-bit VB slot bitmask, and optional
-/// RTV0 dimensions; never formats guest pointers, buffer addresses, or host paths.
+/// Emits only static tokens, booleans, scalar counts, bitmasks, viewport/scissor dimensions, and
+/// opaque host IDs; never formats guest pointers, buffer addresses, or host paths.
 #[must_use]
 pub(crate) fn format_cmdlist_draw_diag(info: &DrawDiagInfo) -> String {
     let mut line = format!(
-        "[nyxia-d3d12] cmdlist_draw ordinal={} kind={} count={} instances={} first={} base_vertex={} pso={} root_sig={} rtvs={} dsv={} vbs=0x{:x} ib={} vp={} sc={} roots={{const={},desc={},tbl={}}}",
+        "[nyxia-d3d12] cmdlist_draw ordinal={} kind={} count={} instances={} first={} base_vertex={} pso={} root_sig={} rtvs={} dsv={} vbs=0x{:x} ib={} vp={} sc={} roots={{const={},desc={},tbl={}}} cull={} front_ccw={} depth_test={} stencil_test={} stencil_ref={} blend0={} wmask0=0x{:x} int_vfmt={}",
         info.ordinal,
         info.kind,
         info.count,
@@ -3968,9 +4085,26 @@ pub(crate) fn format_cmdlist_draw_diag(info: &DrawDiagInfo) -> String {
         info.root_constants_count,
         info.root_descriptors_count,
         info.root_tables_count,
+        info.cull,
+        info.front_ccw,
+        info.depth_test,
+        info.stencil_test,
+        info.stencil_ref,
+        info.blend0,
+        info.wmask0,
+        info.int_vfmt,
     );
     if let Some((w, h)) = info.first_rtv_dims {
         let _ = write!(&mut line, " rtv0={w}x{h}");
+    }
+    if let Some((x, y, w, h)) = info.vp0 {
+        let _ = write!(&mut line, " vp0={x},{y},{w}x{h}");
+    }
+    if let Some((x, y, w, h)) = info.sc0 {
+        let _ = write!(&mut line, " sc0={x},{y},{w}x{h}");
+    }
+    if let Some(tex_id) = info.rtv0_tex_id {
+        let _ = write!(&mut line, " rtv0_tex={tex_id}");
     }
     line
 }
@@ -5629,6 +5763,12 @@ mod tests {
             line,
             "[nyxia-d3d12] va_translate_miss op=CreateConstantBufferView reason=unmapped_va"
         );
+        let with_span =
+            format_va_translate_miss_trace_with_span("IASetVertexBuffers", "import_overlap", 4096);
+        assert_eq!(
+            with_span,
+            "[nyxia-d3d12] va_translate_miss op=IASetVertexBuffers reason=import_overlap span=4096"
+        );
         for reason in [
             "zero_va",
             "no_query",
@@ -5640,6 +5780,7 @@ mod tests {
             "unaligned",
             "pin_failed",
             "import_failed",
+            "import_overlap",
         ] {
             let formatted = format_va_translate_miss_trace("CreateConstantBufferView", reason);
             assert!(
@@ -5673,8 +5814,9 @@ mod tests {
         ));
         assert_eq!(cap.load(Ordering::Relaxed), VA_TRANSLATE_MISS_TRACE_CAP);
 
-        // Disabled emitter must be a safe zero-work no-op.
+        // Disabled emitters must be safe zero-work no-ops.
         trace_va_translate_miss("SetRootDescriptor", "zero_va");
+        trace_va_translate_miss_with_span("IASetVertexBuffers", "zero_va", 64);
     }
 
     #[test]
@@ -5698,11 +5840,22 @@ mod tests {
             root_descriptors_count: 2,
             root_tables_count: 3,
             first_rtv_dims: Some((1920, 1080)),
+            cull: "back",
+            front_ccw: true,
+            depth_test: true,
+            stencil_test: true,
+            stencil_ref: 7,
+            blend0: true,
+            wmask0: 0x7,
+            int_vfmt: true,
+            vp0: Some((10, 20, 1920, 1080)),
+            sc0: Some((0, 0, 1920, 1080)),
+            rtv0_tex_id: Some(42),
         };
         let inst_line = format_cmdlist_draw_diag(&instanced);
         assert_eq!(
             inst_line,
-            "[nyxia-d3d12] cmdlist_draw ordinal=1 kind=instanced count=3 instances=1 first=0 base_vertex=0 pso=true root_sig=true rtvs=1 dsv=false vbs=0x0 ib=false vp=1 sc=1 roots={const=1,desc=2,tbl=3} rtv0=1920x1080"
+            "[nyxia-d3d12] cmdlist_draw ordinal=1 kind=instanced count=3 instances=1 first=0 base_vertex=0 pso=true root_sig=true rtvs=1 dsv=false vbs=0x0 ib=false vp=1 sc=1 roots={const=1,desc=2,tbl=3} cull=back front_ccw=true depth_test=true stencil_test=true stencil_ref=7 blend0=true wmask0=0x7 int_vfmt=true rtv0=1920x1080 vp0=10,20,1920x1080 sc0=0,0,1920x1080 rtv0_tex=42"
         );
 
         let indexed = DrawDiagInfo {
@@ -5724,26 +5877,40 @@ mod tests {
             root_descriptors_count: 0,
             root_tables_count: 0,
             first_rtv_dims: None,
+            cull: "none",
+            front_ccw: false,
+            depth_test: false,
+            stencil_test: false,
+            stencil_ref: 0,
+            blend0: false,
+            wmask0: 0x0,
+            int_vfmt: false,
+            vp0: None,
+            sc0: None,
+            rtv0_tex_id: None,
         };
         let idx_line = format_cmdlist_draw_diag(&indexed);
         assert_eq!(
             idx_line,
-            "[nyxia-d3d12] cmdlist_draw ordinal=42 kind=indexed count=36 instances=4 first=12 base_vertex=-5 pso=false root_sig=false rtvs=0 dsv=true vbs=0x5 ib=true vp=0 sc=2 roots={const=0,desc=0,tbl=0}"
+            "[nyxia-d3d12] cmdlist_draw ordinal=42 kind=indexed count=36 instances=4 first=12 base_vertex=-5 pso=false root_sig=false rtvs=0 dsv=true vbs=0x5 ib=true vp=0 sc=2 roots={const=0,desc=0,tbl=0} cull=none front_ccw=false depth_test=false stencil_test=false stencil_ref=0 blend0=false wmask0=0x0 int_vfmt=false"
         );
 
         for line in [&inst_line, &idx_line] {
             assert!(!line.contains('\\'), "unexpected path separator: {line}");
             assert!(!line.contains('/'), "unexpected path separator: {line}");
             assert!(
-                line.split_whitespace()
-                    .all(|tok| tok.starts_with("vbs=0x") || !tok.starts_with("0x")),
-                "only vbs bitmask may use hex prefix: {line}"
+                line.split_whitespace().all(|tok| {
+                    tok.starts_with("vbs=0x")
+                        || tok.starts_with("wmask0=0x")
+                        || !tok.starts_with("0x")
+                }),
+                "only bitmasks may use hex prefix: {line}"
             );
             assert!(
                 line.split_whitespace()
                     .filter(|tok| tok.contains("=0x"))
-                    .all(|tok| tok.starts_with("vbs=0x")),
-                "only vbs bitmask may use =0x prefix: {line}"
+                    .all(|tok| tok.starts_with("vbs=0x") || tok.starts_with("wmask0=0x")),
+                "only vbs/wmask0 bitmasks may use =0x prefix: {line}"
             );
         }
 
@@ -5897,17 +6064,43 @@ mod tests {
             sample_line,
             "[nyxia-d3d12] present_readback frame=500 dims=1920x1080 max_rgb=12 max_alpha=255"
         );
-        assert!(
-            sample_line
-                .split_whitespace()
-                .all(|tok| !tok.starts_with("0x") && !tok.contains("=0x")),
-            "unexpected address token: {sample_line}"
+        let meta_line = format_present_readback_sample_trace_with_meta(
+            100,
+            1280,
+            720,
+            240,
+            255,
+            Some(9),
+            Some("RenderTarget"),
         );
-        assert!(!sample_line.contains('\\'));
-        assert!(!sample_line.contains('/'));
+        assert_eq!(
+            meta_line,
+            "[nyxia-d3d12] present_readback frame=100 dims=1280x720 max_rgb=240 max_alpha=255 tex_id=9 state=RenderTarget"
+        );
+        for line in [&sample_line, &meta_line] {
+            assert!(
+                line.split_whitespace()
+                    .all(|tok| !tok.starts_with("0x") && !tok.contains("=0x")),
+                "unexpected address token: {line}"
+            );
+            assert!(!line.contains('\\'));
+            assert!(!line.contains('/'));
+        }
+        assert_eq!(
+            opaque_texture_id(gantry_host_api::TextureId::new(7, 2)),
+            (2u64 << 32) | 7u64
+        );
 
-        // Disabled emitter must be a safe zero-work no-op.
+        // Disabled emitters must be safe zero-work no-ops.
         trace_present_readback_sample(0, 1, 1, &[255, 128, 64, 255]);
+        trace_present_readback_sample_with_meta(
+            0,
+            1,
+            1,
+            &[255, 128, 64, 255],
+            Some(9),
+            Some("RenderTarget"),
+        );
     }
 
     #[test]
