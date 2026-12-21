@@ -8776,3 +8776,278 @@ fn vertex_fragment_compare_clamp_and_approx_retry_preserve_inline_static_sampler
     );
     assert_eq!(cache.len(), 4);
 }
+
+// --- Issue #521: Inline S# shift, bit-manipulation, pack, addk/mulk/mul, and cselect ---
+
+#[test]
+fn compute_inline_sq_img_samp_shift_builds_point_filtered_w2() {
+    use gantry_host_api::descriptor::Filter;
+    use nyxia_d3d12::shader::decode_sq_img_samp;
+
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let t1_records = [[0, 0, 8, 0, 4]];
+
+    for (val, sh, expected_w2, expected_mip) in [
+        (1u32, 28u32, 0x1000_0000u32, Filter::Nearest),
+        (5u32, 26u32, 0x1400_0000u32, Filter::Nearest),
+        (3u32, 27u32, 0x1800_0000u32, Filter::Linear),
+    ] {
+        let mut isa = vec![
+            vop1(1, 4, 0x80),
+            vop1(1, 5, 0x80),
+            sopk(0x00, 16, 0x0092), // s_movk_i32 s16, 0x92
+        ];
+        isa.extend_from_slice(&s_mov_lit(17, 0x00F0_0000));
+        isa.push(sop2(0x1E, 18, 128 + val, 128 + sh)); // s_lshl_b32 s18, val, sh
+        isa.push(sop1(0x03, 19, 128)); // s_mov_b32 s19, 0
+        isa.extend_from_slice(&[
+            0xF080_0F08, // image_sample v[6:9], v[4:5], s[4:11], s[16:19] dim:2D
+            0x0081_0604,
+            S_ENDPGM,
+            S_CODE_END,
+        ]);
+
+        let fssm = build_compute_fssm_image(0x0000, 32, &isa, &t1_records);
+        let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+        let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse shift inline S# CS DXBC");
+        let compiled = compile_nobc_fssm_to_spirv_with_meta(
+            &container,
+            &dxil,
+            ShaderStage::Compute,
+            Some(&rs),
+        )
+        .expect("shift-built inline SQ_IMG_SAMP compiles");
+
+        assert_eq!(compiled.inline_static_samplers.len(), 1);
+        assert_eq!(
+            compiled.inline_static_samplers[0].words,
+            [0x0000_0092, 0x00F0_0000, expected_w2, 0]
+        );
+        let desc = decode_sq_img_samp(compiled.inline_static_samplers[0].words, false);
+        assert_eq!(desc.min_filter, Filter::Nearest);
+        assert_eq!(desc.mag_filter, Filter::Nearest);
+        assert_eq!(desc.mip_filter, expected_mip);
+        assert_eq!(
+            validate_with_spirv_val(&compiled.words),
+            None,
+            "shift-built inline SQ_IMG_SAMP spirv-val"
+        );
+    }
+}
+
+#[test]
+fn compute_inline_sq_img_samp_bitset_bfm_addk_mulk_mul_and_cselect() {
+    use gantry_host_api::descriptor::Filter;
+    use nyxia_d3d12::shader::decode_sq_img_samp;
+
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let t1_records = [[0, 0, 8, 0, 4]];
+
+    // Build all 4 descriptor words via distinct scalar ALU paths:
+    //   s16 (w0) = (0x0090 + 2) via s_addk_i32 -> 0x0000_0092
+    //   s17 (w1) = s_mul_i32(0x1000, 0x00F0) = 0x00F0_0000 -> s_bitset1_b32 bit 0 -> s_bitset0_b32 bit 0 -> 0x00F0_0000
+    //   s18 (w2) = s_bfm_b32(1, 28) = 0x1000_0000 -> s_bitset1_b32 bit 26 -> 0x1400_0000 (point min/mag/mip)
+    //   s19 (w3) = s_mulk_i32(0x4000, 1) -> 0x4000_0000 -> s_cselect_b32(s19, s19) -> 0x4000_0000
+    let mut isa = vec![
+        vop1(1, 4, 0x80),
+        vop1(1, 5, 0x80),
+        sopk(0x00, 16, 0x0090), // s_movk_i32 s16, 0x0090
+        sopk(0x0F, 16, 0x0002), // s_addk_i32 s16, +2 -> 0x0000_0092
+    ];
+    isa.extend_from_slice(&s_mov_lit(20, 0x0000_1000));
+    isa.push(sop2(0x26, 17, 20, 0xFF)); // s_mul_i32 s17, s20, 0x00F0 -> 0x000F_0000
+    isa.push(0x0000_00F0);
+    isa.push(sop2(0x1E, 17, 17, 128 + 4)); // s_lshl_b32 s17, s17, 4 -> 0x00F0_0000
+    isa.push(sop1(0x1D, 17, 128)); // s_bitset1_b32 s17, 0 -> 0x00F0_0001
+    isa.push(sop1(0x1B, 17, 128)); // s_bitset0_b32 s17, 0 -> 0x00F0_0000
+    isa.push(sop2(0x24, 18, 128 + 1, 128 + 28)); // s_bfm_b32 s18, 1, 28 -> 0x1000_0000
+    isa.push(sop1(0x1D, 18, 128 + 26)); // s_bitset1_b32 s18, 26 -> 0x1400_0000
+    isa.push(sopk(0x00, 21, 0x4000)); // s_movk_i32 s21, 0x4000
+    isa.push(sopk(0x10, 21, 1)); // s_mulk_i32 s21, 1 -> 0x0000_4000
+    isa.push(sop2(0x1E, 22, 21, 128 + 16)); // s_lshl_b32 s22, s21, 16 -> 0x4000_0000
+    isa.push(0xBF06_8004); // s_cmp_eq_u32 s4, 0 (defines SCC for s_cselect_b32)
+    isa.push(sop2(0x0A, 19, 22, 22)); // s_cselect_b32 s19, s22, s22 (ignores SCC)
+    isa.extend_from_slice(&[
+        0xF080_0F08, // image_sample v[6:9], v[4:5], s[4:11], s[16:19] dim:2D
+        0x0081_0604,
+        S_ENDPGM,
+        S_CODE_END,
+    ]);
+
+    let fssm = build_compute_fssm_image(0x0000, 32, &isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse mixed ALU inline S# CS DXBC");
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("mixed ALU inline SQ_IMG_SAMP compiles");
+
+    assert_eq!(compiled.inline_static_samplers.len(), 1);
+    assert_eq!(
+        compiled.inline_static_samplers[0].words,
+        [0x0000_0092, 0x00F0_0000, 0x1400_0000, 0x4000_0000]
+    );
+    let desc = decode_sq_img_samp(compiled.inline_static_samplers[0].words, false);
+    assert_eq!(desc.min_filter, Filter::Nearest);
+    assert_eq!(desc.mag_filter, Filter::Nearest);
+    assert_eq!(desc.mip_filter, Filter::Nearest);
+    assert_eq!(
+        validate_with_spirv_val(&compiled.words),
+        None,
+        "mixed ALU inline SQ_IMG_SAMP spirv-val"
+    );
+}
+
+#[test]
+fn compute_inline_sq_img_samp_pc_rel_rodata_via_s_addk_i32() {
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 8,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let t1_records = [[0, 0, 8, 0, 4]];
+    let rodata_words = [0x0000_0092u32, 0x00F0_0000, 0x1000_0000, 0x4000_0000];
+    // [0..1] v_mov_b32 v4/v5, 0
+    // [2]    s_getpc_b64 s[12:13]  (pc+4 = 12)
+    // [3]    s_addk_i32 s12, 36    (12 + 36 = 48, 16-byte aligned .rodata)
+    // [4..5] s_load_dwordx4 s[16:19], s[12:13], 0
+    // [6..7] image_sample
+    // [8]    s_endpgm
+    // [9..11] s_nop padding to byte 48
+    // [12..15] rodata S# (bytes 48..64)
+    let mut isa = vec![
+        vop1(1, 4, 0x80),
+        vop1(1, 5, 0x80),
+        s_getpc_b64(12),
+        sopk(0x0F, 12, 36), // s_addk_i32 s12, 36 (12 + 36 = 48)
+    ];
+    isa.extend_from_slice(&smem_load_x4_imm(16, 12, 0));
+    isa.extend_from_slice(&[
+        0xF080_0F08,
+        0x0081_0604,
+        S_ENDPGM,
+        0xBF80_0000, // pad
+        0xBF80_0000, // pad
+        0xBF80_0000, // pad to byte 48
+    ]);
+    assert_eq!(isa.len() * 4, 48);
+    isa.extend_from_slice(&rodata_words);
+
+    let fssm = build_compute_fssm_image(0x0000, 32, &isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse s_addk rodata CS DXBC");
+
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("s_getpc_b64 + s_addk_i32 .rodata inline sampler compiles");
+    assert_eq!(compiled.inline_static_samplers.len(), 1);
+    assert_eq!(compiled.inline_static_samplers[0].words, rodata_words);
+    assert_eq!(
+        validate_with_spirv_val(&compiled.words),
+        None,
+        "s_addk_i32 rodata S# spirv-val"
+    );
+}
+
+#[test]
+fn compute_inline_sq_img_samp_shift_bit_negative_cases() {
+    let rs = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 12,
+        }],
+        static_samplers: Vec::new(),
+    };
+    let t1_records = [[0, 0, 8, 0, 4]];
+
+    // 1. Entry SGPR (s8) shifted via s_lshl_b32 stays Bottom -> unlowered.
+    let entry_isa = vec![
+        vop1(1, 4, 0x80),
+        vop1(1, 5, 0x80),
+        sopk(0x00, 16, 0x0092),
+        sop1(0x03, 17, 128),
+        sop2(0x1E, 18, 8, 128 + 26), // s_lshl_b32 s18, s8 (entry!), 26
+        sop1(0x03, 19, 128),
+        0xF080_0F08,
+        0x0081_0604,
+        S_ENDPGM,
+        S_CODE_END,
+    ];
+    let fssm = build_compute_fssm_image(0x0000, 32, &entry_isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse entry shift DXBC");
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("entry-SGPR shift compiles without inline lowering");
+    assert!(compiled.inline_static_samplers.is_empty());
+
+    // 2. s_cselect_b32 with differing constant arms stays Bottom -> unlowered.
+    let cselect_isa = vec![
+        vop1(1, 4, 0x80),
+        vop1(1, 5, 0x80),
+        sopk(0x00, 16, 0x0092),
+        sop1(0x03, 17, 128),
+        0xBF06_8004,                      // s_cmp_eq_u32 s4, 0 (defines SCC)
+        sop2(0x0A, 18, 128 + 1, 128 + 2), // s_cselect_b32 s18, 1, 2
+        sop1(0x03, 19, 128),
+        0xF080_0F08,
+        0x0081_0604,
+        S_ENDPGM,
+        S_CODE_END,
+    ];
+    let fssm = build_compute_fssm_image(0x0000, 32, &cselect_isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse cselect diff DXBC");
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("differing cselect arms compile without inline lowering");
+    assert!(compiled.inline_static_samplers.is_empty());
+
+    // 3. Conflicting phi merged into s_bitset1_b32 stays Bottom -> unlowered.
+    let phi_isa = vec![
+        vop1(1, 4, 0x80),
+        vop1(1, 5, 0x80),
+        sopk(0x00, 16, 0x0092),
+        sop1(0x03, 17, 128),
+        sop1(0x03, 18, 128), // branch A: s18 = 0
+        sop1(0x03, 19, 128),
+        0xBF06_8004,              // s_cmp_eq_u32 s4, 0
+        0xBF84_0001,              // s_cbranch_scc0 +1
+        sop1(0x03, 18, 128 + 4),  // branch B: s18 = 4 (conflicts with 0!)
+        sop1(0x1D, 18, 128 + 26), // s_bitset1_b32 s18, 26 (applied to conflicting phi)
+        0xF080_0F08,
+        0x0081_0604,
+        S_ENDPGM,
+        S_CODE_END,
+    ];
+    let fssm = build_compute_fssm_image(0x0000, 32, &phi_isa, &t1_records);
+    let dxil = wrap_fssm_in_nobc_dxil(5, &fssm);
+    let dxbc = build_dxbc_container(&[(b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse conflicting phi bitset DXBC");
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Compute, Some(&rs))
+            .expect("conflicting phi + bitset compiles without inline lowering");
+    assert!(compiled.inline_static_samplers.is_empty());
+}
