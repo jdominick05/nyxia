@@ -1,0 +1,1036 @@
+//! Clean-room `xg_xs.dll` texture layout, tiling, copy, and address computer implementation.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use crate::gdk::{E_INVALIDARG, S_OK};
+
+use super::xg_types::{
+    IXGTextureAddressComputerVtbl, XG_DEFAULT_RESOURCE_ALIGNMENT, XG_MAX_MIP_LEVELS,
+    XG_PACKED_TILE, XG_PLANE_USAGE_DEFAULT, XG_PLANE_USAGE_DEPTH, XG_PLANE_USAGE_STENCIL,
+    XG_RESOURCE_DIMENSION_BUFFER, XG_RESOURCE_DIMENSION_TEXTURE1D, XG_RESOURCE_DIMENSION_TEXTURE3D,
+    XG_ROW_PITCH_ALIGNMENT, XG_STANDARD_TILE_BYTES, XG_STENCIL_PLANE_ALIGNMENT,
+    XG_TEXTURE_LAYOUT_ROW_MAJOR, XG_TEXTURE_LAYOUT_XBOX_LINEAR, XG_TEXTURE_LAYOUT_XBOX_SWIZZLE_2D,
+    XGMipLevelLayout, XGPackedMipInfo, XGResourceDesc, XGResourceLayout, XGSubresourceTiling,
+    XGTextureComputerObject, XGTileShape,
+};
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_add_ref(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    obj.refcount.fetch_add(1, Ordering::Relaxed) + 1
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_release(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    let prev = obj.refcount.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        // SAFETY: `this` was allocated via `Box::into_raw`.
+        unsafe { drop(Box::from_raw(this as *mut XGTextureComputerObject)) };
+        return 0;
+    }
+    prev - 1
+}
+}
+
+fn align_up_u64(val: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return val;
+    }
+    if align.is_power_of_two() {
+        let mask = align - 1;
+        val.saturating_add(mask) & !mask
+    } else {
+        val.div_ceil(align).saturating_mul(align)
+    }
+}
+
+/// Returns `(bytes_per_element, is_4x4_block_compressed)` for a DXGI format.
+fn dxgi_format_element_layout(format: u32) -> (u64, bool) {
+    match format {
+        1..=4 => (16, false),
+        5..=8 => (12, false),
+        9..=22 => (8, false),
+        23..=47 | 87..=93 => (4, false),
+        48..=59 | 85..=86 | 115 | 118 => (2, false),
+        60..=65 => (1, false),
+        70..=72 | 79..=81 => (8, true),
+        73..=78 | 82..=84 | 94..=99 => (16, true),
+        _ => (4, false),
+    }
+}
+
+/// Returns the per-plane `(usage, bytes_per_element, is_bc)` descriptors for a DXGI format.
+fn dxgi_format_planes(format: u32) -> (u32, [(u32, u64, bool); 2]) {
+    match format {
+        // D32_FLOAT_S8X24_UINT: plane 0 = depth (4 B/px), plane 1 = stencil (1 B/px)
+        20 => (
+            2,
+            [
+                (XG_PLANE_USAGE_DEPTH, 4, false),
+                (XG_PLANE_USAGE_STENCIL, 1, false),
+            ],
+        ),
+        // D24_UNORM_S8_UINT: plane 0 = depth (4 B/px), plane 1 = stencil (1 B/px)
+        45 => (
+            2,
+            [
+                (XG_PLANE_USAGE_DEPTH, 4, false),
+                (XG_PLANE_USAGE_STENCIL, 1, false),
+            ],
+        ),
+        // D16_UNORM_S8_UINT: plane 0 = depth (2 B/px), plane 1 = stencil (1 B/px)
+        118 => (
+            2,
+            [
+                (XG_PLANE_USAGE_DEPTH, 2, false),
+                (XG_PLANE_USAGE_STENCIL, 1, false),
+            ],
+        ),
+        _ => {
+            let (bpe, is_bc) = dxgi_format_element_layout(format);
+            (1, [(XG_PLANE_USAGE_DEFAULT, bpe, is_bc), (0, 0, false)])
+        }
+    }
+}
+
+fn xg_is_linear_layout(tile_mode: u32) -> bool {
+    tile_mode == XG_TEXTURE_LAYOUT_ROW_MAJOR || tile_mode == XG_TEXTURE_LAYOUT_XBOX_LINEAR
+}
+
+struct XgNormalizedDesc {
+    width: u64,
+    height: u64,
+    base_depth: u64,
+    array_size: u64,
+    samples: u64,
+    mips: usize,
+    is_buffer: bool,
+    is_1d: bool,
+    is_3d: bool,
+    is_linear: bool,
+    base_align: u64,
+}
+
+fn normalize_xg_desc(d: &XGResourceDesc) -> XgNormalizedDesc {
+    let is_buffer = d.dimension == XG_RESOURCE_DIMENSION_BUFFER;
+    let is_1d = d.dimension == XG_RESOURCE_DIMENSION_TEXTURE1D;
+    let is_3d = d.dimension == XG_RESOURCE_DIMENSION_TEXTURE3D;
+    let base_align = if d.alignment == 0 {
+        XG_DEFAULT_RESOURCE_ALIGNMENT
+    } else {
+        d.alignment
+    };
+    let width = d.width.max(1);
+    let height = if is_buffer || is_1d {
+        1
+    } else {
+        u64::from(d.height.max(1))
+    };
+    let depth_or_array = if is_buffer {
+        1
+    } else {
+        u64::from(d.depth_or_array_size.max(1))
+    };
+    let base_depth = if is_3d { depth_or_array } else { 1 };
+    let array_size = if is_3d { 1 } else { depth_or_array };
+    let samples = if is_buffer {
+        1
+    } else {
+        u64::from(d.sample_count.max(1))
+    };
+    let mips = if is_buffer {
+        1
+    } else if d.mip_levels == 0 {
+        let max_dim = width.max(height).max(base_depth);
+        (64 - max_dim.leading_zeros() as usize).min(XG_MAX_MIP_LEVELS)
+    } else {
+        usize::from(d.mip_levels).min(XG_MAX_MIP_LEVELS)
+    };
+    let is_linear = is_buffer || xg_is_linear_layout(d.tile_mode);
+
+    XgNormalizedDesc {
+        width,
+        height,
+        base_depth,
+        array_size,
+        samples,
+        mips,
+        is_buffer,
+        is_1d,
+        is_3d,
+        is_linear,
+        base_align,
+    }
+}
+
+fn compute_xg_resource_layout(d: &XGResourceDesc) -> XGResourceLayout {
+    let norm = normalize_xg_desc(d);
+    let mut layout = XGResourceLayout {
+        base_alignment_bytes: norm.base_align,
+        dimension: d.dimension,
+        ..XGResourceLayout::default()
+    };
+
+    if norm.is_buffer {
+        let bytes = norm.width;
+        let bytes_u32 = bytes.min(u32::MAX as u64) as u32;
+        layout.planes = 1;
+        layout.size_bytes = align_up_u64(bytes, norm.base_align);
+        let p = &mut layout.plane[0];
+        p.usage = XG_PLANE_USAGE_DEFAULT;
+        p.size_bytes = bytes;
+        p.array_slice_stride_bytes = bytes;
+        p.base_offset_bytes = 0;
+        p.base_alignment_bytes = norm.base_align;
+        p.bytes_per_element = 1;
+        p.mip_layout[0] = XGMipLevelLayout {
+            size_bytes: bytes,
+            offset_bytes: 0,
+            slice_2d_size_bytes: bytes,
+            pitch_pixels: bytes_u32,
+            pitch_bytes: bytes_u32,
+            alignment_bytes: 1,
+            padded_width_elements: bytes_u32,
+            padded_height_elements: 1,
+            padded_depth_or_array_size: 1,
+            _reserved: [0u8; 0x40],
+        };
+        return layout;
+    }
+
+    let (plane_count, plane_descs) = dxgi_format_planes(d.format);
+    layout.planes = plane_count;
+
+    let mut total_offset = 0u64;
+    for (plane_idx, &(usage, bpe, is_bc)) in
+        plane_descs.iter().enumerate().take(plane_count as usize)
+    {
+        let plane_align = if plane_idx == 0 {
+            norm.base_align
+        } else {
+            XG_STENCIL_PLANE_ALIGNMENT
+        };
+        let plane_base_offset = if plane_idx == 0 {
+            0
+        } else {
+            align_up_u64(total_offset, plane_align)
+        };
+        let mut mip_offset = 0u64;
+        let plane_layout = &mut layout.plane[plane_idx];
+        plane_layout.usage = usage;
+        plane_layout.base_offset_bytes = plane_base_offset;
+        plane_layout.base_alignment_bytes = plane_align;
+        plane_layout.bytes_per_element = bpe;
+
+        for mip in 0..norm.mips {
+            let mw = (norm.width >> mip).max(1);
+            let mh = (norm.height >> mip).max(1);
+            let md = if norm.is_3d {
+                (norm.base_depth >> mip).max(1)
+            } else {
+                1
+            };
+            let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
+            let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
+            let row_bytes = elem_w.saturating_mul(bpe);
+            let pitch_bytes = if norm.is_linear {
+                align_up_u64(row_bytes, XG_ROW_PITCH_ALIGNMENT)
+            } else {
+                row_bytes
+            };
+            let padded_w_elems = if bpe > 0 {
+                pitch_bytes.div_ceil(bpe).max(elem_w)
+            } else {
+                elem_w
+            };
+            let pitch_pixels = if is_bc {
+                padded_w_elems.saturating_mul(4)
+            } else {
+                padded_w_elems
+            };
+            let slice_2d_size_bytes = pitch_bytes.saturating_mul(elem_h);
+            let mip_size_bytes = slice_2d_size_bytes
+                .saturating_mul(md)
+                .saturating_mul(norm.samples);
+            let mip_align = if norm.is_linear {
+                XG_ROW_PITCH_ALIGNMENT as u32
+            } else {
+                bpe.max(1).min(u32::MAX as u64) as u32
+            };
+
+            plane_layout.mip_layout[mip] = XGMipLevelLayout {
+                size_bytes: mip_size_bytes,
+                offset_bytes: mip_offset,
+                slice_2d_size_bytes,
+                pitch_pixels: pitch_pixels.min(u32::MAX as u64) as u32,
+                pitch_bytes: pitch_bytes.min(u32::MAX as u64) as u32,
+                alignment_bytes: mip_align,
+                padded_width_elements: padded_w_elems.min(u32::MAX as u64) as u32,
+                padded_height_elements: elem_h.min(u32::MAX as u64) as u32,
+                padded_depth_or_array_size: if norm.is_3d { md } else { norm.array_size }
+                    .min(u32::MAX as u64) as u32,
+                _reserved: [0u8; 0x40],
+            };
+            mip_offset = mip_offset.saturating_add(mip_size_bytes);
+        }
+
+        plane_layout.array_slice_stride_bytes = mip_offset;
+        plane_layout.size_bytes = mip_offset.saturating_mul(norm.array_size);
+        total_offset = plane_base_offset.saturating_add(plane_layout.size_bytes);
+    }
+
+    layout.size_bytes = align_up_u64(total_offset, norm.base_align);
+    layout
+}
+
+fn xg_standard_tile_shape_elements(norm: &XgNormalizedDesc, bpe: u64) -> (u64, u64, u64) {
+    let bpe = bpe.max(1);
+    let elems_per_tile = (XG_STANDARD_TILE_BYTES / bpe).max(1);
+    if norm.is_buffer || norm.is_1d {
+        return (elems_per_tile, 1, 1);
+    }
+    if norm.is_3d {
+        return match bpe {
+            1 => (64, 32, 32),
+            2 => (32, 32, 32),
+            4 => (32, 32, 16),
+            8 => (32, 16, 16),
+            12 | 16 => (16, 16, 16),
+            _ => {
+                let log2 = elems_per_tile.ilog2();
+                let x_bits = (log2 + 2) / 3;
+                let y_bits = (log2 + 1) / 3;
+                let z_bits = log2 - x_bits - y_bits;
+                (1u64 << x_bits, 1u64 << y_bits, 1u64 << z_bits)
+            }
+        };
+    }
+    match bpe {
+        1 => (256, 256, 1),
+        2 => (256, 128, 1),
+        4 => (128, 128, 1),
+        8 => (128, 64, 1),
+        12 | 16 => (64, 64, 1),
+        _ => {
+            let log2 = elems_per_tile.ilog2();
+            let x_bits = log2.div_ceil(2);
+            let y_bits = log2 / 2;
+            (1u64 << x_bits, 1u64 << y_bits, 1)
+        }
+    }
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_get_resource_layout(
+    this: *mut c_void,
+    layout_out: *mut XGResourceLayout,
+) -> i32 {
+    if this.is_null() || layout_out.is_null() {
+        return E_INVALIDARG;
+    }
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    let layout = compute_xg_resource_layout(&obj.desc);
+    // SAFETY: `layout_out` is verified non-null and caller provides writable `XGResourceLayout`.
+    unsafe { std::ptr::write_unaligned(layout_out, layout) };
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_get_resource_size_bytes(this: *mut c_void) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    compute_xg_resource_layout(&obj.desc).size_bytes
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_get_resource_base_alignment_bytes(this: *mut c_void) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    normalize_xg_desc(&obj.desc).base_align
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_get_mip_level_offset_bytes(
+    this: *mut c_void,
+    plane: u32,
+    mip: u32,
+) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    let norm = normalize_xg_desc(&obj.desc);
+    let layout = compute_xg_resource_layout(&obj.desc);
+    if plane >= layout.planes || (mip as usize) >= norm.mips {
+        return 0;
+    }
+    let pl = &layout.plane[plane as usize];
+    pl.base_offset_bytes
+        .saturating_add(pl.mip_layout[mip as usize].offset_bytes)
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_get_texel_element_offset_bytes(
+    this: *mut c_void,
+    plane: u32,
+    mip: u32,
+    x: u64,
+    y: u64,
+    z: u32,
+    sample: u32,
+) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    let d = &obj.desc;
+    let norm = normalize_xg_desc(d);
+    let layout = compute_xg_resource_layout(d);
+    if plane >= layout.planes || (mip as usize) >= norm.mips {
+        return 0;
+    }
+    let pl = &layout.plane[plane as usize];
+    let ml = &pl.mip_layout[mip as usize];
+    if norm.is_buffer {
+        return pl.base_offset_bytes.saturating_add(x);
+    }
+    let (_, plane_descs) = dxgi_format_planes(d.format);
+    let (_, bpe, is_bc) = plane_descs[plane as usize];
+    let ex = if is_bc { x / 4 } else { x };
+    let ey = if is_bc { y / 4 } else { y };
+    let md = if norm.is_3d {
+        (norm.base_depth >> mip).max(1)
+    } else {
+        1
+    };
+    let slice_base = if norm.is_3d {
+        u64::from(z).saturating_mul(ml.slice_2d_size_bytes)
+    } else {
+        u64::from(z).saturating_mul(pl.array_slice_stride_bytes)
+    };
+    let sample_stride = ml.slice_2d_size_bytes.saturating_mul(md);
+    pl.base_offset_bytes
+        .saturating_add(slice_base)
+        .saturating_add(ml.offset_bytes)
+        .saturating_add(u64::from(sample).saturating_mul(sample_stride))
+        .saturating_add(ey.saturating_mul(u64::from(ml.pitch_bytes)))
+        .saturating_add(ex.saturating_mul(bpe))
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_get_texel_coordinate(
+    this: *mut c_void,
+    offset: u64,
+    plane: *mut u32,
+    mip: *mut u32,
+    x: *mut u64,
+    y: *mut u64,
+    z: *mut u32,
+    sample: *mut u32,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    let d = &obj.desc;
+    let norm = normalize_xg_desc(d);
+    let layout = compute_xg_resource_layout(d);
+    let (_, plane_descs) = dxgi_format_planes(d.format);
+
+    let mut found_plane = None;
+    for p_idx in 0..(layout.planes as usize) {
+        let pl = &layout.plane[p_idx];
+        let end = pl.base_offset_bytes.saturating_add(pl.size_bytes);
+        if offset >= pl.base_offset_bytes && offset < end {
+            found_plane = Some(p_idx);
+            break;
+        }
+    }
+    let Some(p_idx) = found_plane else {
+        return E_INVALIDARG;
+    };
+    let pl = &layout.plane[p_idx];
+    let rel_plane = offset - pl.base_offset_bytes;
+
+    if norm.is_buffer {
+        unsafe {
+            if !plane.is_null() {
+                std::ptr::write_unaligned(plane, 0);
+            }
+            if !mip.is_null() {
+                std::ptr::write_unaligned(mip, 0);
+            }
+            if !x.is_null() {
+                std::ptr::write_unaligned(x, rel_plane);
+            }
+            if !y.is_null() {
+                std::ptr::write_unaligned(y, 0);
+            }
+            if !z.is_null() {
+                std::ptr::write_unaligned(z, 0);
+            }
+            if !sample.is_null() {
+                std::ptr::write_unaligned(sample, 0);
+            }
+        }
+        return S_OK;
+    }
+
+    let array_slice = if norm.is_3d || pl.array_slice_stride_bytes == 0 {
+        0u64
+    } else {
+        rel_plane / pl.array_slice_stride_bytes
+    };
+    let rel_slice = if norm.is_3d || pl.array_slice_stride_bytes == 0 {
+        rel_plane
+    } else {
+        rel_plane % pl.array_slice_stride_bytes
+    };
+
+    let mut found_mip = None;
+    for m_idx in 0..norm.mips {
+        let ml = &pl.mip_layout[m_idx];
+        let end = ml.offset_bytes.saturating_add(ml.size_bytes);
+        if rel_slice >= ml.offset_bytes && rel_slice < end {
+            found_mip = Some(m_idx);
+            break;
+        }
+    }
+    let Some(m_idx) = found_mip else {
+        return E_INVALIDARG;
+    };
+    let ml = &pl.mip_layout[m_idx];
+    let (_, bpe, is_bc) = plane_descs[p_idx];
+    let md = if norm.is_3d {
+        (norm.base_depth >> m_idx).max(1)
+    } else {
+        1
+    };
+    let sample_stride = ml.slice_2d_size_bytes.saturating_mul(md);
+    let pitch = u64::from(ml.pitch_bytes);
+    if sample_stride == 0 || pitch == 0 || bpe == 0 || ml.slice_2d_size_bytes == 0 {
+        return E_INVALIDARG;
+    }
+    let rel_mip = rel_slice - ml.offset_bytes;
+    let sample_idx = rel_mip / sample_stride;
+    let rel_sample = rel_mip % sample_stride;
+    let depth_idx = rel_sample / ml.slice_2d_size_bytes;
+    let rel_2d = rel_sample % ml.slice_2d_size_bytes;
+    let ey = rel_2d / pitch;
+    let ex = (rel_2d % pitch) / bpe;
+    let out_z = if norm.is_3d { depth_idx } else { array_slice };
+    let out_x = if is_bc { ex * 4 } else { ex };
+    let out_y = if is_bc { ey * 4 } else { ey };
+
+    unsafe {
+        if !plane.is_null() {
+            std::ptr::write_unaligned(plane, p_idx as u32);
+        }
+        if !mip.is_null() {
+            std::ptr::write_unaligned(mip, m_idx as u32);
+        }
+        if !x.is_null() {
+            std::ptr::write_unaligned(x, out_x);
+        }
+        if !y.is_null() {
+            std::ptr::write_unaligned(y, out_y);
+        }
+        if !z.is_null() {
+            std::ptr::write_unaligned(z, out_z.min(u32::MAX as u64) as u32);
+        }
+        if !sample.is_null() {
+            std::ptr::write_unaligned(sample, sample_idx.min(u32::MAX as u64) as u32);
+        }
+    }
+    S_OK
+}
+}
+
+unsafe fn xg_copy_subresource_impl(
+    this: *mut c_void,
+    base_address: *mut u8,
+    plane: u32,
+    subresource: u32,
+    cpu_data: *mut u8,
+    cpu_row_pitch: u32,
+    cpu_slice_pitch: u32,
+    into_resource: bool,
+) -> i32 {
+    if this.is_null() || base_address.is_null() || cpu_data.is_null() {
+        return E_INVALIDARG;
+    }
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    let d = &obj.desc;
+    let norm = normalize_xg_desc(d);
+    let layout = compute_xg_resource_layout(d);
+
+    if norm.is_buffer {
+        if plane != 0 || subresource != 0 {
+            return E_INVALIDARG;
+        }
+        let Ok(len) = usize::try_from(norm.width) else {
+            return E_INVALIDARG;
+        };
+        if len > isize::MAX as usize {
+            return E_INVALIDARG;
+        }
+        // SAFETY: caller provides valid readable/writable `base_address` and `cpu_data` for `len` bytes.
+        unsafe {
+            if into_resource {
+                std::ptr::copy(cpu_data as *const u8, base_address, len);
+            } else {
+                std::ptr::copy(base_address as *const u8, cpu_data, len);
+            }
+        }
+        return S_OK;
+    }
+
+    if plane >= layout.planes {
+        return E_INVALIDARG;
+    }
+    let Some(total_subresources) = (norm.mips as u64).checked_mul(norm.array_size) else {
+        return E_INVALIDARG;
+    };
+    if u64::from(subresource) >= total_subresources {
+        return E_INVALIDARG;
+    }
+    let mips_u32 = norm.mips as u32;
+    let mip = (subresource % mips_u32) as usize;
+    let array_slice = u64::from(subresource / mips_u32);
+
+    let pl = &layout.plane[plane as usize];
+    let ml = &pl.mip_layout[mip];
+    let (_, plane_descs) = dxgi_format_planes(d.format);
+    let (_, bpe, is_bc) = plane_descs[plane as usize];
+
+    let mw = (norm.width >> mip).max(1);
+    let mh = (norm.height >> mip).max(1);
+    let mip_depth = if norm.is_3d {
+        (norm.base_depth >> mip).max(1)
+    } else {
+        1
+    };
+    let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
+    let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
+
+    let Some(row_bytes) = elem_w.checked_mul(bpe) else {
+        return E_INVALIDARG;
+    };
+    let Ok(row_bytes_usize) = usize::try_from(row_bytes) else {
+        return E_INVALIDARG;
+    };
+    let res_pitch = u64::from(ml.pitch_bytes);
+    if res_pitch < row_bytes {
+        return E_INVALIDARG;
+    }
+
+    let eff_row_pitch = if cpu_row_pitch == 0 && elem_h == 1 {
+        row_bytes
+    } else {
+        u64::from(cpu_row_pitch)
+    };
+    if eff_row_pitch < row_bytes {
+        return E_INVALIDARG;
+    }
+    let Some(min_slice_pitch) = eff_row_pitch.checked_mul(elem_h) else {
+        return E_INVALIDARG;
+    };
+    let eff_slice_pitch = if cpu_slice_pitch == 0 && mip_depth == 1 {
+        min_slice_pitch
+    } else {
+        u64::from(cpu_slice_pitch)
+    };
+    if mip_depth > 1 && eff_slice_pitch < min_slice_pitch {
+        return E_INVALIDARG;
+    }
+
+    let Some(slice_offset) = array_slice.checked_mul(pl.array_slice_stride_bytes) else {
+        return E_INVALIDARG;
+    };
+    let Some(subres_base) = pl
+        .base_offset_bytes
+        .checked_add(slice_offset)
+        .and_then(|v| v.checked_add(ml.offset_bytes))
+    else {
+        return E_INVALIDARG;
+    };
+    let Some(last_res_end) = (mip_depth - 1)
+        .checked_mul(ml.slice_2d_size_bytes)
+        .and_then(|v| v.checked_add((elem_h - 1).checked_mul(res_pitch)?))
+        .and_then(|v| v.checked_add(row_bytes))
+        .and_then(|v| subres_base.checked_add(v))
+    else {
+        return E_INVALIDARG;
+    };
+    if last_res_end > layout.size_bytes || last_res_end > isize::MAX as u64 {
+        return E_INVALIDARG;
+    }
+    let Some(last_cpu_end) = (mip_depth - 1)
+        .checked_mul(eff_slice_pitch)
+        .and_then(|v| v.checked_add((elem_h - 1).checked_mul(eff_row_pitch)?))
+        .and_then(|v| v.checked_add(row_bytes))
+    else {
+        return E_INVALIDARG;
+    };
+    if last_cpu_end > isize::MAX as u64 {
+        return E_INVALIDARG;
+    }
+
+    for z in 0..mip_depth {
+        let res_slice_off = subres_base + z * ml.slice_2d_size_bytes;
+        let cpu_slice_off = z * eff_slice_pitch;
+        for y in 0..elem_h {
+            let res_off = (res_slice_off + y * res_pitch) as usize;
+            let cpu_off = (cpu_slice_off + y * eff_row_pitch) as usize;
+            // SAFETY: offsets and `row_bytes_usize` were checked against `layout.size_bytes` and `isize::MAX`.
+            unsafe {
+                if into_resource {
+                    std::ptr::copy(
+                        cpu_data.add(cpu_off) as *const u8,
+                        base_address.add(res_off),
+                        row_bytes_usize,
+                    );
+                } else {
+                    std::ptr::copy(
+                        base_address.add(res_off) as *const u8,
+                        cpu_data.add(cpu_off),
+                        row_bytes_usize,
+                    );
+                }
+            }
+        }
+    }
+    S_OK
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_copy_into_subresource(
+    this: *mut c_void,
+    base_address: *mut c_void,
+    plane: u32,
+    subresource: u32,
+    src_data: *const c_void,
+    src_row_pitch: u32,
+    src_slice_pitch: u32,
+) -> i32 {
+    unsafe {
+        xg_copy_subresource_impl(
+            this,
+            base_address as *mut u8,
+            plane,
+            subresource,
+            src_data as *mut u8,
+            src_row_pitch,
+            src_slice_pitch,
+            true,
+        )
+    }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_copy_from_subresource(
+    this: *mut c_void,
+    dst_data: *mut c_void,
+    plane: u32,
+    subresource: u32,
+    base_address: *const c_void,
+    dst_row_pitch: u32,
+    dst_slice_pitch: u32,
+) -> i32 {
+    unsafe {
+        xg_copy_subresource_impl(
+            this,
+            base_address as *mut u8,
+            plane,
+            subresource,
+            dst_data as *mut u8,
+            dst_row_pitch,
+            dst_slice_pitch,
+            false,
+        )
+    }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_get_resource_tiling(
+    this: *mut c_void,
+    num_tiles_for_entire_resource: *mut u32,
+    packed_mip_desc: *mut XGPackedMipInfo,
+    standard_tile_shape: *mut XGTileShape,
+    num_subresource_tilings: *mut u32,
+    first_subresource_tiling_to_get: u32,
+    subresource_tilings: *mut XGSubresourceTiling,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    let d = &obj.desc;
+    let norm = normalize_xg_desc(d);
+    let (_, bpe, is_bc) = dxgi_format_planes(d.format).1[0];
+    let bpe = if norm.is_buffer { 1 } else { bpe.max(1) };
+
+    let (tw_elem, th_elem, td_elem) = xg_standard_tile_shape_elements(&norm, bpe);
+    let tile_shape = XGTileShape {
+        width_in_texels: if is_bc {
+            tw_elem.saturating_mul(4)
+        } else {
+            tw_elem
+        }
+        .min(u32::MAX as u64) as u32,
+        height_in_texels: if is_bc {
+            th_elem.saturating_mul(4)
+        } else {
+            th_elem
+        }
+        .min(u32::MAX as u64) as u32,
+        depth_in_texels: td_elem.min(u32::MAX as u64) as u32,
+    };
+
+    let (total_tiles, packed_info, tilings) = if norm.is_buffer {
+        let tiles = norm
+            .width
+            .div_ceil(XG_STANDARD_TILE_BYTES)
+            .min(u32::MAX as u64) as u32;
+        (
+            tiles,
+            XGPackedMipInfo {
+                num_standard_mips: 1,
+                num_packed_mips: 0,
+                _pad: [0; 2],
+                num_tiles_for_packed_mips: 0,
+                start_tile_index_in_overall_resource: tiles,
+            },
+            vec![XGSubresourceTiling {
+                width_in_tiles: tiles,
+                height_in_tiles: 1,
+                depth_in_tiles: 1,
+                start_tile_index_in_overall_resource: 0,
+            }],
+        )
+    } else {
+        let mut num_standard_mips = 0usize;
+        for mip in 0..norm.mips {
+            let mw = (norm.width >> mip).max(1);
+            let mh = (norm.height >> mip).max(1);
+            let md = if norm.is_3d {
+                (norm.base_depth >> mip).max(1)
+            } else {
+                1
+            };
+            let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
+            let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
+            if elem_w >= tw_elem && elem_h >= th_elem && md >= td_elem {
+                num_standard_mips += 1;
+            } else {
+                break;
+            }
+        }
+        let num_packed_mips = norm.mips - num_standard_mips;
+        let mut packed_bytes_per_slice = 0u64;
+        for mip in num_standard_mips..norm.mips {
+            let mw = (norm.width >> mip).max(1);
+            let mh = (norm.height >> mip).max(1);
+            let md = if norm.is_3d {
+                (norm.base_depth >> mip).max(1)
+            } else {
+                1
+            };
+            let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
+            let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
+            let mip_bytes = elem_w
+                .saturating_mul(elem_h)
+                .saturating_mul(md)
+                .saturating_mul(bpe)
+                .saturating_mul(norm.samples);
+            packed_bytes_per_slice = packed_bytes_per_slice.saturating_add(mip_bytes);
+        }
+        let packed_tiles_per_slice = if num_packed_mips > 0 {
+            packed_bytes_per_slice
+                .div_ceil(XG_STANDARD_TILE_BYTES)
+                .max(1)
+        } else {
+            0
+        };
+
+        let mut tilings = Vec::with_capacity(norm.mips.saturating_mul(norm.array_size as usize));
+        let mut running_tiles = 0u64;
+        let mut first_packed_tile = 0u64;
+        for slice in 0..norm.array_size {
+            for mip in 0..num_standard_mips {
+                let mw = (norm.width >> mip).max(1);
+                let mh = (norm.height >> mip).max(1);
+                let md = if norm.is_3d {
+                    (norm.base_depth >> mip).max(1)
+                } else {
+                    1
+                };
+                let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
+                let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
+                let wt = elem_w.div_ceil(tw_elem);
+                let ht = elem_h.div_ceil(th_elem);
+                let dt = md.div_ceil(td_elem);
+                let mip_tiles = wt.saturating_mul(ht).saturating_mul(dt);
+                tilings.push(XGSubresourceTiling {
+                    width_in_tiles: wt.min(u32::MAX as u64) as u32,
+                    height_in_tiles: ht.min(u16::MAX as u64) as u16,
+                    depth_in_tiles: dt.min(u16::MAX as u64) as u16,
+                    start_tile_index_in_overall_resource: running_tiles.min(u32::MAX as u64) as u32,
+                });
+                running_tiles = running_tiles.saturating_add(mip_tiles);
+            }
+            if slice == 0 {
+                first_packed_tile = running_tiles;
+            }
+            for _ in num_standard_mips..norm.mips {
+                tilings.push(XGSubresourceTiling {
+                    width_in_tiles: 0,
+                    height_in_tiles: 0,
+                    depth_in_tiles: 0,
+                    start_tile_index_in_overall_resource: XG_PACKED_TILE,
+                });
+            }
+            running_tiles = running_tiles.saturating_add(packed_tiles_per_slice);
+        }
+        let packed_info = XGPackedMipInfo {
+            num_standard_mips: num_standard_mips.min(u8::MAX as usize) as u8,
+            num_packed_mips: num_packed_mips.min(u8::MAX as usize) as u8,
+            _pad: [0; 2],
+            num_tiles_for_packed_mips: packed_tiles_per_slice
+                .saturating_mul(norm.array_size)
+                .min(u32::MAX as u64) as u32,
+            start_tile_index_in_overall_resource: first_packed_tile.min(u32::MAX as u64) as u32,
+        };
+        (
+            running_tiles.min(u32::MAX as u64) as u32,
+            packed_info,
+            tilings,
+        )
+    };
+
+    // SAFETY: each optional out-pointer is checked non-null before writing.
+    unsafe {
+        if !num_tiles_for_entire_resource.is_null() {
+            std::ptr::write_unaligned(num_tiles_for_entire_resource, total_tiles);
+        }
+        if !packed_mip_desc.is_null() {
+            std::ptr::write_unaligned(packed_mip_desc, packed_info);
+        }
+        if !standard_tile_shape.is_null() {
+            std::ptr::write_unaligned(standard_tile_shape, tile_shape);
+        }
+        if !num_subresource_tilings.is_null() {
+            let total_sr = tilings.len() as u32;
+            let capacity = std::ptr::read_unaligned(num_subresource_tilings);
+            if first_subresource_tiling_to_get >= total_sr {
+                std::ptr::write_unaligned(num_subresource_tilings, 0);
+            } else {
+                let available = total_sr - first_subresource_tiling_to_get;
+                if subresource_tilings.is_null() {
+                    std::ptr::write_unaligned(num_subresource_tilings, available);
+                } else {
+                    let count = capacity.min(available);
+                    for i in 0..count {
+                        let idx = (first_subresource_tiling_to_get + i) as usize;
+                        std::ptr::write_unaligned(subresource_tilings.add(i as usize), tilings[idx]);
+                    }
+                    std::ptr::write_unaligned(num_subresource_tilings, count);
+                }
+            }
+        }
+    }
+    S_OK
+}
+}
+
+fn xg_computer_vtbl() -> &'static IXGTextureAddressComputerVtbl {
+    static VTBL: std::sync::OnceLock<IXGTextureAddressComputerVtbl> = std::sync::OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IXGTextureAddressComputerVtbl {
+            add_ref: xg_add_ref,
+            release: xg_release,
+            get_resource_layout: xg_get_resource_layout,
+            get_resource_size_bytes: xg_get_resource_size_bytes,
+            get_resource_base_alignment_bytes: xg_get_resource_base_alignment_bytes,
+            get_mip_level_offset_bytes: xg_get_mip_level_offset_bytes,
+            get_texel_element_offset_bytes: xg_get_texel_element_offset_bytes,
+            get_texel_coordinate: xg_get_texel_coordinate,
+            copy_into_subresource: xg_copy_into_subresource,
+            copy_from_subresource: xg_copy_from_subresource,
+            get_resource_tiling: xg_get_resource_tiling,
+        };
+        // SAFETY: `IXGTextureAddressComputerVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
+
+nyxia_guest_fn! {
+pub(super) unsafe extern "win64" fn win64_xg_create_texture_computer(
+    desc: *const XGResourceDesc,
+    computer: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() || computer.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `desc` is verified non-null; use `read_unaligned` for guest pointers.
+    let d = unsafe { std::ptr::read_unaligned(desc) };
+    let obj = Box::new(XGTextureComputerObject {
+        lp_vtbl: xg_computer_vtbl(),
+        refcount: AtomicU32::new(1),
+        desc: d,
+    });
+    // SAFETY: `computer` is non-null.
+    unsafe { std::ptr::write_unaligned(computer, Box::into_raw(obj) as *mut c_void) };
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+pub(super) unsafe extern "win64" fn win64_xg_suggest_swizzle_mode(
+    desc: *const XGResourceDesc,
+    flags: u32,
+    suggested_layout: *mut u32,
+) -> i32 {
+    if desc.is_null() || suggested_layout.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `desc` and `suggested_layout` are verified non-null.
+    let d = unsafe { std::ptr::read_unaligned(desc) };
+    let layout = if d.dimension == XG_RESOURCE_DIMENSION_BUFFER
+        || d.dimension == XG_RESOURCE_DIMENSION_TEXTURE1D
+        || xg_is_linear_layout(d.tile_mode)
+        || (flags & 1) != 0
+        || d.width <= 1
+        || d.height <= 1
+    {
+        XG_TEXTURE_LAYOUT_XBOX_LINEAR
+    } else {
+        XG_TEXTURE_LAYOUT_XBOX_SWIZZLE_2D
+    };
+    // SAFETY: `suggested_layout` is verified non-null.
+    unsafe { std::ptr::write_unaligned(suggested_layout, layout) };
+    S_OK
+}
+}
