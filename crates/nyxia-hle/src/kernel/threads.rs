@@ -1,0 +1,293 @@
+//! Guest thread creation, lifecycle, stack sizing, and worker-thread context guards.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use nyxia_os::{EventResetMode, HostEvent, ThreadConfig, current_thread_id};
+
+use crate::error::{HleError, HleResult};
+use crate::handles::{HleHandle, ThreadHandleState};
+use crate::tls::GuestStaticTlsGuard;
+
+use super::{
+    CREATE_SUSPENDED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
+    ERROR_SUCCESS, GuestEntryOutcome, KernelContext, KernelGuard, STILL_ACTIVE, run_guest_entry,
+    run_guest_entry_catching_faults, set_last_error,
+};
+
+/// Minimum host stack reservation enforced for guest threads spawned via `CreateThread`.
+///
+/// Unlike Win32/Xbox where `dwStackSize` is only an initial commit by default and OS/subsystem
+/// calls switch to separate kernel stacks, Nyxia runs Rust HLE, host graphics calls, fault
+/// handler stack guarantees, and zlib decompression directly on the guest thread's host stack.
+/// `ThreadConfig::stack_size` caps the total host stack reservation, so honoring small guest
+/// values (e.g. 64 KiB) causes immediate stack overflow inside deep HLE paths.
+pub(crate) const MIN_GUEST_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Computes the effective host stack reservation for a guest-requested `dwStackSize`.
+///
+/// Clamps `0` (meaning "use default") and any smaller request up to
+/// [`MIN_GUEST_THREAD_STACK_BYTES`], while preserving larger explicit requests.
+#[must_use]
+pub(crate) const fn effective_guest_thread_stack_size(requested: usize) -> usize {
+    if requested < MIN_GUEST_THREAD_STACK_BYTES {
+        MIN_GUEST_THREAD_STACK_BYTES
+    } else {
+        requested
+    }
+}
+
+struct TlsExitNotifier {
+    ctx: Arc<KernelContext>,
+    notify_detach: bool,
+}
+
+impl Drop for TlsExitNotifier {
+    fn drop(&mut self) {
+        if !self.notify_detach {
+            return;
+        }
+        self.ctx.modules().sync_active_guest_static_tls();
+        // SAFETY: `notify_thread_tls(false)` runs while KernelContext and static TLS are active.
+        unsafe { self.ctx.modules().notify_thread_tls(false) };
+    }
+}
+
+/// Scoped worker-thread guard that enters [`KernelContext`], binds guest static TLS,
+/// dispatches `DLL_THREAD_ATTACH`, and dispatches `DLL_THREAD_DETACH` on drop before
+/// tearing down static TLS or the kernel context.
+pub(crate) struct WorkerContextGuard {
+    _tls_exit: TlsExitNotifier,
+    _tls_guard: Option<GuestStaticTlsGuard>,
+    _kernel_guard: KernelGuard,
+}
+
+impl WorkerContextGuard {
+    pub(crate) fn enter(ctx: &Arc<KernelContext>) -> Self {
+        let kernel_guard = KernelContext::enter(ctx);
+        let tls_guard = ctx.modules().enter_guest_static_tls().ok();
+        ctx.modules().sync_active_guest_static_tls();
+        // SAFETY: `notify_thread_tls(true)` runs after entering KernelContext and static TLS.
+        unsafe { ctx.modules().notify_thread_tls(true) };
+        Self {
+            _tls_exit: TlsExitNotifier {
+                ctx: Arc::clone(ctx),
+                notify_detach: true,
+            },
+            _tls_guard: tls_guard,
+            _kernel_guard: kernel_guard,
+        }
+    }
+
+    /// Enter [`KernelContext`] and bind guest static TLS without invoking `DLL_THREAD_ATTACH`.
+    ///
+    /// Callers that run `DLL_THREAD_ATTACH` inside a fault-catching landing pad should pair
+    /// this with [`Self::skip_tls_detach`] if the guest callback faults.
+    pub(crate) fn enter_without_tls_notify(ctx: &Arc<KernelContext>) -> Self {
+        let kernel_guard = KernelContext::enter(ctx);
+        let tls_guard = ctx.modules().enter_guest_static_tls().ok();
+        ctx.modules().sync_active_guest_static_tls();
+        Self {
+            _tls_exit: TlsExitNotifier {
+                ctx: Arc::clone(ctx),
+                notify_detach: true,
+            },
+            _tls_guard: tls_guard,
+            _kernel_guard: kernel_guard,
+        }
+    }
+
+    /// Suppress `DLL_THREAD_DETACH` notification when this guard drops (e.g. after a recovered fault).
+    pub(crate) fn skip_tls_detach(&mut self) {
+        self._tls_exit.notify_detach = false;
+    }
+}
+
+impl KernelContext {
+    /// Guest `CreateThread` over [`nyxia_os::HostThread`], propagating this [`KernelContext`]
+    /// into the spawned guest thread automatically.
+    ///
+    /// Returns `(handle, thread_id)` on success.
+    ///
+    /// # Safety
+    ///
+    /// `start_address` must point to valid AMD64 machine code implementing
+    /// `extern "win64" fn(usize) -> u32`.
+    pub unsafe fn create_thread(
+        self: &Arc<Self>,
+        stack_size: usize,
+        start_address: usize,
+        parameter: usize,
+        creation_flags: u32,
+    ) -> HleResult<(u64, u32)> {
+        if start_address == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return Err(HleError::InvalidArgument(
+                "CreateThread start_address cannot be null".into(),
+            ));
+        }
+        if let Err(err) = crate::error::require_x86_64_guest_execution() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return Err(err);
+        }
+
+        let suspended = (creation_flags & CREATE_SUSPENDED) != 0;
+        let done_event = Arc::new(HostEvent::new(EventResetMode::Manual, false));
+        let start_gate = suspended.then(|| Arc::new(HostEvent::new(EventResetMode::Manual, false)));
+
+        let state = Arc::new(ThreadHandleState {
+            thread_id: AtomicU64::new(0),
+            exit_code: AtomicU32::new(STILL_ACTIVE),
+            finished: AtomicBool::new(false),
+            done_event,
+            start_gate: start_gate.clone(),
+            suspend_count: Mutex::new(u32::from(suspended)),
+            join_handle: Mutex::new(None),
+        });
+
+        let catch_faults = self.should_catch_worker_faults();
+
+        let ctx_child = Arc::clone(self);
+        let state_child = Arc::clone(&state);
+
+        struct ThreadCleanup {
+            ctx: Arc<KernelContext>,
+            state: Arc<ThreadHandleState>,
+            skip_tls_detach: bool,
+        }
+        impl Drop for ThreadCleanup {
+            fn drop(&mut self) {
+                if !self.skip_tls_detach {
+                    self.ctx.modules.sync_active_guest_static_tls();
+                    // SAFETY: `notify_thread_tls` runs on thread exit with active KernelContext.
+                    unsafe { self.ctx.modules.notify_thread_tls(false) };
+                }
+                self.state.finished.store(true, Ordering::Release);
+                self.state.done_event.set();
+            }
+        }
+
+        let cfg = ThreadConfig {
+            stack_size: Some(effective_guest_thread_stack_size(stack_size)),
+            ..Default::default()
+        };
+
+        let host_handle = self
+            .threads
+            .spawn(
+                cfg,
+                Box::new(move || {
+                    let _kernel_guard = KernelContext::enter(&ctx_child);
+                    // Snapshots static-TLS modules loaded at thread start; modules loaded later
+                    // require a nested `enter_guest_static_tls` guard on the accessing thread.
+                    let _tls_guard = ctx_child.modules.enter_guest_static_tls().ok();
+                    let mut cleanup = ThreadCleanup {
+                        ctx: Arc::clone(&ctx_child),
+                        state: Arc::clone(&state_child),
+                        skip_tls_detach: false,
+                    };
+                    if let Some(gate) = &start_gate {
+                        let _ = gate.wait();
+                    }
+                    if catch_faults {
+                        crate::exception_dispatch::ensure_thread_stack_guarantee();
+                    }
+                    ctx_child.modules.sync_active_guest_static_tls();
+                    // SAFETY: caller guarantees `start_address` is valid `extern "win64" fn(usize) -> u32`.
+                    let entry: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize) -> u32)=
+                        unsafe { std::mem::transmute(start_address) };
+                    if catch_faults {
+                        match run_guest_entry_catching_faults(|| {
+                            // SAFETY: caller guarantees mapped TLS callbacks are valid Win64 code.
+                            unsafe { ctx_child.modules.notify_thread_tls(true) };
+                            u64::from(unsafe { entry(parameter) })
+                        }) {
+                            GuestEntryOutcome::Exited(code) => {
+                                state_child.exit_code.store(code as u32, Ordering::Release);
+                            }
+                            GuestEntryOutcome::Faulted {
+                                exception_code,
+                                rip,
+                            } => {
+                                // Skip DLL_THREAD_DETACH callbacks after an unhandled fault so
+                                // potentially corrupted guest TLS/lock state is never executed.
+                                cleanup.skip_tls_detach = true;
+                                let tid = current_thread_id() as u32;
+                                ctx_child.record_worker_fault(tid, exception_code, rip);
+                                state_child
+                                    .exit_code
+                                    .store(exception_code, Ordering::Release);
+                                if crate::trace::should_trace_capped(
+                                    crate::trace::HleTraceCategory::Exception,
+                                ) {
+                                    crate::trace::record_hle_call(format!(
+                                        "CreateThread worker fault recovered (tid={tid}, code={exception_code:#x}, rip={rip:#x})"
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        // SAFETY: caller guarantees mapped TLS callbacks are valid Win64 code.
+                        unsafe { ctx_child.modules.notify_thread_tls(true) };
+                        let code = run_guest_entry(|| u64::from(unsafe { entry(parameter) })) as u32;
+                        state_child.exit_code.store(code, Ordering::Release);
+                    }
+                }),
+            )
+            .inspect_err(|_| set_last_error(ERROR_NOT_ENOUGH_MEMORY))?;
+
+        let tid = host_handle.id();
+        state.thread_id.store(tid, Ordering::Release);
+        *state.join_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(host_handle);
+
+        let h = self.handles.insert_thread(state);
+        set_last_error(ERROR_SUCCESS);
+        Ok((h.raw(), tid as u32))
+    }
+
+    /// Guest `ResumeThread`, returning previous suspend count or `u32::MAX` on invalid handle.
+    pub fn resume_thread(&self, handle: u64) -> u32 {
+        let Ok(th) = self.handles.get_thread(HleHandle::from_raw(handle)) else {
+            set_last_error(ERROR_INVALID_HANDLE);
+            if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::ThreadResume) {
+                crate::trace::record_hle_call(format!(
+                    "ResumeThread(h={handle:#x}) -> FAILED (prev_suspend=0xffffffff)"
+                ));
+            }
+            return u32::MAX;
+        };
+        let prev = {
+            let mut count = th.suspend_count.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = *count;
+            if *count > 0 {
+                *count -= 1;
+                if *count == 0
+                    && let Some(gate) = &th.start_gate
+                {
+                    gate.set();
+                }
+            }
+            prev
+        };
+        set_last_error(ERROR_SUCCESS);
+        if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::ThreadResume) {
+            crate::trace::record_hle_call(format!(
+                "ResumeThread(h={handle:#x}) -> prev_suspend={prev}"
+            ));
+        }
+        prev
+    }
+
+    /// Guest `GetExitCodeThread`, returning `STILL_ACTIVE` while running.
+    pub fn get_exit_code_thread(&self, handle: u64) -> HleResult<u32> {
+        let th = self
+            .handles
+            .get_thread(HleHandle::from_raw(handle))
+            .inspect_err(|_| {
+                set_last_error(ERROR_INVALID_HANDLE);
+            })?;
+        let code = th.exit_code().unwrap_or(STILL_ACTIVE);
+        set_last_error(ERROR_SUCCESS);
+        Ok(code)
+    }
+}
