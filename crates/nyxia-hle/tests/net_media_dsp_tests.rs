@@ -631,24 +631,44 @@ fn audio_dsp_apu_heap_and_honest_notimpl() {
             nyxia_hle::gdk::E_POINTER
         );
 
+        let base_sentinel = 0x1000usize as *mut c_void;
         out = 0x1234usize as *mut c_void;
         assert_eq!(
             win64_xapu_connect(ptr::null(), ptr::null_mut(), &mut out),
             S_OK
         );
         assert!(!out.is_null());
-        assert_eq!(win64_xapu_enqueue_command(out, ptr::null(), 0), E_NOTIMPL);
-        assert_eq!(win64_xapu_dequeue_result(out, ptr::null_mut(), 0), 1);
-        let mut count = 7u32;
-        assert_eq!(win64_xapu_get_result_count(out, &mut count), S_OK);
-        assert_eq!(count, 0);
+        assert_eq!(
+            win64_xapu_enqueue_command(out, ptr::null()),
+            nyxia_hle::gdk::E_POINTER
+        );
+        assert_eq!(win64_xapu_enqueue_command(out, base_sentinel), E_NOTIMPL);
+        assert_eq!(
+            win64_xapu_dequeue_result(out, ptr::null_mut()),
+            nyxia_hle::gdk::E_POINTER
+        );
+        let mut xapu_result = [0xAAu8; 8];
+        let dequeue_hr = win64_xapu_dequeue_result(out, xapu_result.as_mut_ptr().cast());
+        assert_eq!(dequeue_hr, nyxia_hle::gdk::E_PENDING);
+        assert!(dequeue_hr < 0);
+        assert!(xapu_result.iter().all(|&b| b == 0xAA));
+        assert_eq!(win64_xapu_get_result_count(out, 0), 0);
+        assert_eq!(win64_xapu_get_result_count(out, 0xDEAD_BEEF), 0);
         assert_eq!(win64_xapu_disconnect(out), S_OK);
         assert_eq!(
             win64_xapu_disconnect(ptr::null_mut()),
             nyxia_hle::gdk::E_INVALIDARG
         );
+        assert_eq!(win64_xapu_get_result_count(out, 0), 0);
+        assert_eq!(
+            win64_xapu_enqueue_command(out, base_sentinel),
+            nyxia_hle::gdk::E_INVALIDARG
+        );
+        assert_eq!(
+            win64_xapu_dequeue_result(out, xapu_result.as_mut_ptr().cast()),
+            nyxia_hle::gdk::E_INVALIDARG
+        );
 
-        let base_sentinel = 0x1000usize as *mut c_void;
         out = 0x1234usize as *mut c_void;
         assert_eq!(
             win64_xdsp_connect_with_max_stream_limit(base_sentinel, 0x60000, 30, 8, 1, &mut out),
@@ -657,11 +677,10 @@ fn audio_dsp_apu_heap_and_honest_notimpl() {
         assert!(!out.is_null());
         assert_eq!(win64_xdsp_activate(out, 0, 0, 0), S_OK);
         assert_eq!(
-            win64_xdsp_submit_command(out, ptr::null(), 16),
+            win64_xdsp_submit_command(out, ptr::null()),
             nyxia_hle::gdk::E_POINTER
         );
-        assert_eq!(win64_xdsp_submit_command(out, ptr::null(), 0), S_OK);
-        assert_eq!(win64_xdsp_submit_command(out, base_sentinel, 16), S_OK);
+        assert_eq!(win64_xdsp_submit_command(out, base_sentinel), S_OK);
         assert_eq!(win64_xdsp_deactivate(out), S_OK);
         assert_eq!(win64_xdsp_deactivate(out), nyxia_hle::gdk::E_FAIL);
         assert_eq!(win64_xdsp_disconnect(out), S_OK);
@@ -679,7 +698,7 @@ fn audio_dsp_apu_heap_and_honest_notimpl() {
             nyxia_hle::gdk::E_INVALIDARG
         );
         assert_eq!(
-            win64_xdsp_submit_command(ptr::null_mut(), ptr::null(), 0),
+            win64_xdsp_submit_command(ptr::null_mut(), base_sentinel),
             nyxia_hle::gdk::E_INVALIDARG
         );
     }

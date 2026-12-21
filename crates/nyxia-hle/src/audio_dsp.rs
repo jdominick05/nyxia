@@ -23,11 +23,13 @@
 //! immediately so long-running titles never stall waiting for hardware DMA,
 //! and returns `S_OK`. `GetNumMessages` and `PopMessage` expose a bounded
 //! software message queue that remains empty in silent-sink mode (leaving
-//! caller output buffers untouched). `chad.dll` similarly tracks live opaque
-//! session handles and accepts activation, deactivation, and command submission
-//! without touching caller buffer payloads or hardware state. Unmodeled
-//! hardware execution (`XApuEnqueueCommand`) returns honest `E_NOTIMPL`
-//! (`0x8000_4001`).
+//! caller output buffers untouched). `xapu.dll` similarly tracks live opaque
+//! session handles in silent-sink mode (`XApuGetResultCount` returns `0` and
+//! `XApuDequeueResult` leaves caller buffers untouched and returns `E_PENDING`,
+//! `0x8000_000A`). `chad.dll` tracks live opaque session handles and accepts
+//! activation, deactivation, and command submission without touching caller
+//! buffer payloads or hardware state. Unmodeled hardware execution
+//! (`XApuEnqueueCommand`) returns honest `E_NOTIMPL` (`0x8000_4001`).
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{HashMap, VecDeque};
@@ -38,10 +40,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::dstorage::E_NOTIMPL;
 use crate::exports::ExportRegistry;
-use crate::gdk::{E_FAIL, E_INVALIDARG, E_POINTER, S_OK};
+use crate::gdk::{E_FAIL, E_INVALIDARG, E_PENDING, E_POINTER, S_OK};
 use crate::kernel::KernelContext;
 
-const S_FALSE: i32 = 1;
 const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
 const APU_BASE_ADDR: u32 = 0x4000_0000;
 
@@ -75,11 +76,14 @@ pub const SHAPE_CONTEXT_ALIGN_BYTES: usize = 64;
 pub const MAX_XAPU_BASE_DATA_BYTES: u32 = 64 * 1024 * 1024;
 /// Maximum allowed `base_buffer_length` accepted by `XDspConnectWithMaximumStreamLimit`.
 pub const MAX_XDSP_BASE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of `XApuEnqueueCommand` calls traced per process.
+const XAPU_ENQUEUE_TRACE_LIMIT: u32 = 64;
 /// Maximum number of `XDspActivate` calls traced per process.
 const XDSP_ACTIVATE_TRACE_LIMIT: u32 = 64;
 /// Maximum number of `XDspSubmitCommand` calls traced per process.
 const XDSP_SUBMIT_TRACE_LIMIT: u32 = 64;
 
+static XAPU_ENQUEUE_TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
 static XDSP_ACTIVATE_TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
 static XDSP_SUBMIT_TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Option bit corresponding to the documented `EnableResultReadyEvent` enum
@@ -1170,15 +1174,21 @@ pub unsafe extern "win64" fn win64_xapu_disconnect(handle: *mut c_void) -> i32 {
 }
 
 nyxia_guest_fn! {
-/// `XApuEnqueueCommand(handle, pCommand, sizeInBytes)`.
+/// `XApuEnqueueCommand(handle, pCommand)`.
 ///
-/// Validates the active session handle and non-null command buffer when
-/// `size_in_bytes > 0`, then returns honest `E_NOTIMPL` since XAPU command
-/// execution is not modeled.
+/// Uses the 2-argument Win64 register ABI without dereferencing `p_command`.
+/// Returns `E_INVALIDARG` if `handle` is null or unknown, `E_POINTER` if
+/// `p_command` is null, and honest `E_NOTIMPL` since XAPU command execution is
+/// not modeled. Trace logging is rate-limited to the first 64 calls per
+/// process.
+///
+/// # Safety
+///
+/// Always safe with respect to `handle` and `p_command`; neither pointer is
+/// dereferenced.
 pub unsafe extern "win64" fn win64_xapu_enqueue_command(
     handle: *mut c_void,
     p_command: *const c_void,
-    size_in_bytes: u32,
 ) -> i32 {
     if handle.is_null() {
         return E_INVALIDARG;
@@ -1190,28 +1200,36 @@ pub unsafe extern "win64" fn win64_xapu_enqueue_command(
     if !valid {
         return E_INVALIDARG;
     }
-    if size_in_bytes > 0 && p_command.is_null() {
+    if p_command.is_null() {
         return E_POINTER;
     }
-    crate::trace::record_hle_call(format!(
-        "XApuEnqueueCommand(handle={:#x}, size={size_in_bytes}) -> {E_NOTIMPL:#x}",
-        handle as usize
-    ));
+    if should_trace_limited(&XAPU_ENQUEUE_TRACE_COUNT, XAPU_ENQUEUE_TRACE_LIMIT) {
+        crate::trace::record_hle_call(format!(
+            "XApuEnqueueCommand(handle={:#x}, pCommand={:#x}) -> {E_NOTIMPL:#x}",
+            handle as usize, p_command as usize
+        ));
+    }
     E_NOTIMPL
 }
 }
 
 nyxia_guest_fn! {
-/// `XApuDequeueResult(handle, pResult, sizeInBytes)`.
+/// `XApuDequeueResult(handle, pResult)`.
 ///
-/// Validates the active session handle and non-null output buffer when
-/// `size_in_bytes > 0`, leaves `p_result` untouched, and returns `S_FALSE`
-/// (`1`, a non-negative `SUCCEEDED` value) to indicate no result is pending
-/// without causing callers checking `FAILED(hr)` to abort.
+/// Uses the 2-argument Win64 register ABI without dereferencing `p_result`.
+/// Returns `E_INVALIDARG` if `handle` is null or not a live session and
+/// `E_POINTER` if `p_result` is null. When the session's result queue is empty
+/// (always true in silent-sink mode), leaves `*p_result` untouched and returns
+/// [`E_PENDING`] (`0x8000_000A`, `hr < 0`) so callers checking `FAILED(hr)` do
+/// not parse an uninitialized result buffer.
+///
+/// # Safety
+///
+/// Always safe with respect to `handle` and `p_result`; neither pointer is
+/// dereferenced.
 pub unsafe extern "win64" fn win64_xapu_dequeue_result(
     handle: *mut c_void,
     p_result: *mut c_void,
-    size_in_bytes: u32,
 ) -> i32 {
     if handle.is_null() {
         return E_INVALIDARG;
@@ -1223,37 +1241,39 @@ pub unsafe extern "win64" fn win64_xapu_dequeue_result(
     if !valid {
         return E_INVALIDARG;
     }
-    if size_in_bytes > 0 && p_result.is_null() {
+    if p_result.is_null() {
         return E_POINTER;
     }
-    S_FALSE
+    E_PENDING
 }
 }
 
 nyxia_guest_fn! {
-/// `XApuGetResultCount(handle, pCount)`.
+/// `XApuGetResultCount(handle, options)`.
 ///
-/// Validates the active session handle and `p_count` before writing `0`.
+/// Returns the pending result count directly as a `u32` (never an `HRESULT`).
+/// `options` is a flags/filter integer and is never dereferenced. Returns `0`
+/// for null or unknown handles and for live silent-sink sessions with no queued
+/// results.
+///
+/// # Safety
+///
+/// Always safe with respect to `handle`; the handle is never dereferenced.
 pub unsafe extern "win64" fn win64_xapu_get_result_count(
     handle: *mut c_void,
-    p_count: *mut u32,
-) -> i32 {
+    _options: u32,
+) -> u32 {
     if handle.is_null() {
-        return E_INVALIDARG;
+        return 0;
     }
     let valid = {
         let reg = XAPU_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
         reg.sessions.contains_key(&(handle as usize))
     };
     if !valid {
-        return E_INVALIDARG;
+        return 0;
     }
-    if p_count.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: Non-null output pointer checked above.
-    unsafe { *p_count = 0 };
-    S_OK
+    0
 }
 }
 
@@ -1457,15 +1477,12 @@ pub unsafe extern "win64" fn win64_xdsp_deactivate(p_dsp: *mut c_void) -> i32 {
 }
 
 nyxia_guest_fn! {
-/// `XDspSubmitCommand(pDsp, pCommand, sizeInBytes)`.
+/// `XDspSubmitCommand(pDsp, pCommand)`.
 ///
-/// Uses the 3-argument Win64 register ABI without ever dereferencing
+/// Uses the 2-argument Win64 register ABI without ever dereferencing
 /// `p_command`. Validates that `p_dsp` refers to a live silent-DSP session
-/// (`E_INVALIDARG` otherwise) and rejects a null `p_command` when
-/// `size_in_bytes > 0` (`E_POINTER`, matching [`win64_xapu_enqueue_command`]).
-/// When `p_command` is non-null, any `size_in_bytes` value is accepted so both
-/// 3-argument callers and 2-argument callers passing a non-null command pointer
-/// work safely.
+/// (`E_INVALIDARG` otherwise) and rejects a null `p_command` (`E_POINTER`,
+/// matching [`win64_xapu_enqueue_command`]).
 ///
 /// Accepts control and setup commands on any connected session (matching
 /// `IAcpHal::SubmitCommand` immediately after `Connect`), increments the
@@ -1479,34 +1496,32 @@ nyxia_guest_fn! {
 pub unsafe extern "win64" fn win64_xdsp_submit_command(
     p_dsp: *mut c_void,
     p_command: *const c_void,
-    size_in_bytes: u32,
 ) -> i32 {
     if p_dsp.is_null() {
         if should_trace_limited(&XDSP_SUBMIT_TRACE_COUNT, XDSP_SUBMIT_TRACE_LIMIT) {
             crate::trace::record_hle_call(format!(
-                "XDspSubmitCommand(handle=0x0, size={size_in_bytes}) -> {E_INVALIDARG:#x}"
+                "XDspSubmitCommand(handle=0x0) -> {E_INVALIDARG:#x}"
             ));
         }
         return E_INVALIDARG;
     }
     let id = p_dsp as usize;
-    let has_data = !p_command.is_null();
     let seq = {
         let mut reg = XDSP_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(session) = reg.sessions.get_mut(&id) else {
             drop(reg);
             if should_trace_limited(&XDSP_SUBMIT_TRACE_COUNT, XDSP_SUBMIT_TRACE_LIMIT) {
                 crate::trace::record_hle_call(format!(
-                    "XDspSubmitCommand(handle={id:#x}, size={size_in_bytes}) -> {E_INVALIDARG:#x}"
+                    "XDspSubmitCommand(handle={id:#x}) -> {E_INVALIDARG:#x}"
                 ));
             }
             return E_INVALIDARG;
         };
-        if size_in_bytes > 0 && !has_data {
+        if p_command.is_null() {
             drop(reg);
             if should_trace_limited(&XDSP_SUBMIT_TRACE_COUNT, XDSP_SUBMIT_TRACE_LIMIT) {
                 crate::trace::record_hle_call(format!(
-                    "XDspSubmitCommand(handle={id:#x}, size={size_in_bytes}, has_data=false) -> {E_POINTER:#x}"
+                    "XDspSubmitCommand(handle={id:#x}, pCommand=0x0) -> {E_POINTER:#x}"
                 ));
             }
             return E_POINTER;
@@ -1516,7 +1531,8 @@ pub unsafe extern "win64" fn win64_xdsp_submit_command(
     };
     if should_trace_limited(&XDSP_SUBMIT_TRACE_COUNT, XDSP_SUBMIT_TRACE_LIMIT) {
         crate::trace::record_hle_call(format!(
-            "XDspSubmitCommand(handle={id:#x}, seq={seq}, size={size_in_bytes}, has_data={has_data}) -> {S_OK:#x} (silent-sink)"
+            "XDspSubmitCommand(handle={id:#x}, seq={seq}, pCommand={:#x}) -> {S_OK:#x} (silent-sink)",
+            p_command as usize
         ));
     }
     S_OK
