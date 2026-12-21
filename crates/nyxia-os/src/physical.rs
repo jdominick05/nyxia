@@ -399,11 +399,32 @@ mod tests {
             section: Arc::clone(&sec),
             section_offset: 0,
         };
-        mem.map_physical_runs(&region, 0, size, &[run]).unwrap();
+        mem.map_physical_runs(&region, 0, size, std::slice::from_ref(&run))
+            .unwrap();
         // SAFETY: `region` now aliases `sec[0..size)`.
         unsafe {
             assert_eq!(*region.as_ptr(), 0x7A);
         }
         mem.free(region).unwrap();
+
+        // Direct private commit -> map_physical_runs (without intervening decommit).
+        let region2 = mem
+            .reserve_physical_at(None, 3 * size, ALLOCATION_GRANULARITY)
+            .unwrap();
+        mem.commit(&region2, 0, size, MemoryProtection::ReadWrite)
+            .unwrap();
+        // Adjacent larger private block [size, 3*size).
+        mem.commit(&region2, size, 2 * size, MemoryProtection::ReadWrite)
+            .unwrap();
+        // Aligned decommit covering the smaller block fully and larger block partially.
+        mem.decommit(&region2, 0, 2 * size).unwrap();
+        // Direct physical map over the released smaller block succeeds without extra decommit.
+        mem.commit(&region2, 0, size, MemoryProtection::ReadWrite)
+            .unwrap();
+        mem.map_physical_runs(&region2, 0, size, &[run]).unwrap();
+        unsafe {
+            assert_eq!(*region2.as_ptr(), 0x7A);
+        }
+        mem.free(region2).unwrap();
     }
 }

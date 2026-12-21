@@ -466,6 +466,7 @@ impl PlaceholderReservation {
             overlapping_keys.push(base);
         }
         if overlapping_keys.is_empty() {
+            self.release_contained_private_blocks(target_start, target_end)?;
             return Ok(Vec::new());
         }
 
@@ -625,15 +626,31 @@ impl PlaceholderReservation {
         Ok(())
     }
 
-    /// Return `true` if any private committed block overlaps `[start, start + len)`.
-    fn overlaps_private_block(&self, start: usize, len: usize) -> bool {
-        let end = start.saturating_add(len);
-        if let Some((&prev_base, &prev_len)) = self.private_blocks.range(..start).next_back()
-            && prev_base.saturating_add(prev_len) > start
+    /// Collect clipped `(start, len)` subranges where any private committed block overlaps
+    /// `[target_start, target_end)`.
+    fn overlapping_private_subranges(
+        &self,
+        target_start: usize,
+        target_end: usize,
+    ) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        if let Some((&prev_base, &prev_len)) = self.private_blocks.range(..target_start).next_back()
         {
-            return true;
+            let prev_end = prev_base.saturating_add(prev_len);
+            if prev_end > target_start {
+                let s = target_start;
+                let e = target_end.min(prev_end);
+                out.push((s, e - s));
+            }
         }
-        self.private_blocks.range(start..end).next().is_some()
+        for (&pb_base, &pb_len) in self.private_blocks.range(target_start..target_end) {
+            let pb_end = pb_base.saturating_add(pb_len);
+            let e = target_end.min(pb_end);
+            if e > pb_base {
+                out.push((pb_base, e - pb_base));
+            }
+        }
+        out
     }
 }
 
@@ -838,18 +855,28 @@ impl HostMemory for WindowsMemory {
                 && addr.is_multiple_of(ALLOCATION_GRANULARITY)
                 && size.is_multiple_of(ALLOCATION_GRANULARITY)
             {
-                let still_private = {
+                let remaining = {
                     let mut guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(res) = guard.get_mut(&region.base()) {
-                        res.release_contained_private_blocks(addr, addr.saturating_add(size))?;
-                        res.overlaps_private_block(addr, size)
+                        let target_end = addr.saturating_add(size);
+                        res.release_contained_private_blocks(addr, target_end)?;
+                        res.overlapping_private_subranges(addr, target_end)
                     } else {
-                        false
+                        Vec::new()
                     }
                 };
-                if !still_private {
-                    return Ok(());
+                for (sub_addr, sub_len) in remaining {
+                    let mut old: PAGE_PROTECTION_FLAGS = 0;
+                    // SAFETY: `[sub_addr, sub_addr + sub_len)` lies strictly inside a live
+                    // partially-overlapping private block (never a just-released free placeholder).
+                    let ok = unsafe {
+                        VirtualProtect(sub_addr as *const c_void, sub_len, PAGE_NOACCESS, &mut old)
+                    };
+                    if ok == 0 {
+                        return Err(OsError::Io(std::io::Error::last_os_error()));
+                    }
                 }
+                return Ok(());
             }
             let mut old: PAGE_PROTECTION_FLAGS = 0;
             // SAFETY: `[addr, addr + size)` lies inside committed private blocks or mapped views
