@@ -5,12 +5,20 @@ use std::sync::Mutex;
 
 use nyxia_hle::dstorage::{E_NOTIMPL, IID_IUNKNOWN};
 use nyxia_hle::gdk::{
-    E_INSUFFICIENT_BUFFER, E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_XGAME_PROVIDER,
-    IID_XNETWORKING_PROVIDER, IID_XSYSTEM_PROVIDER, IXGameProviderVtbl, IXNetworkingProviderVtbl,
-    IXSystemProviderVtbl, PROVIDER_XGAME, PROVIDER_XNETWORKING, PROVIDER_XSYSTEM, S_OK,
-    SYNTHETIC_XBOX_TITLE_ID, XNETWORKING_CONNECTIVITY_COST_UNKNOWN,
-    XNETWORKING_CONNECTIVITY_LEVEL_NONE, XNETWORKING_DEFAULT_UDP_MULTIPLAYER_PORT,
-    XNetworkingConnectivityHint, win64_query_api_impl, win64_xsystem_get_app_specific_device_id,
+    DEFAULT_USER_LOCAL_ID, DEFAULT_USER_XUID, E_ABORT, E_GAMEUSER_FAILED_TO_GET_TOKEN,
+    E_GAMEUSER_USER_NOT_FOUND, E_INSUFFICIENT_BUFFER, E_INVALIDARG, E_NOINTERFACE, E_PENDING,
+    E_POINTER, IID_XGAME_PROVIDER, IID_XNETWORKING_PROVIDER, IID_XSYSTEM_PROVIDER,
+    IID_XUSER_DEVICE, IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER, IXAsyncProviderVtbl,
+    IXGameProviderVtbl, IXNetworkingProviderVtbl, IXSystemProviderVtbl, IXUserDeviceProviderVtbl,
+    IXUserGamertagProviderVtbl, IXUserProviderVtbl, LocalUserProfile, PROVIDER_XASYNC,
+    PROVIDER_XGAME, PROVIDER_XNETWORKING, PROVIDER_XSYSTEM, PROVIDER_XUSER, PROVIDER_XUSER_DEVICE,
+    S_OK, SYNTHETIC_XBOX_TITLE_ID, XAsyncBlock, XAsyncProviderData,
+    XNETWORKING_CONNECTIVITY_COST_UNKNOWN, XNETWORKING_CONNECTIVITY_LEVEL_NONE,
+    XNETWORKING_DEFAULT_UDP_MULTIPLAYER_PORT, XNetworkingConnectivityHint, XTaskQueueDispatchMode,
+    XTaskQueueHandle, XTaskQueuePort, XUSER_AGE_GROUP_ADULT, XUSER_GAMERTAG_COMPONENT_CLASSIC,
+    XUSER_GAMERTAG_COMPONENT_MODERN, XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX,
+    XUSER_GAMERTAG_COMPONENT_UNIQUE_MODERN, XUSER_STATE_SIGNED_IN, XUserHandle, local_user_profile,
+    set_local_user_profile, win64_query_api_impl, win64_xsystem_get_app_specific_device_id,
     win64_xsystem_get_console_id,
 };
 
@@ -196,6 +204,225 @@ fn query_api_provider_vtables_match_win64_com_offsets() {
         ),
         0x88
     );
+
+    assert_eq!(size_of::<IXUserProviderVtbl>(), 35 * size_of::<usize>());
+    assert_eq!(offset_of!(IXUserProviderVtbl, query_interface), 0x00);
+    assert_eq!(offset_of!(IXUserProviderVtbl, add_ref), 0x08);
+    assert_eq!(offset_of!(IXUserProviderVtbl, release), 0x10);
+    assert_eq!(offset_of!(IXUserProviderVtbl, duplicate_handle), 0x18);
+    assert_eq!(offset_of!(IXUserProviderVtbl, close_handle), 0x20);
+    assert_eq!(offset_of!(IXUserProviderVtbl, compare), 0x28);
+    assert_eq!(offset_of!(IXUserProviderVtbl, get_max_users), 0x30);
+    assert_eq!(offset_of!(IXUserProviderVtbl, add_async), 0x38);
+    assert_eq!(offset_of!(IXUserProviderVtbl, add_result), 0x40);
+    assert_eq!(offset_of!(IXUserProviderVtbl, get_local_id), 0x48);
+    assert_eq!(offset_of!(IXUserProviderVtbl, find_user_by_local_id), 0x50);
+    assert_eq!(offset_of!(IXUserProviderVtbl, get_id), 0x58);
+    assert_eq!(offset_of!(IXUserProviderVtbl, find_user_by_id), 0x60);
+    assert_eq!(offset_of!(IXUserProviderVtbl, get_is_guest), 0x68);
+    assert_eq!(offset_of!(IXUserProviderVtbl, get_state), 0x70);
+    assert_eq!(offset_of!(IXUserProviderVtbl, get_gamertag), 0x78);
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, get_gamer_picture_async),
+        0x80
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, get_gamer_picture_result_size),
+        0x88
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, get_gamer_picture_result),
+        0x90
+    );
+    assert_eq!(offset_of!(IXUserProviderVtbl, get_age_group), 0x98);
+    assert_eq!(offset_of!(IXUserProviderVtbl, check_privilege), 0xA0);
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, resolve_privilege_with_ui_async),
+        0xA8
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, resolve_privilege_with_ui_result),
+        0xB0
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, get_token_and_signature_async),
+        0xB8
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, get_token_and_signature_result_size),
+        0xC0
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, get_token_and_signature_result),
+        0xC8
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, get_token_and_signature_utf16_async),
+        0xD0
+    );
+    assert_eq!(
+        offset_of!(
+            IXUserProviderVtbl,
+            get_token_and_signature_utf16_result_size
+        ),
+        0xD8
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, get_token_and_signature_utf16_result),
+        0xE0
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, resolve_issue_with_ui_async),
+        0xE8
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, resolve_issue_with_ui_result),
+        0xF0
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, resolve_issue_with_ui_utf16_async),
+        0xF8
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, resolve_issue_with_ui_utf16_result),
+        0x100
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, register_for_change_event),
+        0x108
+    );
+    assert_eq!(
+        offset_of!(IXUserProviderVtbl, unregister_for_change_event),
+        0x110
+    );
+
+    assert_eq!(
+        size_of::<IXUserGamertagProviderVtbl>(),
+        4 * size_of::<usize>()
+    );
+    assert_eq!(
+        offset_of!(IXUserGamertagProviderVtbl, query_interface),
+        0x00
+    );
+    assert_eq!(offset_of!(IXUserGamertagProviderVtbl, add_ref), 0x08);
+    assert_eq!(offset_of!(IXUserGamertagProviderVtbl, release), 0x10);
+    assert_eq!(offset_of!(IXUserGamertagProviderVtbl, get_gamertag), 0x18);
+
+    assert_eq!(
+        size_of::<IXUserDeviceProviderVtbl>(),
+        6 * size_of::<usize>()
+    );
+    assert_eq!(offset_of!(IXUserDeviceProviderVtbl, query_interface), 0x00);
+    assert_eq!(offset_of!(IXUserDeviceProviderVtbl, add_ref), 0x08);
+    assert_eq!(offset_of!(IXUserDeviceProviderVtbl, release), 0x10);
+    assert_eq!(
+        offset_of!(IXUserDeviceProviderVtbl, find_user_by_device),
+        0x18
+    );
+    assert_eq!(
+        offset_of!(
+            IXUserDeviceProviderVtbl,
+            register_for_device_association_changed
+        ),
+        0x20
+    );
+    assert_eq!(
+        offset_of!(
+            IXUserDeviceProviderVtbl,
+            unregister_for_device_association_changed
+        ),
+        0x28
+    );
+
+    assert_eq!(size_of::<XAsyncProviderData>(), 32);
+    assert_eq!(offset_of!(XAsyncProviderData, async_block), 0x00);
+    assert_eq!(offset_of!(XAsyncProviderData, buffer_size), 0x08);
+    assert_eq!(offset_of!(XAsyncProviderData, buffer), 0x10);
+    assert_eq!(offset_of!(XAsyncProviderData, context), 0x18);
+
+    assert_eq!(size_of::<IXAsyncProviderVtbl>(), 31 * size_of::<usize>());
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, query_interface), 0x00);
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, add_ref), 0x08);
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, release), 0x10);
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, xasync_get_status), 0x18);
+    assert_eq!(
+        offset_of!(IXAsyncProviderVtbl, xasync_get_result_size),
+        0x20
+    );
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, xasync_cancel), 0x28);
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, xasync_run), 0x30);
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, xasync_begin), 0x38);
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, xasync_begin_alloc), 0x40);
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, xasync_schedule), 0x48);
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, xasync_complete), 0x50);
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, xasync_get_result), 0x58);
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, xtask_queue_create), 0x60);
+    assert_eq!(
+        offset_of!(IXAsyncProviderVtbl, xtask_queue_create_composite),
+        0x68
+    );
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, xtask_queue_get_port), 0x70);
+    assert_eq!(
+        offset_of!(IXAsyncProviderVtbl, xtask_queue_duplicate_handle),
+        0x78
+    );
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, xtask_queue_dispatch), 0x80);
+    assert_eq!(
+        offset_of!(IXAsyncProviderVtbl, xtask_queue_close_handle),
+        0x88
+    );
+    assert_eq!(
+        offset_of!(IXAsyncProviderVtbl, xtask_queue_submit_callback),
+        0x90
+    );
+    assert_eq!(
+        offset_of!(IXAsyncProviderVtbl, xtask_queue_submit_delayed_callback),
+        0x98
+    );
+    assert_eq!(
+        offset_of!(IXAsyncProviderVtbl, xtask_queue_register_wait_handle),
+        0xA0
+    );
+    assert_eq!(
+        offset_of!(IXAsyncProviderVtbl, xtask_queue_unregister_wait_handle),
+        0xA8
+    );
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, xtask_queue_terminate), 0xB0);
+    assert_eq!(
+        offset_of!(IXAsyncProviderVtbl, xtask_queue_register_monitor),
+        0xB8
+    );
+    assert_eq!(
+        offset_of!(IXAsyncProviderVtbl, xtask_queue_unregister_monitor),
+        0xC0
+    );
+    assert_eq!(
+        offset_of!(
+            IXAsyncProviderVtbl,
+            xtask_queue_get_current_process_task_queue
+        ),
+        0xC8
+    );
+    assert_eq!(
+        offset_of!(
+            IXAsyncProviderVtbl,
+            xtask_queue_set_current_process_task_queue
+        ),
+        0xD0
+    );
+    assert_eq!(
+        offset_of!(IXAsyncProviderVtbl, xthread_is_time_sensitive),
+        0xD8
+    );
+    assert_eq!(
+        offset_of!(IXAsyncProviderVtbl, xthread_set_time_sensitive),
+        0xE0
+    );
+    assert_eq!(
+        offset_of!(IXAsyncProviderVtbl, xthread_assert_not_time_sensitive),
+        0xE8
+    );
+    assert_eq!(offset_of!(IXAsyncProviderVtbl, reserved), 0xF0);
 }
 
 #[test]
@@ -879,10 +1106,21 @@ fn query_api_impl_rejects_mismatched_and_unknown_guids() {
         (PROVIDER_XNETWORKING, IID_XGAME_PROVIDER),
         (PROVIDER_XSYSTEM, IID_IUNKNOWN),
         (PROVIDER_XGAME, IID_IUNKNOWN),
+        (PROVIDER_XUSER, IID_XSYSTEM_PROVIDER),
+        (PROVIDER_XUSER, IID_XUSER_DEVICE),
+        (PROVIDER_XUSER_DEVICE, IID_XUSER_PROVIDER),
+        (PROVIDER_XUSER_DEVICE, IID_XUSER_GAMERTAG),
+        (PROVIDER_XASYNC, IID_XUSER_PROVIDER),
+        (PROVIDER_XASYNC, IID_XSYSTEM_PROVIDER),
         (bogus, IID_XSYSTEM_PROVIDER),
         (bogus, IID_XNETWORKING_PROVIDER),
+        (bogus, IID_XUSER_PROVIDER),
+        (bogus, IID_XUSER_DEVICE),
         (PROVIDER_XSYSTEM, bogus),
         (PROVIDER_XNETWORKING, bogus),
+        (PROVIDER_XUSER, bogus),
+        (PROVIDER_XUSER_DEVICE, bogus),
+        (PROVIDER_XASYNC, bogus),
         (bogus, bogus),
     ];
 
@@ -903,4 +1141,679 @@ fn query_api_impl_rejects_mismatched_and_unknown_guids() {
     assert!(trace.iter().any(|line| line.contains(
         "QueryApiImpl(provider={12345678-9ABC-DEF0-1122-334455667788}, iid={12345678-9ABC-DEF0-1122-334455667788}) -> E_NOINTERFACE"
     )));
+}
+
+#[test]
+fn query_api_impl_xuser_provider_and_gamertag_multi_iid() {
+    let _guard = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let saved_profile = local_user_profile();
+    set_local_user_profile(LocalUserProfile {
+        gamertag: "Nyxia User".to_string(),
+        xuid: DEFAULT_USER_XUID,
+        local_id: DEFAULT_USER_LOCAL_ID,
+    });
+    nyxia_hle::clear_hle_trace();
+
+    let mut obj: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe { win64_query_api_impl(&PROVIDER_XUSER, &IID_XUSER_PROVIDER, &mut obj) };
+    assert_eq!(hr, S_OK);
+    assert!(!obj.is_null());
+    let trace = nyxia_hle::recent_hle_calls(16);
+    assert!(trace.iter().any(|line| line.contains(
+        "QueryApiImpl(provider={01ACD177-91F9-4763-A38E-CCBB55CE32E0}, iid={EB9BF948-18DC-4D82-BBCC-40E0A809C4C0}) -> S_OK"
+    )));
+
+    // Self-IID & IUnknown queries succeed cleanly.
+    for iid in [PROVIDER_XUSER, IID_IUNKNOWN] {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { win64_query_api_impl(&PROVIDER_XUSER, &iid, &mut p) },
+            S_OK
+        );
+        let pv = unsafe { &*(*(p as *const ComObject<IXUserProviderVtbl>)).lp_vtbl };
+        let rel = pv.release;
+        assert_eq!(unsafe { rel(p) }, 0);
+    }
+
+    // Direct QueryApiImpl for IID_XUSER_GAMERTAG works and can QI back to IXUserProvider.
+    let mut direct_gt: *mut c_void = std::ptr::null_mut();
+    nyxia_hle::clear_hle_trace();
+    assert_eq!(
+        unsafe { win64_query_api_impl(&PROVIDER_XUSER, &IID_XUSER_GAMERTAG, &mut direct_gt) },
+        S_OK
+    );
+    let gt_trace = nyxia_hle::recent_hle_calls(8);
+    assert!(gt_trace.iter().any(|line| line.contains(
+        "QueryApiImpl(provider={01ACD177-91F9-4763-A38E-CCBB55CE32E0}, iid={CEF4FAC0-7676-4A94-A119-4C43F9EB5B74}) -> S_OK"
+    )));
+    let direct_gt_vtbl =
+        unsafe { &*(*(direct_gt as *const ComObject<IXUserGamertagProviderVtbl>)).lp_vtbl };
+    let direct_gt_rel = direct_gt_vtbl.release;
+    let mut back_to_user: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (direct_gt_vtbl.query_interface)(
+                direct_gt,
+                IID_XUSER_PROVIDER.as_ptr(),
+                &mut back_to_user,
+            )
+        },
+        S_OK
+    );
+    let back_rel =
+        unsafe { &*(*(back_to_user as *const ComObject<IXUserProviderVtbl>)).lp_vtbl }.release;
+    assert_eq!(unsafe { back_rel(back_to_user) }, 1);
+    assert_eq!(unsafe { direct_gt_rel(direct_gt) }, 0);
+
+    let vtbl = unsafe { &*(*(obj as *const ComObject<IXUserProviderVtbl>)).lp_vtbl };
+    let user_rel = vtbl.release;
+    let mut gt_obj: *mut c_void = std::ptr::null_mut();
+    let mut unk_from_user: *mut c_void = std::ptr::null_mut();
+    let mut unk_from_gt: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            (vtbl.query_interface)(obj, IID_XUSER_GAMERTAG.as_ptr(), &mut gt_obj),
+            S_OK
+        );
+        assert_eq!(
+            (vtbl.query_interface)(obj, IID_IUNKNOWN.as_ptr(), &mut unk_from_user),
+            S_OK
+        );
+        let gt_vtbl = &*(*(gt_obj as *const ComObject<IXUserGamertagProviderVtbl>)).lp_vtbl;
+        assert_eq!(
+            (gt_vtbl.query_interface)(gt_obj, IID_IUNKNOWN.as_ptr(), &mut unk_from_gt),
+            S_OK
+        );
+        assert_eq!(unk_from_user, unk_from_gt);
+
+        let mut max_users = 0u32;
+        assert_eq!((vtbl.get_max_users)(obj, &mut max_users), S_OK);
+        assert_eq!(max_users, 1);
+
+        let mut block = XAsyncBlock::default();
+        let mut user: XUserHandle = std::ptr::null_mut();
+        assert_eq!((vtbl.add_async)(obj, 0, &mut block), S_OK);
+        assert_eq!((vtbl.add_result)(obj, &mut block, &mut user), S_OK);
+        assert!(!user.is_null());
+
+        let mut dup: XUserHandle = std::ptr::null_mut();
+        assert_eq!((vtbl.duplicate_handle)(obj, user, &mut dup), S_OK);
+        assert_eq!((vtbl.compare)(obj, user, dup), 0);
+
+        let mut local_id = 0u64;
+        let mut xuid = 0u64;
+        let mut is_guest = true;
+        let mut state = 99u32;
+        let mut age = 0u32;
+        let mut has_priv = false;
+        let mut priv_reason = 99u32;
+        assert_eq!((vtbl.get_local_id)(obj, user, &mut local_id), S_OK);
+        assert_eq!(local_id, DEFAULT_USER_LOCAL_ID);
+        assert_eq!((vtbl.get_id)(obj, user, &mut xuid), S_OK);
+        assert_eq!(xuid, DEFAULT_USER_XUID);
+        assert_eq!((vtbl.get_is_guest)(obj, user, &mut is_guest), S_OK);
+        assert!(!is_guest);
+        assert_eq!((vtbl.get_state)(obj, user, &mut state), S_OK);
+        assert_eq!(state, XUSER_STATE_SIGNED_IN);
+        assert_eq!((vtbl.get_age_group)(obj, user, &mut age), S_OK);
+        assert_eq!(age, XUSER_AGE_GROUP_ADULT);
+        assert_eq!(
+            (vtbl.check_privilege)(obj, user, 0, 1, &mut has_priv, &mut priv_reason),
+            S_OK
+        );
+        assert!(has_priv);
+        assert_eq!(priv_reason, 0);
+
+        let mut found: XUserHandle = std::ptr::null_mut();
+        assert_eq!(
+            (vtbl.find_user_by_local_id)(obj, DEFAULT_USER_LOCAL_ID, &mut found),
+            S_OK
+        );
+        assert_eq!((vtbl.compare)(obj, user, found), 0);
+        (vtbl.close_handle)(obj, found);
+        assert_eq!(
+            (vtbl.find_user_by_local_id)(obj, 999, &mut found),
+            E_GAMEUSER_USER_NOT_FOUND
+        );
+        assert!(found.is_null());
+        assert_eq!(
+            (vtbl.find_user_by_id)(obj, DEFAULT_USER_XUID, &mut found),
+            S_OK
+        );
+        (vtbl.close_handle)(obj, found);
+        assert_eq!(
+            (vtbl.find_user_by_id)(obj, 0xDEAD, &mut found),
+            E_GAMEUSER_USER_NOT_FOUND
+        );
+        assert!(found.is_null());
+
+        // Gamertag via both IXUserProvider and IXUserGamertagProvider.
+        let mut buf = [0u8; 64];
+        let mut used = 0usize;
+        for comp in [
+            XUSER_GAMERTAG_COMPONENT_CLASSIC,
+            XUSER_GAMERTAG_COMPONENT_MODERN,
+            XUSER_GAMERTAG_COMPONENT_UNIQUE_MODERN,
+        ] {
+            assert_eq!(
+                (vtbl.get_gamertag)(obj, user, comp, buf.len(), buf.as_mut_ptr(), &mut used),
+                S_OK
+            );
+            assert_eq!(&buf[..used], b"Nyxia User\0");
+            assert_eq!(
+                (gt_vtbl.get_gamertag)(gt_obj, user, comp, buf.len(), buf.as_mut_ptr(), &mut used),
+                S_OK
+            );
+            assert_eq!(&buf[..used], b"Nyxia User\0");
+        }
+        assert_eq!(
+            (vtbl.get_gamertag)(
+                obj,
+                user,
+                XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX,
+                buf.len(),
+                buf.as_mut_ptr(),
+                &mut used
+            ),
+            S_OK
+        );
+        assert_eq!(&buf[..used], b"\0");
+
+        // Privilege UI resolve succeeds; token & signature returns offline error.
+        let mut priv_block = XAsyncBlock::default();
+        assert_eq!(
+            (vtbl.resolve_privilege_with_ui_async)(obj, user, 0, 1, &mut priv_block),
+            S_OK
+        );
+        assert_eq!(
+            (vtbl.resolve_privilege_with_ui_result)(obj, &mut priv_block),
+            S_OK
+        );
+
+        let mut tok_block = XAsyncBlock::default();
+        let mut tok_size = 0usize;
+        assert_eq!(
+            (vtbl.get_token_and_signature_async)(
+                obj,
+                user,
+                0,
+                b"GET\0".as_ptr(),
+                b"https://example.invalid\0".as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut tok_block
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (vtbl.get_token_and_signature_result_size)(obj, &mut tok_block, &mut tok_size),
+            E_GAMEUSER_FAILED_TO_GET_TOKEN
+        );
+        assert_eq!(
+            (vtbl.get_token_and_signature_result)(
+                obj,
+                &mut tok_block,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            E_GAMEUSER_FAILED_TO_GET_TOKEN
+        );
+
+        // Fail-closed E_NOTIMPL slots (16..=18, 26..=32).
+        assert_eq!(
+            (vtbl.get_gamer_picture_async)(obj, user, 0, std::ptr::null_mut()),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.get_gamer_picture_result_size)(obj, std::ptr::null_mut(), std::ptr::null_mut()),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.get_gamer_picture_result)(
+                obj,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.get_token_and_signature_utf16_async)(
+                obj,
+                user,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.get_token_and_signature_utf16_result_size)(
+                obj,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.get_token_and_signature_utf16_result)(
+                obj,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.resolve_issue_with_ui_async)(obj, user, std::ptr::null(), std::ptr::null_mut()),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.resolve_issue_with_ui_result)(obj, std::ptr::null_mut()),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.resolve_issue_with_ui_utf16_async)(
+                obj,
+                user,
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.resolve_issue_with_ui_utf16_result)(obj, std::ptr::null_mut()),
+            E_NOTIMPL
+        );
+
+        // Change event registration.
+        let dummy_cb = 0x1234usize as *const c_void;
+        let mut t1 = 0u64;
+        let mut t2 = 0u64;
+        assert_eq!(
+            (vtbl.register_for_change_event)(
+                obj,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dummy_cb,
+                &mut t1
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (vtbl.register_for_change_event)(
+                obj,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dummy_cb,
+                &mut t2
+            ),
+            S_OK
+        );
+        assert_ne!(t1, 0);
+        assert_ne!(t1, t2);
+        assert!((vtbl.unregister_for_change_event)(obj, t1, true));
+        assert!(!(vtbl.unregister_for_change_event)(obj, t1, true));
+        assert!((vtbl.unregister_for_change_event)(obj, t2, false));
+
+        (vtbl.close_handle)(obj, dup);
+        (vtbl.close_handle)(obj, user);
+
+        let gt_rel = gt_vtbl.release;
+        assert_eq!(unk_from_gt, obj);
+        assert_eq!(user_rel(unk_from_gt), 3);
+        assert_eq!(user_rel(unk_from_user), 2);
+        assert_eq!(gt_rel(gt_obj), 1);
+        assert_eq!(user_rel(obj), 0);
+    }
+
+    set_local_user_profile(saved_profile);
+}
+
+#[test]
+fn query_api_impl_xuser_device_provider() {
+    let _guard = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    nyxia_hle::clear_hle_trace();
+
+    let mut obj: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { win64_query_api_impl(&PROVIDER_XUSER_DEVICE, &IID_XUSER_DEVICE, &mut obj) },
+        S_OK
+    );
+    let trace = nyxia_hle::recent_hle_calls(16);
+    assert!(trace.iter().any(|line| line.contains(
+        "QueryApiImpl(provider={7D824997-10DC-45AB-86B7-2737767C0BF1}, iid={0CC6A956-E7E1-4FDF-9341-9D5DA649EBC8}) -> S_OK"
+    )));
+
+    let mut unk_obj: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { win64_query_api_impl(&PROVIDER_XUSER_DEVICE, &IID_IUNKNOWN, &mut unk_obj) },
+        S_OK
+    );
+    let unk_rel =
+        unsafe { &*(*(unk_obj as *const ComObject<IXUserDeviceProviderVtbl>)).lp_vtbl }.release;
+    assert_eq!(unsafe { unk_rel(unk_obj) }, 0);
+
+    let vtbl = unsafe { &*(*(obj as *const ComObject<IXUserDeviceProviderVtbl>)).lp_vtbl };
+    let rel = vtbl.release;
+    unsafe {
+        let mut user: XUserHandle = 0x1234usize as XUserHandle;
+        assert_eq!(
+            (vtbl.find_user_by_device)(obj, std::ptr::null(), &mut user),
+            E_GAMEUSER_USER_NOT_FOUND
+        );
+        assert!(user.is_null());
+
+        let dummy_cb = 0x5678usize as *const c_void;
+        let mut tok = 0u64;
+        assert_eq!(
+            (vtbl.register_for_device_association_changed)(
+                obj,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dummy_cb,
+                &mut tok
+            ),
+            S_OK
+        );
+        assert_ne!(tok, 0);
+        assert!((vtbl.unregister_for_device_association_changed)(
+            obj, tok, false
+        ));
+        assert!(!(vtbl.unregister_for_device_association_changed)(
+            obj, tok, false
+        ));
+        assert_eq!(rel(obj), 0);
+    }
+}
+
+#[test]
+fn query_api_impl_xasync_provider_async_queue_and_thread() {
+    use nyxia_hle::nyxia_guest_fn;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    let _guard = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    nyxia_hle::clear_hle_trace();
+
+    let mut obj: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { win64_query_api_impl(&PROVIDER_XASYNC, &PROVIDER_XASYNC, &mut obj) },
+        S_OK
+    );
+    let trace = nyxia_hle::recent_hle_calls(16);
+    assert!(trace.iter().any(|line| line.contains(
+        "QueryApiImpl(provider={073B7DCB-1FCF-4030-94BE-E3C9EB623428}, iid={073B7DCB-1FCF-4030-94BE-E3C9EB623428}) -> S_OK"
+    )));
+
+    let mut unk_obj: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { win64_query_api_impl(&PROVIDER_XASYNC, &IID_IUNKNOWN, &mut unk_obj) },
+        S_OK
+    );
+    let unk_rel =
+        unsafe { &*(*(unk_obj as *const ComObject<IXAsyncProviderVtbl>)).lp_vtbl }.release;
+    assert_eq!(unsafe { unk_rel(unk_obj) }, 0);
+
+    let vtbl = unsafe { &*(*(obj as *const ComObject<IXAsyncProviderVtbl>)).lp_vtbl };
+    let rel = vtbl.release;
+
+    static WORK_CALLED: AtomicBool = AtomicBool::new(false);
+    static TERM_CALLED: AtomicBool = AtomicBool::new(false);
+    static RESULT_VAL: AtomicU32 = AtomicU32::new(0x1122_3344);
+    nyxia_guest_fn! {
+        unsafe extern "win64" fn test_async_work(_block: *mut XAsyncBlock) -> i32 {
+            WORK_CALLED.store(true, Ordering::Release);
+            S_OK
+        }
+    }
+    nyxia_guest_fn! {
+        unsafe extern "win64" fn test_term_cb(_ctx: *mut c_void) {
+            TERM_CALLED.store(true, Ordering::Release);
+        }
+    }
+    nyxia_guest_fn! {
+        unsafe extern "win64" fn test_provider_cb(op: u32, data: *const XAsyncProviderData) -> i32 {
+            match op {
+                0 => S_OK,
+                1 => {
+                    // Complete on DoWork with 4-byte payload.
+                    let block = unsafe { (*data).async_block };
+                    let p_obj = unsafe { (*data).context };
+                    let p_vtbl = unsafe { &*(*(p_obj as *const ComObject<IXAsyncProviderVtbl>)).lp_vtbl };
+                    unsafe { (p_vtbl.xasync_complete)(p_obj, block, S_OK, 4) };
+                    E_PENDING
+                }
+                2 => {
+                    let val = RESULT_VAL.load(Ordering::Acquire).to_le_bytes();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(val.as_ptr(), (*data).buffer.cast::<u8>(), 4);
+                    }
+                    S_OK
+                }
+                _ => E_INVALIDARG,
+            }
+        }
+    }
+
+    WORK_CALLED.store(false, Ordering::Release);
+    TERM_CALLED.store(false, Ordering::Release);
+
+    unsafe {
+        let mut q: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            (vtbl.xtask_queue_create)(
+                obj,
+                XTaskQueueDispatchMode::Manual as u32,
+                XTaskQueueDispatchMode::Manual as u32,
+                &mut q
+            ),
+            S_OK
+        );
+        let mut q_dup: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            (vtbl.xtask_queue_duplicate_handle)(obj, q, &mut q_dup),
+            S_OK
+        );
+        assert_eq!(q_dup, q);
+
+        // Monitor token & terminate callback.
+        let mut mon_tok = 0u64;
+        assert_eq!(
+            (vtbl.xtask_queue_register_monitor)(
+                obj,
+                q,
+                std::ptr::null_mut(),
+                test_term_cb as *const c_void,
+                &mut mon_tok
+            ),
+            S_OK
+        );
+        assert_ne!(mon_tok, 0);
+        (vtbl.xtask_queue_unregister_monitor)(obj, q, mon_tok);
+        assert_eq!(
+            (vtbl.xtask_queue_terminate)(
+                obj,
+                q,
+                true,
+                std::ptr::null_mut(),
+                test_term_cb as *const c_void
+            ),
+            S_OK
+        );
+        assert!(TERM_CALLED.load(Ordering::Acquire));
+
+        // XAsyncRun on manual queue.
+        let mut run_block = XAsyncBlock {
+            queue: q,
+            ..XAsyncBlock::default()
+        };
+        assert_eq!(
+            (vtbl.xasync_run)(obj, &mut run_block, test_async_work as *const c_void),
+            S_OK
+        );
+        assert_eq!(
+            (vtbl.xasync_get_status)(obj, &mut run_block, false),
+            E_PENDING
+        );
+        assert!((vtbl.xtask_queue_dispatch)(
+            obj,
+            q,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+        assert!(WORK_CALLED.load(Ordering::Acquire));
+        assert_eq!((vtbl.xasync_get_status)(obj, &mut run_block, false), S_OK);
+
+        // XAsyncBegin -> XAsyncSchedule -> XAsyncComplete -> XAsyncGetResultSize -> XAsyncGetResult.
+        let mut prov_block = XAsyncBlock {
+            queue: q,
+            ..XAsyncBlock::default()
+        };
+        assert_eq!(
+            (vtbl.xasync_begin)(
+                obj,
+                &mut prov_block,
+                obj,
+                std::ptr::null(),
+                b"test\0".as_ptr(),
+                test_provider_cb as *const c_void
+            ),
+            S_OK
+        );
+        assert_eq!((vtbl.xasync_schedule)(obj, &mut prov_block, 0), S_OK);
+        assert!((vtbl.xtask_queue_dispatch)(
+            obj,
+            q,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+        assert_eq!((vtbl.xasync_get_status)(obj, &mut prov_block, false), S_OK);
+        let mut sz = 0usize;
+        assert_eq!(
+            (vtbl.xasync_get_result_size)(obj, &mut prov_block, &mut sz),
+            S_OK
+        );
+        assert_eq!(sz, 4);
+        let mut out_val = 0u32;
+        let mut used = 0usize;
+        assert_eq!(
+            (vtbl.xasync_get_result)(
+                obj,
+                &mut prov_block,
+                std::ptr::null(),
+                4,
+                (&mut out_val as *mut u32).cast::<c_void>(),
+                &mut used
+            ),
+            S_OK
+        );
+        assert_eq!(used, 4);
+        assert_eq!(out_val, 0x1122_3344);
+
+        // XAsyncCancel on pending block.
+        let mut cancel_block = XAsyncBlock {
+            queue: q,
+            ..XAsyncBlock::default()
+        };
+        assert_eq!(
+            (vtbl.xasync_begin)(
+                obj,
+                &mut cancel_block,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null()
+            ),
+            S_OK
+        );
+        (vtbl.xasync_cancel)(obj, &mut cancel_block);
+        assert_eq!(
+            (vtbl.xasync_get_status)(obj, &mut cancel_block, false),
+            E_ABORT
+        );
+
+        // XThread* time sensitivity helpers.
+        let prev_sens = (vtbl.xthread_is_time_sensitive)(obj);
+        assert_eq!((vtbl.xthread_set_time_sensitive)(obj, true), S_OK);
+        assert!((vtbl.xthread_is_time_sensitive)(obj));
+        (vtbl.xthread_assert_not_time_sensitive)(obj);
+        assert_eq!((vtbl.xthread_set_time_sensitive)(obj, prev_sens), S_OK);
+
+        // Current process task queue get/set (restore previous).
+        let mut prev_ptq: XTaskQueueHandle = std::ptr::null_mut();
+        assert!((vtbl.xtask_queue_get_current_process_task_queue)(
+            obj,
+            &mut prev_ptq
+        ));
+        (vtbl.xtask_queue_set_current_process_task_queue)(obj, q);
+        let mut fetched: XTaskQueueHandle = std::ptr::null_mut();
+        assert!((vtbl.xtask_queue_get_current_process_task_queue)(
+            obj,
+            &mut fetched
+        ));
+        assert_eq!(fetched, q);
+        (vtbl.xtask_queue_close_handle)(obj, fetched);
+        (vtbl.xtask_queue_set_current_process_task_queue)(obj, prev_ptq);
+        (vtbl.xtask_queue_close_handle)(obj, prev_ptq);
+
+        // Fail-closed E_NOTIMPL slots.
+        assert_eq!(
+            (vtbl.xasync_begin_alloc)(
+                obj,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0
+            ),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.xtask_queue_create_composite)(
+                obj,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.xtask_queue_get_port)(obj, q, 0, std::ptr::null_mut()),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.xtask_queue_register_wait_handle)(
+                obj,
+                q,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            (vtbl.xtask_queue_unregister_wait_handle)(obj, q, 1),
+            E_NOTIMPL
+        );
+        assert_eq!((vtbl.reserved)(obj), E_NOTIMPL);
+
+        (vtbl.xtask_queue_close_handle)(obj, q_dup);
+        (vtbl.xtask_queue_close_handle)(obj, q);
+        assert_eq!(rel(obj), 0);
+    }
 }

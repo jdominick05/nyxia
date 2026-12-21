@@ -209,6 +209,7 @@ pub(super) fn exercise_xbox_gdk_diagnostics(vfs: &Arc<LayeredVfs>) -> XboxGdkDia
             {
                 let mut tag_buf = [0u8; 32];
                 let mut written = 0usize;
+                let expected_tag = nyxia_hle::local_user_profile().gamertag;
                 let tag_ok = unsafe {
                     win64_xuser_get_gamertag(
                         user_handle,
@@ -219,7 +220,7 @@ pub(super) fn exercise_xbox_gdk_diagnostics(vfs: &Arc<LayeredVfs>) -> XboxGdkDia
                     )
                 } == S_OK
                     && written > 0
-                    && tag_buf[..written - 1] == *b"NyxiaPlayer";
+                    && tag_buf[..written - 1] == *expected_tag.as_bytes();
                 user_ok = dev_ok && tag_ok;
                 let _ = win64_xuser_close_handle(user_handle);
             }

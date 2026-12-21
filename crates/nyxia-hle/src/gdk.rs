@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -44,7 +44,120 @@ pub const SYNTHETIC_XBOX_TITLE_ID: u32 = 0x4E59_5831;
 /// Synthetic offline XUID.
 pub const SYNTHETIC_XUID: u64 = 0x0009_0000_0000_0001;
 
-const SYNTHETIC_GAMERTAG: &[u8] = b"NyxiaPlayer\0";
+/// Default offline Xbox/GDK local user gamertag (`"Nyxia User"`).
+pub const DEFAULT_USER_GAMERTAG: &str = "Nyxia User";
+/// Default offline Xbox/GDK local user XUID (`0x0009_0000_0000_0001`).
+pub const DEFAULT_USER_XUID: u64 = SYNTHETIC_XUID;
+/// Default offline Xbox/GDK local user ID (`1`).
+pub const DEFAULT_USER_LOCAL_ID: u64 = 1;
+/// Maximum UTF-8 byte length permitted for a sanitized local user gamertag (excluding NUL).
+pub const MAX_USER_GAMERTAG_BYTES: usize = 32;
+
+/// `XUserAgeGroup::Adult` (`3`).
+pub const XUSER_AGE_GROUP_ADULT: u32 = 3;
+/// `XUserGamertagComponent::Classic` (`0`).
+pub const XUSER_GAMERTAG_COMPONENT_CLASSIC: u32 = 0;
+/// `XUserGamertagComponent::Modern` (`1`).
+pub const XUSER_GAMERTAG_COMPONENT_MODERN: u32 = 1;
+/// `XUserGamertagComponent::ModernSuffix` (`2`).
+pub const XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX: u32 = 2;
+/// `XUserGamertagComponent::UniqueModern` (`3`).
+pub const XUSER_GAMERTAG_COMPONENT_UNIQUE_MODERN: u32 = 3;
+/// `E_GAMEUSER_USER_NOT_FOUND` (`0x89245104`).
+pub const E_GAMEUSER_USER_NOT_FOUND: i32 = 0x8924_5104u32 as i32;
+/// `E_GAMEUSER_FAILED_TO_GET_TOKEN` (`0x89245111`).
+pub const E_GAMEUSER_FAILED_TO_GET_TOKEN: i32 = 0x8924_5111u32 as i32;
+
+/// Configurable local offline Xbox/GDK user profile served by `XUser` APIs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalUserProfile {
+    /// Display gamertag returned for Classic/Modern/UniqueModern components.
+    pub gamertag: String,
+    /// Synthetic offline XUID (`0` normalizes to [`DEFAULT_USER_XUID`]).
+    pub xuid: u64,
+    /// Synthetic local user identifier (`0` normalizes to [`DEFAULT_USER_LOCAL_ID`]).
+    pub local_id: u64,
+}
+
+impl Default for LocalUserProfile {
+    fn default() -> Self {
+        Self {
+            gamertag: DEFAULT_USER_GAMERTAG.to_string(),
+            xuid: DEFAULT_USER_XUID,
+            local_id: DEFAULT_USER_LOCAL_ID,
+        }
+    }
+}
+
+/// Sanitize a user-configured gamertag: trim surrounding whitespace, fall back to
+/// [`DEFAULT_USER_GAMERTAG`] if blank, and clamp to [`MAX_USER_GAMERTAG_BYTES`]
+/// UTF-8 bytes without splitting a code point.
+#[must_use]
+pub fn sanitize_user_gamertag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_USER_GAMERTAG.to_string();
+    }
+    if trimmed.len() <= MAX_USER_GAMERTAG_BYTES {
+        return trimmed.to_string();
+    }
+    let mut end = MAX_USER_GAMERTAG_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let clamped = trimmed[..end].trim_end();
+    if clamped.is_empty() {
+        DEFAULT_USER_GAMERTAG.to_string()
+    } else {
+        clamped.to_string()
+    }
+}
+
+impl LocalUserProfile {
+    /// Return a sanitized copy of this profile.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        Self {
+            gamertag: sanitize_user_gamertag(&self.gamertag),
+            xuid: if self.xuid == 0 {
+                DEFAULT_USER_XUID
+            } else {
+                self.xuid
+            },
+            local_id: if self.local_id == 0 {
+                DEFAULT_USER_LOCAL_ID
+            } else {
+                self.local_id
+            },
+        }
+    }
+}
+
+static LOCAL_USER_PROFILE: LazyLock<RwLock<LocalUserProfile>> =
+    LazyLock::new(|| RwLock::new(LocalUserProfile::default()));
+
+/// Return a snapshot of the active offline [`LocalUserProfile`].
+#[must_use]
+pub fn local_user_profile() -> LocalUserProfile {
+    LOCAL_USER_PROFILE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Replace the active offline [`LocalUserProfile`] after sanitizing `gamertag`
+/// and replacing zero `xuid`/`local_id` values with defaults.
+///
+/// Returns the sanitized profile that was installed.
+pub fn set_local_user_profile(profile: LocalUserProfile) -> LocalUserProfile {
+    let sanitized = profile.sanitized();
+    let mut guard = LOCAL_USER_PROFILE
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = sanitized.clone();
+    sanitized
+}
+
 const SYNTHETIC_CONSOLE_ID: &[u8] = b"00000000.00000000.00000000.00000000.00\0";
 const SYNTHETIC_SANDBOX_ID: &[u8] = b"RETAIL\0";
 const SYNTHETIC_APP_DEVICE_ID: &[u8] = b"NYXIA-DEVICE-0001\0";
@@ -417,13 +530,20 @@ fn lookup_queue(handle: XTaskQueueHandle) -> Option<Arc<TaskQueueState>> {
 #[derive(Debug, Clone)]
 enum AsyncStatus {
     Pending,
-    Completed { result: i32, payload: Vec<u8> },
+    Completed {
+        result: i32,
+        payload: Vec<u8>,
+        required_size: usize,
+    },
     Canceled,
 }
 
 struct AsyncOpState {
     status: Mutex<AsyncStatus>,
     cv: Condvar,
+    provider_fn: Mutex<Option<usize>>,
+    provider_ctx: AtomicUsize,
+    work_fn: Mutex<Option<usize>>,
 }
 
 impl AsyncOpState {
@@ -431,6 +551,9 @@ impl AsyncOpState {
         Arc::new(Self {
             status: Mutex::new(AsyncStatus::Pending),
             cv: Condvar::new(),
+            provider_fn: Mutex::new(None),
+            provider_ctx: AtomicUsize::new(0),
+            work_fn: Mutex::new(None),
         })
     }
 }
@@ -496,6 +619,17 @@ unsafe extern "win64" fn async_completion_trampoline(context: *mut c_void, _canc
 ///
 /// `block` must point to a valid, writable [`XAsyncBlock`] initialized by an async HLE call.
 pub unsafe fn complete_async_block(block: *mut XAsyncBlock, result: i32, payload: Vec<u8>) {
+    let required_size = payload.len();
+    // SAFETY: caller guarantees `block` is valid.
+    unsafe { complete_async_block_with_size(block, result, payload, required_size) };
+}
+
+unsafe fn complete_async_block_with_size(
+    block: *mut XAsyncBlock,
+    result: i32,
+    payload: Vec<u8>,
+    required_size: usize,
+) {
     // SAFETY: caller guarantees `block` is valid.
     let Some(state) = (unsafe { lookup_async_block(block) }) else {
         return;
@@ -505,7 +639,11 @@ pub unsafe fn complete_async_block(block: *mut XAsyncBlock, result: i32, payload
         if matches!(*guard, AsyncStatus::Canceled) {
             return;
         }
-        *guard = AsyncStatus::Completed { result, payload };
+        *guard = AsyncStatus::Completed {
+            result,
+            payload,
+            required_size,
+        };
         state.cv.notify_all();
     }
 
@@ -530,8 +668,10 @@ pub unsafe fn complete_async_block(block: *mut XAsyncBlock, result: i32, payload
     }
 }
 
+#[derive(Clone, Copy)]
 struct UserRecord {
     xuid: u64,
+    local_id: u64,
     refcount: usize,
 }
 
@@ -551,15 +691,22 @@ impl UserTable {
 
 static USERS: LazyLock<Mutex<UserTable>> = LazyLock::new(|| Mutex::new(UserTable::new()));
 
-fn alloc_user(xuid: u64) -> XUserHandle {
+fn alloc_user(xuid: u64, local_id: u64) -> XUserHandle {
     let mut guard = USERS.lock().unwrap_or_else(|e| e.into_inner());
     let id = guard.next_id;
     guard.next_id = guard.next_id.wrapping_add(1).max(0x5553_0001);
-    guard.entries.insert(id, UserRecord { xuid, refcount: 1 });
+    guard.entries.insert(
+        id,
+        UserRecord {
+            xuid,
+            local_id,
+            refcount: 1,
+        },
+    );
     id as XUserHandle
 }
 
-fn lookup_user_xuid(handle: XUserHandle) -> Option<u64> {
+fn lookup_user_record(handle: XUserHandle) -> Option<UserRecord> {
     if handle.is_null() {
         return None;
     }
@@ -569,7 +716,11 @@ fn lookup_user_xuid(handle: XUserHandle) -> Option<u64> {
         .unwrap_or_else(|e| e.into_inner())
         .entries
         .get(&key)
-        .map(|u| u.xuid)
+        .copied()
+}
+
+fn lookup_user_xuid(handle: XUserHandle) -> Option<u64> {
+    lookup_user_record(handle).map(|u| u.xuid)
 }
 
 unsafe fn write_utf8_z_field(src: &[u8], dst_size: usize, dst: *mut u8, used: *mut usize) -> i32 {
@@ -786,6 +937,62 @@ pub const PROVIDER_XNETWORKING: [u8; 16] = [
 pub const IID_XNETWORKING_PROVIDER: [u8; 16] = [
     0xB2, 0x46, 0x23, 0xBF, 0xAF, 0x39, 0x58, 0x46, 0xB5, 0xEA, 0x44, 0x71, 0x3C, 0x7E, 0x83, 0xB3,
 ];
+/// Mixed-endian Win32 GUID for the `XUser` `QueryApiImpl` provider
+/// (`{01ACD177-91F9-4763-A38E-CCBB55CE32E0}`).
+pub const PROVIDER_XUSER: [u8; 16] = [
+    0x77, 0xD1, 0xAC, 0x01, 0xF9, 0x91, 0x63, 0x47, 0xA3, 0x8E, 0xCC, 0xBB, 0x55, 0xCE, 0x32, 0xE0,
+];
+/// Mixed-endian Win32 GUID for the `XUser` `QueryApiImpl` interface
+/// (`{EB9BF948-18DC-4D82-BBCC-40E0A809C4C0}`).
+pub const IID_XUSER_PROVIDER: [u8; 16] = [
+    0x48, 0xF9, 0x9B, 0xEB, 0xDC, 0x18, 0x82, 0x4D, 0xBB, 0xCC, 0x40, 0xE0, 0xA8, 0x09, 0xC4, 0xC0,
+];
+/// Mixed-endian Win32 GUID for the `XUser` gamertag COM interface
+/// (`{CEF4FAC0-7676-4A94-A119-4C43F9EB5B74}`).
+pub const IID_XUSER_GAMERTAG: [u8; 16] = [
+    0xC0, 0xFA, 0xF4, 0xCE, 0x76, 0x76, 0x94, 0x4A, 0xA1, 0x19, 0x4C, 0x43, 0xF9, 0xEB, 0x5B, 0x74,
+];
+/// Mixed-endian Win32 GUID for the `XUser` device association `QueryApiImpl` provider
+/// (`{7D824997-10DC-45AB-86B7-2737767C0BF1}`).
+pub const PROVIDER_XUSER_DEVICE: [u8; 16] = [
+    0x97, 0x49, 0x82, 0x7D, 0xDC, 0x10, 0xAB, 0x45, 0x86, 0xB7, 0x27, 0x37, 0x76, 0x7C, 0x0B, 0xF1,
+];
+/// Mixed-endian Win32 GUID for the `XUser` device association COM interface
+/// (`{0CC6A956-E7E1-4FDF-9341-9D5DA649EBC8}`).
+pub const IID_XUSER_DEVICE: [u8; 16] = [
+    0x56, 0xA9, 0xC6, 0x0C, 0xE1, 0xE7, 0xDF, 0x4F, 0x93, 0x41, 0x9D, 0x5D, 0xA6, 0x49, 0xEB, 0xC8,
+];
+/// Mixed-endian Win32 GUID for the `XAsync` / `XTaskQueue` `QueryApiImpl` provider
+/// (`{073B7DCB-1FCF-4030-94BE-E3C9EB623428}`).
+pub const PROVIDER_XASYNC: [u8; 16] = [
+    0xCB, 0x7D, 0x3B, 0x07, 0xCF, 0x1F, 0x30, 0x40, 0x94, 0xBE, 0xE3, 0xC9, 0xEB, 0x62, 0x34, 0x28,
+];
+
+/// Clean-room `XAsyncProviderData` matching the public Win64 GDK ABI layout (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XAsyncProviderData {
+    /// Owning async block.
+    pub async_block: *mut XAsyncBlock,
+    /// Size of `buffer` in bytes.
+    pub buffer_size: usize,
+    /// Optional result buffer pointer.
+    pub buffer: *mut c_void,
+    /// Provider-supplied context pointer.
+    pub context: *mut c_void,
+}
+
+/// `XAsyncProvider` callback signature (`extern "win64"`).
+pub type XAsyncProviderCallback =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(op: u32, data: *const XAsyncProviderData) -> i32);
+
+/// `XAsyncWork` callback signature (`extern "win64"`).
+pub type XAsyncWorkCallback =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(async_block: *mut XAsyncBlock) -> i32);
+
+const XASYNC_OP_BEGIN: u32 = 0;
+const XASYNC_OP_DO_WORK: u32 = 1;
+const XASYNC_OP_GET_RESULT: u32 = 2;
 
 /// Default Xbox Live preferred local UDP multiplayer port (`3074`).
 pub const XNETWORKING_DEFAULT_UDP_MULTIPLAYER_PORT: u16 = 3074;
@@ -1663,6 +1870,2229 @@ fn xnetworking_provider_vtbl() -> &'static IXNetworkingProviderVtbl {
     &VTBL
 }
 
+/// COM vtable for the `XUser` `QueryApiImpl` provider (35 slots).
+#[repr(C)]
+pub struct IXUserProviderVtbl {
+    /// `IUnknown::QueryInterface` (slot 0, `+0x00`).
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
+    /// `IUnknown::AddRef` (slot 1, `+0x08`).
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
+    /// `IUnknown::Release` (slot 2, `+0x10`).
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
+    /// `DuplicateHandle` (slot 3, `+0x18`).
+    pub duplicate_handle: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            user: XUserHandle,
+            out: *mut XUserHandle,
+        ) -> i32
+    ),
+    /// `CloseHandle` (slot 4, `+0x20`).
+    pub close_handle:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, user: XUserHandle)),
+    /// `Compare` (slot 5, `+0x28`).
+    pub compare: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, a: XUserHandle, b: XUserHandle) -> i32
+    ),
+    /// `GetMaxUsers` (slot 6, `+0x30`).
+    pub get_max_users: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, max_users: *mut u32) -> i32
+    ),
+    /// `AddAsync` (slot 7, `+0x38`).
+    pub add_async: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            options: u32,
+            async_block: *mut XAsyncBlock,
+        ) -> i32
+    ),
+    /// `AddResult` (slot 8, `+0x40`).
+    pub add_result: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            async_block: *mut XAsyncBlock,
+            out: *mut XUserHandle,
+        ) -> i32
+    ),
+    /// `GetLocalId` (slot 9, `+0x48`).
+    pub get_local_id: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, user: XUserHandle, out: *mut u64) -> i32
+    ),
+    /// `FindUserByLocalId` (slot 10, `+0x50`).
+    pub find_user_by_local_id: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, local_id: u64, out: *mut XUserHandle) -> i32
+    ),
+    /// `GetId` (slot 11, `+0x58`).
+    pub get_id: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, user: XUserHandle, out: *mut u64) -> i32
+    ),
+    /// `FindUserById` (slot 12, `+0x60`).
+    pub find_user_by_id: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, xuid: u64, out: *mut XUserHandle) -> i32
+    ),
+    /// `GetIsGuest` (slot 13, `+0x68`).
+    pub get_is_guest: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, user: XUserHandle, out: *mut bool) -> i32
+    ),
+    /// `GetState` (slot 14, `+0x70`).
+    pub get_state: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, user: XUserHandle, out: *mut u32) -> i32
+    ),
+    /// `GetGamertag` (slot 15, `+0x78`).
+    pub get_gamertag: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            user: XUserHandle,
+            component: u32,
+            size: usize,
+            buf: *mut u8,
+            used: *mut usize,
+        ) -> i32
+    ),
+    /// `GetGamerPictureAsync` (slot 16, `+0x80`).
+    pub get_gamer_picture_async: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            user: XUserHandle,
+            size: u32,
+            async_block: *mut XAsyncBlock,
+        ) -> i32
+    ),
+    /// `GetGamerPictureResultSize` (slot 17, `+0x88`).
+    pub get_gamer_picture_result_size: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            async_block: *mut XAsyncBlock,
+            buffer_size: *mut usize,
+        ) -> i32
+    ),
+    /// `GetGamerPictureResult` (slot 18, `+0x90`).
+    pub get_gamer_picture_result: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            async_block: *mut XAsyncBlock,
+            buffer_size: usize,
+            buffer: *mut u8,
+            buffer_used: *mut usize,
+        ) -> i32
+    ),
+    /// `GetAgeGroup` (slot 19, `+0x98`).
+    pub get_age_group: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, user: XUserHandle, out: *mut u32) -> i32
+    ),
+    /// `CheckPrivilege` (slot 20, `+0xA0`).
+    pub check_privilege: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            user: XUserHandle,
+            options: u32,
+            privilege: u32,
+            has_privilege: *mut bool,
+            reason: *mut u32,
+        ) -> i32
+    ),
+    /// `ResolvePrivilegeWithUiAsync` (slot 21, `+0xA8`).
+    pub resolve_privilege_with_ui_async: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            user: XUserHandle,
+            options: u32,
+            privilege: u32,
+            async_block: *mut XAsyncBlock,
+        ) -> i32
+    ),
+    /// `ResolvePrivilegeWithUiResult` (slot 22, `+0xB0`).
+    pub resolve_privilege_with_ui_result: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, async_block: *mut XAsyncBlock) -> i32
+    ),
+    /// `GetTokenAndSignatureUtf16OrUtf8Async` (slot 23, `+0xB8`).
+    #[allow(clippy::too_many_arguments)]
+    pub get_token_and_signature_async: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            user: XUserHandle,
+            options: u32,
+            method: *const u8,
+            url: *const u8,
+            header_count: usize,
+            headers: *const c_void,
+            body_size: usize,
+            body: *const c_void,
+            async_block: *mut XAsyncBlock,
+        ) -> i32
+    ),
+    /// `GetTokenAndSignatureResultSize` (slot 24, `+0xC0`).
+    pub get_token_and_signature_result_size: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            async_block: *mut XAsyncBlock,
+            out_size: *mut usize,
+        ) -> i32
+    ),
+    /// `GetTokenAndSignatureResult` (slot 25, `+0xC8`).
+    pub get_token_and_signature_result: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            async_block: *mut XAsyncBlock,
+            buf_size: usize,
+            buf: *mut c_void,
+            ptr_out: *mut *mut c_void,
+            used: *mut usize,
+        ) -> i32
+    ),
+    /// `GetTokenAndSignatureUtf16Async` (slot 26, `+0xD0`).
+    pub get_token_and_signature_utf16_async: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            user: XUserHandle,
+            options: u32,
+            method: *const u16,
+            url: *const u16,
+            header_count: usize,
+            headers: *const c_void,
+            body_size: usize,
+            body: *const c_void,
+            async_block: *mut XAsyncBlock,
+        ) -> i32
+    ),
+    /// `GetTokenAndSignatureUtf16ResultSize` (slot 27, `+0xD8`).
+    pub get_token_and_signature_utf16_result_size: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            async_block: *mut XAsyncBlock,
+            out_size: *mut usize,
+        ) -> i32
+    ),
+    /// `GetTokenAndSignatureUtf16Result` (slot 28, `+0xE0`).
+    pub get_token_and_signature_utf16_result: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            async_block: *mut XAsyncBlock,
+            buf_size: usize,
+            buf: *mut c_void,
+            ptr_out: *mut *mut c_void,
+            used: *mut usize,
+        ) -> i32
+    ),
+    /// `ResolveIssueWithUiAsync` (slot 29, `+0xE8`).
+    pub resolve_issue_with_ui_async: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            user: XUserHandle,
+            url: *const u8,
+            async_block: *mut XAsyncBlock,
+        ) -> i32
+    ),
+    /// `ResolveIssueWithUiResult` (slot 30, `+0xF0`).
+    pub resolve_issue_with_ui_result: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, async_block: *mut XAsyncBlock) -> i32
+    ),
+    /// `ResolveIssueWithUiUtf16Async` (slot 31, `+0xF8`).
+    pub resolve_issue_with_ui_utf16_async: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            user: XUserHandle,
+            url: *const u16,
+            async_block: *mut XAsyncBlock,
+        ) -> i32
+    ),
+    /// `ResolveIssueWithUiUtf16Result` (slot 32, `+0x100`).
+    pub resolve_issue_with_ui_utf16_result: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, async_block: *mut XAsyncBlock) -> i32
+    ),
+    /// `RegisterForChangeEvent` (slot 33, `+0x108`).
+    pub register_for_change_event: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            queue: XTaskQueueHandle,
+            ctx: *mut c_void,
+            cb: *const c_void,
+            token: *mut u64,
+        ) -> i32
+    ),
+    /// `UnregisterForChangeEvent` (slot 34, `+0x110`).
+    pub unregister_for_change_event: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, token: u64, wait: bool) -> bool
+    ),
+}
+
+/// COM vtable for the `XUser` gamertag interface (4 slots).
+#[repr(C)]
+pub struct IXUserGamertagProviderVtbl {
+    /// `IUnknown::QueryInterface` (slot 0, `+0x00`).
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
+    /// `IUnknown::AddRef` (slot 1, `+0x08`).
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
+    /// `IUnknown::Release` (slot 2, `+0x10`).
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
+    /// `GetGamertag` (slot 3, `+0x18`).
+    pub get_gamertag: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            user: XUserHandle,
+            component: u32,
+            size: usize,
+            buf: *mut u8,
+            used: *mut usize,
+        ) -> i32
+    ),
+}
+
+/// COM vtable for the `XUser` device association provider (6 slots).
+#[repr(C)]
+pub struct IXUserDeviceProviderVtbl {
+    /// `IUnknown::QueryInterface` (slot 0, `+0x00`).
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
+    /// `IUnknown::AddRef` (slot 1, `+0x08`).
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
+    /// `IUnknown::Release` (slot 2, `+0x10`).
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
+    /// `FindUserByDevice` (slot 3, `+0x18`).
+    pub find_user_by_device: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            device_id: *const c_void,
+            out: *mut XUserHandle,
+        ) -> i32
+    ),
+    /// `RegisterForDeviceAssociationChanged` (slot 4, `+0x20`).
+    pub register_for_device_association_changed: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            queue: XTaskQueueHandle,
+            ctx: *mut c_void,
+            cb: *const c_void,
+            token: *mut u64,
+        ) -> i32
+    ),
+    /// `UnregisterForDeviceAssociationChanged` (slot 5, `+0x28`).
+    pub unregister_for_device_association_changed: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, token: u64, wait: bool) -> bool
+    ),
+}
+
+/// COM vtable for the `XAsync` / `XTaskQueue` `QueryApiImpl` provider (31 slots).
+#[repr(C)]
+pub struct IXAsyncProviderVtbl {
+    /// `IUnknown::QueryInterface` (slot 0, `+0x00`).
+    pub query_interface: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32
+    ),
+    /// `IUnknown::AddRef` (slot 1, `+0x08`).
+    pub add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
+    /// `IUnknown::Release` (slot 2, `+0x10`).
+    pub release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> u32),
+    /// `XAsyncGetStatus` (slot 3, `+0x18`).
+    pub xasync_get_status: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, block: *mut XAsyncBlock, wait: bool) -> i32
+    ),
+    /// `XAsyncGetResultSize` (slot 4, `+0x20`).
+    pub xasync_get_result_size: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            block: *mut XAsyncBlock,
+            out: *mut usize,
+        ) -> i32
+    ),
+    /// `XAsyncCancel` (slot 5, `+0x28`).
+    pub xasync_cancel:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, block: *mut XAsyncBlock)),
+    /// `XAsyncRun` (slot 6, `+0x30`).
+    pub xasync_run: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            block: *mut XAsyncBlock,
+            work: *const c_void,
+        ) -> i32
+    ),
+    /// `XAsyncBegin` (slot 7, `+0x38`).
+    pub xasync_begin: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            block: *mut XAsyncBlock,
+            ctx: *mut c_void,
+            identity: *const c_void,
+            name: *const u8,
+            provider: *const c_void,
+        ) -> i32
+    ),
+    /// `XAsyncBeginAlloc` (slot 8, `+0x40`).
+    pub xasync_begin_alloc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            block: *mut XAsyncBlock,
+            ctx: *mut c_void,
+            identity: *const c_void,
+            name: *const u8,
+            provider: *const c_void,
+            context_size: usize,
+        ) -> i32
+    ),
+    /// `XAsyncSchedule` (slot 9, `+0x48`).
+    pub xasync_schedule: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, block: *mut XAsyncBlock, delay_ms: u32) -> i32
+    ),
+    /// `XAsyncComplete` (slot 10, `+0x50`).
+    pub xasync_complete: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, block: *mut XAsyncBlock, hr: i32, size: usize)
+    ),
+    /// `XAsyncGetResult` (slot 11, `+0x58`).
+    pub xasync_get_result: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            block: *mut XAsyncBlock,
+            identity: *const c_void,
+            buf_size: usize,
+            buf: *mut c_void,
+            used: *mut usize,
+        ) -> i32
+    ),
+    /// `XTaskQueueCreate` (slot 12, `+0x60`).
+    pub xtask_queue_create: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            work: u32,
+            completion: u32,
+            out: *mut XTaskQueueHandle,
+        ) -> i32
+    ),
+    /// `XTaskQueueCreateComposite` (slot 13, `+0x68`).
+    pub xtask_queue_create_composite: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            work_port: *mut c_void,
+            comp_port: *mut c_void,
+            out: *mut XTaskQueueHandle,
+        ) -> i32
+    ),
+    /// `XTaskQueueGetPort` (slot 14, `+0x70`).
+    pub xtask_queue_get_port: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            queue: XTaskQueueHandle,
+            port: u32,
+            out: *mut *mut c_void,
+        ) -> i32
+    ),
+    /// `XTaskQueueDuplicateHandle` (slot 15, `+0x78`).
+    pub xtask_queue_duplicate_handle: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            queue: XTaskQueueHandle,
+            out: *mut XTaskQueueHandle,
+        ) -> i32
+    ),
+    /// `XTaskQueueDispatch` (slot 16, `+0x80`).
+    pub xtask_queue_dispatch: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            queue: XTaskQueueHandle,
+            port: u32,
+            timeout_ms: u32,
+        ) -> bool
+    ),
+    /// `XTaskQueueCloseHandle` (slot 17, `+0x88`).
+    pub xtask_queue_close_handle:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, queue: XTaskQueueHandle)),
+    /// `XTaskQueueSubmitCallback` (slot 18, `+0x90`).
+    pub xtask_queue_submit_callback: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            queue: XTaskQueueHandle,
+            port: u32,
+            ctx: *mut c_void,
+            cb: *const c_void,
+        ) -> i32
+    ),
+    /// `XTaskQueueSubmitDelayedCallback` (slot 19, `+0x98`).
+    pub xtask_queue_submit_delayed_callback: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            queue: XTaskQueueHandle,
+            port: u32,
+            delay_ms: u32,
+            ctx: *mut c_void,
+            cb: *const c_void,
+        ) -> i32
+    ),
+    /// `XTaskQueueRegisterWaitHandle` (slot 20, `+0xA0`).
+    pub xtask_queue_register_wait_handle: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            queue: XTaskQueueHandle,
+            port: u32,
+            wait_handle: *mut c_void,
+            ctx: *mut c_void,
+            cb: *const c_void,
+            token: *mut u64,
+        ) -> i32
+    ),
+    /// `XTaskQueueUnregisterWaitHandle` (slot 21, `+0xA8`).
+    pub xtask_queue_unregister_wait_handle: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, queue: XTaskQueueHandle, token: u64) -> i32
+    ),
+    /// `XTaskQueueTerminate` (slot 22, `+0xB0`).
+    pub xtask_queue_terminate: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            queue: XTaskQueueHandle,
+            wait: bool,
+            ctx: *mut c_void,
+            cb: *const c_void,
+        ) -> i32
+    ),
+    /// `XTaskQueueRegisterMonitor` (slot 23, `+0xB8`).
+    pub xtask_queue_register_monitor: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            this: *mut c_void,
+            queue: XTaskQueueHandle,
+            ctx: *mut c_void,
+            cb: *const c_void,
+            token: *mut u64,
+        ) -> i32
+    ),
+    /// `XTaskQueueUnregisterMonitor` (slot 24, `+0xC0`).
+    pub xtask_queue_unregister_monitor: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, queue: XTaskQueueHandle, token: u64)
+    ),
+    /// `XTaskQueueGetCurrentProcessTaskQueue` (slot 25, `+0xC8`).
+    pub xtask_queue_get_current_process_task_queue: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(this: *mut c_void, out: *mut XTaskQueueHandle) -> bool
+    ),
+    /// `XTaskQueueSetCurrentProcessTaskQueue` (slot 26, `+0xD0`).
+    pub xtask_queue_set_current_process_task_queue:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, queue: XTaskQueueHandle)),
+    /// `XThreadIsTimeSensitive` (slot 27, `+0xD8`).
+    pub xthread_is_time_sensitive:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> bool),
+    /// `XThreadSetTimeSensitive` (slot 28, `+0xE0`).
+    pub xthread_set_time_sensitive:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void, flag: bool) -> i32),
+    /// `XThreadAssertNotTimeSensitive` (slot 29, `+0xE8`).
+    pub xthread_assert_not_time_sensitive:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void)),
+    /// Reserved trailing slot (slot 30, `+0xF0`).
+    pub reserved: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(this: *mut c_void) -> i32),
+}
+
+#[repr(C)]
+struct XUserGamertagSubObject {
+    lp_vtbl: *const IXUserGamertagProviderVtbl,
+}
+
+#[repr(C)]
+struct XUserProviderObject {
+    lp_vtbl: *const IXUserProviderVtbl,
+    gamertag_sub: XUserGamertagSubObject,
+    refcount: AtomicU32,
+}
+
+#[repr(C)]
+struct XUserDeviceProviderObject {
+    lp_vtbl: *const IXUserDeviceProviderVtbl,
+    refcount: AtomicU32,
+}
+
+#[repr(C)]
+struct XAsyncProviderObject {
+    lp_vtbl: *const IXAsyncProviderVtbl,
+    refcount: AtomicU32,
+}
+
+static NEXT_XUSER_CHANGE_TOKEN: AtomicU64 = AtomicU64::new(1);
+static XUSER_CHANGE_TOKENS: LazyLock<Mutex<HashSet<u64>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+static NEXT_XUSER_DEVICE_TOKEN: AtomicU64 = AtomicU64::new(1);
+static XUSER_DEVICE_TOKENS: LazyLock<Mutex<HashSet<u64>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+static NEXT_XTASK_MONITOR_TOKEN: AtomicU64 = AtomicU64::new(1);
+static XTASK_MONITOR_TOKENS: LazyLock<Mutex<HashSet<u64>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn alloc_provider_token(next: &AtomicU64, set: &LazyLock<Mutex<HashSet<u64>>>) -> u64 {
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let candidate = next.fetch_add(1, Ordering::Relaxed);
+        if candidate != 0 && guard.insert(candidate) {
+            break candidate;
+        }
+    }
+}
+
+fn remove_provider_token(set: &LazyLock<Mutex<HashSet<u64>>>, token: u64) -> bool {
+    if token == 0 {
+        return false;
+    }
+    set.lock().unwrap_or_else(|e| e.into_inner()).remove(&token)
+}
+
+unsafe fn com_query_interface_multi(
+    this: *mut c_void,
+    refcount: &AtomicU32,
+    supported_iids: &[[u8; 16]],
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` is non-null and writable.
+    unsafe {
+        *ppv = std::ptr::null_mut();
+    }
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `riid` is non-null and points to a 16-byte COM GUID.
+    let iid = unsafe { *(riid as *const [u8; 16]) };
+    if iid == IID_IUNKNOWN || supported_iids.contains(&iid) {
+        if com_add_ref_count(refcount) == 0 {
+            return E_INVALIDARG;
+        }
+        // SAFETY: `ppv` is non-null and writable.
+        unsafe {
+            *ppv = this;
+        }
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe fn xuser_gamertag_sub_owner(this: *mut c_void) -> *mut XUserProviderObject {
+    // SAFETY: `this` points to the `gamertag_sub` field inside a live `Box<XUserProviderObject>`.
+    unsafe {
+        (this as *mut u8).sub(std::mem::offset_of!(XUserProviderObject, gamertag_sub))
+            as *mut XUserProviderObject
+    }
+}
+
+unsafe fn xuser_qi_dispatch(
+    owner: *mut XUserProviderObject,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` is non-null and writable.
+    unsafe {
+        *ppv = std::ptr::null_mut();
+    }
+    if owner.is_null() {
+        return E_INVALIDARG;
+    }
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `riid` is non-null and points to a 16-byte COM GUID.
+    let iid = unsafe { *(riid as *const [u8; 16]) };
+    // SAFETY: `owner` points to a live `XUserProviderObject`.
+    let obj = unsafe { &*owner };
+    let target = if iid == IID_IUNKNOWN || iid == IID_XUSER_PROVIDER || iid == PROVIDER_XUSER {
+        owner as *mut c_void
+    } else if iid == IID_XUSER_GAMERTAG {
+        // SAFETY: `owner` points to a live `XUserProviderObject`.
+        unsafe { std::ptr::addr_of_mut!((*owner).gamertag_sub) as *mut c_void }
+    } else {
+        return E_NOINTERFACE;
+    };
+    if com_add_ref_count(&obj.refcount) == 0 {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `ppv` is non-null and writable.
+    unsafe {
+        *ppv = target;
+    }
+    S_OK
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_query_interface(
+    this: *mut c_void,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    // SAFETY: `xuser_qi_dispatch` validates `this`, `riid`, and `ppv`.
+    unsafe { xuser_qi_dispatch(this as *mut XUserProviderObject, riid, ppv) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_add_ref(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` points to a live `XUserProviderObject`.
+    let obj = unsafe { &*(this as *const XUserProviderObject) };
+    com_add_ref_count(&obj.refcount)
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_release(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = this as *mut XUserProviderObject;
+    // SAFETY: `obj` points to a live `XUserProviderObject`.
+    let refcount_ptr = unsafe { std::ptr::addr_of!((*obj).refcount) };
+    // SAFETY: `obj` was allocated as `Box<XUserProviderObject>`.
+    unsafe { com_release_obj(obj, refcount_ptr) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_duplicate_handle(
+    this: *mut c_void,
+    user: XUserHandle,
+    out: *mut XUserHandle,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xuser_duplicate_handle`.
+    unsafe { win64_xuser_duplicate_handle(user, out) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_close_handle(this: *mut c_void, user: XUserHandle) {
+    if this.is_null() {
+        return;
+    }
+    win64_xuser_close_handle(user);
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_compare(
+    this: *mut c_void,
+    a: XUserHandle,
+    b: XUserHandle,
+) -> i32 {
+    if this.is_null() {
+        return -1;
+    }
+    if a == b {
+        return 0;
+    }
+    match (lookup_user_xuid(a), lookup_user_xuid(b)) {
+        (Some(xa), Some(xb)) => xa.cmp(&xb) as i32,
+        _ => (a as usize).cmp(&(b as usize)) as i32,
+    }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_max_users(
+    this: *mut c_void,
+    max_users: *mut u32,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if max_users.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `max_users` is non-null and writable.
+    unsafe {
+        *max_users = 1;
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_add_async(
+    this: *mut c_void,
+    options: u32,
+    async_block: *mut XAsyncBlock,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xuser_add_async`.
+    unsafe { win64_xuser_add_async(options, async_block) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_add_result(
+    this: *mut c_void,
+    async_block: *mut XAsyncBlock,
+    out: *mut XUserHandle,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xuser_add_result`.
+    unsafe { win64_xuser_add_result(async_block, out) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_local_id(
+    this: *mut c_void,
+    user: XUserHandle,
+    out: *mut u64,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let Some(record) = lookup_user_record(user) else {
+        return E_HANDLE;
+    };
+    // SAFETY: `out` is non-null and writable.
+    unsafe {
+        *out = record.local_id;
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_find_user_by_local_id(
+    this: *mut c_void,
+    local_id: u64,
+    out: *mut XUserHandle,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `out` is non-null and writable.
+    unsafe {
+        *out = std::ptr::null_mut();
+    }
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let profile = local_user_profile();
+    if local_id != profile.local_id {
+        return E_GAMEUSER_USER_NOT_FOUND;
+    }
+    let handle = alloc_user(profile.xuid, profile.local_id);
+    // SAFETY: `out` is non-null and writable.
+    unsafe {
+        *out = handle;
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_id(
+    this: *mut c_void,
+    user: XUserHandle,
+    out: *mut u64,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xuser_get_id`.
+    unsafe { win64_xuser_get_id(user, out) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_find_user_by_id(
+    this: *mut c_void,
+    xuid: u64,
+    out: *mut XUserHandle,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `out` is non-null and writable.
+    unsafe {
+        *out = std::ptr::null_mut();
+    }
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let profile = local_user_profile();
+    if xuid != profile.xuid {
+        return E_GAMEUSER_USER_NOT_FOUND;
+    }
+    let handle = alloc_user(profile.xuid, profile.local_id);
+    // SAFETY: `out` is non-null and writable.
+    unsafe {
+        *out = handle;
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_is_guest(
+    this: *mut c_void,
+    user: XUserHandle,
+    out: *mut bool,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return E_POINTER;
+    }
+    if lookup_user_xuid(user).is_none() {
+        return E_HANDLE;
+    }
+    // SAFETY: `out` is non-null and writable.
+    unsafe {
+        *out = false;
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_state(
+    this: *mut c_void,
+    user: XUserHandle,
+    out: *mut u32,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xuser_get_state`.
+    unsafe { win64_xuser_get_state(user, out) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_gamertag(
+    this: *mut c_void,
+    user: XUserHandle,
+    component: u32,
+    size: usize,
+    buf: *mut u8,
+    used: *mut usize,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xuser_get_gamertag`.
+    unsafe { win64_xuser_get_gamertag(user, component, size, buf, used) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_gamer_picture_async(
+    _this: *mut c_void,
+    _user: XUserHandle,
+    _size: u32,
+    _async_block: *mut XAsyncBlock,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_gamer_picture_result_size(
+    _this: *mut c_void,
+    _async_block: *mut XAsyncBlock,
+    _buffer_size: *mut usize,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_gamer_picture_result(
+    _this: *mut c_void,
+    _async_block: *mut XAsyncBlock,
+    _buffer_size: usize,
+    _buffer: *mut u8,
+    _buffer_used: *mut usize,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_age_group(
+    this: *mut c_void,
+    user: XUserHandle,
+    out: *mut u32,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return E_POINTER;
+    }
+    if lookup_user_xuid(user).is_none() {
+        return E_HANDLE;
+    }
+    // SAFETY: `out` is non-null and writable.
+    unsafe {
+        *out = XUSER_AGE_GROUP_ADULT;
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_check_privilege(
+    this: *mut c_void,
+    user: XUserHandle,
+    _options: u32,
+    _privilege: u32,
+    has_privilege: *mut bool,
+    reason: *mut u32,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if has_privilege.is_null() {
+        return E_POINTER;
+    }
+    if lookup_user_xuid(user).is_none() {
+        return E_HANDLE;
+    }
+    // SAFETY: `has_privilege` is non-null and writable; `reason` is optional.
+    unsafe {
+        *has_privilege = true;
+        if !reason.is_null() {
+            *reason = 0;
+        }
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_resolve_privilege_with_ui_async(
+    this: *mut c_void,
+    user: XUserHandle,
+    _options: u32,
+    _privilege: u32,
+    async_block: *mut XAsyncBlock,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if async_block.is_null() {
+        return E_POINTER;
+    }
+    if lookup_user_xuid(user).is_none() {
+        return E_HANDLE;
+    }
+    // SAFETY: `async_block` is non-null and writable.
+    if unsafe { init_async_block(async_block) }.is_none() {
+        return E_FAIL;
+    }
+    // SAFETY: `async_block` was initialized above.
+    unsafe { complete_async_block(async_block, S_OK, Vec::new()) };
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_resolve_privilege_with_ui_result(
+    this: *mut c_void,
+    async_block: *mut XAsyncBlock,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if async_block.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: delegates to `win64_xasync_get_status`.
+    unsafe { win64_xasync_get_status(async_block, false) }
+}
+}
+
+nyxia_guest_fn! {
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn xuser_provider_get_token_and_signature_async(
+    this: *mut c_void,
+    user: XUserHandle,
+    _options: u32,
+    _method: *const u8,
+    _url: *const u8,
+    _header_count: usize,
+    _headers: *const c_void,
+    _body_size: usize,
+    _body: *const c_void,
+    async_block: *mut XAsyncBlock,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if async_block.is_null() {
+        return E_POINTER;
+    }
+    if lookup_user_xuid(user).is_none() {
+        return E_HANDLE;
+    }
+    // SAFETY: `async_block` is non-null and writable.
+    if unsafe { init_async_block(async_block) }.is_none() {
+        return E_FAIL;
+    }
+    // SAFETY: `async_block` was initialized above.
+    unsafe {
+        complete_async_block(async_block, E_GAMEUSER_FAILED_TO_GET_TOKEN, Vec::new());
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_token_and_signature_result_size(
+    this: *mut c_void,
+    async_block: *mut XAsyncBlock,
+    out_size: *mut usize,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if async_block.is_null() || out_size.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `async_block` is non-null.
+    let Some(state) = (unsafe { lookup_async_block(async_block) }) else {
+        return E_INVALIDARG;
+    };
+    let guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
+    match &*guard {
+        AsyncStatus::Pending => E_PENDING,
+        AsyncStatus::Canceled => E_ABORT,
+        AsyncStatus::Completed { result, .. } if *result != S_OK => *result,
+        AsyncStatus::Completed {
+            payload,
+            required_size,
+            ..
+        } => {
+            // SAFETY: `out_size` is non-null and writable.
+            unsafe {
+                *out_size = payload.len().max(*required_size);
+            }
+            S_OK
+        }
+    }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_token_and_signature_result(
+    this: *mut c_void,
+    async_block: *mut XAsyncBlock,
+    _buf_size: usize,
+    _buf: *mut c_void,
+    _ptr_out: *mut *mut c_void,
+    _used: *mut usize,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if async_block.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `async_block` is non-null.
+    let Some(state) = (unsafe { lookup_async_block(async_block) }) else {
+        return E_INVALIDARG;
+    };
+    let guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
+    match &*guard {
+        AsyncStatus::Pending => E_PENDING,
+        AsyncStatus::Canceled => E_ABORT,
+        AsyncStatus::Completed { result, .. } if *result != S_OK => *result,
+        AsyncStatus::Completed { .. } => E_GAMEUSER_FAILED_TO_GET_TOKEN,
+    }
+}
+}
+
+nyxia_guest_fn! {
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn xuser_provider_get_token_and_signature_utf16_async(
+    _this: *mut c_void,
+    _user: XUserHandle,
+    _options: u32,
+    _method: *const u16,
+    _url: *const u16,
+    _header_count: usize,
+    _headers: *const c_void,
+    _body_size: usize,
+    _body: *const c_void,
+    _async_block: *mut XAsyncBlock,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_token_and_signature_utf16_result_size(
+    _this: *mut c_void,
+    _async_block: *mut XAsyncBlock,
+    _out_size: *mut usize,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_get_token_and_signature_utf16_result(
+    _this: *mut c_void,
+    _async_block: *mut XAsyncBlock,
+    _buf_size: usize,
+    _buf: *mut c_void,
+    _ptr_out: *mut *mut c_void,
+    _used: *mut usize,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_resolve_issue_with_ui_async(
+    _this: *mut c_void,
+    _user: XUserHandle,
+    _url: *const u8,
+    _async_block: *mut XAsyncBlock,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_resolve_issue_with_ui_result(
+    _this: *mut c_void,
+    _async_block: *mut XAsyncBlock,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_resolve_issue_with_ui_utf16_async(
+    _this: *mut c_void,
+    _user: XUserHandle,
+    _url: *const u16,
+    _async_block: *mut XAsyncBlock,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_resolve_issue_with_ui_utf16_result(
+    _this: *mut c_void,
+    _async_block: *mut XAsyncBlock,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_register_for_change_event(
+    this: *mut c_void,
+    _queue: XTaskQueueHandle,
+    _ctx: *mut c_void,
+    cb: *const c_void,
+    token: *mut u64,
+) -> i32 {
+    if token.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `token` is non-null and writable.
+    unsafe {
+        std::ptr::write_unaligned(token, 0);
+    }
+    if this.is_null() || cb.is_null() {
+        return E_INVALIDARG;
+    }
+    let tok = alloc_provider_token(&NEXT_XUSER_CHANGE_TOKEN, &XUSER_CHANGE_TOKENS);
+    // SAFETY: `token` is non-null and writable.
+    unsafe {
+        std::ptr::write_unaligned(token, tok);
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_provider_unregister_for_change_event(
+    this: *mut c_void,
+    token: u64,
+    _wait: bool,
+) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    remove_provider_token(&XUSER_CHANGE_TOKENS, token)
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_gamertag_query_interface(
+    this: *mut c_void,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if this.is_null() {
+        if !ppv.is_null() {
+            // SAFETY: `ppv` is non-null and writable.
+            unsafe {
+                *ppv = std::ptr::null_mut();
+            }
+            return E_INVALIDARG;
+        }
+        return E_POINTER;
+    }
+    // SAFETY: `this` is a non-null `gamertag_sub` inside a live `XUserProviderObject`.
+    let owner = unsafe { xuser_gamertag_sub_owner(this) };
+    // SAFETY: `xuser_qi_dispatch` validates `riid` and `ppv`.
+    unsafe { xuser_qi_dispatch(owner, riid, ppv) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_gamertag_add_ref(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` is a non-null `gamertag_sub` inside a live `XUserProviderObject`.
+    let owner = unsafe { xuser_gamertag_sub_owner(this) };
+    // SAFETY: `owner` points to a live `XUserProviderObject`.
+    com_add_ref_count(&unsafe { &*owner }.refcount)
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_gamertag_release(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` is a non-null `gamertag_sub` inside a live `XUserProviderObject`.
+    let owner = unsafe { xuser_gamertag_sub_owner(this) };
+    // SAFETY: `owner` points to a live `XUserProviderObject`.
+    let refcount_ptr = unsafe { std::ptr::addr_of!((*owner).refcount) };
+    // SAFETY: `owner` was allocated as `Box<XUserProviderObject>`.
+    unsafe { com_release_obj(owner, refcount_ptr) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_gamertag_get_gamertag(
+    this: *mut c_void,
+    user: XUserHandle,
+    component: u32,
+    size: usize,
+    buf: *mut u8,
+    used: *mut usize,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xuser_get_gamertag`.
+    unsafe { win64_xuser_get_gamertag(user, component, size, buf, used) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_device_query_interface(
+    this: *mut c_void,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` is non-null and writable.
+    unsafe {
+        *ppv = std::ptr::null_mut();
+    }
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `this` points to a live `XUserDeviceProviderObject`.
+    let obj = unsafe { &*(this as *const XUserDeviceProviderObject) };
+    // SAFETY: `ppv` and `riid` are validated inside `com_query_interface_multi`.
+    unsafe {
+        com_query_interface_multi(
+            this,
+            &obj.refcount,
+            &[IID_XUSER_DEVICE, PROVIDER_XUSER_DEVICE],
+            riid,
+            ppv,
+        )
+    }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_device_add_ref(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` points to a live `XUserDeviceProviderObject`.
+    let obj = unsafe { &*(this as *const XUserDeviceProviderObject) };
+    com_add_ref_count(&obj.refcount)
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_device_release(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = this as *mut XUserDeviceProviderObject;
+    // SAFETY: `obj` points to a live `XUserDeviceProviderObject`.
+    let refcount_ptr = unsafe { std::ptr::addr_of!((*obj).refcount) };
+    // SAFETY: `obj` was allocated as `Box<XUserDeviceProviderObject>`.
+    unsafe { com_release_obj(obj, refcount_ptr) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_device_find_user_by_device(
+    this: *mut c_void,
+    _device_id: *const c_void,
+    out: *mut XUserHandle,
+) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `out` is non-null and writable.
+    unsafe {
+        *out = std::ptr::null_mut();
+    }
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    E_GAMEUSER_USER_NOT_FOUND
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_device_register_for_device_association_changed(
+    this: *mut c_void,
+    _queue: XTaskQueueHandle,
+    _ctx: *mut c_void,
+    cb: *const c_void,
+    token: *mut u64,
+) -> i32 {
+    if token.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `token` is non-null and writable.
+    unsafe {
+        std::ptr::write_unaligned(token, 0);
+    }
+    if this.is_null() || cb.is_null() {
+        return E_INVALIDARG;
+    }
+    let tok = alloc_provider_token(&NEXT_XUSER_DEVICE_TOKEN, &XUSER_DEVICE_TOKENS);
+    // SAFETY: `token` is non-null and writable.
+    unsafe {
+        std::ptr::write_unaligned(token, tok);
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xuser_device_unregister_for_device_association_changed(
+    this: *mut c_void,
+    token: u64,
+    _wait: bool,
+) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    remove_provider_token(&XUSER_DEVICE_TOKENS, token)
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_run_work_trampoline(context: *mut c_void, _canceled: bool) {
+    let block = context as *mut XAsyncBlock;
+    if block.is_null() {
+        return;
+    }
+    // SAFETY: `block` is the async block passed to `xasync_provider_run`.
+    let Some(state) = (unsafe { lookup_async_block(block) }) else {
+        return;
+    };
+    let work_addr = *state.work_fn.lock().unwrap_or_else(|e| e.into_inner());
+    let hr = if let Some(addr) = work_addr {
+        if crate::error::may_invoke_guest_callback(addr) {
+            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+            // SAFETY: caller supplied a valid `XAsyncWorkCallback` pointer.
+            let cb: XAsyncWorkCallback = unsafe { std::mem::transmute(addr) };
+            unsafe { cb(block) }
+        } else {
+            E_NOTIMPL
+        }
+    } else {
+        S_OK
+    };
+    // SAFETY: `block` is valid and initialized.
+    unsafe { complete_async_block(block, hr, Vec::new()) };
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_schedule_work_trampoline(context: *mut c_void, _canceled: bool) {
+    let block = context as *mut XAsyncBlock;
+    if block.is_null() {
+        return;
+    }
+    // SAFETY: `block` is the async block passed to `xasync_provider_schedule`.
+    let Some(state) = (unsafe { lookup_async_block(block) }) else {
+        return;
+    };
+    let provider_addr = *state.provider_fn.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = state.provider_ctx.load(Ordering::Acquire) as *mut c_void;
+    if let Some(addr) = provider_addr
+        && crate::error::may_invoke_guest_callback(addr)
+    {
+        let data = XAsyncProviderData {
+            async_block: block,
+            buffer_size: 0,
+            buffer: std::ptr::null_mut(),
+            context: ctx,
+        };
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+        // SAFETY: caller supplied a valid `XAsyncProviderCallback` pointer.
+        let cb: XAsyncProviderCallback = unsafe { std::mem::transmute(addr) };
+        let hr = unsafe { cb(XASYNC_OP_DO_WORK, &data) };
+        if hr != E_PENDING {
+            // SAFETY: `block` is valid and initialized.
+            unsafe { complete_async_block_with_size(block, hr, Vec::new(), 0) };
+        }
+    }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_query_interface(
+    this: *mut c_void,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` is non-null and writable.
+    unsafe {
+        *ppv = std::ptr::null_mut();
+    }
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `this` points to a live `XAsyncProviderObject`.
+    let obj = unsafe { &*(this as *const XAsyncProviderObject) };
+    // SAFETY: `ppv` and `riid` are validated inside `com_query_interface_single`.
+    unsafe { com_query_interface_single(this, &obj.refcount, PROVIDER_XASYNC, riid, ppv) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_add_ref(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` points to a live `XAsyncProviderObject`.
+    let obj = unsafe { &*(this as *const XAsyncProviderObject) };
+    com_add_ref_count(&obj.refcount)
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_release(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = this as *mut XAsyncProviderObject;
+    // SAFETY: `obj` points to a live `XAsyncProviderObject`.
+    let refcount_ptr = unsafe { std::ptr::addr_of!((*obj).refcount) };
+    // SAFETY: `obj` was allocated as `Box<XAsyncProviderObject>`.
+    unsafe { com_release_obj(obj, refcount_ptr) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_get_status(
+    this: *mut c_void,
+    block: *mut XAsyncBlock,
+    wait: bool,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xasync_get_status`.
+    unsafe { win64_xasync_get_status(block, wait) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_get_result_size(
+    this: *mut c_void,
+    block: *mut XAsyncBlock,
+    out: *mut usize,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xasync_get_result_size`.
+    unsafe { win64_xasync_get_result_size(block, out) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_cancel(this: *mut c_void, block: *mut XAsyncBlock) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: delegates to `win64_xasync_cancel`.
+    unsafe { win64_xasync_cancel(block) };
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_run(
+    this: *mut c_void,
+    block: *mut XAsyncBlock,
+    work: *const c_void,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if block.is_null() || work.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `block` is non-null and writable.
+    let Some(state) = (unsafe { init_async_block(block) }) else {
+        return E_FAIL;
+    };
+    *state.work_fn.lock().unwrap_or_else(|e| e.into_inner()) = Some(work as usize);
+    // SAFETY: `block` is non-null and readable.
+    let queue = unsafe { (*block).queue };
+    if !queue.is_null() {
+        // SAFETY: delegates to `win64_xtask_queue_submit_callback`.
+        return unsafe {
+            win64_xtask_queue_submit_callback(
+                queue,
+                XTaskQueuePort::Work as u32,
+                block as *mut c_void,
+                Some(xasync_run_work_trampoline),
+            )
+        };
+    }
+    // SAFETY: no queue attached, execute synchronously.
+    unsafe { xasync_run_work_trampoline(block as *mut c_void, false) };
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_begin(
+    this: *mut c_void,
+    block: *mut XAsyncBlock,
+    ctx: *mut c_void,
+    _identity: *const c_void,
+    _name: *const u8,
+    provider: *const c_void,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if block.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `block` is non-null and writable.
+    let Some(state) = (unsafe { init_async_block(block) }) else {
+        return E_FAIL;
+    };
+    state.provider_ctx.store(ctx as usize, Ordering::Release);
+    *state.provider_fn.lock().unwrap_or_else(|e| e.into_inner()) =
+        (!provider.is_null()).then_some(provider as usize);
+    if !provider.is_null() && crate::error::may_invoke_guest_callback(provider as usize) {
+        let data = XAsyncProviderData {
+            async_block: block,
+            buffer_size: 0,
+            buffer: std::ptr::null_mut(),
+            context: ctx,
+        };
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+        // SAFETY: caller supplied a valid `XAsyncProviderCallback` pointer.
+        let cb: XAsyncProviderCallback = unsafe { std::mem::transmute(provider) };
+        return unsafe { cb(XASYNC_OP_BEGIN, &data) };
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_begin_alloc(
+    _this: *mut c_void,
+    _block: *mut XAsyncBlock,
+    _ctx: *mut c_void,
+    _identity: *const c_void,
+    _name: *const u8,
+    _provider: *const c_void,
+    _context_size: usize,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_schedule(
+    this: *mut c_void,
+    block: *mut XAsyncBlock,
+    delay_ms: u32,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if block.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `block` is non-null.
+    if unsafe { lookup_async_block(block) }.is_none() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `block` is non-null and readable.
+    let queue = unsafe { (*block).queue };
+    if !queue.is_null() {
+        // SAFETY: delegates to `win64_xtask_queue_submit_delayed_callback`.
+        return unsafe {
+            win64_xtask_queue_submit_delayed_callback(
+                queue,
+                XTaskQueuePort::Work as u32,
+                delay_ms,
+                block as *mut c_void,
+                Some(xasync_schedule_work_trampoline),
+            )
+        };
+    }
+    if delay_ms > 0 {
+        thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+    }
+    // SAFETY: no queue attached, invoke inline.
+    unsafe { xasync_schedule_work_trampoline(block as *mut c_void, false) };
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_complete(
+    this: *mut c_void,
+    block: *mut XAsyncBlock,
+    hr: i32,
+    size: usize,
+) {
+    if this.is_null() || block.is_null() {
+        return;
+    }
+    // SAFETY: `block` is non-null and initialized.
+    unsafe { complete_async_block_with_size(block, hr, Vec::new(), size) };
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_get_result(
+    this: *mut c_void,
+    block: *mut XAsyncBlock,
+    _identity: *const c_void,
+    buf_size: usize,
+    buf: *mut c_void,
+    used: *mut usize,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if block.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `block` is non-null.
+    let Some(state) = (unsafe { lookup_async_block(block) }) else {
+        return E_INVALIDARG;
+    };
+    let (result, payload, required_size) = {
+        let guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            AsyncStatus::Pending => return E_PENDING,
+            AsyncStatus::Canceled => return E_ABORT,
+            AsyncStatus::Completed {
+                result,
+                payload,
+                required_size,
+            } => (*result, payload.clone(), *required_size),
+        }
+    };
+    if result != S_OK {
+        return result;
+    }
+    if !payload.is_empty() {
+        if !used.is_null() {
+            // SAFETY: `used` is non-null and writable.
+            unsafe {
+                *used = payload.len();
+            }
+        }
+        if buf.is_null() || buf_size < payload.len() {
+            return E_INSUFFICIENT_BUFFER;
+        }
+        // SAFETY: `buf` is non-null with capacity >= `payload.len()`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), buf.cast::<u8>(), payload.len());
+        }
+        return S_OK;
+    }
+    if required_size > 0 {
+        if !used.is_null() {
+            // SAFETY: `used` is non-null and writable.
+            unsafe {
+                *used = required_size;
+            }
+        }
+        if buf.is_null() || buf_size < required_size {
+            return E_INSUFFICIENT_BUFFER;
+        }
+        let provider_addr = *state.provider_fn.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = state.provider_ctx.load(Ordering::Acquire) as *mut c_void;
+        if let Some(addr) = provider_addr
+            && crate::error::may_invoke_guest_callback(addr)
+        {
+            let data = XAsyncProviderData {
+                async_block: block,
+                buffer_size: buf_size,
+                buffer: buf,
+                context: ctx,
+            };
+            let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+            // SAFETY: caller supplied a valid `XAsyncProviderCallback` pointer.
+            let cb: XAsyncProviderCallback = unsafe { std::mem::transmute(addr) };
+            return unsafe { cb(XASYNC_OP_GET_RESULT, &data) };
+        }
+        return S_OK;
+    }
+    if !used.is_null() {
+        // SAFETY: `used` is non-null and writable.
+        unsafe {
+            *used = 0;
+        }
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_create(
+    this: *mut c_void,
+    work: u32,
+    completion: u32,
+    out: *mut XTaskQueueHandle,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xtask_queue_create`.
+    unsafe { win64_xtask_queue_create(work, completion, out) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_create_composite(
+    _this: *mut c_void,
+    _work_port: *mut c_void,
+    _comp_port: *mut c_void,
+    _out: *mut XTaskQueueHandle,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_get_port(
+    _this: *mut c_void,
+    _queue: XTaskQueueHandle,
+    _port: u32,
+    _out: *mut *mut c_void,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_duplicate_handle(
+    this: *mut c_void,
+    queue: XTaskQueueHandle,
+    out: *mut XTaskQueueHandle,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: delegates to `win64_xtask_queue_duplicate_handle`.
+    unsafe { win64_xtask_queue_duplicate_handle(queue, out) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_dispatch(
+    this: *mut c_void,
+    queue: XTaskQueueHandle,
+    port: u32,
+    timeout_ms: u32,
+) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    win64_xtask_queue_dispatch(queue, port, timeout_ms)
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_close_handle(
+    this: *mut c_void,
+    queue: XTaskQueueHandle,
+) {
+    if this.is_null() {
+        return;
+    }
+    win64_xtask_queue_close_handle(queue);
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_submit_callback(
+    this: *mut c_void,
+    queue: XTaskQueueHandle,
+    port: u32,
+    ctx: *mut c_void,
+    cb: *const c_void,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let callback = if cb.is_null() {
+        None
+    } else {
+        // SAFETY: caller supplied a valid `XTaskQueueCallback` pointer.
+        Some(unsafe { std::mem::transmute::<*const c_void, XTaskQueueCallback>(cb) })
+    };
+    // SAFETY: delegates to `win64_xtask_queue_submit_callback`.
+    unsafe { win64_xtask_queue_submit_callback(queue, port, ctx, callback) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_submit_delayed_callback(
+    this: *mut c_void,
+    queue: XTaskQueueHandle,
+    port: u32,
+    delay_ms: u32,
+    ctx: *mut c_void,
+    cb: *const c_void,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let callback = if cb.is_null() {
+        None
+    } else {
+        // SAFETY: caller supplied a valid `XTaskQueueCallback` pointer.
+        Some(unsafe { std::mem::transmute::<*const c_void, XTaskQueueCallback>(cb) })
+    };
+    // SAFETY: delegates to `win64_xtask_queue_submit_delayed_callback`.
+    unsafe { win64_xtask_queue_submit_delayed_callback(queue, port, delay_ms, ctx, callback) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_register_wait_handle(
+    _this: *mut c_void,
+    _queue: XTaskQueueHandle,
+    _port: u32,
+    _wait_handle: *mut c_void,
+    _ctx: *mut c_void,
+    _cb: *const c_void,
+    _token: *mut u64,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_unregister_wait_handle(
+    _this: *mut c_void,
+    _queue: XTaskQueueHandle,
+    _token: u64,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_terminate(
+    this: *mut c_void,
+    queue: XTaskQueueHandle,
+    _wait: bool,
+    ctx: *mut c_void,
+    cb: *const c_void,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if lookup_queue(queue).is_none() {
+        return E_HANDLE;
+    }
+    if !cb.is_null() && crate::error::may_invoke_guest_callback(cb as usize) {
+        let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
+        let term_cb: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void)) =
+            // SAFETY: caller supplied a valid termination callback pointer.
+            unsafe { std::mem::transmute(cb) };
+        unsafe { term_cb(ctx) };
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_register_monitor(
+    this: *mut c_void,
+    queue: XTaskQueueHandle,
+    _ctx: *mut c_void,
+    cb: *const c_void,
+    token: *mut u64,
+) -> i32 {
+    if token.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `token` is non-null and writable.
+    unsafe {
+        std::ptr::write_unaligned(token, 0);
+    }
+    if this.is_null() || cb.is_null() {
+        return E_INVALIDARG;
+    }
+    if lookup_queue(queue).is_none() {
+        return E_HANDLE;
+    }
+    let tok = alloc_provider_token(&NEXT_XTASK_MONITOR_TOKEN, &XTASK_MONITOR_TOKENS);
+    // SAFETY: `token` is non-null and writable.
+    unsafe {
+        std::ptr::write_unaligned(token, tok);
+    }
+    S_OK
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_unregister_monitor(
+    this: *mut c_void,
+    _queue: XTaskQueueHandle,
+    token: u64,
+) {
+    if this.is_null() {
+        return;
+    }
+    let _ = remove_provider_token(&XTASK_MONITOR_TOKENS, token);
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_get_current_process_task_queue(
+    this: *mut c_void,
+    out: *mut XTaskQueueHandle,
+) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: delegates to `win64_xtask_queue_get_current_process_task_queue`.
+    unsafe { win64_xtask_queue_get_current_process_task_queue(out) }
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_task_queue_set_current_process_task_queue(
+    this: *mut c_void,
+    queue: XTaskQueueHandle,
+) {
+    if this.is_null() {
+        return;
+    }
+    win64_xtask_queue_set_current_process_task_queue(queue);
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_thread_is_time_sensitive(this: *mut c_void) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    win64_xthread_is_time_sensitive()
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_thread_set_time_sensitive(
+    this: *mut c_void,
+    flag: bool,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    win64_xthread_set_time_sensitive(flag)
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_thread_assert_not_time_sensitive(this: *mut c_void) {
+    if this.is_null() {
+        return;
+    }
+    win64_xthread_assert_not_time_sensitive();
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xasync_provider_reserved(_this: *mut c_void) -> i32 {
+    E_NOTIMPL
+}
+}
+
+fn xuser_provider_vtbl() -> &'static IXUserProviderVtbl {
+    static VTBL: LazyLock<IXUserProviderVtbl> = LazyLock::new(|| {
+        let mut v = IXUserProviderVtbl {
+            query_interface: xuser_provider_query_interface,
+            add_ref: xuser_provider_add_ref,
+            release: xuser_provider_release,
+            duplicate_handle: xuser_provider_duplicate_handle,
+            close_handle: xuser_provider_close_handle,
+            compare: xuser_provider_compare,
+            get_max_users: xuser_provider_get_max_users,
+            add_async: xuser_provider_add_async,
+            add_result: xuser_provider_add_result,
+            get_local_id: xuser_provider_get_local_id,
+            find_user_by_local_id: xuser_provider_find_user_by_local_id,
+            get_id: xuser_provider_get_id,
+            find_user_by_id: xuser_provider_find_user_by_id,
+            get_is_guest: xuser_provider_get_is_guest,
+            get_state: xuser_provider_get_state,
+            get_gamertag: xuser_provider_get_gamertag,
+            get_gamer_picture_async: xuser_provider_get_gamer_picture_async,
+            get_gamer_picture_result_size: xuser_provider_get_gamer_picture_result_size,
+            get_gamer_picture_result: xuser_provider_get_gamer_picture_result,
+            get_age_group: xuser_provider_get_age_group,
+            check_privilege: xuser_provider_check_privilege,
+            resolve_privilege_with_ui_async: xuser_provider_resolve_privilege_with_ui_async,
+            resolve_privilege_with_ui_result: xuser_provider_resolve_privilege_with_ui_result,
+            get_token_and_signature_async: xuser_provider_get_token_and_signature_async,
+            get_token_and_signature_result_size: xuser_provider_get_token_and_signature_result_size,
+            get_token_and_signature_result: xuser_provider_get_token_and_signature_result,
+            get_token_and_signature_utf16_async: xuser_provider_get_token_and_signature_utf16_async,
+            get_token_and_signature_utf16_result_size:
+                xuser_provider_get_token_and_signature_utf16_result_size,
+            get_token_and_signature_utf16_result:
+                xuser_provider_get_token_and_signature_utf16_result,
+            resolve_issue_with_ui_async: xuser_provider_resolve_issue_with_ui_async,
+            resolve_issue_with_ui_result: xuser_provider_resolve_issue_with_ui_result,
+            resolve_issue_with_ui_utf16_async: xuser_provider_resolve_issue_with_ui_utf16_async,
+            resolve_issue_with_ui_utf16_result: xuser_provider_resolve_issue_with_ui_utf16_result,
+            register_for_change_event: xuser_provider_register_for_change_event,
+            unregister_for_change_event: xuser_provider_unregister_for_change_event,
+        };
+        // SAFETY: `IXUserProviderVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    });
+    &VTBL
+}
+
+fn xuser_gamertag_provider_vtbl() -> &'static IXUserGamertagProviderVtbl {
+    static VTBL: OnceLock<IXUserGamertagProviderVtbl> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IXUserGamertagProviderVtbl {
+            query_interface: xuser_gamertag_query_interface,
+            add_ref: xuser_gamertag_add_ref,
+            release: xuser_gamertag_release,
+            get_gamertag: xuser_gamertag_get_gamertag,
+        };
+        // SAFETY: `IXUserGamertagProviderVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
+
+fn xuser_device_provider_vtbl() -> &'static IXUserDeviceProviderVtbl {
+    static VTBL: OnceLock<IXUserDeviceProviderVtbl> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        let mut v = IXUserDeviceProviderVtbl {
+            query_interface: xuser_device_query_interface,
+            add_ref: xuser_device_add_ref,
+            release: xuser_device_release,
+            find_user_by_device: xuser_device_find_user_by_device,
+            register_for_device_association_changed:
+                xuser_device_register_for_device_association_changed,
+            unregister_for_device_association_changed:
+                xuser_device_unregister_for_device_association_changed,
+        };
+        // SAFETY: `IXUserDeviceProviderVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    })
+}
+
+fn xasync_provider_vtbl() -> &'static IXAsyncProviderVtbl {
+    static VTBL: LazyLock<IXAsyncProviderVtbl> = LazyLock::new(|| {
+        let mut v = IXAsyncProviderVtbl {
+            query_interface: xasync_provider_query_interface,
+            add_ref: xasync_provider_add_ref,
+            release: xasync_provider_release,
+            xasync_get_status: xasync_provider_get_status,
+            xasync_get_result_size: xasync_provider_get_result_size,
+            xasync_cancel: xasync_provider_cancel,
+            xasync_run: xasync_provider_run,
+            xasync_begin: xasync_provider_begin,
+            xasync_begin_alloc: xasync_provider_begin_alloc,
+            xasync_schedule: xasync_provider_schedule,
+            xasync_complete: xasync_provider_complete,
+            xasync_get_result: xasync_provider_get_result,
+            xtask_queue_create: xasync_provider_task_queue_create,
+            xtask_queue_create_composite: xasync_provider_task_queue_create_composite,
+            xtask_queue_get_port: xasync_provider_task_queue_get_port,
+            xtask_queue_duplicate_handle: xasync_provider_task_queue_duplicate_handle,
+            xtask_queue_dispatch: xasync_provider_task_queue_dispatch,
+            xtask_queue_close_handle: xasync_provider_task_queue_close_handle,
+            xtask_queue_submit_callback: xasync_provider_task_queue_submit_callback,
+            xtask_queue_submit_delayed_callback: xasync_provider_task_queue_submit_delayed_callback,
+            xtask_queue_register_wait_handle: xasync_provider_task_queue_register_wait_handle,
+            xtask_queue_unregister_wait_handle: xasync_provider_task_queue_unregister_wait_handle,
+            xtask_queue_terminate: xasync_provider_task_queue_terminate,
+            xtask_queue_register_monitor: xasync_provider_task_queue_register_monitor,
+            xtask_queue_unregister_monitor: xasync_provider_task_queue_unregister_monitor,
+            xtask_queue_get_current_process_task_queue:
+                xasync_provider_task_queue_get_current_process_task_queue,
+            xtask_queue_set_current_process_task_queue:
+                xasync_provider_task_queue_set_current_process_task_queue,
+            xthread_is_time_sensitive: xasync_provider_thread_is_time_sensitive,
+            xthread_set_time_sensitive: xasync_provider_thread_set_time_sensitive,
+            xthread_assert_not_time_sensitive: xasync_provider_thread_assert_not_time_sensitive,
+            reserved: xasync_provider_reserved,
+        };
+        // SAFETY: `IXAsyncProviderVtbl` is a `#[repr(C)]` struct of fn pointers.
+        unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
+        v
+    });
+    &VTBL
+}
+
 nyxia_guest_fn! {
 /// `QueryApiImpl(provider_id, interface_id, ppv_object) -> HRESULT`.
 ///
@@ -1711,6 +4141,45 @@ pub unsafe extern "win64" fn win64_query_api_impl(
         (PROVIDER_XNETWORKING, iid) if iid == IID_XNETWORKING_PROVIDER || iid == IID_IUNKNOWN => {
             let obj = Box::new(XNetworkingProviderObject {
                 lp_vtbl: xnetworking_provider_vtbl(),
+                refcount: AtomicU32::new(1),
+            });
+            Box::into_raw(obj) as *mut c_void
+        }
+        (PROVIDER_XUSER, iid)
+            if iid == IID_XUSER_PROVIDER || iid == PROVIDER_XUSER || iid == IID_IUNKNOWN =>
+        {
+            let obj = Box::new(XUserProviderObject {
+                lp_vtbl: xuser_provider_vtbl(),
+                gamertag_sub: XUserGamertagSubObject {
+                    lp_vtbl: xuser_gamertag_provider_vtbl(),
+                },
+                refcount: AtomicU32::new(1),
+            });
+            Box::into_raw(obj) as *mut c_void
+        }
+        (PROVIDER_XUSER, IID_XUSER_GAMERTAG) => {
+            let obj = Box::into_raw(Box::new(XUserProviderObject {
+                lp_vtbl: xuser_provider_vtbl(),
+                gamertag_sub: XUserGamertagSubObject {
+                    lp_vtbl: xuser_gamertag_provider_vtbl(),
+                },
+                refcount: AtomicU32::new(1),
+            }));
+            // SAFETY: `obj` is a freshly allocated `Box<XUserProviderObject>`.
+            unsafe { std::ptr::addr_of_mut!((*obj).gamertag_sub) as *mut c_void }
+        }
+        (PROVIDER_XUSER_DEVICE, iid)
+            if iid == IID_XUSER_DEVICE || iid == PROVIDER_XUSER_DEVICE || iid == IID_IUNKNOWN =>
+        {
+            let obj = Box::new(XUserDeviceProviderObject {
+                lp_vtbl: xuser_device_provider_vtbl(),
+                refcount: AtomicU32::new(1),
+            });
+            Box::into_raw(obj) as *mut c_void
+        }
+        (PROVIDER_XASYNC, iid) if iid == PROVIDER_XASYNC || iid == IID_IUNKNOWN => {
+            let obj = Box::new(XAsyncProviderObject {
+                lp_vtbl: xasync_provider_vtbl(),
                 refcount: AtomicU32::new(1),
             });
             Box::into_raw(obj) as *mut c_void
@@ -2120,10 +4589,14 @@ pub unsafe extern "win64" fn win64_xasync_get_result_size(
     match &*guard {
         AsyncStatus::Pending => E_PENDING,
         AsyncStatus::Canceled => E_ABORT,
-        AsyncStatus::Completed { payload, .. } => {
+        AsyncStatus::Completed {
+            payload,
+            required_size,
+            ..
+        } => {
             // SAFETY: `buffer_size` is non-null and writable.
             unsafe {
-                *buffer_size = payload.len();
+                *buffer_size = payload.len().max(*required_size);
             }
             S_OK
         }
@@ -2193,7 +4666,8 @@ pub unsafe extern "win64" fn win64_xuser_add_async(
     if unsafe { init_async_block(async_block) }.is_none() {
         return E_FAIL;
     }
-    let handle = alloc_user(SYNTHETIC_XUID) as usize as u64;
+    let profile = local_user_profile();
+    let handle = alloc_user(profile.xuid, profile.local_id) as usize as u64;
     // SAFETY: `async_block` was initialized above.
     unsafe {
         complete_async_block(async_block, S_OK, handle.to_le_bytes().to_vec());
@@ -2226,7 +4700,9 @@ pub unsafe extern "win64" fn win64_xuser_add_result(
     match &*guard {
         AsyncStatus::Pending => E_PENDING,
         AsyncStatus::Canceled => E_ABORT,
-        AsyncStatus::Completed { result, payload } => {
+        AsyncStatus::Completed {
+            result, payload, ..
+        } => {
             if *result != S_OK {
                 return *result;
             }
@@ -2321,7 +4797,7 @@ nyxia_guest_fn! {
 /// `gamertag_used` (if non-null) must be writable.
 pub unsafe extern "win64" fn win64_xuser_get_gamertag(
     user: XUserHandle,
-    _component: u32,
+    component: u32,
     gamertag_size: usize,
     gamertag: *mut u8,
     gamertag_used: *mut usize,
@@ -2329,8 +4805,15 @@ pub unsafe extern "win64" fn win64_xuser_get_gamertag(
     if lookup_user_xuid(user).is_none() {
         return E_HANDLE;
     }
+    if component == XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX {
+        // SAFETY: caller guarantees `gamertag` and `gamertag_used` validity per contract.
+        return unsafe { write_utf8_z_field(b"\0", gamertag_size, gamertag, gamertag_used) };
+    }
+    let profile = local_user_profile();
+    let mut bytes = profile.gamertag.into_bytes();
+    bytes.push(0);
     // SAFETY: caller guarantees `gamertag` and `gamertag_used` validity per contract.
-    unsafe { write_utf8_z_field(SYNTHETIC_GAMERTAG, gamertag_size, gamertag, gamertag_used) }
+    unsafe { write_utf8_z_field(&bytes, gamertag_size, gamertag, gamertag_used) }
 }
 }
 

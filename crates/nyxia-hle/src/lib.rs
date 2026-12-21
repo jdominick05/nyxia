@@ -54,7 +54,11 @@ pub use gamecore::{
     XMemTitleHookAllocOutcome, register_gamecore_exports, xmem_alloc_guest,
     xmem_alloc_through_title_hooks, xmem_free_guest,
 };
-pub use gdk::register_gdk_exports;
+pub use gdk::{
+    DEFAULT_USER_GAMERTAG, DEFAULT_USER_LOCAL_ID, DEFAULT_USER_XUID, LocalUserProfile,
+    MAX_USER_GAMERTAG_BYTES, local_user_profile, register_gdk_exports, sanitize_user_gamertag,
+    set_local_user_profile,
+};
 pub use handles::{
     FileHandleState, HandleObject, HandleTable, HleHandle, INVALID_HANDLE_VALUE, ThreadHandleState,
     WaitableHandle,

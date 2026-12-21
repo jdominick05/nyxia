@@ -502,6 +502,18 @@ impl LaunchSession {
         shader_cache_enabled: bool,
         native_window: Option<NativeWindowTarget>,
     ) -> Self {
+        let config_path = crate::config::resolve_portable_config_path();
+        let (cfg, cfg_status) = crate::config::load_config(&config_path);
+        if matches!(
+            cfg_status,
+            crate::config::ConfigStorageStatus::PortableLoaded(_)
+        ) {
+            nyxia_hle::set_local_user_profile(nyxia_hle::LocalUserProfile {
+                gamertag: cfg.user_profile.gamertag,
+                xuid: cfg.user_profile.xuid,
+                local_id: nyxia_hle::DEFAULT_USER_LOCAL_ID,
+            });
+        }
         let (pipeline_cache_path, shader_cache_path) = resolve_gui_cache_paths(
             shader_cache_enabled,
             pipeline_cache_override,
