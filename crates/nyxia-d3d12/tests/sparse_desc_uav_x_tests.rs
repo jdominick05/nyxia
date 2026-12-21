@@ -1327,6 +1327,7 @@ fn sparse_graphics_cbv_and_sampler_tables_copy_and_replay() {
             vs_words: Arc::new(Vec::new()),
             ps_words: Arc::new(Vec::new()),
             vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
             render_targets: rts.to_vec(),
             depth_format: None,
             depth: DepthState::default(),

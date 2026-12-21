@@ -480,6 +480,7 @@ fn make_gfx_pso(
         vs_words: Arc::new(Vec::new()),
         ps_words: Arc::new(Vec::new()),
         vertices: Vec::new(),
+        per_instance_slots: Vec::new(),
         render_targets: Vec::new(),
         depth_format: None,
         depth: DepthState::default(),

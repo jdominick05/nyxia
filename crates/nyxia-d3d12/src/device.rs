@@ -188,14 +188,16 @@ use crate::types::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-    D3D12_QUERY_HEAP_DESC, D3D12_RASTERIZER_DESC, D3D12_RENDER_TARGET_VIEW_DESC,
-    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_ALLOCATION_INFO1, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
-    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED, D3D12_PRIMITIVE_TOPOLOGY_TYPE_XBOX_QUAD,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE_XBOX_RECTANGLE, D3D12_QUERY_HEAP_DESC, D3D12_RASTERIZER_DESC,
+    D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_ALLOCATION_INFO1,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
     D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY,
     D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES,
     D3D12_RT_FORMAT_ARRAY, D3D12_SAMPLER_DESC, D3D12_SAMPLER_DESC_X, D3D12_SAMPLER_DESC2,
@@ -1011,8 +1013,12 @@ impl Drop for DeviceState {
                     }
                 }
             } else {
+                for (_, (_, backing)) in inline_textures.drain() {
+                    if let Some(b) = backing.as_ref() {
+                        b.mark_destroyed();
+                    }
+                }
                 inline_views.clear();
-                inline_textures.clear();
             }
         }
     }
@@ -2491,6 +2497,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             ds1_bounds: false,
             ib_cut: 0,
             rts_count: d.num_render_targets,
+            rejected_topo: None,
             hr: E_INVALIDARG,
         });
         return Err(E_INVALIDARG);
@@ -2504,6 +2511,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             ds1_bounds: false,
             ib_cut: 0,
             rts_count: d.num_render_targets,
+            rejected_topo: None,
             hr: E_INVALIDARG,
         });
         return Err(E_INVALIDARG);
@@ -2518,6 +2526,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             ds1_bounds: false,
             ib_cut: 0,
             rts_count: d.num_render_targets,
+            rejected_topo: None,
             hr: E_INVALIDARG,
         });
         return Err(E_INVALIDARG);
@@ -2668,6 +2677,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     let ps_words = ps_compiled.words;
 
     let mut vertices = Vec::new();
+    let mut per_instance_slots = Vec::new();
     if d.input_layout.num_elements > 0 && !d.input_layout.input_element_descs.is_null() {
         // SAFETY: Caller passes `num_elements` valid `D3D12_INPUT_ELEMENT_DESC` structs.
         let elems = unsafe {
@@ -2695,6 +2705,9 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                 elem.aligned_byte_offset
             };
             slot_offsets.insert(elem.input_slot, offset + vertex_format_byte_size(vfmt));
+            if elem.input_slot_class == 1 && !per_instance_slots.contains(&elem.input_slot) {
+                per_instance_slots.push(elem.input_slot);
+            }
             vertices.push(VertexElement::new(
                 idx as u32,
                 elem.input_slot,
@@ -2847,6 +2860,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         vs_words,
         ps_words,
         vertices,
+        per_instance_slots,
         render_targets,
         depth_format,
         depth,
@@ -2951,6 +2965,7 @@ struct CreatePipelineStateTrace {
     ds1_bounds: bool,
     ib_cut: u32,
     rts_count: u32,
+    rejected_topo: Option<u32>,
 }
 
 impl CreatePipelineStateTrace {
@@ -2975,6 +2990,7 @@ impl CreatePipelineStateTrace {
             ds1_bounds: self.ds1_bounds,
             ib_cut: self.ib_cut,
             rts_count: self.rts_count,
+            rejected_topo: self.rejected_topo,
             hr,
         });
     }
@@ -3006,6 +3022,7 @@ struct ParsedPipelineStateStream {
 unsafe fn parse_pipeline_state_stream(
     base: *const u8,
     size_in_bytes: usize,
+    origin: DeviceOrigin,
     trace: &mut CreatePipelineStateTrace,
 ) -> Result<ParsedPipelineStateStream, HRESULT> {
     const DS_FAMILY_MASK: u32 = (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL)
@@ -3155,7 +3172,17 @@ unsafe fn parse_pipeline_state_stream(
                         | D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE => {
                             out.primitive_topology = Some(topo);
                         }
+                        D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED
+                        | D3D12_PRIMITIVE_TOPOLOGY_TYPE_XBOX_RECTANGLE
+                        | D3D12_PRIMITIVE_TOPOLOGY_TYPE_XBOX_QUAD
+                            if origin == DeviceOrigin::Xbox =>
+                        {
+                            out.primitive_topology = Some(topo);
+                        }
                         D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH => {
+                            if trace.reject_reason.is_none() {
+                                trace.rejected_topo = Some(topo);
+                            }
                             trace.note_first_unsupported(
                                 "unsupported_patch_topology",
                                 subobject_type,
@@ -3163,6 +3190,7 @@ unsafe fn parse_pipeline_state_stream(
                             out.saw_unsupported = true;
                         }
                         _ => {
+                            trace.rejected_topo = Some(topo);
                             trace.set_reject("invalid_desc", Some(subobject_type));
                             return Err(E_INVALIDARG);
                         }
@@ -3338,14 +3366,20 @@ unsafe fn create_pipeline_state_inner(
         return E_INVALIDARG;
     }
 
-    let parsed =
-        match unsafe { parse_pipeline_state_stream(base, stream_desc.size_in_bytes, trace) } {
-            Ok(parsed) => parsed,
-            Err(hr) => {
-                trace.emit_reject(slot, trace.reject_reason.unwrap_or("invalid_desc"), hr);
-                return hr;
-            }
-        };
+    let parsed = match unsafe {
+        parse_pipeline_state_stream(
+            base,
+            stream_desc.size_in_bytes,
+            dev.state.device_origin,
+            trace,
+        )
+    } {
+        Ok(parsed) => parsed,
+        Err(hr) => {
+            trace.emit_reject(slot, trace.reject_reason.unwrap_or("invalid_desc"), hr);
+            return hr;
+        }
+    };
 
     let has_cs = parsed.seen_mask & (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) != 0;
     let has_gfx_shader = parsed.effective_shader_mask & GFX_SHADER_MASK != 0;
@@ -9148,7 +9182,7 @@ fn resolve_or_create_xbox_texture(
         mip_levels: key.mip_levels,
     };
     let backing = backing_spec.map(|(base_addr, layout, query)| {
-        Arc::new(XboxTextureGuestBacking::new(
+        let b = Arc::new(XboxTextureGuestBacking::new(
             base_addr,
             layout,
             query,
@@ -9156,7 +9190,17 @@ fn resolve_or_create_xbox_texture(
             format,
             tex_id,
             tex_desc.initial_state,
-        ))
+        ));
+        if !tex_desc.usage.render_target
+            && !tex_desc.usage.depth_stencil
+            && !tex_desc.usage.unordered_access
+            && is_linear_texture_layout(gantry_rd.layout)
+        {
+            state
+                .upload_tracker
+                .register_inline_xbox_texture(&state.host, &b);
+        }
+        b
     });
     cache.insert(key, (entry, backing.clone()));
     // Release the inline cache mutex before submitting any GPU upload.
@@ -24236,7 +24280,15 @@ mod tests {
         align_stream(&mut unk23, 8);
         let mut t = CreatePipelineStateTrace::default();
         assert_eq!(
-            unsafe { parse_pipeline_state_stream(unk23.as_ptr(), unk23.len(), &mut t) }.err(),
+            unsafe {
+                parse_pipeline_state_stream(
+                    unk23.as_ptr(),
+                    unk23.len(),
+                    DeviceOrigin::Windows,
+                    &mut t,
+                )
+            }
+            .err(),
             Some(E_INVALIDARG)
         );
         assert_eq!(t.reject_reason, Some("unknown_subobject"));
@@ -24261,7 +24313,12 @@ mod tests {
         align_stream(&mut bounds_stream, STREAM_ALIGN);
         let mut t = CreatePipelineStateTrace::default();
         let parsed = unsafe {
-            parse_pipeline_state_stream(bounds_stream.as_ptr(), bounds_stream.len(), &mut t)
+            parse_pipeline_state_stream(
+                bounds_stream.as_ptr(),
+                bounds_stream.len(),
+                DeviceOrigin::Windows,
+                &mut t,
+            )
         }
         .expect("parses with saw_unsupported");
         assert!(parsed.saw_unsupported);
@@ -24282,9 +24339,15 @@ mod tests {
         append_u32(&mut ib_stream, 2);
         align_stream(&mut ib_stream, STREAM_ALIGN);
         let mut t = CreatePipelineStateTrace::default();
-        let parsed =
-            unsafe { parse_pipeline_state_stream(ib_stream.as_ptr(), ib_stream.len(), &mut t) }
-                .expect("parses with saw_unsupported");
+        let parsed = unsafe {
+            parse_pipeline_state_stream(
+                ib_stream.as_ptr(),
+                ib_stream.len(),
+                DeviceOrigin::Windows,
+                &mut t,
+            )
+        }
+        .expect("parses with saw_unsupported");
         assert!(parsed.saw_unsupported);
         assert_eq!(t.ib_cut, 2);
         assert_eq!(t.reject_reason, Some("unsupported_ib_strip_cut"));
@@ -24307,8 +24370,15 @@ mod tests {
         append_u32(&mut dup_stream, 1);
         let mut t = CreatePipelineStateTrace::default();
         assert_eq!(
-            unsafe { parse_pipeline_state_stream(dup_stream.as_ptr(), dup_stream.len(), &mut t) }
-                .err(),
+            unsafe {
+                parse_pipeline_state_stream(
+                    dup_stream.as_ptr(),
+                    dup_stream.len(),
+                    DeviceOrigin::Windows,
+                    &mut t,
+                )
+            }
+            .err(),
             Some(E_INVALIDARG)
         );
         assert_eq!(t.reject_reason, Some("duplicate_subobject"));
@@ -24342,7 +24412,12 @@ mod tests {
         append_u32(&mut patch_rt_stream, D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH);
         let mut t = CreatePipelineStateTrace::default();
         let parsed = unsafe {
-            parse_pipeline_state_stream(patch_rt_stream.as_ptr(), patch_rt_stream.len(), &mut t)
+            parse_pipeline_state_stream(
+                patch_rt_stream.as_ptr(),
+                patch_rt_stream.len(),
+                DeviceOrigin::Windows,
+                &mut t,
+            )
         }
         .expect("parses with saw_unsupported");
         assert!(parsed.saw_unsupported);
@@ -24352,5 +24427,105 @@ mod tests {
             t.reject_subobj,
             Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY)
         );
+        assert_eq!(t.rejected_topo, Some(D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH));
+
+        // Console primitive topology types (0, 19, 32): accepted on Xbox, rejected on Windows.
+        for topo in [
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_XBOX_RECTANGLE,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_XBOX_QUAD,
+        ] {
+            let mut stream = Vec::new();
+            append_u32(
+                &mut stream,
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            );
+            append_u32(&mut stream, topo);
+            let mut tx = CreatePipelineStateTrace::default();
+            let parsed = unsafe {
+                parse_pipeline_state_stream(
+                    stream.as_ptr(),
+                    stream.len(),
+                    DeviceOrigin::Xbox,
+                    &mut tx,
+                )
+            }
+            .expect("Xbox must accept console primitive topology type");
+            assert!(!parsed.saw_unsupported);
+            assert_eq!(parsed.primitive_topology, Some(topo));
+            assert_eq!(
+                d3d12_topology_type_to_gantry(topo),
+                gantry_host_api::pipeline::PrimitiveTopology::TriangleList
+            );
+            assert_eq!(tx.rejected_topo, None);
+
+            let mut tw = CreatePipelineStateTrace::default();
+            assert_eq!(
+                unsafe {
+                    parse_pipeline_state_stream(
+                        stream.as_ptr(),
+                        stream.len(),
+                        DeviceOrigin::Windows,
+                        &mut tw,
+                    )
+                }
+                .err(),
+                Some(E_INVALIDARG),
+                "Windows must reject console topology {topo}"
+            );
+            assert_eq!(tw.reject_reason, Some("invalid_desc"));
+            assert_eq!(
+                tw.reject_subobj,
+                Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY)
+            );
+            assert_eq!(tw.rejected_topo, Some(topo));
+        }
+
+        // Unknown topology values remain rejected on both Xbox and Windows with rejected_topo set.
+        for bad_topo in [5u32, 18, 33, 999] {
+            let mut stream = Vec::new();
+            append_u32(
+                &mut stream,
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            );
+            append_u32(&mut stream, bad_topo);
+            for origin in [DeviceOrigin::Xbox, DeviceOrigin::Windows] {
+                let mut t = CreatePipelineStateTrace::default();
+                assert_eq!(
+                    unsafe {
+                        parse_pipeline_state_stream(stream.as_ptr(), stream.len(), origin, &mut t)
+                    }
+                    .err(),
+                    Some(E_INVALIDARG)
+                );
+                assert_eq!(t.reject_reason, Some("invalid_desc"));
+                assert_eq!(
+                    t.reject_subobj,
+                    Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY)
+                );
+                assert_eq!(t.rejected_topo, Some(bad_topo));
+            }
+        }
+
+        // If an earlier unsupported subobject already set reject_reason, later PATCH does not overwrite rejected_topo.
+        let mut earlier_then_patch = ib_stream.clone();
+        append_u32(
+            &mut earlier_then_patch,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+        );
+        append_u32(&mut earlier_then_patch, D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH);
+        let mut t = CreatePipelineStateTrace::default();
+        let parsed = unsafe {
+            parse_pipeline_state_stream(
+                earlier_then_patch.as_ptr(),
+                earlier_then_patch.len(),
+                DeviceOrigin::Xbox,
+                &mut t,
+            )
+        }
+        .expect("parses with saw_unsupported");
+        assert!(parsed.saw_unsupported);
+        assert_eq!(t.reject_reason, Some("unsupported_ib_strip_cut"));
+        assert_eq!(t.rejected_topo, None);
     }
 }

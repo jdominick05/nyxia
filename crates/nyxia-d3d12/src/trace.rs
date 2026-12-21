@@ -3910,15 +3910,17 @@ pub(crate) struct PsoStreamRejectDetail {
     pub(crate) ds1_bounds: bool,
     pub(crate) ib_cut: u32,
     pub(crate) rts_count: u32,
+    pub(crate) rejected_topo: Option<u32>,
     pub(crate) hr: HRESULT,
 }
 
-/// Dedup key for `pso_stream_reject` covering `(reason, subobject_type, mask, hr)`.
+/// Dedup key for `pso_stream_reject` covering `(reason, subobject_type, mask, rejected_topo, hr)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PsoStreamRejectKey {
     reason: &'static str,
     subobject_type: Option<u32>,
     mask: u32,
+    rejected_topo: Option<u32>,
     hr: HRESULT,
 }
 
@@ -3928,6 +3930,7 @@ impl PsoStreamRejectKey {
             reason: detail.reason,
             subobject_type: detail.subobject_type,
             mask: detail.mask,
+            rejected_topo: detail.rejected_topo,
             hr: detail.hr,
         }
     }
@@ -3955,6 +3958,9 @@ pub(crate) fn format_pso_stream_reject_trace(detail: &PsoStreamRejectDetail) -> 
         detail.rts_count,
         format_hr(detail.hr)
     );
+    if let Some(topo) = detail.rejected_topo {
+        let _ = write!(&mut out, " topo={topo}");
+    }
     out
 }
 
@@ -4580,6 +4586,8 @@ pub(crate) struct DrawDiagInfo {
     pub(crate) wmask0: u8,
     /// Whether any vertex input element in the bound PSO uses an integer (`Uint*`/`Sint*`) format.
     pub(crate) int_vfmt: bool,
+    /// Raw guest `D3D_PRIMITIVE_TOPOLOGY` value last set via `IASetPrimitiveTopology`.
+    pub(crate) raw_topo: u32,
     /// First bound viewport `(x, y, width, height)`, if any.
     pub(crate) vp0: Option<(i32, i32, u32, u32)>,
     /// First bound scissor rect `(x, y, width, height)`, if any.
@@ -4595,7 +4603,7 @@ pub(crate) struct DrawDiagInfo {
 #[must_use]
 pub(crate) fn format_cmdlist_draw_diag(info: &DrawDiagInfo) -> String {
     let mut line = format!(
-        "[nyxia-d3d12] cmdlist_draw ordinal={} kind={} count={} instances={} first={} base_vertex={} pso={} root_sig={} rtvs={} dsv={} vbs=0x{:x} ib={} vp={} sc={} roots={{const={},desc={},tbl={}}} cull={} front_ccw={} depth_test={} stencil_test={} stencil_ref={} blend0={} wmask0=0x{:x} int_vfmt={}",
+        "[nyxia-d3d12] cmdlist_draw ordinal={} kind={} count={} instances={} first={} base_vertex={} pso={} root_sig={} rtvs={} dsv={} vbs=0x{:x} ib={} vp={} sc={} roots={{const={},desc={},tbl={}}} cull={} front_ccw={} depth_test={} stencil_test={} stencil_ref={} blend0={} wmask0=0x{:x} int_vfmt={} raw_topo={}",
         info.ordinal,
         info.kind,
         info.count,
@@ -4621,6 +4629,7 @@ pub(crate) fn format_cmdlist_draw_diag(info: &DrawDiagInfo) -> String {
         info.blend0,
         info.wmask0,
         info.int_vfmt,
+        info.raw_topo,
     );
     if let Some((w, h)) = info.first_rtv_dims {
         let _ = write!(&mut line, " rtv0={w}x{h}");
@@ -4665,6 +4674,106 @@ pub(crate) fn trace_cmdlist_draw_diag(info: &DrawDiagInfo) {
     }
     static EMITTED: AtomicU32 = AtomicU32::new(0);
     emit_cmdlist_draw_diag_with(&EMITTED, info, |line| eprintln!("{line}"));
+}
+
+/// Process-wide cap on console topology fallback diagnostic trace lines.
+pub(crate) const MAX_CMDLIST_TOPO_FALLBACK_TRACE_LINES: u32 = 32;
+
+/// Pure formatter for a privacy-safe `cmdlist_topo_fallback` trace line.
+#[must_use]
+pub(crate) fn format_cmdlist_topo_fallback_trace(topo: u32, reason: &'static str) -> String {
+    format!("[nyxia-d3d12] cmdlist_topo_fallback topo={topo} reason={reason}")
+}
+
+fn emit_cmdlist_topo_fallback_with(
+    counter: &AtomicU32,
+    topo: u32,
+    reason: &'static str,
+    emit: impl FnOnce(String),
+) {
+    if !take_saturating_trace_budget(counter, MAX_CMDLIST_TOPO_FALLBACK_TRACE_LINES) {
+        return;
+    }
+    emit(format_cmdlist_topo_fallback_trace(topo, reason));
+}
+
+/// Emit one bounded `cmdlist_topo_fallback` trace line (capped at 32 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_topo_fallback(topo: u32, reason: &'static str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_cmdlist_topo_fallback_with(&EMITTED, topo, reason, |line| eprintln!("{line}"));
+}
+
+/// Process-wide cap on Xbox UMA texture dirty-flush trace lines.
+pub(crate) const MAX_XBOX_UMA_TEX_FLUSH_TRACE_LINES: u32 = 32;
+
+/// Pure formatter for a privacy-safe `xbox_uma_tex_flush` trace line.
+#[must_use]
+pub(crate) fn format_xbox_uma_tex_flush_trace(
+    tex_id: u64,
+    width: u32,
+    height: u32,
+    dxgi_format: u32,
+    bytes: u64,
+    inline: bool,
+) -> String {
+    format!(
+        "[nyxia-d3d12] xbox_uma_tex_flush tex_id={tex_id} dims={width}x{height} fmt={dxgi_format} bytes={bytes} inline={inline}"
+    )
+}
+
+fn emit_xbox_uma_tex_flush_with(
+    counter: &AtomicU32,
+    tex_id: u64,
+    width: u32,
+    height: u32,
+    dxgi_format: u32,
+    bytes: u64,
+    inline: bool,
+    emit: impl FnOnce(String),
+) {
+    if !take_saturating_trace_budget(counter, MAX_XBOX_UMA_TEX_FLUSH_TRACE_LINES) {
+        return;
+    }
+    emit(format_xbox_uma_tex_flush_trace(
+        tex_id,
+        width,
+        height,
+        dxgi_format,
+        bytes,
+        inline,
+    ));
+}
+
+/// Emit one bounded `xbox_uma_tex_flush` trace line (capped at 32 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_xbox_uma_tex_flush(
+    tex_id: u64,
+    width: u32,
+    height: u32,
+    dxgi_format: u32,
+    bytes: u64,
+    inline: bool,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_xbox_uma_tex_flush_with(
+        &EMITTED,
+        tex_id,
+        width,
+        height,
+        dxgi_format,
+        bytes,
+        inline,
+        |line| eprintln!("{line}"),
+    );
 }
 
 /// Bounded, address-free diagnostic snapshot for an accepted compute dispatch.
@@ -6473,6 +6582,7 @@ mod tests {
             blend0: true,
             wmask0: 0x7,
             int_vfmt: true,
+            raw_topo: 4,
             vp0: Some((10, 20, 1920, 1080)),
             sc0: Some((0, 0, 1920, 1080)),
             rtv0_tex_id: Some(42),
@@ -6480,7 +6590,7 @@ mod tests {
         let inst_line = format_cmdlist_draw_diag(&instanced);
         assert_eq!(
             inst_line,
-            "[nyxia-d3d12] cmdlist_draw ordinal=1 kind=instanced count=3 instances=1 first=0 base_vertex=0 pso=true root_sig=true rtvs=1 dsv=false vbs=0x0 ib=false vp=1 sc=1 roots={const=1,desc=2,tbl=3} cull=back front_ccw=true depth_test=true stencil_test=true stencil_ref=7 blend0=true wmask0=0x7 int_vfmt=true rtv0=1920x1080 vp0=10,20,1920x1080 sc0=0,0,1920x1080 rtv0_tex=42"
+            "[nyxia-d3d12] cmdlist_draw ordinal=1 kind=instanced count=3 instances=1 first=0 base_vertex=0 pso=true root_sig=true rtvs=1 dsv=false vbs=0x0 ib=false vp=1 sc=1 roots={const=1,desc=2,tbl=3} cull=back front_ccw=true depth_test=true stencil_test=true stencil_ref=7 blend0=true wmask0=0x7 int_vfmt=true raw_topo=4 rtv0=1920x1080 vp0=10,20,1920x1080 sc0=0,0,1920x1080 rtv0_tex=42"
         );
 
         let indexed = DrawDiagInfo {
@@ -6510,6 +6620,7 @@ mod tests {
             blend0: false,
             wmask0: 0x0,
             int_vfmt: false,
+            raw_topo: 17,
             vp0: None,
             sc0: None,
             rtv0_tex_id: None,
@@ -6517,7 +6628,7 @@ mod tests {
         let idx_line = format_cmdlist_draw_diag(&indexed);
         assert_eq!(
             idx_line,
-            "[nyxia-d3d12] cmdlist_draw ordinal=42 kind=indexed count=36 instances=4 first=12 base_vertex=-5 pso=false root_sig=false rtvs=0 dsv=true vbs=0x5 ib=true vp=0 sc=2 roots={const=0,desc=0,tbl=0} cull=none front_ccw=false depth_test=false stencil_test=false stencil_ref=0 blend0=false wmask0=0x0 int_vfmt=false"
+            "[nyxia-d3d12] cmdlist_draw ordinal=42 kind=indexed count=36 instances=4 first=12 base_vertex=-5 pso=false root_sig=false rtvs=0 dsv=true vbs=0x5 ib=true vp=0 sc=2 roots={const=0,desc=0,tbl=0} cull=none front_ccw=false depth_test=false stencil_test=false stencil_ref=0 blend0=false wmask0=0x0 int_vfmt=false raw_topo=17"
         );
 
         for line in [&inst_line, &idx_line] {
@@ -6598,6 +6709,42 @@ mod tests {
 
         // Disabled emitter must be a safe zero-work no-op.
         trace_cmdlist_draw_diag(&indexed);
+
+        // cmdlist_topo_fallback: format + cap 32.
+        let topo_counter = AtomicU32::new(0);
+        let mut topo_emitted = Vec::new();
+        for _ in 0..(MAX_CMDLIST_TOPO_FALLBACK_TRACE_LINES + 5) {
+            emit_cmdlist_topo_fallback_with(&topo_counter, 17, "no_readable_vb", |l| {
+                topo_emitted.push(l);
+            });
+        }
+        assert_eq!(
+            topo_emitted.len(),
+            MAX_CMDLIST_TOPO_FALLBACK_TRACE_LINES as usize
+        );
+        assert_eq!(
+            topo_emitted[0],
+            "[nyxia-d3d12] cmdlist_topo_fallback topo=17 reason=no_readable_vb"
+        );
+        trace_cmdlist_topo_fallback(17, "no_readable_vb");
+
+        // xbox_uma_tex_flush: format + cap 32.
+        let uma_counter = AtomicU32::new(0);
+        let mut uma_emitted = Vec::new();
+        for _ in 0..(MAX_XBOX_UMA_TEX_FLUSH_TRACE_LINES + 5) {
+            emit_xbox_uma_tex_flush_with(&uma_counter, 99, 64, 32, 28, 8192, true, |l| {
+                uma_emitted.push(l);
+            });
+        }
+        assert_eq!(
+            uma_emitted.len(),
+            MAX_XBOX_UMA_TEX_FLUSH_TRACE_LINES as usize
+        );
+        assert_eq!(
+            uma_emitted[0],
+            "[nyxia-d3d12] xbox_uma_tex_flush tex_id=99 dims=64x32 fmt=28 bytes=8192 inline=true"
+        );
+        trace_xbox_uma_tex_flush(99, 64, 32, 28, 8192, true);
     }
 
     #[test]
@@ -7620,6 +7767,7 @@ mod tests {
             ds1_bounds: true,
             ib_cut: 0,
             rts_count: 1,
+            rejected_topo: None,
             hr: E_NOTIMPL,
         };
         let r_bounds_line = format_pso_stream_reject_trace(&r_bounds);
@@ -7635,6 +7783,7 @@ mod tests {
             ds1_bounds: false,
             ib_cut: 2,
             rts_count: 2,
+            rejected_topo: None,
             hr: E_NOTIMPL,
         };
         let r_ib_line = format_pso_stream_reject_trace(&r_ib);
@@ -7650,6 +7799,7 @@ mod tests {
             ds1_bounds: false,
             ib_cut: 0,
             rts_count: 0,
+            rejected_topo: None,
             hr: E_INVALIDARG,
         };
         let r_unk_line = format_pso_stream_reject_trace(&r_unk);
@@ -7665,6 +7815,7 @@ mod tests {
             ds1_bounds: false,
             ib_cut: 0,
             rts_count: 1,
+            rejected_topo: None,
             hr: E_INVALIDARG,
         };
         let r_missing_ps_line = format_pso_stream_reject_trace(&r_missing_ps);
@@ -7672,16 +7823,35 @@ mod tests {
             r_missing_ps_line,
             "[nyxia-d3d12] pso_stream_reject slot=10 reason=missing_ps subobj=none mask=0x0 ds1_bounds=false ib_cut=0 rts=1 hr=0x80070057 (E_INVALIDARG)"
         );
+        let r_topo_19 = PsoStreamRejectDetail {
+            slot: 47,
+            reason: "invalid_desc",
+            subobject_type: Some(14),
+            mask: 0x4000,
+            ds1_bounds: false,
+            ib_cut: 0,
+            rts_count: 0,
+            rejected_topo: Some(19),
+            hr: E_INVALIDARG,
+        };
+        assert_eq!(
+            format_pso_stream_reject_trace(&r_topo_19),
+            "[nyxia-d3d12] pso_stream_reject slot=47 reason=invalid_desc subobj=14 mask=0x4000 ds1_bounds=false ib_cut=0 rts=0 hr=0x80070057 (E_INVALIDARG) topo=19"
+        );
+        let r_topo_32 = PsoStreamRejectDetail {
+            rejected_topo: Some(32),
+            ..r_topo_19
+        };
         let reject_seen = Mutex::new(HashSet::new());
         let mut reject_emitted = 0usize;
         for _ in 0..10 {
             emit_pso_stream_reject_with(&reject_seen, &r_bounds, |_| reject_emitted += 1);
         }
         assert_eq!(reject_emitted, 1);
-        for d in [&r_ib, &r_unk, &r_missing_ps] {
+        for d in [&r_ib, &r_unk, &r_missing_ps, &r_topo_19, &r_topo_32] {
             emit_pso_stream_reject_with(&reject_seen, d, |_| reject_emitted += 1);
         }
-        assert_eq!(reject_emitted, 4);
+        assert_eq!(reject_emitted, 6);
         let reject_cap_seen = Mutex::new(HashSet::new());
         let mut reject_cap_emitted = 0usize;
         for mask in 0..(MAX_PSO_STREAM_REJECT_TRACE_SIGS as u32 + 16) {
@@ -7693,6 +7863,7 @@ mod tests {
                 ds1_bounds: false,
                 ib_cut: 0,
                 rts_count: 0,
+                rejected_topo: None,
                 hr: E_NOTIMPL,
             };
             emit_pso_stream_reject_with(&reject_cap_seen, &d, |_| reject_cap_emitted += 1);

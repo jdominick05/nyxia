@@ -55,6 +55,8 @@ pub struct GraphicsPipelineTemplate {
     pub ps_words: Arc<Vec<u32>>,
     /// Vertex input elements.
     pub vertices: Vec<VertexElement>,
+    /// Input-assembler buffer slots declared with per-instance step rate (`input_slot_class == 1`).
+    pub per_instance_slots: Vec<u32>,
     /// Render target states.
     pub render_targets: Vec<RenderTargetState>,
     /// Optional depth format.
@@ -707,6 +709,7 @@ mod tests {
             vs_words: Arc::new(vec![0x0723_0203u32]),
             ps_words: Arc::new(vec![0x0723_0203u32]),
             vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
             render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
             depth_format: None,
             depth: DepthState::default(),
@@ -739,6 +742,7 @@ mod tests {
             vs_words: Arc::new(vec![0x0723_0203u32]),
             ps_words: Arc::new(vec![0x0723_0203u32]),
             vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
             render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
             depth_format: None,
             depth: DepthState::default(),
