@@ -447,12 +447,27 @@ impl PortQueue {
         }
     }
 
-    fn shutdown(&self) {
+    fn terminate(&self, wait: bool) {
         self.closed.store(true, Ordering::Release);
-        self.cv.notify_all();
-        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
+        {
+            let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clear();
         }
+        self.cv.notify_all();
+        if wait {
+            let mut w = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(handle) = w.take() {
+                if handle.thread().id() != thread::current().id() {
+                    let _ = handle.join();
+                } else {
+                    *w = Some(handle);
+                }
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        self.terminate(true);
     }
 }
 
@@ -543,6 +558,7 @@ struct AsyncOpState {
     cv: Condvar,
     provider_fn: Mutex<Option<usize>>,
     provider_ctx: AtomicUsize,
+    identity: AtomicUsize,
     work_fn: Mutex<Option<usize>>,
 }
 
@@ -553,6 +569,7 @@ impl AsyncOpState {
             cv: Condvar::new(),
             provider_fn: Mutex::new(None),
             provider_ctx: AtomicUsize::new(0),
+            identity: AtomicUsize::new(0),
             work_fn: Mutex::new(None),
         })
     }
@@ -636,7 +653,7 @@ unsafe fn complete_async_block_with_size(
     };
     {
         let mut guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*guard, AsyncStatus::Canceled) {
+        if !matches!(*guard, AsyncStatus::Pending) {
             return;
         }
         *guard = AsyncStatus::Completed {
@@ -3339,8 +3356,10 @@ unsafe extern "win64" fn xasync_run_work_trampoline(context: *mut c_void, _cance
     } else {
         S_OK
     };
-    // SAFETY: `block` is valid and initialized.
-    unsafe { complete_async_block(block, hr, Vec::new()) };
+    if hr != E_PENDING {
+        // SAFETY: `block` is valid and initialized; first-terminal-wins prevents overwrite.
+        unsafe { complete_async_block_with_size(block, hr, Vec::new(), 0) };
+    }
 }
 }
 
@@ -3503,7 +3522,7 @@ unsafe extern "win64" fn xasync_provider_begin(
     this: *mut c_void,
     block: *mut XAsyncBlock,
     ctx: *mut c_void,
-    _identity: *const c_void,
+    identity: *const c_void,
     _name: *const u8,
     provider: *const c_void,
 ) -> i32 {
@@ -3518,6 +3537,7 @@ unsafe extern "win64" fn xasync_provider_begin(
         return E_FAIL;
     };
     state.provider_ctx.store(ctx as usize, Ordering::Release);
+    state.identity.store(identity as usize, Ordering::Release);
     *state.provider_fn.lock().unwrap_or_else(|e| e.into_inner()) =
         (!provider.is_null()).then_some(provider as usize);
     if !provider.is_null() && crate::error::may_invoke_guest_callback(provider as usize) {
@@ -3530,7 +3550,11 @@ unsafe extern "win64" fn xasync_provider_begin(
         let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         // SAFETY: caller supplied a valid `XAsyncProviderCallback` pointer.
         let cb: XAsyncProviderCallback = unsafe { std::mem::transmute(provider) };
-        return unsafe { cb(XASYNC_OP_BEGIN, &data) };
+        let hr = unsafe { cb(XASYNC_OP_BEGIN, &data) };
+        if hr < 0 {
+            // SAFETY: match reference `XAsyncBegin`: complete block with failure and return `S_OK`.
+            unsafe { complete_async_block_with_size(block, hr, Vec::new(), 0) };
+        }
     }
     S_OK
 }
@@ -3596,11 +3620,12 @@ unsafe extern "win64" fn xasync_provider_complete(
     hr: i32,
     size: usize,
 ) {
-    if this.is_null() || block.is_null() {
+    if this.is_null() || block.is_null() || hr == E_PENDING {
         return;
     }
+    let required_size = if hr < 0 { 0 } else { size };
     // SAFETY: `block` is non-null and initialized.
-    unsafe { complete_async_block_with_size(block, hr, Vec::new(), size) };
+    unsafe { complete_async_block_with_size(block, hr, Vec::new(), required_size) };
 }
 }
 
@@ -3608,7 +3633,7 @@ nyxia_guest_fn! {
 unsafe extern "win64" fn xasync_provider_get_result(
     this: *mut c_void,
     block: *mut XAsyncBlock,
-    _identity: *const c_void,
+    identity: *const c_void,
     buf_size: usize,
     buf: *mut c_void,
     used: *mut usize,
@@ -3623,6 +3648,10 @@ unsafe extern "win64" fn xasync_provider_get_result(
     let Some(state) = (unsafe { lookup_async_block(block) }) else {
         return E_INVALIDARG;
     };
+    let expected_identity = state.identity.load(Ordering::Acquire);
+    if expected_identity != 0 && expected_identity != identity as usize {
+        return E_INVALIDARG;
+    }
     let (result, payload, required_size) = {
         let guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
         match &*guard {
@@ -3842,16 +3871,18 @@ nyxia_guest_fn! {
 unsafe extern "win64" fn xasync_provider_task_queue_terminate(
     this: *mut c_void,
     queue: XTaskQueueHandle,
-    _wait: bool,
+    wait: bool,
     ctx: *mut c_void,
     cb: *const c_void,
 ) -> i32 {
     if this.is_null() {
         return E_INVALIDARG;
     }
-    if lookup_queue(queue).is_none() {
+    let Some(state) = lookup_queue(queue) else {
         return E_HANDLE;
-    }
+    };
+    state.work.terminate(wait);
+    state.completion.terminate(wait);
     if !cb.is_null() && crate::error::may_invoke_guest_callback(cb as usize) {
         let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         let term_cb: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void)) =
@@ -4428,6 +4459,9 @@ pub unsafe extern "win64" fn win64_xtask_queue_submit_delayed_callback(
         canceled: false,
     };
     let target_port = Arc::clone(state.port(port_kind));
+    if target_port.closed.load(Ordering::Acquire) {
+        return E_ABORT;
+    }
 
     if delay_ms > 0 {
         let parent_ctx = KernelContext::current();

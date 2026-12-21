@@ -1571,11 +1571,18 @@ fn query_api_impl_xasync_provider_async_queue_and_thread() {
 
     static WORK_CALLED: AtomicBool = AtomicBool::new(false);
     static TERM_CALLED: AtomicBool = AtomicBool::new(false);
+    static COMPLETION_COUNT: AtomicU32 = AtomicU32::new(0);
     static RESULT_VAL: AtomicU32 = AtomicU32::new(0x1122_3344);
+    static TEST_IDENTITY: u32 = 0x5A;
     nyxia_guest_fn! {
         unsafe extern "win64" fn test_async_work(_block: *mut XAsyncBlock) -> i32 {
             WORK_CALLED.store(true, Ordering::Release);
             S_OK
+        }
+    }
+    nyxia_guest_fn! {
+        unsafe extern "win64" fn test_async_work_pending(_block: *mut XAsyncBlock) -> i32 {
+            E_PENDING
         }
     }
     nyxia_guest_fn! {
@@ -1584,16 +1591,22 @@ fn query_api_impl_xasync_provider_async_queue_and_thread() {
         }
     }
     nyxia_guest_fn! {
+        unsafe extern "win64" fn test_completion_cb(_block: *mut XAsyncBlock) {
+            COMPLETION_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    nyxia_guest_fn! {
         unsafe extern "win64" fn test_provider_cb(op: u32, data: *const XAsyncProviderData) -> i32 {
             match op {
                 0 => S_OK,
                 1 => {
-                    // Complete on DoWork with 4-byte payload.
+                    // Match Microsoft's documented custom-provider example verbatim:
+                    // call XAsyncComplete(block, S_OK, 4) inside DoWork, then return S_OK.
                     let block = unsafe { (*data).async_block };
                     let p_obj = unsafe { (*data).context };
                     let p_vtbl = unsafe { &*(*(p_obj as *const ComObject<IXAsyncProviderVtbl>)).lp_vtbl };
                     unsafe { (p_vtbl.xasync_complete)(p_obj, block, S_OK, 4) };
-                    E_PENDING
+                    S_OK
                 }
                 2 => {
                     let val = RESULT_VAL.load(Ordering::Acquire).to_le_bytes();
@@ -1606,9 +1619,18 @@ fn query_api_impl_xasync_provider_async_queue_and_thread() {
             }
         }
     }
+    nyxia_guest_fn! {
+        unsafe extern "win64" fn test_failing_begin_cb(
+            op: u32,
+            _data: *const XAsyncProviderData,
+        ) -> i32 {
+            if op == 0 { E_INVALIDARG } else { S_OK }
+        }
+    }
 
     WORK_CALLED.store(false, Ordering::Release);
     TERM_CALLED.store(false, Ordering::Release);
+    COMPLETION_COUNT.store(0, Ordering::Release);
 
     unsafe {
         let mut q: XTaskQueueHandle = std::ptr::null_mut();
@@ -1627,32 +1649,6 @@ fn query_api_impl_xasync_provider_async_queue_and_thread() {
             S_OK
         );
         assert_eq!(q_dup, q);
-
-        // Monitor token & terminate callback.
-        let mut mon_tok = 0u64;
-        assert_eq!(
-            (vtbl.xtask_queue_register_monitor)(
-                obj,
-                q,
-                std::ptr::null_mut(),
-                test_term_cb as *const c_void,
-                &mut mon_tok
-            ),
-            S_OK
-        );
-        assert_ne!(mon_tok, 0);
-        (vtbl.xtask_queue_unregister_monitor)(obj, q, mon_tok);
-        assert_eq!(
-            (vtbl.xtask_queue_terminate)(
-                obj,
-                q,
-                true,
-                std::ptr::null_mut(),
-                test_term_cb as *const c_void
-            ),
-            S_OK
-        );
-        assert!(TERM_CALLED.load(Ordering::Acquire));
 
         // XAsyncRun on manual queue.
         let mut run_block = XAsyncBlock {
@@ -1676,9 +1672,74 @@ fn query_api_impl_xasync_provider_async_queue_and_thread() {
         assert!(WORK_CALLED.load(Ordering::Acquire));
         assert_eq!((vtbl.xasync_get_status)(obj, &mut run_block, false), S_OK);
 
-        // XAsyncBegin -> XAsyncSchedule -> XAsyncComplete -> XAsyncGetResultSize -> XAsyncGetResult.
+        // XAsyncRun work returning E_PENDING stays pending until explicitly completed.
+        let mut pending_run = XAsyncBlock {
+            queue: q,
+            ..XAsyncBlock::default()
+        };
+        assert_eq!(
+            (vtbl.xasync_run)(
+                obj,
+                &mut pending_run,
+                test_async_work_pending as *const c_void
+            ),
+            S_OK
+        );
+        assert!((vtbl.xtask_queue_dispatch)(
+            obj,
+            q,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+        assert_eq!(
+            (vtbl.xasync_get_status)(obj, &mut pending_run, false),
+            E_PENDING
+        );
+        // XAsyncComplete(E_PENDING) is a no-op; failure discards required size.
+        (vtbl.xasync_complete)(obj, &mut pending_run, E_PENDING, 16);
+        assert_eq!(
+            (vtbl.xasync_get_status)(obj, &mut pending_run, false),
+            E_PENDING
+        );
+        (vtbl.xasync_complete)(obj, &mut pending_run, E_INVALIDARG, 99);
+        assert_eq!(
+            (vtbl.xasync_get_status)(obj, &mut pending_run, false),
+            E_INVALIDARG
+        );
+        let mut fail_sz = 123usize;
+        assert_eq!(
+            (vtbl.xasync_get_result_size)(obj, &mut pending_run, &mut fail_sz),
+            S_OK
+        );
+        assert_eq!(fail_sz, 0);
+
+        // Failing Begin completes block with failure HRESULT and XAsyncBegin returns S_OK.
+        let mut fail_begin_block = XAsyncBlock {
+            queue: q,
+            ..XAsyncBlock::default()
+        };
+        assert_eq!(
+            (vtbl.xasync_begin)(
+                obj,
+                &mut fail_begin_block,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                test_failing_begin_cb as *const c_void
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (vtbl.xasync_get_status)(obj, &mut fail_begin_block, false),
+            E_INVALIDARG
+        );
+
+        // XAsyncBegin -> XAsyncSchedule -> DoWork completes(S_OK, 4) and returns S_OK ->
+        // first-terminal-wins preserves size=4, fires completion callback once, checks identity.
+        let id_ptr = (&TEST_IDENTITY as *const u32).cast::<c_void>();
         let mut prov_block = XAsyncBlock {
             queue: q,
+            callback: Some(test_completion_cb),
             ..XAsyncBlock::default()
         };
         assert_eq!(
@@ -1686,7 +1747,7 @@ fn query_api_impl_xasync_provider_async_queue_and_thread() {
                 obj,
                 &mut prov_block,
                 obj,
-                std::ptr::null(),
+                id_ptr,
                 b"test\0".as_ptr(),
                 test_provider_cb as *const c_void
             ),
@@ -1699,6 +1760,13 @@ fn query_api_impl_xasync_provider_async_queue_and_thread() {
             XTaskQueuePort::Work as u32,
             0
         ));
+        assert!((vtbl.xtask_queue_dispatch)(
+            obj,
+            q,
+            XTaskQueuePort::Completion as u32,
+            0
+        ));
+        assert_eq!(COMPLETION_COUNT.load(Ordering::Acquire), 1);
         assert_eq!((vtbl.xasync_get_status)(obj, &mut prov_block, false), S_OK);
         let mut sz = 0usize;
         assert_eq!(
@@ -1708,11 +1776,23 @@ fn query_api_impl_xasync_provider_async_queue_and_thread() {
         assert_eq!(sz, 4);
         let mut out_val = 0u32;
         let mut used = 0usize;
+        // Mismatched identity is rejected with E_INVALIDARG.
         assert_eq!(
             (vtbl.xasync_get_result)(
                 obj,
                 &mut prov_block,
                 std::ptr::null(),
+                4,
+                (&mut out_val as *mut u32).cast::<c_void>(),
+                &mut used
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            (vtbl.xasync_get_result)(
+                obj,
+                &mut prov_block,
+                id_ptr,
                 4,
                 (&mut out_val as *mut u32).cast::<c_void>(),
                 &mut used
@@ -1741,6 +1821,58 @@ fn query_api_impl_xasync_provider_async_queue_and_thread() {
         (vtbl.xasync_cancel)(obj, &mut cancel_block);
         assert_eq!(
             (vtbl.xasync_get_status)(obj, &mut cancel_block, false),
+            E_ABORT
+        );
+
+        // Monitor token & terminate marks queue closed, drains pending work, fires callback.
+        let mut mon_tok = 0u64;
+        assert_eq!(
+            (vtbl.xtask_queue_register_monitor)(
+                obj,
+                q,
+                std::ptr::null_mut(),
+                test_term_cb as *const c_void,
+                &mut mon_tok
+            ),
+            S_OK
+        );
+        assert_ne!(mon_tok, 0);
+        (vtbl.xtask_queue_unregister_monitor)(obj, q, mon_tok);
+        let mut after_term = XAsyncBlock {
+            queue: q,
+            ..XAsyncBlock::default()
+        };
+        assert_eq!(
+            (vtbl.xasync_run)(obj, &mut after_term, test_async_work as *const c_void),
+            S_OK
+        );
+        WORK_CALLED.store(false, Ordering::Release);
+        assert_eq!(
+            (vtbl.xtask_queue_terminate)(
+                obj,
+                q,
+                true,
+                std::ptr::null_mut(),
+                test_term_cb as *const c_void
+            ),
+            S_OK
+        );
+        assert!(TERM_CALLED.load(Ordering::Acquire));
+        assert!(!(vtbl.xtask_queue_dispatch)(
+            obj,
+            q,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+        assert!(!WORK_CALLED.load(Ordering::Acquire));
+        assert_eq!(
+            (vtbl.xtask_queue_submit_callback)(
+                obj,
+                q,
+                XTaskQueuePort::Work as u32,
+                std::ptr::null_mut(),
+                test_term_cb as *const c_void
+            ),
             E_ABORT
         );
 
