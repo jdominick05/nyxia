@@ -1,0 +1,1661 @@
+use super::*;
+
+#[test]
+fn staged_diag_deduper_budgets_are_independent_per_stage() {
+    let sgpr: StagedDiagDeduper<u32> = StagedDiagDeduper::new(MAX_FSSM_SGPR_DIAG_LINES);
+    for i in 0..MAX_FSSM_SGPR_DIAG_LINES {
+        assert!(sgpr.try_acquire(Some(ShaderStage::Compute), i));
+    }
+    assert!(sgpr.is_full(Some(ShaderStage::Compute)));
+    assert!(!sgpr.try_acquire(Some(ShaderStage::Compute), 999));
+    for stage in [ShaderStage::Fragment, ShaderStage::Vertex] {
+        assert!(!sgpr.is_full(Some(stage)));
+        for i in 0..MAX_FSSM_SGPR_DIAG_LINES {
+            assert!(sgpr.try_acquire(Some(stage), i));
+        }
+        assert_eq!(sgpr.emitted_count(Some(stage)), MAX_FSSM_SGPR_DIAG_LINES);
+        assert!(!sgpr.try_acquire(Some(stage), 999));
+    }
+    assert!(!sgpr.is_full(None));
+    assert!(sgpr.try_acquire(None, 0));
+    assert_eq!(sgpr.emitted_count(None), 1);
+
+    let hdr: StagedDiagDeduper<u32> = StagedDiagDeduper::new(MAX_FSSM_HDR_DIAG_LINES);
+    for stage in [
+        ShaderStage::Compute,
+        ShaderStage::Fragment,
+        ShaderStage::Vertex,
+    ] {
+        for i in 0..MAX_FSSM_HDR_DIAG_LINES {
+            assert!(hdr.try_acquire(Some(stage), i));
+        }
+        assert!(hdr.is_full(Some(stage)));
+        assert_eq!(hdr.emitted_count(Some(stage)), MAX_FSSM_HDR_DIAG_LINES);
+    }
+
+    let vgpr: StagedDiagDeduper<u32> = StagedDiagDeduper::new(MAX_FSSM_VGPR_DIAG_LINES);
+    assert_eq!(MAX_FSSM_VGPR_DIAG_LINES, 32);
+    for stage in [
+        ShaderStage::Compute,
+        ShaderStage::Fragment,
+        ShaderStage::Vertex,
+    ] {
+        for i in 0..MAX_FSSM_VGPR_DIAG_LINES {
+            assert!(vgpr.try_acquire(Some(stage), i));
+        }
+        assert!(vgpr.is_full(Some(stage)));
+        assert_eq!(vgpr.emitted_count(Some(stage)), MAX_FSSM_VGPR_DIAG_LINES);
+    }
+}
+
+#[test]
+fn normalize_spv_err_for_dedup_replaces_hex_pc_offsets() {
+    assert_eq!(
+        normalize_spv_err_for_dedup("GFX10 code at 0x0: s_movrels_b32 is not supported"),
+        "GFX10 code at 0x<pc>: s_movrels_b32 is not supported"
+    );
+    assert_eq!(
+        normalize_spv_err_for_dedup("GFX10 code at 0x1aF0: pc pointer read as data"),
+        "GFX10 code at 0x<pc>: pc pointer read as data"
+    );
+    assert_eq!(
+        normalize_spv_err_for_dedup("at 0xDEAD: first; at 0x09bf: second"),
+        "at 0x<pc>: first; at 0x<pc>: second"
+    );
+    assert_eq!(normalize_spv_err_for_dedup("at 0x10:"), "at 0x<pc>:");
+    // Non-matching strings remain unchanged.
+    for unchanged in [
+        "bad op without pc offset",
+        "GFX10 code at 0x: empty hex",
+        "GFX10 code at 0x12g: non-hex",
+        "value 0x1234: not preceded by at",
+    ] {
+        assert_eq!(normalize_spv_err_for_dedup(unchanged), unchanged);
+    }
+}
+
+#[test]
+fn spv_err_diag_deduper_isolates_stages_and_caps_samples_per_sig() {
+    let deduper = SpvErrDiagDeduper::new(
+        MAX_FSSM_SPV_ERR_DIAG_LINES,
+        MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG,
+    );
+    assert_eq!(MAX_FSSM_SPV_ERR_DIAG_LINES, 64);
+    assert_eq!(MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG, 4);
+
+    let mk = |stage: ShaderStage, phase: &'static str, err: &str, sec: u32| {
+        let norm = normalize_spv_err_for_dedup(err);
+        let s = stage_label(Some(stage));
+        (
+            (s, phase, err.to_string(), (sec, 0x100, 0x120, 0, 0, None)),
+            (s, phase, norm),
+        )
+    };
+
+    // Exhaust Compute budget (16 distinct signatures x 4 samples = 64).
+    for sig in 0..16u32 {
+        for sample in 1..=MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG {
+            let err = format!("GFX10 code at 0x{:x}: cs_err_{sig}", sample * 0x10);
+            let (exact, sig_key) = mk(ShaderStage::Compute, "emit_compute", &err, sample);
+            assert_eq!(
+                deduper.try_acquire(Some(ShaderStage::Compute), exact, sig_key),
+                Some((sample, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG))
+            );
+        }
+    }
+    assert!(deduper.is_full(Some(ShaderStage::Compute)));
+    assert_eq!(
+        deduper.emitted_count(Some(ShaderStage::Compute)),
+        MAX_FSSM_SPV_ERR_DIAG_LINES
+    );
+    let (extra_cs_exact, extra_cs_sig) = mk(
+        ShaderStage::Compute,
+        "emit_compute",
+        "GFX10 code at 0x8: overflow",
+        1,
+    );
+    assert_eq!(
+        deduper.try_acquire(Some(ShaderStage::Compute), extra_cs_exact, extra_cs_sig),
+        None
+    );
+
+    // Fragment still gets its full 64-line budget; 10 errors with the same
+    // normalized signature at different PCs cap at 4, leaving room for others.
+    assert!(!deduper.is_full(Some(ShaderStage::Fragment)));
+    let mut emitted_same_sig = 0u32;
+    for i in 1..=10u32 {
+        let err = format!("GFX10 code at 0x{:x}: pc pointer read as data", i * 0x10);
+        let (exact, sig_key) = mk(ShaderStage::Fragment, "ir_build", &err, i);
+        let res = deduper.try_acquire(Some(ShaderStage::Fragment), exact.clone(), sig_key.clone());
+        if i <= MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG {
+            assert_eq!(res, Some((i, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG)));
+            emitted_same_sig += 1;
+            // Exact duplicate (same err + hdr_fingerprint) never logs twice.
+            assert_eq!(
+                deduper.try_acquire(Some(ShaderStage::Fragment), exact, sig_key),
+                None
+            );
+        } else {
+            assert_eq!(res, None);
+        }
+    }
+    assert_eq!(emitted_same_sig, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG);
+    assert_eq!(
+        deduper.emitted_count(Some(ShaderStage::Fragment)),
+        MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG
+    );
+
+    // A distinct signature in Fragment emits cleanly with sample 1/4.
+    let (distinct_exact, distinct_sig) = mk(
+        ShaderStage::Fragment,
+        "emit_fragment",
+        "GFX10 code at 0x200: distinct fragment failure",
+        99,
+    );
+    assert_eq!(
+        deduper.try_acquire(Some(ShaderStage::Fragment), distinct_exact, distinct_sig),
+        Some((1, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG))
+    );
+
+    // Fill remaining Fragment budget and verify Vertex still has full 64 lines.
+    let mut frag_total = deduper.emitted_count(Some(ShaderStage::Fragment));
+    for sig in 0..80u32 {
+        if frag_total >= MAX_FSSM_SPV_ERR_DIAG_LINES {
+            break;
+        }
+        let err = format!("GFX10 code at 0x4: frag_other_{sig}");
+        let (exact, sig_key) = mk(ShaderStage::Fragment, "emit_fragment", &err, sig);
+        if deduper
+            .try_acquire(Some(ShaderStage::Fragment), exact, sig_key)
+            .is_some()
+        {
+            frag_total += 1;
+        }
+    }
+    assert_eq!(frag_total, MAX_FSSM_SPV_ERR_DIAG_LINES);
+    assert!(deduper.is_full(Some(ShaderStage::Fragment)));
+
+    for i in 0..MAX_FSSM_SPV_ERR_DIAG_LINES {
+        let err = format!("GFX10 code at 0x4: vert_err_{i}");
+        let (exact, sig_key) = mk(ShaderStage::Vertex, "emit_vertex", &err, i);
+        assert_eq!(
+            deduper.try_acquire(Some(ShaderStage::Vertex), exact, sig_key),
+            Some((1, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG))
+        );
+    }
+    assert!(deduper.is_full(Some(ShaderStage::Vertex)));
+    assert_eq!(
+        deduper.emitted_count(Some(ShaderStage::Vertex)),
+        MAX_FSSM_SPV_ERR_DIAG_LINES
+    );
+}
+
+#[test]
+fn movrel_window_has_write_requires_distinct_inst_and_matching_base() {
+    let mut local_written = HashSet::new();
+    local_written.insert(6u8);
+    let movrel_writes = vec![((0usize, 2usize), 8u8)];
+
+    // Positive: direct local write to base.
+    assert!(movrel_window_has_write(&local_written, &[], (0, 0), 6));
+    // Positive: indirect write to same base from a different instruction in same block.
+    assert!(movrel_window_has_write(
+        &local_written,
+        &movrel_writes,
+        (0, 3),
+        8
+    ));
+    // Positive: indirect write to same base from a different block (even same inst index).
+    assert!(movrel_window_has_write(
+        &local_written,
+        &movrel_writes,
+        (1, 2),
+        8
+    ));
+
+    // Negative: same instruction cannot self-prove its own destination window.
+    assert!(!movrel_window_has_write(
+        &local_written,
+        &movrel_writes,
+        (0, 2),
+        8
+    ));
+    // Negative: indirect write at a lower base (v8) does not prove v9 or v10.
+    assert!(!movrel_window_has_write(
+        &local_written,
+        &movrel_writes,
+        (0, 3),
+        9
+    ));
+    assert!(!movrel_window_has_write(
+        &local_written,
+        &movrel_writes,
+        (0, 3),
+        10
+    ));
+    // Negative: indirect write at a higher base (v8) does not prove v7.
+    assert!(!movrel_window_has_write(
+        &local_written,
+        &movrel_writes,
+        (0, 3),
+        7
+    ));
+    // Negative: direct write to a lower register (v6) does not prove v8.
+    assert!(!movrel_window_has_write(&local_written, &[], (0, 3), 8));
+}
+
+#[test]
+fn diag_deduper_deduplicates_and_enforces_exact_cap() {
+    let sgpr_deduper: DiagDeduper<u32> = DiagDeduper::new(MAX_FSSM_SGPR_DIAG_LINES);
+    for i in 0..MAX_FSSM_SGPR_DIAG_LINES {
+        assert!(!sgpr_deduper.is_full());
+        assert!(sgpr_deduper.try_acquire(i), "first insert of {i}");
+        // Duplicates must never consume cap slots.
+        assert!(!sgpr_deduper.try_acquire(i), "duplicate insert of {i}");
+    }
+    assert!(sgpr_deduper.is_full());
+    assert_eq!(sgpr_deduper.emitted_count(), MAX_FSSM_SGPR_DIAG_LINES);
+    assert!(!sgpr_deduper.try_acquire(MAX_FSSM_SGPR_DIAG_LINES));
+    assert!(!sgpr_deduper.try_acquire(MAX_FSSM_SGPR_DIAG_LINES + 1));
+
+    let hdr_deduper: DiagDeduper<u32> = DiagDeduper::new(MAX_FSSM_HDR_DIAG_LINES);
+    for i in 0..MAX_FSSM_HDR_DIAG_LINES {
+        assert!(hdr_deduper.try_acquire(i));
+        assert!(!hdr_deduper.try_acquire(i));
+    }
+    assert!(hdr_deduper.is_full());
+    assert_eq!(hdr_deduper.emitted_count(), MAX_FSSM_HDR_DIAG_LINES);
+    assert!(!hdr_deduper.try_acquire(MAX_FSSM_HDR_DIAG_LINES));
+
+    let vgpr_deduper: DiagDeduper<u32> = DiagDeduper::new(MAX_FSSM_VGPR_DIAG_LINES);
+    for i in 0..MAX_FSSM_VGPR_DIAG_LINES {
+        assert!(vgpr_deduper.try_acquire(i));
+        assert!(!vgpr_deduper.try_acquire(i));
+    }
+    assert!(vgpr_deduper.is_full());
+    assert_eq!(vgpr_deduper.emitted_count(), MAX_FSSM_VGPR_DIAG_LINES);
+    assert!(!vgpr_deduper.try_acquire(MAX_FSSM_VGPR_DIAG_LINES));
+
+    let spv_err_deduper: DiagDeduper<u32> = DiagDeduper::new(MAX_FSSM_SPV_ERR_DIAG_LINES);
+    for i in 0..MAX_FSSM_SPV_ERR_DIAG_LINES {
+        assert!(spv_err_deduper.try_acquire(i));
+        assert!(!spv_err_deduper.try_acquire(i));
+    }
+    assert!(spv_err_deduper.is_full());
+    assert_eq!(spv_err_deduper.emitted_count(), MAX_FSSM_SPV_ERR_DIAG_LINES);
+    assert!(!spv_err_deduper.try_acquire(MAX_FSSM_SPV_ERR_DIAG_LINES));
+}
+
+#[test]
+fn collect_uncovered_sgpr_insts_reports_unique_mnemonics_and_operands() {
+    // s_load_dwordx4 s[4:7], s[0:1], 0x0  (SMEM op 0x02, sdata=4, sbase=0, soffset=NULL/125)
+    // s_add_u32 s8, s2, s3
+    // s_add_u32 s8, s2, s3 (duplicate mnemonic+dst+operands -> deduplicated)
+    // s_add_u32 s9, s2, s3 (distinct dst -> reported separately)
+    // s_endpgm
+    let words = [
+        0xF400_0000u32 | (0x02 << 18) | (4 << 6),
+        125u32 << 25,
+        0x8000_0000u32 | (8 << 16) | (3 << 8) | 2,
+        0x8000_0000u32 | (8 << 16) | (3 << 8) | 2,
+        0x8000_0000u32 | (9 << 16) | (3 << 8) | 2,
+        S_ENDPGM,
+    ];
+    let mut isa = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        isa.extend_from_slice(&w.to_le_bytes());
+    }
+    let program = ir::build(&isa, false, 256).expect("build ir");
+    let insts = collect_uncovered_sgpr_insts(&program, &[0, 1, 2, 3]);
+    assert_eq!(
+        insts,
+        vec![
+            "s_load_dwordx4(s[0:1])".to_string(),
+            "s_add_u32(s8<-s2,s3)".to_string(),
+            "s_add_u32(s9<-s2,s3)".to_string(),
+        ]
+    );
+    // Empty uncovered slice returns immediately with no entries.
+    assert!(collect_uncovered_sgpr_insts(&program, &[]).is_empty());
+}
+
+#[test]
+fn collect_uncovered_sgpr_insts_caps_at_six_and_handles_rmw_sop() {
+    // 7 distinct scalar ops reading different uncovered entry SGPRs s0..s6, plus RMW s_addk_i32 s7.
+    let mut words = Vec::new();
+    for s in 0u32..7 {
+        words.push(0xBE80_0300 | ((s + 16) << 16) | s); // s_mov_b32 s(16+s), s(s)
+    }
+    words.push(0xB787_0004); // s_addk_i32 s7, 4
+    words.push(S_ENDPGM);
+    let mut isa = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        isa.extend_from_slice(&w.to_le_bytes());
+    }
+    let insts = collect_uncovered_sgpr_insts_from_isa(&isa, &[0, 1, 2, 3, 4, 5, 6, 7])
+        .expect("decode and analyze");
+    assert_eq!(insts.len(), MAX_FSSM_DIAG_INSTS);
+    assert_eq!(insts[0], "s_mov_b32(s16<-s0)");
+    assert_eq!(insts[5], "s_mov_b32(s21<-s5)");
+
+    let rmw_insts = collect_uncovered_sgpr_insts_from_isa(&isa, &[7]).expect("decode rmw");
+    assert_eq!(rmw_insts, vec!["s_addk_i32(s7<-s7)".to_string()]);
+}
+
+#[test]
+fn collect_uncovered_sgpr_insts_resolves_phi_propagated_reads() {
+    // Diamond CFG where entry s0 flows untouched along one branch and is
+    // overwritten on the other, so the merge read sees a phi(1, entry s0):
+    // [0] s_cbranch_scc1 +2  -> [3]
+    // [1] s_mov_b32 s0, 1
+    // [2] s_branch +1        -> [4]
+    // [3] s_nop 0
+    // [4] s_add_u32 s3, s0, s0
+    // [5] s_endpgm
+    let words = [
+        0xBF85_0002u32,
+        0xBE80_0300 | 0x81,
+        0xBF82_0001u32,
+        S_NOP_0,
+        0x8000_0000 | (3 << 16),
+        S_ENDPGM,
+    ];
+    let mut isa = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        isa.extend_from_slice(&w.to_le_bytes());
+    }
+    let insts = collect_uncovered_sgpr_insts_from_isa(&isa, &[0]).expect("decode phi cfg");
+    assert_eq!(insts, vec!["s_add_u32(s3<-s0)".to_string()]);
+}
+
+#[test]
+fn extract_fssm_ext_diag_enforces_isa_exclusion_and_bounds() {
+    let code_off = 0x130usize;
+    let code_size = 0x08usize;
+    let code_end = code_off + code_size;
+    let t1_cnt = 3u32;
+    let ud_off = code_end + (t1_cnt as usize) * FSSM_USER_DATA_ENTRY_BYTES;
+    let mut raw = vec![0u8; ud_off + 20];
+    raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    raw[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    raw[0xF0..0xF4].copy_from_slice(&(ud_off as u32).to_le_bytes());
+    raw[0xF8..0xFC].copy_from_slice(&t1_cnt.to_le_bytes());
+    raw[0xFC..0x100].copy_from_slice(&1u32.to_le_bytes());
+    for i in 0..12u32 {
+        let off = 0x100 + (i as usize) * 4;
+        raw[off..off + 4].copy_from_slice(&(0x2000 + i).to_le_bytes());
+    }
+    // ISA sentinel words inside [code_off, code_end).
+    raw[code_off..code_off + 4].copy_from_slice(&0xDEAD_C0DEu32.to_le_bytes());
+    raw[code_off + 4..code_end].copy_from_slice(&0xBADC_0DE0u32.to_le_bytes());
+    for i in 0..15u32 {
+        let off = code_end + (i as usize) * 4;
+        raw[off..off + 4].copy_from_slice(&(0x3000 + i).to_le_bytes());
+    }
+
+    let hdr = FssmDiagHeader::from_raw(&raw, 9, code_off, code_end);
+    let ext = extract_fssm_ext_diag(hdr, &raw);
+    assert!(ext.valid_code_range);
+    assert_eq!(ext.t1_cnt, 3);
+    let h_words: Vec<&str> = ext.hdr_100_130.split(',').collect();
+    assert_eq!(h_words.len(), 12);
+    assert_eq!(h_words[0], "0x00002000");
+    assert_eq!(h_words[11], "0x0000200b");
+    let t1_words: Vec<&str> = ext.t1_sample.split(',').collect();
+    assert_eq!(ext.t1_skip, 0);
+    assert_eq!(t1_words.len(), 15);
+    assert_eq!(t1_words[0], "0x00003000");
+    assert_eq!(t1_words[14], "0x0000300e");
+    assert!(!ext.hdr_100_130.contains("0xdeadc0de"));
+    assert!(!ext.t1_sample.contains("0xdeadc0de"));
+
+    // Mismatched code_size suppresses t1_sample and invalidates code range.
+    let mut mismatch_raw = raw.clone();
+    mismatch_raw[0xC8..0xCC].copy_from_slice(&((code_size + 4) as u32).to_le_bytes());
+    let mismatch_ext = extract_fssm_ext_diag(hdr, &mismatch_raw);
+    assert!(!mismatch_ext.valid_code_range);
+    assert_eq!(mismatch_ext.t1_skip, 0);
+    assert!(mismatch_ext.t1_sample.is_empty());
+
+    // code_off == 0x100 yields empty hdr_100_130 and excludes ISA at 0x100.
+    let hdr_100 = FssmDiagHeader::from_raw(&raw, 9, 0x100, 0x108);
+    let ext_100 = extract_fssm_ext_diag(hdr_100, &raw);
+    assert!(ext_100.hdr_100_130.is_empty());
+    assert!(!ext_100.valid_code_range);
+    assert_eq!(ext_100.t1_skip, 0);
+    assert!(ext_100.t1_sample.is_empty());
+}
+
+#[test]
+fn extract_fssm_ext_diag_skips_leading_code_end_and_caps_at_40_dwords() {
+    let code_off = 0x110usize;
+    let code_size = 0x08usize;
+    let code_end = code_off + code_size;
+    let pad_dwords = 4usize;
+    let t1_dwords = 45usize;
+    let t1_cnt = 10u32;
+    let ud_off = code_end + (pad_dwords + t1_dwords) * 4;
+    let mut raw = vec![0u8; ud_off + 20];
+    raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    raw[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    raw[0xF0..0xF4].copy_from_slice(&(ud_off as u32).to_le_bytes());
+    raw[0xF8..0xFC].copy_from_slice(&t1_cnt.to_le_bytes());
+    raw[0xFC..0x100].copy_from_slice(&1u32.to_le_bytes());
+    // ISA sentinel words inside [code_off, code_end).
+    raw[code_off..code_off + 4].copy_from_slice(&0xDEAD_C0DEu32.to_le_bytes());
+    raw[code_off + 4..code_end].copy_from_slice(&0xBADC_0DE0u32.to_le_bytes());
+    // Leading s_code_end padding at code_end.
+    for i in 0..pad_dwords {
+        let off = code_end + i * 4;
+        raw[off..off + 4].copy_from_slice(&S_CODE_END.to_le_bytes());
+    }
+    // Table 1 payload words (more than 40 dwords), with an embedded s_code_end after non-pad.
+    for i in 0..t1_dwords {
+        let off = code_end + (pad_dwords + i) * 4;
+        let word = if i == 2 {
+            S_CODE_END
+        } else {
+            0x4000 + i as u32
+        };
+        raw[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    // User-data sentinel after ud_off must not leak into t1_sample.
+    raw[ud_off..ud_off + 4].copy_from_slice(&0xFEED_FACEu32.to_le_bytes());
+
+    let hdr = FssmDiagHeader::from_raw(&raw, 9, code_off, code_end);
+    let ext = extract_fssm_ext_diag(hdr, &raw);
+    assert!(ext.valid_code_range);
+    assert_eq!(ext.t1_cnt, t1_cnt);
+    assert_eq!(ext.t1_skip, pad_dwords);
+    let t1_words: Vec<&str> = ext.t1_sample.split(',').collect();
+    assert_eq!(t1_words.len(), FSSM_T1_SAMPLE_MAX_DWORDS);
+    assert_eq!(FSSM_T1_SAMPLE_MAX_DWORDS, 40);
+    assert_eq!(t1_words[0], "0x00004000");
+    assert_eq!(t1_words[2], "0xbf9f0000");
+    assert_eq!(t1_words[39], "0x00004027");
+    assert!(!ext.t1_sample.contains("0xdeadc0de"));
+    assert!(!ext.t1_sample.contains("0xbadc0de0"));
+    assert!(!ext.t1_sample.contains("0xfeedface"));
+
+    // Padding-only region between code_end and ud_off reports t1_skip and empty t1_sample.
+    let mut pad_only = vec![0u8; code_end + 3 * 4 + 20];
+    let pad_ud_off = code_end + 3 * 4;
+    pad_only[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    pad_only[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    pad_only[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    pad_only[0xF0..0xF4].copy_from_slice(&(pad_ud_off as u32).to_le_bytes());
+    pad_only[0xF8..0xFC].copy_from_slice(&2u32.to_le_bytes());
+    pad_only[0xFC..0x100].copy_from_slice(&1u32.to_le_bytes());
+    for i in 0..3usize {
+        let off = code_end + i * 4;
+        pad_only[off..off + 4].copy_from_slice(&S_CODE_END.to_le_bytes());
+    }
+    pad_only[pad_ud_off..pad_ud_off + 4].copy_from_slice(&0x9999_0001u32.to_le_bytes());
+    let pad_hdr = FssmDiagHeader::from_raw(&pad_only, 4, code_off, code_end);
+    let pad_ext = extract_fssm_ext_diag(pad_hdr, &pad_only);
+    assert_eq!(pad_ext.t1_skip, 3);
+    assert!(pad_ext.t1_sample.is_empty());
+
+    // Small t1_cnt=1 with 2 leading s_code_end dwords still yields all 5 record dwords.
+    let mut small_raw = vec![0u8; code_end + (2 + 5) * 4 + 20];
+    let small_ud_off = code_end + (2 + 5) * 4;
+    small_raw[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    small_raw[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    small_raw[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    small_raw[0xF0..0xF4].copy_from_slice(&(small_ud_off as u32).to_le_bytes());
+    small_raw[0xF8..0xFC].copy_from_slice(&1u32.to_le_bytes());
+    small_raw[0xFC..0x100].copy_from_slice(&1u32.to_le_bytes());
+    small_raw[code_end..code_end + 4].copy_from_slice(&S_CODE_END.to_le_bytes());
+    small_raw[code_end + 4..code_end + 8].copy_from_slice(&S_CODE_END.to_le_bytes());
+    for i in 0..5u32 {
+        let off = code_end + (2 + i as usize) * 4;
+        small_raw[off..off + 4].copy_from_slice(&(0x5000 + i).to_le_bytes());
+    }
+    let small_hdr = FssmDiagHeader::from_raw(&small_raw, 4, code_off, code_end);
+    let small_ext = extract_fssm_ext_diag(small_hdr, &small_raw);
+    assert_eq!(small_ext.t1_skip, 2);
+    assert_eq!(
+        small_ext.t1_sample,
+        "0x00005000,0x00005001,0x00005002,0x00005003,0x00005004"
+    );
+}
+
+#[test]
+fn swappc_inplace_ssa_values_are_distinct_and_skip_reason_is_reported() {
+    let s_swappc = |dst: u32, src: u32| -> u32 { 0xBE80_2100 | (dst << 16) | src };
+    let v_mov_sgpr = |vdst: u32, ssrc: u32| -> u32 { 0x7E00_0200 | (vdst << 17) | ssrc };
+    let to_bytes = |words: &[u32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    };
+
+    // 1. Canonical in-place `s_swappc_b64 s[4:5], s[4:5]` reads entry SSA
+    //    values for s4/s5 and writes distinct fresh SSA values.
+    let isa_ok = to_bytes(&[s_swappc(4, 4), S_ENDPGM]);
+    let decoded_ok = gfx10::decode(&isa_ok).expect("decode inplace swappc");
+    let program_ok = ir::build(&isa_ok, false, 256).expect("build ir");
+    let inst = &program_ok.blocks[0].insts[0];
+    assert_eq!(inst.name(), "s_swappc_b64");
+    assert_eq!(inst.reads.len(), 2);
+    assert_eq!(inst.writes.len(), 2);
+    let src_lo = inst.read(Reg::S(4)).expect("src s4");
+    let src_hi = inst.read(Reg::S(5)).expect("src s5");
+    let dst_lo = inst.write(Reg::S(4)).expect("dst s4");
+    let dst_hi = inst.write(Reg::S(5)).expect("dst s5");
+    assert!(program_ok.inputs.contains(&(Reg::S(4), src_lo)));
+    assert!(program_ok.inputs.contains(&(Reg::S(5), src_hi)));
+    assert_ne!(dst_lo, src_lo);
+    assert_ne!(dst_lo, src_hi);
+    assert_ne!(dst_hi, src_lo);
+    assert_ne!(dst_hi, src_hi);
+    assert_ne!(dst_lo, dst_hi);
+    assert_eq!(
+        collect_elidable_vs_prolog_swappcs(
+            &program_ok,
+            &decoded_ok,
+            isa_ok.len(),
+            ShaderStage::Vertex
+        ),
+        (vec![0], None)
+    );
+    // Non-vertex with `s_swappc_b64` reports `non_vertex`.
+    assert_eq!(
+        collect_elidable_vs_prolog_swappcs(
+            &program_ok,
+            &decoded_ok,
+            isa_ok.len(),
+            ShaderStage::Fragment
+        ),
+        (Vec::new(), Some("non_vertex"))
+    );
+
+    // 2. Post-call read of s4 reports `live_dst`.
+    let isa_live = to_bytes(&[s_swappc(4, 4), v_mov_sgpr(1, 4), S_ENDPGM]);
+    let decoded_live = gfx10::decode(&isa_live).expect("decode live_dst");
+    let program_live = ir::build(&isa_live, false, 256).expect("build ir live_dst");
+    assert_eq!(
+        collect_elidable_vs_prolog_swappcs(
+            &program_live,
+            &decoded_live,
+            isa_live.len(),
+            ShaderStage::Vertex
+        ),
+        (Vec::new(), Some("live_dst"))
+    );
+
+    // 3. Reused entry source s4 with disjoint dst reports `reused_src`.
+    let isa_reused = to_bytes(&[s_swappc(30, 4), v_mov_sgpr(1, 4), S_ENDPGM]);
+    let decoded_reused = gfx10::decode(&isa_reused).expect("decode reused_src");
+    let program_reused = ir::build(&isa_reused, false, 256).expect("build ir reused_src");
+    assert_eq!(
+        collect_elidable_vs_prolog_swappcs(
+            &program_reused,
+            &decoded_reused,
+            isa_reused.len(),
+            ShaderStage::Vertex
+        ),
+        (Vec::new(), Some("reused_src"))
+    );
+
+    // 4. Shader without `s_swappc_b64` returns `(vec![], None)` on any stage.
+    let isa_plain = to_bytes(&[S_ENDPGM]);
+    let decoded_plain = gfx10::decode(&isa_plain).expect("decode plain");
+    let program_plain = ir::build(&isa_plain, false, 256).expect("build ir plain");
+    assert_eq!(
+        collect_elidable_vs_prolog_swappcs(
+            &program_plain,
+            &decoded_plain,
+            isa_plain.len(),
+            ShaderStage::Fragment
+        ),
+        (Vec::new(), None)
+    );
+
+    // 5. Additional skip reasons: outside_entry_block, entry_has_preds,
+    //    after_control_flow, non_4byte_or_oob, odd_or_special_sgpr,
+    //    non_entry_src, dup_dst.
+    let isa_outside = to_bytes(&[0xBF85_0001, S_NOP_0, s_swappc(4, 4), S_ENDPGM]);
+    let dec_outside = gfx10::decode(&isa_outside).expect("decode outside");
+    let prog_outside = ir::build(&isa_outside, false, 256).expect("ir outside");
+    assert_eq!(
+        collect_elidable_vs_prolog_swappcs(
+            &prog_outside,
+            &dec_outside,
+            isa_outside.len(),
+            ShaderStage::Vertex
+        ),
+        (Vec::new(), Some("outside_entry_block"))
+    );
+
+    let mut prog_entry_pred = ir::build(&isa_ok, false, 256).expect("ir entry pred");
+    prog_entry_pred.blocks[0].preds.push(0);
+    assert_eq!(
+        collect_elidable_vs_prolog_swappcs(
+            &prog_entry_pred,
+            &decoded_ok,
+            isa_ok.len(),
+            ShaderStage::Vertex
+        ),
+        (Vec::new(), Some("entry_has_preds"))
+    );
+
+    let isa_lit = to_bytes(&[s_swappc(30, 255), 0x1234_5678, S_ENDPGM]);
+    let dec_lit = gfx10::decode(&isa_lit).expect("decode lit");
+    let prog_lit = ir::build(&isa_lit, false, 256).expect("ir lit");
+    assert_eq!(
+        collect_elidable_vs_prolog_swappcs(&prog_lit, &dec_lit, isa_lit.len(), ShaderStage::Vertex),
+        (Vec::new(), Some("non_4byte_or_oob"))
+    );
+
+    let isa_odd = to_bytes(&[s_swappc(30, 5), S_ENDPGM]);
+    let dec_odd = gfx10::decode(&isa_odd).expect("decode odd");
+    let prog_odd = ir::build(&isa_odd, false, 256).expect("ir odd");
+    assert_eq!(
+        collect_elidable_vs_prolog_swappcs(&prog_odd, &dec_odd, isa_odd.len(), ShaderStage::Vertex),
+        (Vec::new(), Some("odd_or_special_sgpr"))
+    );
+
+    let isa_non_entry = to_bytes(&[
+        0xBE80_0300 | (4 << 16) | 0x80,
+        0xBE80_0300 | (5 << 16) | 0x80,
+        s_swappc(30, 4),
+        S_ENDPGM,
+    ]);
+    let dec_non_entry = gfx10::decode(&isa_non_entry).expect("decode non_entry");
+    let prog_non_entry = ir::build(&isa_non_entry, false, 256).expect("ir non_entry");
+    assert_eq!(
+        collect_elidable_vs_prolog_swappcs(
+            &prog_non_entry,
+            &dec_non_entry,
+            isa_non_entry.len(),
+            ShaderStage::Vertex
+        ),
+        (Vec::new(), Some("non_entry_src"))
+    );
+
+    let isa_dup_dst = to_bytes(&[s_swappc(30, 4), s_swappc(30, 6), S_ENDPGM]);
+    let dec_dup_dst = gfx10::decode(&isa_dup_dst).expect("decode dup_dst");
+    let prog_dup_dst = ir::build(&isa_dup_dst, false, 256).expect("ir dup_dst");
+    assert_eq!(
+        collect_elidable_vs_prolog_swappcs(
+            &prog_dup_dst,
+            &dec_dup_dst,
+            isa_dup_dst.len(),
+            ShaderStage::Vertex
+        ),
+        (Vec::new(), Some("dup_dst"))
+    );
+}
+
+#[test]
+fn prim_mask_rejects_unverified_decoded_word_and_reports_prim_skip() {
+    let to_bytes = |words: &[u32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    };
+    let s_mov = |dst: u32, src: u32| -> u32 { 0xBE80_0300 | (dst << 16) | src };
+
+    let none_covered = [false; FIRST_SPECIAL_SGPR as usize];
+
+    // 1. Valid `s_mov_b32 m0, s9` elided when `decoded` matches at offset 0.
+    let isa_direct = to_bytes(&[s_mov(M0_SGPR as u32, 9), S_ENDPGM]);
+    let dec_direct = gfx10::decode(&isa_direct).expect("decode direct");
+    let prog_direct = ir::build(&isa_direct, false, 256).expect("ir direct");
+    let reads_ok = collect_real_source_reads_inner(
+        &prog_direct,
+        &dec_direct,
+        isa_direct.len(),
+        ShaderStage::Fragment,
+        &[],
+        &none_covered,
+    );
+    assert_eq!(reads_ok.prim_mask_m0_inits, vec![0]);
+    assert!(reads_ok.sgprs.is_empty());
+    assert!(reads_ok.prim_skips.is_empty());
+
+    // 2. Same IR but empty `decoded` slice (simulating a synthetic unspill move)
+    //    must fail closed and report `prim_skip=unverified_word`.
+    let reads_unverified = collect_real_source_reads_inner(
+        &prog_direct,
+        &[],
+        isa_direct.len(),
+        ShaderStage::Fragment,
+        &[],
+        &none_covered,
+    );
+    assert!(reads_unverified.prim_mask_m0_inits.is_empty());
+    assert!(reads_unverified.sgprs.contains(&9));
+    assert_eq!(
+        reads_unverified.prim_skips.get(&9).map(String::as_str),
+        Some("unverified_word")
+    );
+
+    // 3. Dead `s_mov_b32 s2, s9` with no consumers reports `no_m0_consumer`.
+    let isa_dead = to_bytes(&[s_mov(2, 9), S_ENDPGM]);
+    let dec_dead = gfx10::decode(&isa_dead).expect("decode dead");
+    let prog_dead = ir::build(&isa_dead, false, 256).expect("ir dead");
+    let reads_dead = collect_real_source_reads_inner(
+        &prog_dead,
+        &dec_dead,
+        isa_dead.len(),
+        ShaderStage::Fragment,
+        &[],
+        &none_covered,
+    );
+    assert!(reads_dead.prim_mask_m0_inits.is_empty());
+    assert!(reads_dead.sgprs.contains(&9));
+    assert_eq!(
+        reads_dead.prim_skips.get(&9).map(String::as_str),
+        Some("no_m0_consumer")
+    );
+
+    // 4. Phi-cycle copy chain (`s2` cycles through `s3 -> s2` in a loop
+    //    while also feeding `m0`) must fail closed and report `prim_skip=phi_cycle`.
+    let isa_loop = to_bytes(&[
+        s_mov(2, 9),   // [0] entry s9 -> s2
+        s_mov(124, 2), // [1] loop header: s_mov_b32 m0, s2
+        s_mov(3, 2),   // [2] s_mov_b32 s3, s2
+        s_mov(2, 3),   // [3] s_mov_b32 s2, s3 (back-edge value for s2 phi)
+        0xBF89_FFFC,   // [4] s_cbranch_execnz -4 -> [1]
+        S_ENDPGM,      // [5]
+    ]);
+    let dec_loop = gfx10::decode(&isa_loop).expect("decode loop");
+    let prog_loop = ir::build(&isa_loop, false, 256).expect("ir loop");
+    let reads_loop = collect_real_source_reads_inner(
+        &prog_loop,
+        &dec_loop,
+        isa_loop.len(),
+        ShaderStage::Fragment,
+        &[],
+        &none_covered,
+    );
+    assert!(reads_loop.sgprs.contains(&9));
+    assert_eq!(
+        reads_loop.prim_skips.get(&9).map(String::as_str),
+        Some("phi_cycle")
+    );
+}
+
+#[test]
+fn sanitize_diag_error_collapses_scrubs_and_caps() {
+    assert_eq!(
+        sanitize_diag_error("  bad\top\r\n   at  a/b\\c  "),
+        "bad op at a_b_c"
+    );
+    let long = format!("prefix {} suffix", "x".repeat(96));
+    let sanitized = sanitize_diag_error(&long);
+    assert_eq!(sanitized.len(), MAX_FSSM_DIAG_ERR_CHARS);
+    assert!(!sanitized.contains('\n'));
+    assert!(!sanitized.contains('/'));
+    assert!(!sanitized.contains('\\'));
+    assert_eq!(sanitize_diag_error("e\u{00e9}f"), "e?f");
+    assert_eq!(sanitize_diag_error("   \n\t  "), "");
+}
+
+#[test]
+fn format_fssm_io_from_builders_reports_w32_err_and_w64_ok() {
+    // v_add_nc_u32 v3, v2, v1 ; s_endpgm
+    let isa: Vec<u8> = [0x4A06_0302u32, S_ENDPGM]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let decoded = gfx10::decode(&isa).expect("decode");
+    let covered = [false; FIRST_SPECIAL_SGPR as usize];
+    let summary =
+        format_fssm_io_from_builders(isa.len(), &decoded, &covered, Err("line1\n  line2"), || {
+            ir::build(&isa, true, 256)
+        });
+    assert_eq!(
+        summary,
+        "w32=err(line1 line2),w64=ok(vgprs=[v1,v2],sgprs=[],lds=false)"
+    );
+
+    let both_err =
+        format_fssm_io_from_builders(isa.len(), &decoded, &covered, Err("w32\tfail"), || {
+            Err::<ir::Program, _>("w64\nfail")
+        });
+    assert_eq!(both_err, "w32=err(w32 fail),w64=err(w64 fail)");
+}
+
+#[test]
+fn detect_wave64_classifies_mask_ops() {
+    let decode_words = |words: &[u32]| {
+        let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+        gfx10::decode(&bytes).expect("decode")
+    };
+    let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+    let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+    };
+    let sopc = |op: u32, ssrc0: u32, ssrc1: u32| 0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0;
+
+    // Pure Wave64 mask ops -> Ok(true).
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x24, 0, 0x6A), // s_and_saveexec_b64 s[0:1], vcc
+            S_ENDPGM,
+        ])),
+        Ok(true)
+    ));
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x04, 0x7E, 0x6A), // s_mov_b64 exec, vcc
+            S_ENDPGM,
+        ])),
+        Ok(true)
+    ));
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop2(0x15, 0x6A, 0x7E, 0), // s_andn2_b64 vcc, exec, s[0:1]
+            S_ENDPGM,
+        ])),
+        Ok(true)
+    ));
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x10, 0, 0x6A), // s_bcnt1_i32_b64 s0, vcc
+            S_ENDPGM,
+        ])),
+        Ok(true)
+    ));
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x0A, 0, 0), // s_wqm_b64 s[0:1], s[0:1]
+            S_ENDPGM,
+        ])),
+        Ok(true)
+    ));
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x3A, 0, 0), // s_andn2_wrexec_b64 s[0:1], s[0:1]
+            S_ENDPGM,
+        ])),
+        Ok(true)
+    ));
+
+    // Split Wave64 exec (exec_lo + exec_hi) -> Ok(true).
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x03, 0x7E, 0), // s_mov_b32 exec_lo, s0
+            sop1(0x03, 0x7F, 1), // s_mov_b32 exec_hi, s1
+            S_ENDPGM,
+        ])),
+        Ok(true)
+    ));
+
+    // Strong Wave64 + 32-bit low-half op -> Ok(true).
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x24, 0, 0x6A),    // s_and_saveexec_b64 s[0:1], vcc
+            sop1(0x1D, 0x7E, 0x80), // s_bitset1_b32 exec_lo, 0
+            S_ENDPGM,
+        ])),
+        Ok(true)
+    ));
+
+    // Non-_b64 2-dword SALU ops (_u64 / _i64) on vcc/exec -> Ok(true).
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sopc(0x12, 0x6A, 0), // s_cmp_eq_u64 vcc, s[0:1]
+            S_ENDPGM,
+        ])),
+        Ok(true)
+    ));
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop2(0x23, 0x6A, 0, 2), // s_ashr_i64 vcc, s[0:1], s2
+            S_ENDPGM,
+        ])),
+        Ok(true)
+    ));
+
+    // `vcc_hi` (107) is an ordinary scratch SGPR in Wave32 (gfx10-spv Ty::U32),
+    // so it must NOT trigger Wave64 or conflict with Wave32-only saveexec_b32.
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x03, 0x6B, 0), // s_mov_b32 vcc_hi, s0
+            S_ENDPGM,
+        ])),
+        Ok(false)
+    ));
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x3C, 4, 0x7E), // s_and_saveexec_b32 s4, exec_lo
+            sop1(0x03, 0x6B, 0), // s_mov_b32 vcc_hi, s0
+            S_ENDPGM,
+        ])),
+        Ok(false)
+    ));
+
+    // VALU v_readlane_b32 / v_writelane_b32 referencing exec_hi (127) -> Ok(true).
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            0xD760_007F, // v_readlane_b32 exec_hi, v0, s0 (w0)
+            0x0000_0100, // (w1)
+            S_ENDPGM,
+        ])),
+        Ok(true)
+    ));
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            0xD761_0000, // v_writelane_b32 v0, exec_hi, s0 (w0)
+            0x0000_007F, // (w1)
+            S_ENDPGM,
+        ])),
+        Ok(true)
+    ));
+
+    // Pure Wave32 mask ops -> Ok(false).
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x3C, 0, 0x7E), // s_and_saveexec_b32 s0, exec_lo
+            S_ENDPGM,
+        ])),
+        Ok(false)
+    ));
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x03, 0x7E, 0x6A), // s_mov_b32 exec_lo, vcc_lo
+            S_ENDPGM,
+        ])),
+        Ok(false)
+    ));
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop2(0x0E, 0x6A, 0x7E, 0), // s_and_b32 vcc_lo, exec_lo, s0
+            S_ENDPGM,
+        ])),
+        Ok(false)
+    ));
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x09, 0, 0), // s_wqm_b32 s0, s0
+            S_ENDPGM,
+        ])),
+        Ok(false)
+    ));
+
+    // Wave32 strong + *_b64 lane-mask op (gfx10-spv Wave32 form) -> Ok(false).
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x3C, 0, 0x7E),    // s_and_saveexec_b32 s0, exec_lo
+            sop2(0x0F, 0x6A, 0, 2), // s_and_b64 vcc, s[0:1], s[2:3]
+            S_ENDPGM,
+        ])),
+        Ok(false)
+    ));
+
+    // Wave32-only saveexec_b32 resolves name-only saveexec_b64 mix to Wave32 (matching gfx10-spv).
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x24, 0, 0x6A), // s_and_saveexec_b64 s[0:1], vcc
+            sop1(0x3C, 4, 0x7E), // s_and_saveexec_b32 s4, exec_lo
+            S_ENDPGM,
+        ])),
+        Ok(false)
+    ));
+
+    // Explicit hi-half register (exec_hi) contradicting Wave32-only saveexec_b32 -> Err(Unsupported).
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop1(0x3C, 4, 0x7E), // s_and_saveexec_b32 s4, exec_lo
+            sop1(0x03, 0x7F, 0), // s_mov_b32 exec_hi, s0
+            S_ENDPGM,
+        ])),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM shader mixes hi-half Wave64 mask registers with Wave32-only mask operations"
+        ))
+    ));
+
+    // Ambiguous pair _b64 + low-half _b32 without strong indicator -> Err(Unsupported).
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            sop2(0x0F, 0x6A, 0, 2), // s_and_b64 vcc, s[0:1], s[2:3]
+            sop1(0x03, 0x7E, 0),    // s_mov_b32 exec_lo, s0
+            S_ENDPGM,
+        ])),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM shader mixes 32-bit and 64-bit mask operations without unambiguous wave width"
+        ))
+    ));
+
+    // SOPP s_cbranch_execz alone is wave-width-neutral -> Ok(false).
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            0xBF88_0001, // s_cbranch_execz +1 -> S_ENDPGM
+            S_NOP_0,
+            S_ENDPGM,
+        ])),
+        Ok(false)
+    ));
+
+    // Straight-line / non-mask _b64 or _b32 ops -> Ok(false).
+    assert!(matches!(
+        detect_wave64(&decode_words(&[
+            0x4A06_0302u32,   // v_add_nc_u32 v3, v2, v1
+            sop1(0x04, 0, 2), // s_mov_b64 s[0:1], s[2:3]
+            sop1(0x03, 4, 5), // s_mov_b32 s4, s5
+            S_ENDPGM,
+        ])),
+        Ok(false)
+    ));
+}
+
+#[test]
+fn vertex_nobc_fssm_emits_op_fnegate_on_pos0_y() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+
+    use crate::dxbc::parse_dxbc_container;
+    use crate::shader::SPIRV_MAGIC;
+
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let exp_pos0_done = |v0: u32, v1: u32, v2: u32, v3: u32| {
+        let w0 = 0xF800_0000 | (1 << 11) | (12 << 4) | 0xF;
+        let w1 = (v3 << 24) | (v2 << 16) | (v1 << 8) | v0;
+        [w0, w1]
+    };
+    let words_to_bytes = |words: &[u32]| {
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    };
+
+    // Four distinct inline float constants so pos0.y (0.5) is unambiguous.
+    let mut isa_words = vec![
+        vop1(1, 1, 0x80), // v_mov_b32 v1, 0.0
+        vop1(1, 2, 0xF0), // v_mov_b32 v2, 0.5
+        vop1(1, 3, 0xF2), // v_mov_b32 v3, 1.0
+        vop1(1, 4, 0xF4), // v_mov_b32 v4, 2.0
+    ];
+    isa_words.extend_from_slice(&exp_pos0_done(1, 2, 3, 4));
+    isa_words.push(S_ENDPGM);
+    isa_words.push(S_CODE_END);
+
+    let isa = words_to_bytes(&isa_words);
+    let code_off = FSSM_MIN_HEADER_BYTES;
+    let code_size = isa.len();
+    let code_end = code_off + code_size;
+    let mut fssm = vec![0u8; code_end];
+    fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
+    fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+    fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    fssm[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    fssm[code_off..code_end].copy_from_slice(&isa);
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&fssm).expect("zlib write");
+    let compressed = enc.finish().expect("zlib finish");
+
+    let mut xbch = vec![0u8; XBCH_HEADER_BYTES + compressed.len()];
+    xbch[0x00..0x04].copy_from_slice(&XBCH_MAGIC);
+    xbch[0x04..0x08].copy_from_slice(&XBCH_VERSION.to_le_bytes());
+    xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+    xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+    xbch[XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+    let program_version = (1u32 << 16) | (6u32 << 4); // VS 6.0
+    let total_dxil_len = 24 + NOBC_MAGIC.len() + xbch.len();
+    let mut dxil = Vec::with_capacity(total_dxil_len);
+    dxil.extend_from_slice(&program_version.to_le_bytes());
+    dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+    dxil.extend_from_slice(b"DXIL");
+    dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    dxil.extend_from_slice(&16u32.to_le_bytes());
+    dxil.extend_from_slice(&(NOBC_MAGIC.len() as u32).to_le_bytes());
+    dxil.extend_from_slice(&NOBC_MAGIC);
+    dxil.extend_from_slice(&xbch);
+
+    // Minimal OSG1 declaring SV_Position (sysval=1, float=3, reg=0, mask=0xF).
+    let name = b"SV_Position\0";
+    let mut osg1 = Vec::new();
+    osg1.extend_from_slice(&1u32.to_le_bytes());
+    osg1.extend_from_slice(&8u32.to_le_bytes());
+    let name_off = 8 + 32;
+    osg1.extend_from_slice(&0u32.to_le_bytes()); // stream
+    osg1.extend_from_slice(&(name_off as u32).to_le_bytes());
+    osg1.extend_from_slice(&0u32.to_le_bytes()); // semantic_index
+    osg1.extend_from_slice(&1u32.to_le_bytes()); // SV_Position
+    osg1.extend_from_slice(&3u32.to_le_bytes()); // float
+    osg1.extend_from_slice(&0u32.to_le_bytes()); // register
+    osg1.push(0xF); // mask
+    osg1.push(0xF); // rw_mask
+    osg1.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    osg1.extend_from_slice(name);
+    while osg1.len() % 4 != 0 {
+        osg1.push(0);
+    }
+
+    let chunks: [(&[u8; 4], &[u8]); 2] = [(b"OSG1", &osg1), (b"DXIL", &dxil)];
+    let header_len = 32 + 4 * chunks.len();
+    let mut body = Vec::new();
+    let mut offsets = Vec::new();
+    for (fourcc, payload) in chunks {
+        offsets.push((header_len + body.len()) as u32);
+        body.extend_from_slice(fourcc);
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(payload);
+    }
+    let mut dxbc = Vec::with_capacity(header_len + body.len());
+    dxbc.extend_from_slice(b"DXBC");
+    dxbc.extend_from_slice(&[0u8; 16]);
+    dxbc.extend_from_slice(&1u32.to_le_bytes());
+    dxbc.extend_from_slice(&((header_len + body.len()) as u32).to_le_bytes());
+    dxbc.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for off in offsets {
+        dxbc.extend_from_slice(&off.to_le_bytes());
+    }
+    dxbc.extend_from_slice(&body);
+
+    let container = parse_dxbc_container(&dxbc).expect("parse minimal VS DXBC");
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Vertex, None)
+        .expect("compile minimal VS");
+    assert!(spv.len() >= 5, "SPIR-V header truncated");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+
+    // Parse SPIR-V instructions to prove OpFNegate (127) negates pos0.y (0.5f32)
+    // and feeds constituent 1 of the OpCompositeConstruct (80) stored to the
+    // BuiltIn Position output variable, while x/z/w remain unnegated.
+    const OP_CONSTANT: u32 = 43;
+    const OP_STORE: u32 = 62;
+    const OP_DECORATE: u32 = 71;
+    const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+    const OP_COPY_OBJECT: u32 = 83;
+    const OP_BITCAST: u32 = 124;
+    const OP_FNEGATE: u32 = 127;
+    const DECORATION_BUILTIN: u32 = 11;
+    const BUILTIN_POSITION: u32 = 0;
+
+    let mut position_var: Option<u32> = None;
+    let mut scalar_consts: HashMap<u32, u32> = HashMap::new();
+    let mut passthrough_src: HashMap<u32, u32> = HashMap::new();
+    let mut fnegate_src: HashMap<u32, u32> = HashMap::new();
+    let mut composites: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut position_store_val: Option<u32> = None;
+
+    let mut idx = 5;
+    while idx < spv.len() {
+        let wc = (spv[idx] >> 16) as usize;
+        let op = spv[idx] & 0xFFFF;
+        assert!(wc >= 1 && idx + wc <= spv.len(), "malformed SPIR-V inst");
+        let ops = &spv[idx + 1..idx + wc];
+        match op {
+            OP_DECORATE if ops.len() >= 3 && ops[1] == DECORATION_BUILTIN => {
+                if ops[2] == BUILTIN_POSITION {
+                    position_var = Some(ops[0]);
+                }
+            }
+            OP_CONSTANT if ops.len() == 3 => {
+                scalar_consts.insert(ops[1], ops[2]);
+            }
+            OP_COPY_OBJECT | OP_BITCAST if ops.len() == 3 => {
+                passthrough_src.insert(ops[1], ops[2]);
+            }
+            OP_FNEGATE if ops.len() == 3 => {
+                fnegate_src.insert(ops[1], ops[2]);
+            }
+            OP_COMPOSITE_CONSTRUCT if ops.len() >= 2 => {
+                composites.insert(ops[1], ops[2..].to_vec());
+            }
+            OP_STORE if ops.len() >= 2 => {
+                if Some(ops[0]) == position_var {
+                    position_store_val = Some(ops[1]);
+                }
+            }
+            _ => {}
+        }
+        idx += wc;
+    }
+
+    let resolve_const = |mut id: u32| -> Option<u32> {
+        for _ in 0..8 {
+            if let Some(&bits) = scalar_consts.get(&id) {
+                return Some(bits);
+            }
+            if let Some(&src) = passthrough_src.get(&id) {
+                id = src;
+            } else {
+                break;
+            }
+        }
+        None
+    };
+
+    let pos_var = position_var.expect("missing BuiltIn Position variable");
+    assert!(
+        position_store_val.is_some(),
+        "missing OpStore to Position ({pos_var})"
+    );
+    let pos_vec_id = position_store_val.unwrap();
+    let comps = composites
+        .get(&pos_vec_id)
+        .expect("Position store value must come from OpCompositeConstruct");
+    assert_eq!(comps.len(), 4, "gl_Position must have 4 components");
+
+    assert_eq!(
+        resolve_const(comps[0]),
+        Some(0.0f32.to_bits()),
+        "pos0.x must stay 0.0"
+    );
+    assert_eq!(
+        resolve_const(comps[2]),
+        Some(1.0f32.to_bits()),
+        "pos0.z must stay 1.0"
+    );
+    assert_eq!(
+        resolve_const(comps[3]),
+        Some(2.0f32.to_bits()),
+        "pos0.w must stay 2.0"
+    );
+
+    let y_src = fnegate_src
+        .get(&comps[1])
+        .copied()
+        .expect("pos0.y must come from OpFNegate (opcode 127)");
+    assert_eq!(
+        resolve_const(y_src),
+        Some(0.5f32.to_bits()),
+        "OpFNegate operand for pos0.y must be 0.5f32"
+    );
+
+    // Optional Khronos validator check when spirv-val is installed locally.
+    if let Ok(mut child) = Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        let bytes = words_to_bytes(&spv);
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(&bytes)
+            .expect("write spirv bytes");
+        let out = child.wait_with_output().expect("wait spirv-val");
+        assert!(
+            out.status.success(),
+            "spirv-val failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn fold_helpers_handle_gfx10_edge_cases() {
+    assert_eq!(fold_s_bfm_b32(0, 0), 0);
+    assert_eq!(fold_s_bfm_b32(0, 17), 0);
+    assert_eq!(fold_s_bfm_b32(32, 0), 0, "width is masked by & 31");
+    assert_eq!(fold_s_bfm_b32(4, 28), 0xF000_0000);
+    assert_eq!(fold_s_bfm_b32(31, 1), 0xFFFF_FFFE);
+    assert_eq!(fold_s_bfm_b32(3, 32 + 26), 0x1C00_0000);
+
+    // s_bfe_u32 / s_bfe_i32: src1[4:0] = offset, src1[22:16] = width (0..=127)
+    assert_eq!(fold_s_bfe(0x1234_5678, 16, false), 0, "width == 0");
+    assert_eq!(fold_s_bfe(0x1234_5678, 16, true), 0, "width == 0");
+    assert_eq!(fold_s_bfe(0x1234_5678, (8 << 16) | 0, false), 0x78);
+    assert_eq!(fold_s_bfe(0x1234_5678, (32 << 16) | 0, false), 0x1234_5678);
+    assert_eq!(fold_s_bfe(0x1234_5678, (8 << 16) | 28, false), 0x1);
+    assert_eq!(fold_s_bfe(0xFFFF_FFFF, (127 << 16) | 31, false), 0x1);
+    assert_eq!(fold_s_bfe(0x0000_0080, (8 << 16) | 0, true), 0xFFFF_FF80);
+    assert_eq!(fold_s_bfe(0x8000_0000, (16 << 16) | 31, true), 0xFFFF_FFFF);
+
+    let a = 0xF0F0_00FFu32;
+    let b = 0x0FF0_0F0Fu32;
+    for suffix in ["b32", "b64"] {
+        assert_eq!(
+            fold_scalar_bitwise_u32(&format!("s_and_{suffix}"), a, b),
+            Some(a & b)
+        );
+        assert_eq!(
+            fold_scalar_bitwise_u32(&format!("s_or_{suffix}"), a, b),
+            Some(a | b)
+        );
+        assert_eq!(
+            fold_scalar_bitwise_u32(&format!("s_xor_{suffix}"), a, b),
+            Some(a ^ b)
+        );
+        assert_eq!(
+            fold_scalar_bitwise_u32(&format!("s_andn2_{suffix}"), a, b),
+            Some(a & !b)
+        );
+        assert_eq!(
+            fold_scalar_bitwise_u32(&format!("s_orn2_{suffix}"), a, b),
+            Some(a | !b)
+        );
+        assert_eq!(
+            fold_scalar_bitwise_u32(&format!("s_nand_{suffix}"), a, b),
+            Some(!(a & b))
+        );
+        assert_eq!(
+            fold_scalar_bitwise_u32(&format!("s_nor_{suffix}"), a, b),
+            Some(!(a | b))
+        );
+        assert_eq!(
+            fold_scalar_bitwise_u32(&format!("s_xnor_{suffix}"), a, b),
+            Some(!(a ^ b))
+        );
+    }
+}
+
+#[test]
+fn resolve_inline_static_samplers_folds_all_scalar_alu_and_invalidates_scc() {
+    let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+    let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+    };
+    let sopk = |op: u32, sdst: u32, imm: i16| {
+        0xB000_0000 | (op << 23) | (sdst << 16) | (imm as u16 as u32)
+    };
+    let s_lit = |sdst: u32, lit: u32| [sop1(0x03, sdst, 0xFF), lit];
+    let run = |words: &[u32]| {
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let prog = ir::build(&bytes, false, 16).expect("build synthetic IR");
+        resolve_inline_static_samplers(&prog, 0).expect("resolve inline static samplers")
+    };
+
+    // Case 1: 32-bit shift, shift-add, negated logic, bitfield, pack, mul, addk, mulk.
+    let mut isa1 = vec![
+        sop2(0x1E, 16, 128 + 1, 128 + 28), // s_lshl_b32 s16, 1, 28 -> 0x1000_0000
+        sop2(0x20, 16, 16, 128 + 4),       // s_lshr_b32 s16, s16, 4 -> 0x0100_0000
+        sop2(0x22, 16, 16, 128 + 2),       // s_ashr_i32 s16, s16, 2 -> 0x0040_0000
+        sop2(0x2E, 16, 16, 128 + 1),       // s_lshl1_add_u32 -> 0x0080_0001
+        sop2(0x2F, 16, 16, 128 + 2),       // s_lshl2_add_u32 -> 0x0200_0006
+        sop2(0x30, 16, 16, 128 + 3),       // s_lshl3_add_u32 -> 0x1000_0033
+        sop2(0x31, 16, 16, 128 + 4),       // s_lshl4_add_u32 -> 0x0000_0334
+        sopk(0x0F, 16, -4),                // s_addk_i32 s16, -4 -> 0x0000_0330
+        sopk(0x10, 16, 2),                 // s_mulk_i32 s16, 2 -> 0x0000_0660
+        // s17: s_not_b32 + s_andn2 + s_orn2 + s_nand + s_nor + s_xnor
+        sop1(0x07, 17, 128 + 0),        // !0 = 0xFFFF_FFFF
+        sop2(0x14, 17, 17, 128 + 0x0F), // & !0x0F = 0xFFFF_FFF0
+        sop2(0x16, 17, 128 + 0x05, 17), // 0x05 | !0xFFFF_FFF0 = 0x0F
+        sop2(0x18, 17, 17, 128 + 0x03), // !(0x0F & 0x03) = 0xFFFF_FFFC
+        sop2(0x1A, 17, 17, 128 + 0x01), // !(0xFFFF_FFFC | 1) = 0x02
+        sop2(0x1C, 17, 17, 128 + 0x02), // !(2 ^ 2) = 0xFFFF_FFFF
+                                        // s18: s_bfe_u32, s_bfe_i32, s_pack_ll/lh/hh_b32_b16
+    ];
+    isa1.extend_from_slice(&s_lit(20, 0x1234_5678));
+    isa1.extend_from_slice(&s_lit(21, (8 << 16) | 8)); // offset 8, width 8 -> 0x56
+    isa1.extend_from_slice(&s_lit(22, (8 << 16) | 0)); // offset 0, width 8 -> 0x78
+    isa1.push(sop2(0x27, 18, 20, 21)); // s_bfe_u32 -> 0x56
+    isa1.push(sop2(0x28, 23, 18, 22)); // s_bfe_i32 -> 0x56
+    isa1.extend_from_slice(&s_lit(24, 0xAABB_1122));
+    isa1.push(sop2(0x32, 18, 24, 23)); // s_pack_ll_b32_b16 -> 0x0056_1122
+    isa1.push(sop2(0x33, 25, 18, 24)); // s_pack_lh_b32_b16 -> 0xAABB_1122
+    isa1.push(sop2(0x34, 18, 25, 24)); // s_pack_hh_b32_b16 -> 0xAABB_AABB
+    // s19: s_mul_i32, s_mul_hi_u32, s_mul_hi_i32
+    isa1.extend_from_slice(&s_lit(26, 0x8000_0000));
+    isa1.push(sop2(0x35, 19, 26, 128 + 4)); // s_mul_hi_u32(0x8000_0000, 4) -> 2
+    isa1.push(sop2(0x36, 27, 26, 128 + 2)); // s_mul_hi_i32(-2^31, 2) -> -1
+    isa1.push(sop2(0x26, 19, 19, 27)); // s_mul_i32(2, -1) -> 0xFFFF_FFFE
+    isa1.extend_from_slice(&[
+        0xF080_0F08, // image_sample v[6:9], v[4:5], s[4:11], s[16:19] dim:2D
+        0x0081_0604,
+        0xBF81_0000, // s_endpgm
+    ]);
+    let (samplers1, sites1) = run(&isa1);
+    assert_eq!(sites1.len(), 1);
+    assert_eq!(samplers1.len(), 1);
+    assert_eq!(
+        samplers1[0].words,
+        [0x0000_0660, 0xFFFF_FFFF, 0xAABB_AABB, 0xFFFF_FFFE]
+    );
+
+    // Case 2: 64-bit shift, not, bitwise, bitset0/1.
+    let mut isa2 = Vec::new();
+    isa2.extend_from_slice(&s_lit(16, 0x0000_000F));
+    isa2.extend_from_slice(&s_lit(17, 0x0000_0000));
+    isa2.push(sop2(0x1F, 16, 16, 128 + 30)); // s_lshl_b64 -> 0x0000_0003_C000_0000
+    isa2.push(sop2(0x21, 16, 16, 128 + 2)); // s_lshr_b64 -> 0x0000_0000_F000_0000
+    isa2.push(sop1(0x1E, 16, 128 + 63)); // s_bitset1_b64 bit 63 -> 0x8000_0000_F000_0000
+    isa2.push(sop2(0x23, 16, 16, 128 + 4)); // s_ashr_i64 -> 0xF800_0000_0F00_0000
+    isa2.push(sop1(0x1C, 16, 128 + 27)); // s_bitset0_b64 bit 27 -> 0xF800_0000_0700_0000
+    isa2.push(sop1(0x08, 16, 16)); // s_not_b64 -> 0x07FF_FFFF_F8FF_FFFF
+    isa2.extend_from_slice(&s_lit(18, 0x0000_000F));
+    isa2.extend_from_slice(&s_lit(19, 0x0000_0000));
+    isa2.push(sop2(0x0F, 18, 18, 128 + 0x05)); // s_and_b64 -> 0x0000_0000_0000_0005
+    isa2.push(sop2(0x11, 18, 18, 128 + 0x02)); // s_or_b64 -> 0x0000_0000_0000_0007
+    isa2.push(sop2(0x13, 18, 18, 128 + 0x01)); // s_xor_b64 -> 0x0000_0000_0000_0006
+    isa2.push(sop2(0x15, 18, 18, 128 + 0x02)); // s_andn2_b64 -> 0x0000_0000_0000_0004
+    isa2.extend_from_slice(&[
+        0xF080_0F08, // image_sample v[6:9], v[4:5], s[4:11], s[16:19] dim:2D
+        0x0081_0604,
+        0xBF81_0000,
+    ]);
+    let (samplers2, _) = run(&isa2);
+    assert_eq!(samplers2.len(), 1);
+    assert_eq!(
+        samplers2[0].words,
+        [0xF8FF_FFFF, 0x07FF_FFFF, 0x0000_0004, 0x0000_0000]
+    );
+
+    // Case 3: SCC overwrite by s_lshl_b32 between s_add_u32 and s_addc_u32 must
+    // invalidate known-zero carry so PcRelHi does NOT fold .rodata.
+    // Rodata starts at word 12 (byte 48, 16-byte aligned); pc+4 is 4 -> delta = 44.
+    let isa3 = vec![
+        sop1(0x1F, 12, 0),        // [0]    s_getpc_b64 s[12:13] (pc+4 = 4)
+        sop2(0x00, 12, 12, 0xFF), // [1..2] s_add_u32 s12, s12, 44 (sets scc_zero = true)
+        44,
+        sop2(0x1E, 14, 128 + 1, 128 + 4), // [3]    s_lshl_b32 s14, 1, 4 (clobbers SCC)
+        sop2(0x04, 13, 13, 128),          // [4]    s_addc_u32 s13, s13, 0 (unknown carry)
+        0xF400_0000 | (0x02 << 18) | (16 << 6) | (12 >> 1), // [5..6] s_load_dwordx4
+        0x7D << 25,
+        0xF080_0F08, // [7..8] image_sample
+        0x0081_0604,
+        0xBF81_0000, // [9]    s_endpgm
+        0xBF80_0000, // [10]   nop pad
+        0xBF80_0000, // [11]   nop pad to byte 48
+        0x0000_0092, // [12..15] rodata S# (4-byte and 16-byte aligned)
+        0x00C0_0000,
+        0x0840_0000,
+        0x8000_0000,
+    ];
+    let (samplers3, sites3) = run(&isa3);
+    assert!(
+        samplers3.is_empty() && sites3.is_empty(),
+        "SCC clobber by s_lshl_b32 must prevent s_addc_u32 from folding PcRelHi"
+    );
+}
+
+#[test]
+fn resolve_inline_static_samplers_folds_brev_and_unary_sop1_bit_ops() {
+    let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+    let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+    };
+    let s_lit = |sdst: u32, lit: u32| [sop1(0x03, sdst, 0xFF), lit];
+    let run = |words: &[u32]| {
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let prog = ir::build(&bytes, false, 16).expect("build synthetic IR");
+        resolve_inline_static_samplers(&prog, 0).expect("resolve inline static samplers")
+    };
+
+    // Case 1: s_brev_b32 for point-filtered SQ_IMG_SAMP_WORD2 patterns plus 0/1/MSB edges.
+    for (imm, expected) in [
+        (40u32, 0x1400_0000u32),
+        (24, 0x1800_0000),
+        (8, 0x1000_0000),
+        (0, 0x0000_0000),
+        (1, 0x8000_0000),
+    ] {
+        let mut isa = vec![
+            sop1(0x03, 17, 128),
+            sop1(0x0B, 18, 128 + imm), // s_brev_b32 s18, imm
+        ];
+        isa.extend_from_slice(&s_lit(16, 0x0000_0092));
+        isa.extend_from_slice(&s_lit(20, 0x8000_0000));
+        isa.push(sop1(0x0B, 19, 20)); // s_brev_b32 s19, 0x8000_0000 -> 1
+        isa.extend_from_slice(&[
+            0xF080_0F08, // image_sample v[6:9], v[4:5], s[4:11], s[16:19] dim:2D
+            0x0081_0604,
+            0xBF81_0000,
+        ]);
+        let (samplers, sites) = run(&isa);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(samplers.len(), 1);
+        assert_eq!(samplers[0].words, [0x0000_0092, 0, expected, 1]);
+    }
+
+    // Case 2: s_brev_b64 splits reversed 64-bit value back into (lo, hi).
+    let mut isa_brev64 = Vec::new();
+    isa_brev64.extend_from_slice(&s_lit(20, 0x9ABC_DEF0));
+    isa_brev64.extend_from_slice(&s_lit(21, 0x1234_5678));
+    isa_brev64.push(sop1(0x0C, 16, 20)); // s_brev_b64 s[16:17], s[20:21]
+    isa_brev64.push(sop1(0x0C, 18, 128 + 40)); // s_brev_b64 s[18:19], 40 -> (0, 0x1400_0000)
+    isa_brev64.extend_from_slice(&[0xF080_0F08, 0x0081_0604, 0xBF81_0000]);
+    let rev64 = 0x1234_5678_9ABC_DEF0u64.reverse_bits();
+    let (samplers_brev64, _) = run(&isa_brev64);
+    assert_eq!(samplers_brev64.len(), 1);
+    assert_eq!(
+        samplers_brev64[0].words,
+        [rev64 as u32, (rev64 >> 32) as u32, 0, 0x1400_0000]
+    );
+
+    // Case 3: s_abs_i32 (including i32::MIN), s_bcnt1_i32_b32, s_bcnt1_i32_b64.
+    let mut isa_abs_bcnt = Vec::new();
+    isa_abs_bcnt.extend_from_slice(&s_lit(20, i32::MIN as u32));
+    isa_abs_bcnt.push(sop1(0x34, 16, 20)); // s_abs_i32(i32::MIN) -> 0x8000_0000
+    isa_abs_bcnt.push(sop1(0x34, 17, 192 + 16)); // s_abs_i32(-16) -> 16
+    isa_abs_bcnt.extend_from_slice(&s_lit(21, 0xA5A5_000F));
+    isa_abs_bcnt.push(sop1(0x0F, 18, 21)); // s_bcnt1_i32_b32 -> 12
+    isa_abs_bcnt.extend_from_slice(&s_lit(22, 0x0000_00F0));
+    isa_abs_bcnt.extend_from_slice(&s_lit(23, 0x0F00_0000));
+    isa_abs_bcnt.push(sop1(0x10, 19, 22)); // s_bcnt1_i32_b64 -> 8
+    isa_abs_bcnt.extend_from_slice(&[0xF080_0F08, 0x0081_0604, 0xBF81_0000]);
+    let (samplers_abs_bcnt, _) = run(&isa_abs_bcnt);
+    assert_eq!(samplers_abs_bcnt.len(), 1);
+    assert_eq!(samplers_abs_bcnt[0].words, [0x8000_0000, 16, 12, 8]);
+
+    // Case 4: s_bcnt1_i32_b64 edge cases (0 -> 0, -1 -> 64) + s_abs_i32(0) -> 0 + s_bcnt1_i32_b32(u32::MAX) -> 32.
+    let mut isa_bcnt_edges = Vec::new();
+    isa_bcnt_edges.push(sop1(0x34, 16, 128)); // s_abs_i32(0) -> 0
+    isa_bcnt_edges.push(sop1(0x0F, 17, 193)); // s_bcnt1_i32_b32(-1) -> 32
+    isa_bcnt_edges.push(sop1(0x10, 18, 128)); // s_bcnt1_i32_b64(0) -> 0
+    isa_bcnt_edges.push(sop1(0x10, 19, 193)); // s_bcnt1_i32_b64(-1) -> 64
+    isa_bcnt_edges.extend_from_slice(&[0xF080_0F08, 0x0081_0604, 0xBF81_0000]);
+    let (samplers_bcnt_edges, _) = run(&isa_bcnt_edges);
+    assert_eq!(samplers_bcnt_edges.len(), 1);
+    assert_eq!(samplers_bcnt_edges[0].words, [0, 32, 0, 64]);
+
+    // Case 5: s_ff1_i32_b32/b64 and s_flbit_i32_b32/b64/i64 (zero & non-zero).
+    let isa_scan0 = vec![
+        sop1(0x13, 16, 128), // s_ff1_i32_b32(0) -> u32::MAX
+        sop1(0x14, 17, 128), // s_ff1_i32_b64(0) -> u32::MAX
+        sop1(0x15, 18, 128), // s_flbit_i32_b32(0) -> u32::MAX
+        sop1(0x16, 19, 128), // s_flbit_i32_b64(0) -> u32::MAX
+        0xF080_0F08,
+        0x0081_0604,
+        0xBF81_0000,
+    ];
+    let (samplers_scan0, _) = run(&isa_scan0);
+    assert_eq!(samplers_scan0.len(), 1);
+    assert_eq!(
+        samplers_scan0[0].words,
+        [u32::MAX, u32::MAX, u32::MAX, u32::MAX]
+    );
+
+    let mut isa_scan_nz = Vec::new();
+    isa_scan_nz.extend_from_slice(&s_lit(20, 0x0010_0000));
+    isa_scan_nz.push(sop1(0x13, 16, 20)); // s_ff1_i32_b32 -> 20
+    isa_scan_nz.extend_from_slice(&s_lit(22, 0));
+    isa_scan_nz.extend_from_slice(&s_lit(23, 0x0800_0000));
+    isa_scan_nz.push(sop1(0x14, 17, 22)); // s_ff1_i32_b64 -> 59
+    isa_scan_nz.push(sop1(0x15, 18, 128 + 16)); // s_flbit_i32_b32(16) -> 27
+    isa_scan_nz.extend_from_slice(&s_lit(24, 0x8000_0000));
+    isa_scan_nz.extend_from_slice(&s_lit(25, 0));
+    isa_scan_nz.push(sop1(0x16, 19, 24)); // s_flbit_i32_b64(1 << 31) -> 32
+    isa_scan_nz.extend_from_slice(&[0xF080_0F08, 0x0081_0604, 0xBF81_0000]);
+    let (samplers_scan_nz, _) = run(&isa_scan_nz);
+    assert_eq!(samplers_scan_nz.len(), 1);
+    assert_eq!(samplers_scan_nz[0].words, [20, 59, 27, 32]);
+
+    let mut isa_flbit_i64 = Vec::new();
+    isa_flbit_i64.push(sop1(0x18, 16, 128)); // s_flbit_i32_i64(0) -> u32::MAX
+    isa_flbit_i64.push(sop1(0x18, 17, 193)); // s_flbit_i32_i64(-1) -> u32::MAX
+    isa_flbit_i64.push(sop1(0x18, 18, 194)); // s_flbit_i32_i64(-2) -> 63
+    isa_flbit_i64.extend_from_slice(&s_lit(20, 0));
+    isa_flbit_i64.extend_from_slice(&s_lit(21, 0x8000_0000));
+    isa_flbit_i64.push(sop1(0x18, 19, 20)); // s_flbit_i32_i64(i64::MIN) -> 1
+    isa_flbit_i64.extend_from_slice(&[0xF080_0F08, 0x0081_0604, 0xBF81_0000]);
+    let (samplers_flbit_i64, _) = run(&isa_flbit_i64);
+    assert_eq!(samplers_flbit_i64.len(), 1);
+    assert_eq!(samplers_flbit_i64[0].words, [u32::MAX, u32::MAX, 63, 1]);
+
+    // Case 6: SCC-clobber negative cases for every new SCC-writing op
+    // (s_abs_i32, s_bcnt1_i32_b32, s_bcnt1_i32_b64), and preservation for s_brev_b32.
+    let scc_case = |mid_inst: u32| {
+        vec![
+            sop1(0x1F, 12, 0),        // [0]    s_getpc_b64 s[12:13] (pc+4 = 4)
+            sop2(0x00, 12, 12, 0xFF), // [1..2] s_add_u32 s12, s12, 44 (sets scc_zero = true)
+            44,
+            mid_inst,                // [3]    candidate op between s_add_u32 and s_addc_u32
+            sop2(0x04, 13, 13, 128), // [4]    s_addc_u32 s13, s13, 0
+            0xF400_0000 | (0x02 << 18) | (16 << 6) | (12 >> 1), // [5..6] s_load_dwordx4
+            0x7D << 25,
+            0xF080_0F08, // [7..8] image_sample
+            0x0081_0604,
+            0xBF81_0000, // [9]    s_endpgm
+            0xBF80_0000, // [10]   nop pad
+            0xBF80_0000, // [11]   nop pad to byte 48
+            0x0000_0092, // [12..15] rodata S# (16-byte aligned)
+            0x00C0_0000,
+            0x1400_0000,
+            0x8000_0000,
+        ]
+    };
+    for (label, clobber) in [
+        ("s_abs_i32", sop1(0x34, 14, 193)),
+        ("s_bcnt1_i32_b32", sop1(0x0F, 14, 128 + 3)),
+        ("s_bcnt1_i32_b64", sop1(0x10, 14, 128 + 3)),
+    ] {
+        let (samplers, sites) = run(&scc_case(clobber));
+        assert!(
+            samplers.is_empty() && sites.is_empty(),
+            "SCC clobber by {label} must prevent s_addc_u32 from folding PcRelHi"
+        );
+    }
+    // s_brev_b32 has no SCC write in GFX10 / gfx10-spv, so scc_zero must remain intact.
+    let (samplers_preserved, sites_preserved) = run(&scc_case(sop1(0x0B, 14, 128 + 40)));
+    assert_eq!(sites_preserved.len(), 1);
+    assert_eq!(samplers_preserved.len(), 1);
+    assert_eq!(
+        samplers_preserved[0].words,
+        [0x0000_0092, 0x00C0_0000, 0x1400_0000, 0x8000_0000]
+    );
+
+    // Case 7: Entry SGPR through s_brev_b32 stays Bottom -> unlowered.
+    let entry_brev = vec![
+        sop1(0x03, 16, 128),
+        sop1(0x03, 17, 128),
+        sop1(0x0B, 18, 4), // s_brev_b32 s18, s4 (entry!)
+        sop1(0x03, 19, 128),
+        0xF080_0F08,
+        0x0081_0604,
+        0xBF81_0000,
+    ];
+    let (samplers_entry, sites_entry) = run(&entry_brev);
+    assert!(samplers_entry.is_empty() && sites_entry.is_empty());
+}

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 const TRANSLATOR_FILES: &[&str] = &[
     "src/shader.rs",
-    "src/nobc_fssm.rs",
+    "src/nobc_fssm",
     "src/dxbc.rs",
     "src/dxil",
     "src/dxil_cfg.rs",
