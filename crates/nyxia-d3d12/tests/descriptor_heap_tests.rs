@@ -7591,7 +7591,11 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
     unsafe { (dvt.create_constant_buffer_view)(dp, &cbv_desc, cpu_at(cpu0, 0)) };
     assert_eq!(
         read_slot(heap, 0),
-        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(HOST_BDA + 64, 256)))
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::structured(
+            HOST_BDA + 64,
+            256,
+            16
+        )))
     );
     let cbv_clamp = D3D12_CONSTANT_BUFFER_VIEW_DESC {
         buffer_location: GUEST_VA + BUF_SIZE - 32,
@@ -7600,9 +7604,10 @@ fn xbox_va_to_bda_all_six_paths_and_fail_closed() {
     unsafe { (dvt.create_constant_buffer_view)(dp, &cbv_clamp, cpu_at(cpu0, 1)) };
     assert_eq!(
         read_slot(heap, 1),
-        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::structured(
             HOST_BDA + BUF_SIZE - 32,
-            32
+            32,
+            16
         )))
     );
 
@@ -8173,7 +8178,11 @@ fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
     unsafe { (dvt.create_constant_buffer_view)(dp, &cbv_desc, cpu_at(cpu0, 1)) };
     assert_eq!(
         read_slot(1),
-        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(expected_bda + 128, 256)))
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::structured(
+            expected_bda + 128,
+            256,
+            16
+        )))
     );
     let uav_x = D3D12_UNORDERED_ACCESS_VIEW_DESC_X {
         format: DXGI_FORMAT_UNKNOWN,
@@ -8507,5 +8516,192 @@ fn xbox_uma_auto_import_bounded_subrange_and_miss_reasons() {
     unsafe {
         assert_eq!(com_release(heap_if), 0);
         assert_eq!(com_release(dp_if), 0);
+    }
+}
+
+#[test]
+fn xbox_cbv_constant_register_stride_and_windows_parity() {
+    use nyxia_d3d12::com::IID_ID3D12DEVICE11;
+    use nyxia_d3d12::trace::guid_to_bytes;
+    use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, win64_d3d12_xbox_create_device};
+
+    const HOST_BDA: u64 = 0x0000_0006_0000_0000;
+    const BUF_SIZE: u64 = 4096;
+
+    let read_slot = |heap: *mut c_void, slot: usize| -> CpuDescriptorSlot {
+        let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+        obj.state.entry.slots.read().expect("slots lock")[slot]
+    };
+
+    let make_heap = |dp: *mut c_void,
+                     num_descriptors: u32|
+     -> (*mut c_void, D3D12_CPU_DESCRIPTOR_HANDLE) {
+        let dev = unsafe { &*(dp as *const ID3D12Device) };
+        let dvt = unsafe { &*dev.vtbl };
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        };
+        let mut heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_descriptor_heap)(dp, &heap_desc, &IID_ID3D12DESCRIPTOR_HEAP, &mut heap)
+            },
+            S_OK
+        );
+        let cpu0 = {
+            let obj = unsafe { &*(heap as *const ID3D12DescriptorHeap) };
+            unsafe { ((*obj.vtbl).get_cpu_handle)(heap) }
+        };
+        (heap, cpu0)
+    };
+
+    // 1. Xbox origin: aligned sizes encode stride 16; unaligned remainders >= 16 floor down;
+    //    sub-16-byte remainders stay raw; null/zero CBVs remain raw(0, 0).
+    let xbox_host = Arc::new(RecordingHost::new());
+    xbox_host.set_bda_override(Some(HOST_BDA));
+    let xbox_ctx = D3D12RuntimeContext::new(
+        Arc::clone(&xbox_host) as Arc<dyn HostGpu>,
+        Arc::new(FrameSink::new()),
+        None,
+    );
+    let _xbox_guard = xbox_ctx.enter();
+    let riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut xbox_dp: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &riid,
+                &mut xbox_dp,
+            )
+        },
+        S_OK
+    );
+    let xbox_dev = unsafe { &*(xbox_dp as *const ID3D12Device) };
+    xbox_dev
+        .state
+        .buffer_addrs
+        .insert(HOST_BDA, BUF_SIZE, BufferId::new(1, 1));
+    let xbox_dvt = unsafe { &*xbox_dev.vtbl };
+    let (xbox_heap, xbox_cpu0) = make_heap(xbox_dp, 16);
+
+    // Aligned CBVs: 256, 1536, 64, 48, 16.
+    for (slot, size) in [(0usize, 256u32), (1, 1536), (2, 64), (3, 48), (4, 16)] {
+        let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            buffer_location: HOST_BDA,
+            size_in_bytes: size,
+        };
+        unsafe { (xbox_dvt.create_constant_buffer_view)(xbox_dp, &cbv, cpu_at(xbox_cpu0, slot)) };
+        assert_eq!(
+            read_slot(xbox_heap, slot),
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::structured(
+                HOST_BDA,
+                u64::from(size),
+                16,
+            ))),
+            "Xbox aligned CBV size={size}"
+        );
+    }
+
+    // Clamped unaligned remainders >= 16 floor down to the nearest multiple of 16.
+    for (slot, rem, expected_aligned) in [(5usize, 40u64, 32u64), (6, 31, 16)] {
+        let addr = HOST_BDA + BUF_SIZE - rem;
+        let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            buffer_location: addr,
+            size_in_bytes: 256,
+        };
+        unsafe { (xbox_dvt.create_constant_buffer_view)(xbox_dp, &cbv, cpu_at(xbox_cpu0, slot)) };
+        assert_eq!(
+            read_slot(xbox_heap, slot),
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::structured(
+                addr,
+                expected_aligned,
+                16,
+            ))),
+            "Xbox clamped CBV rem={rem}"
+        );
+    }
+
+    // Direct unaligned size >= 16 also floors down cleanly.
+    let cbv_direct_unaligned = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        buffer_location: HOST_BDA,
+        size_in_bytes: 40,
+    };
+    unsafe {
+        (xbox_dvt.create_constant_buffer_view)(xbox_dp, &cbv_direct_unaligned, cpu_at(xbox_cpu0, 7))
+    };
+    assert_eq!(
+        read_slot(xbox_heap, 7),
+        CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::structured(HOST_BDA, 32, 16)))
+    );
+
+    // Sub-16-byte clamped remainders (1..=15) remain raw so tiny CBVs do not collapse to zero.
+    for (slot, rem) in [(8usize, 15u64), (9, 12), (10, 4), (11, 1)] {
+        let addr = HOST_BDA + BUF_SIZE - rem;
+        let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            buffer_location: addr,
+            size_in_bytes: 64,
+        };
+        unsafe { (xbox_dvt.create_constant_buffer_view)(xbox_dp, &cbv, cpu_at(xbox_cpu0, slot)) };
+        assert_eq!(
+            read_slot(xbox_heap, slot),
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(addr, rem))),
+            "Xbox sub-16 clamped CBV rem={rem}"
+        );
+    }
+
+    // Null / zero CBVs stay raw(0, 0).
+    let null_slot = CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(0, 0)));
+    unsafe {
+        (xbox_dvt.create_constant_buffer_view)(xbox_dp, std::ptr::null(), cpu_at(xbox_cpu0, 12));
+        let zero_va = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            buffer_location: 0,
+            size_in_bytes: 256,
+        };
+        (xbox_dvt.create_constant_buffer_view)(xbox_dp, &zero_va, cpu_at(xbox_cpu0, 13));
+        let zero_size = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            buffer_location: HOST_BDA,
+            size_in_bytes: 0,
+        };
+        (xbox_dvt.create_constant_buffer_view)(xbox_dp, &zero_size, cpu_at(xbox_cpu0, 14));
+    }
+    for slot in [12usize, 13, 14] {
+        assert_eq!(read_slot(xbox_heap, slot), null_slot);
+    }
+
+    unsafe {
+        assert_eq!(com_release(xbox_heap), 0);
+        assert_eq!(com_release(xbox_dp), 0);
+    }
+    drop(_xbox_guard);
+
+    // 2. Windows origin parity: CBVs remain raw even when size >= 16 and unaligned.
+    let win_host = Arc::new(RecordingHost::new());
+    let win_dev = create_device(Arc::clone(&win_host) as Arc<dyn HostGpu>);
+    let win_dp = win_dev.as_void_ptr();
+    let win_dvt = unsafe { &*win_dev.vtbl };
+    let (win_heap, win_cpu0) = make_heap(win_dp, 4);
+    for (slot, size) in [(0usize, 256u32), (1, 1536), (2, 40), (3, 12)] {
+        let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            buffer_location: HOST_BDA,
+            size_in_bytes: size,
+        };
+        unsafe { (win_dvt.create_constant_buffer_view)(win_dp, &cbv, cpu_at(win_cpu0, slot)) };
+        assert_eq!(
+            read_slot(win_heap, slot),
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(
+                HOST_BDA,
+                u64::from(size),
+            ))),
+            "Windows CBV size={size}"
+        );
+    }
+
+    unsafe {
+        assert_eq!(com_release(win_heap), 0);
     }
 }

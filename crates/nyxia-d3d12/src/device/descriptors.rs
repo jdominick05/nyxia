@@ -377,6 +377,8 @@ pub(super) fn resolve_or_auto_import_xbox_host_address(
         .resolve_or_auto_import_host_address(guest_va, min_span_bytes)
 }
 
+const XBOX_CBV_REGISTER_STRIDE: u32 = 16;
+
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn dev_create_constant_buffer_view(
     this: *mut c_void,
@@ -426,7 +428,19 @@ pub(super) unsafe extern "win64" fn dev_create_constant_buffer_view(
         }
         Err(_) => (d.buffer_location, u64::from(d.size_in_bytes)),
     };
-    let view = Descriptor::Buffer(BufferView::raw(address, size));
+    let stride = u64::from(XBOX_CBV_REGISTER_STRIDE);
+    let buffer_view = if dev.state.device_origin == DeviceOrigin::Xbox && size >= stride {
+        // GFX10 constant buffers are arrays of 16-byte (float4) constant registers.
+        // Floor clamped sizes to a multiple of 16 so Gantry encodes V#.STRIDE = 16 and
+        // V#.NUM_RECORDS = aligned_size / 16 without rejecting non-multiple remainders.
+        // Keep sub-16-byte CBVs raw so scalar loads and register 0 remain readable rather
+        // than collapsing a tiny allocation to a null descriptor.
+        let aligned_size = size & !(stride - 1);
+        BufferView::structured(address, aligned_size, XBOX_CBV_REGISTER_STRIDE)
+    } else {
+        BufferView::raw(address, size)
+    };
+    let view = Descriptor::Buffer(buffer_view);
     let _ = write_shader_descriptor(&dev.state, &resolved.entry, resolved.slot, view);
 }
 }
