@@ -3465,10 +3465,7 @@ fn resolve_dual_uav_storage_format(
     view_dxgi_fmt: DXGI_FORMAT,
 ) -> Result<Format, &'static str> {
     if view_dxgi_fmt == DXGI_FORMAT_UNKNOWN {
-        return dual
-            .storage_id()
-            .map(|(_, f)| f)
-            .ok_or("unknown_uav_format");
+        return dual.sole_storage_format().ok_or("unknown_uav_format");
     }
     let mapped = match (dual.depth_format, view_dxgi_fmt) {
         (
@@ -3823,8 +3820,13 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
                             if let Some(dual) = dual {
                                 if backing == Some("depth") {
                                     dual.has_depth_srv.store(true, Ordering::Release);
-                                } else if backing == Some("storage") {
-                                    dual.has_storage_srv.store(true, Ordering::Release);
+                                } else if backing == Some("storage")
+                                    && let Some(aspect) = DualDepthUavState::storage_sync_aspect(
+                                        dual.depth_format,
+                                        target_fmt,
+                                    )
+                                {
+                                    dual.mark_storage_srv_for_aspect(aspect);
                                 }
                             }
                             "ok"
@@ -4059,6 +4061,14 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
                             Descriptor::StorageTexture(view_id),
                         ) {
                             resolved.entry.set_uav_subresource(resolved.slot, uav_sub);
+                            if let Some(dual) = dual
+                                && let Some(aspect) = DualDepthUavState::storage_sync_aspect(
+                                    dual.depth_format,
+                                    target_fmt,
+                                )
+                            {
+                                dual.register_uav_view_aspect(view_id, aspect);
+                            }
                             "ok"
                         } else {
                             dev.state.host.destroy_texture_view(view_id);
@@ -8611,8 +8621,11 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
             if let Some(ref dual) = dual {
                 if backing == Some("depth") {
                     dual.has_depth_srv.store(true, Ordering::Release);
-                } else if backing == Some("storage") {
-                    dual.has_storage_srv.store(true, Ordering::Release);
+                } else if backing == Some("storage")
+                    && let Some(aspect) =
+                        DualDepthUavState::storage_sync_aspect(dual.depth_format, target_fmt)
+                {
+                    dual.mark_storage_srv_for_aspect(aspect);
                 }
             }
             if is_inline {
@@ -9295,6 +9308,12 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             Descriptor::StorageTexture(view_id),
         ) {
             resolved.entry.set_uav_subresource(resolved.slot, uav_sub);
+            if let Some(ref dual) = dual
+                && let Some(aspect) =
+                    DualDepthUavState::storage_sync_aspect(dual.depth_format, view_fmt)
+            {
+                dual.register_uav_view_aspect(view_id, aspect);
+            }
             if is_inline {
                 dev.state
                     .xbox_inline_texture_views
@@ -16850,7 +16869,10 @@ mod tests {
         assert_eq!(got_desc, r16_dual_desc);
         let dual_r16 = r16_res.state.inner.dual_depth_uav.clone().unwrap();
         assert_eq!(dual_r16.depth_format, Format::D16Unorm);
-        assert!(dual_r16.storage_id().is_none(), "companion must be lazy");
+        assert!(
+            dual_r16.storage_for_aspect(TextureAspect::Depth).is_none(),
+            "companion must be lazy"
+        );
         let primary_desc = host.texture_desc(dual_r16.depth_id).unwrap();
         assert!(primary_desc.usage.depth_stencil);
         assert!(primary_desc.usage.sampled);
@@ -17148,11 +17170,13 @@ mod tests {
         assert_eq!(views[8].status, "ok");
         assert_eq!(views[8].backing, Some("storage"));
 
-        let (r16_storage_id, r16_storage_fmt) = dual_r16.storage_id().unwrap();
+        let (r16_storage_id, r16_storage_fmt) =
+            dual_r16.storage_for_aspect(TextureAspect::Depth).unwrap();
         assert_eq!(r16_storage_fmt, Format::R16Unorm);
         assert!(dual_r16.has_depth_srv.load(Ordering::Acquire));
-        assert!(dual_r16.has_storage_srv.load(Ordering::Acquire));
-        let (r32_storage_id, r32_storage_fmt) = dual_r32.storage_id().unwrap();
+        assert!(dual_r16.has_storage_srv_for_aspect(TextureAspect::Depth));
+        let (r32_storage_id, r32_storage_fmt) =
+            dual_r32.storage_for_aspect(TextureAspect::Depth).unwrap();
         assert_eq!(r32_storage_fmt, Format::R32Float);
 
         // Verify slot 2 did NOT silently overwrite slot 2's descriptor (still Empty).
@@ -17263,12 +17287,12 @@ mod tests {
         assert!(sync_ops.iter().any(|s| s.sync_dir == "depth_to_storage"));
         assert!(sync_ops.iter().any(|s| s.sync_dir == "storage_to_depth"));
         assert_eq!(
-            dual_r16.coherence.lock().unwrap()[2].dirty,
+            dual_r16.coherence.lock().unwrap()[2].depth_plane.dirty,
             DirtyState::Clean
         );
         // Untouched slice 0 remained Clean throughout.
         assert_eq!(
-            dual_r16.coherence.lock().unwrap()[0].dirty,
+            dual_r16.coherence.lock().unwrap()[0].depth_plane.dirty,
             DirtyState::Clean
         );
 
@@ -17352,9 +17376,11 @@ mod tests {
             assert_eq!(uav_primary.initial_state, ResourceState::Common);
             assert!(!uav_primary.usage.unordered_access);
             for sub in dual_uav.coherence.lock().unwrap().iter() {
-                assert_eq!(sub.dirty, DirtyState::Clean);
+                assert_eq!(sub.depth_plane.dirty, DirtyState::Clean);
+                assert_eq!(sub.stencil_plane.dirty, DirtyState::Clean);
                 assert_eq!(sub.depth_state, ResourceState::Common);
-                assert_eq!(sub.storage_state, ResourceState::Common);
+                assert_eq!(sub.depth_plane.storage_state, ResourceState::Common);
+                assert_eq!(sub.stencil_plane.storage_state, ResourceState::Common);
             }
 
             // Barrier UNORDERED_ACCESS -> DEPTH_WRITE on depth_id must start from Common.
@@ -18751,6 +18777,8 @@ mod tests {
             destroyed_buffers: Vec<BufferId>,
             destroyed_textures: Vec<TextureId>,
             created_views: Vec<(TextureViewId, TextureViewDesc)>,
+            clear_colors: Vec<(TextureId, ClearColor)>,
+            clear_ds_planes: Vec<(TextureViewId, Option<f32>, Option<u8>)>,
             ops: Vec<HostOp>,
         }
 
@@ -18766,6 +18794,7 @@ mod tests {
                 let mut features = *inner.features();
                 features.placed_resources = true;
                 features.transfer_clears_and_resolve = true;
+                features.selective_depth_stencil_clears = true;
                 Arc::new(Self {
                     inner,
                     features,
@@ -18950,13 +18979,14 @@ mod tests {
             }
             fn clear_color_texture(
                 &self,
-                list: CommandListId,
+                _list: CommandListId,
                 texture: TextureId,
-                subresource: SubresourceRange,
+                _subresource: SubresourceRange,
                 color: ClearColor,
             ) -> GpuResult<()> {
-                self.inner
-                    .clear_color_texture(list, texture, subresource, color)
+                let _ = self.inner.texture_desc(texture)?;
+                self.rec().clear_colors.push((texture, color));
+                Ok(())
             }
             fn clear_render_target(
                 &self,
@@ -18974,6 +19004,16 @@ mod tests {
                 stencil: u8,
             ) -> GpuResult<()> {
                 self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn clear_depth_stencil_planes(
+                &self,
+                _list: CommandListId,
+                view: TextureViewId,
+                depth: Option<f32>,
+                stencil: Option<u8>,
+            ) -> GpuResult<()> {
+                self.rec().clear_ds_planes.push((view, depth, stencil));
+                Ok(())
             }
             fn begin_render_pass(
                 &self,
@@ -19491,11 +19531,11 @@ mod tests {
             assert_eq!(v.status, "ok");
             assert_eq!(v.backing, Some("depth"));
         }
-        assert!(dual_d32s8_depth.storage_id().is_none());
+        assert!(!dual_d32s8_depth.has_any_storage());
         assert!(dual_d32s8_depth.staging_buffer.lock().unwrap().is_none());
-        assert!(dual_d16s8_stencil.storage_id().is_none());
+        assert!(!dual_d16s8_stencil.has_any_storage());
         assert!(dual_d16s8_stencil.staging_buffer.lock().unwrap().is_none());
-        assert!(dual_d24s8.storage_id().is_none());
+        assert!(!dual_d24s8.has_any_storage());
         assert!(dual_d24s8.staging_buffer.lock().unwrap().is_none());
         let expected_aspects = [
             TextureAspect::Depth,
@@ -19608,20 +19648,46 @@ mod tests {
                     },
                 );
             }
-            // Slot 71: conflicting format on locked D24UnormS8Uint fails.
-            let uav_conflict = make_uav_x(va_d24s8, DXGI_FORMAT_R32_UINT);
+            // Slot 71: different plane (depth R32_UINT alongside stencil R8_UINT) on D24UnormS8Uint succeeds!
+            let uav_d24_depth_coexist = make_uav_x(va_d24s8, DXGI_FORMAT_R32_UINT);
             unsafe {
                 dev_xbox_create_unordered_access_view_x(
                     dev_ptr,
                     &rd_d24s8 as *const D3D12_RESOURCE_DESC as *mut c_void,
-                    &uav_conflict as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X as *mut c_void,
+                    &uav_d24_depth_coexist as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X
+                        as *mut c_void,
                     D3D12_CPU_DESCRIPTOR_HANDLE {
                         ptr: srv_cpu0.ptr + srv_inc * 20,
                     },
                 );
             }
+            // Slot 71: SAME-plane conflict on locked D32FloatS8Uint depth plane (R32Uint vs R32Float) fails.
+            let uav_depth_conflict = make_uav_x(va_d32s8_depth, DXGI_FORMAT_R32_UINT);
+            unsafe {
+                dev_xbox_create_unordered_access_view_x(
+                    dev_ptr,
+                    &rd_d32s8_depth as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &uav_depth_conflict as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X as *mut c_void,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc * 23,
+                    },
+                );
+            }
+            // Slot 71: SAME-plane conflict on locked D24UnormS8Uint stencil plane (R8Sint vs R8Uint) fails.
+            let uav_stencil_conflict = make_uav_x(va_d24s8, crate::types::DXGI_FORMAT_R8_SINT);
+            unsafe {
+                dev_xbox_create_unordered_access_view_x(
+                    dev_ptr,
+                    &rd_d24s8 as *const D3D12_RESOURCE_DESC as *mut c_void,
+                    &uav_stencil_conflict as *const D3D12_UNORDERED_ACCESS_VIEW_DESC_X
+                        as *mut c_void,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: srv_cpu0.ptr + srv_inc * 24,
+                    },
+                );
+            }
         });
-        assert_eq!(uav_views.len(), 7);
+        assert_eq!(uav_views.len(), 9);
         assert_eq!(uav_views[0].status, "unknown_uav_format");
         assert_eq!(uav_views[1].status, "unknown_uav_format");
         assert_eq!(uav_views[2].status, "ok");
@@ -19632,7 +19698,10 @@ mod tests {
         assert_eq!(uav_views[4].resolved_fmt, "R8Uint");
         assert_eq!(uav_views[5].status, "ok");
         assert_eq!(uav_views[5].resolved_fmt, "R8Uint");
-        assert_eq!(uav_views[6].status, "storage_format_conflict");
+        assert_eq!(uav_views[6].status, "ok");
+        assert_eq!(uav_views[6].resolved_fmt, "R32Uint");
+        assert_eq!(uav_views[7].status, "storage_format_conflict");
+        assert_eq!(uav_views[8].status, "storage_format_conflict");
         assert_eq!(
             resolve_dual_uav_storage_format(&dual_d32s8_depth, DXGI_FORMAT_R16_UNORM_X8_TYPELESS),
             Ok(Format::R32Float)
@@ -19703,7 +19772,9 @@ mod tests {
         assert_eq!(d24_depth_uavs[1].status, "ok");
         assert_eq!(d24_depth_uavs[1].resolved_fmt, "R32Uint");
         assert_eq!(
-            dual_d24s8_depth.storage_id().map(|(_, f)| f),
+            dual_d24s8_depth
+                .storage_for_aspect(TextureAspect::Depth)
+                .map(|(_, f)| f),
             Some(Format::R32Uint)
         );
         assert!(dual_d24s8_depth.staging_buffer.lock().unwrap().is_none());
@@ -19713,9 +19784,18 @@ mod tests {
         assert!(dual_d16s8_stencil.staging_buffer.lock().unwrap().is_none());
         assert!(dual_d24s8.staging_buffer.lock().unwrap().is_none());
 
-        let (d32s8_storage_id, _) = dual_d32s8_depth.storage_id().unwrap();
-        let (d16s8_storage_id, _) = dual_d16s8_stencil.storage_id().unwrap();
-        let (d24s8_storage_id, _) = dual_d24s8.storage_id().unwrap();
+        let (d32s8_storage_id, _) = dual_d32s8_depth
+            .storage_for_aspect(TextureAspect::Depth)
+            .unwrap();
+        let (d16s8_storage_id, _) = dual_d16s8_stencil
+            .storage_for_aspect(TextureAspect::Stencil)
+            .unwrap();
+        let (d24s8_storage_id, _) = dual_d24s8
+            .storage_for_aspect(TextureAspect::Stencil)
+            .unwrap();
+        let (d24s8_depth_storage_id, _) =
+            dual_d24s8.storage_for_aspect(TextureAspect::Depth).unwrap();
+        assert_ne!(d24s8_storage_id, d24s8_depth_storage_id);
 
         // 4. Bidirectional staging-buffer sync + replay + drop cleanup.
         let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
@@ -19763,9 +19843,9 @@ mod tests {
         host.rec().created_buffers.clear();
         {
             let mut coh = dual_d32s8_depth.coherence.lock().unwrap();
-            coh[0].dirty = DirtyState::DepthDirty;
+            coh[0].depth_plane.dirty = DirtyState::DepthDirty;
             coh[0].depth_state = ResourceState::DepthStencilWrite;
-            coh[0].storage_state = ResourceState::Common;
+            coh[0].depth_plane.storage_state = ResourceState::Common;
         }
         let dw_to_uav = D3D12_RESOURCE_BARRIER::transition(
             res_d32s8_depth,
@@ -19848,14 +19928,14 @@ mod tests {
             ));
         }
 
-        // Storage-dirty -> depth (D16_UNORM_S8_UINT, Stencil aspect, 8x8x1 = 64 bytes).
+        // Storage-dirty -> depth (D16_UNORM_S8_UINT, Stencil aspect, staging sized for max plane = 8x8x4 = 256 bytes).
         host.rec().ops.clear();
         host.rec().created_buffers.clear();
         {
             let mut coh = dual_d16s8_stencil.coherence.lock().unwrap();
-            coh[0].dirty = DirtyState::StorageDirty;
+            coh[0].stencil_plane.dirty = DirtyState::StorageDirty;
             coh[0].depth_state = ResourceState::Common;
-            coh[0].storage_state = ResourceState::UnorderedAccess;
+            coh[0].stencil_plane.storage_state = ResourceState::UnorderedAccess;
         }
         let uav_to_dw = D3D12_RESOURCE_BARRIER::transition(
             res_d16s8_stencil,
@@ -19868,7 +19948,7 @@ mod tests {
         {
             let rec = host.rec();
             assert_eq!(rec.created_buffers.len(), 1);
-            assert_eq!(rec.created_buffers[0].1.size, 8 * 8);
+            assert_eq!(rec.created_buffers[0].1.size, 8 * 8 * 4);
             assert!(matches!(
                 rec.ops[3],
                 HostOp::CopyTexToBuf(c) if c.buffer == staging_stencil_id
@@ -19932,6 +20012,7 @@ mod tests {
             assert!(rec.destroyed_buffers.contains(&staging_stencil_id));
             assert!(rec.destroyed_textures.contains(&dual_d24s8.depth_id));
             assert!(rec.destroyed_textures.contains(&d24s8_storage_id));
+            assert!(rec.destroyed_textures.contains(&d24s8_depth_storage_id));
         }
 
         // 5. Lossless R16_UNORM / R16_UNORM_X8_TYPELESS -> R32Float promotion on D16_UNORM_S8_UINT.
@@ -20258,17 +20339,23 @@ mod tests {
                 assert_eq!(v.resolved_fmt, "R16Unorm", "view {}", i + 19);
             }
 
-            let (uav_first_sid, uav_first_fmt) = dual_uav_first.storage_id().unwrap();
+            let (uav_first_sid, uav_first_fmt) = dual_uav_first
+                .storage_for_aspect(TextureAspect::Depth)
+                .unwrap();
             assert_eq!(uav_first_fmt, Format::R32Float);
-            assert!(dual_uav_first.has_storage_srv.load(Ordering::Acquire));
+            assert!(dual_uav_first.has_storage_srv_for_aspect(TextureAspect::Depth));
             assert!(dual_uav_first.has_depth_srv.load(Ordering::Acquire));
             assert_eq!(
-                dual_srv_first.storage_id().map(|(_, f)| f),
+                dual_srv_first
+                    .storage_for_aspect(TextureAspect::Depth)
+                    .map(|(_, f)| f),
                 Some(Format::R32Float)
             );
-            assert!(dual_d32s8.storage_id().is_none());
+            assert!(!dual_d32s8.has_any_storage());
             assert_eq!(
-                dual_d16.storage_id().map(|(_, f)| f),
+                dual_d16
+                    .storage_for_aspect(TextureAspect::Depth)
+                    .map(|(_, f)| f),
                 Some(Format::R16Unorm)
             );
 
@@ -20318,9 +20405,9 @@ mod tests {
             host.rec().ops.clear();
             {
                 let mut coh = dual_uav_first.coherence.lock().unwrap();
-                coh[0].dirty = DirtyState::DepthDirty;
+                coh[0].depth_plane.dirty = DirtyState::DepthDirty;
                 coh[0].depth_state = ResourceState::DepthStencilWrite;
-                coh[0].storage_state = ResourceState::Common;
+                coh[0].depth_plane.storage_state = ResourceState::Common;
             }
             let dw_to_uav = D3D12_RESOURCE_BARRIER::transition(
                 res_uav_first,
@@ -20353,9 +20440,9 @@ mod tests {
             host.rec().ops.clear();
             {
                 let mut coh = dual_uav_first.coherence.lock().unwrap();
-                coh[0].dirty = DirtyState::StorageDirty;
+                coh[0].depth_plane.dirty = DirtyState::StorageDirty;
                 coh[0].depth_state = ResourceState::DepthStencilWrite;
-                coh[0].storage_state = ResourceState::UnorderedAccess;
+                coh[0].depth_plane.storage_state = ResourceState::UnorderedAccess;
             }
             let uav_to_dw = D3D12_RESOURCE_BARRIER::transition(
                 res_uav_first,
@@ -20399,6 +20486,450 @@ mod tests {
             release_com(res_uav_first);
             release_com(promo_list_ptr);
             release_com(promo_heap);
+        }
+
+        // 6. Dual-plane coexistence, independent coherence, ClearUAV routing, selective ClearDSV,
+        //    and stencil-first -> depth-second staging buffer sizing (#468).
+        {
+            use crate::types::{
+                D3D12_GPU_DESCRIPTOR_HANDLE, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R8_SINT,
+                DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R32_FLOAT,
+            };
+
+            let (plane_heap, plane_cpu0, _plane_inc) = make_heap(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                32,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            );
+            let plane_heap_obj =
+                unsafe { crate::heap::ID3D12DescriptorHeap::from_raw(plane_heap) }.unwrap();
+            let plane_gpu0 = unsafe { ((*plane_heap_obj.vtbl).get_gpu_handle)(plane_heap) };
+            let cpu_slot = |idx: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: plane_cpu0.ptr + srv_inc * idx,
+            };
+            let gpu_slot = |idx: usize| D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: plane_gpu0.ptr + (srv_inc * idx) as u64,
+            };
+
+            // (a) D16_UNORM_S8_UINT: stencil-first (R8_UINT) then depth (R16_UNORM -> R32Float).
+            let (res_s_first, _rd_s_first) =
+                make_dual(0x8000_0000, DXGI_FORMAT_D16_UNORM_S8_UINT, 8, 8, 1, 1);
+            let dual_s_first = unsafe { ID3D12Resource::from_raw(res_s_first) }
+                .unwrap()
+                .state
+                .inner
+                .dual_depth_uav
+                .clone()
+                .unwrap();
+
+            // (b) D16_UNORM_S8_UINT: depth-first (R16_UNORM -> R32Float) then stencil (R8_UINT).
+            let (res_d_first, _rd_d_first) =
+                make_dual(0x8100_0000, DXGI_FORMAT_D16_UNORM_S8_UINT, 8, 8, 1, 1);
+            let dual_d_first = unsafe { ID3D12Resource::from_raw(res_d_first) }
+                .unwrap()
+                .state
+                .inner
+                .dual_depth_uav
+                .clone()
+                .unwrap();
+
+            // (c) D32_FLOAT_S8X24_UINT (20) with depth (R32_FLOAT) + stencil (R8_UINT).
+            let (res_d32s8_both, _rd_d32s8_both) =
+                make_dual(0x8200_0000, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 8, 8, 1, 1);
+            let dual_d32s8_both = unsafe { ID3D12Resource::from_raw(res_d32s8_both) }
+                .unwrap()
+                .state
+                .inner
+                .dual_depth_uav
+                .clone()
+                .unwrap();
+
+            // (d) R32G8X24_TYPELESS (19) with depth (R32_FLOAT) + stencil (R8_UINT).
+            let (res_r32g8_both, _rd_r32g8_both) =
+                make_dual(0x8300_0000, DXGI_FORMAT_R32G8X24_TYPELESS, 8, 8, 1, 1);
+            let dual_r32g8_both = unsafe { ID3D12Resource::from_raw(res_r32g8_both) }
+                .unwrap()
+                .state
+                .inner
+                .dual_depth_uav
+                .clone()
+                .unwrap();
+
+            let uav_2d = |fmt: DXGI_FORMAT| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                format: fmt,
+                view_dimension: 4,
+                first_element_or_mip: 0,
+                num_elements_or_plane: 0,
+                structure_byte_stride: 0,
+            };
+
+            let (_, dual_views) = with_captured_depth_uav_views(|| unsafe {
+                // D16S8 order A: stencil (slot 0), then depth (slot 1).
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_s_first,
+                    std::ptr::null_mut(),
+                    &uav_2d(DXGI_FORMAT_R8_UINT),
+                    cpu_slot(0),
+                );
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_s_first,
+                    std::ptr::null_mut(),
+                    &uav_2d(DXGI_FORMAT_R16_UNORM),
+                    cpu_slot(1),
+                );
+                // Same-plane conflicts on D16S8 order A (slots 2, 3) + UNKNOWN ambiguous (slot 4).
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_s_first,
+                    std::ptr::null_mut(),
+                    &uav_2d(DXGI_FORMAT_R32_UINT),
+                    cpu_slot(2),
+                );
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_s_first,
+                    std::ptr::null_mut(),
+                    &uav_2d(DXGI_FORMAT_R8_SINT),
+                    cpu_slot(3),
+                );
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_s_first,
+                    std::ptr::null_mut(),
+                    &uav_2d(DXGI_FORMAT_UNKNOWN),
+                    cpu_slot(4),
+                );
+
+                // D16S8 order B: depth (slot 5), then stencil (slot 6).
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_d_first,
+                    std::ptr::null_mut(),
+                    &uav_2d(DXGI_FORMAT_R16_UNORM),
+                    cpu_slot(5),
+                );
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_d_first,
+                    std::ptr::null_mut(),
+                    &uav_2d(DXGI_FORMAT_R8_UINT),
+                    cpu_slot(6),
+                );
+
+                // D32_FLOAT_S8X24_UINT: depth (slot 7) + stencil (slot 8).
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_d32s8_both,
+                    std::ptr::null_mut(),
+                    &uav_2d(DXGI_FORMAT_R32_FLOAT),
+                    cpu_slot(7),
+                );
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_d32s8_both,
+                    std::ptr::null_mut(),
+                    &uav_2d(DXGI_FORMAT_R8_UINT),
+                    cpu_slot(8),
+                );
+
+                // R32G8X24_TYPELESS: stencil (slot 9) + depth (slot 10).
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_r32g8_both,
+                    std::ptr::null_mut(),
+                    &uav_2d(DXGI_FORMAT_R8_UINT),
+                    cpu_slot(9),
+                );
+                ((*dev.vtbl).create_unordered_access_view)(
+                    dev_ptr,
+                    res_r32g8_both,
+                    std::ptr::null_mut(),
+                    &uav_2d(DXGI_FORMAT_R32_FLOAT),
+                    cpu_slot(10),
+                );
+            });
+
+            assert_eq!(dual_views.len(), 11);
+            assert_eq!(dual_views[0].status, "ok");
+            assert_eq!(dual_views[0].resolved_fmt, "R8Uint");
+            assert_eq!(dual_views[1].status, "ok");
+            assert_eq!(dual_views[1].resolved_fmt, "R32Float");
+            assert_eq!(dual_views[2].status, "storage_format_conflict");
+            assert_eq!(dual_views[3].status, "storage_format_conflict");
+            assert_eq!(dual_views[4].status, "unknown_uav_format");
+            assert_eq!(dual_views[5].status, "ok");
+            assert_eq!(dual_views[5].resolved_fmt, "R32Float");
+            assert_eq!(dual_views[6].status, "ok");
+            assert_eq!(dual_views[6].resolved_fmt, "R8Uint");
+            assert_eq!(dual_views[7].status, "ok");
+            assert_eq!(dual_views[7].resolved_fmt, "R32Float");
+            assert_eq!(dual_views[8].status, "ok");
+            assert_eq!(dual_views[8].resolved_fmt, "R8Uint");
+            assert_eq!(dual_views[9].status, "ok");
+            assert_eq!(dual_views[9].resolved_fmt, "R8Uint");
+            assert_eq!(dual_views[10].status, "ok");
+            assert_eq!(dual_views[10].resolved_fmt, "R32Float");
+
+            let (sf_depth_id, sf_depth_fmt) = dual_s_first
+                .storage_for_aspect(TextureAspect::Depth)
+                .unwrap();
+            let (sf_stencil_id, sf_stencil_fmt) = dual_s_first
+                .storage_for_aspect(TextureAspect::Stencil)
+                .unwrap();
+            assert_eq!(sf_depth_fmt, Format::R32Float);
+            assert_eq!(sf_stencil_fmt, Format::R8Uint);
+            assert_ne!(sf_depth_id, sf_stencil_id);
+
+            let (df_depth_id, _) = dual_d_first
+                .storage_for_aspect(TextureAspect::Depth)
+                .unwrap();
+            let (df_stencil_id, _) = dual_d_first
+                .storage_for_aspect(TextureAspect::Stencil)
+                .unwrap();
+            assert_ne!(df_depth_id, df_stencil_id);
+
+            let (d32_depth_id, d32_depth_fmt) = dual_d32s8_both
+                .storage_for_aspect(TextureAspect::Depth)
+                .unwrap();
+            let (d32_stencil_id, d32_stencil_fmt) = dual_d32s8_both
+                .storage_for_aspect(TextureAspect::Stencil)
+                .unwrap();
+            assert_eq!(d32_depth_fmt, Format::R32Float);
+            assert_eq!(d32_stencil_fmt, Format::R8Uint);
+            assert_ne!(d32_depth_id, d32_stencil_id);
+
+            let (r32g8_depth_id, r32g8_depth_fmt) = dual_r32g8_both
+                .storage_for_aspect(TextureAspect::Depth)
+                .unwrap();
+            let (r32g8_stencil_id, r32g8_stencil_fmt) = dual_r32g8_both
+                .storage_for_aspect(TextureAspect::Stencil)
+                .unwrap();
+            assert_eq!(r32g8_depth_fmt, Format::R32Float);
+            assert_eq!(r32g8_stencil_fmt, Format::R8Uint);
+            assert_ne!(r32g8_depth_id, r32g8_stencil_id);
+
+            let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                format: DXGI_FORMAT_D16_UNORM_S8_UINT,
+                view_dimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                flags: 0,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+            };
+            unsafe {
+                ((*dev.vtbl).create_depth_stencil_view)(
+                    dev_ptr,
+                    res_s_first,
+                    &dsv_desc,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: dsv_cpu0.ptr + dsv_inc * 3,
+                    },
+                );
+            }
+
+            let mut plane_list_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    ((*dev.vtbl).create_command_list)(
+                        dev_ptr,
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        alloc_ptr,
+                        std::ptr::null_mut(),
+                        &crate::com::IID_ID3D12GRAPHICS_COMMAND_LIST,
+                        &mut plane_list_ptr,
+                    )
+                },
+                S_OK
+            );
+            let plane_list =
+                unsafe { crate::cmdlist::ID3D12GraphicsCommandList::from_raw(plane_list_ptr) }
+                    .unwrap();
+
+            let xbox_plane_vtbl = unsafe {
+                &*(plane_list.vtbl as *const crate::cmdlist::ID3D12GraphicsCommandListVtbl
+                    as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl)
+            };
+
+            // ClearUAVUint on stencil slot (0) targets ONLY stencil_storage & marks ONLY stencil_plane StorageDirty.
+            host.rec().ops.clear();
+            host.rec().created_buffers.clear();
+            host.rec().clear_colors.clear();
+            {
+                let mut coh = dual_s_first.coherence.lock().unwrap();
+                coh[0].depth_state = ResourceState::DepthStencilWrite;
+                coh[0].depth_plane.dirty = DirtyState::Clean;
+                coh[0].stencil_plane.dirty = DirtyState::DepthDirty;
+                coh[0].stencil_plane.storage_state = ResourceState::Common;
+            }
+            let clear_u = [7u32, 0, 0, 0];
+            unsafe {
+                (xbox_plane_vtbl.clear_unordered_access_view_uint)(
+                    plane_list_ptr,
+                    gpu_slot(0),
+                    cpu_slot(0),
+                    res_s_first,
+                    &clear_u,
+                    0,
+                    std::ptr::null(),
+                );
+            }
+            // Stencil-first sync MUST allocate a single staging buffer sized for max plane (4 B/px = 256 bytes).
+            let plane_staging_id = dual_s_first.staging_buffer.lock().unwrap().unwrap();
+            {
+                let rec = host.rec();
+                assert_eq!(rec.created_buffers.len(), 1);
+                assert_eq!(rec.created_buffers[0].0, plane_staging_id);
+                assert_eq!(rec.created_buffers[0].1.size, 8 * 8 * 4);
+                assert_eq!(rec.clear_colors.len(), 1);
+                assert_eq!(rec.clear_colors[0].0, sf_stencil_id);
+                assert!(rec.ops.iter().any(|op| matches!(
+                    op,
+                    HostOp::CopyTexToBuf(c) if c.buffer == plane_staging_id
+                        && c.texture.texture == dual_s_first.depth_id
+                        && c.texture.subresource.aspect == TextureAspect::Stencil
+                )));
+            }
+            {
+                let coh = dual_s_first.coherence.lock().unwrap();
+                assert_eq!(coh[0].depth_plane.dirty, DirtyState::Clean);
+                assert_eq!(coh[0].stencil_plane.dirty, DirtyState::StorageDirty);
+            }
+
+            // ClearUAVFloat on depth slot (1) targets ONLY depth_storage, reuses the SAME staging buffer
+            // with 4 B/px depth copy pitches, and preserves stencil_plane StorageDirty!
+            host.rec().ops.clear();
+            host.rec().created_buffers.clear();
+            host.rec().clear_colors.clear();
+            {
+                let mut coh = dual_s_first.coherence.lock().unwrap();
+                coh[0].depth_plane.dirty = DirtyState::DepthDirty;
+                coh[0].depth_plane.storage_state = ResourceState::Common;
+            }
+            let clear_f = [0.25f32, 0.0, 0.0, 0.0];
+            unsafe {
+                (xbox_plane_vtbl.clear_unordered_access_view_float)(
+                    plane_list_ptr,
+                    gpu_slot(1),
+                    cpu_slot(1),
+                    res_s_first,
+                    &clear_f,
+                    0,
+                    std::ptr::null(),
+                );
+            }
+            {
+                let rec = host.rec();
+                assert!(
+                    rec.created_buffers.is_empty(),
+                    "must reuse max-plane staging buffer"
+                );
+                assert_eq!(rec.clear_colors.len(), 1);
+                assert_eq!(rec.clear_colors[0].0, sf_depth_id);
+                assert!(rec.ops.iter().any(|op| matches!(
+                    op,
+                    HostOp::CopyTexToBuf(c) if c.buffer == plane_staging_id
+                        && c.texture.texture == dual_s_first.depth_id
+                        && c.texture.subresource.aspect == TextureAspect::Depth
+                        && c.row_pitch == 8 * 4
+                        && c.slice_pitch == 8 * 8 * 4
+                )));
+            }
+            {
+                let coh = dual_s_first.coherence.lock().unwrap();
+                assert_eq!(coh[0].depth_plane.dirty, DirtyState::StorageDirty);
+                assert_eq!(coh[0].stencil_plane.dirty, DirtyState::StorageDirty);
+            }
+
+            // Selective ClearDepthStencilView (DEPTH only) syncs back ONLY depth plane and leaves
+            // stencil_plane StorageDirty intact.
+            host.rec().ops.clear();
+            host.rec().clear_ds_planes.clear();
+            unsafe {
+                (xbox_plane_vtbl.clear_depth_stencil_view)(
+                    plane_list_ptr,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: dsv_cpu0.ptr + dsv_inc * 3,
+                    },
+                    1, // D3D12_CLEAR_FLAG_DEPTH
+                    0.5,
+                    0,
+                    0,
+                    std::ptr::null(),
+                );
+            }
+            {
+                let rec = host.rec();
+                assert_eq!(rec.clear_ds_planes.len(), 1);
+                assert!(rec.ops.iter().any(|op| matches!(
+                    op,
+                    HostOp::CopyBufToTex(c) if c.texture.texture == dual_s_first.depth_id
+                        && c.texture.subresource.aspect == TextureAspect::Depth
+                )));
+                assert!(!rec.ops.iter().any(|op| matches!(
+                    op,
+                    HostOp::CopyBufToTex(c) if c.texture.texture == dual_s_first.depth_id
+                        && c.texture.subresource.aspect == TextureAspect::Stencil
+                )));
+            }
+            {
+                let coh = dual_s_first.coherence.lock().unwrap();
+                assert_eq!(coh[0].depth_plane.dirty, DirtyState::DepthDirty);
+                assert_eq!(coh[0].stencil_plane.dirty, DirtyState::StorageDirty);
+            }
+
+            // Selective ClearDepthStencilView (STENCIL only) syncs back ONLY stencil plane and leaves
+            // depth_plane DepthDirty intact.
+            host.rec().ops.clear();
+            unsafe {
+                (xbox_plane_vtbl.clear_depth_stencil_view)(
+                    plane_list_ptr,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: dsv_cpu0.ptr + dsv_inc * 3,
+                    },
+                    2, // D3D12_CLEAR_FLAG_STENCIL
+                    0.0,
+                    9,
+                    0,
+                    std::ptr::null(),
+                );
+            }
+            {
+                let rec = host.rec();
+                assert!(rec.ops.iter().any(|op| matches!(
+                    op,
+                    HostOp::CopyBufToTex(c) if c.texture.texture == dual_s_first.depth_id
+                        && c.texture.subresource.aspect == TextureAspect::Stencil
+                )));
+                assert!(!rec.ops.iter().any(|op| matches!(
+                    op,
+                    HostOp::CopyBufToTex(c) if c.texture.texture == dual_s_first.depth_id
+                        && c.texture.subresource.aspect == TextureAspect::Depth
+                )));
+            }
+            {
+                let coh = dual_s_first.coherence.lock().unwrap();
+                assert_eq!(coh[0].depth_plane.dirty, DirtyState::DepthDirty);
+                assert_eq!(coh[0].stencil_plane.dirty, DirtyState::DepthDirty);
+            }
+
+            assert_eq!(unsafe { ((*plane_list.vtbl).close)(plane_list_ptr) }, S_OK);
+            release_com(plane_list_ptr);
+            release_com(res_s_first);
+            release_com(res_d_first);
+            release_com(res_d32s8_both);
+            release_com(res_r32g8_both);
+            release_com(plane_heap);
+
+            let rec = host.rec();
+            assert!(rec.destroyed_textures.contains(&dual_s_first.depth_id));
+            assert!(rec.destroyed_textures.contains(&sf_depth_id));
+            assert!(rec.destroyed_textures.contains(&sf_stencil_id));
+            assert!(rec.destroyed_buffers.contains(&plane_staging_id));
+            assert!(rec.destroyed_textures.contains(&df_depth_id));
+            assert!(rec.destroyed_textures.contains(&df_stencil_id));
         }
 
         release_com(list_ptr);
