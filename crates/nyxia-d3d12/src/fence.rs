@@ -201,6 +201,7 @@ fn fence_watcher_loop(host: Arc<dyn HostGpu>, id: FenceId, mirror: Arc<FenceLive
             continue;
         }
         let wait_res = host.wait_fence(id, target, Some(WAIT_TIMEOUT_NS));
+        crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&host);
         if let Ok(gpu) = host.fence_value(id) {
             mirror.completed.0.fetch_max(gpu, Ordering::Release);
         }
@@ -327,6 +328,7 @@ unsafe extern "win64" fn fence_get_completed_value(this: *mut c_void) -> u64 {
     let gpu = obj.state.host.fence_value(obj.state.id).unwrap_or(0);
     let cpu = obj.state.cpu_value.load(Ordering::Acquire);
     let v = gpu.max(cpu);
+    crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&obj.state.host);
     obj.state.mirror.completed.0.fetch_max(v, Ordering::Release);
     v
 }
@@ -345,6 +347,7 @@ unsafe extern "win64" fn fence_set_event_on_completion(
     let cpu = obj.state.cpu_value.load(Ordering::Acquire);
     let gpu = obj.state.host.fence_value(obj.state.id).unwrap_or(0);
     if cpu.max(gpu) >= value {
+        crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&obj.state.host);
         if let Some(signaler) = &obj.state.event_signaler {
             signaler(h_event);
         }
@@ -357,6 +360,7 @@ unsafe extern "win64" fn fence_set_event_on_completion(
             let event_addr = h_event as usize;
             std::thread::spawn(move || {
                 if host.wait_fence(id, value, None).is_ok() {
+                    crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&host);
                     signaler(event_addr as *mut c_void);
                 }
             });
@@ -371,6 +375,7 @@ unsafe extern "win64" fn fence_set_event_on_completion(
     {
         return E_FAIL;
     }
+    crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&obj.state.host);
     if let Some(signaler) = &obj.state.event_signaler {
         signaler(h_event);
     }

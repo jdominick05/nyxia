@@ -271,12 +271,16 @@ pub const DXGI_FORMAT_B5G6R5_UNORM: DXGI_FORMAT = 85;
 pub const DXGI_FORMAT_B5G5R5A1_UNORM: DXGI_FORMAT = 86;
 /// `B8G8R8A8_UNORM`.
 pub const DXGI_FORMAT_B8G8R8A8_UNORM: DXGI_FORMAT = 87;
+/// `B8G8R8X8_UNORM`.
+pub const DXGI_FORMAT_B8G8R8X8_UNORM: DXGI_FORMAT = 88;
 /// `B8G8R8A8_TYPELESS`.
 pub const DXGI_FORMAT_B8G8R8A8_TYPELESS: DXGI_FORMAT = 90;
 /// `B8G8R8A8_UNORM_SRGB`.
 pub const DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: DXGI_FORMAT = 91;
 /// `B8G8R8X8_TYPELESS`.
 pub const DXGI_FORMAT_B8G8R8X8_TYPELESS: DXGI_FORMAT = 92;
+/// `B8G8R8X8_UNORM_SRGB`.
+pub const DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: DXGI_FORMAT = 93;
 /// `BC6H_TYPELESS`.
 pub const DXGI_FORMAT_BC6H_TYPELESS: DXGI_FORMAT = 94;
 /// `BC6H_UF16`.
@@ -289,6 +293,8 @@ pub const DXGI_FORMAT_BC7_TYPELESS: DXGI_FORMAT = 97;
 pub const DXGI_FORMAT_BC7_UNORM: DXGI_FORMAT = 98;
 /// `BC7_UNORM_SRGB`.
 pub const DXGI_FORMAT_BC7_UNORM_SRGB: DXGI_FORMAT = 99;
+/// `B4G4R4A4_UNORM`.
+pub const DXGI_FORMAT_B4G4R4A4_UNORM: DXGI_FORMAT = 115;
 /// Xbox-extended combined depth-stencil format `D16_UNORM_S8_UINT`.
 pub const DXGI_FORMAT_D16_UNORM_S8_UINT: DXGI_FORMAT = 118;
 /// Xbox-extended single-plane depth SRV view format `R16_UNORM_X8_TYPELESS`.
@@ -358,8 +364,15 @@ pub const fn dxgi_to_format(fmt: DXGI_FORMAT) -> Option<Format> {
         DXGI_FORMAT_BC5_SNORM => Format::Bc5Snorm,
         DXGI_FORMAT_B5G6R5_UNORM => Format::B5G6R5Unorm,
         DXGI_FORMAT_B5G5R5A1_UNORM => Format::B5G5R5A1Unorm,
-        DXGI_FORMAT_B8G8R8A8_UNORM => Format::B8G8R8A8Unorm,
-        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Format::B8G8R8A8UnormSrgb,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8X8_UNORM => Format::B8G8R8A8Unorm,
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB => {
+            Format::B8G8R8A8UnormSrgb
+        }
+        // Map to B8G8R8A8Unorm as a lossless 8-bit UNORM superset universally supported for
+        // color attachments, blending, sampling, and storage across Vulkan 1.3 drivers (including
+        // software rasterizers) without requiring optional `VK_EXT_4444_formats` render-target
+        // support.
+        DXGI_FORMAT_B4G4R4A4_UNORM => Format::B8G8R8A8Unorm,
         DXGI_FORMAT_BC6H_UF16 => Format::Bc6hUfloat,
         DXGI_FORMAT_BC6H_SF16 => Format::Bc6hSfloat,
         DXGI_FORMAT_BC7_UNORM => Format::Bc7Unorm,
@@ -528,9 +541,12 @@ pub const fn dxgi_format_block_info(fmt: DXGI_FORMAT) -> Option<(u32, u32)> {
         | DXGI_FORMAT_R8G8B8A8_SNORM
         | DXGI_FORMAT_R8G8B8A8_SINT
         | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8X8_UNORM
         | DXGI_FORMAT_B8G8R8A8_TYPELESS
         | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
         | DXGI_FORMAT_B8G8R8X8_TYPELESS
+        | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+        | DXGI_FORMAT_R9G9B9E5_SHAREDEXP
         | DXGI_FORMAT_R16G16_TYPELESS
         | DXGI_FORMAT_R16G16_FLOAT
         | DXGI_FORMAT_R16G16_UNORM
@@ -560,12 +576,14 @@ pub const fn dxgi_format_block_info(fmt: DXGI_FORMAT) -> Option<(u32, u32)> {
         | DXGI_FORMAT_R16_SNORM
         | DXGI_FORMAT_R16_SINT
         | DXGI_FORMAT_B5G6R5_UNORM
-        | DXGI_FORMAT_B5G5R5A1_UNORM => (1, 2),
+        | DXGI_FORMAT_B5G5R5A1_UNORM
+        | DXGI_FORMAT_B4G4R4A4_UNORM => (1, 2),
         DXGI_FORMAT_R8_TYPELESS
         | DXGI_FORMAT_R8_UNORM
         | DXGI_FORMAT_R8_UINT
         | DXGI_FORMAT_R8_SNORM
-        | DXGI_FORMAT_R8_SINT => (1, 1),
+        | DXGI_FORMAT_R8_SINT
+        | DXGI_FORMAT_A8_UNORM => (1, 1),
         DXGI_FORMAT_BC1_TYPELESS
         | DXGI_FORMAT_BC1_UNORM
         | DXGI_FORMAT_BC1_UNORM_SRGB
@@ -616,13 +634,47 @@ pub const fn d3d12_guest_committed_resource_attributes(footprint: u64) -> u64 {
         }
 }
 
-fn footprint_format_block_info(fmt: DXGI_FORMAT) -> Option<(u64, u64)> {
-    match fmt {
-        // Single-plane formats accepted by `dxgi_to_format` but not in `dxgi_format_block_info`.
-        DXGI_FORMAT_A8_UNORM => Some((1, 1)),
-        DXGI_FORMAT_R9G9B9E5_SHAREDEXP => Some((1, 4)),
-        _ => dxgi_format_block_info(fmt).map(|(dim, bytes)| (u64::from(dim), u64::from(bytes))),
+/// Unpack little-endian `DXGI_FORMAT_B4G4R4A4_UNORM` texels (2 bytes/texel) into
+/// `B8G8R8A8_UNORM` texels (4 bytes/texel) using exact 4-bit-to-8-bit bit replication
+/// (`nibble * 0x11`).
+///
+/// Processes `min(src.len() / 2, dst.len() / 4)` complete texels.
+pub fn unpack_b4g4r4a4_to_b8g8r8a8(src: &[u8], dst: &mut [u8]) {
+    let texels = (src.len() / 2).min(dst.len() / 4);
+    for i in 0..texels {
+        let v = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+        let b = ((v & 0xF) as u8) * 17;
+        let g = (((v >> 4) & 0xF) as u8) * 17;
+        let r = (((v >> 8) & 0xF) as u8) * 17;
+        let a = (((v >> 12) & 0xF) as u8) * 17;
+        let o = i * 4;
+        dst[o] = b;
+        dst[o + 1] = g;
+        dst[o + 2] = r;
+        dst[o + 3] = a;
     }
+}
+
+/// Pack `B8G8R8A8_UNORM` texels (4 bytes/texel) into little-endian `DXGI_FORMAT_B4G4R4A4_UNORM`
+/// texels (2 bytes/texel) using nearest UNORM quantization (`((c * 15 + 127) / 255) as u8`),
+/// which is the exact inverse of 4-bit nibble replication (`* 0x11`).
+///
+/// Processes `min(src.len() / 4, dst.len() / 2)` complete texels.
+pub(crate) fn pack_b8g8r8a8_to_b4g4r4a4(src: &[u8], dst: &mut [u8]) {
+    let texels = (src.len() / 4).min(dst.len() / 2);
+    for i in 0..texels {
+        let o = i * 4;
+        let b = ((u16::from(src[o]) * 15 + 127) / 255) & 0xF;
+        let g = ((u16::from(src[o + 1]) * 15 + 127) / 255) & 0xF;
+        let r = ((u16::from(src[o + 2]) * 15 + 127) / 255) & 0xF;
+        let a = ((u16::from(src[o + 3]) * 15 + 127) / 255) & 0xF;
+        let v = b | (g << 4) | (r << 8) | (a << 12);
+        dst[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn footprint_format_block_info(fmt: DXGI_FORMAT) -> Option<(u64, u64)> {
+    dxgi_format_block_info(fmt).map(|(dim, bytes)| (u64::from(dim), u64::from(bytes)))
 }
 
 fn footprint_align_up(value: u64, align: u64) -> Option<u64> {
@@ -3729,3 +3781,105 @@ const _: () = {
     assert!(offset_of!(D3D12_QUERY_HEAP_DESC, count) == 4);
     assert!(offset_of!(D3D12_QUERY_HEAP_DESC, node_mask) == 8);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b4g4r4a4_and_sibling_dxgi_formats_map_and_size_correctly() {
+        assert_eq!(DXGI_FORMAT_B8G8R8X8_UNORM, 88);
+        assert_eq!(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, 93);
+        assert_eq!(DXGI_FORMAT_B4G4R4A4_UNORM, 115);
+
+        assert_eq!(
+            dxgi_to_format(DXGI_FORMAT_B8G8R8X8_UNORM),
+            Some(Format::B8G8R8A8Unorm)
+        );
+        assert_eq!(
+            dxgi_to_format(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB),
+            Some(Format::B8G8R8A8UnormSrgb)
+        );
+        assert_eq!(
+            dxgi_to_format(DXGI_FORMAT_B4G4R4A4_UNORM),
+            Some(Format::B8G8R8A8Unorm)
+        );
+
+        assert_eq!(
+            dxgi_resource_to_format(DXGI_FORMAT_B8G8R8X8_UNORM, 0),
+            Some(Format::B8G8R8A8Unorm)
+        );
+        assert_eq!(
+            dxgi_resource_to_format(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, 0),
+            Some(Format::B8G8R8A8UnormSrgb)
+        );
+        assert_eq!(
+            dxgi_resource_to_format(
+                DXGI_FORMAT_B4G4R4A4_UNORM,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ),
+            Some(Format::B8G8R8A8Unorm)
+        );
+
+        assert_eq!(dxgi_format_block_info(DXGI_FORMAT_A8_UNORM), Some((1, 1)));
+        assert_eq!(
+            dxgi_format_block_info(DXGI_FORMAT_B4G4R4A4_UNORM),
+            Some((1, 2))
+        );
+        assert_eq!(
+            dxgi_format_block_info(DXGI_FORMAT_R9G9B9E5_SHAREDEXP),
+            Some((1, 4))
+        );
+        assert_eq!(
+            dxgi_format_block_info(DXGI_FORMAT_B8G8R8X8_UNORM),
+            Some((1, 4))
+        );
+        assert_eq!(
+            dxgi_format_block_info(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB),
+            Some((1, 4))
+        );
+    }
+
+    #[test]
+    fn unpack_b4g4r4a4_to_b8g8r8a8_bit_exact() {
+        let samples: &[(u16, [u8; 4])] = &[
+            (0x0000, [0x00, 0x00, 0x00, 0x00]),
+            (0xFFFF, [0xFF, 0xFF, 0xFF, 0xFF]),
+            (0x0F00, [0x00, 0x00, 0xFF, 0x00]),
+            (0x00F0, [0x00, 0xFF, 0x00, 0x00]),
+            (0x000F, [0xFF, 0x00, 0x00, 0x00]),
+            (0xF000, [0x00, 0x00, 0x00, 0xFF]),
+            (0xF841, [0x11, 0x44, 0x88, 0xFF]),
+        ];
+        let mut src = Vec::with_capacity(samples.len() * 2);
+        let mut expected = Vec::with_capacity(samples.len() * 4);
+        for &(texel, bgra) in samples {
+            src.extend_from_slice(&texel.to_le_bytes());
+            expected.extend_from_slice(&bgra);
+        }
+        let mut dst = vec![0xAAu8; expected.len()];
+        unpack_b4g4r4a4_to_b8g8r8a8(&src, &mut dst);
+        assert_eq!(dst, expected);
+
+        let mut repacked = vec![0xAAu8; src.len()];
+        pack_b8g8r8a8_to_b4g4r4a4(&dst, &mut repacked);
+        assert_eq!(repacked, src);
+
+        // Verify exact inverse for every 4-bit nibble 0..=15.
+        for n in 0u8..=15 {
+            let v = u16::from(n) | (u16::from(n) << 4) | (u16::from(n) << 8) | (u16::from(n) << 12);
+            let mut u8_bgra = [0u8; 4];
+            unpack_b4g4r4a4_to_b8g8r8a8(&v.to_le_bytes(), &mut u8_bgra);
+            let mut back = [0u8; 2];
+            pack_b8g8r8a8_to_b4g4r4a4(&u8_bgra, &mut back);
+            assert_eq!(back, v.to_le_bytes());
+        }
+        // Nearest quantization for non-exact 8-bit rendered values (246/255*15=14.47 -> 0xE,
+        // 247/255*15=14.53 -> 0xF).
+        let mut q = [0u8; 2];
+        pack_b8g8r8a8_to_b4g4r4a4(&[8, 9, 128, 246], &mut q);
+        assert_eq!(u16::from_le_bytes(q), 0xE810);
+        pack_b8g8r8a8_to_b4g4r4a4(&[8, 9, 128, 247], &mut q);
+        assert_eq!(u16::from_le_bytes(q), 0xF810);
+    }
+}
