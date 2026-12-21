@@ -464,6 +464,25 @@ impl GuestAllocation {
             .all(|(_, &state)| state.committed && is_readable_win32_protection(state.protection))
     }
 
+    /// Return `true` if any run overlapping `range` is committed in O(log R + touched runs).
+    fn has_committed_in_range(&self, range: std::ops::Range<usize>) -> bool {
+        if range.start >= range.end {
+            return false;
+        }
+        debug_assert!(range.end <= self.page_count);
+        if self
+            .runs
+            .range(..=range.start)
+            .next_back()
+            .is_some_and(|(_, &state)| state.committed)
+        {
+            return true;
+        }
+        self.runs
+            .range((range.start + 1)..range.end)
+            .any(|(_, &state)| state.committed)
+    }
+
     fn has_committed_pages(&self) -> bool {
         self.runs.values().any(|s| s.committed)
     }
@@ -2391,6 +2410,12 @@ impl KernelContext {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
             };
+            let first_idx = page_start / alloc.page_size;
+            let last_idx = page_end / alloc.page_size;
+            if !alloc.has_committed_in_range(first_idx..last_idx) {
+                set_last_error(ERROR_SUCCESS);
+                return true;
+            }
             if self
                 .memory
                 .decommit(&alloc.region, page_start, page_end - page_start)
@@ -2399,8 +2424,6 @@ impl KernelContext {
                 set_last_error(ERROR_INVALID_ADDRESS);
                 return false;
             }
-            let first_idx = page_start / alloc.page_size;
-            let last_idx = page_end / alloc.page_size;
             alloc.set_range_state(first_idx..last_idx, PageState::UNCOMMITTED);
             set_last_error(ERROR_SUCCESS);
             return true;
@@ -7587,5 +7610,203 @@ mod stack_floor_tests {
         handle
             .join()
             .expect("worker thread completed without overflow");
+    }
+
+    struct CountingHostMemory {
+        inner: Box<dyn HostMemory>,
+        decommit_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingHostMemory {
+        fn new(inner: Box<dyn HostMemory>) -> Self {
+            Self {
+                inner,
+                decommit_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn decommit_calls(&self) -> usize {
+            self.decommit_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl HostMemory for CountingHostMemory {
+        fn page_size(&self) -> usize {
+            self.inner.page_size()
+        }
+
+        fn allocation_granularity(&self) -> usize {
+            self.inner.allocation_granularity()
+        }
+
+        fn reserve(&self, size: usize, alignment: usize) -> nyxia_os::OsResult<VirtualRegion> {
+            self.inner.reserve(size, alignment)
+        }
+
+        fn reserve_at(
+            &self,
+            preferred_base: Option<usize>,
+            size: usize,
+            alignment: usize,
+        ) -> nyxia_os::OsResult<VirtualRegion> {
+            self.inner.reserve_at(preferred_base, size, alignment)
+        }
+
+        fn reserve_watched(
+            &self,
+            size: usize,
+            alignment: usize,
+        ) -> nyxia_os::OsResult<VirtualRegion> {
+            self.inner.reserve_watched(size, alignment)
+        }
+
+        fn commit(
+            &self,
+            region: &VirtualRegion,
+            offset: usize,
+            size: usize,
+            prot: MemoryProtection,
+        ) -> nyxia_os::OsResult<()> {
+            self.inner.commit(region, offset, size, prot)
+        }
+
+        fn decommit(
+            &self,
+            region: &VirtualRegion,
+            offset: usize,
+            size: usize,
+        ) -> nyxia_os::OsResult<()> {
+            self.decommit_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.decommit(region, offset, size)
+        }
+
+        fn protect(
+            &self,
+            region: &VirtualRegion,
+            offset: usize,
+            size: usize,
+            prot: MemoryProtection,
+        ) -> nyxia_os::OsResult<()> {
+            self.inner.protect(region, offset, size, prot)
+        }
+
+        fn free(&self, region: VirtualRegion) -> nyxia_os::OsResult<()> {
+            self.inner.free(region)
+        }
+    }
+
+    #[test]
+    fn guest_allocation_has_committed_in_range_tracks_runs() {
+        let mut alloc = GuestAllocation::placeholder(
+            VirtualRegion::from_raw(0x1000_0000, 16 * 4096, false),
+            0x1000_0000,
+            4096,
+            0,
+        );
+        assert!(!alloc.has_committed_in_range(0..0));
+        assert!(!alloc.has_committed_in_range(0..16));
+
+        alloc.set_range_state(
+            4..6,
+            PageState {
+                committed: true,
+                protection: PAGE_READWRITE,
+            },
+        );
+        assert!(!alloc.has_committed_in_range(0..4));
+        assert!(alloc.has_committed_in_range(3..5));
+        assert!(alloc.has_committed_in_range(4..5));
+        assert!(alloc.has_committed_in_range(5..6));
+        assert!(alloc.has_committed_in_range(5..10));
+        assert!(!alloc.has_committed_in_range(6..16));
+
+        alloc.set_range_state(4..6, PageState::UNCOMMITTED);
+        assert!(!alloc.has_committed_in_range(0..16));
+    }
+
+    #[test]
+    fn virtual_free_decommit_skips_uncommitted_and_preserves_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-decommit-fastpath-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vfs = Arc::new(LooseDirVfs::open(&dir).unwrap());
+        let mem = Arc::new(CountingHostMemory::new(default_memory()));
+        let page = mem.page_size();
+        let kernel = KernelContext::new(
+            vfs,
+            Arc::clone(&mem) as Arc<dyn HostMemory>,
+            default_clock().into(),
+        );
+
+        // Unreserved range fails without issuing host decommit.
+        assert!(!kernel.virtual_free(0x1000_0000, page, MEM_DECOMMIT));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert_eq!(mem.decommit_calls(), 0);
+
+        let base = kernel.virtual_alloc(0, 4 * page, MEM_RESERVE, PAGE_NOACCESS);
+        assert_ne!(base, 0);
+
+        // Reserved-but-uncommitted range succeeds without issuing host decommit.
+        assert!(kernel.virtual_free(base, 4 * page, MEM_DECOMMIT));
+        assert_eq!(get_last_error(), ERROR_SUCCESS);
+        assert_eq!(mem.decommit_calls(), 0);
+        assert!(kernel.virtual_free(base + page, page, MEM_DECOMMIT));
+        assert_eq!(get_last_error(), ERROR_SUCCESS);
+        assert_eq!(mem.decommit_calls(), 0);
+
+        // Pinned-but-uncommitted range (injected pin entry) still fails before the fast path.
+        {
+            let mut guard = kernel
+                .virtual_memory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.pinned_ranges.push((u64::MAX, base, base + page));
+        }
+        assert!(!kernel.virtual_free(base, page, MEM_DECOMMIT));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert_eq!(mem.decommit_calls(), 0);
+        {
+            let mut guard = kernel
+                .virtual_memory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.pinned_ranges.retain(|&(id, _, _)| id != u64::MAX);
+        }
+
+        // Committed range still invokes host decommit and zeroes pages upon recommit.
+        let p = base + page;
+        assert_eq!(kernel.virtual_alloc(p, page, MEM_COMMIT, PAGE_READWRITE), p);
+        unsafe {
+            std::ptr::write_bytes(p as *mut u8, 0xAB, page);
+        }
+        assert!(kernel.virtual_free(p, page, MEM_DECOMMIT));
+        assert_eq!(get_last_error(), ERROR_SUCCESS);
+        assert_eq!(mem.decommit_calls(), 1);
+
+        // Second decommit on the now-uncommitted page skips host decommit.
+        assert!(kernel.virtual_free(p, page, MEM_DECOMMIT));
+        assert_eq!(get_last_error(), ERROR_SUCCESS);
+        assert_eq!(mem.decommit_calls(), 1);
+
+        // Recommit returns zeroed memory.
+        assert_eq!(kernel.virtual_alloc(p, page, MEM_COMMIT, PAGE_READWRITE), p);
+        unsafe {
+            let slice = std::slice::from_raw_parts(p as *const u8, page);
+            assert!(
+                slice.iter().all(|&b| b == 0),
+                "recommitted page must be zeroed"
+            );
+        }
+
+        // Range partially overlapping a committed page still issues host decommit.
+        assert!(kernel.virtual_free(base, 4 * page, MEM_DECOMMIT));
+        assert_eq!(get_last_error(), ERROR_SUCCESS);
+        assert_eq!(mem.decommit_calls(), 2);
+
+        assert!(kernel.virtual_free(base, 0, MEM_RELEASE));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,7 +3,7 @@
 //! Implemented strictly from public Microsoft GDK / Direct3D12 / GameInput documentation.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -933,7 +933,8 @@ struct XMemAllocationRecord {
 struct XMemState {
     allocs: HashMap<usize, XMemAllocationRecord>,
     physical_pages: HashMap<u64, usize>,
-    mappings: HashMap<usize, usize>,
+    /// Non-empty disjoint mapped intervals (`base -> len`).
+    mappings: BTreeMap<usize, usize>,
     next_page_id: u64,
     allocated_virtual_bytes: u64,
     allocated_physical_bytes: u64,
@@ -969,23 +970,34 @@ enum XMemMappingOp {
     Unmap { start: usize, end: usize },
 }
 
-fn xmem_remove_mappings_in_range(mappings: &mut HashMap<usize, usize>, start: usize, end: usize) {
+/// Remove every interval overlapping `[start, end)` from a disjoint `base -> len` map in
+/// `O(log N + K)` time, preserving any prefix or suffix outside `[start, end)`.
+fn xmem_remove_mappings_in_range(mappings: &mut BTreeMap<usize, usize>, start: usize, end: usize) {
     if start >= end {
         return;
     }
-    let existing: Vec<(usize, usize)> = mappings.drain().collect();
-    for (base, len) in existing {
-        let map_end = base.saturating_add(len);
-        if map_end <= start || base >= end {
-            mappings.insert(base, len);
-        } else {
-            if base < start {
-                mappings.insert(base, start - base);
-            }
+    if let Some((&base, len)) = mappings.range_mut(..start).next_back() {
+        let map_end = base.saturating_add(*len);
+        if map_end > start {
+            *len = start - base;
             if map_end > end {
                 mappings.insert(end, map_end - end);
+                return;
             }
         }
+    }
+    let overlapping: Vec<usize> = mappings.range(start..end).map(|(&base, _)| base).collect();
+    let mut tail: Option<(usize, usize)> = None;
+    for base in overlapping {
+        if let Some(len) = mappings.remove(&base) {
+            let map_end = base.saturating_add(len);
+            if map_end > end {
+                tail = Some((end, map_end - end));
+            }
+        }
+    }
+    if let Some((tail_start, tail_len)) = tail {
+        mappings.insert(tail_start, tail_len);
     }
 }
 
@@ -1002,7 +1014,9 @@ fn xmem_apply_mapping_ops(ops: &[XMemMappingOp]) {
             XMemMappingOp::Map { start, len } => {
                 let end = start.saturating_add(len);
                 xmem_remove_mappings_in_range(&mut guard.mappings, start, end);
-                guard.mappings.insert(start, len);
+                if len > 0 {
+                    guard.mappings.insert(start, len);
+                }
             }
         }
     }
@@ -1562,13 +1576,10 @@ unsafe extern "win64" fn win64_xmem_map_physical_pages(
         trace_result(0);
         return std::ptr::null_mut();
     }
-    xmem_apply_mapping_ops(&[
-        XMemMappingOp::Unmap { start: va, end },
-        XMemMappingOp::Map {
-            start: mapped,
-            len: total_size,
-        },
-    ]);
+    xmem_apply_mapping_ops(&[XMemMappingOp::Map {
+        start: mapped,
+        len: total_size,
+    }]);
     trace_result(mapped);
     mapped as *mut c_void
 }
@@ -1612,7 +1623,7 @@ unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
                 .collect(),
         )
     };
-    let mut ops: Vec<XMemMappingOp> = Vec::with_capacity(num_pages.saturating_mul(2));
+    let mut ops: Vec<XMemMappingOp> = Vec::with_capacity(num_pages);
     let mut failed = false;
     for (index, va) in vas.into_iter().enumerate() {
         if va == 0 {
@@ -1639,9 +1650,9 @@ unsafe extern "win64" fn win64_xmem_map_physical_pages_scatter(
                 failed = true;
                 break;
             }
-            ops.push(XMemMappingOp::Unmap { start: va, end });
             let mapped = ctx.virtual_alloc(va, XMEM_PAGE_SIZE_DEFAULT, MEM_COMMIT, PAGE_READWRITE);
             if mapped == 0 {
+                ops.push(XMemMappingOp::Unmap { start: va, end });
                 failed = true;
                 break;
             }
@@ -3909,5 +3920,113 @@ mod tests {
         // Wraparound hits 0 (skipped) and 1 (already active, skipped), returning 2.
         assert_eq!(obj.register_callback_token(), 2);
         assert_eq!(obj.register_callback_token(), 3);
+    }
+
+    #[test]
+    fn xmem_remove_mappings_in_range_handles_all_overlap_shapes() {
+        // Disjoint: removing outside existing intervals leaves them untouched.
+        let mut m = BTreeMap::from([(0x1000, 0x1000), (0x4000, 0x2000)]);
+        xmem_remove_mappings_in_range(&mut m, 0x2000, 0x4000);
+        assert_eq!(m, BTreeMap::from([(0x1000, 0x1000), (0x4000, 0x2000)]));
+
+        // Empty/inverted ranges are no-ops.
+        xmem_remove_mappings_in_range(&mut m, 0x1000, 0x1000);
+        xmem_remove_mappings_in_range(&mut m, 0x5000, 0x4000);
+        assert_eq!(m, BTreeMap::from([(0x1000, 0x1000), (0x4000, 0x2000)]));
+
+        // Full overlap removes the exact interval.
+        let mut m = BTreeMap::from([(0x1000, 0x1000), (0x3000, 0x1000)]);
+        xmem_remove_mappings_in_range(&mut m, 0x1000, 0x2000);
+        assert_eq!(m, BTreeMap::from([(0x3000, 0x1000)]));
+
+        // Partial left overlap trims the prefix of an interval starting at `start..end`.
+        let mut m = BTreeMap::from([(0x2000, 0x3000)]);
+        xmem_remove_mappings_in_range(&mut m, 0x1000, 0x3000);
+        assert_eq!(m, BTreeMap::from([(0x3000, 0x2000)]));
+
+        // Partial left overlap starting exactly at `base`.
+        let mut m = BTreeMap::from([(0x2000, 0x3000)]);
+        xmem_remove_mappings_in_range(&mut m, 0x2000, 0x3000);
+        assert_eq!(m, BTreeMap::from([(0x3000, 0x2000)]));
+
+        // Partial right overlap trims the tail of a predecessor interval.
+        let mut m = BTreeMap::from([(0x2000, 0x3000)]);
+        xmem_remove_mappings_in_range(&mut m, 0x4000, 0x6000);
+        assert_eq!(m, BTreeMap::from([(0x2000, 0x2000)]));
+
+        // Interior split: predecessor strictly containing `[start, end)` splits into two.
+        let mut m = BTreeMap::from([(0x1000, 0x5000)]);
+        xmem_remove_mappings_in_range(&mut m, 0x2000, 0x4000);
+        assert_eq!(m, BTreeMap::from([(0x1000, 0x1000), (0x4000, 0x2000)]));
+
+        // Multi-interval span: trims predecessor tail, drops middle intervals, trims final head.
+        let mut m = BTreeMap::from([
+            (0x0000, 0x1000),
+            (0x1000, 0x3000),
+            (0x5000, 0x1000),
+            (0x7000, 0x1000),
+            (0x9000, 0x4000),
+            (0xE000, 0x1000),
+        ]);
+        xmem_remove_mappings_in_range(&mut m, 0x2000, 0xB000);
+        assert_eq!(
+            m,
+            BTreeMap::from([
+                (0x0000, 0x1000),
+                (0x1000, 0x1000),
+                (0xB000, 0x2000),
+                (0xE000, 0x1000),
+            ])
+        );
+
+        // Saturating end bound at usize::MAX leaves no zero-length suffix.
+        let max_base = usize::MAX - 0x1FFF;
+        let mut m = BTreeMap::from([(max_base, 0x1FFF)]);
+        xmem_remove_mappings_in_range(&mut m, max_base + 0x1000, usize::MAX);
+        assert_eq!(m, BTreeMap::from([(max_base, 0x1000)]));
+    }
+
+    #[test]
+    fn xmem_mapping_ops_scale_linear_log_for_many_single_pages() {
+        const PAGE_COUNT: usize = 24_000;
+        const BASE_VA: usize = 0x4000_0000_0000;
+
+        let baseline = {
+            let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            guard.mappings.len()
+        };
+
+        let start = Instant::now();
+        for i in 0..PAGE_COUNT {
+            let va = BASE_VA + i * XMEM_PAGE_SIZE_DEFAULT;
+            xmem_apply_mapping_ops(&[XMemMappingOp::Map {
+                start: va,
+                len: XMEM_PAGE_SIZE_DEFAULT,
+            }]);
+        }
+        let after_map = {
+            let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            guard.mappings.len()
+        };
+        assert_eq!(after_map, baseline + PAGE_COUNT);
+
+        for i in 0..PAGE_COUNT {
+            let va = BASE_VA + i * XMEM_PAGE_SIZE_DEFAULT;
+            xmem_apply_mapping_ops(&[XMemMappingOp::Unmap {
+                start: va,
+                end: va + XMEM_PAGE_SIZE_DEFAULT,
+            }]);
+        }
+        let elapsed = start.elapsed();
+
+        let after_unmap = {
+            let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            guard.mappings.len()
+        };
+        assert_eq!(after_unmap, baseline);
+        assert!(
+            elapsed.as_secs() < 10,
+            "mapping and unmapping {PAGE_COUNT} pages took {elapsed:?} (expected O(N log N))"
+        );
     }
 }
