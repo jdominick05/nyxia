@@ -143,10 +143,20 @@ impl HostInput for VirtualInput {
 /// Merge a physical hardware [`GamepadState`] with a keyboard-emulated overlay.
 ///
 /// Digital buttons are combined with bitwise OR, `connected` is true if either
-/// source is connected, and analog triggers/thumbsticks come from `hw` when a
-/// physical controller is connected (otherwise from `kb`).
+/// source is connected, analog triggers take the per-trigger maximum, and each
+/// thumbstick axis selects whichever source has the larger absolute deflection
+/// (comparing in `i32` so `i16::MIN` never overflows). Hardware wins ties and
+/// supplies `packet_number` when connected.
 #[must_use]
 pub fn merge_gamepad_with_keyboard(hw: GamepadState, kb: GamepadState) -> GamepadState {
+    fn pick_axis(hw: i16, kb: i16) -> i16 {
+        if i32::from(kb).abs() > i32::from(hw).abs() {
+            kb
+        } else {
+            hw
+        }
+    }
+
     GamepadState {
         connected: hw.connected || kb.connected,
         packet_number: if hw.connected {
@@ -155,36 +165,12 @@ pub fn merge_gamepad_with_keyboard(hw: GamepadState, kb: GamepadState) -> Gamepa
             kb.packet_number
         },
         buttons: hw.buttons | kb.buttons,
-        left_trigger: if hw.connected {
-            hw.left_trigger
-        } else {
-            kb.left_trigger
-        },
-        right_trigger: if hw.connected {
-            hw.right_trigger
-        } else {
-            kb.right_trigger
-        },
-        thumb_lx: if hw.connected {
-            hw.thumb_lx
-        } else {
-            kb.thumb_lx
-        },
-        thumb_ly: if hw.connected {
-            hw.thumb_ly
-        } else {
-            kb.thumb_ly
-        },
-        thumb_rx: if hw.connected {
-            hw.thumb_rx
-        } else {
-            kb.thumb_rx
-        },
-        thumb_ry: if hw.connected {
-            hw.thumb_ry
-        } else {
-            kb.thumb_ry
-        },
+        left_trigger: hw.left_trigger.max(kb.left_trigger),
+        right_trigger: hw.right_trigger.max(kb.right_trigger),
+        thumb_lx: pick_axis(hw.thumb_lx, kb.thumb_lx),
+        thumb_ly: pick_axis(hw.thumb_ly, kb.thumb_ly),
+        thumb_rx: pick_axis(hw.thumb_rx, kb.thumb_rx),
+        thumb_ry: pick_axis(hw.thumb_ry, kb.thumb_ry),
     }
 }
 

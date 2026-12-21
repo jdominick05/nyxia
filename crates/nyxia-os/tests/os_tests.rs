@@ -553,4 +553,64 @@ fn merge_gamepad_with_keyboard_preserves_hw_analogs_and_ors_buttons() {
     let disconnected_hw = GamepadState::default();
     let kb_only = merge_gamepad_with_keyboard(disconnected_hw, kb);
     assert_eq!(kb_only, kb);
+
+    // When hw is connected but idle (zero sticks/triggers), kb analogs flow through.
+    let idle_hw = GamepadState {
+        connected: true,
+        packet_number: 99,
+        buttons: 0x0010, // Start
+        ..GamepadState::default()
+    };
+    let active_kb = GamepadState {
+        connected: true,
+        packet_number: 7,
+        buttons: 0x2000, // B
+        left_trigger: 255,
+        right_trigger: 120,
+        thumb_lx: 32_767,
+        thumb_ly: -32_767,
+        thumb_rx: -32_767,
+        thumb_ry: 32_767,
+    };
+    let merged_idle = merge_gamepad_with_keyboard(idle_hw, active_kb);
+    assert!(merged_idle.connected);
+    assert_eq!(merged_idle.packet_number, 99);
+    assert_eq!(merged_idle.buttons, 0x2010);
+    assert_eq!(merged_idle.left_trigger, 255);
+    assert_eq!(merged_idle.right_trigger, 120);
+    assert_eq!(merged_idle.thumb_lx, 32_767);
+    assert_eq!(merged_idle.thumb_ly, -32_767);
+    assert_eq!(merged_idle.thumb_rx, -32_767);
+    assert_eq!(merged_idle.thumb_ry, 32_767);
+
+    // Per-channel magnitude selection handles i16::MIN without overflow and prefers hw on ties.
+    let extreme_hw = GamepadState {
+        connected: true,
+        packet_number: 100,
+        left_trigger: 64,
+        right_trigger: 200,
+        thumb_lx: i16::MIN, // |i16::MIN| = 32768 > 32767
+        thumb_ly: 1_000,    // smaller than kb
+        thumb_rx: -32_767,  // tie with kb magnitude
+        thumb_ry: 500,      // smaller than |i16::MIN|
+        ..GamepadState::default()
+    };
+    let extreme_kb = GamepadState {
+        connected: true,
+        packet_number: 2,
+        left_trigger: 255,
+        right_trigger: 100,
+        thumb_lx: 32_767,
+        thumb_ly: -32_767,
+        thumb_rx: 32_767,
+        thumb_ry: i16::MIN,
+        ..GamepadState::default()
+    };
+    let merged_extreme = merge_gamepad_with_keyboard(extreme_hw, extreme_kb);
+    assert_eq!(merged_extreme.left_trigger, 255);
+    assert_eq!(merged_extreme.right_trigger, 200);
+    assert_eq!(merged_extreme.thumb_lx, i16::MIN);
+    assert_eq!(merged_extreme.thumb_ly, -32_767);
+    assert_eq!(merged_extreme.thumb_rx, -32_767);
+    assert_eq!(merged_extreme.thumb_ry, i16::MIN);
 }
