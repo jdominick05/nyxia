@@ -1,0 +1,575 @@
+//! Clean-room unpacker and `gfx10-spv` bridge for stripped `NOBC` DXIL chunks
+//! carrying `XBCH` v3 zlib-compressed `FSSM` v0x101 native GFX10.3 shader binaries.
+//!
+//! Container layout:
+//! - Standard DXBC container with `ISG1`/`OSG1` signatures, optional `PRIV`, and a `DXIL` chunk.
+//! - Inside the `DXIL` chunk, the `DxilProgramHeader`-addressed bitcode payload starts with
+//!   the 4-byte `b"NOBC"` sentinel (`0x4342_4F4E`).
+//! - An `XBCH` v3 envelope (optionally preceded by an `XDAT`-style header/table) may reside in
+//!   either of two bounded regions:
+//!   - **Pre-bitcode extension region** (`&dxil_bytes[24..bitcode_start]` when
+//!     `bitcode_start > 24`, i.e., `DxilProgramHeader.bitcode_offset > 16`), immediately before
+//!     the `b"NOBC"` sentinel (allowing zero bytes after `b"NOBC"`).
+//!   - **Post-`NOBC` tail** (`&dxil_bytes[bitcode_start + 4..]`), immediately after `b"NOBC"`.
+//! - `XBCH` v3 envelope fields:
+//!   - `+0x00`: `b"XBCH"` magic (4 bytes)
+//!   - `+0x04`: version (`3`, `u32` LE)
+//!   - `+0x08`: `compressed_size` (`u32` LE)
+//!   - `+0x10`: `uncompressed_size` (`u32` LE)
+//!   - `+0x18`: zlib stream of length `compressed_size`
+//! - Decompressing the zlib stream yields an `FSSM` v0x101 image:
+//!   - `+0x00`: `b"FSSM"` magic (4 bytes)
+//!   - `+0x04`: version (`0x101`, `u32` LE)
+//!   - `+0x08`: `body_len` (`u32` LE, `body_len + 16 <= raw.len()`)
+//!   - `+0x10`: `section_count` (`u32` LE)
+//!   - `+0xC0`: `code_off` (`u32` LE, `>= 0xF0`, 4-byte aligned)
+//!   - `+0xC8`: `code_size` (`u32` LE, `> 0`, 4-byte aligned)
+//!   - `+0xE8`: `code_end` (`u32` LE, `== code_off + code_size`, `<= raw.len()`)
+//!   - Optional user-data SGPR table (when `code_off >= 0x100 && raw.len() >= 0x100`):
+//!     - `+0xF0`: `user_data_off` (`u32` LE; `0xDEAD_BEEF` means absent)
+//!     - `+0xFC`: `user_data_count` (`u32` LE; `0` means absent)
+//!     - Each 20-byte entry: `[param_index, dword_count, root_dword_offset, sgpr_start, flags]`
+//! - `&raw[code_off..code_end]` holds raw AMD RDNA2 / GFX10.3 machine code dwords,
+//!   typically terminated by `s_endpgm` (`0xBF81_0000`) and optional trailing
+//!   `s_code_end` (`0xBF9F_0000`) padding.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::hash::Hash;
+use std::io::Read;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use flate2::read::ZlibDecoder;
+use gantry_host_api::descriptor::DescriptorKind;
+use gantry_host_api::pipeline::ShaderStage;
+use gfx10_spv::gfx10::{self, Fields, Operand};
+use gfx10_spv::io::{Barycentric, Input, Io};
+use gfx10_spv::ir::{self, Reg, Value};
+use gfx10_spv::spirv::{
+    BvhMode, EmitOptions, HeapBinding, HeapKind, HelperLanePolicy, ParamWidths, RootBlock,
+    RootField, RootShape, SgprBinding, SpirvModule, StaticSamplerSite, VertexOptions,
+    emit_compute_root_with, emit_fragment_root_with_options, emit_vertex_root_with_options,
+};
+
+use crate::dxbc::{DxbcContainer, DxbcSignatureElement};
+use crate::dxil::parse_dxil_program_header_raw;
+use crate::root_sig::{NyrsRootSignature, RootParamMeta};
+use crate::shader::{CompiledSpirv, InlineStaticSampler, ShaderBridgeError, ShaderCompileOptions};
+
+mod diag;
+mod inline_samplers;
+mod isa_patch;
+mod root_layout;
+mod stage_io;
+mod unpack;
+
+pub use diag::{
+    FssmDiagHeader, FssmEmitCounters, MAX_FSSM_FALLBACK_DIAG_LINES, MAX_FSSM_HDR_DIAG_LINES,
+    MAX_FSSM_SGPR_DIAG_LINES, MAX_FSSM_SPV_ERR_DIAG_LINES, MAX_FSSM_SPV_ERR_SAMPLES_PER_SIG,
+    MAX_FSSM_VGPR_DIAG_LINES, collect_uncovered_sgpr_insts_from_isa, format_fssm_compute_hdr_diag,
+    format_fssm_compute_spv_err_diag, format_fssm_hdr_diag, format_fssm_sgpr_diag,
+    format_fssm_spv_err_diag, format_fssm_vgpr_diag, fssm_emit_counters,
+    normalize_spv_err_for_dedup,
+};
+pub use isa_patch::detect_wave64;
+pub use unpack::{
+    FssmTable1Entry, FssmUserDataEntry, UnpackedFssm, has_xbch_tail, is_nobc_dxil,
+    unpack_nobc_fssm, unpack_nobc_fssm_with_limit, unpack_xbch_zlib,
+};
+
+#[cfg(test)]
+use diag::{
+    DiagDeduper, FSSM_T1_SAMPLE_MAX_DWORDS, MAX_FSSM_DIAG_ERR_CHARS, MAX_FSSM_DIAG_INSTS,
+    SpvErrDiagDeduper, StagedDiagDeduper, collect_uncovered_sgpr_insts, extract_fssm_ext_diag,
+    format_fssm_io_from_builders, sanitize_diag_error, stage_label,
+};
+use diag::{
+    FSSM_T1_COUNT_OFFSET, FssmComputeW64EmitCtx, FssmEmitMode, FssmSgprDiagCtx, SGPR_DIAG_DEDUPER,
+    emit_compute_with_fallback, is_helper_lane_approx_refusal, is_recognized_preamble_hdr,
+    maybe_emit_fssm_compute_hdr_diag, maybe_emit_fssm_hdr_diag, maybe_emit_fssm_sgpr_diag,
+    maybe_emit_fssm_spv_err_diag, maybe_emit_fssm_vgpr_diag, record_fssm_emit_success,
+};
+use inline_samplers::resolve_inline_static_samplers;
+#[cfg(test)]
+use inline_samplers::{fold_s_bfe, fold_s_bfm_b32, fold_scalar_bitwise_u32};
+#[cfg(test)]
+use isa_patch::collect_real_source_reads_inner;
+use isa_patch::{
+    collect_elidable_vs_prolog_swappcs, collect_real_source_reads, compute_covered_sgprs,
+    movrel_window_has_write,
+};
+use root_layout::{build_root_layout_and_bindings, root_block_with_sampler_table};
+use stage_io::{derive_stage_inputs, validate_stage_exports};
+use unpack::{
+    FssmComputeMeta, compute_lds_bytes, parse_fssm_compute_meta, read_u32_le,
+    trim_trailing_code_end, unpack_nobc_fssm_with_diag_ctx,
+};
+
+/// 4-byte sentinel indicating stripped DXIL bitcode (`b"NOBC"`).
+pub const NOBC_MAGIC: [u8; 4] = *b"NOBC";
+
+/// `XBCH` envelope magic bytes.
+pub const XBCH_MAGIC: [u8; 4] = *b"XBCH";
+
+/// Supported `XBCH` envelope format version.
+pub const XBCH_VERSION: u32 = 3;
+
+/// Fixed byte length of the `XBCH` v3 header before the zlib stream.
+pub const XBCH_HEADER_BYTES: usize = 0x18;
+
+/// `FSSM` native shader container magic bytes.
+pub const FSSM_MAGIC: [u8; 4] = *b"FSSM";
+
+/// Supported `FSSM` container version.
+pub const FSSM_VERSION: u32 = 0x101;
+
+/// Minimum `FSSM` header size required to cover `code_end` at `+0xE8..+0xEC`.
+pub const FSSM_MIN_HEADER_BYTES: usize = 0xF0;
+
+/// Extended `FSSM` header size required to cover the optional user-data table
+/// offset (`+0xF0`) and count (`+0xFC`).
+const FSSM_USER_DATA_HEADER_BYTES: usize = 0x100;
+
+/// Sentinel stored at `+0xF0` when no `FSSM` user-data table is present.
+const FSSM_NO_USER_DATA_OFFSET: u32 = 0xDEAD_BEEF;
+
+/// Byte stride of each entry in the `FSSM` v0x101 user-data table.
+const FSSM_USER_DATA_ENTRY_BYTES: usize = 20;
+
+/// Maximum accepted number of entries in an `FSSM` user-data table.
+const MAX_FSSM_USER_DATA_ENTRIES: usize = 64;
+
+/// Maximum accepted number of entries in an `FSSM` v0x101 Table 1 binding list
+/// (`512 * 20 = 10,240` bytes).
+const MAX_FSSM_TABLE1_ENTRIES: usize = 512;
+
+/// Byte length of the 4 `s_code_end` dwords separating ISA from Table 1.
+const FSSM_TABLE1_CODE_END_BYTES: usize = 16;
+
+/// Maximum accepted `root_dword_offset + dword_count` per user-data entry.
+const MAX_FSSM_ROOT_DWORDS: u32 = 64;
+
+/// Strict upper bound on decompressed `FSSM` payload size (16 MiB).
+pub const MAX_FSSM_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
+/// GFX10.3 `s_endpgm` instruction encoding.
+pub const S_ENDPGM: u32 = 0xBF81_0000;
+
+/// GFX10.3 `s_code_end` instruction padding encoding.
+pub const S_CODE_END: u32 = 0xBF9F_0000;
+
+/// GFX10.3 `s_nop 0` instruction encoding.
+const S_NOP_0: u32 = 0xBF80_0000;
+
+/// Fixed byte length of the `DxilProgramHeader` preceding extension/bitcode bytes.
+const DXIL_PROGRAM_HEADER_BYTES: usize = 24;
+
+/// First non-general-purpose scalar operand code (`vcc_lo`).
+const FIRST_SPECIAL_SGPR: u8 = 106;
+
+/// Hardware `m0` scalar register code used for `v_interp_*` primitive masks.
+const M0_SGPR: u8 = 124;
+
+/// Fixed byte length of the `FSSM` v0x101 code-block preamble preceding ISA.
+const FSSM_CODE_PREAMBLE_BYTES: usize = 0x28;
+
+/// Upper 16-bit tag identifying each 12-byte metadata record in the preamble.
+const FSSM_PREAMBLE_RECORD_TAG: u32 = 0xD580;
+
+/// Extended `FSSM` header size required to cover compute `COMPUTE_PGM_RSRC2`
+/// (`+0x138`) and `COMPUTE_NUM_THREAD_X` (`+0x13C`).
+const FSSM_COMPUTE_HEADER_BYTES: usize = 0x140;
+
+/// Offset of AMD GFX10.3 `COMPUTE_PGM_RSRC2` (`u32` LE) in compute `FSSM` headers.
+const FSSM_COMPUTE_PGM_RSRC2_OFFSET: usize = 0x138;
+
+/// Offset of `COMPUTE_NUM_THREAD_X` (`u32` LE) in compute `FSSM` headers.
+const FSSM_COMPUTE_NUM_THREAD_X_OFFSET: usize = 0x13C;
+
+/// Maximum invocations per compute workgroup (`1024`).
+const MAX_COMPUTE_WORKGROUP_THREADS: u32 = 1024;
+
+/// Maximum accepted value for compute preamble word `dw2`.
+const MAX_COMPUTE_PREAMBLE_DW2: u32 = 65_536;
+
+/// Fallback LDS allocation (32 KiB) when a compute shader executes `ds_*`
+/// instructions but `COMPUTE_PGM_RSRC2.LDS_SIZE` is zero.
+const COMPUTE_LDS_FALLBACK_BYTES: u32 = 32_768;
+
+/// Maximum per-workgroup LDS allocation supported by `gfx10-spv` (64 KiB).
+const MAX_COMPUTE_LDS_BYTES: u32 = 65_536;
+
+/// Unpack a stripped `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 shader and
+/// compile its GFX10.3 machine code to Vulkan 1.3 SPIR-V via `gfx10-spv`.
+///
+/// Fails closed with descriptive [`ShaderBridgeError`] variants whenever the
+/// shader depends on metadata not yet extracted from `FSSM`/`PRIV` (such as
+/// vertex attribute fetch layouts, multiple barycentric sets, fragment system
+/// value VGPRs, compute workgroup/LDS settings, or user-data SGPR bindings).
+pub fn compile_nobc_fssm_to_spirv(
+    container: &DxbcContainer<'_>,
+    dxil_bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&NyrsRootSignature>,
+) -> Result<Vec<u32>, ShaderBridgeError> {
+    compile_nobc_fssm_to_spirv_with_meta(container, dxil_bytes, expected_stage, root_sig)
+        .map(|c| c.words)
+}
+
+/// Unpack a stripped `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 shader and
+/// compile its GFX10.3 machine code to Vulkan 1.3 SPIR-V plus required subgroup
+/// size and inline static sampler metadata via `gfx10-spv`.
+pub fn compile_nobc_fssm_to_spirv_with_meta(
+    container: &DxbcContainer<'_>,
+    dxil_bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&NyrsRootSignature>,
+) -> Result<CompiledSpirv, ShaderBridgeError> {
+    compile_nobc_fssm_to_spirv_with_options_meta(
+        container,
+        dxil_bytes,
+        expected_stage,
+        root_sig,
+        ShaderCompileOptions::default(),
+    )
+}
+
+/// Unpack a stripped `NOBC` -> `XBCH` v3 -> `zlib` -> `FSSM` v0x101 shader and
+/// compile its GFX10.3 machine code to Vulkan 1.3 SPIR-V with explicit
+/// [`ShaderCompileOptions`] for paired VS/PS root-layout coordination.
+pub fn compile_nobc_fssm_to_spirv_with_options_meta(
+    container: &DxbcContainer<'_>,
+    dxil_bytes: &[u8],
+    expected_stage: ShaderStage,
+    root_sig: Option<&NyrsRootSignature>,
+    options: ShaderCompileOptions,
+) -> Result<CompiledSpirv, ShaderBridgeError> {
+    let unpacked =
+        unpack_nobc_fssm_with_diag_ctx(dxil_bytes, MAX_FSSM_UNCOMPRESSED_BYTES, root_sig)?;
+    match unpacked.stage {
+        Some(hdr_stage) if hdr_stage == expected_stage => {}
+        Some(_) => {
+            return Err(ShaderBridgeError::Malformed(
+                "NOBC FSSM shader stage does not match pipeline stage",
+            ));
+        }
+        None => {
+            return Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM header has unsupported shader stage",
+            ));
+        }
+    }
+    if !matches!(
+        expected_stage,
+        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
+    ) {
+        maybe_emit_fssm_hdr_diag(
+            Some(expected_stage),
+            "NOBC FSSM stage requires unavailable metadata",
+            &unpacked.raw,
+            unpacked.section_count,
+            unpacked.code_off,
+            unpacked.code_end,
+            root_sig,
+        );
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM stage requires unavailable metadata",
+        ));
+    }
+
+    let compute_meta = if expected_stage == ShaderStage::Compute {
+        Some(parse_fssm_compute_meta(&unpacked, root_sig)?)
+    } else {
+        None
+    };
+
+    // Validate raw decoding upfront and detect Wave64 lane-mask usage.
+    let decoded = gfx10::decode(&unpacked.isa).map_err(|e| {
+        maybe_emit_fssm_spv_err_diag(
+            expected_stage,
+            "decode",
+            &e,
+            &unpacked,
+            compute_meta,
+            false,
+            None,
+        );
+        ShaderBridgeError::Gfx10Spv(e)
+    })?;
+    let wave64 = detect_wave64(&decoded)?;
+    let spv_err = |phase: &'static str, err: gfx10_spv::ShaderError| -> ShaderBridgeError {
+        maybe_emit_fssm_spv_err_diag(
+            expected_stage,
+            phase,
+            &err,
+            &unpacked,
+            compute_meta,
+            wave64,
+            None,
+        );
+        ShaderBridgeError::Gfx10Spv(err)
+    };
+    let mut program = ir::build(&unpacked.isa, wave64, 256).map_err(|e| spv_err("ir_build", e))?;
+
+    validate_stage_exports(&program, expected_stage)?;
+
+    let mut covered_sgprs = compute_covered_sgprs(&unpacked.user_data, &unpacked.table1);
+    if let Some(meta) = compute_meta {
+        for sgpr in meta.user_sgpr..meta.system_sgpr_end {
+            covered_sgprs[sgpr as usize] = true;
+        }
+    }
+    let (elided_swappcs, swappc_skip) =
+        collect_elidable_vs_prolog_swappcs(&program, &decoded, unpacked.isa.len(), expected_stage);
+    let (real_vgpr_reads, real_sgpr_reads, prim_mask_m0_inits, m0_other, prim_skips) =
+        collect_real_source_reads(
+            &program,
+            &decoded,
+            unpacked.isa.len(),
+            expected_stage,
+            &elided_swappcs,
+            &covered_sgprs,
+        );
+    if let Some(meta) = compute_meta
+        && meta
+            .tg_size_sgpr
+            .is_some_and(|s| real_sgpr_reads.contains(&s))
+    {
+        return Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM compute TG_SIZE_EN / GroupInfo input unsupported",
+        ));
+    }
+    let user_sgpr_reads: BTreeSet<u8> = if let Some(meta) = compute_meta {
+        real_sgpr_reads
+            .iter()
+            .copied()
+            .filter(|&sgpr| !meta.is_system_sgpr(sgpr))
+            .collect()
+    } else {
+        real_sgpr_reads.clone()
+    };
+    let diag_ctx = FssmSgprDiagCtx {
+        stage: expected_stage,
+        program: &program,
+        unpacked: &unpacked,
+        swappc_skip,
+        prim_skips,
+        m0_other,
+        suppress_diag: false,
+    };
+    let (root_block, bindings) = build_root_layout_and_bindings(
+        &user_sgpr_reads,
+        &unpacked.user_data,
+        &unpacked.table1,
+        root_sig,
+        &diag_ctx,
+    )?;
+    if let Some(meta) = compute_meta
+        && bindings.iter().any(|&(sgpr, _)| meta.is_system_sgpr(sgpr))
+    {
+        return Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM compute user-data SGPR overlaps system SGPR",
+        ));
+    }
+
+    // Patch proved-dead 4-byte prolog instructions to `s_nop 0` (preserving all
+    // byte offsets) and rebuild the IR once so `io_inputs` matches the module
+    // emitted below:
+    // - Fragment `s_mov_b32 m0, s<N>` when `m0` is used solely for `v_interp_*`.
+    // - Vertex entry-block `s_swappc_b64 s[dst:dst+1], s[src:src+1]` when its
+    //   return-PC pair has zero uses and its entry SGPR source pair has no other
+    //   reads. Dropping the external fetch-subroutine call is sound because
+    //   Vulkan fixed-function vertex input replaces the RDNA2 software fetch
+    //   shader via `Input::Attribute { row, channel }`, while any VGPR not
+    //   declared in `ISG1` or `v0`/`v3` fails closed in `derive_stage_inputs`
+    //   and any uncovered SGPR fails closed in `build_root_layout_and_bindings`.
+    if !prim_mask_m0_inits.is_empty() || !elided_swappcs.is_empty() {
+        let mut patched_isa = unpacked.isa.clone();
+        for off in prim_mask_m0_inits.into_iter().chain(elided_swappcs) {
+            let end = off
+                .checked_add(4)
+                .filter(|&e| e <= patched_isa.len())
+                .ok_or(ShaderBridgeError::Malformed(
+                    "NOBC FSSM instruction offset out of bounds",
+                ))?;
+            patched_isa[off..end].copy_from_slice(&S_NOP_0.to_le_bytes());
+        }
+        program =
+            ir::build(&patched_isa, wave64, 256).map_err(|e| spv_err("ir_build_patched", e))?;
+    }
+
+    let io_inputs = derive_stage_inputs(
+        &program,
+        container,
+        expected_stage,
+        &real_vgpr_reads,
+        &real_sgpr_reads,
+        compute_meta,
+        &unpacked,
+    )?;
+    let io = Io {
+        inputs: io_inputs,
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+
+    // Resolve compile-time inline GFX10 `SQ_IMG_SAMP` descriptors against the
+    // final (post-patch) IR so `(block, inst)` site indices match emission.
+    let inline_base_offset = match options.inline_sampler_base_offset {
+        Some(base) => base,
+        None => root_sig
+            .map(|rs| u32::try_from(rs.static_samplers.len()))
+            .transpose()
+            .map_err(|_| {
+                ShaderBridgeError::Unsupported("NOBC FSSM static sampler table count exceeds u32")
+            })?
+            .unwrap_or(0),
+    };
+    let (inline_static_samplers, static_sampler_sites) =
+        resolve_inline_static_samplers(&program, inline_base_offset)?;
+    let root_block = if options.force_sampler_table || !inline_static_samplers.is_empty() {
+        root_block_with_sampler_table(&root_block)?
+    } else {
+        root_block
+    };
+
+    let widths = ParamWidths::default();
+
+    let module = match expected_stage {
+        ShaderStage::Vertex => {
+            // D3D12 clip-space is Y-up while Gantry `VkHost` enforces positive
+            // Vulkan viewport height (`NDC y = -1` top) and maps D3D12
+            // `FrontFace::Clockwise` directly. Negate `pos0.y` to preserve
+            // clockwise front-face winding and `SV_Position` / scissor alignment.
+            let vs_opts = EmitOptions::default()
+                .with_static_sampler_sites(static_sampler_sites.iter().copied());
+            let module = emit_vertex_root_with_options(
+                &program,
+                &io,
+                &root_block,
+                &bindings,
+                VertexOptions { flip_y: true },
+                &widths,
+                vs_opts,
+            )
+            .map_err(|e| spv_err("emit_vertex", e))?;
+            record_fssm_emit_success(expected_stage, FssmEmitMode::Strict, None);
+            module
+        }
+        ShaderStage::Fragment => {
+            let has_movrel = program.blocks.iter().any(|b| {
+                b.insts.iter().any(|inst| {
+                    matches!(
+                        inst.name(),
+                        "v_movrels_b32"
+                            | "v_movreld_b32"
+                            | "v_movrelsd_b32"
+                            | "v_movrelsd_2_b32"
+                            | "v_swaprel_b32"
+                    )
+                })
+            });
+            let frag_widths = ParamWidths::default().with_raw_barycentrics(true);
+            let base_opts = EmitOptions::default()
+                .with_static_sampler_sites(static_sampler_sites.iter().copied());
+            let opts = if has_movrel {
+                // `gfx10-spv` refuses `v_movrel*` in Fragment under `Strict`
+                // because preserved window registers aren't tracked as
+                // explicit operand reads; `Approximate` lowers them cleanly
+                // through a function-scope register array.
+                base_opts.with_helper_lane_policy(HelperLanePolicy::Approximate)
+            } else {
+                base_opts
+            };
+            match emit_fragment_root_with_options(
+                &program,
+                &io,
+                &root_block,
+                &bindings,
+                &frag_widths,
+                opts,
+            ) {
+                Ok(module) => {
+                    if has_movrel {
+                        record_fssm_emit_success(
+                            expected_stage,
+                            FssmEmitMode::Approx,
+                            Some("movrel_preselect"),
+                        );
+                    } else {
+                        record_fssm_emit_success(expected_stage, FssmEmitMode::Strict, None);
+                    }
+                    module
+                }
+                Err(err) if !has_movrel && is_helper_lane_approx_refusal(&err) => {
+                    let strict_err_str = err.to_string();
+                    let approx_opts = EmitOptions::default()
+                        .with_helper_lane_policy(HelperLanePolicy::Approximate)
+                        .with_static_sampler_sites(static_sampler_sites.iter().copied());
+                    let module = emit_fragment_root_with_options(
+                        &program,
+                        &io,
+                        &root_block,
+                        &bindings,
+                        &frag_widths,
+                        approx_opts,
+                    )
+                    .map_err(|e| spv_err("emit_fragment", e))?;
+                    record_fssm_emit_success(
+                        expected_stage,
+                        FssmEmitMode::Approx,
+                        Some(&strict_err_str),
+                    );
+                    module
+                }
+                Err(err) => return Err(spv_err("emit_fragment", err)),
+            }
+        }
+        ShaderStage::Compute => {
+            let meta = compute_meta.expect("compute metadata validated");
+            let lds_bytes = compute_lds_bytes(&program, meta.rsrc2_lds_bytes)?;
+            let (module, mode, strict_err) = emit_compute_with_fallback(
+                &program,
+                &io,
+                &root_block,
+                &bindings,
+                meta.local_size,
+                lds_bytes,
+                &static_sampler_sites,
+            )
+            .map_err(|e| {
+                let probe_ctx = FssmComputeW64EmitCtx {
+                    container,
+                    decoded: &decoded,
+                    covered_sgprs: &covered_sgprs,
+                    root_sig,
+                };
+                maybe_emit_fssm_spv_err_diag(
+                    expected_stage,
+                    "emit_compute",
+                    &e,
+                    &unpacked,
+                    compute_meta,
+                    wave64,
+                    Some(&probe_ctx),
+                );
+                ShaderBridgeError::Gfx10Spv(e)
+            })?;
+            record_fssm_emit_success(expected_stage, mode, strict_err.as_deref());
+            module
+        }
+        _ => unreachable!("guarded above"),
+    };
+
+    Ok(CompiledSpirv {
+        words: module.words,
+        required_subgroup_size: module.required_subgroup_size,
+        inline_static_samplers,
+    })
+}
+
+#[cfg(test)]
+#[path = "tests/unit.rs"]
+mod tests;
