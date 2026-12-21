@@ -17,7 +17,7 @@ use std::mem::{align_of, offset_of, size_of};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gantry_host_api::command::SubmitDesc;
 use gantry_host_api::resource::Format;
@@ -498,9 +498,15 @@ pub struct ID3D12CommandQueueVtbl {
     pub xbox_discovery: ID3D12CommandQueueXboxDiscoveryVtbl,
 }
 
-/// Bounded poll interval for `wait_fence` on the completion worker so `CommandQueueState::drop`
-/// cancels pending work and joins promptly instead of hanging on a stuck fence.
+/// Bounded poll interval for `wait_fence` on the completion worker and queue drop so shutdown
+/// retries transient slowness without hanging indefinitely on a stuck fence.
 const COMPLETION_WAIT_POLL_NS: u64 = 50_000_000;
+
+/// Overall deadline during `CommandQueueState::drop` when waiting for an unconfirmed timeline
+/// ticket before treating the fence as stuck and failing closed. Keeps slow frames (e.g.
+/// llvmpipe or low-end GPUs exceeding a single 50 ms poll) from poisoning the reaper, leaking
+/// pending scratch buffers, or discarding queued `B4G4R4A4` readbacks.
+const COMPLETION_DROP_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct QueuedBopWrite {
     write: PendingBottomOfPipeWrite,
@@ -697,6 +703,40 @@ impl ScratchBufferReaper {
             Err(e) => {
                 self.mark_failed();
                 Err(e)
+            }
+        }
+    }
+
+    /// Poll `self.fence` up to `target` in [`COMPLETION_WAIT_POLL_NS`] slices until success, a
+    /// non-`Timeout` error, or `total_timeout` elapses.
+    fn wait_for_shutdown(&self, target: u64, total_timeout: Duration) -> bool {
+        let deadline = Instant::now() + total_timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let slice_ns = remaining
+                .as_nanos()
+                .min(u128::from(COMPLETION_WAIT_POLL_NS)) as u64;
+            let poll_start = Instant::now();
+            match self.host.wait_fence(self.fence, target, Some(slice_ns)) {
+                Ok(()) => return true,
+                Err(GpuError::Timeout) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    // Avoid busy-spinning if a host returns `Timeout` earlier than `slice_ns`.
+                    if now.saturating_duration_since(poll_start) < Duration::from_millis(1) {
+                        std::thread::sleep(
+                            deadline
+                                .saturating_duration_since(now)
+                                .min(Duration::from_millis(5)),
+                        );
+                    }
+                }
+                Err(_) => return false,
             }
         }
     }
@@ -989,18 +1029,13 @@ impl Drop for CommandQueueState {
                 worker.shutdown_and_join();
             }
             let last_ticket = tl.reaper.last_submitted_ticket();
-            if !tl.reaper.is_failed() && last_ticket > tl.last_worker_ticket {
-                if self
-                    .host
-                    .wait_fence(
-                        tl.reaper.fence(),
-                        last_ticket,
-                        Some(COMPLETION_WAIT_POLL_NS),
-                    )
-                    .is_err()
-                {
-                    tl.reaper.mark_failed();
-                }
+            if !tl.reaper.is_failed()
+                && last_ticket > tl.last_worker_ticket
+                && !tl
+                    .reaper
+                    .wait_for_shutdown(last_ticket, COMPLETION_DROP_TIMEOUT)
+            {
+                tl.reaper.mark_failed();
             }
             if tl.reaper.is_failed() {
                 // Skip destroying the shared fence and any pending scratch buffers if completion
@@ -6104,6 +6139,12 @@ mod tests {
         use std::collections::HashMap;
         use std::time::Duration;
 
+        // Hold the shared milestone test lock because this test submits via
+        // `queue_execute_command_lists`, which increments process-wide submission counters.
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
         struct ControlledTimelineHost {
             inner: gantry_host_api::mock::MockHost,
             fence_values: Mutex<HashMap<FenceId, u64>>,
@@ -6115,6 +6156,7 @@ mod tests {
             fail_wait_idle: AtomicBool,
             fail_wait_fence: AtomicBool,
             stuck_fence: AtomicBool,
+            transient_timeouts_remaining: AtomicU32,
             last_submit_signals: Mutex<Vec<(FenceId, u64)>>,
         }
 
@@ -6131,6 +6173,7 @@ mod tests {
                     fail_wait_idle: AtomicBool::new(false),
                     fail_wait_fence: AtomicBool::new(false),
                     stuck_fence: AtomicBool::new(false),
+                    transient_timeouts_remaining: AtomicU32::new(0),
                     last_submit_signals: Mutex::new(Vec::new()),
                 }
             }
@@ -6459,11 +6502,31 @@ mod tests {
                 if self.fail_wait_fence.load(Ordering::Acquire) {
                     return Err(GpuError::DeviceLost);
                 }
+                let mut prev_timeouts = self.transient_timeouts_remaining.load(Ordering::Acquire);
+                while prev_timeouts > 0 {
+                    match self.transient_timeouts_remaining.compare_exchange_weak(
+                        prev_timeouts,
+                        prev_timeouts - 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            if let Some(ns) = timeout_ns {
+                                std::thread::sleep(Duration::from_nanos(ns));
+                            }
+                            return Err(GpuError::Timeout);
+                        }
+                        Err(next) => prev_timeouts = next,
+                    }
+                }
                 let cur = *self.fence_values.lock().unwrap().get(&id).unwrap_or(&0);
                 if cur >= value {
                     return Ok(());
                 }
                 if self.stuck_fence.load(Ordering::Acquire) || timeout_ns.is_some() {
+                    if let Some(ns) = timeout_ns {
+                        std::thread::sleep(Duration::from_nanos(ns));
+                    }
                     return Err(GpuError::Timeout);
                 }
                 Err(GpuError::Timeout)
@@ -6741,6 +6804,35 @@ mod tests {
             assert_eq!(h_impl.destroy_fence_calls.load(Ordering::Relaxed), 1);
         }
         {
+            // Transient slowness (>1 single 50ms poll) retries on Timeout and still drains cleanly.
+            let h_impl = Arc::new(ControlledTimelineHost::new());
+            h_impl
+                .transient_timeouts_remaining
+                .store(3, Ordering::Release);
+            let host: Arc<dyn HostGpu> = h_impl.clone();
+            let queue = new_command_queue_for_origin(
+                Arc::clone(&host),
+                Arc::new(UploadTracker::default()),
+                D3D12_COMMAND_QUEUE_DESC::default(),
+                DeviceOrigin::Windows,
+            );
+            let cl = make_cl(&host);
+            let buf = make_buf(&host);
+            cl.state.push_scratch_buffer_for_test(buf);
+            assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+            let lists = [cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+            drop(cl);
+            h_impl.advance_all_fences_to(1);
+            drop(queue);
+            assert_eq!(
+                h_impl.transient_timeouts_remaining.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(*h_impl.destroyed_buffers.lock().unwrap(), vec![buf]);
+            assert_eq!(h_impl.destroy_fence_calls.load(Ordering::Relaxed), 1);
+        }
+        {
             let h_impl = Arc::new(ControlledTimelineHost::new());
             h_impl.stuck_fence.store(true, Ordering::Release);
             let host: Arc<dyn HostGpu> = h_impl.clone();
@@ -6759,7 +6851,8 @@ mod tests {
             drop(cl);
             let t0 = Instant::now();
             drop(queue);
-            assert!(t0.elapsed() < Duration::from_secs(2));
+            assert!(t0.elapsed() >= COMPLETION_DROP_TIMEOUT - Duration::from_millis(200));
+            assert!(t0.elapsed() < COMPLETION_DROP_TIMEOUT + Duration::from_secs(2));
             assert!(h_impl.destroyed_buffers.lock().unwrap().is_empty());
             assert_eq!(h_impl.destroy_fence_calls.load(Ordering::Relaxed), 0);
         }
