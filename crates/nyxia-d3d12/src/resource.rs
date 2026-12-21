@@ -694,6 +694,69 @@ impl ActiveHostImportRegistry {
             base,
         })
     }
+
+    /// Atomically reserve the maximal `align`-rounded free interval `[clamped_start, clamped_end)`
+    /// inside `[desired_start, desired_end)` that fully covers `[va, va + min_len)` without
+    /// overlapping any currently live imported host buffer range.
+    #[must_use]
+    pub fn try_reserve_clamped(
+        &self,
+        va: usize,
+        min_len: usize,
+        desired_start: usize,
+        desired_end: usize,
+        align: usize,
+    ) -> Option<(usize, usize, HostImportRangeGuard)> {
+        if va == 0 || min_len == 0 || align == 0 || !align.is_power_of_two() {
+            return None;
+        }
+        let va_end = va.checked_add(min_len)?;
+        if desired_start == 0
+            || desired_start > va
+            || va_end > desired_end
+            || !desired_start.is_multiple_of(align)
+            || !desired_end.is_multiple_of(align)
+        {
+            return None;
+        }
+        let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
+        let start = if let Some((_, &prev_end)) = ranges.range(..=va).next_back() {
+            if prev_end > va {
+                return None;
+            }
+            desired_start.max(prev_end.checked_next_multiple_of(align)?)
+        } else {
+            desired_start
+        };
+        let end = if let Some((&next_start, _)) = ranges
+            .range((std::ops::Bound::Excluded(va), std::ops::Bound::Unbounded))
+            .next()
+        {
+            if next_start < va_end {
+                return None;
+            }
+            desired_end.min(next_start & !(align - 1))
+        } else {
+            desired_end
+        };
+        if start > va
+            || va_end > end
+            || start >= end
+            || !start.is_multiple_of(align)
+            || !end.is_multiple_of(align)
+        {
+            return None;
+        }
+        ranges.insert(start, end);
+        Some((
+            start,
+            end,
+            HostImportRangeGuard {
+                ranges: Arc::clone(&self.ranges),
+                base: start,
+            },
+        ))
+    }
 }
 
 /// RAII guard releasing an [`ActiveHostImportRegistry`] reservation when dropped.
@@ -1508,6 +1571,13 @@ pub struct ResourceInner {
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     /// Active-import non-overlap reservation for an externally host-imported placed buffer.
     external_host_import_range: Option<HostImportRangeGuard>,
+    /// Byte offset inside the underlying host `BufferId` (non-zero for aliased UMA slab views).
+    host_buffer_offset: u64,
+    /// Whether dropping this `ResourceInner` owns and destroys the underlying host `BufferId`.
+    owns_host_buffer: bool,
+    /// Retained shared owner keeping an aliased host-imported slab alive strictly longer than
+    /// this resource.
+    aliased_host_import_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Optional guest-VA sync source for unaligned console placed upload buffers.
     guest_va_sync: Option<GuestVaSync>,
     /// Optional guest UMA backing metadata for Xbox placed color textures.
@@ -1523,8 +1593,15 @@ pub struct ResourceInner {
 }
 
 impl ResourceInner {
+    /// Byte offset inside the underlying host `BufferId` (zero for non-aliased resources).
+    #[inline]
+    pub(crate) fn host_buffer_offset(&self) -> u64 {
+        self.host_buffer_offset
+    }
+
     fn is_imported(&self) -> bool {
         self.external_host_import_addr.is_some()
+            || self.aliased_host_import_owner.is_some()
             || self
                 .guest_allocation
                 .as_ref()
@@ -2134,7 +2211,13 @@ impl Drop for ResourceInner {
     fn drop(&mut self) {
         match self.handle {
             ResourceHandle::Buffer(id) => {
-                if self.is_imported() {
+                if !self.owns_host_buffer {
+                    if let Some(on_drop) = self.on_drop.take() {
+                        on_drop();
+                    }
+                    // Shared host buffer is owned by `aliased_host_import_owner`, which drops
+                    // after `Drop::drop` finishes so the slab strictly outlives this resource.
+                } else if self.is_imported() {
                     // The imported host range must stay valid through `destroy_buffer` and
                     // every GPU submission that could access it; conservatively quiesce the
                     // device first and skip both teardown steps (and leak the pin rather than
@@ -2524,6 +2607,9 @@ pub fn new_resource(
         None,
         None,
         None,
+        0,
+        true,
+        None,
         None,
         None,
         None,
@@ -2557,6 +2643,9 @@ pub(crate) fn new_resource_with_drop_hook(
         None,
         None,
         None,
+        None,
+        0,
+        true,
         None,
         None,
         None,
@@ -2593,6 +2682,9 @@ pub(crate) fn new_resource_with_xbox_texture_backing(
         None,
         None,
         None,
+        0,
+        true,
+        None,
         None,
         Some(xbox_texture_backing),
         None,
@@ -2627,6 +2719,9 @@ pub(crate) fn new_resource_with_dual_depth_uav(
         None,
         None,
         None,
+        None,
+        0,
+        true,
         None,
         None,
         None,
@@ -2663,6 +2758,9 @@ pub fn new_reserved_resource(
         None,
         None,
         None,
+        0,
+        true,
+        None,
         None,
         None,
         None,
@@ -2697,6 +2795,9 @@ pub(crate) fn new_resource_with_guest_allocation(
         guest_allocation,
         None,
         None,
+        None,
+        0,
+        true,
         None,
         None,
         None,
@@ -2735,6 +2836,53 @@ pub(crate) fn new_resource_with_external_host_import(
         Some(host_import_addr),
         Some(host_import_pin),
         Some(host_import_range),
+        0,
+        true,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Create an `ID3D12Resource` COM object aliasing a subrange `(host_buffer_offset ..
+/// host_buffer_offset + desc.width)` of a shared host-imported buffer owned by `owner`.
+///
+/// The resource does not register with `UploadTracker` (coherent zero-copy memory), reports
+/// `host_import_addr` directly from `Map`/`Unmap`, and never destroys the shared host `BufferId`
+/// on drop. `owner` is retained so the slab owner strictly outlives this resource.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_resource_with_aliased_host_import(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    host_buffer_offset: u64,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    host_import_addr: usize,
+    owner: Arc<dyn std::any::Any + Send + Sync>,
+) -> ComPtr<ID3D12Resource> {
+    new_resource_inner(
+        host,
+        handle,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        false,
+        None,
+        Some(host_import_addr),
+        None,
+        None,
+        host_buffer_offset,
+        false,
+        Some(owner),
         None,
         None,
         None,
@@ -2770,6 +2918,9 @@ pub(crate) fn new_resource_with_guest_va_sync(
         None,
         None,
         None,
+        0,
+        true,
+        None,
         Some(guest_va_sync),
         None,
         None,
@@ -2792,11 +2943,15 @@ fn new_resource_inner(
     external_host_import_addr: Option<usize>,
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     external_host_import_range: Option<HostImportRangeGuard>,
+    host_buffer_offset: u64,
+    owns_host_buffer: bool,
+    aliased_host_import_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
     guest_va_sync: Option<GuestVaSync>,
     xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
     dual_depth_uav: Option<Arc<DualDepthUavState>>,
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 ) -> ComPtr<ID3D12Resource> {
+    let register_upload = aliased_host_import_owner.is_none();
     let inner = Arc::new(ResourceInner {
         host,
         handle,
@@ -2812,6 +2967,9 @@ fn new_resource_inner(
         external_host_import_addr,
         external_host_import_pin,
         external_host_import_range,
+        host_buffer_offset,
+        owns_host_buffer,
+        aliased_host_import_owner,
         guest_va_sync,
         xbox_texture_backing,
         dual_depth_uav,
@@ -2819,7 +2977,9 @@ fn new_resource_inner(
         force_full_flush: upload_tracker.force_full_flush_flag(),
         on_drop,
     });
-    upload_tracker.register(&inner);
+    if register_upload {
+        upload_tracker.register(&inner);
+    }
     let ptr = ComObject::new(
         &RESOURCE_VTBL,
         ResourceState {
@@ -5503,5 +5663,146 @@ mod tests {
         assert_eq!(st.captured_copies[1].0.row_pitch, 768);
         assert_eq!(&st.captured_copies[0].1[0..4], &1.0f32.to_le_bytes());
         assert_eq!(&st.captured_copies[1].1[1536..1540], &2.0f32.to_le_bytes());
+    }
+
+    #[test]
+    fn active_host_import_try_reserve_clamped_semantics() {
+        const ALIGN: usize = 4096;
+        let reg = ActiveHostImportRegistry::default();
+
+        // Invalid arguments rejected.
+        assert!(reg.try_reserve_clamped(0, 64, 0, ALIGN, ALIGN).is_none());
+        assert!(
+            reg.try_reserve_clamped(0x10_000, 0, 0x10_000, 0x11_000, ALIGN)
+                .is_none()
+        );
+        assert!(
+            reg.try_reserve_clamped(0x10_000, 64, 0x10_000, 0x12_000, 3000)
+                .is_none()
+        );
+        assert!(
+            reg.try_reserve_clamped(0x10_000, 64, 0x10_001, 0x12_000, ALIGN)
+                .is_none()
+        );
+        assert!(
+            reg.try_reserve_clamped(0x10_000, 64, 0x10_000, 0x12_001, ALIGN)
+                .is_none()
+        );
+
+        // Hold lower [0x10_000, 0x11_000) and upper [0x14_000, 0x15_000) reservations.
+        let lower = reg.try_reserve(0x10_000, ALIGN).expect("lower");
+        let upper = reg.try_reserve(0x14_000, ALIGN).expect("upper");
+
+        // True overlaps rejected.
+        assert!(
+            reg.try_reserve_clamped(0x10_F00, 0x200, 0x10_000, 0x18_000, ALIGN)
+                .is_none()
+        );
+        assert!(
+            reg.try_reserve_clamped(0x13_F00, 0x200, 0x10_000, 0x18_000, ALIGN)
+                .is_none()
+        );
+        assert!(
+            reg.try_reserve_clamped(0x10_000, 64, 0x10_000, 0x18_000, ALIGN)
+                .is_none()
+        );
+
+        // Clamps strictly to [0x11_000, 0x14_000).
+        let (start, end, mid) = reg
+            .try_reserve_clamped(0x12_100, 256, 0x10_000, 0x18_000, ALIGN)
+            .expect("clamped middle gap");
+        assert_eq!((start, end), (0x11_000, 0x14_000));
+        assert!(
+            reg.try_reserve_clamped(0x11_000, 64, 0x11_000, 0x14_000, ALIGN)
+                .is_none()
+        );
+
+        // Releasing guards restores the full range.
+        drop(mid);
+        drop(lower);
+        drop(upper);
+        let (full_s, full_e, _full) = reg
+            .try_reserve_clamped(0x12_100, 256, 0x10_000, 0x18_000, ALIGN)
+            .expect("full range after drop");
+        assert_eq!((full_s, full_e), (0x10_000, 0x18_000));
+    }
+
+    #[test]
+    fn aliased_host_import_resource_is_zero_copy_and_does_not_destroy_shared_buffer() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+        let slab_id = host
+            .create_buffer(
+                &BufferDesc::new(
+                    4096,
+                    BufferUsage {
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("slab");
+        let tracker = UploadTracker::default();
+        let owner_token = Arc::new(0x1234_u32);
+        let owner_any: Arc<dyn std::any::Any + Send + Sync> = owner_token.clone();
+        let mut backing = vec![0u8; 4096];
+        let guest_va = backing.as_mut_ptr() as usize + 0x980;
+        let desc = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width: 208,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: 0,
+        };
+        let res = new_resource_with_aliased_host_import(
+            Arc::clone(&host),
+            ResourceHandle::Buffer(slab_id),
+            0x980,
+            desc,
+            D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_DEFAULT),
+            0,
+            MemoryClass::Upload,
+            guest_va as u64,
+            &tracker,
+            guest_va,
+            owner_any,
+        );
+        assert_eq!(Arc::strong_count(&owner_token), 2);
+        assert_eq!(res.state.inner.host_buffer_offset(), 0x980);
+        assert_eq!(res.state.inner.desc.width, 208);
+        assert_eq!(res.state.inner.gpu_address, guest_va as u64);
+        assert_eq!(
+            res.state.inner.flush_upload_detailed().unwrap(),
+            UploadFlushOutcome::default()
+        );
+        assert!(tracker.flush_all_mapped().is_ok());
+
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res.as_void_ptr(), 0, std::ptr::null(), &mut mapped) },
+            S_OK
+        );
+        assert_eq!(mapped as usize, guest_va);
+        unsafe { ((*res.vtbl).unmap)(res.as_void_ptr(), 0, std::ptr::null()) };
+
+        drop(res);
+        assert_eq!(Arc::strong_count(&owner_token), 1);
+        {
+            let st = state.lock().unwrap();
+            assert!(st.destroyed_buffers.is_empty());
+            assert_eq!(st.wait_idle_calls, 0);
+        }
+        host.destroy_buffer(slab_id);
+        assert_eq!(state.lock().unwrap().destroyed_buffers, vec![slab_id]);
     }
 }
