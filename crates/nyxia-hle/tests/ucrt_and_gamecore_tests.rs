@@ -4309,6 +4309,39 @@ fn xmem_physical_pages_aliasing_scatter_and_query() {
         let mut count = 4u64;
         let mut pfns = [0u64; 4];
         assert_eq!(xmem_alloc_phys(0, &mut count, pfns.as_mut_ptr()), 1);
+        assert_eq!(count, 4);
+        for (i, &pfn) in pfns.iter().enumerate() {
+            assert_ne!(pfn, 0);
+            assert_eq!(
+                pfn & 0xF,
+                0,
+                "64 KiB XMem PFN must be 16-aligned (4 KiB frames)"
+            );
+            assert_eq!(pfn, pfns[0] + (i as u64) * 16);
+        }
+        assert_eq!(pfns[0] & !0xF, pfns[0]);
+        assert_eq!((pfns[1] << 12) - (pfns[0] << 12), PHYS_PAGE as u64);
+
+        // Misaligned PFNs inside a live chunk must fail closed in map, scatter, and free.
+        for bad_offset in [1u64, 8u64] {
+            let bad_pfn = pfns[0] + bad_offset;
+            assert!(
+                xmem_map_phys(va1, 1, &bad_pfn).is_null(),
+                "misaligned PFN +{bad_offset} must fail XMemMapPhysicalPages"
+            );
+            let bad_vas = [va1];
+            let bad_pfns = [bad_pfn];
+            assert_eq!(
+                xmem_map_scatter(bad_vas.as_ptr(), 1, bad_pfns.as_ptr()),
+                0,
+                "misaligned PFN +{bad_offset} must fail XMemMapPhysicalPagesScatter"
+            );
+            assert_eq!(
+                xmem_free_phys(1, &bad_pfn),
+                0,
+                "misaligned PFN +{bad_offset} must fail XMemFreePhysicalPages"
+            );
+        }
 
         // Coalesced 4-page map into VA1, alias page 0 into VA2.
         assert_eq!(xmem_map_phys(va1, 4, pfns.as_ptr()), va1);
@@ -4396,6 +4429,19 @@ fn xmem_physical_pages_aliasing_scatter_and_query() {
         let mut big_count = CHUNK_CROSS_PAGES as u64;
         let mut big_pfns = vec![0u64; CHUNK_CROSS_PAGES];
         assert_eq!(xmem_alloc_phys(0, &mut big_count, big_pfns.as_mut_ptr()), 1);
+        assert_eq!(big_pfns[0] & 0xF, 0);
+        assert!(
+            big_pfns[0] >= pfns[3] + 16,
+            "consecutive allocations must advance PFN by at least stride 16"
+        );
+        for (i, &pfn) in big_pfns.iter().enumerate() {
+            assert_eq!(pfn, big_pfns[0] + (i as u64) * 16);
+            assert_eq!(pfn & !0xF, pfn);
+        }
+        assert_eq!(big_pfns[1024] - big_pfns[1023], 16);
+        let misaligned_boundary = big_pfns[1023] + 1;
+        assert!(xmem_map_phys(va3, 1, &misaligned_boundary).is_null());
+        assert_eq!(xmem_free_phys(1, &misaligned_boundary), 0);
         let boundary_va1 = xmem_valloc(
             std::ptr::null_mut(),
             4 * PHYS_PAGE,
@@ -4441,5 +4487,205 @@ fn xmem_physical_pages_aliasing_scatter_and_query() {
         assert!(ctx.virtual_free(va3 as usize, 0, MEM_RELEASE));
         assert!(ctx.virtual_free(va2 as usize, 0, MEM_RELEASE));
         assert!(ctx.virtual_free(va1 as usize, 0, MEM_RELEASE));
+    }
+}
+
+#[test]
+fn xmem_placeholder_replace_physical_aliasing_and_split_release() {
+    use nyxia_hle::kernel::{
+        MEM_COALESCE_PLACEHOLDERS, MEM_COMMIT, MEM_PHYSICAL, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+        MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+        PAGE_READWRITE,
+    };
+
+    const PHYS_PAGE: usize = 65_536;
+
+    let _xmem_lock = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("xmem-ph-phys-alias");
+    let ctx = test_ctx(&dir);
+    let _guard = KernelContext::enter(&ctx);
+
+    let registry = make_registry();
+    let resolve = |name: &str| {
+        registry
+            .resolve(
+                "xmem.dll",
+                &ImportSymbol::Name {
+                    name: name.to_string(),
+                    hint: 0,
+                },
+            )
+            .unwrap_or_else(|| panic!("missing xmem!{name}"))
+    };
+    let xmem_valloc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
+    let xmem_alloc_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
+    let xmem_free_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *const u64) -> i32) =
+        unsafe { std::mem::transmute(resolve("XMemFreePhysicalPages")) };
+    let xmem_map_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
+
+    unsafe {
+        let mut count = 2u64;
+        let mut pfns = [0u64; 2];
+        assert_eq!(xmem_alloc_phys(0, &mut count, pfns.as_mut_ptr()), 1);
+        assert_eq!(pfns[0] & 0xF, 0);
+        assert_eq!(pfns[1], pfns[0] + 16);
+
+        // Standalone MEM_PHYSICAL reservation to verify shared backing aliasing.
+        let standalone = xmem_valloc(
+            std::ptr::null_mut(),
+            2 * PHYS_PAGE,
+            MEM_RESERVE | MEM_PHYSICAL,
+            0,
+            PAGE_NOACCESS,
+        );
+        assert!(!standalone.is_null());
+        assert_eq!(xmem_map_phys(standalone, 2, pfns.as_ptr()), standalone);
+
+        // Placeholder reservation -> split into [0..1], [1..2], [2..4].
+        let total = 4 * PHYS_PAGE;
+        let ph_base = xmem_valloc(
+            std::ptr::null_mut(),
+            total,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            0,
+            PAGE_NOACCESS,
+        );
+        assert!(!ph_base.is_null());
+        let p0 = ph_base as usize;
+        let p1 = p0 + PHYS_PAGE;
+        let p2 = p0 + 2 * PHYS_PAGE;
+        assert!(ctx.virtual_free(p0, PHYS_PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+        assert!(ctx.virtual_free(p1, PHYS_PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+
+        // Commit sibling piece 0 as private memory and verify it survives piece 1 operations.
+        assert_eq!(
+            xmem_valloc(
+                p0 as *mut c_void,
+                PHYS_PAGE,
+                MEM_REPLACE_PLACEHOLDER | MEM_COMMIT,
+                0,
+                PAGE_READWRITE,
+            ) as usize,
+            p0
+        );
+        (p0 as *mut u8).write_volatile(0xC3);
+
+        // Replace split piece 1 with MEM_PHYSICAL | MEM_RESERVE (uncommitted until mapped).
+        assert_eq!(
+            xmem_valloc(
+                p1 as *mut c_void,
+                PHYS_PAGE,
+                MEM_REPLACE_PLACEHOLDER | MEM_PHYSICAL | MEM_RESERVE,
+                0,
+                PAGE_NOACCESS,
+            ) as usize,
+            p1
+        );
+        let p1_info = ctx.query_virtual_allocation(p1).unwrap();
+        assert!(!p1_info.committed);
+        assert_eq!(p1_info.protection, PAGE_NOACCESS);
+
+        // Map PFN 0 into piece 1 and confirm bi-directional aliasing with standalone VA.
+        assert_eq!(
+            xmem_map_phys(p1 as *mut c_void, 1, &pfns[0]),
+            p1 as *mut c_void
+        );
+        let pat = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        std::ptr::copy_nonoverlapping(pat.as_ptr(), p1 as *mut u8, pat.len());
+        let mut seen = [0u8; 8];
+        std::ptr::copy_nonoverlapping(standalone.cast::<u8>(), seen.as_mut_ptr(), seen.len());
+        assert_eq!(seen, pat);
+
+        *(standalone.cast::<u8>().add(PHYS_PAGE - 1)) = 0xE7;
+        assert_eq!((p1 as *const u8).add(PHYS_PAGE - 1).read_volatile(), 0xE7);
+
+        // Revert piece 1 back to placeholder; sibling piece 0 and standalone bytes stay intact.
+        assert!(ctx.virtual_free(p1, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+        let reverted = ctx.query_virtual_allocation(p1).unwrap();
+        assert!(!reverted.committed);
+        assert_eq!(reverted.protection, PAGE_NOACCESS);
+        assert!(xmem_map_phys(p1 as *mut c_void, 1, &pfns[0]).is_null());
+        assert_eq!((p0 as *const u8).read_volatile(), 0xC3);
+        assert_eq!(
+            standalone.cast::<u8>().add(PHYS_PAGE - 1).read_volatile(),
+            0xE7
+        );
+
+        // Re-replace piece 1 with MEM_PHYSICAL, remap PFN 0, and verify persistence.
+        assert_eq!(
+            xmem_valloc(
+                p1 as *mut c_void,
+                PHYS_PAGE,
+                MEM_REPLACE_PLACEHOLDER | MEM_PHYSICAL | MEM_RESERVE,
+                0,
+                PAGE_NOACCESS,
+            ) as usize,
+            p1
+        );
+        assert_eq!(
+            xmem_map_phys(p1 as *mut c_void, 1, &pfns[0]),
+            p1 as *mut c_void
+        );
+        std::ptr::copy_nonoverlapping(p1 as *const u8, seen.as_mut_ptr(), seen.len());
+        assert_eq!(seen, pat);
+
+        // Release mapped piece 1 directly while siblings piece 0 and piece 2 remain live.
+        assert!(ctx.virtual_free(p1, 0, MEM_RELEASE));
+        assert!(ctx.query_virtual_allocation(p1).is_none());
+        assert_eq!((p0 as *const u8).read_volatile(), 0xC3);
+        assert!(ctx.query_virtual_allocation(p2).is_some());
+        std::ptr::copy_nonoverlapping(standalone.cast::<u8>(), seen.as_mut_ptr(), seen.len());
+        assert_eq!(seen, pat);
+
+        // Release committed piece 0 while piece 2 stays live, then release piece 2.
+        assert!(ctx.virtual_free(p0, 0, MEM_RELEASE));
+        assert!(ctx.query_virtual_allocation(p0).is_none());
+        assert!(ctx.query_virtual_allocation(p2).is_some());
+        assert!(ctx.virtual_free(p2, 0, MEM_RELEASE));
+        assert!(ctx.query_virtual_allocation(p2).is_none());
+
+        // Second lifecycle: reserve -> split -> replace MEM_PHYSICAL -> map -> revert -> coalesce -> release.
+        let ph2 = xmem_valloc(
+            std::ptr::null_mut(),
+            2 * PHYS_PAGE,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            0,
+            PAGE_NOACCESS,
+        ) as usize;
+        assert_ne!(ph2, 0);
+        let ph2_hi = ph2 + PHYS_PAGE;
+        assert!(ctx.virtual_free(ph2, PHYS_PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+        assert_eq!(
+            xmem_valloc(
+                ph2_hi as *mut c_void,
+                PHYS_PAGE,
+                MEM_REPLACE_PLACEHOLDER | MEM_PHYSICAL | MEM_RESERVE,
+                0,
+                PAGE_NOACCESS,
+            ) as usize,
+            ph2_hi
+        );
+        assert_eq!(
+            xmem_map_phys(ph2_hi as *mut c_void, 1, &pfns[1]),
+            ph2_hi as *mut c_void
+        );
+        (ph2_hi as *mut u8).write_volatile(0x9D);
+        assert_eq!(standalone.cast::<u8>().add(PHYS_PAGE).read_volatile(), 0x9D);
+        assert!(ctx.virtual_free(ph2_hi, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+        assert!(ctx.virtual_free(ph2, 2 * PHYS_PAGE, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
+        let coalesced = ctx.query_virtual_allocation(ph2_hi).unwrap();
+        assert_eq!(coalesced.allocation_base, ph2);
+        assert_eq!(coalesced.allocation_size, 2 * PHYS_PAGE);
+        assert!(!coalesced.committed);
+        assert!(ctx.virtual_free(ph2, 0, MEM_RELEASE));
+
+        assert_eq!(xmem_free_phys(2, pfns.as_ptr()), 1);
+        assert!(ctx.virtual_free(standalone as usize, 0, MEM_RELEASE));
     }
 }

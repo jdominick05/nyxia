@@ -18,6 +18,8 @@ use crate::kernel::{
 };
 
 pub(crate) const XMEM_PAGE_SIZE_DEFAULT: usize = 65_536; // 64 KiB
+/// 4 KiB-frame PFN stride for one 64 KiB XMem physical page (`16` / `0x10`).
+const XMEM_PFN_STRIDE_64K: u64 = (XMEM_PAGE_SIZE_DEFAULT / 4096) as u64;
 /// Maximum number of 64 KiB pages grouped into a single OS physical backing section (64 MiB).
 const PHYS_CHUNK_PAGES: usize = 1024;
 const XMEM_ALIGNMENT: usize = 64;
@@ -155,7 +157,10 @@ impl PhysicalChunkEntry {
 
     fn contains_live(&self, pfn: u64) -> Option<usize> {
         let rel = pfn.checked_sub(self.start_pfn)?;
-        let idx = usize::try_from(rel).ok()?;
+        if rel % XMEM_PFN_STRIDE_64K != 0 {
+            return None;
+        }
+        let idx = usize::try_from(rel / XMEM_PFN_STRIDE_64K).ok()?;
         if idx >= self.page_count {
             return None;
         }
@@ -385,7 +390,7 @@ fn coalesce_physical_runs(resolved: Vec<(Arc<PhysicalSection>, usize)>) -> Vec<P
 
 pub(super) static XMEM_STATE: LazyLock<Mutex<XMemState>> = LazyLock::new(|| {
     Mutex::new(XMemState {
-        next_page_id: 1,
+        next_page_id: XMEM_PFN_STRIDE_64K,
         ..XMemState::default()
     })
 });
@@ -875,7 +880,16 @@ pub(super) unsafe extern "win64" fn win64_xmem_allocate_physical_pages(
     }
     let ids: Vec<u64> = {
         let mut guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(end_id) = guard.next_page_id.checked_add(count) else {
+        let Some(pfn_span) = count.checked_mul(XMEM_PFN_STRIDE_64K) else {
+            drop(guard);
+            xmem_trace(|| {
+                format!(
+                    "XMemAllocatePhysicalPages(flags={flags:#x}, num_pages_ptr={num_pages_ptr:#x}, page_numbers={page_numbers_ptr:#x}, count={count}) -> 0 (page_id_overflow)"
+                )
+            });
+            return 0;
+        };
+        let Some(end_id) = guard.next_page_id.checked_add(pfn_span) else {
             drop(guard);
             xmem_trace(|| {
                 format!(
@@ -893,13 +907,15 @@ pub(super) unsafe extern "win64" fn win64_xmem_allocate_physical_pages(
             guard
                 .physical_chunks
                 .insert(cursor, PhysicalChunkEntry::new(cursor, chunk_pages));
-            cursor += chunk_pages as u64;
+            cursor += (chunk_pages as u64) * XMEM_PFN_STRIDE_64K;
             remaining -= chunk_pages;
         }
         guard.active_physical_pages = guard.active_physical_pages.saturating_add(count);
         guard.allocated_physical_bytes = guard.allocated_physical_bytes.saturating_add(total_bytes);
         guard.update_peak();
-        (0..count).map(|offset| start_id + offset).collect()
+        (0..count)
+            .map(|offset| start_id + offset * XMEM_PFN_STRIDE_64K)
+            .collect()
     };
     for (index, id) in ids.iter().enumerate() {
         // SAFETY: caller guarantees `page_numbers` holds `count` writable `u64` elements.

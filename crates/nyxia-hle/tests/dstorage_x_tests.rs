@@ -1483,7 +1483,10 @@ fn dstorage_xbox_corrupt_zlib_and_unsupported_flags_and_cancel() {
 
 #[test]
 fn dstorage_xbox_physical_pages_raw_zlib_and_errors() {
-    use nyxia_hle::kernel::{MEM_PHYSICAL, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS};
+    use nyxia_hle::kernel::{
+        MEM_COALESCE_PLACEHOLDERS, MEM_PHYSICAL, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+        MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+    };
     use nyxia_hle::register_gamecore_exports;
 
     const PHYS_PAGE: usize = 65_536;
@@ -1547,10 +1550,43 @@ fn dstorage_xbox_physical_pages_raw_zlib_and_errors() {
             PAGE_NOACCESS,
         )
     };
-    assert!(!va_a.is_null() && !va_alias.is_null());
+    let ph_base = unsafe {
+        xmem_valloc(
+            std::ptr::null_mut(),
+            3 * PHYS_PAGE,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            0,
+            PAGE_NOACCESS,
+        )
+    };
+    assert!(!va_a.is_null() && !va_alias.is_null() && !ph_base.is_null());
+    for (i, &pfn) in pfns.iter().enumerate() {
+        assert_eq!(pfn & 0xF, 0);
+        assert_eq!(pfn, pfns[0] + (i as u64) * 16);
+    }
+    let ph_phys = ph_base as usize + PHYS_PAGE;
+    assert!(ctx.virtual_free(
+        ph_base as usize,
+        PHYS_PAGE,
+        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+    ));
     unsafe {
+        assert_eq!(
+            xmem_valloc(
+                ph_phys as *mut c_void,
+                2 * PHYS_PAGE,
+                MEM_REPLACE_PLACEHOLDER | MEM_PHYSICAL | MEM_RESERVE,
+                0,
+                PAGE_NOACCESS,
+            ) as usize,
+            ph_phys
+        );
         assert_eq!(xmem_map_phys(va_a, 6, pfns.as_ptr()), va_a);
         assert_eq!(xmem_map_phys(va_alias, 2, pfns.as_ptr()), va_alias);
+        assert_eq!(
+            xmem_map_phys(ph_phys as *mut c_void, 2, pfns.as_ptr()),
+            ph_phys as *mut c_void
+        );
     }
 
     let mut factory_ptr: *mut c_void = std::ptr::null_mut();
@@ -1714,11 +1750,15 @@ fn dstorage_xbox_physical_pages_raw_zlib_and_errors() {
         }
     }
 
-    // Verify immediate visibility through aliased VA (`va_alias`) and `va_a`.
+    // Verify immediate visibility through aliased VA (`va_alias`), placeholder-replaced VA (`ph_phys`), and `va_a`.
     unsafe {
         let alias_slice =
             std::slice::from_raw_parts(va_alias.cast::<u8>().add(offset), payload.len());
         assert_eq!(alias_slice, payload.as_slice());
+
+        let ph_slice =
+            std::slice::from_raw_parts((ph_phys as *const u8).add(offset), payload.len());
+        assert_eq!(ph_slice, payload.as_slice());
 
         let z_slice = std::slice::from_raw_parts(
             va_a.cast::<u8>().add(2 * PHYS_PAGE + offset),
@@ -1834,6 +1874,26 @@ fn dstorage_xbox_physical_pages_raw_zlib_and_errors() {
         name: std::ptr::null(),
     };
 
+    // 9: Misaligned live PFN (base + 1) -> E_INVALIDARG.
+    let misaligned_pfn = [(pfns[0] + 1) as usize];
+    let req9 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: misaligned_pfn.as_ptr(),
+                destination_page_offset: 0,
+            },
+        },
+        destination_size: 64,
+        source: DStorageRequestSourceXbox {
+            source: payload.as_ptr() as *const c_void,
+        },
+        source_size: 64,
+        intermediate_size: 0,
+        cancellation_tag: 0x4009,
+        name: std::ptr::null(),
+    };
+
     unsafe {
         (q_vtbl.enqueue_request)(queue_ptr, &req4);
         (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 4);
@@ -1845,6 +1905,8 @@ fn dstorage_xbox_physical_pages_raw_zlib_and_errors() {
         (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 7);
         (q_vtbl.enqueue_request)(queue_ptr, &req8);
         (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 8);
+        (q_vtbl.enqueue_request)(queue_ptr, &req9);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 9);
         (q_vtbl.submit)(queue_ptr);
     }
 
@@ -1860,10 +1922,11 @@ fn dstorage_xbox_physical_pages_raw_zlib_and_errors() {
         assert_eq!((st_vtbl.get_hresult)(status_ptr, 6), S_OK);
         assert_eq!((st_vtbl.get_hresult)(status_ptr, 7), E_POINTER);
         assert_eq!((st_vtbl.get_hresult)(status_ptr, 8), E_INVALIDARG);
+        assert_eq!((st_vtbl.get_hresult)(status_ptr, 9), E_INVALIDARG);
 
         let mut err_rec = DStorageErrorRecord::default();
         (q_vtbl.retrieve_error_record)(queue_ptr, &mut err_rec);
-        assert_eq!(err_rec.failure_count, 2);
+        assert_eq!(err_rec.failure_count, 3);
         assert_eq!(err_rec.first_failure_hresult, E_POINTER);
         assert_eq!(err_rec.failed_request_tag, 0x4007);
 
@@ -1878,6 +1941,13 @@ fn dstorage_xbox_physical_pages_raw_zlib_and_errors() {
 
         assert_eq!(xmem_free_phys(6, pfns.as_ptr()), 1);
     }
+    assert!(ctx.virtual_free(ph_phys, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+    assert!(ctx.virtual_free(
+        ph_base as usize,
+        3 * PHYS_PAGE,
+        MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS
+    ));
+    assert!(ctx.virtual_free(ph_base as usize, 0, MEM_RELEASE));
     assert!(ctx.virtual_free(va_alias as usize, 0, MEM_RELEASE));
     assert!(ctx.virtual_free(va_a as usize, 0, MEM_RELEASE));
 }
