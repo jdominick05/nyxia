@@ -946,17 +946,45 @@ pub fn trace_xbox_create_sampler_x(
     );
 }
 
-/// Format one Xbox-origin slot-70 `CreateShaderResourceViewX` trace line.
+/// Optional inline UMA texture metadata attached to a `CreateShaderResourceViewX` trace line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XboxCreateSrvXInlineMeta {
+    /// Whether the texture was synthesized or resolved from the inline cache by slot 70.
+    pub inline: bool,
+    /// Raw `D3D12_TEXTURE_LAYOUT` value from `p_resource_desc`.
+    pub layout: u32,
+    /// Guest bytes uploaded during this SRV creation call (`0` when skipped or cached clean).
+    pub uploaded: u64,
+}
+
+/// Format one Xbox-origin slot-70 `CreateShaderResourceViewX` trace line with optional inline
+/// texture upload metadata.
 #[must_use]
-pub fn format_xbox_create_shader_resource_view_x_trace(
+pub fn format_xbox_create_shader_resource_view_x_trace_with_meta(
     this: *mut c_void,
     desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC_X>,
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
     status: &str,
     hr: HRESULT,
+    meta: Option<XboxCreateSrvXInlineMeta>,
 ) -> String {
-    match desc {
-        Some(d) => format!(
+    match (desc, meta) {
+        (Some(d), Some(m)) => format!(
+            "[nyxia-d3d12] CreateShaderResourceViewX(slot=70, this={this:p}, dest={:#x}, format={}, dim={}, first={}, count={}, stride={}, flags={:#x}, va={:#x}, inline={}, layout={}, uploaded={}, status={status}) -> hr={}",
+            dest.ptr,
+            d.format,
+            d.view_dimension,
+            d.first_element_or_mip,
+            d.num_elements_or_mips,
+            d.structure_byte_stride,
+            d.flags,
+            d.gpu_virtual_address,
+            m.inline,
+            m.layout,
+            m.uploaded,
+            format_hr(hr)
+        ),
+        (Some(d), None) => format!(
             "[nyxia-d3d12] CreateShaderResourceViewX(slot=70, this={this:p}, dest={:#x}, format={}, dim={}, first={}, count={}, stride={}, flags={:#x}, va={:#x}, status={status}) -> hr={}",
             dest.ptr,
             d.format,
@@ -968,12 +996,51 @@ pub fn format_xbox_create_shader_resource_view_x_trace(
             d.gpu_virtual_address,
             format_hr(hr)
         ),
-        None => format!(
+        (None, _) => format!(
             "[nyxia-d3d12] CreateShaderResourceViewX(slot=70, this={this:p}, dest={:#x}, desc=none, status={status}) -> hr={}",
             dest.ptr,
             format_hr(hr)
         ),
     }
+}
+
+/// Format one Xbox-origin slot-70 `CreateShaderResourceViewX` trace line.
+#[must_use]
+pub fn format_xbox_create_shader_resource_view_x_trace(
+    this: *mut c_void,
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC_X>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    status: &str,
+    hr: HRESULT,
+) -> String {
+    format_xbox_create_shader_resource_view_x_trace_with_meta(this, desc, dest, status, hr, None)
+}
+
+/// Emit one Xbox-origin slot-70 `CreateShaderResourceViewX` trace line (capped at 64 per process)
+/// with optional inline texture upload metadata.
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_create_shader_resource_view_x_with_meta(
+    this: *mut c_void,
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC_X>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    status: &str,
+    hr: HRESULT,
+    meta: Option<XboxCreateSrvXInlineMeta>,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_create_shader_resource_view_x_trace_with_meta(
+            this, desc, dest, status, hr, meta
+        )
+    );
 }
 
 /// Emit one Xbox-origin slot-70 `CreateShaderResourceViewX` trace line (capped at 64 per process).
@@ -986,17 +1053,7 @@ pub fn trace_xbox_create_shader_resource_view_x(
     status: &str,
     hr: HRESULT,
 ) {
-    if !d3d12_trace_enabled() {
-        return;
-    }
-    static EMITTED: AtomicU32 = AtomicU32::new(0);
-    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 64 {
-        return;
-    }
-    eprintln!(
-        "{}",
-        format_xbox_create_shader_resource_view_x_trace(this, desc, dest, status, hr)
-    );
+    trace_xbox_create_shader_resource_view_x_with_meta(this, desc, dest, status, hr, None);
 }
 
 /// Format one Xbox-origin slot-71 `CreateUnorderedAccessViewX` trace line.
@@ -3493,8 +3550,21 @@ pub fn trace_cmdlist_lifecycle_error(op: &'static str, reason: &'static str) {
 
 /// Pure formatter for a render-target lifecycle event trace line.
 #[must_use]
-pub fn format_cmdlist_rt_event_trace(op: &'static str, count: u32, has_dsv: bool) -> String {
-    format!("[nyxia-d3d12] cmdlist_rt_event op={op} count={count} has_dsv={has_dsv}")
+pub fn format_cmdlist_rt_event_trace(
+    op: &'static str,
+    count: u32,
+    has_dsv: bool,
+    rtv0_tex: Option<gantry_host_api::TextureId>,
+) -> String {
+    match rtv0_tex {
+        Some(id) => format!(
+            "[nyxia-d3d12] cmdlist_rt_event op={op} count={count} has_dsv={has_dsv} rtv0_tex={}",
+            opaque_texture_id(id)
+        ),
+        None => format!(
+            "[nyxia-d3d12] cmdlist_rt_event op={op} count={count} has_dsv={has_dsv} rtv0_tex=none"
+        ),
+    }
 }
 
 /// Steady-state sample windows for `cmdlist_rt_event` and `cmdlist_clear_rt_color`.
@@ -3577,7 +3647,12 @@ fn take_sampled_trace_ordinal(
 /// steady-state sample windows (`500..=508`, `2000..=2008`).
 ///
 /// The disabled path returns before formatting, touching atomics, or allocating.
-pub fn trace_cmdlist_rt_event(op: &'static str, count: u32, has_dsv: bool) {
+pub fn trace_cmdlist_rt_event(
+    op: &'static str,
+    count: u32,
+    has_dsv: bool,
+    rtv0_tex: Option<gantry_host_api::TextureId>,
+) {
     if !d3d12_trace_enabled() {
         return;
     }
@@ -3590,7 +3665,243 @@ pub fn trace_cmdlist_rt_event(op: &'static str, count: u32, has_dsv: bool) {
     ) {
         return;
     }
-    eprintln!("{}", format_cmdlist_rt_event_trace(op, count, has_dsv));
+    eprintln!(
+        "{}",
+        format_cmdlist_rt_event_trace(op, count, has_dsv, rtv0_tex)
+    );
+}
+
+/// Initial window cap for sampled `cmdlist_copy` and `cmdlist_barrier_tex` traces.
+const CMDLIST_COPY_BARRIER_TRACE_CAP: u64 = 16;
+
+/// Steady-state sample windows for `cmdlist_copy` and `cmdlist_barrier_tex`.
+const CMDLIST_COPY_BARRIER_SAMPLE_WINDOWS: &[(u64, u64)] = &[(500, 508)];
+
+/// Inclusive end of [`CMDLIST_COPY_BARRIER_SAMPLE_WINDOWS`].
+const CMDLIST_COPY_BARRIER_MAX_SAMPLE_ORDINAL: u64 = 508;
+
+/// Process-wide cap on `cmdlist_set_pso_null` trace lines.
+pub(crate) const MAX_CMDLIST_SET_PSO_NULL_TRACE_LINES: u32 = 16;
+
+/// Process-wide cap on `pso_host_err_detail` trace lines.
+pub(crate) const MAX_PSO_HOST_ERR_DETAIL_TRACE_LINES: u32 = 32;
+
+/// Pure formatter for a privacy-safe `cmdlist_copy` trace line.
+#[must_use]
+pub(crate) fn format_cmdlist_copy_trace(
+    op: &'static str,
+    kind: &'static str,
+    src_id: u64,
+    dst_id: u64,
+    width: u64,
+    height: u32,
+    depth: u32,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_copy op={op} kind={kind} src_id={src_id} dst_id={dst_id} dims={width}x{height}x{depth}"
+    )
+}
+
+fn emit_cmdlist_copy_trace_with(
+    ordinal: &AtomicU64,
+    op: &'static str,
+    kind: &'static str,
+    src_id: u64,
+    dst_id: u64,
+    width: u64,
+    height: u32,
+    depth: u32,
+    emit: impl FnOnce(String),
+) {
+    if !take_sampled_trace_ordinal(
+        ordinal,
+        CMDLIST_COPY_BARRIER_TRACE_CAP,
+        CMDLIST_COPY_BARRIER_SAMPLE_WINDOWS,
+        CMDLIST_COPY_BARRIER_MAX_SAMPLE_ORDINAL,
+    ) {
+        return;
+    }
+    emit(format_cmdlist_copy_trace(
+        op, kind, src_id, dst_id, width, height, depth,
+    ));
+}
+
+/// Emit one sampled `cmdlist_copy` trace line for `0..16` and `500..=508`.
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_copy(
+    op: &'static str,
+    kind: &'static str,
+    src_id: u64,
+    dst_id: u64,
+    width: u64,
+    height: u32,
+    depth: u32,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static ORDINAL: AtomicU64 = AtomicU64::new(0);
+    emit_cmdlist_copy_trace_with(
+        &ORDINAL,
+        op,
+        kind,
+        src_id,
+        dst_id,
+        width,
+        height,
+        depth,
+        |l| {
+            eprintln!("{l}");
+        },
+    );
+}
+
+/// Pure formatter for a privacy-safe `cmdlist_set_pso_null` trace line.
+#[must_use]
+pub(crate) fn format_cmdlist_set_pso_null_trace(is_null: bool) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_set_pso_null reason={}",
+        if is_null { "null" } else { "non_live" }
+    )
+}
+
+fn emit_cmdlist_set_pso_null_with(counter: &AtomicU32, is_null: bool, emit: impl FnOnce(String)) {
+    if !take_saturating_trace_budget(counter, MAX_CMDLIST_SET_PSO_NULL_TRACE_LINES) {
+        return;
+    }
+    emit(format_cmdlist_set_pso_null_trace(is_null));
+}
+
+/// Emit one `cmdlist_set_pso_null` trace line (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_set_pso_null(is_null: bool) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_cmdlist_set_pso_null_with(&EMITTED, is_null, |l| eprintln!("{l}"));
+}
+
+/// Privacy-safe scalar detail payload for a failed `create_host_graphics_pipeline` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PsoHostErrDetail<'a> {
+    pub(crate) ordinal: u64,
+    pub(crate) vs_sg: Option<u32>,
+    pub(crate) ps_sg: Option<u32>,
+    pub(crate) rt_formats: &'a [&'static str],
+    pub(crate) dsv_format: Option<&'static str>,
+    pub(crate) err: &'static str,
+}
+
+/// Pure formatter for a privacy-safe `pso_host_err_detail` trace line.
+#[must_use]
+pub(crate) fn format_pso_host_err_detail_trace(detail: &PsoHostErrDetail<'_>) -> String {
+    let mut out = format!(
+        "[nyxia-d3d12] pso_host_err_detail ordinal={} vs_sg=",
+        detail.ordinal
+    );
+    match detail.vs_sg {
+        Some(n) => {
+            let _ = write!(&mut out, "{n}");
+        }
+        None => out.push_str("none"),
+    }
+    out.push_str(" ps_sg=");
+    match detail.ps_sg {
+        Some(n) => {
+            let _ = write!(&mut out, "{n}");
+        }
+        None => out.push_str("none"),
+    }
+    let _ = write!(&mut out, " rts={}:[", detail.rt_formats.len());
+    for (idx, fmt) in detail.rt_formats.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(fmt);
+    }
+    let _ = write!(
+        &mut out,
+        "] dsv={} err={}",
+        detail.dsv_format.unwrap_or("none"),
+        detail.err
+    );
+    out
+}
+
+fn emit_pso_host_err_detail_with(
+    counter: &AtomicU32,
+    detail: &PsoHostErrDetail<'_>,
+    emit: impl FnOnce(String),
+) {
+    if !take_saturating_trace_budget(counter, MAX_PSO_HOST_ERR_DETAIL_TRACE_LINES) {
+        return;
+    }
+    emit(format_pso_host_err_detail_trace(detail));
+}
+
+/// Emit one `pso_host_err_detail` trace line (capped at 32 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_pso_host_err_detail(detail: &PsoHostErrDetail<'_>) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    emit_pso_host_err_detail_with(&EMITTED, detail, |l| eprintln!("{l}"));
+}
+
+/// Pure formatter for a privacy-safe `cmdlist_barrier_tex` trace line.
+#[must_use]
+pub(crate) fn format_cmdlist_barrier_tex_trace(
+    op: &'static str,
+    tex_id: gantry_host_api::TextureId,
+    before: ResourceState,
+    after: ResourceState,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_barrier_tex op={op} tex_id={} before={} after={}",
+        opaque_texture_id(tex_id),
+        resource_state_name(before),
+        resource_state_name(after)
+    )
+}
+
+fn emit_cmdlist_barrier_tex_with(
+    ordinal: &AtomicU64,
+    op: &'static str,
+    tex_id: gantry_host_api::TextureId,
+    before: ResourceState,
+    after: ResourceState,
+    emit: impl FnOnce(String),
+) {
+    if !take_sampled_trace_ordinal(
+        ordinal,
+        CMDLIST_COPY_BARRIER_TRACE_CAP,
+        CMDLIST_COPY_BARRIER_SAMPLE_WINDOWS,
+        CMDLIST_COPY_BARRIER_MAX_SAMPLE_ORDINAL,
+    ) {
+        return;
+    }
+    emit(format_cmdlist_barrier_tex_trace(op, tex_id, before, after));
+}
+
+/// Emit one sampled `cmdlist_barrier_tex` trace line for `0..16` and `500..=508`.
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub(crate) fn trace_cmdlist_barrier_tex(
+    op: &'static str,
+    tex_id: gantry_host_api::TextureId,
+    before: ResourceState,
+    after: ResourceState,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static ORDINAL: AtomicU64 = AtomicU64::new(0);
+    emit_cmdlist_barrier_tex_with(&ORDINAL, op, tex_id, before, after, |l| eprintln!("{l}"));
 }
 
 /// Process-wide cap on RTV/DSV view-creation trace lines.
@@ -3860,6 +4171,16 @@ pub fn rgba8_max_channels(rgba8: &[u8]) -> (u8, u8) {
         }
     }
     (max_rgb, max_alpha)
+}
+
+/// Pack an opaque host [`gantry_host_api::BufferId`] into a privacy-safe `u64` token.
+///
+/// Combines the generational counter (high 32 bits) and slot index (low 32 bits). Never encodes
+/// a guest pointer or virtual address.
+#[must_use]
+#[inline]
+pub(crate) const fn opaque_buffer_id(id: gantry_host_api::BufferId) -> u64 {
+    ((id.generation() as u64) << 32) | (id.index() as u64)
 }
 
 /// Pack an opaque host [`gantry_host_api::TextureId`] into a privacy-safe `u64` token.
@@ -5559,13 +5880,17 @@ mod tests {
             format_cmdlist_lifecycle_error_trace("Reset", "begin_failed"),
             "[nyxia-d3d12] cmdlist_lifecycle_error op=Reset reason=begin_failed"
         );
+        let tex_id = gantry_host_api::TextureId::new(7, 2);
         assert_eq!(
-            format_cmdlist_rt_event_trace("OMSetRenderTargets", 2, true),
-            "[nyxia-d3d12] cmdlist_rt_event op=OMSetRenderTargets count=2 has_dsv=true"
+            format_cmdlist_rt_event_trace("OMSetRenderTargets", 2, true, Some(tex_id)),
+            format!(
+                "[nyxia-d3d12] cmdlist_rt_event op=OMSetRenderTargets count=2 has_dsv=true rtv0_tex={}",
+                opaque_texture_id(tex_id)
+            )
         );
         assert_eq!(
-            format_cmdlist_rt_event_trace("ClearRenderTargetView", 1, false),
-            "[nyxia-d3d12] cmdlist_rt_event op=ClearRenderTargetView count=1 has_dsv=false"
+            format_cmdlist_rt_event_trace("ClearRenderTargetView", 1, false, None),
+            "[nyxia-d3d12] cmdlist_rt_event op=ClearRenderTargetView count=1 has_dsv=false rtv0_tex=none"
         );
 
         for line in [
@@ -5573,7 +5898,7 @@ mod tests {
             format_cmdlist_dispatch_rejected_trace("closed"),
             format_cmdlist_execute_indirect_trace(1, false),
             format_cmdlist_lifecycle_error_trace("Close", "null_this"),
-            format_cmdlist_rt_event_trace("ClearRenderTargetView", 1, false),
+            format_cmdlist_rt_event_trace("ClearRenderTargetView", 1, false, None),
         ] {
             assert!(!line.contains("0x"), "unexpected address token: {line}");
             assert!(!line.contains('\\'), "unexpected path separator: {line}");
@@ -5585,7 +5910,7 @@ mod tests {
         trace_cmdlist_dispatch_rejected("closed");
         trace_cmdlist_execute_indirect(2, true);
         trace_cmdlist_lifecycle_error("Close", "already_closed");
-        trace_cmdlist_rt_event("OMSetRenderTargets", 1, false);
+        trace_cmdlist_rt_event("OMSetRenderTargets", 1, false, Some(tex_id));
     }
 
     #[test]
@@ -6945,5 +7270,191 @@ mod tests {
         // Smoke-check emitter calls succeed cleanly in default (disabled) test env.
         trace_depth_uav_view(&sample_view);
         trace_depth_uav_sync_op(&sample_sync);
+    }
+
+    #[test]
+    fn srv_x_inline_meta_and_frame_graph_traces_format_and_cap() {
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: 28,
+            view_dimension: 4,
+            first_element_or_mip: 0,
+            num_elements_or_mips: 2,
+            structure_byte_stride: 0,
+            flags: 0,
+            gpu_virtual_address: 0x3000_0000,
+            ..Default::default()
+        };
+        let meta = XboxCreateSrvXInlineMeta {
+            inline: true,
+            layout: 1,
+            uploaded: 512,
+        };
+        let with_meta = format_xbox_create_shader_resource_view_x_trace_with_meta(
+            std::ptr::null_mut(),
+            Some(&srv_desc),
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x4000 },
+            "written",
+            S_OK,
+            Some(meta),
+        );
+        assert!(with_meta.contains("inline=true"));
+        assert!(with_meta.contains("layout=1"));
+        assert!(with_meta.contains("uploaded=512"));
+        assert!(with_meta.contains("status=written"));
+
+        let without_meta = format_xbox_create_shader_resource_view_x_trace(
+            std::ptr::null_mut(),
+            Some(&srv_desc),
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x4000 },
+            "written",
+            S_OK,
+        );
+        assert!(!without_meta.contains("inline="));
+        let none_desc = format_xbox_create_shader_resource_view_x_trace_with_meta(
+            std::ptr::null_mut(),
+            None,
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x4000 },
+            "skipped-null-desc",
+            S_OK,
+            Some(meta),
+        );
+        assert!(none_desc.contains("desc=none"));
+
+        // cmdlist_copy: format + sampled windows 0..16 and 500..=508 (25 total).
+        let copy_line =
+            format_cmdlist_copy_trace("CopyTextureRegion", "buf_to_tex", 11, 22, 64, 32, 1);
+        assert_eq!(
+            copy_line,
+            "[nyxia-d3d12] cmdlist_copy op=CopyTextureRegion kind=buf_to_tex src_id=11 dst_id=22 dims=64x32x1"
+        );
+        let copy_ordinal = AtomicU64::new(0);
+        let mut copy_emitted = 0usize;
+        for _ in 0..600 {
+            emit_cmdlist_copy_trace_with(
+                &copy_ordinal,
+                "CopyResource",
+                "tex_to_tex",
+                1,
+                2,
+                8,
+                8,
+                1,
+                |_| copy_emitted += 1,
+            );
+        }
+        assert_eq!(copy_emitted, 16 + 9);
+
+        // cmdlist_set_pso_null: format + cap 16.
+        let pso_null = format_cmdlist_set_pso_null_trace(true);
+        let pso_non_live = format_cmdlist_set_pso_null_trace(false);
+        assert_eq!(pso_null, "[nyxia-d3d12] cmdlist_set_pso_null reason=null");
+        assert_eq!(
+            pso_non_live,
+            "[nyxia-d3d12] cmdlist_set_pso_null reason=non_live"
+        );
+        let pso_null_counter = AtomicU32::new(0);
+        let mut pso_null_emitted = 0usize;
+        for _ in 0..32 {
+            emit_cmdlist_set_pso_null_with(&pso_null_counter, true, |_| pso_null_emitted += 1);
+        }
+        assert_eq!(
+            pso_null_emitted,
+            MAX_CMDLIST_SET_PSO_NULL_TRACE_LINES as usize
+        );
+
+        // pso_host_err_detail: format + cap 32.
+        let detail = PsoHostErrDetail {
+            ordinal: 7,
+            vs_sg: Some(32),
+            ps_sg: None,
+            rt_formats: &["R8G8B8A8Unorm", "R16G16B16A16Float"],
+            dsv_format: Some("D32Float"),
+            err: "unsupported",
+        };
+        let detail_line = format_pso_host_err_detail_trace(&detail);
+        assert_eq!(
+            detail_line,
+            "[nyxia-d3d12] pso_host_err_detail ordinal=7 vs_sg=32 ps_sg=none rts=2:[R8G8B8A8Unorm,R16G16B16A16Float] dsv=D32Float err=unsupported"
+        );
+        let empty_detail = format_pso_host_err_detail_trace(&PsoHostErrDetail {
+            ordinal: 8,
+            vs_sg: None,
+            ps_sg: Some(64),
+            rt_formats: &[],
+            dsv_format: None,
+            err: "invalid_argument",
+        });
+        assert_eq!(
+            empty_detail,
+            "[nyxia-d3d12] pso_host_err_detail ordinal=8 vs_sg=none ps_sg=64 rts=0:[] dsv=none err=invalid_argument"
+        );
+        let detail_counter = AtomicU32::new(0);
+        let mut detail_emitted = 0usize;
+        for _ in 0..48 {
+            emit_pso_host_err_detail_with(&detail_counter, &detail, |_| detail_emitted += 1);
+        }
+        assert_eq!(detail_emitted, MAX_PSO_HOST_ERR_DETAIL_TRACE_LINES as usize);
+
+        // cmdlist_barrier_tex: format + sampled windows 0..16 and 500..=508 (25 total).
+        let tex_id = gantry_host_api::TextureId::new(9, 3);
+        let barrier_line = format_cmdlist_barrier_tex_trace(
+            "EnhancedBarrier",
+            tex_id,
+            ResourceState::Common,
+            ResourceState::ShaderResource,
+        );
+        assert_eq!(
+            barrier_line,
+            format!(
+                "[nyxia-d3d12] cmdlist_barrier_tex op=EnhancedBarrier tex_id={} before=Common after=ShaderResource",
+                opaque_texture_id(tex_id)
+            )
+        );
+        let barrier_ordinal = AtomicU64::new(0);
+        let mut barrier_emitted = 0usize;
+        for _ in 0..600 {
+            emit_cmdlist_barrier_tex_with(
+                &barrier_ordinal,
+                "ResourceBarrier",
+                tex_id,
+                ResourceState::RenderTarget,
+                ResourceState::CopySource,
+                |_| barrier_emitted += 1,
+            );
+        }
+        assert_eq!(barrier_emitted, 16 + 9);
+
+        // Privacy checks: no addresses or host path separators in new lines.
+        for line in [
+            copy_line,
+            pso_null,
+            pso_non_live,
+            detail_line,
+            empty_detail,
+            barrier_line,
+        ] {
+            assert!(!line.contains("0x"), "unexpected address token: {line}");
+            assert!(!line.contains('\\'), "unexpected path separator: {line}");
+            assert!(!line.contains('/'), "unexpected path separator: {line}");
+        }
+
+        // Disabled-path smoke calls are safe no-ops.
+        trace_xbox_create_shader_resource_view_x_with_meta(
+            std::ptr::null_mut(),
+            Some(&srv_desc),
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x4000 },
+            "written",
+            S_OK,
+            Some(meta),
+        );
+        trace_cmdlist_copy("CopyResource", "buf_to_buf", 1, 2, 16, 1, 1);
+        trace_cmdlist_set_pso_null(true);
+        trace_pso_host_err_detail(&detail);
+        trace_cmdlist_barrier_tex(
+            "ResourceBarrier",
+            tex_id,
+            ResourceState::Common,
+            ResourceState::CopyDest,
+        );
     }
 }

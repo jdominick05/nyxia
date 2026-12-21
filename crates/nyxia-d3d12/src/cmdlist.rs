@@ -48,8 +48,10 @@ use crate::resource::{
 use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
 use crate::trace::{
     DepthUavSyncDiag, classify_depth_uav_sync_dir, d3d12_trace_enabled,
-    is_depth_or_typeless_texture, is_depth_uav_sync_target, opaque_texture_id, resource_state_name,
-    should_trace_depth_uav_transition, trace_depth_uav_sync_op, trace_va_translate_miss_with_span,
+    is_depth_or_typeless_texture, is_depth_uav_sync_target, opaque_buffer_id, opaque_texture_id,
+    resource_state_name, should_trace_depth_uav_transition, trace_cmdlist_barrier_tex,
+    trace_cmdlist_copy, trace_cmdlist_set_pso_null, trace_depth_uav_sync_op,
+    trace_va_translate_miss_with_span,
 };
 use crate::types::{
     D3D_PRIMITIVE_TOPOLOGY, D3D12_BOX, D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL,
@@ -5217,6 +5219,15 @@ unsafe extern "win64" fn cmd_copy_texture_region(
             };
             let r = obj.state.host.copy_texture_to_buffer(cmd, &copy);
             rec.record_op(r, ReplayOp::CopyTextureToBuffer(copy));
+            trace_cmdlist_copy(
+                "CopyTextureRegion",
+                "tex_to_buf",
+                opaque_texture_id(tex_id),
+                opaque_buffer_id(buf_id),
+                u64::from(extent.width),
+                extent.height,
+                extent.depth,
+            );
         }
         // Buffer -> Texture
         (
@@ -5436,6 +5447,15 @@ unsafe extern "win64" fn cmd_copy_texture_region(
             };
             let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
             rec.record_op(r, ReplayOp::CopyBufferToTexture(copy));
+            trace_cmdlist_copy(
+                "CopyTextureRegion",
+                "buf_to_tex",
+                opaque_buffer_id(buf_id),
+                opaque_texture_id(tex_id),
+                u64::from(extent.width),
+                extent.height,
+                extent.depth,
+            );
             if let Some(dual) = dst_res.state.inner.dual_depth_uav.as_ref() {
                 let dst_aspect = dst_sub.subresource.aspect;
                 if matches!(dst_aspect, TextureAspect::Depth | TextureAspect::Stencil) {
@@ -5561,6 +5581,15 @@ unsafe extern "win64" fn cmd_copy_texture_region(
             };
             let r = obj.state.host.copy_texture(cmd, &copy);
             rec.record_op(r, ReplayOp::CopyTexture(copy));
+            trace_cmdlist_copy(
+                "CopyTextureRegion",
+                "tex_to_tex",
+                opaque_texture_id(src_tex),
+                opaque_texture_id(dst_tex),
+                u64::from(extent.width),
+                extent.height,
+                extent.depth,
+            );
             if let Some(dual) = dst_res.state.inner.dual_depth_uav.as_ref() {
                 let dst_aspect = dst_sub.subresource.aspect;
                 if matches!(dst_aspect, TextureAspect::Depth | TextureAspect::Stencil) {
@@ -5632,6 +5661,15 @@ unsafe extern "win64" fn cmd_copy_resource(
             let copy = BufferCopy::new(BufferRange::new(src_buf, src_off, size), dst_buf, dst_off);
             let r = obj.state.host.copy_buffer(cmd, &copy);
             rec.record_op(r, ReplayOp::CopyBuffer(copy));
+            trace_cmdlist_copy(
+                "CopyResource",
+                "buf_to_buf",
+                opaque_buffer_id(src_buf),
+                opaque_buffer_id(dst_buf),
+                size,
+                1,
+                1,
+            );
         }
         (
             ResourceHandle::Texture {
@@ -5715,6 +5753,15 @@ unsafe extern "win64" fn cmd_copy_resource(
             };
             let r = obj.state.host.copy_texture(cmd, &copy);
             rec.record_op(r, ReplayOp::CopyTexture(copy));
+            trace_cmdlist_copy(
+                "CopyResource",
+                "tex_to_tex",
+                opaque_texture_id(src_tex),
+                opaque_texture_id(dst_tex),
+                u64::from(extent.width),
+                extent.height,
+                extent.depth,
+            );
             if let Some(dual) = dst.state.inner.dual_depth_uav.as_ref() {
                 mark_dual_range_dirty(
                     dual,
@@ -5910,6 +5957,7 @@ unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, pso_ptr: *mut
     };
     // SAFETY: Valid `ID3D12PipelineState` pointer.
     let Some(pso) = (unsafe { ID3D12PipelineState::from_raw(pso_ptr) }) else {
+        trace_cmdlist_set_pso_null(pso_ptr.is_null());
         return;
     };
     let mut rec = obj
@@ -6060,6 +6108,7 @@ unsafe extern "win64" fn cmd_resource_barrier(
                             {
                                 pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
                             }
+                            trace_cmdlist_barrier_tex("ResourceBarrier", tex_id, before, after);
                             translated.push(Barrier::texture(tex_id, range, before, after));
                         }
                     }
@@ -6190,6 +6239,11 @@ unsafe extern "win64" fn cmd_resource_barrier(
                         rec.pending_texture_state_transitions
                             .push((Arc::downgrade(&res.state.inner), after));
                     }
+                    if before != after
+                        && let ResourceHandle::Texture { id: tex_id, .. } = res.state.inner.handle
+                    {
+                        trace_cmdlist_barrier_tex("ResourceBarrier", tex_id, before, after);
+                    }
                     continue;
                 }
                 if should_trace_depth_uav_transition(
@@ -6249,6 +6303,7 @@ unsafe extern "win64" fn cmd_resource_barrier(
                         {
                             pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
                         }
+                        trace_cmdlist_barrier_tex("ResourceBarrier", tex_id, before, after);
                         translated.push(Barrier::texture(tex_id, range, before, after));
                     }
                 }
@@ -7602,6 +7657,7 @@ unsafe extern "win64" fn cmd_om_set_render_targets(
         "OMSetRenderTargets",
         rec.bound_rtvs.len() as u32,
         rec.bound_dsv.is_some(),
+        rec.bound_rtv0_tex_id,
     );
 }
 }
@@ -7878,14 +7934,14 @@ unsafe extern "win64" fn cmd_clear_render_target_view(
         );
         return;
     }
-    let view = {
+    let (view, rtv_tex_id) = {
         let slots = resolved
             .entry
             .slots
             .read()
             .unwrap_or_else(|p| p.into_inner());
         match slots.get(resolved.slot as usize) {
-            Some(CpuDescriptorSlot::Rtv { view, .. }) => *view,
+            Some(CpuDescriptorSlot::Rtv { view, texture, .. }) => (*view, *texture),
             _ => {
                 crate::trace::trace_cmdlist_rt_rejected(
                     "ClearRenderTargetView",
@@ -7923,7 +7979,12 @@ unsafe extern "win64" fn cmd_clear_render_target_view(
         Ok(()) => {
             rec.push_replay_op(ReplayOp::ClearRenderTarget { view, color });
             crate::trace::record_render_target_clear();
-            crate::trace::trace_cmdlist_rt_event("ClearRenderTargetView", 1, false);
+            crate::trace::trace_cmdlist_rt_event(
+                "ClearRenderTargetView",
+                1,
+                false,
+                Some(rtv_tex_id),
+            );
             crate::trace::trace_cmdlist_clear_rt_color(
                 color[0] != 0.0 || color[1] != 0.0 || color[2] != 0.0,
                 color[3] != 0.0,
@@ -9318,6 +9379,15 @@ unsafe extern "win64" fn cmd_resolve_subresource(
         };
         let r = obj.state.host.copy_texture(cmd, &copy);
         rec.record_op(r, ReplayOp::CopyTexture(copy));
+        trace_cmdlist_copy(
+            "ResolveSubresource",
+            "copy",
+            opaque_texture_id(src_tex),
+            opaque_texture_id(dst_tex),
+            u64::from(src_ext.width),
+            src_ext.height,
+            src_ext.depth,
+        );
     } else if src_samples > 1 && dst_samples == 1 {
         if obj.state.host.features().transfer_clears_and_resolve {
             if default_kind_for_type(rec.list_type) != CommandListKind::Graphics {
@@ -9362,6 +9432,15 @@ unsafe extern "win64" fn cmd_resolve_subresource(
             );
             let r = obj.state.host.resolve_texture(cmd, &resolve);
             rec.record_op(r, ReplayOp::ResolveTexture(resolve));
+            trace_cmdlist_copy(
+                "ResolveSubresource",
+                "resolve",
+                opaque_texture_id(src_tex),
+                opaque_texture_id(dst_tex),
+                u64::from(src_ext.width),
+                src_ext.height,
+                src_ext.depth,
+            );
             return;
         }
         static LOGGED: AtomicBool = AtomicBool::new(false);
@@ -10759,6 +10838,9 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                         {
                             pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
                         }
+                        if before != after {
+                            trace_cmdlist_barrier_tex("EnhancedBarrier", tex_id, before, after);
+                        }
                         let range = SubresourceRange {
                             aspect: format.aspect(),
                             base_mip: decoded.base_mip,
@@ -10975,6 +11057,7 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                                 rec.pending_texture_state_transitions
                                     .push((Arc::downgrade(&res.state.inner), after));
                             }
+                            trace_cmdlist_barrier_tex("EnhancedBarrier", tex_id, before, after);
                         }
                         continue;
                     }
@@ -11023,6 +11106,9 @@ unsafe extern "win64" fn xbox_cmdlist_ext_slot_146(
                         && (decoded.is_whole || (decoded.base_mip == 0 && decoded.base_layer == 0))
                     {
                         pending_state_transitions.push((Arc::downgrade(&res.state.inner), after));
+                    }
+                    if before != after {
+                        trace_cmdlist_barrier_tex("EnhancedBarrier", tex_id, before, after);
                     }
                     let range = SubresourceRange {
                         aspect: format.aspect(),
