@@ -4000,6 +4000,7 @@ mod tests {
                 vs_words: std::sync::Arc::new(vec![0u32; 1]),
                 ps_words: std::sync::Arc::new(vec![0u32; 1]),
                 vertices: Vec::new(),
+                per_instance_slots: Vec::new(),
                 render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(format)],
                 depth_format: None,
                 depth: gantry_host_api::pipeline::DepthState::default(),

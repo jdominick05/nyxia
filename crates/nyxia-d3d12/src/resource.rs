@@ -30,10 +30,11 @@ use crate::types::{
     D3D12_BOX, D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE,
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, DXGI_FORMAT,
-    DXGI_FORMAT_B4G4R4A4_UNORM, DXGI_FORMAT_D16_UNORM_S8_UINT, DXGI_FORMAT_R16_UNORM,
-    DXGI_FORMAT_R16_UNORM_X8_TYPELESS, dxgi_format_block_info, is_linear_texture_layout,
-    unpack_b4g4r4a4_to_b8g8r8a8,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAGS, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+    D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, DXGI_FORMAT, DXGI_FORMAT_B4G4R4A4_UNORM,
+    DXGI_FORMAT_D16_UNORM_S8_UINT, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
+    dxgi_format_block_info, is_linear_texture_layout, unpack_b4g4r4a4_to_b8g8r8a8,
 };
 
 /// Coherence dirty state for one subresource of a dual depth+UAV texture pair.
@@ -1159,6 +1160,7 @@ pub(crate) struct XboxTextureGuestBacking {
     pub(crate) host_format: Format,
     pub(crate) tex_id: TextureId,
     pub(crate) map_count: AtomicU32,
+    destroyed: AtomicBool,
     tracked_states: Mutex<Vec<GpuResourceState>>,
     upload_state: Mutex<XboxTextureUploadState>,
 }
@@ -1182,9 +1184,29 @@ impl XboxTextureGuestBacking {
             host_format,
             tex_id,
             map_count: AtomicU32::new(0),
+            destroyed: AtomicBool::new(false),
             tracked_states: Mutex::new(vec![initial_state; count]),
             upload_state: Mutex::new(XboxTextureUploadState::default()),
         }
+    }
+
+    /// Return `true` once the owning host texture is destroyed or marked torn down.
+    pub(crate) fn is_destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::Acquire)
+    }
+
+    /// Mark this backing destroyed so weak tracker entries never issue uploads against it.
+    pub(crate) fn mark_destroyed(&self) {
+        let _st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+        self.destroyed.store(true, Ordering::Release);
+    }
+
+    /// Return `(width, height)` of subresource 0 for trace diagnostics.
+    pub(crate) fn trace_dims(&self) -> (u32, u32) {
+        self.layout
+            .subresources
+            .first()
+            .map_or((0, 0), |s| (s.width, s.height))
     }
 
     /// Return the currently tracked state for `subresource`, if in range.
@@ -1227,7 +1249,7 @@ impl XboxTextureGuestBacking {
         host: &Arc<dyn HostGpu>,
         subresources: &[usize],
     ) -> GpuResult<u64> {
-        if subresources.is_empty() {
+        if self.destroyed.load(Ordering::Acquire) || subresources.is_empty() {
             return Ok(0);
         }
         let total_subs = self.layout.subresources.len();
@@ -1318,6 +1340,9 @@ impl XboxTextureGuestBacking {
         }
 
         let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+        if self.destroyed.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         let fence = match st.fence {
             Some(f) => f,
             None => {
@@ -1575,7 +1600,8 @@ impl XboxTextureGuestBacking {
     /// Never holds `upload_state` across [`Self::upload_subresources`]. Returns `0` with zero GPU
     /// work when the range is unreadable or all subresources are clean.
     pub(crate) fn upload_dirty_subresources(&self, host: &Arc<dyn HostGpu>) -> GpuResult<u64> {
-        if self.layout.total_size == 0
+        if self.destroyed.load(Ordering::Acquire)
+            || self.layout.total_size == 0
             || !is_committed_readable_guest_range(
                 &self.query,
                 self.base_addr as u64,
@@ -1586,6 +1612,9 @@ impl XboxTextureGuestBacking {
         }
         let dirty_subs: Vec<usize> = {
             let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.destroyed.load(Ordering::Acquire) {
+                return Ok(0);
+            }
             // SAFETY: `is_committed_readable_guest_range` verified that
             // `[self.base_addr .. self.base_addr + self.layout.total_size)` is committed, readable,
             // and bounded by `isize::MAX`.
@@ -1629,6 +1658,7 @@ impl XboxTextureGuestBacking {
     pub(crate) fn destroy_host_resources(&self, host: &dyn HostGpu) -> bool {
         let (fence, last_val, pending) = {
             let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+            self.destroyed.store(true, Ordering::Release);
             (
                 st.fence.take(),
                 st.last_submitted_value,
@@ -1823,10 +1853,18 @@ impl ResourceInner {
     }
 
     fn flush_xbox_texture_detailed(&self) -> GpuResult<UploadFlushOutcome> {
+        const GPU_WRITABLE_FLAGS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+            | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+            | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let Some(backing) = self.xbox_texture_backing.as_ref() else {
             return Ok(UploadFlushOutcome::default());
         };
-        if backing.map_count.load(Ordering::Acquire) == 0 {
+        if backing.is_destroyed() {
+            return Ok(UploadFlushOutcome::default());
+        }
+        let auto_flush_linear = is_linear_texture_layout(self.desc.layout)
+            && (self.desc.flags & GPU_WRITABLE_FLAGS) == 0;
+        if backing.map_count.load(Ordering::Acquire) == 0 && !auto_flush_linear {
             return Ok(UploadFlushOutcome::default());
         }
         let total_size = backing.layout.total_size;
@@ -1892,6 +1930,15 @@ impl ResourceInner {
         if uploaded_bytes == 0 {
             return Ok(UploadFlushOutcome::default());
         }
+        let (w, h) = backing.trace_dims();
+        crate::trace::trace_xbox_uma_tex_flush(
+            crate::trace::opaque_texture_id(backing.tex_id),
+            w,
+            h,
+            backing.guest_dxgi_format,
+            uploaded_bytes,
+            false,
+        );
         Ok(UploadFlushOutcome {
             buffers: 1,
             shadow_bytes: 0,
@@ -2447,6 +2494,7 @@ impl Drop for ResourceInner {
 /// Device-wide tracker of live Upload resources for persistent-map flushing on submit.
 pub struct UploadTracker {
     uploads: Mutex<Vec<Weak<ResourceInner>>>,
+    inline_xbox_textures: Mutex<Vec<(Weak<XboxTextureGuestBacking>, Weak<dyn HostGpu>)>>,
     dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
     force_full_flush: Arc<AtomicBool>,
 }
@@ -2463,6 +2511,7 @@ impl UploadTracker {
     pub fn with_dirty_page_tracker(dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>) -> Self {
         Self {
             uploads: Mutex::new(Vec::new()),
+            inline_xbox_textures: Mutex::new(Vec::new()),
             dirty_page_tracker,
             force_full_flush: Arc::new(AtomicBool::new(upload_force_full_flush())),
         }
@@ -2491,10 +2540,23 @@ impl UploadTracker {
         }
     }
 
-    /// Flush all currently-mapped Upload resources to `HostGpu`.
+    /// Register a non-UAV linear inline Xbox UMA texture backing for dirty-subresource flushing
+    /// on submit without extending the lifetime of either the backing or the host.
+    pub(crate) fn register_inline_xbox_texture(
+        &self,
+        host: &Arc<dyn HostGpu>,
+        backing: &Arc<XboxTextureGuestBacking>,
+    ) {
+        self.inline_xbox_textures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((Arc::downgrade(backing), Arc::downgrade(host)));
+    }
+
+    /// Flush all currently-mapped Upload resources and live linear Xbox UMA textures to `HostGpu`.
     ///
-    /// Snapshots alive `Arc<ResourceInner>` entries before dropping the `uploads` lock so host
-    /// calls never run under the mutex and a flush `Err` never discards remaining live entries.
+    /// Snapshots alive `Arc` entries before dropping each mutex so host calls never run under a
+    /// lock and a flush `Err` never discards remaining live entries.
     pub fn flush_all_mapped(&self) -> GpuResult<()> {
         let started = Instant::now();
         let snapshot: Vec<Arc<ResourceInner>> = {
@@ -2504,6 +2566,26 @@ impl UploadTracker {
                 if let Some(res) = weak.upgrade() {
                     alive.push(res);
                     true
+                } else {
+                    false
+                }
+            });
+            alive
+        };
+        let inline_snapshot: Vec<(Arc<XboxTextureGuestBacking>, Arc<dyn HostGpu>)> = {
+            let mut guard = self
+                .inline_xbox_textures
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut alive = Vec::with_capacity(guard.len());
+            guard.retain(|(weak_backing, weak_host)| {
+                if let (Some(backing), Some(host)) = (weak_backing.upgrade(), weak_host.upgrade()) {
+                    if backing.is_destroyed() {
+                        false
+                    } else {
+                        alive.push((backing, host));
+                        true
+                    }
                 } else {
                     false
                 }
@@ -2523,6 +2605,32 @@ impl UploadTracker {
                     guest_va_sync_bytes =
                         guest_va_sync_bytes.saturating_add(outcome.guest_va_sync_bytes);
                     skipped_clean = skipped_clean.saturating_add(outcome.skipped_clean);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        for (backing, host) in inline_snapshot {
+            match backing.upload_dirty_subresources(&host) {
+                Ok(uploaded_bytes) => {
+                    if uploaded_bytes > 0 {
+                        buffers = buffers.saturating_add(1);
+                        guest_va_sync_bytes = guest_va_sync_bytes.saturating_add(uploaded_bytes);
+                        let (w, h) = backing.trace_dims();
+                        crate::trace::trace_xbox_uma_tex_flush(
+                            crate::trace::opaque_texture_id(backing.tex_id),
+                            w,
+                            h,
+                            backing.guest_dxgi_format,
+                            uploaded_bytes,
+                            true,
+                        );
+                    } else {
+                        skipped_clean = skipped_clean.saturating_add(1);
+                    }
                 }
                 Err(err) => {
                     if first_err.is_none() {
@@ -6083,5 +6191,218 @@ mod tests {
         }
         host.destroy_buffer(slab_id);
         assert_eq!(state.lock().unwrap().destroyed_buffers, vec![slab_id]);
+    }
+
+    #[test]
+    fn unmapped_linear_placed_xbox_texture_auto_flushes_dirty_subresources() {
+        use crate::types::{
+            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
+        for layout_val in [
+            D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+        ] {
+            let state = Arc::new(Mutex::new(RecordingState::default()));
+            let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+            let tracker = UploadTracker::default();
+            let rd = make_tex_desc(4, 2, 1, 2, DXGI_FORMAT_R8G8B8A8_UNORM, layout_val);
+            let layout = compute_xbox_texture_layout(&rd).unwrap();
+            let mut guest = vec![0u8; layout.total_size];
+            let (_res, _) = make_placed_xbox_tex(
+                Arc::clone(&host),
+                &tracker,
+                &guest,
+                rd,
+                Format::R8G8B8A8Unorm,
+                GpuResourceState::ShaderResource,
+            );
+
+            // Clean unmapped linear texture skips upload.
+            tracker.flush_all_mapped().unwrap();
+            assert!(state.lock().unwrap().captured_copies.is_empty());
+
+            // Direct CPU write without Map()/Unmap() flushes only dirty subresource 1.
+            let m1_off = layout.subresources[1].offset;
+            guest[m1_off..m1_off + 4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+            tracker.flush_all_mapped().unwrap();
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(st.captured_copies.len(), 1);
+                assert_eq!(st.captured_copies[0].0.texture.subresource.base_mip, 1);
+                assert_eq!(st.wait_idle_calls, 0);
+            }
+
+            // Re-flush with no further writes skips upload.
+            tracker.flush_all_mapped().unwrap();
+            assert_eq!(state.lock().unwrap().captured_copies.len(), 1);
+        }
+    }
+
+    #[test]
+    fn unmapped_gpu_writable_and_nonlinear_xbox_textures_do_not_auto_flush() {
+        use crate::types::{
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
+        for (layout_val, flags) in [
+            (
+                D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ),
+            (
+                D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ),
+            (
+                D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ),
+            (D3D12_TEXTURE_LAYOUT_UNKNOWN, 0),
+        ] {
+            let state = Arc::new(Mutex::new(RecordingState::default()));
+            let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+            let tracker = UploadTracker::default();
+            let base_rd = make_tex_desc(4, 2, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, layout_val);
+            let layout = compute_xbox_texture_layout(&base_rd).unwrap();
+            let mut rd = base_rd;
+            rd.flags = flags;
+            let guest = vec![0x5Au8; layout.total_size];
+            let tex_id = host
+                .create_texture(&TextureDesc::texture_2d(
+                    rd.width as u32,
+                    rd.height,
+                    Format::R8G8B8A8Unorm,
+                    TextureUsage {
+                        sampled: true,
+                        copy_dest: true,
+                        ..TextureUsage::NONE
+                    },
+                ))
+                .unwrap();
+            let query = readable_query_for(guest.as_ptr() as usize, guest.len());
+            let backing = Arc::new(XboxTextureGuestBacking::new(
+                guest.as_ptr() as usize,
+                layout,
+                query,
+                rd.format,
+                Format::R8G8B8A8Unorm,
+                tex_id,
+                GpuResourceState::Common,
+            ));
+            let _res = new_resource_with_xbox_texture_backing(
+                Arc::clone(&host),
+                ResourceHandle::Texture {
+                    id: tex_id,
+                    format: Format::R8G8B8A8Unorm,
+                },
+                rd,
+                D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_DEFAULT),
+                0,
+                MemoryClass::Device,
+                0,
+                &tracker,
+                backing,
+                Box::new(|| {}),
+            );
+            tracker.flush_all_mapped().unwrap();
+            assert!(
+                state.lock().unwrap().captured_copies.is_empty(),
+                "layout={layout_val:#x} flags={flags:#x} must NOT auto-flush when unmapped"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_xbox_texture_dirty_sync_and_drop_safety() {
+        use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let rd = make_tex_desc(
+            4,
+            2,
+            1,
+            1,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+        );
+        let layout = compute_xbox_texture_layout(&rd).unwrap();
+        let mut guest = vec![0u8; layout.total_size];
+        let tex_id = host
+            .create_texture(&TextureDesc::texture_2d(
+                4,
+                2,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    copy_dest: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let query = readable_query_for(guest.as_ptr() as usize, guest.len());
+        let backing = Arc::new(XboxTextureGuestBacking::new(
+            guest.as_ptr() as usize,
+            layout,
+            query,
+            rd.format,
+            Format::R8G8B8A8Unorm,
+            tex_id,
+            GpuResourceState::ShaderResource,
+        ));
+        tracker.register_inline_xbox_texture(&host, &backing);
+
+        // Clean inline texture skips upload.
+        tracker.flush_all_mapped().unwrap();
+        assert!(state.lock().unwrap().captured_copies.is_empty());
+
+        // Post-registration direct CPU write flushes via UploadTracker.
+        guest[0..4].copy_from_slice(&[10, 20, 30, 40]);
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(state.lock().unwrap().captured_copies.len(), 1);
+
+        // Drop safety (1): destroy_host_resources marks destroyed even while backing Arc is held.
+        guest[4..8].copy_from_slice(&[50, 60, 70, 80]);
+        assert!(backing.destroy_host_resources(&*host));
+        assert!(backing.is_destroyed());
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(state.lock().unwrap().captured_copies.len(), 1);
+
+        // Drop safety (2): dropping host and backing before flush_all_mapped is a clean no-op.
+        let host2: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+        let layout2 = compute_xbox_texture_layout(&rd).unwrap();
+        let guest2 = vec![0x77u8; layout2.total_size];
+        let tex_id2 = host2
+            .create_texture(&TextureDesc::texture_2d(
+                4,
+                2,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    copy_dest: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let query2 = readable_query_for(guest2.as_ptr() as usize, guest2.len());
+        let backing2 = Arc::new(XboxTextureGuestBacking::new(
+            guest2.as_ptr() as usize,
+            layout2,
+            query2,
+            rd.format,
+            Format::R8G8B8A8Unorm,
+            tex_id2,
+            GpuResourceState::ShaderResource,
+        ));
+        tracker.register_inline_xbox_texture(&host2, &backing2);
+        drop(backing2);
+        drop(host2);
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(state.lock().unwrap().captured_copies.len(), 1);
     }
 }

@@ -1922,6 +1922,8 @@ impl Default for D3D12_DEPTH_STENCIL_DESC {
 
 /// `D3D12_PRIMITIVE_TOPOLOGY_TYPE`.
 pub type D3D12_PRIMITIVE_TOPOLOGY_TYPE = u32;
+/// Undefined (accepted on Xbox-origin pipeline state streams; mapped to triangle list on host).
+pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED: D3D12_PRIMITIVE_TOPOLOGY_TYPE = 0;
 /// Point.
 pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT: D3D12_PRIMITIVE_TOPOLOGY_TYPE = 1;
 /// Line.
@@ -1930,6 +1932,10 @@ pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE: D3D12_PRIMITIVE_TOPOLOGY_TYPE = 2;
 pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE: D3D12_PRIMITIVE_TOPOLOGY_TYPE = 3;
 /// Patch (tessellation; unsupported).
 pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH: D3D12_PRIMITIVE_TOPOLOGY_TYPE = 4;
+/// Console rectangle primitive topology type (Xbox-origin; mapped to triangle list on host).
+pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_XBOX_RECTANGLE: D3D12_PRIMITIVE_TOPOLOGY_TYPE = 19;
+/// Console quad primitive topology type (Xbox-origin; mapped to triangle list on host).
+pub const D3D12_PRIMITIVE_TOPOLOGY_TYPE_XBOX_QUAD: D3D12_PRIMITIVE_TOPOLOGY_TYPE = 32;
 
 /// `D3D_PRIMITIVE_TOPOLOGY`.
 pub type D3D_PRIMITIVE_TOPOLOGY = u32;
@@ -1943,6 +1949,15 @@ pub const D3D_PRIMITIVE_TOPOLOGY_LINESTRIP: D3D_PRIMITIVE_TOPOLOGY = 3;
 pub const D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: D3D_PRIMITIVE_TOPOLOGY = 4;
 /// Triangle strip.
 pub const D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: D3D_PRIMITIVE_TOPOLOGY = 5;
+/// Console rectangle list (Xbox-origin).
+///
+/// Supplies 3 corners `(v0, v1, v2)` per rectangle; the 4th corner is inferred as
+/// `v3 = v0 + v2 - v1` and expanded to 6 triangle-list vertices `(v0, v1, v2, v0, v2, v3)`.
+pub const D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST: D3D_PRIMITIVE_TOPOLOGY = 17;
+/// Console quad list (Xbox-origin).
+///
+/// Supplies 4 corners `(v0, v1, v2, v3)` per quad, triangulated as `(v0, v1, v2, v0, v2, v3)`.
+pub const D3D_PRIMITIVE_TOPOLOGY_XBOX_QUADLIST: D3D_PRIMITIVE_TOPOLOGY = 19;
 
 /// `D3D12_GRAPHICS_PIPELINE_STATE_DESC`.
 #[repr(C)]

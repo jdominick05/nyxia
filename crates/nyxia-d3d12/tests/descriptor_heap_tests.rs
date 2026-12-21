@@ -1113,6 +1113,7 @@ fn dummy_gfx_pso(host: &Arc<dyn HostGpu>) -> ComPtr<nyxia_d3d12::pipeline::ID3D1
         vs_words: Arc::new(Vec::new()),
         ps_words: Arc::new(Vec::new()),
         vertices: Vec::new(),
+        per_instance_slots: Vec::new(),
         render_targets: Vec::new(),
         depth_format: None,
         depth: DepthState::default(),

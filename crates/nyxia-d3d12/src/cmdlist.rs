@@ -1,6 +1,6 @@
 //! `ID3D12GraphicsCommandList` COM object with lazy Vulkan 1.3 dynamic render pass scoping.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -9,14 +9,14 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferFill, BufferRange, BufferTextureCopy, ClearColor, ColorAttachment,
     CommandListKind, DepthAttachment, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs,
-    Extent3, IndexBufferView, LoadOp, Offset3, Rect, RenderPassDesc, RootConstants, RootDescriptor,
-    ScissorRect, StoreOp, TextureCopy, TextureResolve, TextureSubresource, VertexBufferView,
-    Viewport,
+    Extent3, IndexBufferView, IndexFormat, LoadOp, Offset3, Rect, RenderPassDesc, RootConstants,
+    RootDescriptor, ScissorRect, StoreOp, TextureCopy, TextureResolve, TextureSubresource,
+    VertexBufferView, Viewport,
 };
 use gantry_host_api::descriptor::{
     BufferView, Descriptor, DescriptorKind, DescriptorRange, SamplerDesc,
 };
-use gantry_host_api::pipeline::PrimitiveTopology;
+use gantry_host_api::pipeline::{PrimitiveTopology, VertexElement, VertexFormat};
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect,
     copy_compatible,
@@ -50,13 +50,14 @@ use crate::trace::{
     DepthUavSyncDiag, classify_depth_uav_sync_dir, d3d12_trace_enabled,
     is_depth_or_typeless_texture, is_depth_uav_sync_target, opaque_buffer_id, opaque_texture_id,
     resource_state_name, should_trace_depth_uav_transition, trace_cmdlist_barrier_tex,
-    trace_cmdlist_copy, trace_cmdlist_set_pso_null, trace_depth_uav_sync_op,
-    trace_va_translate_miss_with_span,
+    trace_cmdlist_copy, trace_cmdlist_set_pso_null, trace_cmdlist_topo_fallback,
+    trace_depth_uav_sync_op, trace_va_translate_miss_with_span,
 };
 use crate::types::{
-    D3D_PRIMITIVE_TOPOLOGY, D3D12_BOX, D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL,
-    D3D12_CLEAR_FLAGS, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
-    D3D12_COMMAND_LIST_TYPE_COPY, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_XBOX_QUADLIST,
+    D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST, D3D12_BOX, D3D12_CLEAR_FLAG_DEPTH,
+    D3D12_CLEAR_FLAG_STENCIL, D3D12_CLEAR_FLAGS, D3D12_COMMAND_LIST_TYPE,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_CPU_DESCRIPTOR_HANDLE,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GPU_VIRTUAL_ADDRESS,
@@ -488,6 +489,12 @@ impl UmaAutoImporter {
     ) -> Self {
         self.upload_tracker = Some(upload_tracker);
         self
+    }
+
+    pub(crate) fn virtual_allocation_query(
+        &self,
+    ) -> Option<&crate::exports::VirtualAllocationQueryCallback> {
+        self.virtual_allocation_query.as_ref()
     }
 
     #[cfg(test)]
@@ -2365,13 +2372,16 @@ struct Recording {
     graphics_pso: Option<Arc<GraphicsPipelineTemplate>>,
     bound_graphics_variant: Option<GraphicsPipelineId>,
     topology: Option<PrimitiveTopology>,
+    raw_topology: D3D_PRIMITIVE_TOPOLOGY,
     descriptor_heaps: Vec<DescriptorHeapId>,
     viewports: Vec<Viewport>,
     scissors: Vec<ScissorRect>,
     stencil_ref: Option<u32>,
     blend_factor: Option<[f32; 4]>,
     vertex_buffers: Vec<(u32, Vec<VertexBufferView>)>,
+    guest_vertex_buffers: BTreeMap<u32, (VertexBufferView, D3D12_VERTEX_BUFFER_VIEW)>,
     index_buffer: Option<IndexBufferView>,
+    guest_index_buffer: Option<(IndexBufferView, D3D12_INDEX_BUFFER_VIEW)>,
     last_error: Option<gantry_host_api::GpuError>,
     /// Last validated slot-131 scalar flag pair, or `None` after creation/reset/clear.
     ext_slot_131: Option<(u32, u32)>,
@@ -2799,6 +2809,7 @@ impl Recording {
             blend0,
             wmask0,
             int_vfmt,
+            raw_topo: self.raw_topology,
             vp0,
             sc0,
             rtv0_tex_id: self.bound_rtv0_tex_id.map(opaque_texture_id),
@@ -2826,6 +2837,693 @@ impl Recording {
             root_tables_count: u8::try_from(self.compute_root.tables.len()).unwrap_or(u8::MAX),
         }
     }
+
+    fn collect_rectlist_vb_slots(&self) -> (Vec<u32>, Vec<VertexElement>) {
+        let Some(pso) = self.graphics_pso.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut slots = Vec::new();
+        // Always include slot 0 when bound so callers with empty or slot-0 input layouts lower.
+        if self.guest_vertex_buffers.contains_key(&0) && !pso.per_instance_slots.contains(&0) {
+            slots.push(0);
+        }
+        for elem in &pso.vertices {
+            if !pso.per_instance_slots.contains(&elem.buffer_slot)
+                && !slots.contains(&elem.buffer_slot)
+                && self.guest_vertex_buffers.contains_key(&elem.buffer_slot)
+            {
+                slots.push(elem.buffer_slot);
+            }
+        }
+        (slots, pso.vertices.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_and_draw_expanded_rectlist(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        expanded_slots: Vec<(u32, VertexBufferView, Vec<u8>)>,
+        expanded_vertex_count: u32,
+        instance_count: u32,
+        first_instance: u32,
+    ) -> TopoLowerOutcome {
+        let mut staged: Vec<(u32, VertexBufferView, BufferId, u64)> =
+            Vec::with_capacity(expanded_slots.len());
+        for (slot, orig_vb, data) in expanded_slots {
+            let Ok(byte_len) = u64::try_from(data.len()) else {
+                for (_, _, buf_id, _) in staged {
+                    host.destroy_buffer(buf_id);
+                }
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            match upload_temp_buffer(
+                host,
+                BufferUsage {
+                    vertex: true,
+                    ..BufferUsage::NONE
+                },
+                &data,
+            ) {
+                Ok(buf_id) => staged.push((slot, orig_vb, buf_id, byte_len)),
+                Err(_) => {
+                    for (_, _, buf_id, _) in staged {
+                        host.destroy_buffer(buf_id);
+                    }
+                    return TopoLowerOutcome::Fallback("temp_buffer_alloc_failed");
+                }
+            }
+        }
+        // Retain all temporary vertex buffers until `Reset`/`Drop` (guarded by `wait_idle`)
+        // so closed command-list resubmission remains valid and `VkHost` never destroys in-flight
+        // buffers prematurely.
+        for &(_, _, buf_id, _) in &staged {
+            self.scratch_buffers.push(buf_id);
+        }
+
+        let mut bound_for_restore: Vec<(u32, VertexBufferView)> = Vec::with_capacity(staged.len());
+        let mut bind_err: Option<GpuError> = None;
+        for (slot, orig_vb, buf_id, byte_len) in staged {
+            let temp_vb = VertexBufferView {
+                buffer: buf_id,
+                offset: 0,
+                stride: orig_vb.stride,
+                size: byte_len,
+            };
+            let res = host.set_vertex_buffers(cmd, slot, &[temp_vb]);
+            match res {
+                Ok(()) => {
+                    self.push_replay_op(ReplayOp::SetVertexBuffers {
+                        first_slot: slot,
+                        views: vec![temp_vb],
+                    });
+                    bound_for_restore.push((slot, orig_vb));
+                }
+                Err(e) => {
+                    bind_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        let draw_res = if let Some(e) = bind_err {
+            Err(e)
+        } else {
+            let args = DrawArgs {
+                vertex_count: expanded_vertex_count,
+                instance_count,
+                first_vertex: 0,
+                first_instance,
+            };
+            let res = host.draw(cmd, args);
+            if res.is_ok() {
+                self.push_replay_op(ReplayOp::Draw(args));
+            }
+            res
+        };
+
+        // Immediately restore every overwritten VB slot on both live host and replay ops.
+        for (slot, orig_vb) in bound_for_restore {
+            let restore_res = host.set_vertex_buffers(cmd, slot, &[orig_vb]);
+            if restore_res.is_ok() {
+                self.push_replay_op(ReplayOp::SetVertexBuffers {
+                    first_slot: slot,
+                    views: vec![orig_vb],
+                });
+            } else {
+                self.record_err(restore_res);
+            }
+        }
+
+        TopoLowerOutcome::Handled(draw_res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_draw_xbox_rectlist_instanced(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        query: Option<&crate::exports::VirtualAllocationQueryCallback>,
+        vertex_count: u32,
+        instance_count: u32,
+        start_vertex: u32,
+        start_instance: u32,
+    ) -> TopoLowerOutcome {
+        if vertex_count < 3 || !vertex_count.is_multiple_of(3) {
+            return TopoLowerOutcome::Fallback("invalid_vertex_count");
+        }
+        let Some(expanded_vertex_count) = vertex_count.checked_mul(2) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(query) = query else {
+            return TopoLowerOutcome::Fallback("no_virtual_query");
+        };
+        let (slots, elements) = self.collect_rectlist_vb_slots();
+        if !slots.contains(&0) {
+            return TopoLowerOutcome::Fallback("no_readable_vb");
+        }
+        let rect_count = (vertex_count / 3) as usize;
+        let max_buf = host.features().max_buffer_bytes;
+        let mut expanded_slots = Vec::with_capacity(slots.len());
+        for slot in slots {
+            let Some(&(orig_vb, guest_vb)) = self.guest_vertex_buffers.get(&slot) else {
+                return TopoLowerOutcome::Fallback("no_readable_vb");
+            };
+            let stride = guest_vb.stride_in_bytes;
+            if stride == 0 {
+                return TopoLowerOutcome::Fallback("zero_stride");
+            }
+            let Some(start_off) = u64::from(start_vertex).checked_mul(u64::from(stride)) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            let Some(src_len) = u64::from(vertex_count).checked_mul(u64::from(stride)) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            let Some(src_end) = start_off.checked_add(src_len) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            if src_end > u64::from(guest_vb.size_in_bytes) {
+                return TopoLowerOutcome::Fallback("vb_out_of_bounds");
+            }
+            let Some(expanded_len) =
+                u64::from(expanded_vertex_count).checked_mul(u64::from(stride))
+            else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            if expanded_len > max_buf {
+                return TopoLowerOutcome::Fallback("temp_buffer_too_large");
+            }
+            let Some(base_va) = guest_vb.buffer_location.checked_add(start_off) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            if !is_committed_readable_guest_range(query, base_va, src_len) {
+                return TopoLowerOutcome::Fallback("no_readable_vb");
+            }
+            let Ok(base_addr) = usize::try_from(base_va) else {
+                return TopoLowerOutcome::Fallback("no_readable_vb");
+            };
+            let Ok(src_len_usize) = usize::try_from(src_len) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            // SAFETY: `is_committed_readable_guest_range` verified that
+            // `[base_addr .. base_addr + src_len_usize)` is committed, CPU-readable, and bounded
+            // by `isize::MAX`.
+            let src = unsafe { std::slice::from_raw_parts(base_addr as *const u8, src_len_usize) };
+            let slot_elems: Vec<VertexElement> = elements
+                .iter()
+                .copied()
+                .filter(|e| e.buffer_slot == slot)
+                .collect();
+            let Some(expanded) =
+                expand_rectlist_vertex_data(src, stride as usize, rect_count, &slot_elems)
+            else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            expanded_slots.push((slot, orig_vb, expanded));
+        }
+        self.bind_and_draw_expanded_rectlist(
+            host,
+            cmd,
+            expanded_slots,
+            expanded_vertex_count,
+            instance_count,
+            start_instance,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_draw_xbox_rectlist_indexed(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        query: Option<&crate::exports::VirtualAllocationQueryCallback>,
+        index_count: u32,
+        instance_count: u32,
+        start_index: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    ) -> TopoLowerOutcome {
+        if index_count < 3 || !index_count.is_multiple_of(3) {
+            return TopoLowerOutcome::Fallback("invalid_index_count");
+        }
+        let Some(expanded_vertex_count) = index_count.checked_mul(2) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(query) = query else {
+            return TopoLowerOutcome::Fallback("no_virtual_query");
+        };
+        let Some((_, guest_ib)) = self.guest_index_buffer else {
+            return TopoLowerOutcome::Fallback("no_readable_ib");
+        };
+        let Some(idx_fmt) = dxgi_to_index_format(guest_ib.format) else {
+            return TopoLowerOutcome::Fallback("unsupported_index_format");
+        };
+        let idx_size = match idx_fmt {
+            IndexFormat::Uint16 => 2u64,
+            IndexFormat::Uint32 => 4u64,
+        };
+        let Some(ib_start_off) = u64::from(start_index).checked_mul(idx_size) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(ib_len) = u64::from(index_count).checked_mul(idx_size) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(ib_end) = ib_start_off.checked_add(ib_len) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        if ib_end > u64::from(guest_ib.size_in_bytes) {
+            return TopoLowerOutcome::Fallback("ib_out_of_bounds");
+        }
+        let Some(ib_va) = guest_ib.buffer_location.checked_add(ib_start_off) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        if !is_committed_readable_guest_range(query, ib_va, ib_len) {
+            return TopoLowerOutcome::Fallback("no_readable_ib");
+        }
+        let Ok(ib_addr) = usize::try_from(ib_va) else {
+            return TopoLowerOutcome::Fallback("no_readable_ib");
+        };
+        let Ok(ib_len_usize) = usize::try_from(ib_len) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        // SAFETY: `is_committed_readable_guest_range` verified that
+        // `[ib_addr .. ib_addr + ib_len_usize)` is committed, CPU-readable, and bounded by
+        // `isize::MAX`.
+        let ib_bytes = unsafe { std::slice::from_raw_parts(ib_addr as *const u8, ib_len_usize) };
+        let mut indices = Vec::with_capacity(index_count as usize);
+        let mut max_vidx = 0u32;
+        match idx_fmt {
+            IndexFormat::Uint16 => {
+                for chunk in ib_bytes.chunks_exact(2) {
+                    let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    let vidx_i64 = i64::from(raw) + i64::from(base_vertex);
+                    let Ok(vidx) = u32::try_from(vidx_i64) else {
+                        return TopoLowerOutcome::Fallback("index_out_of_bounds");
+                    };
+                    max_vidx = max_vidx.max(vidx);
+                    indices.push(vidx);
+                }
+            }
+            IndexFormat::Uint32 => {
+                for chunk in ib_bytes.chunks_exact(4) {
+                    let raw = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let vidx_i64 = i64::from(raw) + i64::from(base_vertex);
+                    let Ok(vidx) = u32::try_from(vidx_i64) else {
+                        return TopoLowerOutcome::Fallback("index_out_of_bounds");
+                    };
+                    max_vidx = max_vidx.max(vidx);
+                    indices.push(vidx);
+                }
+            }
+        }
+
+        let (slots, elements) = self.collect_rectlist_vb_slots();
+        if !slots.contains(&0) {
+            return TopoLowerOutcome::Fallback("no_readable_vb");
+        }
+        let Some(needed_verts) = u64::from(max_vidx).checked_add(1) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let rect_count = (index_count / 3) as usize;
+        let max_buf = host.features().max_buffer_bytes;
+        let mut expanded_slots = Vec::with_capacity(slots.len());
+        for slot in slots {
+            let Some(&(orig_vb, guest_vb)) = self.guest_vertex_buffers.get(&slot) else {
+                return TopoLowerOutcome::Fallback("no_readable_vb");
+            };
+            let stride = guest_vb.stride_in_bytes;
+            if stride == 0 {
+                return TopoLowerOutcome::Fallback("zero_stride");
+            }
+            let Some(src_len) = needed_verts.checked_mul(u64::from(stride)) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            if src_len > u64::from(guest_vb.size_in_bytes) {
+                return TopoLowerOutcome::Fallback("vb_out_of_bounds");
+            }
+            let Some(expanded_len) =
+                u64::from(expanded_vertex_count).checked_mul(u64::from(stride))
+            else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            if expanded_len > max_buf {
+                return TopoLowerOutcome::Fallback("temp_buffer_too_large");
+            }
+            if !is_committed_readable_guest_range(query, guest_vb.buffer_location, src_len) {
+                return TopoLowerOutcome::Fallback("no_readable_vb");
+            }
+            let Ok(base_addr) = usize::try_from(guest_vb.buffer_location) else {
+                return TopoLowerOutcome::Fallback("no_readable_vb");
+            };
+            let Ok(src_len_usize) = usize::try_from(src_len) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            // SAFETY: `is_committed_readable_guest_range` verified that
+            // `[base_addr .. base_addr + src_len_usize)` is committed, CPU-readable, and bounded
+            // by `isize::MAX`.
+            let src = unsafe { std::slice::from_raw_parts(base_addr as *const u8, src_len_usize) };
+            let stride_usize = stride as usize;
+            let Some(gathered_len) = (index_count as usize).checked_mul(stride_usize) else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            let mut gathered = Vec::with_capacity(gathered_len);
+            for &vidx in &indices {
+                let off = (vidx as usize) * stride_usize;
+                gathered.extend_from_slice(&src[off..off + stride_usize]);
+            }
+            let slot_elems: Vec<VertexElement> = elements
+                .iter()
+                .copied()
+                .filter(|e| e.buffer_slot == slot)
+                .collect();
+            let Some(expanded) =
+                expand_rectlist_vertex_data(&gathered, stride_usize, rect_count, &slot_elems)
+            else {
+                return TopoLowerOutcome::Fallback("size_overflow");
+            };
+            expanded_slots.push((slot, orig_vb, expanded));
+        }
+        self.bind_and_draw_expanded_rectlist(
+            host,
+            cmd,
+            expanded_slots,
+            expanded_vertex_count,
+            instance_count,
+            start_instance,
+        )
+    }
+
+    fn try_draw_xbox_quadlist_instanced(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        vertex_count: u32,
+        instance_count: u32,
+        start_vertex: u32,
+        start_instance: u32,
+    ) -> TopoLowerOutcome {
+        if vertex_count < 4 || !vertex_count.is_multiple_of(4) {
+            return TopoLowerOutcome::Fallback("invalid_vertex_count");
+        }
+        let Ok(base_vertex) = i32::try_from(start_vertex) else {
+            return TopoLowerOutcome::Fallback("start_vertex_overflow");
+        };
+        let quads = vertex_count / 4;
+        let Some(index_count) = quads.checked_mul(6) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(byte_len) = u64::from(index_count).checked_mul(4) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        if byte_len > host.features().max_buffer_bytes {
+            return TopoLowerOutcome::Fallback("temp_buffer_too_large");
+        }
+        let Some(idx_bytes) = build_quadlist_u32_indices(quads) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Ok(ib_buf_id) = upload_temp_buffer(
+            host,
+            BufferUsage {
+                index: true,
+                ..BufferUsage::NONE
+            },
+            &idx_bytes,
+        ) else {
+            return TopoLowerOutcome::Fallback("temp_buffer_alloc_failed");
+        };
+        // Retain the temporary index buffer until `Reset`/`Drop` (guarded by `wait_idle`).
+        self.scratch_buffers.push(ib_buf_id);
+        let temp_ib = IndexBufferView {
+            buffer: ib_buf_id,
+            offset: 0,
+            size: byte_len,
+            format: IndexFormat::Uint32,
+        };
+        let bind_res = host.set_index_buffer(cmd, temp_ib);
+        let draw_res = match bind_res {
+            Ok(()) => {
+                self.push_replay_op(ReplayOp::SetIndexBuffer(temp_ib));
+                let args = DrawIndexedArgs {
+                    index_count,
+                    instance_count,
+                    first_index: 0,
+                    base_vertex,
+                    first_instance: start_instance,
+                };
+                let res = host.draw_indexed(cmd, args);
+                if res.is_ok() {
+                    self.push_replay_op(ReplayOp::DrawIndexed(args));
+                }
+                if let Some(orig_ib) = self.index_buffer {
+                    let restore_res = host.set_index_buffer(cmd, orig_ib);
+                    if restore_res.is_ok() {
+                        self.push_replay_op(ReplayOp::SetIndexBuffer(orig_ib));
+                    } else {
+                        self.record_err(restore_res);
+                    }
+                }
+                res
+            }
+            Err(e) => Err(e),
+        };
+        TopoLowerOutcome::Handled(draw_res)
+    }
+}
+
+enum TopoLowerOutcome {
+    Handled(GpuResult<()>),
+    Fallback(&'static str),
+}
+
+fn upload_temp_buffer(host: &dyn HostGpu, usage: BufferUsage, data: &[u8]) -> GpuResult<BufferId> {
+    let size = u64::try_from(data.len()).map_err(|_| GpuError::OutOfMemory)?;
+    if size == 0 || size > host.features().max_buffer_bytes {
+        return Err(GpuError::OutOfMemory);
+    }
+    let desc = BufferDesc::new(size, usage).in_memory(MemoryClass::Upload);
+    let buf_id = host.create_buffer(&desc)?;
+    let write_res = host.map_buffer(buf_id, 0, size).and_then(|mut mapped| {
+        let r = mapped.write(0, data);
+        host.unmap_buffer(mapped);
+        r
+    });
+    if let Err(e) = write_res {
+        host.destroy_buffer(buf_id);
+        return Err(e);
+    }
+    Ok(buf_id)
+}
+
+/// Exact IEEE-754 binary16 -> binary32 conversion (handles normals, subnormals, ±0, ±Inf, NaN).
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = (bits >> 10) & 0x1F;
+    let mant = bits & 0x03FF;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = u32::from(mant);
+        let mut e: i32 = -14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        let f_exp = ((e + 127) as u32) << 23;
+        f32::from_bits(sign | f_exp | (m << 13))
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7F80_0000 | (u32::from(mant) << 13))
+    } else {
+        let f_exp = ((i32::from(exp) - 15 + 127) as u32) << 23;
+        f32::from_bits(sign | f_exp | (u32::from(mant) << 13))
+    }
+}
+
+/// Exact IEEE-754 binary32 -> binary16 conversion with round-to-nearest-even.
+fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let raw_exp = (bits >> 23) & 0xFF;
+    let mant = bits & 0x007F_FFFF;
+    let exp = raw_exp as i32 - 127 + 15;
+    if raw_exp == 0xFF {
+        return if mant != 0 {
+            sign | 0x7E00
+        } else {
+            sign | 0x7C00
+        };
+    }
+    if exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - exp) as u32;
+        let half = 1u32 << (shift - 1);
+        let rem = m & ((1u32 << shift) - 1);
+        let mut h_mant = m >> shift;
+        if rem > half || (rem == half && (h_mant & 1) != 0) {
+            h_mant += 1;
+        }
+        return sign | (h_mant as u16);
+    }
+    let half = 0x1000u32;
+    let rem = mant & 0x1FFFu32;
+    let mut h_mant = mant >> 13;
+    let mut h_exp = exp as u16;
+    if rem > half || (rem == half && (h_mant & 1) != 0) {
+        h_mant += 1;
+        if h_mant == 0x0400 {
+            h_mant = 0;
+            h_exp += 1;
+            if h_exp >= 31 {
+                return sign | 0x7C00;
+            }
+        }
+    }
+    sign | (h_exp << 10) | (h_mant as u16)
+}
+
+fn compute_rectlist_v3_attr(
+    v0: &[u8],
+    v1: &[u8],
+    v2: &[u8],
+    v3: &mut [u8],
+    offset: usize,
+    format: VertexFormat,
+) {
+    let elem_size = format.size() as usize;
+    let Some(end) = offset.checked_add(elem_size) else {
+        return;
+    };
+    if end > v0.len() || end > v1.len() || end > v2.len() || end > v3.len() {
+        return;
+    }
+    match format {
+        VertexFormat::Float32
+        | VertexFormat::Float32x2
+        | VertexFormat::Float32x3
+        | VertexFormat::Float32x4 => {
+            let comps = elem_size / 4;
+            for c in 0..comps {
+                let off = offset + c * 4;
+                let a = f32::from_le_bytes(v0[off..off + 4].try_into().unwrap());
+                let b = f32::from_le_bytes(v1[off..off + 4].try_into().unwrap());
+                let d = f32::from_le_bytes(v2[off..off + 4].try_into().unwrap());
+                v3[off..off + 4].copy_from_slice(&(a + d - b).to_le_bytes());
+            }
+        }
+        VertexFormat::Float16 | VertexFormat::Float16x2 | VertexFormat::Float16x4 => {
+            let comps = elem_size / 2;
+            for c in 0..comps {
+                let off = offset + c * 2;
+                let a = f16_to_f32(u16::from_le_bytes([v0[off], v0[off + 1]]));
+                let b = f16_to_f32(u16::from_le_bytes([v1[off], v1[off + 1]]));
+                let d = f16_to_f32(u16::from_le_bytes([v2[off], v2[off + 1]]));
+                v3[off..off + 2].copy_from_slice(&f32_to_f16(a + d - b).to_le_bytes());
+            }
+        }
+        VertexFormat::Unorm8x2 | VertexFormat::Unorm8x4 => {
+            for c in 0..elem_size {
+                let off = offset + c;
+                let val = i32::from(v0[off]) + i32::from(v2[off]) - i32::from(v1[off]);
+                v3[off] = val.clamp(0, 255) as u8;
+            }
+        }
+        VertexFormat::Snorm8x2 | VertexFormat::Snorm8x4 => {
+            for c in 0..elem_size {
+                let off = offset + c;
+                let a = i32::from((v0[off] as i8).max(-127));
+                let b = i32::from((v1[off] as i8).max(-127));
+                let d = i32::from((v2[off] as i8).max(-127));
+                v3[off] = (a + d - b).clamp(-127, 127) as i8 as u8;
+            }
+        }
+        VertexFormat::Unorm16 | VertexFormat::Unorm16x2 | VertexFormat::Unorm16x4 => {
+            let comps = elem_size / 2;
+            for c in 0..comps {
+                let off = offset + c * 2;
+                let a = i32::from(u16::from_le_bytes([v0[off], v0[off + 1]]));
+                let b = i32::from(u16::from_le_bytes([v1[off], v1[off + 1]]));
+                let d = i32::from(u16::from_le_bytes([v2[off], v2[off + 1]]));
+                let val = (a + d - b).clamp(0, 65535) as u16;
+                v3[off..off + 2].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        VertexFormat::Snorm16 | VertexFormat::Snorm16x2 | VertexFormat::Snorm16x4 => {
+            let comps = elem_size / 2;
+            for c in 0..comps {
+                let off = offset + c * 2;
+                let a = i32::from((i16::from_le_bytes([v0[off], v0[off + 1]])).max(-32767));
+                let b = i32::from((i16::from_le_bytes([v1[off], v1[off + 1]])).max(-32767));
+                let d = i32::from((i16::from_le_bytes([v2[off], v2[off + 1]])).max(-32767));
+                let val = (a + d - b).clamp(-32767, 32767) as i16;
+                v3[off..off + 2].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        // Integer and packed formats preserve the v0 copy unchanged.
+        _ => {}
+    }
+}
+
+/// Expand `rect_count` console `RECTLIST` triples `(v0, v1, v2)` into `rect_count * 6`
+/// triangle-list vertices `(v0, v1, v2, v0, v2, v3)` with `v3 = v0 + v2 - v1`.
+fn expand_rectlist_vertex_data(
+    src: &[u8],
+    stride: usize,
+    rect_count: usize,
+    elements: &[VertexElement],
+) -> Option<Vec<u8>> {
+    if stride == 0 {
+        return None;
+    }
+    let rect_src_bytes = stride.checked_mul(3)?;
+    let total_src_bytes = rect_count.checked_mul(rect_src_bytes)?;
+    if src.len() < total_src_bytes {
+        return None;
+    }
+    let rect_dst_bytes = stride.checked_mul(6)?;
+    let total_dst_bytes = rect_count.checked_mul(rect_dst_bytes)?;
+    let mut dst = vec![0u8; total_dst_bytes];
+    for r in 0..rect_count {
+        let s = r * rect_src_bytes;
+        let d = r * rect_dst_bytes;
+        let v0 = &src[s..s + stride];
+        let v1 = &src[s + stride..s + 2 * stride];
+        let v2 = &src[s + 2 * stride..s + 3 * stride];
+        // Triangle 0: (v0, v1, v2)
+        dst[d..d + stride].copy_from_slice(v0);
+        dst[d + stride..d + 2 * stride].copy_from_slice(v1);
+        dst[d + 2 * stride..d + 3 * stride].copy_from_slice(v2);
+        // Triangle 1: (v0, v2, v3)
+        dst[d + 3 * stride..d + 4 * stride].copy_from_slice(v0);
+        dst[d + 4 * stride..d + 5 * stride].copy_from_slice(v2);
+        let v3 = &mut dst[d + 5 * stride..d + 6 * stride];
+        v3.copy_from_slice(v0);
+        for elem in elements {
+            compute_rectlist_v3_attr(v0, v1, v2, v3, elem.offset as usize, elem.format);
+        }
+    }
+    Some(dst)
+}
+
+/// Generate little-endian `Uint32` triangle-list indices for `quads` console `QUADLIST` quads:
+/// each quad `(b, b+1, b+2, b+3)` becomes `(b, b+1, b+2, b, b+2, b+3)`.
+fn build_quadlist_u32_indices(quads: u32) -> Option<Vec<u8>> {
+    let index_count = quads.checked_mul(6)?;
+    let byte_len = (index_count as usize).checked_mul(4)?;
+    let mut out = Vec::with_capacity(byte_len);
+    for q in 0..quads {
+        let base = q * 4;
+        for idx in [base, base + 1, base + 2, base, base + 2, base + 3] {
+            out.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+    Some(out)
 }
 
 /// Read-only diagnostic snapshot of tracked Xbox command-list extension slot 131/132 state.
@@ -3388,13 +4086,16 @@ fn new_command_list_with_vtbl(
         graphics_pso: None,
         bound_graphics_variant: None,
         topology: None,
+        raw_topology: 0,
         descriptor_heaps: Vec::new(),
         viewports: Vec::new(),
         scissors: Vec::new(),
         stencil_ref: None,
         blend_factor: None,
         vertex_buffers: Vec::new(),
+        guest_vertex_buffers: BTreeMap::new(),
         index_buffer: None,
+        guest_index_buffer: None,
         last_error: None,
         ext_slot_131: None,
         ext_slot_132: None,
@@ -3567,13 +4268,16 @@ unsafe fn cmd_reset_inner(
         rec.graphics_pso = None;
         rec.bound_graphics_variant = None;
         rec.topology = None;
+        rec.raw_topology = 0;
         rec.descriptor_heaps.clear();
         rec.viewports.clear();
         rec.scissors.clear();
         rec.stencil_ref = None;
         rec.blend_factor = None;
         rec.vertex_buffers.clear();
+        rec.guest_vertex_buffers.clear();
         rec.index_buffer = None;
+        rec.guest_index_buffer = None;
         rec.last_error = None;
         rec.ext_slot_131 = None;
         rec.ext_slot_132 = None;
@@ -3623,11 +4327,14 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.graphics_pso = None;
         rec.bound_graphics_variant = None;
         rec.topology = None;
+        rec.raw_topology = 0;
         rec.descriptor_heaps.clear();
         rec.stencil_ref = None;
         rec.blend_factor = None;
         rec.vertex_buffers.clear();
+        rec.guest_vertex_buffers.clear();
         rec.index_buffer = None;
+        rec.guest_index_buffer = None;
         rec.ext_slot_131 = None;
         rec.ext_slot_132 = None;
         rec.ext_slot_131_accepted = 0;
@@ -3683,16 +4390,58 @@ unsafe extern "win64" fn cmd_draw_instanced(
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", reason);
         return;
     }
-    let args = DrawArgs {
-        vertex_count: vertex_count_per_instance,
-        instance_count,
-        first_vertex: start_vertex_location,
-        first_instance: start_instance_location,
+    let lowered = if obj.state.is_xbox {
+        match rec.raw_topology {
+            D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST => {
+                let query = obj
+                    .state
+                    .uma_importer
+                    .as_ref()
+                    .and_then(|u| u.virtual_allocation_query());
+                Some(rec.try_draw_xbox_rectlist_instanced(
+                    &*obj.state.host,
+                    cmd,
+                    query,
+                    vertex_count_per_instance,
+                    instance_count,
+                    start_vertex_location,
+                    start_instance_location,
+                ))
+            }
+            D3D_PRIMITIVE_TOPOLOGY_XBOX_QUADLIST => Some(rec.try_draw_xbox_quadlist_instanced(
+                &*obj.state.host,
+                cmd,
+                vertex_count_per_instance,
+                instance_count,
+                start_vertex_location,
+                start_instance_location,
+            )),
+            _ => None,
+        }
+    } else {
+        None
     };
-    let r = obj.state.host.draw(cmd, args);
+    let r = match lowered {
+        Some(TopoLowerOutcome::Handled(res)) => res,
+        other => {
+            if let Some(TopoLowerOutcome::Fallback(reason)) = other {
+                trace_cmdlist_topo_fallback(rec.raw_topology, reason);
+            }
+            let args = DrawArgs {
+                vertex_count: vertex_count_per_instance,
+                instance_count,
+                first_vertex: start_vertex_location,
+                first_instance: start_instance_location,
+            };
+            let res = obj.state.host.draw(cmd, args);
+            if res.is_ok() {
+                rec.push_replay_op(ReplayOp::Draw(args));
+            }
+            res
+        }
+    };
     match &r {
         Ok(()) => {
-            rec.push_replay_op(ReplayOp::Draw(args));
             let ordinal = crate::trace::record_draw_call_with_ordinal();
             if crate::trace::d3d12_trace_enabled() {
                 if let Some(tex_id) = rec.bound_rtv0_tex_id {
@@ -3766,17 +4515,47 @@ unsafe extern "win64" fn cmd_draw_indexed_instanced(
         crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", reason);
         return;
     }
-    let args = DrawIndexedArgs {
-        index_count: index_count_per_instance,
-        instance_count,
-        first_index: start_index_location,
-        base_vertex: base_vertex_location,
-        first_instance: start_instance_location,
+    let lowered = if obj.state.is_xbox && rec.raw_topology == D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST {
+        let query = obj
+            .state
+            .uma_importer
+            .as_ref()
+            .and_then(|u| u.virtual_allocation_query());
+        Some(rec.try_draw_xbox_rectlist_indexed(
+            &*obj.state.host,
+            cmd,
+            query,
+            index_count_per_instance,
+            instance_count,
+            start_index_location,
+            base_vertex_location,
+            start_instance_location,
+        ))
+    } else {
+        None
     };
-    let r = obj.state.host.draw_indexed(cmd, args);
+    let r = match lowered {
+        Some(TopoLowerOutcome::Handled(res)) => res,
+        other => {
+            if let Some(TopoLowerOutcome::Fallback(reason)) = other {
+                trace_cmdlist_topo_fallback(rec.raw_topology, reason);
+            }
+            let args = DrawIndexedArgs {
+                index_count: index_count_per_instance,
+                instance_count,
+                first_index: start_index_location,
+                base_vertex: base_vertex_location,
+                first_instance: start_instance_location,
+            };
+            let res = obj.state.host.draw_indexed(cmd, args);
+            if res.is_ok() {
+                rec.push_replay_op(ReplayOp::DrawIndexed(args));
+            }
+            res
+        }
+    };
     match &r {
         Ok(()) => {
-            rec.push_replay_op(ReplayOp::DrawIndexed(args));
             let ordinal = crate::trace::record_draw_call_with_ordinal();
             if crate::trace::d3d12_trace_enabled() {
                 if let Some(tex_id) = rec.bound_rtv0_tex_id {
@@ -5818,6 +6597,7 @@ unsafe extern "win64" fn cmd_ia_set_primitive_topology(
         .recording
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    rec.raw_topology = topology;
     rec.topology = Some(d3d_topology_to_gantry(topology));
 }
 }
@@ -7226,6 +8006,7 @@ unsafe extern "win64" fn cmd_ia_set_index_buffer(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         rec.index_buffer = None;
+        rec.guest_index_buffer = None;
         crate::trace::trace_cmdlist_ia_set_index_buffer(false, 0, false);
         return;
     }
@@ -7261,6 +8042,7 @@ unsafe extern "win64" fn cmd_ia_set_index_buffer(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     rec.index_buffer = Some(ib_view);
+    rec.guest_index_buffer = Some((ib_view, v));
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
@@ -7337,6 +8119,10 @@ unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
         .unwrap_or_else(|p| p.into_inner());
     rec.vertex_buffers.retain(|(s, _)| *s != start_slot);
     rec.vertex_buffers.push((start_slot, mapped.clone()));
+    for (idx, (host_vb, guest_vb)) in mapped.iter().zip(slice.iter()).enumerate() {
+        rec.guest_vertex_buffers
+            .insert(start_slot + idx as u32, (*host_vb, *guest_vb));
+    }
     if let Some(seg) = rec.active_segment() {
         if seg.kind == CommandListKind::Graphics {
             let cmd = seg.id;
@@ -12123,13 +12909,16 @@ mod tests {
             graphics_pso: None,
             bound_graphics_variant: None,
             topology: None,
+            raw_topology: 0,
             descriptor_heaps: Vec::new(),
             viewports: Vec::new(),
             scissors: Vec::new(),
             stencil_ref: None,
             blend_factor: None,
             vertex_buffers: Vec::new(),
+            guest_vertex_buffers: BTreeMap::new(),
             index_buffer: None,
+            guest_index_buffer: None,
             last_error: None,
             ext_slot_131: None,
             ext_slot_132: None,
@@ -12196,6 +12985,7 @@ mod tests {
                 offset: 0,
                 format: gantry_host_api::pipeline::VertexFormat::Uint32x2,
             }],
+            per_instance_slots: Vec::new(),
             render_targets: vec![gantry_host_api::pipeline::RenderTargetState {
                 format: Format::R8G8B8A8Unorm,
                 blend: gantry_host_api::pipeline::BlendState::alpha(),
@@ -12286,7 +13076,7 @@ mod tests {
         let formatted = crate::trace::format_cmdlist_draw_diag(&indexed);
         assert_eq!(
             formatted,
-            "[nyxia-d3d12] cmdlist_draw ordinal=7 kind=indexed count=36 instances=4 first=12 base_vertex=-3 pso=true root_sig=true rtvs=2 dsv=true vbs=0x23 ib=true vp=1 sc=2 roots={const=1,desc=2,tbl=1} cull=back front_ccw=true depth_test=true stencil_test=true stencil_ref=90 blend0=true wmask0=0x7 int_vfmt=true rtv0=3840x2160 vp0=0,0,3840x2160 sc0=0,0,3840x2160 rtv0_tex=4294967307"
+            "[nyxia-d3d12] cmdlist_draw ordinal=7 kind=indexed count=36 instances=4 first=12 base_vertex=-3 pso=true root_sig=true rtvs=2 dsv=true vbs=0x23 ib=true vp=1 sc=2 roots={const=1,desc=2,tbl=1} cull=back front_ccw=true depth_test=true stencil_test=true stencil_ref=90 blend0=true wmask0=0x7 int_vfmt=true raw_topo=0 rtv0=3840x2160 vp0=0,0,3840x2160 sc0=0,0,3840x2160 rtv0_tex=4294967307"
         );
     }
 
@@ -12964,6 +13754,7 @@ mod tests {
             vs_words,
             ps_words,
             vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
             render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
                 Format::R8G8B8A8Unorm,
             )],
@@ -13935,6 +14726,7 @@ mod tests {
             vs_words,
             ps_words,
             vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
             render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
                 Format::R8G8B8A8Unorm,
             )],
@@ -16877,5 +17669,909 @@ mod tests {
         drop(fail_uma);
         assert_eq!(fail_destroyed.load(Ordering::Relaxed), 0);
         assert_eq!(fail_dropped_pins.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn f16_conversion_roundtrip_and_edge_cases() {
+        // Signed zeros, exact normals, subnormal, infinities, NaN.
+        assert_eq!(f16_to_f32(0x0000).to_bits(), 0.0f32.to_bits());
+        assert_eq!(f16_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+
+        for val in [1.0f32, -1.0, 0.5, 2.5, 65504.0, -65504.0, 0.00006103515625] {
+            let h = f32_to_f16(val);
+            assert_eq!(f16_to_f32(h), val, "roundtrip failed for {val}");
+        }
+
+        // Smallest positive subnormal f16 = 2^-24.
+        let min_sub = f16_to_f32(0x0001);
+        assert_eq!(min_sub, 2.0f32.powi(-24));
+        assert_eq!(f32_to_f16(min_sub), 0x0001);
+
+        // Overflow -> Inf, NaN -> quiet NaN.
+        assert_eq!(f32_to_f16(100_000.0), 0x7C00);
+        assert_eq!(f32_to_f16(-100_000.0), 0xFC00);
+        assert!(f16_to_f32(0x7C00).is_infinite() && f16_to_f32(0x7C00).is_sign_positive());
+        assert!(f16_to_f32(0xFC00).is_infinite() && f16_to_f32(0xFC00).is_sign_negative());
+        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+    }
+
+    #[test]
+    fn expand_rectlist_vertex_data_float_half_norm_and_bounds() {
+        // Layout (stride 28 bytes):
+        //  0.. 8: Float32x2 (pos)
+        //  8..12: Float16x2 (uv)
+        // 12..16: Unorm8x4  (color)
+        // 16..18: Snorm8x2  (nrm8)
+        // 18..22: Unorm16x2 (u16n)
+        // 22..24: Snorm16   (s16n)
+        // 24..28: Uint32    (tag - preserved from v0)
+        // Plus an out-of-stride element at offset 26 (Float32 reaches 30 > 28) which must not panic.
+        let elems = vec![
+            VertexElement::new(0, 0, 0, VertexFormat::Float32x2),
+            VertexElement::new(1, 0, 8, VertexFormat::Float16x2),
+            VertexElement::new(2, 0, 12, VertexFormat::Unorm8x4),
+            VertexElement::new(3, 0, 16, VertexFormat::Snorm8x2),
+            VertexElement::new(4, 0, 18, VertexFormat::Unorm16x2),
+            VertexElement::new(5, 0, 22, VertexFormat::Snorm16),
+            VertexElement::new(6, 0, 24, VertexFormat::Uint32),
+            VertexElement::new(7, 0, 26, VertexFormat::Float32),
+        ];
+        let stride = 28usize;
+        let encode = |pos: [f32; 2],
+                      uv: [f32; 2],
+                      rgba: [u8; 4],
+                      sn8: [i8; 2],
+                      un16: [u16; 2],
+                      sn16: i16,
+                      tag: u32| {
+            let mut v = vec![0u8; stride];
+            v[0..4].copy_from_slice(&pos[0].to_le_bytes());
+            v[4..8].copy_from_slice(&pos[1].to_le_bytes());
+            v[8..10].copy_from_slice(&f32_to_f16(uv[0]).to_le_bytes());
+            v[10..12].copy_from_slice(&f32_to_f16(uv[1]).to_le_bytes());
+            v[12..16].copy_from_slice(&rgba);
+            v[16] = sn8[0] as u8;
+            v[17] = sn8[1] as u8;
+            v[18..20].copy_from_slice(&un16[0].to_le_bytes());
+            v[20..22].copy_from_slice(&un16[1].to_le_bytes());
+            v[22..24].copy_from_slice(&sn16.to_le_bytes());
+            v[24..28].copy_from_slice(&tag.to_le_bytes());
+            v
+        };
+        let mut src = Vec::new();
+        // Rectangle corners: v0=(0,0), v1=(10,0), v2=(10,20) => v3=(0,20)
+        src.extend_from_slice(&encode(
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [10, 200, 0, 255],
+            [-128, 50],
+            [1000, 60000],
+            -32768,
+            0xDEAD_BEEF,
+        ));
+        src.extend_from_slice(&encode(
+            [10.0, 0.0],
+            [1.0, 0.0],
+            [10, 50, 200, 255],
+            [0, 10],
+            [0, 1000],
+            0,
+            0x1111_1111,
+        ));
+        src.extend_from_slice(&encode(
+            [10.0, 20.0],
+            [1.0, 1.0],
+            [20, 200, 100, 255],
+            [10, 120],
+            [2000, 50000],
+            1000,
+            0x2222_2222,
+        ));
+
+        let out = expand_rectlist_vertex_data(&src, stride, 1, &elems).expect("expand");
+        assert_eq!(out.len(), 6 * stride);
+        let v0 = &src[0..stride];
+        let v1 = &src[stride..2 * stride];
+        let v2 = &src[2 * stride..3 * stride];
+        // Verify emitted order: (v0, v1, v2, v0, v2, v3)
+        assert_eq!(&out[0..stride], v0);
+        assert_eq!(&out[stride..2 * stride], v1);
+        assert_eq!(&out[2 * stride..3 * stride], v2);
+        assert_eq!(&out[3 * stride..4 * stride], v0);
+        assert_eq!(&out[4 * stride..5 * stride], v2);
+        let v3 = &out[5 * stride..6 * stride];
+        assert_eq!(f32::from_le_bytes(v3[0..4].try_into().unwrap()), 0.0);
+        assert_eq!(f32::from_le_bytes(v3[4..8].try_into().unwrap()), 20.0);
+        assert_eq!(f16_to_f32(u16::from_le_bytes([v3[8], v3[9]])), 0.0);
+        assert_eq!(f16_to_f32(u16::from_le_bytes([v3[10], v3[11]])), 1.0);
+        // Unorm8x4 clamped to [0, 255]: [10+20-10=20, 200+200-50=350->255, 0+100-200=-100->0, 255]
+        assert_eq!(&v3[12..16], &[20, 255, 0, 255]);
+        // Snorm8x2 clamped to [-127, 127]: [-127+10-0=-117, 50+120-10=160->127]
+        assert_eq!(v3[16] as i8, -117);
+        assert_eq!(v3[17] as i8, 127);
+        // Unorm16x2 clamped to [0, 65535]: [3000, 65535]
+        assert_eq!(u16::from_le_bytes([v3[18], v3[19]]), 3000);
+        assert_eq!(u16::from_le_bytes([v3[20], v3[21]]), 65535);
+        // Snorm16 clamped to [-32767, 32767]: [-32767+1000-0=-31767]
+        assert_eq!(i16::from_le_bytes([v3[22], v3[23]]), -31767);
+        // Uint32 tag preserved from v0
+        assert_eq!(
+            u32::from_le_bytes(v3[24..28].try_into().unwrap()),
+            0xDEAD_BEEF
+        );
+    }
+
+    struct TopoCaptureHost {
+        inner: gantry_host_api::mock::MockHost,
+        features: gantry_host_api::device::Features,
+        events: Mutex<Vec<String>>,
+        uploaded_buffers: Mutex<HashMap<BufferId, Vec<u8>>>,
+        destroyed_buffers: Mutex<Vec<BufferId>>,
+        wait_idle_calls: AtomicUsize,
+    }
+
+    impl TopoCaptureHost {
+        fn new() -> Self {
+            let inner = gantry_host_api::mock::MockHost::new();
+            let features = inner.features().clone();
+            Self {
+                inner,
+                features,
+                events: Mutex::new(Vec::new()),
+                uploaded_buffers: Mutex::new(HashMap::new()),
+                destroyed_buffers: Mutex::new(Vec::new()),
+                wait_idle_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl HostGpu for TopoCaptureHost {
+        fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+            self.inner.device_info()
+        }
+        fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn features(&self) -> &gantry_host_api::device::Features {
+            &self.features
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(id)
+        }
+        fn destroy_buffer(&self, id: BufferId) {
+            self.destroyed_buffers.lock().unwrap().push(id);
+            self.inner.destroy_buffer(id);
+        }
+        fn buffer_address(&self, id: BufferId) -> GpuResult<u64> {
+            self.inner.buffer_address(id)
+        }
+        fn map_buffer(
+            &self,
+            id: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+            self.inner.map_buffer(id, offset, size)
+        }
+        fn unmap_buffer(&self, mut range: gantry_host_api::resource::MappedRange<'_>) {
+            let buf_id = range.buffer();
+            let mut copy = vec![0u8; range.len() as usize];
+            let _ = range.read(0, &mut copy);
+            self.uploaded_buffers.lock().unwrap().insert(buf_id, copy);
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(
+            &self,
+            desc: &gantry_host_api::resource::TextureDesc,
+        ) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn texture_desc(&self, id: TextureId) -> GpuResult<gantry_host_api::resource::TextureDesc> {
+            self.inner.texture_desc(id)
+        }
+        fn destroy_texture(&self, id: TextureId) {
+            self.inner.destroy_texture(id);
+        }
+        fn create_texture_view(
+            &self,
+            desc: &gantry_host_api::resource::TextureViewDesc,
+        ) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, id: TextureViewId) {
+            self.inner.destroy_texture_view(id);
+        }
+        fn create_descriptor_heap(
+            &self,
+            desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+        ) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, id: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(id);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn copy_descriptors(
+            &self,
+            copies: &[gantry_host_api::descriptor::DescriptorCopy],
+        ) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+        ) -> GpuResult<gantry_host_api::RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, id: gantry_host_api::RootSignatureId) {
+            self.inner.destroy_root_signature(id);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(id);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(id);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn reset_command_list(&self, id: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(id)
+        }
+        fn destroy_command_list(&self, id: CommandListId) {
+            self.inner.destroy_command_list(id);
+        }
+        fn begin_command_list(&self, id: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(id)
+        }
+        fn end_command_list(&self, id: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(id)
+        }
+        fn barriers(&self, cmd: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(cmd, barriers)
+        }
+        fn copy_buffer(&self, cmd: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(cmd, copy)
+        }
+        fn copy_texture(&self, cmd: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(cmd, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            cmd: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(cmd, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            cmd: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(cmd, copy)
+        }
+        fn clear_render_target(
+            &self,
+            cmd: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(cmd, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            cmd: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(cmd, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            cmd: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(cmd, desc)
+        }
+        fn end_render_pass(&self, cmd: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(cmd)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            cmd: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(cmd, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            cmd: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(cmd, pipeline)
+        }
+        fn set_root_constants(
+            &self,
+            cmd: CommandListId,
+            constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_root_constants(cmd, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            cmd: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(cmd, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            cmd: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(cmd, table)
+        }
+        fn set_viewports(&self, cmd: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(cmd, viewports)
+        }
+        fn set_scissors(&self, cmd: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(cmd, scissors)
+        }
+        fn set_vertex_buffers(
+            &self,
+            cmd: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.events.lock().unwrap().push(format!(
+                "set_vb slot={first_slot} buf={}",
+                opaque_buffer_id(views[0].buffer)
+            ));
+            self.inner.set_vertex_buffers(cmd, first_slot, views)
+        }
+        fn set_index_buffer(&self, cmd: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.events.lock().unwrap().push(format!(
+                "set_ib buf={} fmt={:?}",
+                opaque_buffer_id(view.buffer),
+                view.format
+            ));
+            self.inner.set_index_buffer(cmd, view)
+        }
+        fn draw(&self, cmd: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.events.lock().unwrap().push(format!(
+                "draw vc={} ic={} fv={} fi={}",
+                args.vertex_count, args.instance_count, args.first_vertex, args.first_instance
+            ));
+            self.inner.draw(cmd, args)
+        }
+        fn draw_indexed(&self, cmd: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.events.lock().unwrap().push(format!(
+                "draw_idx ic={} inst={} fi={} bv={} finst={}",
+                args.index_count,
+                args.instance_count,
+                args.first_index,
+                args.base_vertex,
+                args.first_instance
+            ));
+            self.inner.draw_indexed(cmd, args)
+        }
+        fn dispatch(&self, cmd: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(cmd, args)
+        }
+        fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial)
+        }
+        fn destroy_fence(&self, id: FenceId) {
+            self.inner.destroy_fence(id);
+        }
+        fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(id)
+        }
+        fn wait_fence(&self, id: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.inner.wait_fence(id, value, timeout_ns)
+        }
+        fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.wait_idle_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(
+            &self,
+            desc: &gantry_host_api::swapchain::SwapchainDesc,
+        ) -> GpuResult<gantry_host_api::SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+        ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            image: gantry_host_api::swapchain::AcquiredImage,
+        ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: gantry_host_api::SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+    }
+
+    fn make_topo_test_env(
+        is_xbox: bool,
+        query: Option<crate::exports::VirtualAllocationQueryCallback>,
+        vertices: Vec<VertexElement>,
+        per_instance_slots: Vec<u32>,
+    ) -> (
+        Arc<TopoCaptureHost>,
+        Arc<BufferAddressRegistry>,
+        ComPtr<ID3D12GraphicsCommandList>,
+        ComPtr<ID3D12PipelineState>,
+    ) {
+        let host = Arc::new(TopoCaptureHost::new());
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let uma_importer = query.map(|q| {
+            Arc::new(UmaAutoImporter::new(
+                Arc::clone(&host_dyn),
+                Arc::clone(&buffer_addrs),
+                Some(q),
+                None,
+                is_xbox,
+            ))
+        });
+        let cl = new_command_list_with_vtbl(
+            &CMDLIST_VTBL,
+            Arc::clone(&host_dyn),
+            Arc::new(DescriptorRegistry::default()),
+            Arc::clone(&buffer_addrs),
+            Arc::new(DualDepthUavRegistry::default()),
+            uma_importer,
+            0,
+            std::ptr::null_mut(),
+            is_xbox,
+        )
+        .expect("cmdlist");
+        let rs_id = host_dyn
+            .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+            .unwrap();
+        let tmpl = GraphicsPipelineTemplate {
+            root_signature: rs_id,
+            vs_words: Arc::new(vec![0u32; 1]),
+            ps_words: Arc::new(vec![0u32; 1]),
+            vertices,
+            per_instance_slots,
+            render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
+                Format::R8G8B8A8Unorm,
+            )],
+            depth_format: None,
+            depth: gantry_host_api::pipeline::DepthState::default(),
+            raster: gantry_host_api::pipeline::RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: None,
+            fragment_subgroup_size: None,
+            variants: Mutex::new(HashMap::new()),
+        };
+        let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
+        let rt_tex = host_dyn
+            .create_texture(&gantry_host_api::resource::TextureDesc::texture_2d(
+                1,
+                1,
+                Format::R8G8B8A8Unorm,
+                gantry_host_api::resource::TextureUsage {
+                    render_target: true,
+                    ..gantry_host_api::resource::TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let rt_view = host_dyn
+            .create_texture_view(&gantry_host_api::resource::TextureViewDesc::level_zero(
+                rt_tex,
+                Format::R8G8B8A8Unorm,
+            ))
+            .unwrap();
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            rec.bound_rtvs.push(rt_view);
+            rec.bound_rtv0_dims = Some((1, 1));
+            rec.bound_rtv0_tex_id = Some(rt_tex);
+        }
+        unsafe { ((*cl.vtbl).set_pipeline_state)(cl.as_void_ptr(), pso.as_void_ptr()) };
+        (host, buffer_addrs, cl, pso)
+    }
+
+    #[test]
+    fn xbox_rectlist_instanced_expands_multi_slot_skips_per_instance_and_restores_vb() {
+        // Slot 0: Float32x2 pos (per-vertex), Slot 1: Float32x2 uv (per-vertex), Slot 2: Float32 inst (per-instance).
+        let mut vb0: Vec<u8> = Vec::new();
+        for [x, y] in [[0.0f32, 0.0], [2.0, 0.0], [2.0, 3.0]] {
+            vb0.extend_from_slice(&x.to_le_bytes());
+            vb0.extend_from_slice(&y.to_le_bytes());
+        }
+        let mut vb1: Vec<u8> = Vec::new();
+        for [u, v] in [[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0]] {
+            vb1.extend_from_slice(&u.to_le_bytes());
+            vb1.extend_from_slice(&v.to_le_bytes());
+        }
+        let vb2 = [1.0f32, 2.0, 3.0]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<u8>>();
+        let ranges = vec![
+            (vb0.as_ptr() as u64, vb0.len() as u64),
+            (vb1.as_ptr() as u64, vb1.len() as u64),
+            (vb2.as_ptr() as u64, vb2.len() as u64),
+        ];
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+            ranges
+                .iter()
+                .find(|(b, s)| addr >= *b as usize && addr < (*b + *s) as usize)
+                .map(|(b, s)| crate::exports::GuestVirtualAllocation {
+                    allocation_base: *b as usize,
+                    allocation_size: *s as usize,
+                    region_base: *b as usize,
+                    region_size: *s as usize,
+                    committed: true,
+                    protection: 0x04, // PAGE_READWRITE
+                })
+        });
+        let (host, buffer_addrs, cl, _pso) = make_topo_test_env(
+            true,
+            Some(query),
+            vec![
+                VertexElement::new(0, 0, 0, VertexFormat::Float32x2),
+                VertexElement::new(1, 1, 0, VertexFormat::Float32x2),
+                VertexElement::new(2, 2, 0, VertexFormat::Float32),
+            ],
+            vec![2],
+        );
+        let h_vb0 = host
+            .create_buffer(
+                &BufferDesc::new(
+                    vb0.len() as u64,
+                    BufferUsage {
+                        vertex: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .unwrap();
+        let h_vb1 = host
+            .create_buffer(
+                &BufferDesc::new(
+                    vb1.len() as u64,
+                    BufferUsage {
+                        vertex: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .unwrap();
+        let h_vb2 = host
+            .create_buffer(
+                &BufferDesc::new(
+                    vb2.len() as u64,
+                    BufferUsage {
+                        vertex: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .unwrap();
+        buffer_addrs.insert(vb0.as_ptr() as u64, vb0.len() as u64, h_vb0);
+        buffer_addrs.insert(vb1.as_ptr() as u64, vb1.len() as u64, h_vb1);
+        buffer_addrs.insert(vb2.as_ptr() as u64, vb2.len() as u64, h_vb2);
+        let views = [
+            D3D12_VERTEX_BUFFER_VIEW {
+                buffer_location: vb0.as_ptr() as u64,
+                size_in_bytes: vb0.len() as u32,
+                stride_in_bytes: 8,
+            },
+            D3D12_VERTEX_BUFFER_VIEW {
+                buffer_location: vb1.as_ptr() as u64,
+                size_in_bytes: vb1.len() as u32,
+                stride_in_bytes: 8,
+            },
+            D3D12_VERTEX_BUFFER_VIEW {
+                buffer_location: vb2.as_ptr() as u64,
+                size_in_bytes: vb2.len() as u32,
+                stride_in_bytes: 4,
+            },
+        ];
+        unsafe {
+            ((*cl.vtbl).ia_set_vertex_buffers)(cl.as_void_ptr(), 0, 3, views.as_ptr());
+            ((*cl.vtbl).ia_set_primitive_topology)(
+                cl.as_void_ptr(),
+                D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST,
+            );
+            ((*cl.vtbl).draw_instanced)(cl.as_void_ptr(), 3, 2, 0, 1);
+        }
+
+        // Only slots 0 and 1 got temp buffers (slot 2 per-instance untouched).
+        assert_eq!(host.uploaded_buffers.lock().unwrap().len(), 2);
+        let events = host.events.lock().unwrap().clone();
+        assert!(events.iter().any(|e| e == "draw vc=6 ic=2 fv=0 fi=1"));
+        assert_eq!(
+            events[events.len() - 2],
+            format!("set_vb slot=0 buf={}", opaque_buffer_id(h_vb0))
+        );
+        assert_eq!(
+            events[events.len() - 1],
+            format!("set_vb slot=1 buf={}", opaque_buffer_id(h_vb1))
+        );
+        assert_eq!(cl.state.recording.lock().unwrap().scratch_buffers.len(), 2);
+        assert_eq!(cl.state.recording.lock().unwrap().raw_topology, 17);
+
+        // Verify v3 position in uploaded slot-0 buffer is (0, 3).
+        let buf_ids: Vec<BufferId> = cl.state.recording.lock().unwrap().scratch_buffers.clone();
+        let data0 = host
+            .uploaded_buffers
+            .lock()
+            .unwrap()
+            .get(&buf_ids[0])
+            .unwrap()
+            .clone();
+        assert_eq!(f32::from_le_bytes(data0[40..44].try_into().unwrap()), 0.0);
+        assert_eq!(f32::from_le_bytes(data0[44..48].try_into().unwrap()), 3.0);
+        let data1 = host
+            .uploaded_buffers
+            .lock()
+            .unwrap()
+            .get(&buf_ids[1])
+            .unwrap()
+            .clone();
+        assert_eq!(f32::from_le_bytes(data1[40..44].try_into().unwrap()), 0.0);
+        assert_eq!(f32::from_le_bytes(data1[44..48].try_into().unwrap()), 1.0);
+
+        // Close + Reset waits for idle before destroying temp scratch buffers.
+        assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            unsafe {
+                ((*cl.vtbl).reset)(cl.as_void_ptr(), std::ptr::null_mut(), std::ptr::null_mut())
+            },
+            S_OK
+        );
+        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(host.destroyed_buffers.lock().unwrap().len(), 2);
+        assert_eq!(cl.state.recording.lock().unwrap().raw_topology, 0);
+    }
+
+    #[test]
+    fn xbox_rectlist_instanced_non_readable_vb_falls_back_to_triangle_list() {
+        let (host, _addrs, cl, _pso) = make_topo_test_env(true, None, Vec::new(), Vec::new());
+        unsafe {
+            ((*cl.vtbl).ia_set_primitive_topology)(
+                cl.as_void_ptr(),
+                D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST,
+            );
+            ((*cl.vtbl).draw_instanced)(cl.as_void_ptr(), 3, 1, 0, 0);
+        }
+        assert!(host.uploaded_buffers.lock().unwrap().is_empty());
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["draw vc=3 ic=1 fv=0 fi=0"]
+        );
+    }
+
+    #[test]
+    fn xbox_rectlist_indexed_u16_and_u32_expands_with_base_vertex_and_restores_vb() {
+        // 4 vertices; index triple (1, 2, 3) with base_vertex = -1 gathers (0, 1, 2).
+        let mut vb: Vec<u8> = Vec::new();
+        for [x, y] in [[0.0f32, 0.0], [5.0, 0.0], [5.0, 7.0], [99.0, 99.0]] {
+            vb.extend_from_slice(&x.to_le_bytes());
+            vb.extend_from_slice(&y.to_le_bytes());
+        }
+        let ib16: Vec<u8> = [1u16, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
+        let ib32: Vec<u8> = [1u32, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
+        for (ib_bytes, dxgi_fmt) in [
+            (ib16, crate::types::DXGI_FORMAT_R16_UINT),
+            (ib32, crate::types::DXGI_FORMAT_R32_UINT),
+        ] {
+            let ranges = vec![
+                (vb.as_ptr() as u64, vb.len() as u64),
+                (ib_bytes.as_ptr() as u64, ib_bytes.len() as u64),
+            ];
+            let query: crate::exports::VirtualAllocationQueryCallback =
+                Arc::new(move |addr: usize| {
+                    ranges
+                        .iter()
+                        .find(|(b, s)| addr >= *b as usize && addr < (*b + *s) as usize)
+                        .map(|(b, s)| crate::exports::GuestVirtualAllocation {
+                            allocation_base: *b as usize,
+                            allocation_size: *s as usize,
+                            region_base: *b as usize,
+                            region_size: *s as usize,
+                            committed: true,
+                            protection: 0x04,
+                        })
+                });
+            let (host, buffer_addrs, cl, _pso) = make_topo_test_env(
+                true,
+                Some(query),
+                vec![VertexElement::new(0, 0, 0, VertexFormat::Float32x2)],
+                Vec::new(),
+            );
+            let h_vb = host
+                .create_buffer(&BufferDesc::new(
+                    vb.len() as u64,
+                    BufferUsage {
+                        vertex: true,
+                        ..BufferUsage::NONE
+                    },
+                ))
+                .unwrap();
+            let h_ib = host
+                .create_buffer(&BufferDesc::new(
+                    ib_bytes.len() as u64,
+                    BufferUsage {
+                        index: true,
+                        ..BufferUsage::NONE
+                    },
+                ))
+                .unwrap();
+            buffer_addrs.insert(vb.as_ptr() as u64, vb.len() as u64, h_vb);
+            buffer_addrs.insert(ib_bytes.as_ptr() as u64, ib_bytes.len() as u64, h_ib);
+            let vbv = D3D12_VERTEX_BUFFER_VIEW {
+                buffer_location: vb.as_ptr() as u64,
+                size_in_bytes: vb.len() as u32,
+                stride_in_bytes: 8,
+            };
+            let ibv = D3D12_INDEX_BUFFER_VIEW {
+                buffer_location: ib_bytes.as_ptr() as u64,
+                size_in_bytes: ib_bytes.len() as u32,
+                format: dxgi_fmt,
+            };
+            unsafe {
+                ((*cl.vtbl).ia_set_vertex_buffers)(cl.as_void_ptr(), 0, 1, &vbv);
+                ((*cl.vtbl).ia_set_index_buffer)(cl.as_void_ptr(), &ibv);
+                ((*cl.vtbl).ia_set_primitive_topology)(
+                    cl.as_void_ptr(),
+                    D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST,
+                );
+                ((*cl.vtbl).draw_indexed_instanced)(cl.as_void_ptr(), 3, 1, 0, -1, 0);
+            }
+            let events = host.events.lock().unwrap().clone();
+            assert!(events.iter().any(|e| e == "draw vc=6 ic=1 fv=0 fi=0"));
+            assert_eq!(
+                events.last().unwrap(),
+                &format!("set_vb slot=0 buf={}", opaque_buffer_id(h_vb))
+            );
+            let buf_id = cl.state.recording.lock().unwrap().scratch_buffers[0];
+            let data = host
+                .uploaded_buffers
+                .lock()
+                .unwrap()
+                .get(&buf_id)
+                .unwrap()
+                .clone();
+            assert_eq!(f32::from_le_bytes(data[40..44].try_into().unwrap()), 0.0);
+            assert_eq!(f32::from_le_bytes(data[44..48].try_into().unwrap()), 7.0);
+        }
+    }
+
+    #[test]
+    fn xbox_quadlist_instanced_generates_indices_and_restores_ib() {
+        let (host, buffer_addrs, cl, _pso) = make_topo_test_env(true, None, Vec::new(), Vec::new());
+        let h_ib = host
+            .create_buffer(&BufferDesc::new(
+                16,
+                BufferUsage {
+                    index: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+            .unwrap();
+        buffer_addrs.insert(0x4000_0000, 16, h_ib);
+        let orig_ib = D3D12_INDEX_BUFFER_VIEW {
+            buffer_location: 0x4000_0000,
+            size_in_bytes: 16,
+            format: crate::types::DXGI_FORMAT_R16_UINT,
+        };
+        unsafe {
+            ((*cl.vtbl).ia_set_index_buffer)(cl.as_void_ptr(), &orig_ib);
+            ((*cl.vtbl).ia_set_primitive_topology)(
+                cl.as_void_ptr(),
+                D3D_PRIMITIVE_TOPOLOGY_XBOX_QUADLIST,
+            );
+            // 2 quads (8 vertices) with start_vertex = 4 -> base_vertex = 4, 12 indices.
+            ((*cl.vtbl).draw_instanced)(cl.as_void_ptr(), 8, 3, 4, 2);
+        }
+        let events = host.events.lock().unwrap().clone();
+        assert!(
+            events
+                .iter()
+                .any(|e| e == "draw_idx ic=12 inst=3 fi=0 bv=4 finst=2")
+        );
+        assert_eq!(
+            events.last().unwrap(),
+            &format!("set_ib buf={} fmt=Uint16", opaque_buffer_id(h_ib))
+        );
+        let ib_buf = cl.state.recording.lock().unwrap().scratch_buffers[0];
+        let raw = host
+            .uploaded_buffers
+            .lock()
+            .unwrap()
+            .get(&ib_buf)
+            .unwrap()
+            .clone();
+        let indices: Vec<u32> = raw
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(indices, vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+    }
+
+    #[test]
+    fn windows_cmdlist_does_not_lower_xbox_rectlist_or_quadlist() {
+        let (host, _addrs, cl, _pso) = make_topo_test_env(false, None, Vec::new(), Vec::new());
+        unsafe {
+            ((*cl.vtbl).ia_set_primitive_topology)(
+                cl.as_void_ptr(),
+                D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST,
+            );
+            ((*cl.vtbl).draw_instanced)(cl.as_void_ptr(), 3, 1, 0, 0);
+            ((*cl.vtbl).ia_set_primitive_topology)(
+                cl.as_void_ptr(),
+                D3D_PRIMITIVE_TOPOLOGY_XBOX_QUADLIST,
+            );
+            ((*cl.vtbl).draw_instanced)(cl.as_void_ptr(), 4, 1, 0, 0);
+        }
+        assert!(host.uploaded_buffers.lock().unwrap().is_empty());
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["draw vc=3 ic=1 fv=0 fi=0", "draw vc=4 ic=1 fv=0 fi=0"]
+        );
     }
 }
