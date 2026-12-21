@@ -3,10 +3,13 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use gantry_host_api::descriptor::Descriptor;
+use gantry_host_api::descriptor::{
+    AddressMode, BorderColor, BufferView, CompareOp, Descriptor, DescriptorRange, Filter,
+    SamplerBorder, SamplerDesc, SamplerReduction,
+};
 use gantry_host_api::resource::{Format, MemoryClass};
 use gantry_host_api::{DescriptorHeapId, HeapId, HostGpu, TextureId, TextureViewId};
 
@@ -15,7 +18,10 @@ use crate::com::{
     IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12DEVICE_CHILD, IID_ID3D12HEAP, IID_ID3D12OBJECT,
     IID_ID3D12PAGEABLE, IUnknownVtbl, S_OK, unknown_vtbl,
 };
+use crate::exports::{GuestMemoryPinner, VirtualAllocationQueryCallback};
 use crate::placement::PlacementBacking;
+use crate::resource::{is_committed_writable_guest_range, is_readable_page_protection};
+use crate::trace::trace_xbox_desc_mirror;
 use crate::types::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -44,13 +50,251 @@ pub const MAX_DESCRIPTOR_HEAP_DESCRIPTORS: u32 = 1 << 21;
 
 const _: () = assert!(MAX_DESCRIPTOR_HEAP_DESCRIPTORS <= MAX_DESCRIPTOR_GPU_HANDLE_SLOTS);
 
+/// 64-bit magic identifying a Nyxia-owned 32-byte opaque Xbox CPU descriptor token (`"NYXDESC1"`).
+pub const XBOX_DESC_TOKEN_MAGIC: u64 = 0x4E59_5844_4553_4331;
+
+/// Golden-ratio constant mixed into the 32-byte descriptor token integrity checksum.
+const XBOX_DESC_TOKEN_CHECKSUM_KEY: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Bounded capacity of the device-scoped immutable Xbox descriptor token table.
+pub const MAX_XBOX_DESC_TOKENS: usize = 2_000_000;
+
+/// Maximum region-walk iterations when scanning a placed guest descriptor heap range.
+const MAX_PLACED_SCAN_STEPS: usize = 1 << 16;
+
+/// Compute the 64-bit integrity checksum for a 32-byte Xbox CPU descriptor token.
+#[inline]
+pub(crate) const fn xbox_desc_token_checksum(w0: u64, w1: u64) -> u64 {
+    w0 ^ w1.rotate_left(17) ^ XBOX_DESC_TOKEN_CHECKSUM_KEY
+}
+
+/// Encode `(token_id, generation)` into a 32-byte `[u64; 4]` opaque Xbox CPU descriptor token.
+#[inline]
+pub(crate) const fn encode_xbox_desc_token(token_id: u32, generation: u32) -> [u64; 4] {
+    let w0 = XBOX_DESC_TOKEN_MAGIC;
+    let w1 = (token_id as u64) | ((generation as u64) << 32);
+    let w2 = xbox_desc_token_checksum(w0, w1);
+    [w0, w1, w2, 0]
+}
+
+/// Decode and integrity-check a 32-byte `[u64; 4]` opaque Xbox CPU descriptor token.
+///
+/// Returns `(token_id, generation, packed_w1)` on success.
+#[inline]
+pub(crate) const fn decode_xbox_desc_token(words: [u64; 4]) -> Option<(u32, u32, u64)> {
+    let [w0, w1, w2, w3] = words;
+    if w0 != XBOX_DESC_TOKEN_MAGIC || w1 == 0 || w3 != 0 {
+        return None;
+    }
+    if w2 != xbox_desc_token_checksum(w0, w1) {
+        return None;
+    }
+    let token_id = w1 as u32;
+    let generation = (w1 >> 32) as u32;
+    if token_id == 0 || generation == 0 {
+        return None;
+    }
+    Some((token_id, generation, w1))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DescriptorKey {
+    Buffer(BufferView),
+    Texture(TextureViewId),
+    StorageTexture(TextureViewId),
+    Sampler {
+        filter: Filter,
+        mip_filter: Filter,
+        address_u: AddressMode,
+        address_v: AddressMode,
+        address_w: AddressMode,
+        mip_lod_bias_bits: u32,
+        max_anisotropy: u32,
+        compare: Option<CompareOp>,
+        min_lod_bits: u32,
+        max_lod_bits: u32,
+        border_color: BorderColor,
+    },
+    SamplerEx {
+        min_filter: Filter,
+        mag_filter: Filter,
+        mip_filter: Filter,
+        reduction: SamplerReduction,
+        address_u: AddressMode,
+        address_v: AddressMode,
+        address_w: AddressMode,
+        mip_lod_bias_bits: u32,
+        max_anisotropy: u32,
+        compare: Option<CompareOp>,
+        min_lod_bits: u32,
+        max_lod_bits: u32,
+        border: SamplerBorder,
+    },
+}
+
+impl DescriptorKey {
+    fn from_descriptor(desc: Descriptor) -> Option<Self> {
+        match desc {
+            Descriptor::Buffer(bv) => Some(Self::Buffer(bv)),
+            Descriptor::Texture(id) => Some(Self::Texture(id)),
+            Descriptor::StorageTexture(id) => Some(Self::StorageTexture(id)),
+            Descriptor::Sampler(s) => Some(Self::Sampler {
+                filter: s.filter,
+                mip_filter: s.mip_filter,
+                address_u: s.address_u,
+                address_v: s.address_v,
+                address_w: s.address_w,
+                mip_lod_bias_bits: s.mip_lod_bias.to_bits(),
+                max_anisotropy: s.max_anisotropy,
+                compare: s.compare,
+                min_lod_bits: s.min_lod.to_bits(),
+                max_lod_bits: s.max_lod.to_bits(),
+                border_color: s.border_color,
+            }),
+            Descriptor::SamplerEx(s) => Some(Self::SamplerEx {
+                min_filter: s.min_filter,
+                mag_filter: s.mag_filter,
+                mip_filter: s.mip_filter,
+                reduction: s.reduction,
+                address_u: s.address_u,
+                address_v: s.address_v,
+                address_w: s.address_w,
+                mip_lod_bias_bits: s.mip_lod_bias.to_bits(),
+                max_anisotropy: s.max_anisotropy,
+                compare: s.compare,
+                min_lod_bits: s.min_lod.to_bits(),
+                max_lod_bits: s.max_lod.to_bits(),
+                border: s.border,
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DescriptorTokenKey {
+    heap_type: u32,
+    desc: DescriptorKey,
+    uav_subresource: Option<UavTextureSubresource>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DescriptorTokenRecord {
+    generation: u32,
+    heap_type: u32,
+    desc: Descriptor,
+    uav_subresource: Option<UavTextureSubresource>,
+}
+
+/// Process-wide monotonic generator producing unique non-zero per-registry token generations so
+/// tokens copied across separate devices never alias.
+static NEXT_TOKEN_REGISTRY_GEN: AtomicU32 = AtomicU32::new(1);
+
+fn allocate_registry_generation() -> u32 {
+    loop {
+        let cur = NEXT_TOKEN_REGISTRY_GEN.load(Ordering::Relaxed);
+        let next = if cur == u32::MAX { 1 } else { cur + 1 };
+        if NEXT_TOKEN_REGISTRY_GEN
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return cur;
+        }
+    }
+}
+
+/// Immutable append-only device-scoped token table with value deduplication.
+struct DescriptorTokenTable {
+    generation: u32,
+    records: Vec<DescriptorTokenRecord>,
+    dedup: HashMap<DescriptorTokenKey, u32>,
+}
+
+impl DescriptorTokenTable {
+    fn new() -> Self {
+        Self {
+            generation: allocate_registry_generation(),
+            records: Vec::new(),
+            dedup: HashMap::new(),
+        }
+    }
+
+    fn intern(
+        &mut self,
+        heap_type: u32,
+        desc: Descriptor,
+        uav_subresource: Option<UavTextureSubresource>,
+    ) -> Option<(u32, u32)> {
+        let key = DescriptorTokenKey {
+            heap_type,
+            desc: DescriptorKey::from_descriptor(desc)?,
+            uav_subresource,
+        };
+        if let Some(&token_id) = self.dedup.get(&key) {
+            return Some((token_id, self.generation));
+        }
+        if self.records.len() >= MAX_XBOX_DESC_TOKENS {
+            return None;
+        }
+        let token_id = u32::try_from(self.records.len() + 1).ok()?;
+        self.records.push(DescriptorTokenRecord {
+            generation: self.generation,
+            heap_type,
+            desc,
+            uav_subresource,
+        });
+        self.dedup.insert(key, token_id);
+        Some((token_id, self.generation))
+    }
+
+    fn resolve(
+        &self,
+        token_id: u32,
+        generation: u32,
+        expected_heap_type: u32,
+    ) -> Option<DescriptorTokenRecord> {
+        if generation != self.generation || token_id == 0 {
+            return None;
+        }
+        let rec = self.records.get((token_id - 1) as usize)?;
+        if rec.generation != generation || rec.heap_type != expected_heap_type {
+            return None;
+        }
+        Some(*rec)
+    }
+}
+
 /// One CPU-addressable 32-byte descriptor slot in a heap's backing storage.
 ///
-/// Host code never reads or interprets these bytes. The storage exists so a public
-/// `D3D12_CPU_DESCRIPTOR_HANDLE` value is a real, aligned, CPU-accessible address.
+/// Backed by four [`AtomicU64`] words so Xbox-origin opaque descriptor token writes and
+/// concurrent guest CPU reads/copies are data-race-free under Rust's memory model.
+/// On Windows-origin devices the words remain zero.
 #[repr(C, align(32))]
 pub(crate) struct CpuDescriptorSlotStorage {
-    bytes: [u8; DESCRIPTOR_HANDLE_INCREMENT],
+    words: [AtomicU64; 4],
+}
+
+impl CpuDescriptorSlotStorage {
+    #[inline]
+    fn zeroed() -> Self {
+        Self {
+            words: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+        }
+    }
+
+    #[inline]
+    fn write_words(&self, words: [u64; 4]) {
+        // Publish payload and checksum before the magic word with Release ordering.
+        self.words[3].store(words[3], Ordering::Relaxed);
+        self.words[2].store(words[2], Ordering::Relaxed);
+        self.words[1].store(words[1], Ordering::Relaxed);
+        self.words[0].store(words[0], Ordering::Release);
+    }
 }
 
 const _: () = assert!(
@@ -109,11 +353,34 @@ pub(crate) fn try_alloc_descriptor_heap_storage(
     storage
         .try_reserve_exact(count_usize)
         .map_err(|_| E_OUTOFMEMORY)?;
-    storage.resize_with(count_usize, || CpuDescriptorSlotStorage {
-        bytes: [0u8; DESCRIPTOR_HANDLE_INCREMENT],
-    });
+    storage.resize_with(count_usize, CpuDescriptorSlotStorage::zeroed);
     let mirror = try_alloc_descriptor_heap_mirror(count)?;
     Ok((storage.into_boxed_slice(), mirror))
+}
+
+/// Fallibly allocate the compact `last_synced` token-id array for an Xbox shader-visible heap.
+///
+/// Non-shader-visible, RTV/DSV, and Windows-origin heaps return an empty `Vec` (0 extra bytes).
+pub(crate) fn try_alloc_descriptor_heap_last_synced(
+    desc: &D3D12_DESCRIPTOR_HEAP_DESC,
+    allocate: bool,
+) -> Result<Vec<u64>, HRESULT> {
+    let shader_visible = desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0;
+    let shader_type = desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+        || desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    if !allocate || !shader_visible || !shader_type {
+        return Ok(Vec::new());
+    }
+    if desc.num_descriptors > MAX_DESCRIPTOR_HEAP_DESCRIPTORS {
+        return Err(E_OUTOFMEMORY);
+    }
+    let count = desc.num_descriptors as usize;
+    let mut last_synced = Vec::new();
+    last_synced
+        .try_reserve_exact(count)
+        .map_err(|_| E_OUTOFMEMORY)?;
+    last_synced.resize(count, 0u64);
+    Ok(last_synced)
 }
 
 /// Allocate a local descriptor-heap backing while cleaning up a created host heap on failure.
@@ -146,6 +413,7 @@ where
 ///
 /// Compatibility wrapper over [`try_alloc_descriptor_heap_backing_or_release`] retained for
 /// existing callers and tests.
+#[cfg(test)]
 pub(crate) fn try_alloc_descriptor_heap_storage_or_release<A, R>(
     count: u32,
     host_heap: Option<DescriptorHeapId>,
@@ -240,7 +508,7 @@ pub(crate) enum HeapCpuBacking {
 ///
 /// Stored in a sparse side table on [`HeapEntry`] so existing [`CpuDescriptorSlot::Shader`]
 /// matches remain unchanged and non-UAV heaps incur zero extra slot allocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UavTextureSubresource {
     /// First mip level addressed by the view.
     pub base_mip: u32,
@@ -260,6 +528,9 @@ pub struct HeapEntry {
     pub slots: RwLock<Vec<CpuDescriptorSlot>>,
     /// Sparse per-slot subresource metadata for `TEXTURE2D` / `TEXTURE2DARRAY` UAV views.
     uav_subresources: RwLock<HashMap<u32, UavTextureSubresource>>,
+    /// Compact packed `(token_id | (generation << 32))` mirror state for Xbox shader-visible
+    /// CBV/SRV/UAV and Sampler heaps; empty (0 bytes) for CPU-only, RTV/DSV, and Windows heaps.
+    last_synced: Mutex<Vec<u64>>,
     cpu_backing: HeapCpuBacking,
     com_ptr: AtomicUsize,
 }
@@ -391,8 +662,29 @@ impl HeapEntry {
             host_heap: None,
             slots: RwLock::new(Vec::new()),
             uav_subresources: RwLock::new(HashMap::new()),
+            last_synced: Mutex::new(Vec::new()),
             cpu_backing: HeapCpuBacking::Owned(Box::new([])),
             com_ptr: AtomicUsize::new(0),
+        }
+    }
+
+    /// Update the cached `last_synced` token word for `slot` when this heap tracks it.
+    ///
+    /// Lock order: caller may hold `slots`, never reverse (`last_synced` is a leaf lock).
+    #[inline]
+    pub(crate) fn set_last_synced_word(&self, slot: u32, packed_w1: u64) {
+        let mut guard = self.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = guard.get_mut(slot as usize) {
+            *entry = packed_w1;
+        }
+    }
+
+    /// Static heap kind label for bounded diagnostic tracing.
+    const fn trace_kind(&self) -> &'static str {
+        match self.desc.ty {
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => "cbv_srv_uav",
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => "sampler",
+            _ => "other",
         }
     }
 }
@@ -424,15 +716,48 @@ pub struct ResolvedCpuDescriptor {
     pub entry: Arc<HeapEntry>,
 }
 
-/// Device-owned registry mapping numeric heap IDs to [`HeapEntry`] records.
+/// Device-owned registry mapping numeric heap IDs to [`HeapEntry`] records and owning the
+/// Xbox-origin immutable CPU descriptor token table.
 pub struct DescriptorRegistry {
     next_id: AtomicU32,
     heaps: RwLock<HashMap<u32, Arc<HeapEntry>>>,
+    tokens: RwLock<DescriptorTokenTable>,
+    placed_range_query: RwLock<Option<VirtualAllocationQueryCallback>>,
+    memory_pinner: RwLock<Option<Arc<dyn GuestMemoryPinner>>>,
 }
 
 impl Default for DescriptorRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+struct ChangedTokenCandidate {
+    slot: u32,
+    prev_w1: u64,
+    token_id: u32,
+    generation: u32,
+    packed_w1: u64,
+}
+
+struct ResolvedMirrorEntry {
+    slot: u32,
+    prev_w1: u64,
+    packed_w1: u64,
+    desc: Descriptor,
+    uav_subresource: Option<UavTextureSubresource>,
+}
+
+struct ClearedTokenCandidate {
+    slot: u32,
+    prev_w1: u64,
+}
+
+fn null_descriptor_for_heap(heap_type: u32) -> Option<Descriptor> {
+    match heap_type {
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => Some(Descriptor::Buffer(BufferView::raw(0, 0))),
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => Some(Descriptor::Sampler(SamplerDesc::default())),
+        _ => None,
     }
 }
 
@@ -442,6 +767,553 @@ impl DescriptorRegistry {
         Self {
             next_id: AtomicU32::new(1),
             heaps: RwLock::new(HashMap::new()),
+            tokens: RwLock::new(DescriptorTokenTable::new()),
+            placed_range_query: RwLock::new(None),
+            memory_pinner: RwLock::new(None),
+        }
+    }
+
+    /// Install guest virtual-memory query/pin callbacks used to validate `Placed` descriptor
+    /// heap backing reads and writes before dereferencing guest addresses.
+    pub(crate) fn set_memory_hooks(
+        &self,
+        placed_range_query: Option<VirtualAllocationQueryCallback>,
+        memory_pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    ) {
+        *self
+            .placed_range_query
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = placed_range_query;
+        *self
+            .memory_pinner
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = memory_pinner;
+    }
+
+    /// Intern an immutable Xbox CPU descriptor token for `(heap_type, desc, uav_subresource)`
+    /// and return its encoded 32-byte `[u64; 4]` words.
+    pub(crate) fn intern_xbox_token(
+        &self,
+        heap_type: u32,
+        desc: Descriptor,
+        uav_subresource: Option<UavTextureSubresource>,
+    ) -> Option<[u64; 4]> {
+        let mut table = self.tokens.write().unwrap_or_else(|p| p.into_inner());
+        let (token_id, generation) = table.intern(heap_type, desc, uav_subresource)?;
+        Some(encode_xbox_desc_token(token_id, generation))
+    }
+
+    /// Write an encoded 32-byte Xbox CPU descriptor token into `entry`'s CPU backing at `slot`
+    /// and update `entry.last_synced[slot]` when tracked.
+    ///
+    /// For `Placed` heaps, verifies committed CPU writability (preferring
+    /// `GuestMemoryPinner::pin_writable`, falling back to `is_committed_writable_guest_range`)
+    /// before touching guest memory; returns `false` without faulting if unmapped, unwritable,
+    /// or when no validation hook is installed.
+    pub(crate) fn write_xbox_slot_token(
+        &self,
+        entry: &HeapEntry,
+        slot: u32,
+        words: [u64; 4],
+    ) -> bool {
+        if slot >= entry.desc.num_descriptors {
+            return false;
+        }
+        let wrote = match &entry.cpu_backing {
+            HeapCpuBacking::Owned(storage) => {
+                let Some(cell) = storage.get(slot as usize) else {
+                    return false;
+                };
+                cell.write_words(words);
+                true
+            }
+            HeapCpuBacking::Placed(backing) => {
+                let Some(slot_offset) = (slot as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
+                else {
+                    return false;
+                };
+                let Some(slot_end) = slot_offset.checked_add(DESCRIPTOR_HANDLE_INCREMENT) else {
+                    return false;
+                };
+                if slot_end > backing.byte_len {
+                    return false;
+                }
+                let Some(addr) = backing.address.checked_add(slot_offset) else {
+                    return false;
+                };
+                if addr == 0 || !addr.is_multiple_of(align_of::<AtomicU64>()) {
+                    return false;
+                }
+                let pinner = self
+                    .memory_pinner
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let query = self
+                    .placed_range_query
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let _pin = if let Some(pinner) = pinner {
+                    let Some(pin) = pinner.pin_writable(addr, DESCRIPTOR_HANDLE_INCREMENT) else {
+                        return false;
+                    };
+                    Some(pin)
+                } else if let Some(query) = query {
+                    if !is_committed_writable_guest_range(
+                        &query,
+                        addr as u64,
+                        DESCRIPTOR_HANDLE_INCREMENT as u64,
+                    ) {
+                        return false;
+                    }
+                    None
+                } else {
+                    return false;
+                };
+                // SAFETY: `addr` is non-null, 8-byte aligned, inside `backing`, and either held
+                // under a live writable `_pin` or verified committed+writable via `query`.
+                let atomics = unsafe { &*(addr as *const [AtomicU64; 4]) };
+                atomics[3].store(words[3], Ordering::Relaxed);
+                atomics[2].store(words[2], Ordering::Relaxed);
+                atomics[1].store(words[1], Ordering::Relaxed);
+                atomics[0].store(words[0], Ordering::Release);
+                true
+            }
+        };
+        if wrote {
+            entry.set_last_synced_word(slot, words[1]);
+        }
+        wrote
+    }
+
+    /// Mirror a single descriptor write's opaque 32-byte Xbox token into `entry` slot `slot`.
+    pub(crate) fn record_xbox_slot_token(
+        &self,
+        entry: &HeapEntry,
+        slot: u32,
+        desc: Descriptor,
+        uav_subresource: Option<UavTextureSubresource>,
+    ) {
+        if let Some(words) = self.intern_xbox_token(entry.desc.ty, desc, uav_subresource) {
+            let _ = self.write_xbox_slot_token(entry, slot, words);
+        }
+    }
+
+    /// Return the numeric heap ID of `entry` if registered (pointer-identity check).
+    fn find_heap_id(&self, entry: &HeapEntry) -> u32 {
+        let target = entry as *const HeapEntry;
+        let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
+        for (&id, candidate) in heaps.iter() {
+            if Arc::as_ptr(candidate) == target {
+                return id;
+            }
+        }
+        0
+    }
+
+    /// Scan a slice of readable, 32-byte-aligned `[AtomicU64; 4]` slots in `[start_slot..end_slot)`
+    /// against `last_synced` (or unconditionally check magic tokens when `last_synced` is empty,
+    /// e.g. non-shader-visible staging heaps during `CopyDescriptors*`).
+    fn collect_slot_changes(
+        slots_ptr: *const [AtomicU64; 4],
+        slots_base: u32,
+        count: u32,
+        last_synced: &[u64],
+        changed: &mut Vec<ChangedTokenCandidate>,
+        cleared: &mut Vec<ClearedTokenCandidate>,
+    ) {
+        let use_last_synced = !last_synced.is_empty();
+        for i in 0..count {
+            let slot = slots_base + i;
+            let prev = if use_last_synced {
+                let Some(&p) = last_synced.get(slot as usize) else {
+                    break;
+                };
+                p
+            } else {
+                0
+            };
+            // SAFETY: Caller guarantees `slots_ptr` covers `count` valid, 8-byte-aligned,
+            // committed-readable `[AtomicU64; 4]` elements for the duration of this call.
+            let cell = unsafe { &*slots_ptr.add(i as usize) };
+            let w0 = cell[0].load(Ordering::Acquire);
+            if w0 != XBOX_DESC_TOKEN_MAGIC {
+                if use_last_synced && prev != 0 {
+                    cleared.push(ClearedTokenCandidate {
+                        slot,
+                        prev_w1: prev,
+                    });
+                }
+                continue;
+            }
+            let w1 = cell[1].load(Ordering::Relaxed);
+            if use_last_synced && w1 == prev {
+                continue;
+            }
+            let w2 = cell[2].load(Ordering::Relaxed);
+            let w3 = cell[3].load(Ordering::Relaxed);
+            if let Some((token_id, generation, packed_w1)) =
+                decode_xbox_desc_token([w0, w1, w2, w3])
+            {
+                changed.push(ChangedTokenCandidate {
+                    slot,
+                    prev_w1: prev,
+                    token_id,
+                    generation,
+                    packed_w1,
+                });
+            }
+        }
+    }
+
+    /// Scan `[start_slot .. start_slot + count)` of `entry`'s CPU backing for raw-copied Xbox
+    /// descriptor tokens and mirror any changed or cleared slots into `host`.
+    ///
+    /// Lock ordering: `placed_range_query`/`memory_pinner` -> `last_synced` (leaf scan) ->
+    /// `tokens` (resolve) -> `slots` -> `uav_subresources` / `last_synced` (commit).
+    /// No `heaps` lock is held across scanning or host calls.
+    pub(crate) fn sync_heap_range(
+        &self,
+        host: &dyn HostGpu,
+        entry: &HeapEntry,
+        start_slot: u32,
+        count: u32,
+        source: &'static str,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let Some(host_heap) = entry.host_heap else {
+            return;
+        };
+        let Some(null_desc) = null_descriptor_for_heap(entry.desc.ty) else {
+            return;
+        };
+        let Some(end_slot) = start_slot.checked_add(count) else {
+            return;
+        };
+        if end_slot > entry.desc.num_descriptors {
+            return;
+        }
+        let (query, pinner) = match &entry.cpu_backing {
+            HeapCpuBacking::Owned(_) => (None, None),
+            HeapCpuBacking::Placed(_) => (
+                self.placed_range_query
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+                self.memory_pinner
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+            ),
+        };
+        let mut changed: Vec<ChangedTokenCandidate> = Vec::new();
+        let mut cleared: Vec<ClearedTokenCandidate> = Vec::new();
+        let uses_last_synced = {
+            let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
+            match &entry.cpu_backing {
+                HeapCpuBacking::Owned(storage) => {
+                    let s = start_slot as usize;
+                    let e = end_slot as usize;
+                    if let Some(slice) = storage.get(s..e) {
+                        // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]` wrapping
+                        // `[AtomicU64; 4]` with identical size and alignment.
+                        let ptr = slice.as_ptr().cast::<[AtomicU64; 4]>();
+                        Self::collect_slot_changes(
+                            ptr,
+                            start_slot,
+                            count,
+                            &last_synced,
+                            &mut changed,
+                            &mut cleared,
+                        );
+                    }
+                }
+                HeapCpuBacking::Placed(backing) => {
+                    let Some(range_off) =
+                        (start_slot as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
+                    else {
+                        return;
+                    };
+                    let Some(range_len) = (count as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)
+                    else {
+                        return;
+                    };
+                    let Some(range_end_off) = range_off.checked_add(range_len) else {
+                        return;
+                    };
+                    if range_end_off > backing.byte_len {
+                        return;
+                    }
+                    let Some(range_start) = backing.address.checked_add(range_off) else {
+                        return;
+                    };
+                    let Some(range_end) = range_start.checked_add(range_len) else {
+                        return;
+                    };
+                    if range_start == 0
+                        || !range_start.is_multiple_of(align_of::<AtomicU64>())
+                        || !backing.address.is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT)
+                    {
+                        return;
+                    }
+                    if let Some(ref query) = query {
+                        let mut cursor = range_start;
+                        let mut steps = 0usize;
+                        while cursor < range_end && steps < MAX_PLACED_SCAN_STEPS {
+                            steps += 1;
+                            let Some(info) = query(cursor) else {
+                                break;
+                            };
+                            if info.region_size == 0 {
+                                break;
+                            }
+                            let Some(region_end) = info.region_base.checked_add(info.region_size)
+                            else {
+                                break;
+                            };
+                            if cursor < info.region_base || region_end <= cursor {
+                                break;
+                            }
+                            let sub_end = region_end.min(range_end);
+                            if info.committed && is_readable_page_protection(info.protection) {
+                                // Align inward to 32-byte slot boundaries relative to `backing.address`.
+                                let rel_start = cursor - backing.address;
+                                let rel_end = sub_end - backing.address;
+                                let aligned_rel_start = rel_start
+                                    .div_ceil(DESCRIPTOR_HANDLE_INCREMENT)
+                                    * DESCRIPTOR_HANDLE_INCREMENT;
+                                let aligned_rel_end = (rel_end / DESCRIPTOR_HANDLE_INCREMENT)
+                                    * DESCRIPTOR_HANDLE_INCREMENT;
+                                if aligned_rel_start < aligned_rel_end {
+                                    let sub_addr = backing.address + aligned_rel_start;
+                                    let sub_bytes = aligned_rel_end - aligned_rel_start;
+                                    let sub_slot =
+                                        (aligned_rel_start / DESCRIPTOR_HANDLE_INCREMENT) as u32;
+                                    let sub_count =
+                                        (sub_bytes / DESCRIPTOR_HANDLE_INCREMENT) as u32;
+                                    let _pin = if let Some(ref pinner) = pinner {
+                                        let Some(pin) = pinner.pin_readable(sub_addr, sub_bytes)
+                                        else {
+                                            cursor = sub_end;
+                                            continue;
+                                        };
+                                        Some(pin)
+                                    } else {
+                                        None
+                                    };
+                                    Self::collect_slot_changes(
+                                        sub_addr as *const [AtomicU64; 4],
+                                        sub_slot,
+                                        sub_count,
+                                        &last_synced,
+                                        &mut changed,
+                                        &mut cleared,
+                                    );
+                                }
+                            }
+                            cursor = sub_end;
+                        }
+                    } else if let Some(ref pinner) = pinner {
+                        if let Some(_pin) = pinner.pin_readable(range_start, range_len) {
+                            Self::collect_slot_changes(
+                                range_start as *const [AtomicU64; 4],
+                                start_slot,
+                                count,
+                                &last_synced,
+                                &mut changed,
+                                &mut cleared,
+                            );
+                        }
+                    }
+                }
+            }
+            !last_synced.is_empty()
+        };
+        if changed.is_empty() && cleared.is_empty() {
+            return;
+        }
+        let resolved: Vec<ResolvedMirrorEntry> = {
+            let table = self.tokens.read().unwrap_or_else(|p| p.into_inner());
+            changed
+                .into_iter()
+                .filter_map(|c| {
+                    let rec = table.resolve(c.token_id, c.generation, entry.desc.ty)?;
+                    Some(ResolvedMirrorEntry {
+                        slot: c.slot,
+                        prev_w1: c.prev_w1,
+                        packed_w1: c.packed_w1,
+                        desc: rec.desc,
+                        uav_subresource: rec.uav_subresource,
+                    })
+                })
+                .collect()
+        };
+        if resolved.is_empty() && cleared.is_empty() {
+            return;
+        }
+        let mut mirrored_count = 0u64;
+        let mut cleared_count = 0u64;
+        {
+            let mut slots = entry.slots.write().unwrap_or_else(|p| p.into_inner());
+            let mut run_descs: Vec<Descriptor> = Vec::new();
+            let mut idx = 0usize;
+            while idx < resolved.len() {
+                // Skip entries whose `last_synced` changed concurrently, or non-shader-visible
+                // staging slots that already match both `desc` and `uav_subresource`.
+                let first = &resolved[idx];
+                let should_write = if uses_last_synced {
+                    let cur = entry
+                        .last_synced
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(first.slot as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    cur == first.prev_w1
+                } else {
+                    let same_desc = slots
+                        .get(first.slot as usize)
+                        .is_some_and(|s| *s == CpuDescriptorSlot::Shader(first.desc));
+                    let same_uav = entry.get_uav_subresource(first.slot) == first.uav_subresource;
+                    !(same_desc && same_uav)
+                };
+                if !should_write {
+                    idx += 1;
+                    continue;
+                }
+                // Group contiguous slots that need writing into one host batch.
+                let run_start = idx;
+                run_descs.clear();
+                run_descs.push(first.desc);
+                let mut next_slot = first.slot.saturating_add(1);
+                idx += 1;
+                while idx < resolved.len() && resolved[idx].slot == next_slot {
+                    let cand = &resolved[idx];
+                    let cand_write = if uses_last_synced {
+                        let cur = entry
+                            .last_synced
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(cand.slot as usize)
+                            .copied()
+                            .unwrap_or(0);
+                        cur == cand.prev_w1
+                    } else {
+                        let same_desc = slots
+                            .get(cand.slot as usize)
+                            .is_some_and(|s| *s == CpuDescriptorSlot::Shader(cand.desc));
+                        let same_uav = entry.get_uav_subresource(cand.slot) == cand.uav_subresource;
+                        !(same_desc && same_uav)
+                    };
+                    if !cand_write {
+                        break;
+                    }
+                    run_descs.push(cand.desc);
+                    next_slot = next_slot.saturating_add(1);
+                    idx += 1;
+                }
+                let run_len = run_descs.len();
+                let start_slot_u32 = resolved[run_start].slot;
+                if host
+                    .write_descriptors(host_heap, start_slot_u32, &run_descs)
+                    .is_ok()
+                {
+                    host.descriptors_written(DescriptorRange::new(
+                        host_heap,
+                        start_slot_u32,
+                        run_len as u32,
+                    ));
+                    for item in &resolved[run_start..run_start + run_len] {
+                        if let Some(target) = slots.get_mut(item.slot as usize) {
+                            *target = CpuDescriptorSlot::Shader(item.desc);
+                        }
+                        entry.set_uav_subresource(item.slot, item.uav_subresource);
+                        if uses_last_synced {
+                            entry.set_last_synced_word(item.slot, item.packed_w1);
+                        }
+                        mirrored_count += 1;
+                    }
+                } else {
+                    // Fallback per-slot so one stale token (e.g. destroyed TextureId) does not
+                    // abort valid neighboring descriptors.
+                    for item in &resolved[run_start..run_start + run_len] {
+                        if host
+                            .write_descriptors(host_heap, item.slot, &[item.desc])
+                            .is_ok()
+                        {
+                            host.descriptors_written(DescriptorRange::new(host_heap, item.slot, 1));
+                            if let Some(target) = slots.get_mut(item.slot as usize) {
+                                *target = CpuDescriptorSlot::Shader(item.desc);
+                            }
+                            entry.set_uav_subresource(item.slot, item.uav_subresource);
+                            if uses_last_synced {
+                                entry.set_last_synced_word(item.slot, item.packed_w1);
+                            }
+                            mirrored_count += 1;
+                        }
+                    }
+                }
+            }
+            for item in &cleared {
+                let cur = entry
+                    .last_synced
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(item.slot as usize)
+                    .copied()
+                    .unwrap_or(0);
+                if cur != item.prev_w1 {
+                    continue;
+                }
+                if host
+                    .write_descriptors(host_heap, item.slot, &[null_desc])
+                    .is_ok()
+                {
+                    host.descriptors_written(DescriptorRange::new(host_heap, item.slot, 1));
+                    if let Some(target) = slots.get_mut(item.slot as usize) {
+                        *target = CpuDescriptorSlot::Shader(null_desc);
+                    }
+                    entry.set_uav_subresource(item.slot, None);
+                    entry.set_last_synced_word(item.slot, 0);
+                    cleared_count += 1;
+                }
+            }
+        }
+        if mirrored_count > 0 || cleared_count > 0 {
+            trace_xbox_desc_mirror(
+                self.find_heap_id(entry),
+                entry.trace_kind(),
+                mirrored_count,
+                cleared_count,
+                source,
+            );
+        }
+    }
+
+    /// Scan all live shader-visible `CBV_SRV_UAV` and `SAMPLER` heaps for raw-copied Xbox CPU
+    /// descriptor tokens and mirror changed/cleared slots into `host`.
+    ///
+    /// Snapshots heap entries and drops the `heaps` lock before scanning or invoking `host`.
+    pub(crate) fn sync_all_shader_visible_heaps(&self, host: &dyn HostGpu) {
+        let snapshot: Vec<Arc<HeapEntry>> = {
+            let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
+            heaps
+                .values()
+                .filter(|entry| {
+                    let shader_visible =
+                        entry.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE != 0;
+                    let shader_type = entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                        || entry.desc.ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+                    shader_visible && shader_type && entry.host_heap.is_some()
+                })
+                .cloned()
+                .collect()
+        };
+        for entry in snapshot {
+            self.sync_heap_range(host, &entry, 0, entry.desc.num_descriptors, "heap_scan");
         }
     }
 
@@ -813,6 +1685,7 @@ unsafe extern "win64" fn heap_release(this: *mut c_void) -> u32 {
 /// On authoritative registry insertion failure the created host heap (if any) is destroyed
 /// exactly once outside the registry lock and the local entry/backing is dropped; guest
 /// placement memory is never touched or freed.
+#[cfg(test)]
 pub(crate) fn new_descriptor_heap(
     host: Arc<dyn HostGpu>,
     registry: Arc<DescriptorRegistry>,
@@ -821,11 +1694,32 @@ pub(crate) fn new_descriptor_heap(
     cpu_backing: HeapCpuBacking,
     slots: Vec<CpuDescriptorSlot>,
 ) -> Result<ComPtr<ID3D12DescriptorHeap>, RegistryInsertError> {
+    new_descriptor_heap_with_last_synced(
+        host,
+        registry,
+        desc,
+        host_heap,
+        cpu_backing,
+        slots,
+        Vec::new(),
+    )
+}
+
+pub(crate) fn new_descriptor_heap_with_last_synced(
+    host: Arc<dyn HostGpu>,
+    registry: Arc<DescriptorRegistry>,
+    desc: D3D12_DESCRIPTOR_HEAP_DESC,
+    host_heap: Option<DescriptorHeapId>,
+    cpu_backing: HeapCpuBacking,
+    slots: Vec<CpuDescriptorSlot>,
+    last_synced: Vec<u64>,
+) -> Result<ComPtr<ID3D12DescriptorHeap>, RegistryInsertError> {
     let entry = Arc::new(HeapEntry {
         desc,
         host_heap,
         slots: RwLock::new(slots),
         uav_subresources: RwLock::new(HashMap::new()),
+        last_synced: Mutex::new(last_synced),
         cpu_backing,
         com_ptr: AtomicUsize::new(0),
     });
@@ -1262,6 +2156,7 @@ mod tests {
             host_heap: None,
             slots: RwLock::new(slots),
             uav_subresources: RwLock::new(HashMap::new()),
+            last_synced: Mutex::new(Vec::new()),
             cpu_backing: HeapCpuBacking::Owned(storage),
             com_ptr: AtomicUsize::new(0),
         })
@@ -1279,6 +2174,7 @@ mod tests {
             host_heap: None,
             slots: RwLock::new(slots),
             uav_subresources: RwLock::new(HashMap::new()),
+            last_synced: Mutex::new(Vec::new()),
             cpu_backing: HeapCpuBacking::Placed(PlacementBacking {
                 address,
                 byte_len: count as usize * DESCRIPTOR_HANDLE_INCREMENT,
@@ -1708,6 +2604,7 @@ mod tests {
                 host_heap: None,
                 slots: RwLock::new(vec![CpuDescriptorSlot::Empty; 4]),
                 uav_subresources: RwLock::new(HashMap::new()),
+                last_synced: Mutex::new(Vec::new()),
                 cpu_backing: HeapCpuBacking::Placed(PlacementBacking { address, byte_len }),
                 com_ptr: AtomicUsize::new(0),
             })
@@ -1861,5 +2758,86 @@ mod tests {
             .expect("winning placed range resolves");
         assert_eq!(resolved.slot, 1);
         assert!(registry.get(resolved.heap_id).is_some());
+    }
+
+    #[test]
+    fn xbox_desc_token_roundtrip_dedup_and_corruption_rejected() {
+        let valid = encode_xbox_desc_token(7, 3);
+        assert_eq!(valid[0], XBOX_DESC_TOKEN_MAGIC);
+        assert_eq!(valid[3], 0);
+        assert_eq!(
+            decode_xbox_desc_token(valid),
+            Some((7, 3, 7u64 | (3u64 << 32)))
+        );
+
+        // Wrong magic, zero w1/id/gen, non-zero reserved word, and corrupted checksum all reject.
+        assert_eq!(decode_xbox_desc_token([0, valid[1], valid[2], 0]), None);
+        assert_eq!(
+            decode_xbox_desc_token([XBOX_DESC_TOKEN_MAGIC, 0, valid[2], 0]),
+            None
+        );
+        assert_eq!(decode_xbox_desc_token(encode_xbox_desc_token(0, 1)), None);
+        assert_eq!(decode_xbox_desc_token(encode_xbox_desc_token(1, 0)), None);
+        assert_eq!(
+            decode_xbox_desc_token([valid[0], valid[1], valid[2], 1]),
+            None
+        );
+        assert_eq!(
+            decode_xbox_desc_token([valid[0], valid[1], valid[2] ^ 1, 0]),
+            None
+        );
+
+        let reg_a = DescriptorRegistry::new();
+        let reg_b = DescriptorRegistry::new();
+        let cbv1 = Descriptor::Buffer(BufferView::raw(0x1000, 256));
+        let cbv2 = Descriptor::Buffer(BufferView::raw(0x2000, 512));
+        let uav_a = Some(UavTextureSubresource {
+            base_mip: 1,
+            base_layer: 2,
+            layer_count: 3,
+        });
+
+        let t1 = reg_a
+            .intern_xbox_token(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, cbv1, None)
+            .expect("t1");
+        let t1_dup = reg_a
+            .intern_xbox_token(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, cbv1, None)
+            .expect("t1_dup");
+        assert_eq!(t1, t1_dup);
+
+        let t2 = reg_a
+            .intern_xbox_token(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, cbv2, None)
+            .expect("t2");
+        assert_ne!(t1, t2);
+
+        let t3 = reg_a
+            .intern_xbox_token(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, cbv1, uav_a)
+            .expect("t3");
+        assert_ne!(t1, t3);
+
+        // Old token stays immutable and wrong heap type / cross-registry generation reject.
+        let (id1, gen1, _) = decode_xbox_desc_token(t1).expect("decode t1");
+        {
+            let tbl_a = reg_a.tokens.read().unwrap();
+            assert_eq!(
+                tbl_a
+                    .resolve(id1, gen1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    .map(|r| r.desc),
+                Some(cbv1)
+            );
+            assert!(
+                tbl_a
+                    .resolve(id1, gen1, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+                    .is_none()
+            );
+        }
+        {
+            let tbl_b = reg_b.tokens.read().unwrap();
+            assert!(
+                tbl_b
+                    .resolve(id1, gen1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    .is_none()
+            );
+        }
     }
 }

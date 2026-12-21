@@ -829,8 +829,16 @@ impl GuestAllocation {
 
 /// Public WinNT `PAGE_NOACCESS` base protection.
 const PAGE_NOACCESS: u32 = 0x01;
+/// Public WinNT `PAGE_READWRITE` base protection.
+const PAGE_READWRITE: u32 = 0x04;
+/// Public WinNT `PAGE_WRITECOPY` base protection.
+const PAGE_WRITECOPY: u32 = 0x08;
 /// Public WinNT `PAGE_EXECUTE` base protection (not CPU-readable).
 const PAGE_EXECUTE: u32 = 0x10;
+/// Public WinNT `PAGE_EXECUTE_READWRITE` base protection.
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+/// Public WinNT `PAGE_EXECUTE_WRITECOPY` base protection.
+const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 /// Public WinNT `PAGE_GUARD` modifier.
 const PAGE_GUARD: u32 = 0x100;
 /// Mask extracting the base WinNT page protection value.
@@ -842,16 +850,21 @@ pub(crate) fn is_readable_page_protection(protection: u32) -> bool {
     base != 0 && base != PAGE_NOACCESS && base != PAGE_EXECUTE && (protection & PAGE_GUARD) == 0
 }
 
-/// Verify that `[addr .. addr + size)` is completely covered by committed, CPU-readable guest
-/// virtual regions reported by `query`.
-///
-/// Rejects zero addresses, zero sizes, arithmetic overflow, addresses/sizes that do not fit in
-/// `usize`, zero-sized or non-progressing regions, uncommitted regions, and non-readable or
-/// guarded Win32 page protections.
-pub(crate) fn is_committed_readable_guest_range(
+/// Return `true` when `protection` denotes a CPU-writable, non-guarded Win32 page protection.
+pub(crate) fn is_writable_page_protection(protection: u32) -> bool {
+    let base = protection & PAGE_PROTECTION_MASK;
+    (protection & PAGE_GUARD) == 0
+        && matches!(
+            base,
+            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        )
+}
+
+fn is_committed_guest_range_with(
     query: &VirtualAllocationQueryCallback,
     addr: u64,
     size: u64,
+    protect_ok: impl Fn(u32) -> bool,
 ) -> bool {
     if addr == 0 || size == 0 {
         return false;
@@ -873,8 +886,7 @@ pub(crate) fn is_committed_readable_guest_range(
         let Some(info) = query(cursor_usize) else {
             return false;
         };
-        if !info.committed || !is_readable_page_protection(info.protection) || info.region_size == 0
-        {
+        if !info.committed || !protect_ok(info.protection) || info.region_size == 0 {
             return false;
         }
         let region_base = info.region_base as u64;
@@ -887,6 +899,30 @@ pub(crate) fn is_committed_readable_guest_range(
         cursor = region_end;
     }
     true
+}
+
+/// Verify that `[addr .. addr + size)` is completely covered by committed, CPU-readable guest
+/// virtual regions reported by `query`.
+///
+/// Rejects zero addresses, zero sizes, arithmetic overflow, addresses/sizes that do not fit in
+/// `usize`, zero-sized or non-progressing regions, uncommitted regions, and non-readable or
+/// guarded Win32 page protections.
+pub(crate) fn is_committed_readable_guest_range(
+    query: &VirtualAllocationQueryCallback,
+    addr: u64,
+    size: u64,
+) -> bool {
+    is_committed_guest_range_with(query, addr, size, is_readable_page_protection)
+}
+
+/// Verify that `[addr .. addr + size)` is completely covered by committed, CPU-writable guest
+/// virtual regions reported by `query`.
+pub(crate) fn is_committed_writable_guest_range(
+    query: &VirtualAllocationQueryCallback,
+    addr: u64,
+    size: u64,
+) -> bool {
+    is_committed_guest_range_with(query, addr, size, is_writable_page_protection)
 }
 
 /// Non-owning guest UMA virtual-memory range synchronized into a host `Upload` buffer on submit.

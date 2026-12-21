@@ -2428,6 +2428,11 @@ struct Recording {
     /// Snapshotted on submit (so resubmission re-triggers them) and cleared on `Reset`,
     /// `ClearState`, and `Drop`.
     pending_bop_writes: Vec<PendingBottomOfPipeWrite>,
+    /// Shader-visible descriptor table ranges bound on Xbox-origin command lists.
+    ///
+    /// Cleared on `Reset` and `ClearState`; mirrored immediately in `record_root_table` and
+    /// again (alongside full shader-visible heap scans) before `HostGpu::submit`.
+    bound_table_ranges: Vec<(Arc<HeapEntry>, u32, u32)>,
     closed: bool,
     submitted_since_reset: bool,
     in_pass: bool,
@@ -3929,6 +3934,14 @@ impl CommandListState {
             .clone()
     }
 
+    /// Snapshot shader-visible descriptor table ranges bound on this Xbox command list so
+    /// `queue_execute_command_lists` can mirror post-bind CPU copies with `source=table` before
+    /// the full shader-visible heap scan.
+    pub(crate) fn snapshot_bound_table_ranges(&self) -> Vec<(Arc<HeapEntry>, u32, u32)> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.bound_table_ranges.clone()
+    }
+
     /// Snapshot pending bottom-of-pipe guest-memory writes so closed command-list resubmission
     /// re-triggers them after each execution completes on the GPU.
     pub(crate) fn snapshot_pending_bop_writes(&self) -> Vec<PendingBottomOfPipeWrite> {
@@ -4055,6 +4068,7 @@ impl Drop for CommandListState {
             guard.pending_xbox_texture_transitions.clear();
             guard.pending_texture_state_transitions.clear();
             guard.pending_bop_writes.clear();
+            guard.bound_table_ranges.clear();
             (segs, pending, guard.submitted_since_reset, retire_tickets)
         };
         for seg in segs {
@@ -4366,6 +4380,7 @@ fn new_command_list_with_vtbl(
         pending_xbox_texture_transitions: Vec::new(),
         pending_texture_state_transitions: Vec::new(),
         pending_bop_writes: Vec::new(),
+        bound_table_ranges: Vec::new(),
         closed: false,
         submitted_since_reset: false,
         in_pass: false,
@@ -4565,6 +4580,7 @@ unsafe fn cmd_reset_inner(
         rec.pending_xbox_texture_transitions.clear();
         rec.pending_texture_state_transitions.clear();
         rec.pending_bop_writes.clear();
+        rec.bound_table_ranges.clear();
         let begin_err = obj.state.host.begin_command_list(seg_id).is_err();
         if !begin_err {
             rec.closed = false;
@@ -4681,6 +4697,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.ext_slot_132_accepted = 0;
         rec.pending_texture_state_transitions.clear();
         rec.pending_bop_writes.clear();
+        rec.bound_table_ranges.clear();
         obj.state.zero_inline_header_scratch();
     }
     if !pso.is_null() {
@@ -7831,6 +7848,20 @@ fn record_root_table(
         },
     );
     phase.dirty = true;
+    if obj.state.is_xbox {
+        if !rec
+            .bound_table_ranges
+            .iter()
+            .any(|(h, s, c)| Arc::ptr_eq(h, &heap) && *s == start_slot && *c == total)
+        {
+            rec.bound_table_ranges
+                .push((Arc::clone(&heap), start_slot, total));
+        }
+        drop(rec);
+        obj.state
+            .descriptors
+            .sync_heap_range(&*obj.state.host, &heap, start_slot, total, "table");
+    }
 }
 
 nyxia_guest_fn! {
@@ -13258,6 +13289,7 @@ mod tests {
             pending_xbox_texture_transitions: Vec::new(),
             pending_texture_state_transitions: Vec::new(),
             pending_bop_writes: Vec::new(),
+            bound_table_ranges: Vec::new(),
             closed: false,
             submitted_since_reset: false,
             in_pass: false,

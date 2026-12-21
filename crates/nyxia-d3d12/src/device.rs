@@ -63,12 +63,14 @@ use crate::device_stubs::{
 use crate::dxgi::LUID;
 use crate::exports::{GuestAllocationOutcome, GuestMemoryPinner, GuestResourceAllocator};
 use crate::fence::{FenceEventSignaler, new_fence_with_flags};
+#[cfg(test)]
+use crate::heap::new_descriptor_heap;
 use crate::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, HeapCpuBacking, HeapEntry,
     ID3D12Heap, MAX_DESCRIPTOR_HEAP_DESCRIPTORS, RegistryInsertError, ResolvedCpuDescriptor,
-    UavTextureSubresource, new_descriptor_heap, new_memory_heap,
-    try_alloc_descriptor_heap_backing_or_release, try_alloc_descriptor_heap_mirror,
-    try_alloc_descriptor_heap_storage, try_alloc_descriptor_heap_storage_or_release,
+    UavTextureSubresource, new_descriptor_heap_with_last_synced, new_memory_heap,
+    try_alloc_descriptor_heap_backing_or_release, try_alloc_descriptor_heap_last_synced,
+    try_alloc_descriptor_heap_mirror, try_alloc_descriptor_heap_storage,
 };
 use crate::pipeline::{
     GraphicsPipelineTemplate, ID3D12PipelineState, create_host_graphics_pipeline,
@@ -79,7 +81,7 @@ use crate::placement::{
     validate_placement_range,
 };
 use crate::query_heap::{new_query_heap, validate_query_heap_desc};
-use crate::queue::new_command_queue_for_origin;
+use crate::queue::new_command_queue_for_origin_with_descriptors;
 use crate::resource::{
     DualDepthUavRegistry, DualDepthUavState, GuestAllocation, GuestVaSync, ID3D12Resource,
     ResourceHandle, UploadTracker, XboxTextureGuestBacking, compute_xbox_texture_layout,
@@ -105,7 +107,7 @@ use crate::trace::{
     trace_depth_uav_view, trace_device_slot, trace_open_existing_heap_from_address, trace_pso_diag,
     trace_pso_host_err_detail, trace_pso_slow_compile, trace_pso_spirv_budget_exceeded,
     trace_pso_stream_reject, trace_rtv_dsv_create, trace_va_translate_miss_with_span,
-    trace_xbox_create_command_list, trace_xbox_create_command_queue,
+    trace_xbox_copy_desc_sv, trace_xbox_create_command_list, trace_xbox_create_command_queue,
     trace_xbox_create_committed_resource3, trace_xbox_create_compute_pipeline_state_x,
     trace_xbox_create_placed_resource_x, trace_xbox_create_sampler_x,
     trace_xbox_create_shader_resource_view_x_with_meta, trace_xbox_create_unordered_access_view_x,
@@ -1246,12 +1248,16 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         .with_active_host_imports(Arc::clone(&active_host_imports))
         .with_upload_tracker(Arc::clone(&upload_tracker)),
     );
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    if device_origin == DeviceOrigin::Xbox {
+        descriptors.set_memory_hooks(virtual_allocation_query.clone(), memory_pinner.clone());
+    }
     let dev = ComObject::new(
         vtbl,
         DeviceState {
             host,
             shader_cache: shader_cache.unwrap_or_else(|| Arc::new(ShaderCache::new())),
-            descriptors: Arc::new(DescriptorRegistry::new()),
+            descriptors,
             upload_tracker,
             buffer_addrs,
             texture_addrs: Arc::new(TextureAddressRegistry::default()),
@@ -1352,9 +1358,10 @@ unsafe extern "win64" fn dev_create_command_queue(
         return E_INVALIDARG;
     }
     // SAFETY: Checked non-null.
-    let q = new_command_queue_for_origin(
+    let q = new_command_queue_for_origin_with_descriptors(
         Arc::clone(&dev.state.host),
         Arc::clone(&dev.state.upload_tracker),
+        Arc::clone(&dev.state.descriptors),
         unsafe { *desc },
         dev.state.device_origin,
     );
@@ -2002,35 +2009,42 @@ where
         }
         _ => return (E_INVALIDARG, DESCRIPTOR_HEAP_BACKING_NONE),
     };
-    let allocated: Result<(HeapCpuBacking, Vec<CpuDescriptorSlot>), HRESULT> =
+    let allocate_last_synced = dev.state.device_origin == DeviceOrigin::Xbox;
+    let allocated: Result<(HeapCpuBacking, Vec<CpuDescriptorSlot>, Vec<u64>), HRESULT> =
         match placement_backing {
             Some(placed_backing) => try_alloc_descriptor_heap_backing_or_release(
                 host_heap,
                 || {
                     let mirror = try_alloc_descriptor_heap_mirror(d.num_descriptors)?;
-                    Ok((HeapCpuBacking::Placed(placed_backing), mirror))
+                    let last_synced =
+                        try_alloc_descriptor_heap_last_synced(&d, allocate_last_synced)?;
+                    Ok((HeapCpuBacking::Placed(placed_backing), mirror, last_synced))
                 },
                 |id| dev.state.host.destroy_descriptor_heap(id),
             ),
-            None => try_alloc_descriptor_heap_storage_or_release(
-                d.num_descriptors,
+            None => try_alloc_descriptor_heap_backing_or_release(
                 host_heap,
-                try_alloc_descriptor_heap_storage,
+                || {
+                    let (storage, mirror) = try_alloc_descriptor_heap_storage(d.num_descriptors)?;
+                    let last_synced =
+                        try_alloc_descriptor_heap_last_synced(&d, allocate_last_synced)?;
+                    Ok((HeapCpuBacking::Owned(storage), mirror, last_synced))
+                },
                 |id| dev.state.host.destroy_descriptor_heap(id),
-            )
-            .map(|(storage, mirror)| (HeapCpuBacking::Owned(storage), mirror)),
+            ),
         };
-    let (cpu_backing, slots) = match allocated {
+    let (cpu_backing, slots, last_synced) = match allocated {
         Ok(allocated) => allocated,
         Err(hr) => return (hr, DESCRIPTOR_HEAP_BACKING_NONE),
     };
-    let heap = match new_descriptor_heap(
+    let heap = match new_descriptor_heap_with_last_synced(
         Arc::clone(&dev.state.host),
         Arc::clone(&dev.state.descriptors),
         d,
         host_heap,
         cpu_backing,
         slots,
+        last_synced,
     ) {
         Ok(heap) => heap,
         Err(RegistryInsertError::RangeConflict) => {
@@ -3622,15 +3636,13 @@ unsafe extern "win64" fn dev_create_constant_buffer_view(
     };
     let null_view = Descriptor::Buffer(BufferView::raw(0, 0));
     if desc.is_null() {
-        let _ =
-            write_shader_descriptor(&*dev.state.host, &resolved.entry, resolved.slot, null_view);
+        let _ = write_shader_descriptor(&dev.state, &resolved.entry, resolved.slot, null_view);
         return;
     }
     // SAFETY: Checked non-null.
     let d = unsafe { *desc };
     if d.buffer_location == 0 || d.size_in_bytes == 0 {
-        let _ =
-            write_shader_descriptor(&*dev.state.host, &resolved.entry, resolved.slot, null_view);
+        let _ = write_shader_descriptor(&dev.state, &resolved.entry, resolved.slot, null_view);
         return;
     }
     let (address, size) = match resolve_or_auto_import_xbox_host_address(
@@ -3656,7 +3668,7 @@ unsafe extern "win64" fn dev_create_constant_buffer_view(
         Err(_) => (d.buffer_location, u64::from(d.size_in_bytes)),
     };
     let view = Descriptor::Buffer(BufferView::raw(address, size));
-    let _ = write_shader_descriptor(&*dev.state.host, &resolved.entry, resolved.slot, view);
+    let _ = write_shader_descriptor(&dev.state, &resolved.entry, resolved.slot, view);
 }
 }
 
@@ -3784,7 +3796,7 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
     };
     if resource.is_null() {
         let _ = write_shader_descriptor(
-            &*dev.state.host,
+            &dev.state,
             &resolved.entry,
             resolved.slot,
             Descriptor::Buffer(BufferView::raw(0, 0)),
@@ -3850,7 +3862,7 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
                 BufferView::raw(address, size)
             };
             let _ = write_shader_descriptor(
-                &*dev.state.host,
+                &dev.state,
                 &resolved.entry,
                 resolved.slot,
                 Descriptor::Buffer(bv),
@@ -4050,7 +4062,7 @@ unsafe extern "win64" fn dev_create_shader_resource_view(
                 match dev.state.host.create_texture_view(&view_desc) {
                     Ok(view_id) => {
                         if !write_shader_descriptor(
-                            &*dev.state.host,
+                            &dev.state,
                             &resolved.entry,
                             resolved.slot,
                             Descriptor::Texture(view_id),
@@ -4122,7 +4134,7 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
     };
     if resource.is_null() {
         let _ = write_shader_descriptor(
-            &*dev.state.host,
+            &dev.state,
             &resolved.entry,
             resolved.slot,
             Descriptor::Buffer(BufferView::raw(0, 0)),
@@ -4201,7 +4213,7 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
                 format: buf_fmt,
             };
             let _ = write_shader_descriptor(
-                &*dev.state.host,
+                &dev.state,
                 &resolved.entry,
                 resolved.slot,
                 Descriptor::Buffer(bv),
@@ -4302,13 +4314,13 @@ unsafe extern "win64" fn dev_create_unordered_access_view(
                 }
                 match dev.state.host.create_texture_view(&view_desc) {
                     Ok(view_id) => {
-                        if write_shader_descriptor(
-                            &*dev.state.host,
+                        if write_shader_descriptor_with_uav_subresource(
+                            &dev.state,
                             &resolved.entry,
                             resolved.slot,
                             Descriptor::StorageTexture(view_id),
+                            uav_sub,
                         ) {
-                            resolved.entry.set_uav_subresource(resolved.slot, uav_sub);
                             if let Some(dual) = dual
                                 && let Some(aspect) = DualDepthUavState::storage_sync_aspect(
                                     dual.depth_format,
@@ -4876,7 +4888,7 @@ unsafe extern "win64" fn dev_create_sampler(
     // SAFETY: Checked non-null.
     let sampler = d3d12_sampler_to_gantry(unsafe { &*desc });
     let _ = write_shader_descriptor(
-        &*dev.state.host,
+        &dev.state,
         &resolved.entry,
         resolved.slot,
         Descriptor::Sampler(sampler),
@@ -4885,10 +4897,20 @@ unsafe extern "win64" fn dev_create_sampler(
 }
 
 fn write_shader_descriptor(
-    host: &dyn HostGpu,
+    state: &DeviceState,
     heap: &HeapEntry,
     slot: u32,
     desc: Descriptor,
+) -> bool {
+    write_shader_descriptor_with_uav_subresource(state, heap, slot, desc, None)
+}
+
+fn write_shader_descriptor_with_uav_subresource(
+    state: &DeviceState,
+    heap: &HeapEntry,
+    slot: u32,
+    desc: Descriptor,
+    uav_sub: Option<UavTextureSubresource>,
 ) -> bool {
     if slot >= heap.desc.num_descriptors {
         return false;
@@ -4896,16 +4918,34 @@ fn write_shader_descriptor(
     let Some(host_heap) = heap.host_heap else {
         return false;
     };
+    let is_xbox = state.device_origin == DeviceOrigin::Xbox;
+    // Intern token BEFORE locking `heap.slots` to preserve strict lock order (`tokens` alone).
+    let token_words = is_xbox
+        .then(|| {
+            state
+                .descriptors
+                .intern_xbox_token(heap.desc.ty, desc, uav_sub)
+        })
+        .flatten();
     let mut slots = heap.slots.write().unwrap_or_else(|p| p.into_inner());
     let Some(target) = slots.get_mut(slot as usize) else {
         return false;
     };
-    if host.write_descriptors(host_heap, slot, &[desc]).is_err() {
+    if state
+        .host
+        .write_descriptors(host_heap, slot, &[desc])
+        .is_err()
+    {
         return false;
     }
-    host.descriptors_written(DescriptorRange::new(host_heap, slot, 1));
+    state
+        .host
+        .descriptors_written(DescriptorRange::new(host_heap, slot, 1));
     *target = CpuDescriptorSlot::Shader(desc);
-    heap.set_uav_subresource(slot, None);
+    heap.set_uav_subresource(slot, uav_sub);
+    if let Some(words) = token_words {
+        let _ = state.descriptors.write_xbox_slot_token(heap, slot, words);
+    }
     true
 }
 
@@ -4949,6 +4989,7 @@ fn validate_copy_range(
     count: u32,
     heaps_type: u32,
     is_source: bool,
+    device_origin: DeviceOrigin,
 ) -> Option<DescriptorCopyRange> {
     if heaps_type > D3D12_DESCRIPTOR_HEAP_TYPE_DSV {
         return None;
@@ -4957,7 +4998,10 @@ fn validate_copy_range(
     if entry.desc.ty != heaps_type {
         return None;
     }
-    if is_source && (entry.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0 {
+    if is_source
+        && device_origin == DeviceOrigin::Windows
+        && (entry.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0
+    {
         return None;
     }
     let end = resolved.slot.checked_add(count)?;
@@ -5007,7 +5051,13 @@ unsafe fn parse_copy_ranges(
             unsafe { std::ptr::read_unaligned(sizes.add(idx)) }
         };
         let resolved = dev.state.descriptors.resolve_cpu_handle(handle)?;
-        let range = validate_copy_range(resolved, count, heaps_type, is_source)?;
+        let range = validate_copy_range(
+            resolved,
+            count,
+            heaps_type,
+            is_source,
+            dev.state.device_origin,
+        )?;
         *total = total.checked_add(u64::from(count))?;
         if *total > MAX_DESCRIPTOR_COPY_TOTAL {
             return None;
@@ -5107,11 +5157,34 @@ fn snapshot_copy_sources(
 
 fn copy_host_descriptor_chunks(
     host: &dyn HostGpu,
+    descriptors: &DescriptorRegistry,
+    device_origin: DeviceOrigin,
     chunks: &[DescriptorCopyChunk],
     total: u64,
 ) -> bool {
     if chunks.is_empty() {
         return true;
+    }
+    let is_xbox = device_origin == DeviceOrigin::Xbox;
+    if is_xbox {
+        let mut sv_copied = 0u64;
+        for chunk in chunks {
+            // Mirror any raw-copied Xbox tokens in the source range before snapshotting or
+            // copying so chained `Create*View -> memcpy -> CopyDescriptors*` stays coherent.
+            descriptors.sync_heap_range(
+                host,
+                &chunk.src_entry,
+                chunk.src_slot,
+                chunk.count,
+                "copy_src",
+            );
+            if (chunk.src_entry.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0 {
+                sv_copied = sv_copied.saturating_add(u64::from(chunk.count));
+            }
+        }
+        if sv_copied > 0 {
+            trace_xbox_copy_desc_sv(sv_copied);
+        }
     }
     let mut copies = Vec::new();
     if copies.try_reserve_exact(chunks.len()).is_err() {
@@ -5131,6 +5204,15 @@ fn copy_host_descriptor_chunks(
     let Some(snapshot) = snapshot_copy_sources(chunks, total) else {
         return false;
     };
+    let uav_snapshot: Option<Vec<Option<UavTextureSubresource>>> = is_xbox.then(|| {
+        let mut out = Vec::with_capacity(snapshot.len());
+        for chunk in chunks {
+            for i in 0..chunk.count {
+                out.push(chunk.src_entry.get_uav_subresource(chunk.src_slot + i));
+            }
+        }
+        out
+    });
     if host.copy_descriptors(&copies).is_err() {
         return false;
     }
@@ -5166,6 +5248,27 @@ fn copy_host_descriptor_chunks(
             chunk.dst_slot,
             chunk.count,
         );
+        if let Some(ref uavs) = uav_snapshot {
+            for (i, slot_val) in src_slice.iter().enumerate() {
+                let dst_slot = chunk.dst_slot + i as u32;
+                match *slot_val {
+                    CpuDescriptorSlot::Shader(desc) => {
+                        let uav_sub = uavs.get(cursor + i).copied().flatten();
+                        descriptors.record_xbox_slot_token(
+                            &chunk.dst_entry,
+                            dst_slot,
+                            desc,
+                            uav_sub,
+                        );
+                    }
+                    CpuDescriptorSlot::Empty => {
+                        let _ =
+                            descriptors.write_xbox_slot_token(&chunk.dst_entry, dst_slot, [0; 4]);
+                    }
+                    _ => {}
+                }
+            }
+        }
         cursor = slice_end;
     }
     cursor == snapshot.len()
@@ -5353,7 +5456,13 @@ fn copy_descriptor_ranges(
     }
     match heaps_type {
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV | D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => {
-            let _ = copy_host_descriptor_chunks(&*dev.state.host, &chunks, total);
+            let _ = copy_host_descriptor_chunks(
+                &*dev.state.host,
+                &dev.state.descriptors,
+                dev.state.device_origin,
+                &chunks,
+                total,
+            );
         }
         D3D12_DESCRIPTOR_HEAP_TYPE_RTV | D3D12_DESCRIPTOR_HEAP_TYPE_DSV => {
             let _ = copy_cpu_view_descriptor_chunks(&*dev.state.host, &chunks, heaps_type, total);
@@ -5450,12 +5559,22 @@ unsafe extern "win64" fn dev_copy_descriptors_simple(
     let Some(src_resolved) = dev.state.descriptors.resolve_cpu_handle(src_range_start) else {
         return;
     };
-    let Some(dst_range) = validate_copy_range(dst_resolved, num_descriptors, heaps_type, false)
-    else {
+    let Some(dst_range) = validate_copy_range(
+        dst_resolved,
+        num_descriptors,
+        heaps_type,
+        false,
+        dev.state.device_origin,
+    ) else {
         return;
     };
-    let Some(src_range) = validate_copy_range(src_resolved, num_descriptors, heaps_type, true)
-    else {
+    let Some(src_range) = validate_copy_range(
+        src_resolved,
+        num_descriptors,
+        heaps_type,
+        true,
+        dev.state.device_origin,
+    ) else {
         return;
     };
     let dest_ranges = [dst_range];
@@ -7923,9 +8042,10 @@ unsafe fn xbox_create_command_queue_x_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    let queue = new_command_queue_for_origin(
+    let queue = new_command_queue_for_origin_with_descriptors(
         Arc::clone(&dev.state.host),
         Arc::clone(&dev.state.upload_tracker),
+        Arc::clone(&dev.state.descriptors),
         desc,
         dev.state.device_origin,
     );
@@ -8316,7 +8436,7 @@ unsafe fn xbox_create_sampler_x_inner(
     trace.desc = Some(desc);
     let sampler = d3d12_sampler_x_to_gantry(&desc);
     if write_shader_descriptor(
-        &*dev.state.host,
+        &dev.state,
         &resolved.entry,
         resolved.slot,
         Descriptor::Sampler(sampler),
@@ -8447,7 +8567,7 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
         };
         if srv_desc.gpu_virtual_address == 0 {
             return if write_shader_descriptor(
-                &*dev.state.host,
+                &dev.state,
                 &resolved.entry,
                 resolved.slot,
                 Descriptor::Buffer(BufferView::raw(0, 0)),
@@ -8501,7 +8621,7 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
             format: typed_fmt,
         };
         if write_shader_descriptor(
-            &*dev.state.host,
+            &dev.state,
             &resolved.entry,
             resolved.slot,
             Descriptor::Buffer(bv),
@@ -8568,7 +8688,7 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
         };
         if srv_desc.gpu_virtual_address == 0 {
             return if write_shader_descriptor(
-                &*dev.state.host,
+                &dev.state,
                 &resolved.entry,
                 resolved.slot,
                 Descriptor::Buffer(BufferView::raw(0, 0)),
@@ -8942,7 +9062,7 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
             }
         };
         if write_shader_descriptor(
-            &*dev.state.host,
+            &dev.state,
             &resolved.entry,
             resolved.slot,
             Descriptor::Texture(view_id),
@@ -9332,7 +9452,7 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
         };
         if uav_desc.gpu_virtual_address == 0 {
             if write_shader_descriptor(
-                &*dev.state.host,
+                &dev.state,
                 &resolved.entry,
                 resolved.slot,
                 Descriptor::Buffer(BufferView::raw(0, 0)),
@@ -9385,7 +9505,7 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             format: typed_fmt,
         };
         if write_shader_descriptor(
-            &*dev.state.host,
+            &dev.state,
             &resolved.entry,
             resolved.slot,
             Descriptor::Buffer(bv),
@@ -9436,7 +9556,7 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
         };
         if uav_desc.gpu_virtual_address == 0 {
             if write_shader_descriptor(
-                &*dev.state.host,
+                &dev.state,
                 &resolved.entry,
                 resolved.slot,
                 Descriptor::Buffer(BufferView::raw(0, 0)),
@@ -9699,13 +9819,13 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
                 return;
             }
         };
-        if write_shader_descriptor(
-            &*dev.state.host,
+        if write_shader_descriptor_with_uav_subresource(
+            &dev.state,
             &resolved.entry,
             resolved.slot,
             Descriptor::StorageTexture(view_id),
+            uav_sub,
         ) {
-            resolved.entry.set_uav_subresource(resolved.slot, uav_sub);
             if let Some(ref dual) = dual
                 && let Some(aspect) =
                     DualDepthUavState::storage_sync_aspect(dual.depth_format, view_fmt)
@@ -24527,5 +24647,743 @@ pub(crate) mod tests {
         assert!(parsed.saw_unsupported);
         assert_eq!(t.reject_reason, Some("unsupported_ib_strip_cut"));
         assert_eq!(t.rejected_topo, None);
+    }
+
+    struct MirrorTestHost {
+        inner: MockHost,
+        writes: Mutex<Vec<(DescriptorHeapId, u32, Vec<Descriptor>)>>,
+        copies: Mutex<Vec<Vec<DescriptorCopy>>>,
+        flushes: Mutex<Vec<DescriptorRange>>,
+    }
+
+    impl MirrorTestHost {
+        fn new() -> Self {
+            Self {
+                inner: MockHost::new(),
+                writes: Mutex::new(Vec::new()),
+                copies: Mutex::new(Vec::new()),
+                flushes: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn last_write(&self, heap: DescriptorHeapId, slot: u32) -> Option<Descriptor> {
+            let writes = self.writes.lock().unwrap();
+            for (h, first, descs) in writes.iter().rev() {
+                if *h == heap {
+                    let end = first.saturating_add(descs.len() as u32);
+                    if slot >= *first && slot < end {
+                        return Some(descs[(slot - *first) as usize]);
+                    }
+                }
+            }
+            None
+        }
+
+        fn write_count(&self, heap: DescriptorHeapId, slot: u32) -> usize {
+            let writes = self.writes.lock().unwrap();
+            writes
+                .iter()
+                .filter(|(h, first, descs)| {
+                    *h == heap && slot >= *first && slot < first.saturating_add(descs.len() as u32)
+                })
+                .count()
+        }
+
+        fn copy_count(&self) -> usize {
+            self.copies.lock().unwrap().len()
+        }
+    }
+
+    impl HostGpu for MirrorTestHost {
+        forward_hostgpu_rest!();
+
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)?;
+            self.writes
+                .lock()
+                .unwrap()
+                .push((heap, first, descriptors.to_vec()));
+            Ok(())
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)?;
+            self.copies.lock().unwrap().push(copies.to_vec());
+            Ok(())
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.flushes.lock().unwrap().push(range);
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissor: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissor)
+        }
+        fn set_root_constants(
+            &self,
+            list: CommandListId,
+            constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_root_constants(list, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            list: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+    }
+
+    #[repr(C, align(32))]
+    #[derive(Clone, Copy)]
+    struct AlignedDescSlot([u64; 4]);
+
+    struct StaticPin;
+    impl crate::exports::GuestMemoryPin for StaticPin {}
+
+    struct RangePinner {
+        base: usize,
+        len: usize,
+        writable: bool,
+    }
+    impl GuestMemoryPinner for RangePinner {
+        fn pin_readable(
+            &self,
+            addr: usize,
+            size: usize,
+        ) -> Option<Box<dyn crate::exports::GuestMemoryPin>> {
+            let end = addr.checked_add(size)?;
+            let my_end = self.base.checked_add(self.len)?;
+            (addr >= self.base && end <= my_end)
+                .then(|| Box::new(StaticPin) as Box<dyn crate::exports::GuestMemoryPin>)
+        }
+        fn pin_writable(
+            &self,
+            addr: usize,
+            size: usize,
+        ) -> Option<Box<dyn crate::exports::GuestMemoryPin>> {
+            if !self.writable {
+                return None;
+            }
+            self.pin_readable(addr, size)
+        }
+    }
+
+    fn make_placed_heap(
+        dev: &ComPtr<ID3D12Device>,
+        ty: u32,
+        num_descriptors: u32,
+        flags: u32,
+        backing_addr: usize,
+    ) -> ComPtr<crate::heap::ID3D12DescriptorHeap> {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty,
+            num_descriptors,
+            flags,
+            node_mask: 0,
+        };
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let mut desc_out = None;
+        let mut riid_out = None;
+        let (hr, _) = create_descriptor_heap_inner_with_probe(
+            dev.as_void_ptr(),
+            &desc,
+            std::ptr::null(),
+            &mut out,
+            &mut desc_out,
+            &mut riid_out,
+            |_| {
+                Some(DescriptorPlacementExtension {
+                    address: backing_addr as u64,
+                    size: u64::from(num_descriptors) * DESCRIPTOR_HANDLE_INCREMENT as u64,
+                })
+            },
+            |_, _| true,
+        );
+        assert_eq!(hr, S_OK);
+        assert!(!out.is_null());
+        unsafe { ComPtr::from_raw_owned(out.cast::<crate::heap::ID3D12DescriptorHeap>()) }
+    }
+
+    fn make_owned_heap(
+        dev: &ComPtr<ID3D12Device>,
+        ty: u32,
+        num_descriptors: u32,
+        flags: u32,
+    ) -> ComPtr<crate::heap::ID3D12DescriptorHeap> {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty,
+            num_descriptors,
+            flags,
+            node_mask: 0,
+        };
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            dev_create_descriptor_heap(dev.as_void_ptr(), &desc, std::ptr::null(), &mut out)
+        };
+        assert_eq!(hr, S_OK);
+        unsafe { ComPtr::from_raw_owned(out.cast::<crate::heap::ID3D12DescriptorHeap>()) }
+    }
+
+    fn write_test_cbv(dev: &ComPtr<ID3D12Device>, host_addr: u64, size: u32, dest_ptr: usize) {
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            buffer_location: host_addr,
+            size_in_bytes: size,
+        };
+        unsafe {
+            dev_create_constant_buffer_view(
+                dev.as_void_ptr(),
+                &desc,
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dest_ptr },
+            );
+        }
+    }
+
+    #[test]
+    fn xbox_vs_windows_copy_descriptors_shader_visible_source() {
+        for origin in [DeviceOrigin::Windows, DeviceOrigin::Xbox] {
+            let host = Arc::new(MirrorTestHost::new());
+            let dev = create_device_with_callbacks_and_origin(
+                Arc::clone(&host) as Arc<dyn HostGpu>,
+                None,
+                None,
+                None,
+                None,
+                None,
+                origin,
+            );
+            let sv_src = make_owned_heap(
+                &dev,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                8,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            );
+            let sv_dst = make_owned_heap(
+                &dev,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                8,
+                D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            );
+            let buf_id = host
+                .create_buffer(&BufferDesc::new(256, BufferUsage::CONSTANT))
+                .unwrap();
+            let buf_addr = host.buffer_address(buf_id).unwrap();
+            dev.state.buffer_addrs.insert(buf_addr, 256, buf_id);
+            write_test_cbv(&dev, buf_addr, 256, sv_src.state.entry.cpu_base());
+
+            // Cross-heap SHADER_VISIBLE -> SHADER_VISIBLE CopyDescriptorsSimple.
+            unsafe {
+                dev_copy_descriptors_simple(
+                    dev.as_void_ptr(),
+                    1,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: sv_dst.state.entry.cpu_base(),
+                    },
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: sv_src.state.entry.cpu_base(),
+                    },
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+            // Same-heap CopyDescriptors from slot 0 to slot 3.
+            let dst_handles = [D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: sv_src.state.entry.cpu_base() + 3 * DESCRIPTOR_HANDLE_INCREMENT,
+            }];
+            let src_handles = [D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: sv_src.state.entry.cpu_base(),
+            }];
+            let sizes = [1u32];
+            unsafe {
+                dev_copy_descriptors(
+                    dev.as_void_ptr(),
+                    1,
+                    dst_handles.as_ptr().cast(),
+                    sizes.as_ptr(),
+                    1,
+                    src_handles.as_ptr().cast(),
+                    sizes.as_ptr(),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+            let expected_slot =
+                CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(buf_addr, 256)));
+            if origin == DeviceOrigin::Windows {
+                assert_eq!(host.copy_count(), 0);
+                assert_eq!(
+                    sv_dst.state.entry.slots.read().unwrap()[0],
+                    CpuDescriptorSlot::Empty
+                );
+                assert_eq!(
+                    sv_src.state.entry.slots.read().unwrap()[3],
+                    CpuDescriptorSlot::Empty
+                );
+            } else {
+                assert_eq!(host.copy_count(), 2);
+                assert_eq!(sv_dst.state.entry.slots.read().unwrap()[0], expected_slot);
+                assert_eq!(sv_src.state.entry.slots.read().unwrap()[3], expected_slot);
+                let src_tok = unsafe { *(sv_src.state.entry.cpu_base() as *const [u64; 4]) };
+                let dst_tok = unsafe { *(sv_dst.state.entry.cpu_base() as *const [u64; 4]) };
+                let same_tok = unsafe {
+                    *((sv_src.state.entry.cpu_base() + 3 * DESCRIPTOR_HANDLE_INCREMENT)
+                        as *const [u64; 4])
+                };
+                assert_eq!(src_tok[0], crate::heap::XBOX_DESC_TOKEN_MAGIC);
+                assert_eq!(dst_tok, src_tok);
+                assert_eq!(same_tok, src_tok);
+            }
+            host.destroy_buffer(buf_id);
+        }
+    }
+
+    #[test]
+    fn xbox_direct_memcpy_table_bindless_uav_and_clear() {
+        let host = Arc::new(MirrorTestHost::new());
+        let mut backing = vec![AlignedDescSlot([0u64; 4]); 16];
+        let base = backing.as_mut_ptr() as usize;
+        let byte_len = backing.len() * size_of::<AlignedDescSlot>();
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            (addr >= base && addr < base + byte_len).then_some(
+                crate::exports::GuestVirtualAllocation {
+                    allocation_base: base,
+                    allocation_size: byte_len,
+                    region_base: base,
+                    region_size: byte_len,
+                    committed: true,
+                    protection: 0x04, // PAGE_READWRITE
+                },
+            )
+        });
+        let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(RangePinner {
+            base,
+            len: byte_len,
+            writable: true,
+        });
+        let dev = create_device_with_callbacks_and_origin(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            None,
+            Some(query),
+            None,
+            Some(pinner),
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let staging = make_owned_heap(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, 0);
+        let sampler_heap = make_owned_heap(
+            &dev,
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            4,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        );
+        let placed = make_placed_heap(
+            &dev,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            16,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            base,
+        );
+        let placed_host_heap = placed.state.entry.host_heap.unwrap();
+
+        let buf_id = host
+            .create_buffer(&BufferDesc::new(512, BufferUsage::CONSTANT))
+            .unwrap();
+        let buf_addr = host.buffer_address(buf_id).unwrap();
+        dev.state.buffer_addrs.insert(buf_addr, 512, buf_id);
+        let cbv_desc = Descriptor::Buffer(BufferView::raw(buf_addr, 256));
+        write_test_cbv(&dev, buf_addr, 256, staging.state.entry.cpu_base());
+
+        // Create a 2D array UAV with non-zero mip/layer metadata on staging slot 1.
+        let tex_id = host
+            .create_texture(&TextureDesc {
+                width: 8,
+                height: 8,
+                depth: 1,
+                array_layers: 4,
+                mip_levels: 3,
+                format: Format::R8G8B8A8Unorm,
+                sample_count: 1,
+                usage: gantry_host_api::resource::TextureUsage {
+                    sampled: true,
+                    unordered_access: true,
+                    ..Default::default()
+                },
+                dimension: gantry_host_api::resource::TextureDimension::D2,
+                memory: MemoryClass::Device,
+                initial_state: gantry_host_api::resource::ResourceState::UnorderedAccess,
+            })
+            .unwrap();
+        let tex_res = new_resource(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            ResourceHandle::Texture {
+                id: tex_id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            D3D12_RESOURCE_DESC {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                width: 8,
+                height: 8,
+                depth_or_array_size: 4,
+                mip_levels: 3,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            },
+            D3D12_HEAP_PROPERTIES::default(),
+            0,
+            MemoryClass::Device,
+            0,
+            &dev.state.upload_tracker,
+        );
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: 5, // Texture2DArray
+            first_element_or_mip: 1u64 | (2u64 << 32),
+            num_elements_or_plane: 2,
+            structure_byte_stride: 0,
+        };
+        unsafe {
+            dev_create_unordered_access_view(
+                dev.as_void_ptr(),
+                tex_res.as_void_ptr(),
+                std::ptr::null_mut(),
+                &uav_desc,
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: staging.state.entry.cpu_base() + DESCRIPTOR_HANDLE_INCREMENT,
+                },
+            );
+        }
+        let expected_uav_sub = Some(UavTextureSubresource {
+            base_mip: 1,
+            base_layer: 2,
+            layer_count: 2,
+        });
+        assert_eq!(staging.state.entry.get_uav_subresource(1), expected_uav_sub);
+        let expected_uav_slot = staging.state.entry.slots.read().unwrap()[1];
+
+        // Create a sampler token on the sampler heap (wrong heap type for CBV/SRV/UAV).
+        let samp = D3D12_SAMPLER_DESC::default();
+        unsafe {
+            dev_create_sampler(
+                dev.as_void_ptr(),
+                &samp,
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: sampler_heap.state.entry.cpu_base(),
+                },
+            );
+        }
+        // Persistent CBV created directly in placed slot 4.
+        write_test_cbv(&dev, buf_addr, 128, base + 4 * DESCRIPTOR_HANDLE_INCREMENT);
+        let persistent_cbv = Descriptor::Buffer(BufferView::raw(buf_addr, 128));
+
+        // Direct CPU memcpy of tokens BEFORE SetGraphicsRootDescriptorTable (slots 2 and 3).
+        let tok0 = unsafe { *(staging.state.entry.cpu_base() as *const [u64; 4]) };
+        let tok1 = unsafe {
+            *((staging.state.entry.cpu_base() + DESCRIPTOR_HANDLE_INCREMENT) as *const [u64; 4])
+        };
+        let samp_tok = unsafe { *(sampler_heap.state.entry.cpu_base() as *const [u64; 4]) };
+        backing[2].0 = tok0;
+        backing[3].0 = tok1;
+
+        // Build a root signature with 1 table covering 4 SRV/UAV slots (2..6) and record it.
+        let root_sig = new_root_signature(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            host.create_root_signature(&RootSignatureDesc::new(&[]))
+                .unwrap(),
+            vec![crate::root_sig::RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![gantry_host_api::pipeline::TableRange::new(
+                    DescriptorKind::ShaderResourceView,
+                    4,
+                )],
+            }],
+            Vec::new(),
+        );
+        let cmd = crate::cmdlist::new_xbox_command_list(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            Arc::clone(&dev.state.descriptors),
+            Arc::clone(&dev.state.buffer_addrs),
+            Arc::clone(&dev.state.dual_depth_uav_textures),
+            crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        let queue = crate::queue::new_command_queue_for_origin_with_descriptors(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            Arc::clone(&dev.state.upload_tracker),
+            Arc::clone(&dev.state.descriptors),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+            DeviceOrigin::Xbox,
+        );
+        unsafe {
+            let xvtbl = &*(cmd.vtbl as *const crate::cmdlist::ID3D12GraphicsCommandListVtbl
+                as *const crate::cmdlist::ID3D12XboxGraphicsCommandListVtbl);
+            (xvtbl.set_graphics_root_signature)(cmd.as_void_ptr(), root_sig.as_void_ptr());
+            (xvtbl.set_graphics_root_descriptor_table)(
+                cmd.as_void_ptr(),
+                0,
+                crate::heap::encode_gpu_handle(placed.state.heap_id, 2),
+            );
+        }
+        // Case A: mirrored immediately by record_root_table!
+        assert_eq!(host.last_write(placed_host_heap, 2), Some(cbv_desc));
+        assert_eq!(
+            CpuDescriptorSlot::Shader(host.last_write(placed_host_heap, 3).unwrap()),
+            expected_uav_slot
+        );
+        assert_eq!(placed.state.entry.get_uav_subresource(3), expected_uav_sub);
+
+        // Case B: direct CPU memcpy AFTER SetGraphicsRootDescriptorTable (slot 5 inside table,
+        // slot 10 bindless outside table), plus corrupted checksum (slot 11) and wrong heap type
+        // (slot 12).
+        backing[5].0 = tok0;
+        backing[10].0 = backing[4].0;
+        backing[11].0 = [tok0[0], tok0[1], tok0[2] ^ 0xFF, 0];
+        backing[12].0 = samp_tok;
+        let writes_before_11 = host.write_count(placed_host_heap, 11);
+        let writes_before_12 = host.write_count(placed_host_heap, 12);
+        unsafe {
+            assert_eq!(((*cmd.vtbl).close)(cmd.as_void_ptr()), S_OK);
+            let list_arr = [cmd.as_void_ptr()];
+            ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, list_arr.as_ptr());
+        }
+        assert_eq!(host.last_write(placed_host_heap, 5), Some(cbv_desc));
+        assert_eq!(host.last_write(placed_host_heap, 10), Some(persistent_cbv));
+        assert_eq!(host.write_count(placed_host_heap, 11), writes_before_11);
+        assert_eq!(host.write_count(placed_host_heap, 12), writes_before_12);
+
+        // Zeroing slot 10 clears it to a null BufferView on next submit.
+        backing[10].0 = [0; 4];
+        unsafe {
+            let list_arr = [cmd.as_void_ptr()];
+            ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, list_arr.as_ptr());
+        }
+        assert_eq!(
+            host.last_write(placed_host_heap, 10),
+            Some(Descriptor::Buffer(BufferView::raw(0, 0)))
+        );
+        host.destroy_buffer(buf_id);
+        drop(tex_res);
+    }
+
+    #[test]
+    fn xbox_chained_create_memcpy_copy_descriptors_coherent() {
+        let host = Arc::new(MirrorTestHost::new());
+        let dev = create_device_with_callbacks_and_origin(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            None,
+            None,
+            None,
+            None,
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let stage_a = make_owned_heap(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, 0);
+        let stage_b = make_owned_heap(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, 0);
+        let sv_dst = make_owned_heap(
+            &dev,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            4,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        );
+        let buf_id = host
+            .create_buffer(&BufferDesc::new(256, BufferUsage::CONSTANT))
+            .unwrap();
+        let buf_addr = host.buffer_address(buf_id).unwrap();
+        dev.state.buffer_addrs.insert(buf_addr, 256, buf_id);
+        write_test_cbv(&dev, buf_addr, 256, stage_a.state.entry.cpu_base());
+
+        // Raw CPU memcpy between non-shader-visible staging heaps A -> B.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                stage_a.state.entry.cpu_base() as *const u8,
+                stage_b.state.entry.cpu_base() as *mut u8,
+                DESCRIPTOR_HANDLE_INCREMENT,
+            );
+            dev_copy_descriptors_simple(
+                dev.as_void_ptr(),
+                1,
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: sv_dst.state.entry.cpu_base() + 2 * DESCRIPTOR_HANDLE_INCREMENT,
+                },
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: stage_b.state.entry.cpu_base(),
+                },
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        let expected = Descriptor::Buffer(BufferView::raw(buf_addr, 256));
+        assert_eq!(
+            sv_dst.state.entry.slots.read().unwrap()[2],
+            CpuDescriptorSlot::Shader(expected)
+        );
+        let dst_tok = unsafe {
+            *((sv_dst.state.entry.cpu_base() + 2 * DESCRIPTOR_HANDLE_INCREMENT) as *const [u64; 4])
+        };
+        assert_eq!(dst_tok[0], crate::heap::XBOX_DESC_TOKEN_MAGIC);
+        host.destroy_buffer(buf_id);
+    }
+
+    #[test]
+    fn xbox_placed_uncommitted_and_readonly_ranges_skip_without_fault() {
+        let host = Arc::new(MirrorTestHost::new());
+        let bogus_addr = 0xDEAD_0000usize;
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            Some(crate::exports::GuestVirtualAllocation {
+                allocation_base: addr & !0xFFF,
+                allocation_size: 0x1000,
+                region_base: addr & !0xFFF,
+                region_size: 0x1000,
+                committed: false,
+                protection: 0x01, // PAGE_NOACCESS
+            })
+        });
+        let dev = create_device_with_callbacks_and_origin(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            None,
+            Some(query),
+            None,
+            None,
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let placed = make_placed_heap(
+            &dev,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            4,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            bogus_addr,
+        );
+        let buf_id = host
+            .create_buffer(&BufferDesc::new(256, BufferUsage::CONSTANT))
+            .unwrap();
+        let buf_addr = host.buffer_address(buf_id).unwrap();
+        dev.state.buffer_addrs.insert(buf_addr, 256, buf_id);
+        write_test_cbv(&dev, buf_addr, 256, bogus_addr);
+        dev.state
+            .descriptors
+            .sync_heap_range(&*dev.state.host, &placed.state.entry, 0, 4, "table");
+        dev.state
+            .descriptors
+            .sync_all_shader_visible_heaps(&*dev.state.host);
+
+        // Read-only pinner rejects token writes without faulting.
+        let mut ro_backing = vec![AlignedDescSlot([0u64; 4]); 2];
+        let ro_base = ro_backing.as_mut_ptr() as usize;
+        let ro_pinner: Arc<dyn GuestMemoryPinner> = Arc::new(RangePinner {
+            base: ro_base,
+            len: ro_backing.len() * size_of::<AlignedDescSlot>(),
+            writable: false,
+        });
+        dev.state
+            .descriptors
+            .set_memory_hooks(None, Some(ro_pinner));
+        let ro_placed = make_placed_heap(
+            &dev,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            2,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            ro_base,
+        );
+        let tok = dev
+            .state
+            .descriptors
+            .intern_xbox_token(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                Descriptor::Buffer(BufferView::raw(buf_addr, 64)),
+                None,
+            )
+            .unwrap();
+        assert!(
+            !dev.state
+                .descriptors
+                .write_xbox_slot_token(&ro_placed.state.entry, 0, tok)
+        );
+        assert_eq!(ro_backing[0].0, [0; 4]);
+        host.destroy_buffer(buf_id);
     }
 }

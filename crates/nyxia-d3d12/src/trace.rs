@@ -4996,6 +4996,63 @@ pub fn trace_cmdlist_ia_set_index_buffer(present: bool, format: u32, resolved: b
     );
 }
 
+/// Format one Xbox `CopyDescriptors*` shader-visible source diagnostic line.
+#[must_use]
+pub fn format_xbox_copy_desc_sv_trace(count: u64) -> String {
+    format!("[nyxia-d3d12] xbox_copy_desc_sv count={count}")
+}
+
+/// Emit one bounded Xbox `CopyDescriptors*` shader-visible source trace line (capped at 32).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_copy_desc_sv(count: u64) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    eprintln!("{}", format_xbox_copy_desc_sv_trace(count));
+}
+
+/// Format one Xbox raw-copied descriptor mirror diagnostic line.
+#[must_use]
+pub fn format_xbox_desc_mirror_trace(
+    heap_id: u32,
+    kind: &'static str,
+    mirrored: u64,
+    cleared: u64,
+    source: &'static str,
+) -> String {
+    format!(
+        "[nyxia-d3d12] xbox_desc_mirror heap_id={heap_id} kind={kind} mirrored={mirrored} cleared={cleared} source={source}"
+    )
+}
+
+/// Emit one bounded Xbox raw-copied descriptor mirror trace line (capped at 32).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_desc_mirror(
+    heap_id: u32,
+    kind: &'static str,
+    mirrored: u64,
+    cleared: u64,
+    source: &'static str,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if EMITTED.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_xbox_desc_mirror_trace(heap_id, kind, mirrored, cleared, source)
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7973,6 +8030,22 @@ mod tests {
             tex_id,
             ResourceState::Common,
             ResourceState::CopyDest,
+        );
+    }
+
+    #[test]
+    fn xbox_desc_mirror_trace_formatters_match_contract() {
+        assert_eq!(
+            format_xbox_copy_desc_sv_trace(4),
+            "[nyxia-d3d12] xbox_copy_desc_sv count=4"
+        );
+        assert_eq!(
+            format_xbox_desc_mirror_trace(7, "cbv_srv_uav", 2, 1, "table"),
+            "[nyxia-d3d12] xbox_desc_mirror heap_id=7 kind=cbv_srv_uav mirrored=2 cleared=1 source=table"
+        );
+        assert_eq!(
+            format_xbox_desc_mirror_trace(3, "sampler", 1, 0, "heap_scan"),
+            "[nyxia-d3d12] xbox_desc_mirror heap_id=3 kind=sampler mirrored=1 cleared=0 source=heap_scan"
         );
     }
 }
