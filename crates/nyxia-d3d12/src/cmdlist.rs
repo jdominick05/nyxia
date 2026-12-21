@@ -5109,6 +5109,12 @@ unsafe extern "win64" fn cmd_resource_barrier(
                                     layer_count: 1,
                                 }
                             };
+                            if let Some(backing) = res.state.inner.xbox_texture_backing.as_ref() {
+                                let sub_opt = (t.subresource
+                                    != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+                                    .then_some(t.subresource);
+                                backing.update_tracked_state_range(sub_opt, after);
+                            }
                             translated.push(Barrier::texture(tex_id, range, before, after));
                         }
                     }
@@ -5260,6 +5266,12 @@ unsafe extern "win64" fn cmd_resource_barrier(
                                 layer_count: 1,
                             }
                         };
+                        if let Some(backing) = res.state.inner.xbox_texture_backing.as_ref() {
+                            let sub_opt = (t.subresource
+                                != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+                                .then_some(t.subresource);
+                            backing.update_tracked_state_range(sub_opt, after);
+                        }
                         translated.push(Barrier::texture(tex_id, range, before, after));
                     }
                 }

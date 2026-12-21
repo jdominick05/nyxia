@@ -15,7 +15,7 @@ use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState as GpuResourceState,
     SubresourceRange, TextureAspect, TextureDesc, TextureUsage,
 };
-use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu, TextureId, TextureViewId};
+use gantry_host_api::{BufferId, FenceId, GpuError, GpuResult, HostGpu, TextureId, TextureViewId};
 
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, GUID, HRESULT,
@@ -28,9 +28,11 @@ use crate::exports::{
 };
 use crate::types::{
     D3D12_BOX, D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, DXGI_FORMAT, DXGI_FORMAT_B4G4R4A4_UNORM,
-    DXGI_FORMAT_D16_UNORM_S8_UINT, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_UNORM_X8_TYPELESS,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, DXGI_FORMAT,
+    DXGI_FORMAT_B4G4R4A4_UNORM, DXGI_FORMAT_D16_UNORM_S8_UINT, DXGI_FORMAT_R16_UNORM,
+    DXGI_FORMAT_R16_UNORM_X8_TYPELESS, dxgi_format_block_info, is_linear_texture_layout,
     unpack_b4g4r4a4_to_b8g8r8a8,
 };
 
@@ -794,6 +796,581 @@ impl GuestVaSync {
     }
 }
 
+/// Return `true` if `bytes` contains at least one non-zero byte.
+pub(crate) fn has_any_nonzero_byte(bytes: &[u8]) -> bool {
+    let mut chunks = bytes.chunks_exact(8);
+    if chunks.any(|c| u64::from_ne_bytes(c.try_into().unwrap()) != 0) {
+        return true;
+    }
+    chunks.remainder().iter().any(|&b| b != 0)
+}
+
+/// Per-subresource layout metadata for an Xbox UMA placed texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct XboxTextureSubresourceLayout {
+    pub(crate) mip: u32,
+    pub(crate) array_slice: u32,
+    pub(crate) offset: usize,
+    pub(crate) row_pitch: u32,
+    pub(crate) slice_2d_size: usize,
+    pub(crate) size: usize,
+    pub(crate) row_bytes: u32,
+    pub(crate) rows: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+}
+
+/// Full subresource layout table for an Xbox UMA placed texture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct XboxTextureLayout {
+    pub(crate) mip_levels: u32,
+    pub(crate) array_size: u32,
+    pub(crate) total_size: usize,
+    pub(crate) subresources: Vec<XboxTextureSubresourceLayout>,
+}
+
+/// Compute the guest UMA subresource layout for a non-MSAA color texture descriptor.
+///
+/// Returns `None` for non-texture dimensions, MSAA textures, depth-stencil/typeless formats,
+/// unknown DXGI formats, or overflowing dimensions.
+pub(crate) fn compute_xbox_texture_layout(rd: &D3D12_RESOURCE_DESC) -> Option<XboxTextureLayout> {
+    if !matches!(
+        rd.dimension,
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D
+            | D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            | D3D12_RESOURCE_DIMENSION_TEXTURE3D
+    ) || rd.width == 0
+        || rd.sample_desc.count > 1
+        || (rd.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0
+        || crate::trace::is_typeless_or_depth_dxgi_format(rd.format)
+    {
+        return None;
+    }
+    let (block_dim, block_bytes) = dxgi_format_block_info(rd.format)?;
+    let is_1d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    let is_3d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let base_w = u32::try_from(rd.width).ok()?.max(1);
+    let base_h = if is_1d { 1 } else { rd.height.max(1) };
+    let base_d = if is_3d {
+        u32::from(rd.depth_or_array_size).max(1)
+    } else {
+        1
+    };
+    let array_size = if is_3d {
+        1
+    } else {
+        u32::from(rd.depth_or_array_size).max(1)
+    };
+    let mip_levels = if rd.mip_levels == 0 {
+        32 - base_w.max(base_h).max(base_d).leading_zeros()
+    } else {
+        u32::from(rd.mip_levels)
+    };
+    let linear = is_linear_texture_layout(rd.layout);
+
+    struct MipEntry {
+        mip: u32,
+        mip_offset: usize,
+        row_pitch: u32,
+        slice_2d_size: usize,
+        size: usize,
+        row_bytes: u32,
+        rows: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+    }
+
+    let mut mips = Vec::with_capacity(usize::try_from(mip_levels).ok()?);
+    let mut mip_offset = 0usize;
+    for mip in 0..mip_levels {
+        let (width, height, depth) = if mip >= 32 {
+            (1, 1, 1)
+        } else {
+            (
+                (base_w >> mip).max(1),
+                (base_h >> mip).max(1),
+                if is_3d { (base_d >> mip).max(1) } else { 1 },
+            )
+        };
+        let blocks_w = width.div_ceil(block_dim);
+        let rows = height.div_ceil(block_dim);
+        let row_bytes = blocks_w.checked_mul(block_bytes)?;
+        let row_pitch = if linear {
+            row_bytes.checked_next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)?
+        } else {
+            row_bytes
+        };
+        let slice_2d_size =
+            usize::try_from(u64::from(row_pitch).checked_mul(u64::from(rows))?).ok()?;
+        let size = slice_2d_size.checked_mul(usize::try_from(depth).ok()?)?;
+        mips.push(MipEntry {
+            mip,
+            mip_offset,
+            row_pitch,
+            slice_2d_size,
+            size,
+            row_bytes,
+            rows,
+            width,
+            height,
+            depth,
+        });
+        mip_offset = mip_offset.checked_add(size)?;
+    }
+
+    let slice_stride = mip_offset;
+    let total_size = slice_stride.checked_mul(usize::try_from(array_size).ok()?)?;
+    if total_size == 0 || total_size > isize::MAX as usize {
+        return None;
+    }
+
+    let sub_count = usize::try_from(array_size)
+        .ok()?
+        .checked_mul(usize::try_from(mip_levels).ok()?)?;
+    let mut subresources = Vec::with_capacity(sub_count);
+    for array_slice in 0..array_size {
+        let slice_base = (array_slice as usize).checked_mul(slice_stride)?;
+        for entry in &mips {
+            subresources.push(XboxTextureSubresourceLayout {
+                mip: entry.mip,
+                array_slice,
+                offset: slice_base.checked_add(entry.mip_offset)?,
+                row_pitch: entry.row_pitch,
+                slice_2d_size: entry.slice_2d_size,
+                size: entry.size,
+                row_bytes: entry.row_bytes,
+                rows: entry.rows,
+                width: entry.width,
+                height: entry.height,
+                depth: entry.depth,
+            });
+        }
+    }
+
+    Some(XboxTextureLayout {
+        mip_levels,
+        array_size,
+        total_size,
+        subresources,
+    })
+}
+
+struct XboxTextureUploadState {
+    fence: Option<FenceId>,
+    next_fence_value: u64,
+    last_submitted_value: u64,
+    pending_staging: Vec<(u64, BufferId)>,
+    last_flushed: Option<Vec<u8>>,
+}
+
+impl Default for XboxTextureUploadState {
+    fn default() -> Self {
+        Self {
+            fence: None,
+            next_fence_value: 1,
+            last_submitted_value: 0,
+            pending_staging: Vec::new(),
+            last_flushed: None,
+        }
+    }
+}
+
+/// Guest UMA backing metadata and deadlock-free asynchronous staging-upload state for an Xbox
+/// placed color texture.
+pub(crate) struct XboxTextureGuestBacking {
+    pub(crate) base_addr: usize,
+    pub(crate) layout: XboxTextureLayout,
+    pub(crate) query: VirtualAllocationQueryCallback,
+    pub(crate) guest_dxgi_format: DXGI_FORMAT,
+    pub(crate) host_format: Format,
+    pub(crate) tex_id: TextureId,
+    pub(crate) map_count: AtomicU32,
+    tracked_states: Mutex<Vec<GpuResourceState>>,
+    upload_state: Mutex<XboxTextureUploadState>,
+}
+
+impl XboxTextureGuestBacking {
+    pub(crate) fn new(
+        base_addr: usize,
+        layout: XboxTextureLayout,
+        query: VirtualAllocationQueryCallback,
+        guest_dxgi_format: DXGI_FORMAT,
+        host_format: Format,
+        tex_id: TextureId,
+        initial_state: GpuResourceState,
+    ) -> Self {
+        let count = layout.subresources.len();
+        Self {
+            base_addr,
+            layout,
+            query,
+            guest_dxgi_format,
+            host_format,
+            tex_id,
+            map_count: AtomicU32::new(0),
+            tracked_states: Mutex::new(vec![initial_state; count]),
+            upload_state: Mutex::new(XboxTextureUploadState::default()),
+        }
+    }
+
+    /// Update the tracked host resource state after a command-list transition barrier.
+    pub(crate) fn update_tracked_state_range(
+        &self,
+        subresource_opt: Option<u32>,
+        after: GpuResourceState,
+    ) {
+        let mut states = self
+            .tracked_states
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match subresource_opt {
+            None => states.fill(after),
+            Some(sub) => {
+                if let Some(slot) = states.get_mut(sub as usize) {
+                    *slot = after;
+                }
+            }
+        }
+    }
+
+    /// Asynchronously upload the specified subresources from guest UMA memory into `self.tex_id`
+    /// using a single staging buffer and a lazily created timeline fence (never calling
+    /// `wait_idle()`).
+    ///
+    /// Returns the number of guest bytes uploaded (`0` if nothing was uploaded or the guest range
+    /// is no longer committed and readable).
+    pub(crate) fn upload_subresources(
+        &self,
+        host: &Arc<dyn HostGpu>,
+        subresources: &[usize],
+    ) -> GpuResult<u64> {
+        if subresources.is_empty() {
+            return Ok(0);
+        }
+        let total_subs = self.layout.subresources.len();
+        let mut valid_subs: Vec<usize> = subresources
+            .iter()
+            .copied()
+            .filter(|&idx| idx < total_subs)
+            .collect();
+        if valid_subs.is_empty() {
+            return Ok(0);
+        }
+        valid_subs.sort_unstable();
+        valid_subs.dedup();
+
+        if self.layout.total_size == 0
+            || !is_committed_readable_guest_range(
+                &self.query,
+                self.base_addr as u64,
+                self.layout.total_size as u64,
+            )
+        {
+            return Ok(0);
+        }
+
+        let unpack_b4g4r4a4 = self.guest_dxgi_format == DXGI_FORMAT_B4G4R4A4_UNORM
+            && self.host_format == Format::B8G8R8A8Unorm;
+
+        struct StagingPlan {
+            sub_idx: usize,
+            buffer_offset: u64,
+            dst_row_bytes: u32,
+            dst_row_pitch: u32,
+            dst_slice_pitch: u32,
+        }
+
+        let mut plans = Vec::with_capacity(valid_subs.len());
+        let mut staging_total = 0u64;
+        for &sub_idx in &valid_subs {
+            let sub = &self.layout.subresources[sub_idx];
+            let buffer_offset = staging_total
+                .checked_next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)
+                .ok_or(GpuError::OutOfMemory)?;
+            let dst_row_bytes = if unpack_b4g4r4a4 {
+                sub.width.checked_mul(4).ok_or(GpuError::OutOfMemory)?
+            } else {
+                sub.row_bytes
+            };
+            let dst_row_pitch = dst_row_bytes
+                .checked_next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+                .ok_or(GpuError::OutOfMemory)?;
+            let dst_slice_pitch = dst_row_pitch
+                .checked_mul(sub.rows)
+                .ok_or(GpuError::OutOfMemory)?;
+            let sub_staging_size = u64::from(dst_slice_pitch)
+                .checked_mul(u64::from(sub.depth))
+                .ok_or(GpuError::OutOfMemory)?;
+            staging_total = buffer_offset
+                .checked_add(sub_staging_size)
+                .ok_or(GpuError::OutOfMemory)?;
+            plans.push(StagingPlan {
+                sub_idx,
+                buffer_offset,
+                dst_row_bytes,
+                dst_row_pitch,
+                dst_slice_pitch,
+            });
+        }
+        if staging_total == 0 {
+            return Ok(0);
+        }
+
+        let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+        let fence = match st.fence {
+            Some(f) => f,
+            None => {
+                let f = host.create_fence(0)?;
+                st.fence = Some(f);
+                f
+            }
+        };
+
+        // Reap any previously submitted staging buffers whose fence value has completed.
+        if !st.pending_staging.is_empty()
+            && let Ok(cur_val) = host.fence_value(fence)
+        {
+            let mut i = 0;
+            while i < st.pending_staging.len() {
+                if cur_val >= st.pending_staging[i].0 {
+                    let (_, buf_id) = st.pending_staging.swap_remove(i);
+                    host.destroy_buffer(buf_id);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        let staging_desc = BufferDesc::new(
+            staging_total,
+            BufferUsage {
+                copy_source: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Upload);
+        let staging_id = host.create_buffer(&staging_desc)?;
+
+        // Snapshot guest bytes once per subresource (TOCTOU-safe against concurrent guest writes).
+        // SAFETY: `is_committed_readable_guest_range` verified that
+        // `[self.base_addr .. self.base_addr + self.layout.total_size)` is committed, readable,
+        // and bounded by `isize::MAX`.
+        let guest_bytes = unsafe {
+            std::slice::from_raw_parts(self.base_addr as *const u8, self.layout.total_size)
+        };
+        let mut snapshots: Vec<(usize, Vec<u8>)> = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            let sub = &self.layout.subresources[plan.sub_idx];
+            snapshots.push((
+                plan.sub_idx,
+                guest_bytes[sub.offset..sub.offset + sub.size].to_vec(),
+            ));
+        }
+
+        let write_res = host
+            .map_buffer(staging_id, 0, staging_total)
+            .and_then(|mut mapped| {
+                let mut r = Ok(());
+                let mut unpack_row = Vec::new();
+                'outer: for (plan, (_, snap)) in plans.iter().zip(snapshots.iter()) {
+                    let sub = &self.layout.subresources[plan.sub_idx];
+                    if !unpack_b4g4r4a4 && plan.dst_row_pitch == sub.row_pitch {
+                        if let Err(e) = mapped.write(plan.buffer_offset, snap) {
+                            r = Err(e);
+                            break 'outer;
+                        }
+                        continue;
+                    }
+                    if unpack_b4g4r4a4 {
+                        unpack_row.resize(plan.dst_row_bytes as usize, 0);
+                    }
+                    for z in 0..u64::from(sub.depth) {
+                        for y in 0..u64::from(sub.rows) {
+                            let src_off = (z as usize)
+                                .saturating_mul(sub.slice_2d_size)
+                                .saturating_add(
+                                    (y as usize).saturating_mul(sub.row_pitch as usize),
+                                );
+                            let src_end = src_off + sub.row_bytes as usize;
+                            let dst_off = plan.buffer_offset
+                                + z * u64::from(plan.dst_slice_pitch)
+                                + y * u64::from(plan.dst_row_pitch);
+                            let res = if unpack_b4g4r4a4 {
+                                unpack_b4g4r4a4_to_b8g8r8a8(
+                                    &snap[src_off..src_end],
+                                    &mut unpack_row,
+                                );
+                                mapped.write(dst_off, &unpack_row)
+                            } else {
+                                mapped.write(dst_off, &snap[src_off..src_end])
+                            };
+                            if let Err(e) = res {
+                                r = Err(e);
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                host.unmap_buffer(mapped);
+                r
+            });
+        if let Err(e) = write_res {
+            host.destroy_buffer(staging_id);
+            return Err(e);
+        }
+
+        let (pre_barriers, post_barriers, undefined_indices) = {
+            let states = self
+                .tracked_states
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut pre = Vec::new();
+            let mut post = Vec::new();
+            let mut undef = Vec::new();
+            for plan in &plans {
+                let sub = &self.layout.subresources[plan.sub_idx];
+                let cur = states
+                    .get(plan.sub_idx)
+                    .copied()
+                    .unwrap_or(GpuResourceState::Common);
+                if cur != GpuResourceState::CopyDest {
+                    let range = SubresourceRange {
+                        aspect: TextureAspect::Color,
+                        base_mip: sub.mip,
+                        mip_count: 1,
+                        base_layer: sub.array_slice,
+                        layer_count: 1,
+                    };
+                    pre.push(Barrier::texture(
+                        self.tex_id,
+                        range,
+                        cur,
+                        GpuResourceState::CopyDest,
+                    ));
+                    let restore = if cur == GpuResourceState::Undefined {
+                        undef.push(plan.sub_idx);
+                        GpuResourceState::Common
+                    } else {
+                        cur
+                    };
+                    post.push(Barrier::texture(
+                        self.tex_id,
+                        range,
+                        GpuResourceState::CopyDest,
+                        restore,
+                    ));
+                }
+            }
+            (pre, post, undef)
+        };
+
+        let copies: Vec<BufferTextureCopy> = plans
+            .iter()
+            .map(|plan| {
+                let sub = &self.layout.subresources[plan.sub_idx];
+                BufferTextureCopy {
+                    buffer: staging_id,
+                    buffer_offset: plan.buffer_offset,
+                    row_pitch: plan.dst_row_pitch,
+                    slice_pitch: plan.dst_slice_pitch,
+                    texture: TextureSubresource {
+                        texture: self.tex_id,
+                        subresource: SubresourceRange {
+                            aspect: TextureAspect::Color,
+                            base_mip: sub.mip,
+                            mip_count: 1,
+                            base_layer: sub.array_slice,
+                            layer_count: 1,
+                        },
+                        offset: Offset3::ZERO,
+                    },
+                    extent: Extent3::new(sub.width, sub.height, sub.depth),
+                }
+            })
+            .collect();
+
+        let cmd = match host.create_command_list(CommandListKind::Graphics) {
+            Ok(c) => c,
+            Err(e) => {
+                host.destroy_buffer(staging_id);
+                return Err(e);
+            }
+        };
+        let rec_res = host
+            .begin_command_list(cmd)
+            .and_then(|()| {
+                if pre_barriers.is_empty() {
+                    Ok(())
+                } else {
+                    host.barriers(cmd, &pre_barriers)
+                }
+            })
+            .and_then(|()| {
+                for copy in &copies {
+                    host.copy_buffer_to_texture(cmd, copy)?;
+                }
+                Ok(())
+            })
+            .and_then(|()| {
+                if post_barriers.is_empty() {
+                    Ok(())
+                } else {
+                    host.barriers(cmd, &post_barriers)
+                }
+            })
+            .and_then(|()| host.end_command_list(cmd));
+        if let Err(e) = rec_res {
+            host.destroy_command_list(cmd);
+            host.destroy_buffer(staging_id);
+            return Err(e);
+        }
+
+        let next_val = st.next_fence_value;
+        let submit_res = host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, next_val));
+        // VkHost timeline-retires command lists automatically; destroy immediately after submit.
+        host.destroy_command_list(cmd);
+        if let Err(e) = submit_res {
+            host.destroy_buffer(staging_id);
+            return Err(e);
+        }
+
+        st.next_fence_value = next_val.saturating_add(1);
+        st.last_submitted_value = next_val;
+        st.pending_staging.push((next_val, staging_id));
+
+        if !undefined_indices.is_empty() {
+            let mut states = self
+                .tracked_states
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for sub_idx in undefined_indices {
+                if let Some(slot) = states.get_mut(sub_idx)
+                    && *slot == GpuResourceState::Undefined
+                {
+                    *slot = GpuResourceState::Common;
+                }
+            }
+        }
+
+        let prev = st
+            .last_flushed
+            .get_or_insert_with(|| vec![0u8; self.layout.total_size]);
+        if prev.len() != self.layout.total_size {
+            *prev = vec![0u8; self.layout.total_size];
+        }
+        let mut total_guest_bytes = 0u64;
+        for (sub_idx, snap) in snapshots {
+            let sub = &self.layout.subresources[sub_idx];
+            prev[sub.offset..sub.offset + sub.size].copy_from_slice(&snap);
+            total_guest_bytes = total_guest_bytes.saturating_add(sub.size as u64);
+        }
+
+        Ok(total_guest_bytes)
+    }
+}
+
 /// Shared inner resource state so `ID3D12CommandQueue::ExecuteCommandLists` can
 /// flush any persistently-mapped Upload buffers before `HostGpu::submit`.
 pub struct ResourceInner {
@@ -829,6 +1406,8 @@ pub struct ResourceInner {
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     /// Optional guest-VA sync source for unaligned console placed upload buffers.
     guest_va_sync: Option<GuestVaSync>,
+    /// Optional guest UMA backing metadata for Xbox placed color textures.
+    pub(crate) xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
     /// Optional dual depth+UAV companion state for Xbox-origin slot-133 depth+UAV resources.
     pub dual_depth_uav: Option<Arc<DualDepthUavState>>,
     /// Optional OS dirty-page tracker factory for shadow-buffered upload buffers `>= 16 KiB`.
@@ -915,9 +1494,83 @@ impl ResourceInner {
         Ok(())
     }
 
-    pub(crate) fn flush_upload_detailed(&self) -> GpuResult<UploadFlushOutcome> {
-        let ResourceHandle::Buffer(buf_id) = self.handle else {
+    fn flush_xbox_texture_detailed(&self) -> GpuResult<UploadFlushOutcome> {
+        let Some(backing) = self.xbox_texture_backing.as_ref() else {
             return Ok(UploadFlushOutcome::default());
+        };
+        if backing.map_count.load(Ordering::Acquire) == 0 {
+            return Ok(UploadFlushOutcome::default());
+        }
+        let total_size = backing.layout.total_size;
+        if total_size == 0
+            || !is_committed_readable_guest_range(
+                &backing.query,
+                backing.base_addr as u64,
+                total_size as u64,
+            )
+        {
+            return Ok(UploadFlushOutcome::default());
+        }
+        let force_full = self.force_full_flush.load(Ordering::Relaxed);
+        let dirty_subresources: Vec<usize> = {
+            // SAFETY: `is_committed_readable_guest_range` verified that
+            // `[backing.base_addr .. backing.base_addr + total_size)` is committed, readable,
+            // and bounded by `isize::MAX`.
+            let src =
+                unsafe { std::slice::from_raw_parts(backing.base_addr as *const u8, total_size) };
+            if force_full {
+                (0..backing.layout.subresources.len()).collect()
+            } else {
+                let st = backing
+                    .upload_state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(prev) = st.last_flushed.as_ref()
+                    && prev.len() == total_size
+                {
+                    backing
+                        .layout
+                        .subresources
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, sub)| {
+                            let end = sub.offset + sub.size;
+                            (src[sub.offset..end] != prev[sub.offset..end]).then_some(i)
+                        })
+                        .collect()
+                } else {
+                    backing
+                        .layout
+                        .subresources
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, sub)| {
+                            let end = sub.offset + sub.size;
+                            has_any_nonzero_byte(&src[sub.offset..end]).then_some(i)
+                        })
+                        .collect()
+                }
+            }
+        };
+        if dirty_subresources.is_empty() {
+            return Ok(UploadFlushOutcome::skipped_clean());
+        }
+        let uploaded_bytes = backing.upload_subresources(&self.host, &dirty_subresources)?;
+        if uploaded_bytes == 0 {
+            return Ok(UploadFlushOutcome::default());
+        }
+        Ok(UploadFlushOutcome {
+            buffers: 1,
+            shadow_bytes: 0,
+            guest_va_sync_bytes: uploaded_bytes,
+            skipped_clean: 0,
+        })
+    }
+
+    pub(crate) fn flush_upload_detailed(&self) -> GpuResult<UploadFlushOutcome> {
+        let buf_id = match self.handle {
+            ResourceHandle::Buffer(buf_id) => buf_id,
+            ResourceHandle::Texture { .. } => return self.flush_xbox_texture_detailed(),
         };
         if self.memory_class != MemoryClass::Upload {
             return Ok(UploadFlushOutcome::default());
@@ -1075,9 +1728,35 @@ impl ResourceInner {
         }
     }
 
-    fn map(&self, pp_data: *mut *mut c_void) -> HRESULT {
-        let ResourceHandle::Buffer(buf_id) = self.handle else {
-            return E_INVALIDARG;
+    fn map(&self, subresource: u32, pp_data: *mut *mut c_void) -> HRESULT {
+        let buf_id = match self.handle {
+            ResourceHandle::Buffer(buf_id) => buf_id,
+            ResourceHandle::Texture { .. } => {
+                let Some(backing) = self.xbox_texture_backing.as_ref() else {
+                    return E_INVALIDARG;
+                };
+                let Some(sub) = backing.layout.subresources.get(subresource as usize) else {
+                    return E_INVALIDARG;
+                };
+                if !is_committed_readable_guest_range(
+                    &backing.query,
+                    backing.base_addr as u64,
+                    backing.layout.total_size as u64,
+                ) {
+                    return E_FAIL;
+                }
+                let Some(ptr) = backing.base_addr.checked_add(sub.offset) else {
+                    return E_FAIL;
+                };
+                backing.map_count.fetch_add(1, Ordering::AcqRel);
+                if !pp_data.is_null() {
+                    // SAFETY: `is_committed_readable_guest_range` verified that
+                    // `[base_addr .. base_addr + total_size)` is committed and CPU-readable,
+                    // and `sub.offset <= total_size`.
+                    unsafe { *pp_data = ptr as *mut c_void };
+                }
+                return S_OK;
+            }
         };
         if !self.memory_class.is_host_visible() {
             return E_INVALIDARG;
@@ -1177,9 +1856,57 @@ impl ResourceInner {
         S_OK
     }
 
-    fn unmap(&self, written_range: Option<D3D12_RANGE>) {
-        let ResourceHandle::Buffer(buf_id) = self.handle else {
-            return;
+    fn unmap(&self, subresource: u32, written_range: Option<D3D12_RANGE>) {
+        let buf_id = match self.handle {
+            ResourceHandle::Buffer(buf_id) => buf_id,
+            ResourceHandle::Texture { .. } => {
+                let Some(backing) = self.xbox_texture_backing.as_ref() else {
+                    return;
+                };
+                let _ =
+                    backing
+                        .map_count
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                            Some(count.saturating_sub(1))
+                        });
+                if let Some(r) = written_range
+                    && r.end <= r.begin
+                {
+                    return;
+                }
+                let total_subs = backing.layout.subresources.len();
+                let targets: Vec<usize> = if subresource == 0 {
+                    if let Some(r) = written_range {
+                        let mut matched: Vec<usize> = backing
+                            .layout
+                            .subresources
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, sub)| {
+                                let sub_start = sub.offset;
+                                let sub_end = sub.offset.saturating_add(sub.size);
+                                (sub_start < r.end && sub_end > r.begin).then_some(i)
+                            })
+                            .collect();
+                        if matched.is_empty() && total_subs > 0 {
+                            // Caller passed a subresource-local written range on subresource 0.
+                            matched.push(0);
+                        }
+                        matched
+                    } else {
+                        (0..total_subs).collect()
+                    }
+                } else if (subresource as usize) < total_subs {
+                    vec![subresource as usize]
+                } else {
+                    return;
+                };
+                if targets.is_empty() {
+                    return;
+                }
+                let _ = backing.upload_subresources(&self.host, &targets);
+                return;
+            }
         };
         if !self.memory_class.is_host_visible() {
             return;
@@ -1325,6 +2052,37 @@ impl Drop for ResourceInner {
                 if let Some(on_drop) = self.on_drop.take() {
                     on_drop();
                 }
+                if let Some(backing) = self.xbox_texture_backing.take() {
+                    let (fence, last_val, pending) = {
+                        let mut st = backing
+                            .upload_state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        (
+                            st.fence.take(),
+                            st.last_submitted_value,
+                            std::mem::take(&mut st.pending_staging),
+                        )
+                    };
+                    if let Some(fence_id) = fence {
+                        let can_destroy = if last_val > 0 {
+                            self.host.wait_fence(fence_id, last_val, None).is_ok()
+                        } else {
+                            true
+                        };
+                        if can_destroy {
+                            for (_, buf_id) in pending {
+                                self.host.destroy_buffer(buf_id);
+                            }
+                            self.host.destroy_fence(fence_id);
+                        }
+                        // If waiting failed, leave in-flight staging buffers and fence alive.
+                    } else if last_val == 0 {
+                        for (_, buf_id) in pending {
+                            self.host.destroy_buffer(buf_id);
+                        }
+                    }
+                }
                 if let Some(dual) = self.dual_depth_uav.take() {
                     let companions = {
                         let mut guard = dual.storage.lock().unwrap_or_else(|p| p.into_inner());
@@ -1391,9 +2149,9 @@ impl UploadTracker {
         self.force_full_flush.store(force, Ordering::Relaxed);
     }
 
-    /// Register an Upload resource.
+    /// Register an Upload resource or an Xbox UMA placed texture with guest backing.
     pub fn register(&self, res: &Arc<ResourceInner>) {
-        if res.memory_class == MemoryClass::Upload {
+        if res.memory_class == MemoryClass::Upload || res.xbox_texture_backing.is_some() {
             self.uploads
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1644,6 +2402,7 @@ pub fn new_resource(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -1675,6 +2434,41 @@ pub(crate) fn new_resource_with_drop_hook(
         None,
         None,
         None,
+        None,
+        Some(on_drop),
+    )
+}
+
+/// Create an `ID3D12Resource` COM object for an Xbox UMA placed color texture with guest backing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_resource_with_xbox_texture_backing(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    xbox_texture_backing: Arc<XboxTextureGuestBacking>,
+    on_drop: Box<dyn FnOnce() + Send + Sync>,
+) -> ComPtr<ID3D12Resource> {
+    new_resource_inner(
+        host,
+        handle,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        false,
+        None,
+        None,
+        None,
+        None,
+        Some(xbox_texture_backing),
+        None,
         Some(on_drop),
     )
 }
@@ -1703,6 +2497,7 @@ pub(crate) fn new_resource_with_dual_depth_uav(
         gpu_address,
         upload_tracker,
         false,
+        None,
         None,
         None,
         None,
@@ -1742,6 +2537,7 @@ pub fn new_reserved_resource(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -1770,6 +2566,7 @@ pub(crate) fn new_resource_with_guest_allocation(
         upload_tracker,
         reserved,
         guest_allocation,
+        None,
         None,
         None,
         None,
@@ -1809,6 +2606,7 @@ pub(crate) fn new_resource_with_external_host_import(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -1842,6 +2640,7 @@ pub(crate) fn new_resource_with_guest_va_sync(
         Some(guest_va_sync),
         None,
         None,
+        None,
     )
 }
 
@@ -1860,6 +2659,7 @@ fn new_resource_inner(
     external_host_import_addr: Option<usize>,
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     guest_va_sync: Option<GuestVaSync>,
+    xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
     dual_depth_uav: Option<Arc<DualDepthUavState>>,
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 ) -> ComPtr<ID3D12Resource> {
@@ -1878,6 +2678,7 @@ fn new_resource_inner(
         external_host_import_addr,
         external_host_import_pin,
         guest_va_sync,
+        xbox_texture_backing,
         dual_depth_uav,
         dirty_page_tracker: upload_tracker.dirty_page_tracker(),
         force_full_flush: upload_tracker.force_full_flush_flag(),
@@ -1900,7 +2701,7 @@ fn new_resource_inner(
 nyxia_guest_fn! {
 unsafe extern "win64" fn resource_map(
     this: *mut c_void,
-    _subresource: u32,
+    subresource: u32,
     _read_range: *const D3D12_RANGE,
     pp_data: *mut *mut c_void,
 ) -> HRESULT {
@@ -1908,14 +2709,14 @@ unsafe extern "win64" fn resource_map(
     let Some(obj) = (unsafe { ID3D12Resource::from_raw(this) }) else {
         return E_INVALIDARG;
     };
-    obj.state.inner.map(pp_data)
+    obj.state.inner.map(subresource, pp_data)
 }
 }
 
 nyxia_guest_fn! {
 unsafe extern "win64" fn resource_unmap(
     this: *mut c_void,
-    _subresource: u32,
+    subresource: u32,
     written_range: *const D3D12_RANGE,
 ) {
     // SAFETY: Caller passes a valid `ID3D12Resource`.
@@ -1928,7 +2729,7 @@ unsafe extern "win64" fn resource_unmap(
     } else {
         Some(unsafe { std::ptr::read(written_range) })
     };
-    obj.state.inner.unmap(range);
+    obj.state.inner.unmap(subresource, range);
 }
 }
 
@@ -2387,6 +3188,15 @@ mod tests {
         events: Vec<&'static str>,
         fail_buffers: HashSet<BufferId>,
         captured_copies: Vec<(BufferTextureCopy, Vec<u8>)>,
+        created_buffers: Vec<BufferId>,
+        destroyed_buffers: Vec<BufferId>,
+        destroyed_fences: Vec<FenceId>,
+        barriers: Vec<Barrier>,
+        submit_count: usize,
+        wait_idle_calls: usize,
+        wait_fence_calls: Vec<(FenceId, u64)>,
+        override_fence_value: Option<u64>,
+        fail_wait_fence: bool,
     }
 
     struct RecordingHost {
@@ -2424,9 +3234,12 @@ mod tests {
             self.inner.features()
         }
         fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
-            self.inner.create_buffer(desc)
+            let id = self.inner.create_buffer(desc)?;
+            self.state.lock().unwrap().created_buffers.push(id);
+            Ok(id)
         }
         fn destroy_buffer(&self, buffer: BufferId) {
+            self.state.lock().unwrap().destroyed_buffers.push(buffer);
             self.inner.destroy_buffer(buffer);
         }
         fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
@@ -2531,6 +3344,11 @@ mod tests {
             self.inner.reset_command_list(list)
         }
         fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .barriers
+                .extend_from_slice(barriers);
             self.inner.barriers(list, barriers)
         }
         fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
@@ -2656,18 +3474,30 @@ mod tests {
             self.inner.create_fence(initial_value)
         }
         fn destroy_fence(&self, fence: FenceId) {
+            self.state.lock().unwrap().destroyed_fences.push(fence);
             self.inner.destroy_fence(fence);
         }
         fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            if let Some(val) = self.state.lock().unwrap().override_fence_value {
+                return Ok(val);
+            }
             self.inner.fence_value(fence)
         }
         fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.state.lock().unwrap().submit_count += 1;
             self.inner.submit(desc)
         }
         fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            let mut st = self.state.lock().unwrap();
+            st.wait_fence_calls.push((fence, value));
+            if st.fail_wait_fence {
+                return Err(GpuError::DeviceLost);
+            }
+            drop(st);
             self.inner.wait_fence(fence, value, timeout_ns)
         }
         fn wait_idle(&self) -> GpuResult<()> {
+            self.state.lock().unwrap().wait_idle_calls += 1;
             self.inner.wait_idle()
         }
         fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
@@ -2857,19 +3687,19 @@ mod tests {
 
         // 1. Unmap({0, 0}) skips flush and increments skipped_clean.
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
         let zero = D3D12_RANGE { begin: 0, end: 0 };
         unsafe { resource_unmap(res.as_void_ptr(), 0, &zero) };
         assert!(state.lock().unwrap().map_calls.is_empty());
 
         // 2. Unmap(end <= begin) and Unmap(begin >= size) skip flush.
-        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
         let inverted = D3D12_RANGE {
             begin: 200,
             end: 100,
         };
         unsafe { resource_unmap(res.as_void_ptr(), 0, &inverted) };
-        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
         let past_end = D3D12_RANGE {
             begin: 2048,
             end: 4096,
@@ -2878,7 +3708,7 @@ mod tests {
         assert!(state.lock().unwrap().map_calls.is_empty());
 
         // 3. Unmap({64, 192}) flushes exact subrange.
-        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
         unsafe {
             let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 1024);
             slice[64..192].fill(0xAB);
@@ -2894,7 +3724,7 @@ mod tests {
 
         // 4. Unmap({900, 5000}) clamps end to size (1024).
         state.lock().unwrap().map_calls.clear();
-        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
         unsafe {
             let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 1024);
             slice[900..1024].fill(0xCD);
@@ -2909,7 +3739,7 @@ mod tests {
 
         // 5. Unmap(null) conservatively flushes full [0..size].
         state.lock().unwrap().map_calls.clear();
-        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
         unsafe {
             let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 1024);
             slice[0..16].fill(0xEF);
@@ -2934,8 +3764,8 @@ mod tests {
 
         let mut ptr1: *mut c_void = std::ptr::null_mut();
         let mut ptr2: *mut c_void = std::ptr::null_mut();
-        assert_eq!(res.state.inner.map(&mut ptr1), S_OK);
-        assert_eq!(res.state.inner.map(&mut ptr2), S_OK);
+        assert_eq!(res.state.inner.map(0, &mut ptr1), S_OK);
+        assert_eq!(res.state.inner.map(0, &mut ptr2), S_OK);
         assert_eq!(ptr1, ptr2);
 
         unsafe {
@@ -2979,7 +3809,7 @@ mod tests {
         let (small_res, _small_id) =
             make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, 4096);
         let mut small_ptr: *mut c_void = std::ptr::null_mut();
-        assert_eq!(small_res.state.inner.map(&mut small_ptr), S_OK);
+        assert_eq!(small_res.state.inner.map(0, &mut small_ptr), S_OK);
         assert!(dirty_tracker.allocations.lock().unwrap().is_empty());
         drop(small_res);
 
@@ -2988,7 +3818,7 @@ mod tests {
         let (res, buf_id) =
             make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, size as u64);
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
         assert_eq!(*dirty_tracker.allocations.lock().unwrap(), vec![size]);
 
         // 1. Clean submit -> 0 host writes, skipped_clean incremented.
@@ -3046,7 +3876,7 @@ mod tests {
 
         // 4. Nested map union with OS dirty pages on submit while map_count == 1.
         let mut ptr2: *mut c_void = std::ptr::null_mut();
-        assert_eq!(res.state.inner.map(&mut ptr2), S_OK);
+        assert_eq!(res.state.inner.map(0, &mut ptr2), S_OK);
         unsafe {
             let slice = std::slice::from_raw_parts_mut(ptr2.cast::<u8>(), size);
             slice[16..64].fill(0x77);
@@ -3099,8 +3929,8 @@ mod tests {
         let (res2, id2) = make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, 512);
         let mut p1: *mut c_void = std::ptr::null_mut();
         let mut p2: *mut c_void = std::ptr::null_mut();
-        assert_eq!(res1.state.inner.map(&mut p1), S_OK);
-        assert_eq!(res2.state.inner.map(&mut p2), S_OK);
+        assert_eq!(res1.state.inner.map(0, &mut p1), S_OK);
+        assert_eq!(res2.state.inner.map(0, &mut p2), S_OK);
 
         // Fail the first buffer; second must stay tracked and recover on next flush.
         state.lock().unwrap().fail_buffers.insert(id1);
@@ -3145,7 +3975,7 @@ mod tests {
         let (res, buf_id) =
             make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, 32 * 1024);
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        assert_eq!(res.state.inner.map(&mut ptr), S_OK);
+        assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
         unsafe {
             let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), 32 * 1024);
             slice[2 * 4096..3 * 4096].fill(0x99);
@@ -3780,5 +4610,648 @@ mod tests {
         host.destroy_texture(stencil_sid);
         host.destroy_texture(sid);
         host.destroy_texture(depth_id);
+    }
+
+    fn readable_query_for(base: usize, len: usize) -> VirtualAllocationQueryCallback {
+        Arc::new(move |addr| {
+            if addr >= base && addr < base + len {
+                Some(crate::exports::GuestVirtualAllocation {
+                    allocation_base: base,
+                    allocation_size: len,
+                    region_base: base,
+                    region_size: len,
+                    committed: true,
+                    protection: 0x04, // PAGE_READWRITE
+                })
+            } else {
+                None
+            }
+        })
+    }
+
+    fn make_tex_desc(
+        width: u64,
+        height: u32,
+        depth_or_array: u16,
+        mip_levels: u16,
+        format: DXGI_FORMAT,
+        layout: u32,
+    ) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            dimension: crate::types::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: depth_or_array,
+            mip_levels,
+            format,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout,
+            flags: 0,
+        }
+    }
+
+    fn make_placed_xbox_tex(
+        host: Arc<dyn HostGpu>,
+        tracker: &UploadTracker,
+        guest: &[u8],
+        rd: D3D12_RESOURCE_DESC,
+        host_format: Format,
+        initial_state: GpuResourceState,
+    ) -> (ComPtr<ID3D12Resource>, TextureId) {
+        let layout = compute_xbox_texture_layout(&rd).expect("valid layout");
+        assert!(guest.len() >= layout.total_size);
+        let tex_id = host
+            .create_texture(
+                &TextureDesc::texture_2d(
+                    rd.width as u32,
+                    rd.height,
+                    host_format,
+                    TextureUsage {
+                        sampled: true,
+                        copy_dest: true,
+                        ..TextureUsage::NONE
+                    },
+                )
+                .with_layers(u32::from(rd.depth_or_array_size).max(1))
+                .with_mips(layout.mip_levels)
+                .starting_in(initial_state),
+            )
+            .unwrap();
+        let query = readable_query_for(guest.as_ptr() as usize, guest.len());
+        let backing = Arc::new(XboxTextureGuestBacking::new(
+            guest.as_ptr() as usize,
+            layout,
+            query,
+            rd.format,
+            host_format,
+            tex_id,
+            initial_state,
+        ));
+        let res = new_resource_with_xbox_texture_backing(
+            host,
+            ResourceHandle::Texture {
+                id: tex_id,
+                format: host_format,
+            },
+            rd,
+            D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_DEFAULT),
+            0,
+            MemoryClass::Device,
+            0,
+            tracker,
+            backing,
+            Box::new(|| {}),
+        );
+        (res, tex_id)
+    }
+
+    #[test]
+    fn xbox_texture_layout_linear_vs_nonlinear_and_rejections() {
+        use crate::types::{
+            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R32_TYPELESS,
+        };
+
+        let rd_linear = make_tex_desc(
+            4,
+            2,
+            2,
+            2,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+        );
+        let l_xbox = compute_xbox_texture_layout(&rd_linear).unwrap();
+        let mut rd_rm = rd_linear;
+        rd_rm.layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        let l_rm = compute_xbox_texture_layout(&rd_rm).unwrap();
+        assert_eq!(l_xbox, l_rm);
+        assert_eq!(l_xbox.mip_levels, 2);
+        assert_eq!(l_xbox.array_size, 2);
+        assert_eq!(l_xbox.subresources.len(), 4);
+        // Mip 0: 4x2 RGBA8 -> 16B raw, 256B linear pitch -> 512B.
+        assert_eq!(l_xbox.subresources[0].row_bytes, 16);
+        assert_eq!(l_xbox.subresources[0].row_pitch, 256);
+        assert_eq!(l_xbox.subresources[0].size, 512);
+        assert_eq!(l_xbox.subresources[0].offset, 0);
+        // Mip 1: 2x1 RGBA8 -> 8B raw, 256B linear pitch -> 256B.
+        assert_eq!(l_xbox.subresources[1].row_bytes, 8);
+        assert_eq!(l_xbox.subresources[1].row_pitch, 256);
+        assert_eq!(l_xbox.subresources[1].size, 256);
+        assert_eq!(l_xbox.subresources[1].offset, 512);
+        // Slice 1 starts at 768.
+        assert_eq!(l_xbox.subresources[2].offset, 768);
+        assert_eq!(l_xbox.subresources[3].offset, 768 + 512);
+        assert_eq!(l_xbox.total_size, 1536);
+
+        // Non-linear keeps tight pitch.
+        let rd_nl = make_tex_desc(
+            4,
+            2,
+            1,
+            2,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        );
+        let l_nl = compute_xbox_texture_layout(&rd_nl).unwrap();
+        assert_eq!(l_nl.subresources[0].row_pitch, 16);
+        assert_eq!(l_nl.subresources[0].size, 32);
+        assert_eq!(l_nl.subresources[1].offset, 32);
+        assert_eq!(l_nl.subresources[1].row_pitch, 8);
+        assert_eq!(l_nl.subresources[1].size, 8);
+        assert_eq!(l_nl.total_size, 40);
+
+        // mip_levels == 0 expands full mip chain.
+        let rd_auto_mip = make_tex_desc(
+            4,
+            4,
+            1,
+            0,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        );
+        assert_eq!(
+            compute_xbox_texture_layout(&rd_auto_mip)
+                .unwrap()
+                .mip_levels,
+            3
+        );
+
+        // 3D texture halves depth per mip and has array_size == 1.
+        let mut rd_3d = rd_auto_mip;
+        rd_3d.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        rd_3d.depth_or_array_size = 4;
+        let l_3d = compute_xbox_texture_layout(&rd_3d).unwrap();
+        assert_eq!(l_3d.array_size, 1);
+        assert_eq!(l_3d.subresources[0].depth, 4);
+        assert_eq!(l_3d.subresources[1].depth, 2);
+        assert_eq!(l_3d.subresources[2].depth, 1);
+
+        // Rejections: MSAA, depth-stencil flag/format, typeless, unknown format, zero width.
+        let mut rd_msaa = rd_nl;
+        rd_msaa.sample_desc.count = 4;
+        assert!(compute_xbox_texture_layout(&rd_msaa).is_none());
+
+        let mut rd_ds_flag = rd_nl;
+        rd_ds_flag.flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        assert!(compute_xbox_texture_layout(&rd_ds_flag).is_none());
+
+        let mut rd_ds_fmt = rd_nl;
+        rd_ds_fmt.format = DXGI_FORMAT_D32_FLOAT;
+        assert!(compute_xbox_texture_layout(&rd_ds_fmt).is_none());
+
+        let mut rd_typeless = rd_nl;
+        rd_typeless.format = DXGI_FORMAT_R32_TYPELESS;
+        assert!(compute_xbox_texture_layout(&rd_typeless).is_none());
+
+        let mut rd_unknown = rd_nl;
+        rd_unknown.format = DXGI_FORMAT_UNKNOWN;
+        assert!(compute_xbox_texture_layout(&rd_unknown).is_none());
+
+        let mut rd_zero = rd_nl;
+        rd_zero.width = 0;
+        assert!(compute_xbox_texture_layout(&rd_zero).is_none());
+    }
+
+    #[test]
+    fn xbox_texture_map_unmap_subresources_and_state_transitions() {
+        use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let rd = make_tex_desc(
+            4,
+            2,
+            1,
+            2,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+        );
+        let layout = compute_xbox_texture_layout(&rd).unwrap();
+        let mut guest = vec![0u8; layout.total_size];
+        let base_ptr = guest.as_ptr() as usize;
+        let (res, _) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            &guest,
+            rd,
+            Format::R8G8B8A8Unorm,
+            GpuResourceState::Undefined,
+        );
+        let backing = res.state.inner.xbox_texture_backing.as_ref().unwrap();
+        let res_ptr = res.as_void_ptr();
+
+        // Map(0) returns base_addr; Map(1) returns base_addr + sub1.offset.
+        let mut p0: *mut c_void = std::ptr::null_mut();
+        let mut p1: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res_ptr, 0, std::ptr::null(), &mut p0) },
+            S_OK
+        );
+        assert_eq!(p0 as usize, base_ptr);
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res_ptr, 1, std::ptr::null(), &mut p1) },
+            S_OK
+        );
+        assert_eq!(p1 as usize, base_ptr + layout.subresources[1].offset);
+        assert_eq!(backing.map_count.load(Ordering::Acquire), 2);
+
+        // Empty written range skips upload and decrements map_count.
+        let empty = D3D12_RANGE { begin: 0, end: 0 };
+        unsafe { ((*res.vtbl).unmap)(res_ptr, 0, &empty) };
+        assert_eq!(backing.map_count.load(Ordering::Acquire), 1);
+        assert!(state.lock().unwrap().captured_copies.is_empty());
+
+        // Write sentinel bytes to mip 0 and mip 1; Unmap(0, NULL) uploads both with
+        // Undefined -> CopyDest -> Common.
+        guest[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        let m1_off = layout.subresources[1].offset;
+        guest[m1_off..m1_off + 4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        unsafe { ((*res.vtbl).unmap)(res_ptr, 0, std::ptr::null()) };
+        assert_eq!(backing.map_count.load(Ordering::Acquire), 0);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.captured_copies.len(), 2);
+            assert_eq!(st.captured_copies[0].0.buffer_offset, 0);
+            assert_eq!(&st.captured_copies[0].1[0..4], &[0x11, 0x22, 0x33, 0x44]);
+            assert_eq!(st.captured_copies[1].0.buffer_offset, 512);
+            assert_eq!(
+                &st.captured_copies[1].1[512..516],
+                &[0xAA, 0xBB, 0xCC, 0xDD]
+            );
+            assert_eq!(st.barriers[0].before, GpuResourceState::Undefined);
+            assert_eq!(st.barriers[0].after, GpuResourceState::CopyDest);
+            assert_eq!(st.barriers[2].before, GpuResourceState::CopyDest);
+            assert_eq!(st.barriers[2].after, GpuResourceState::Common);
+            assert_eq!(st.wait_idle_calls, 0);
+        }
+
+        // Update tracked state of subresource 1 to UnorderedAccess; Map(0) + Unmap(1, NULL)
+        // must transition subresource 1 from UnorderedAccess -> CopyDest -> UnorderedAccess
+        // and saturate map_count to 0.
+        state.lock().unwrap().captured_copies.clear();
+        state.lock().unwrap().barriers.clear();
+        backing.update_tracked_state_range(Some(1), GpuResourceState::UnorderedAccess);
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res_ptr, 0, std::ptr::null(), &mut p0) },
+            S_OK
+        );
+        guest[m1_off..m1_off + 4].copy_from_slice(&[0x55, 0x66, 0x77, 0x88]);
+        unsafe { ((*res.vtbl).unmap)(res_ptr, 1, std::ptr::null()) };
+        assert_eq!(backing.map_count.load(Ordering::Acquire), 0);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.captured_copies.len(), 1);
+            assert_eq!(st.captured_copies[0].0.texture.subresource.base_mip, 1);
+            assert_eq!(&st.captured_copies[0].1[0..4], &[0x55, 0x66, 0x77, 0x88]);
+            assert_eq!(st.barriers[0].before, GpuResourceState::UnorderedAccess);
+            assert_eq!(st.barriers[0].after, GpuResourceState::CopyDest);
+            assert_eq!(st.barriers[1].before, GpuResourceState::CopyDest);
+            assert_eq!(st.barriers[1].after, GpuResourceState::UnorderedAccess);
+            assert_eq!(st.wait_idle_calls, 0);
+        }
+
+        // Map(0) + Unmap(0, Some(sub1_range)) selects only subresource 1.
+        state.lock().unwrap().captured_copies.clear();
+        state.lock().unwrap().barriers.clear();
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res_ptr, 0, std::ptr::null(), &mut p0) },
+            S_OK
+        );
+        let mip1_range = D3D12_RANGE {
+            begin: m1_off,
+            end: m1_off + 4,
+        };
+        unsafe { ((*res.vtbl).unmap)(res_ptr, 0, &mip1_range) };
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.captured_copies.len(), 1);
+            assert_eq!(st.captured_copies[0].0.texture.subresource.base_mip, 1);
+        }
+
+        // Map(0) + Unmap(0, Some(past-end range)) falls back to subresource 0.
+        state.lock().unwrap().captured_copies.clear();
+        state.lock().unwrap().barriers.clear();
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res_ptr, 0, std::ptr::null(), &mut p0) },
+            S_OK
+        );
+        let local_range = D3D12_RANGE {
+            begin: layout.total_size + 16,
+            end: layout.total_size + 32,
+        };
+        unsafe { ((*res.vtbl).unmap)(res_ptr, 0, &local_range) };
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.captured_copies.len(), 1);
+            assert_eq!(st.captured_copies[0].0.texture.subresource.base_mip, 0);
+            assert_eq!(st.barriers[0].before, GpuResourceState::Common);
+            assert_eq!(st.wait_idle_calls, 0);
+        }
+    }
+
+    #[test]
+    fn xbox_texture_map_rejects_default_out_of_range_and_uncommitted() {
+        use crate::types::{D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let tracker = UploadTracker::default();
+        let rd = make_tex_desc(
+            2,
+            2,
+            1,
+            1,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        );
+        let tex_id = host
+            .create_texture(&TextureDesc::texture_2d(
+                2,
+                2,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    copy_dest: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let default_res = new_resource(
+            Arc::clone(&host),
+            ResourceHandle::Texture {
+                id: tex_id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            rd,
+            D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_DEFAULT),
+            0,
+            MemoryClass::Device,
+            0,
+            &tracker,
+        );
+        let mut p: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*default_res.vtbl).map)(default_res.as_void_ptr(), 0, std::ptr::null(), &mut p)
+            },
+            E_INVALIDARG
+        );
+
+        let guest = vec![0u8; 16];
+        let (placed_res, _) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            &guest,
+            rd,
+            Format::R8G8B8A8Unorm,
+            GpuResourceState::Common,
+        );
+        assert_eq!(
+            unsafe {
+                ((*placed_res.vtbl).map)(placed_res.as_void_ptr(), 5, std::ptr::null(), &mut p)
+            },
+            E_INVALIDARG
+        );
+
+        // Uncommitted query returns E_FAIL.
+        let bad_tex_id = host
+            .create_texture(&TextureDesc::texture_2d(
+                2,
+                2,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    copy_dest: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let bad_backing = Arc::new(XboxTextureGuestBacking::new(
+            guest.as_ptr() as usize,
+            compute_xbox_texture_layout(&rd).unwrap(),
+            Arc::new(|_| None),
+            rd.format,
+            Format::R8G8B8A8Unorm,
+            bad_tex_id,
+            GpuResourceState::Common,
+        ));
+        let bad_res = new_resource_with_xbox_texture_backing(
+            Arc::clone(&host),
+            ResourceHandle::Texture {
+                id: bad_tex_id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            rd,
+            D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_DEFAULT),
+            0,
+            MemoryClass::Device,
+            0,
+            &tracker,
+            bad_backing,
+            Box::new(|| {}),
+        );
+        assert_eq!(
+            unsafe { ((*bad_res.vtbl).map)(bad_res.as_void_ptr(), 0, std::ptr::null(), &mut p) },
+            E_FAIL
+        );
+    }
+
+    #[test]
+    fn xbox_texture_b4g4r4a4_map_unmap_unpacks_to_b8g8r8a8() {
+        use crate::types::D3D12_TEXTURE_LAYOUT_XBOX_LINEAR;
+
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let rd = make_tex_desc(
+            2,
+            2,
+            1,
+            1,
+            DXGI_FORMAT_B4G4R4A4_UNORM,
+            D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+        );
+        let layout = compute_xbox_texture_layout(&rd).unwrap();
+        let mut guest = vec![0u8; layout.total_size];
+        // Row 0: (B=0x1, G=0x2, R=0x3, A=0xF) and (B=0xA, G=0xB, R=0xC, A=0xD)
+        guest[0..2].copy_from_slice(&0xF321u16.to_le_bytes());
+        guest[2..4].copy_from_slice(&0xDCBAu16.to_le_bytes());
+        // Row 1 at 256-byte linear pitch.
+        guest[256..258].copy_from_slice(&0x8420u16.to_le_bytes());
+        guest[258..260].copy_from_slice(&0xFFFFu16.to_le_bytes());
+
+        let (res, _) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            &guest,
+            rd,
+            Format::B8G8R8A8Unorm,
+            GpuResourceState::ShaderResource,
+        );
+        let mut p: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res.as_void_ptr(), 0, std::ptr::null(), &mut p) },
+            S_OK
+        );
+        unsafe { ((*res.vtbl).unmap)(res.as_void_ptr(), 0, std::ptr::null()) };
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 1);
+        let (copy, staging) = &st.captured_copies[0];
+        assert_eq!(copy.row_pitch, 256);
+        assert_eq!(
+            &staging[0..8],
+            &[0x11, 0x22, 0x33, 0xFF, 0xAA, 0xBB, 0xCC, 0xDD]
+        );
+        assert_eq!(
+            &staging[256..264],
+            &[0x00, 0x22, 0x44, 0x88, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
+        assert_eq!(st.wait_idle_calls, 0);
+    }
+
+    #[test]
+    fn xbox_texture_persistent_map_upload_tracker_flush_async() {
+        use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let rd = make_tex_desc(
+            4,
+            2,
+            1,
+            2,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+        );
+        let layout = compute_xbox_texture_layout(&rd).unwrap();
+        let mut guest = vec![0u8; layout.total_size];
+        let (res, _) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            &guest,
+            rd,
+            Format::R8G8B8A8Unorm,
+            GpuResourceState::ShaderResource,
+        );
+
+        let mut p: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(res.as_void_ptr(), 0, std::ptr::null(), &mut p) },
+            S_OK
+        );
+
+        // Clean persistent map skips upload.
+        tracker.flush_all_mapped().unwrap();
+        assert!(state.lock().unwrap().captured_copies.is_empty());
+
+        // Dirty only subresource 1; flush uploads only subresource 1 with no wait_idle.
+        let m1_off = layout.subresources[1].offset;
+        guest[m1_off..m1_off + 4].copy_from_slice(&[1, 2, 3, 4]);
+        tracker.flush_all_mapped().unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.captured_copies.len(), 1);
+            assert_eq!(st.captured_copies[0].0.texture.subresource.base_mip, 1);
+            assert_eq!(st.wait_idle_calls, 0);
+        }
+
+        // Subsequent flush without edits skips upload.
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(state.lock().unwrap().captured_copies.len(), 1);
+        assert_eq!(state.lock().unwrap().wait_idle_calls, 0);
+    }
+
+    #[test]
+    fn xbox_texture_staging_reap_and_drop_waits_fence_not_idle() {
+        use crate::types::{D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+        let state = Arc::new(Mutex::new(RecordingState {
+            override_fence_value: Some(0),
+            ..Default::default()
+        }));
+        let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let rd = make_tex_desc(
+            2,
+            2,
+            1,
+            1,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        );
+        let guest = vec![7u8; 16];
+        let (res, _) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            &guest,
+            rd,
+            Format::R8G8B8A8Unorm,
+            GpuResourceState::Common,
+        );
+        let backing = Arc::clone(res.state.inner.xbox_texture_backing.as_ref().unwrap());
+
+        backing.upload_subresources(&host, &[0]).unwrap();
+        backing.upload_subresources(&host, &[0]).unwrap();
+        assert!(state.lock().unwrap().destroyed_buffers.is_empty());
+
+        // Advance completed fence value to 1: only staging buffer #1 should be reaped on upload #3.
+        state.lock().unwrap().override_fence_value = Some(1);
+        backing.upload_subresources(&host, &[0]).unwrap();
+        let (buf0, buf1, buf2) = {
+            let st = state.lock().unwrap();
+            assert_eq!(st.created_buffers.len(), 3);
+            assert_eq!(st.destroyed_buffers, vec![st.created_buffers[0]]);
+            (
+                st.created_buffers[0],
+                st.created_buffers[1],
+                st.created_buffers[2],
+            )
+        };
+        let _ = buf0;
+        drop(backing);
+        drop(res);
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.wait_idle_calls, 0);
+            assert_eq!(st.wait_fence_calls.len(), 1);
+            assert_eq!(st.wait_fence_calls[0].1, 3);
+            assert!(st.destroyed_buffers.contains(&buf1));
+            assert!(st.destroyed_buffers.contains(&buf2));
+            assert_eq!(st.destroyed_fences.len(), 1);
+        }
+
+        // If wait_fence fails on drop, pending staging buffers and fence stay alive.
+        let fail_state = Arc::new(Mutex::new(RecordingState {
+            override_fence_value: Some(0),
+            fail_wait_fence: true,
+            ..Default::default()
+        }));
+        let fail_host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&fail_state));
+        let (fail_res, _) = make_placed_xbox_tex(
+            Arc::clone(&fail_host),
+            &tracker,
+            &guest,
+            rd,
+            Format::R8G8B8A8Unorm,
+            GpuResourceState::Common,
+        );
+        let fail_backing = Arc::clone(fail_res.state.inner.xbox_texture_backing.as_ref().unwrap());
+        fail_backing.upload_subresources(&fail_host, &[0]).unwrap();
+        drop(fail_backing);
+        drop(fail_res);
+
+        let fst = fail_state.lock().unwrap();
+        assert_eq!(fst.wait_idle_calls, 0);
+        assert_eq!(fst.wait_fence_calls.len(), 1);
+        assert!(fst.destroyed_buffers.is_empty());
+        assert!(fst.destroyed_fences.is_empty());
     }
 }

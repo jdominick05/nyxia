@@ -81,10 +81,11 @@ use crate::query_heap::{new_query_heap, validate_query_heap_desc};
 use crate::queue::new_command_queue_for_origin;
 use crate::resource::{
     DualDepthUavRegistry, DualDepthUavState, GuestAllocation, GuestVaSync, ID3D12Resource,
-    ResourceHandle, UploadTracker, is_committed_readable_guest_range, new_reserved_resource,
-    new_resource, new_resource_with_drop_hook, new_resource_with_dual_depth_uav,
+    ResourceHandle, UploadTracker, XboxTextureGuestBacking, compute_xbox_texture_layout,
+    has_any_nonzero_byte, is_committed_readable_guest_range, new_reserved_resource, new_resource,
+    new_resource_with_drop_hook, new_resource_with_dual_depth_uav,
     new_resource_with_external_host_import, new_resource_with_guest_allocation,
-    new_resource_with_guest_va_sync,
+    new_resource_with_guest_va_sync, new_resource_with_xbox_texture_backing,
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::ShaderCache;
@@ -223,7 +224,8 @@ use crate::types::{
     d3d12_guest_committed_resource_attributes, d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry,
     d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry, d3d12_sampler_x_to_gantry,
     d3d12_state_to_gantry, d3d12_topology_type_to_gantry, dxgi_format_block_info,
-    dxgi_resource_to_format, dxgi_to_format, dxgi_to_vertex_format, vertex_format_byte_size,
+    dxgi_resource_to_format, dxgi_to_format, dxgi_to_vertex_format, is_linear_texture_layout,
+    vertex_format_byte_size,
 };
 
 /// Slot-73 `ID3D12Device` vtable entry for both device origins.
@@ -9766,7 +9768,31 @@ unsafe fn xbox_create_placed_resource_x_inner(
                 )
             }
         }
-        GantryResourceDesc::Texture(tex_desc, format) => {
+        GantryResourceDesc::Texture(mut tex_desc, format) => {
+            let maybe_xbox_backing = if !is_dual_depth_uav {
+                dev.state
+                    .virtual_allocation_query
+                    .as_ref()
+                    .cloned()
+                    .and_then(|query| {
+                        let layout = compute_xbox_texture_layout(&rd)?;
+                        if !is_committed_readable_guest_range(
+                            &query,
+                            resource_location,
+                            layout.total_size as u64,
+                        ) {
+                            return None;
+                        }
+                        Some((query, layout))
+                    })
+            } else {
+                None
+            };
+            if let Some((_, ref layout)) = maybe_xbox_backing
+                && rd.mip_levels == 0
+            {
+                tex_desc.mip_levels = layout.mip_levels;
+            }
             let tex_id = match dev.state.host.create_texture(&tex_desc) {
                 Ok(id) => id,
                 Err(error) => {
@@ -9829,6 +9855,57 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     0,
                     &dev.state.upload_tracker,
                     dual,
+                    on_drop,
+                )
+            } else if let Some((query, layout)) = maybe_xbox_backing {
+                let backing = Arc::new(XboxTextureGuestBacking::new(
+                    resource_location as usize,
+                    layout,
+                    query,
+                    rd.format,
+                    format,
+                    tex_id,
+                    tex_desc.initial_state,
+                ));
+                let allow_initial_upload = (rd.flags
+                    & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+                    == 0;
+                if allow_initial_upload
+                    && is_committed_readable_guest_range(
+                        &backing.query,
+                        backing.base_addr as u64,
+                        backing.layout.total_size as u64,
+                    )
+                {
+                    // SAFETY: `is_committed_readable_guest_range` verified that
+                    // `[backing.base_addr .. backing.base_addr + backing.layout.total_size)` is
+                    // committed, CPU-readable, and bounded by `isize::MAX`.
+                    let guest_bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            backing.base_addr as *const u8,
+                            backing.layout.total_size,
+                        )
+                    };
+                    if has_any_nonzero_byte(guest_bytes) {
+                        let all_subs: Vec<usize> = (0..backing.layout.subresources.len()).collect();
+                        let _ = backing.upload_subresources(&dev.state.host, &all_subs);
+                    }
+                }
+                let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                    texture_addrs.remove(resource_location, tex_id);
+                });
+                trace.backing = "texture-xbox-uma";
+                new_resource_with_xbox_texture_backing(
+                    Arc::clone(&dev.state.host),
+                    ResourceHandle::Texture { id: tex_id, format },
+                    rd,
+                    D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                    D3D12_HEAP_FLAG_NONE,
+                    MemoryClass::Device,
+                    0,
+                    &dev.state.upload_tracker,
+                    backing,
                     on_drop,
                 )
             } else {
@@ -10439,6 +10516,8 @@ fn estimate_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
     };
     let mip_count = expanded_mip_count(rd);
     let samples = u64::from(rd.sample_desc.count).max(1);
+    let linear = is_linear_texture_layout(rd.layout);
+    let pitch_align = u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
     let mut total = 0u64;
     for mip in 0..mip_count {
         let (w, h, d) = if mip >= 64 {
@@ -10452,9 +10531,14 @@ fn estimate_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
         };
         let blocks_w = w.div_ceil(block_dim);
         let blocks_h = h.div_ceil(block_dim);
-        let mip_bytes = blocks_w
+        let raw_row_bytes = blocks_w.checked_mul(block_bytes)?;
+        let row_pitch = if linear {
+            raw_row_bytes.checked_next_multiple_of(pitch_align)?
+        } else {
+            raw_row_bytes
+        };
+        let mip_bytes = row_pitch
             .checked_mul(blocks_h)?
-            .checked_mul(block_bytes)?
             .checked_mul(d)?
             .checked_mul(samples)?;
         total = total.checked_add(mip_bytes)?;
@@ -21577,5 +21661,705 @@ mod tests {
         release_com(b4444_ptr);
         release_com(rtv_heap);
         release_com(srv_heap);
+    }
+
+    #[test]
+    fn xbox_placed_texture_alloc_info_initial_upload_map_unmap_and_barriers() {
+        use crate::cmdlist::ID3D12GraphicsCommandList;
+        use crate::com::{
+            IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12GRAPHICS_COMMAND_LIST, IID_ID3D12RESOURCE,
+            IUnknownVtbl,
+        };
+        use crate::types::{
+            D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_RESOURCE_BARRIER,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            D3D12_RESOURCE_BARRIER_UNION, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_TRANSITION_BARRIER,
+            D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+        };
+        use gantry_host_api::command::{
+            Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+            DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants,
+            RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+        };
+        use gantry_host_api::descriptor::{
+            Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+        };
+        use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+        use gantry_host_api::mock::MockHost;
+        use gantry_host_api::pipeline::{
+            ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc,
+        };
+        use gantry_host_api::resource::{
+            BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, TextureDesc as GTextureDesc,
+            TextureViewDesc,
+        };
+        use gantry_host_api::swapchain::{
+            AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo,
+        };
+        use gantry_host_api::{
+            BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuResult,
+            GraphicsPipelineId, HeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+        };
+        use std::sync::Mutex as StdMutex;
+
+        unsafe fn release_com(ptr: *mut c_void) {
+            let vtbl = unsafe { *(ptr as *const *const IUnknownVtbl) };
+            let release = unsafe { (*vtbl).release };
+            unsafe { release(ptr) };
+        }
+
+        #[derive(Default)]
+        struct TexOps {
+            barriers: Vec<Barrier>,
+            b2t_copies: Vec<BufferTextureCopy>,
+            wait_idle_calls: usize,
+        }
+
+        struct TexRecordingHost {
+            inner: MockHost,
+            ops: StdMutex<TexOps>,
+        }
+
+        impl TexRecordingHost {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    inner: MockHost::new(),
+                    ops: StdMutex::new(TexOps::default()),
+                })
+            }
+
+            fn ops(&self) -> std::sync::MutexGuard<'_, TexOps> {
+                self.ops.lock().unwrap_or_else(|p| p.into_inner())
+            }
+        }
+
+        impl HostGpu for TexRecordingHost {
+            fn adapter_info(&self) -> &AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, buffer: BufferId) {
+                self.inner.destroy_buffer(buffer);
+            }
+            fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(buffer)
+            }
+            fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+                self.inner.buffer_address(buffer)
+            }
+            fn map_buffer(
+                &self,
+                buffer: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<MappedRange<'_>> {
+                self.inner.map_buffer(buffer, offset, size)
+            }
+            fn unmap_buffer(&self, range: MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(&self, desc: &GTextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, texture: TextureId) {
+                self.inner.destroy_texture(texture);
+            }
+            fn texture_desc(&self, texture: TextureId) -> GpuResult<GTextureDesc> {
+                self.inner.texture_desc(texture)
+            }
+            fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, view: TextureViewId) {
+                self.inner.destroy_texture_view(view);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(heap);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                first: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, first, descriptors)
+            }
+            fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, signature: RootSignatureId) {
+                self.inner.destroy_root_signature(signature);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(pipeline);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(pipeline);
+            }
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.inner.destroy_command_list(list);
+            }
+            fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+            fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+            fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+            fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+                self.ops().barriers.extend_from_slice(barriers);
+                self.inner.barriers(list, barriers)
+            }
+            fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+            fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(list, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.ops().b2t_copies.push(*copy);
+                self.inner.copy_buffer_to_texture(list, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(list, copy)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, viewports)
+            }
+            fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scissors)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, pipeline)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, pipeline)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first_slot: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first_slot, views)
+            }
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+            fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+            fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+            fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+            fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+                self.inner.create_fence(initial_value)
+            }
+            fn destroy_fence(&self, fence: FenceId) {
+                self.inner.destroy_fence(fence);
+            }
+            fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(fence)
+            }
+            fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(desc)
+            }
+            fn wait_fence(
+                &self,
+                fence: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(fence, value, timeout_ns)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.ops().wait_idle_calls += 1;
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, swapchain: SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+            fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+            fn acquire_next_image(
+                &self,
+                swapchain: SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+            fn present(
+                &self,
+                swapchain: SwapchainId,
+                image: AcquiredImage,
+            ) -> GpuResult<PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+            fn resize_swapchain(
+                &self,
+                swapchain: SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+            fn create_reserved_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_reserved_buffer(desc)
+            }
+            fn create_reserved_texture(&self, desc: &GTextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_reserved_texture(desc)
+            }
+            fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+                self.inner.create_heap(desc)
+            }
+            fn destroy_heap(&self, heap: HeapId) {
+                self.inner.destroy_heap(heap);
+            }
+            fn create_placed_buffer(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &BufferDesc,
+            ) -> GpuResult<BufferId> {
+                self.inner.create_placed_buffer(heap, offset, desc)
+            }
+            fn create_placed_texture(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &GTextureDesc,
+            ) -> GpuResult<TextureId> {
+                self.inner.create_placed_texture(heap, offset, desc)
+            }
+        }
+
+        let host = TexRecordingHost::new();
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let pc_dev = create_device(Arc::clone(&host_dyn));
+
+        // 1. Allocation info: linear layouts align row pitch to 256 per mip; non-linear stays tight.
+        let linear_rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 4,
+            height: 2,
+            depth_or_array_size: 1,
+            mip_levels: 2,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut row_major_rd = linear_rd;
+        row_major_rd.layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        assert_eq!(estimate_texture_size(&linear_rd), Some(512 + 256));
+        assert_eq!(estimate_texture_size(&row_major_rd), Some(512 + 256));
+
+        let small_160x90 = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0x1000,
+            width: 160,
+            height: 90,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let (small_size, small_align) =
+            resource_alloc_info_for_desc(host_dyn.as_ref(), DeviceOrigin::Xbox, &small_160x90)
+                .unwrap();
+        assert_eq!(small_align, 0x1000);
+        assert_eq!(small_size, 15 * 0x1000); // 160*90*4 = 57600 -> 61440 (<= 64 KiB)
+
+        // 2. Guest-backed Xbox device.
+        let guest_zero = vec![0u8; 4096];
+        let mut guest_nonzero = vec![0u8; 4096];
+        guest_nonzero[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut guest_rt = vec![0u8; 4096];
+        guest_rt[0..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        let ranges = vec![
+            (guest_zero.as_ptr() as usize, guest_zero.len()),
+            (guest_nonzero.as_ptr() as usize, guest_nonzero.len()),
+            (guest_rt.as_ptr() as usize, guest_rt.len()),
+        ];
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            ranges.iter().find_map(|&(base, len)| {
+                (addr >= base && addr < base + len).then_some(
+                    crate::exports::GuestVirtualAllocation {
+                        allocation_base: base,
+                        allocation_size: len,
+                        region_base: base,
+                        region_size: len,
+                        committed: true,
+                        protection: 0x04,
+                    },
+                )
+            })
+        });
+        let xbox_dev = create_device_with_callbacks_and_origin(
+            Arc::clone(&host_dyn),
+            None,
+            Some(query),
+            None,
+            None,
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let xbox_this = xbox_dev.as_void_ptr();
+
+        // GetResourceAllocationInfo1 matches 256-byte linear pitch sizing.
+        let mut alloc_info = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let mut alloc_info1 = D3D12_RESOURCE_ALLOCATION_INFO1::default();
+        let ret_ptr = unsafe {
+            dev_xbox_get_resource_allocation_info1(
+                xbox_this,
+                (&mut alloc_info as *mut D3D12_RESOURCE_ALLOCATION_INFO).cast(),
+                0,
+                1,
+                &linear_rd,
+                &mut alloc_info1,
+            )
+        };
+        assert_eq!(ret_ptr, std::ptr::addr_of_mut!(alloc_info));
+        assert_eq!(alloc_info.alignment, 0x1_0000);
+        assert_eq!(alloc_info.size_in_bytes, 0x1_0000);
+        assert_eq!(alloc_info1.size_in_bytes, 0x1_0000);
+
+        // Windows-origin default texture Map still returns E_INVALIDARG.
+        let hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let mut pc_tex: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*pc_dev.vtbl).create_committed_resource)(
+                    pc_dev.as_void_ptr(),
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &linear_rd,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut pc_tex,
+                )
+            },
+            S_OK
+        );
+        let pc_res = unsafe { ID3D12Resource::from_raw(pc_tex) }.unwrap();
+        let mut mapped_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { ((*pc_res.vtbl).map)(pc_tex, 0, std::ptr::null(), &mut mapped_ptr) },
+            E_INVALIDARG
+        );
+        unsafe { release_com(pc_tex) };
+
+        // Helper calling slot 133 with unused trailing ABI slots zeroed.
+        let create_placed_x = |guest_ptr: *const u8,
+                               desc: &D3D12_RESOURCE_DESC,
+                               layout: D3D12_BARRIER_LAYOUT,
+                               out: &mut *mut c_void|
+         -> HRESULT {
+            unsafe {
+                dev_xbox_create_placed_resource_x(
+                    xbox_this,
+                    guest_ptr as usize,
+                    desc as *const D3D12_RESOURCE_DESC as usize,
+                    layout as usize,
+                    0,
+                    &IID_ID3D12RESOURCE as *const GUID as usize,
+                    out as *mut *mut c_void as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            }
+        };
+
+        // MSAA and depth-stencil Xbox placed textures reject Map with E_INVALIDARG.
+        let mut msaa_rd = linear_rd;
+        msaa_rd.layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        msaa_rd.mip_levels = 1;
+        msaa_rd.sample_desc.count = 4;
+        let mut msaa_tex: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            create_placed_x(
+                guest_zero.as_ptr(),
+                &msaa_rd,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                &mut msaa_tex
+            ),
+            S_OK
+        );
+        let msaa_res = unsafe { ID3D12Resource::from_raw(msaa_tex) }.unwrap();
+        assert_eq!(
+            unsafe { ((*msaa_res.vtbl).map)(msaa_tex, 0, std::ptr::null(), &mut mapped_ptr) },
+            E_INVALIDARG
+        );
+        unsafe { release_com(msaa_tex) };
+
+        let mut ds_rd = linear_rd;
+        ds_rd.layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        ds_rd.mip_levels = 1;
+        ds_rd.format = DXGI_FORMAT_D32_FLOAT;
+        ds_rd.flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        let mut ds_tex: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            create_placed_x(
+                guest_zero.as_ptr(),
+                &ds_rd,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                &mut ds_tex
+            ),
+            S_OK
+        );
+        let ds_res = unsafe { ID3D12Resource::from_raw(ds_tex) }.unwrap();
+        assert_eq!(
+            unsafe { ((*ds_res.vtbl).map)(ds_tex, 0, std::ptr::null(), &mut mapped_ptr) },
+            E_INVALIDARG
+        );
+        unsafe { release_com(ds_tex) };
+
+        // Zero-initialized placed texture skips initial upload.
+        host.ops().b2t_copies.clear();
+        let mut zero_tex: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            create_placed_x(
+                guest_zero.as_ptr(),
+                &linear_rd,
+                D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                &mut zero_tex
+            ),
+            S_OK
+        );
+        assert!(host.ops().b2t_copies.is_empty());
+        unsafe { release_com(zero_tex) };
+
+        // Render-target placed texture with non-zero bytes skips initial upload.
+        let mut rt_rd = linear_rd;
+        rt_rd.flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        let mut rt_tex: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            create_placed_x(
+                guest_rt.as_ptr(),
+                &rt_rd,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                &mut rt_tex
+            ),
+            S_OK
+        );
+        assert!(host.ops().b2t_copies.is_empty());
+        unsafe { release_com(rt_tex) };
+
+        // Non-zero placed texture uploads initial texels automatically (Undefined -> CopyDest -> Common).
+        host.ops().b2t_copies.clear();
+        host.ops().barriers.clear();
+        let mut live_tex: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            create_placed_x(
+                guest_nonzero.as_ptr(),
+                &linear_rd,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                &mut live_tex
+            ),
+            S_OK
+        );
+        assert_eq!(host.ops().b2t_copies.len(), 2);
+        assert_eq!(host.ops().barriers[0].before, ResourceState::Undefined);
+        assert_eq!(host.ops().barriers[0].after, ResourceState::CopyDest);
+        assert_eq!(host.ops().barriers[2].before, ResourceState::CopyDest);
+        assert_eq!(host.ops().barriers[2].after, ResourceState::Common);
+        assert_eq!(host.ops().wait_idle_calls, 0);
+
+        // Record a ResourceBarrier transition Common -> ShaderResource and verify subsequent
+        // Map/Unmap transitions from ShaderResource -> CopyDest -> ShaderResource.
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*xbox_dev.vtbl).create_command_allocator)(
+                    xbox_this,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &IID_ID3D12COMMAND_ALLOCATOR,
+                    &mut alloc_ptr,
+                )
+            },
+            S_OK
+        );
+        let mut list_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*xbox_dev.vtbl).create_command_list)(
+                    xbox_this,
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    alloc_ptr,
+                    std::ptr::null_mut(),
+                    &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                    &mut list_ptr,
+                )
+            },
+            S_OK
+        );
+        let list = unsafe { ID3D12GraphicsCommandList::from_raw(list_ptr) }.unwrap();
+        let barrier = D3D12_RESOURCE_BARRIER {
+            ty: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            flags: 0,
+            u: D3D12_RESOURCE_BARRIER_UNION {
+                transition: D3D12_RESOURCE_TRANSITION_BARRIER {
+                    resource: live_tex,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before: D3D12_RESOURCE_STATE_COMMON,
+                    state_after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                },
+            },
+        };
+        unsafe { ((*list.vtbl).resource_barrier)(list_ptr, 1, &barrier) };
+
+        host.ops().b2t_copies.clear();
+        host.ops().barriers.clear();
+        let live_res = unsafe { ID3D12Resource::from_raw(live_tex) }.unwrap();
+        assert_eq!(
+            unsafe { ((*live_res.vtbl).map)(live_tex, 0, std::ptr::null(), &mut mapped_ptr) },
+            S_OK
+        );
+        assert_eq!(mapped_ptr as usize, guest_nonzero.as_ptr() as usize);
+        guest_nonzero[0..4].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        unsafe { ((*live_res.vtbl).unmap)(live_tex, 0, std::ptr::null()) };
+        assert_eq!(host.ops().b2t_copies.len(), 2);
+        assert_eq!(host.ops().barriers[0].before, ResourceState::ShaderResource);
+        assert_eq!(host.ops().barriers[0].after, ResourceState::CopyDest);
+        assert_eq!(host.ops().barriers[2].before, ResourceState::CopyDest);
+        assert_eq!(host.ops().barriers[2].after, ResourceState::ShaderResource);
+        assert_eq!(host.ops().wait_idle_calls, 0);
+
+        unsafe {
+            release_com(list_ptr);
+            release_com(alloc_ptr);
+            release_com(live_tex);
+        }
+        assert_eq!(host.ops().wait_idle_calls, 0);
     }
 }
