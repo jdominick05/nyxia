@@ -11486,7 +11486,7 @@ unsafe extern "win64" fn stub_set_name(this: *mut c_void, _name: *const u16) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::Cell;
 
     use gantry_host_api::HostGpu;
@@ -13499,7 +13499,7 @@ mod tests {
         assert_eq!(delta.successful_compute_psos, 0);
     }
 
-    static GPU_MILESTONE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static GPU_MILESTONE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn frame_pipeline_token_skips_zero_on_wrap() {

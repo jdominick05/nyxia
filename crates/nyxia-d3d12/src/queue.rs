@@ -17,11 +17,11 @@ use std::mem::{align_of, offset_of, size_of};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gantry_host_api::command::SubmitDesc;
 use gantry_host_api::resource::Format;
-use gantry_host_api::{CommandListId, FenceId, GpuError, HostGpu, TextureId};
+use gantry_host_api::{BufferId, CommandListId, FenceId, GpuError, GpuResult, HostGpu, TextureId};
 
 use crate::cmdlist::{ID3D12GraphicsCommandList, PendingBottomOfPipeWrite};
 use crate::com::{
@@ -498,9 +498,15 @@ pub struct ID3D12CommandQueueVtbl {
     pub xbox_discovery: ID3D12CommandQueueXboxDiscoveryVtbl,
 }
 
-/// Bounded poll interval for `wait_fence` on the completion worker so `CommandQueueState::drop`
-/// cancels pending work and joins promptly instead of hanging on a stuck fence.
+/// Bounded poll interval for `wait_fence` on the completion worker and queue drop so shutdown
+/// retries transient slowness without hanging indefinitely on a stuck fence.
 const COMPLETION_WAIT_POLL_NS: u64 = 50_000_000;
+
+/// Overall deadline during `CommandQueueState::drop` when waiting for an unconfirmed timeline
+/// ticket before treating the fence as stuck and failing closed. Keeps slow frames (e.g.
+/// llvmpipe or low-end GPUs exceeding a single 50 ms poll) from poisoning the reaper, leaking
+/// pending scratch buffers, or discarding queued `B4G4R4A4` readbacks.
+const COMPLETION_DROP_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct QueuedBopWrite {
     write: PendingBottomOfPipeWrite,
@@ -518,12 +524,275 @@ struct QueueCompletionInner {
     shutdown: bool,
 }
 
-struct QueueCompletionWorker {
+/// Non-blocking, per-queue timeline-fence reaper for retired command-list scratch buffers.
+///
+/// `VkHost::destroy_buffer` frees immediately without timeline deferral, so scratch buffers
+/// referenced by queue-submitted recordings are held here until the queue's shared monotonic
+/// timeline fence confirms completion at or past the recording's latest submission ticket.
+pub(crate) struct ScratchBufferReaper {
+    host: Arc<dyn HostGpu>,
     fence: FenceId,
-    next_ticket: AtomicU64,
-    failed: Arc<AtomicBool>,
+    /// Retired `(submission_ticket, scratch_buffers)` awaiting completion (arbitrary reset order).
+    pending: Mutex<Vec<(u64, Vec<BufferId>)>>,
+    /// Lock-free count mirroring `pending.len()` so submits skip polling when nothing is queued.
+    pending_count: AtomicUsize,
+    /// Highest ticket confirmed accepted by `HostGpu::submit` on `fence`.
+    last_submitted_ticket: AtomicU64,
+    /// Set once a `wait_fence` / `fence_value` failure or shutdown abort prevents confirming
+    /// completion; blocks destroying `fence` and any potentially in-flight buffers.
+    failed: AtomicBool,
+    /// Guards `fence` against destruction in `CommandQueueState::drop` while a `CommandListState`
+    /// still holding `Arc<ScratchBufferReaper>` polls or waits on it. `true` means `fence` was
+    /// confirmed complete up to `last_submitted_ticket` and destroyed.
+    drained_clean: RwLock<bool>,
+}
+
+impl ScratchBufferReaper {
+    fn new(host: Arc<dyn HostGpu>, fence: FenceId) -> Self {
+        Self {
+            host,
+            fence,
+            pending: Mutex::new(Vec::new()),
+            pending_count: AtomicUsize::new(0),
+            last_submitted_ticket: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+            drained_clean: RwLock::new(false),
+        }
+    }
+
+    fn fence(&self) -> FenceId {
+        self.fence
+    }
+
+    fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
+    fn record_submitted(&self, ticket: u64) {
+        self.last_submitted_ticket
+            .fetch_max(ticket, Ordering::AcqRel);
+    }
+
+    fn last_submitted_ticket(&self) -> u64 {
+        self.last_submitted_ticket.load(Ordering::Acquire)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending_count.load(Ordering::Acquire) != 0
+            || crate::cmdlist::has_pending_b4g4r4a4_readbacks()
+    }
+
+    fn reap_up_to_locked(&self, completed: u64) {
+        if self.is_failed() {
+            return;
+        }
+        let ready: Vec<BufferId> = {
+            let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let mut i = 0;
+            let mut out = Vec::new();
+            while i < guard.len() {
+                if guard[i].0 <= completed {
+                    let (_, bufs) = guard.swap_remove(i);
+                    out.extend(bufs);
+                } else {
+                    i += 1;
+                }
+            }
+            self.pending_count.store(guard.len(), Ordering::Release);
+            out
+        };
+        if ready.is_empty() {
+            crate::cmdlist::flush_b4g4r4a4_readbacks_for_fence(&self.host, self.fence, completed);
+        } else {
+            crate::cmdlist::destroy_retired_buffers_after_b4g4r4a4(
+                &self.host, self.fence, completed, &ready,
+            );
+        }
+    }
+
+    fn reap_up_to(&self, completed: u64) {
+        if self.is_failed() {
+            return;
+        }
+        let drained_clean = self.drained_clean.read().unwrap_or_else(|p| p.into_inner());
+        if *drained_clean || self.is_failed() {
+            return;
+        }
+        self.reap_up_to_locked(completed);
+    }
+
+    /// Non-blockingly poll the shared timeline fence and destroy all retired scratch buffers (and
+    /// repack any ready `B4G4R4A4` readbacks) whose ticket has completed.
+    pub(crate) fn reap_completed(&self) {
+        if self.is_failed() || !self.has_pending() {
+            return;
+        }
+        let drained_clean = self.drained_clean.read().unwrap_or_else(|p| p.into_inner());
+        if *drained_clean || self.is_failed() {
+            return;
+        }
+        match self.host.fence_value(self.fence) {
+            Ok(completed) => self.reap_up_to_locked(completed),
+            Err(_) => self.mark_failed(),
+        }
+    }
+
+    /// Retire `buffers` gated on `ticket` without calling `wait_idle()`.
+    ///
+    /// Destroys immediately if `ticket` has already completed (or if the owning queue already
+    /// drained cleanly), queues for non-blocking reap if still in flight, and leaves handles
+    /// undestroyed if fence completion cannot be confirmed.
+    pub(crate) fn retire(&self, ticket: u64, buffers: Vec<BufferId>) {
+        if buffers.is_empty() || self.is_failed() {
+            return;
+        }
+        let drained_clean = self.drained_clean.read().unwrap_or_else(|p| p.into_inner());
+        if self.is_failed() {
+            return;
+        }
+        if *drained_clean {
+            drop(drained_clean);
+            for buf_id in buffers {
+                self.host.destroy_buffer(buf_id);
+            }
+            return;
+        }
+        match self.host.fence_value(self.fence) {
+            Ok(completed) if completed >= ticket => {
+                crate::cmdlist::destroy_retired_buffers_after_b4g4r4a4(
+                    &self.host, self.fence, completed, &buffers,
+                );
+                self.reap_up_to_locked(completed);
+            }
+            Ok(completed) => {
+                {
+                    let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.push((ticket, buffers));
+                    self.pending_count.store(guard.len(), Ordering::Release);
+                }
+                self.reap_up_to_locked(completed);
+            }
+            Err(_) => self.mark_failed(),
+        }
+    }
+
+    /// Block until `ticket` completes on this queue's timeline fence and reap completed work.
+    ///
+    /// Used only when a closed command list with scratch buffers was submitted to multiple
+    /// distinct queues before `Reset`/`Drop`.
+    pub(crate) fn wait_and_reap_ticket(&self, ticket: u64) -> GpuResult<()> {
+        if self.is_failed() {
+            return Err(GpuError::DeviceLost);
+        }
+        let drained_clean = self.drained_clean.read().unwrap_or_else(|p| p.into_inner());
+        if self.is_failed() {
+            return Err(GpuError::DeviceLost);
+        }
+        if *drained_clean {
+            return Ok(());
+        }
+        match self.host.wait_fence(self.fence, ticket, None) {
+            Ok(()) => {
+                self.reap_up_to_locked(ticket);
+                Ok(())
+            }
+            Err(e) => {
+                self.mark_failed();
+                Err(e)
+            }
+        }
+    }
+
+    /// Poll `self.fence` up to `target` in [`COMPLETION_WAIT_POLL_NS`] slices until success, a
+    /// non-`Timeout` error, or `total_timeout` elapses.
+    fn wait_for_shutdown(&self, target: u64, total_timeout: Duration) -> bool {
+        let deadline = Instant::now() + total_timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let slice_ns = remaining
+                .as_nanos()
+                .min(u128::from(COMPLETION_WAIT_POLL_NS)) as u64;
+            let poll_start = Instant::now();
+            match self.host.wait_fence(self.fence, target, Some(slice_ns)) {
+                Ok(()) => return true,
+                Err(GpuError::Timeout) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    // Avoid busy-spinning if a host returns `Timeout` earlier than `slice_ns`.
+                    if now.saturating_duration_since(poll_start) < Duration::from_millis(1) {
+                        std::thread::sleep(
+                            deadline
+                                .saturating_duration_since(now)
+                                .min(Duration::from_millis(5)),
+                        );
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// Called by `CommandQueueState::drop` only after completion up to `confirmed_ticket` has
+    /// been confirmed. Flushes pending `B4G4R4A4` readbacks, destroys all remaining retired
+    /// scratch buffers, marks the reaper `DrainedClean`, and destroys `self.fence`.
+    fn drain_clean_and_destroy_fence(&self, confirmed_ticket: u64) {
+        if self.is_failed() {
+            return;
+        }
+        let mut drained_clean = self
+            .drained_clean
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if *drained_clean || self.is_failed() {
+            return;
+        }
+        *drained_clean = true;
+        let pending: Vec<BufferId> = {
+            let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let mut out = Vec::new();
+            for (_, bufs) in guard.drain(..) {
+                out.extend(bufs);
+            }
+            self.pending_count.store(0, Ordering::Release);
+            out
+        };
+        if pending.is_empty() {
+            crate::cmdlist::flush_b4g4r4a4_readbacks_for_fence(
+                &self.host,
+                self.fence,
+                confirmed_ticket,
+            );
+        } else {
+            crate::cmdlist::destroy_retired_buffers_after_b4g4r4a4(
+                &self.host,
+                self.fence,
+                confirmed_ticket,
+                &pending,
+            );
+        }
+        self.host.destroy_fence(self.fence);
+    }
+}
+
+struct QueueCompletionWorker {
     shared: Arc<(Mutex<QueueCompletionInner>, Condvar)>,
     thread: Option<JoinHandle<()>>,
+}
+
+struct QueueTimeline {
+    reaper: Arc<ScratchBufferReaper>,
+    next_ticket: u64,
+    last_worker_ticket: u64,
+    worker: Option<QueueCompletionWorker>,
 }
 
 fn execute_bop_writes(writes: &[QueuedBopWrite]) {
@@ -586,8 +855,9 @@ fn execute_bop_writes(writes: &[QueuedBopWrite]) {
 }
 
 impl QueueCompletionWorker {
-    fn new(host: Arc<dyn HostGpu>) -> Result<Self, GpuError> {
-        let fence = host.create_fence(0)?;
+    fn new(reaper: &Arc<ScratchBufferReaper>) -> Result<Self, GpuError> {
+        let host = Arc::clone(&reaper.host);
+        let fence = reaper.fence();
         let shared = Arc::new((
             Mutex::new(QueueCompletionInner {
                 queue: VecDeque::new(),
@@ -595,10 +865,9 @@ impl QueueCompletionWorker {
             }),
             Condvar::new(),
         ));
-        let failed = Arc::new(AtomicBool::new(false));
-        let worker_host = Arc::clone(&host);
+        let worker_host = host;
+        let worker_reaper = Arc::clone(reaper);
         let worker_shared = Arc::clone(&shared);
-        let worker_failed = Arc::clone(&failed);
         let thread = std::thread::Builder::new()
             .name("nyxia-queue-completion".to_string())
             .spawn(move || {
@@ -638,9 +907,10 @@ impl QueueCompletionWorker {
                         }
                     }
                     if aborted {
-                        // Abort remaining queued work without writing guest memory on an
-                        // unconfirmed fence (e.g. DeviceLost or shutdown with a stuck fence).
-                        worker_failed.store(true, Ordering::Release);
+                        // Abort remaining queued work without writing guest memory or destroying
+                        // buffers on an unconfirmed fence (e.g. DeviceLost or shutdown with a
+                        // stuck fence).
+                        worker_reaper.mark_failed();
                         let (lock, _) = &*worker_shared;
                         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                         guard.queue.clear();
@@ -655,19 +925,14 @@ impl QueueCompletionWorker {
                             item.fence_value,
                         );
                     }
+                    worker_reaper.reap_up_to(item.fence_value);
                     if !item.bop_writes.is_empty() {
                         execute_bop_writes(&item.bop_writes);
                     }
                 }
             })
-            .map_err(|_| {
-                host.destroy_fence(fence);
-                GpuError::InvalidArgument("failed to spawn queue completion thread")
-            })?;
+            .map_err(|_| GpuError::InvalidArgument("failed to spawn queue completion thread"))?;
         Ok(Self {
-            fence,
-            next_ticket: AtomicU64::new(1),
-            failed,
             shared,
             thread: Some(thread),
         })
@@ -680,7 +945,7 @@ impl QueueCompletionWorker {
         cvar.notify_one();
     }
 
-    fn shutdown_and_join(&mut self) -> bool {
+    fn shutdown_and_join(&mut self) {
         {
             let (lock, cvar) = &*self.shared;
             let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -690,7 +955,6 @@ impl QueueCompletionWorker {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        !self.failed.load(Ordering::Acquire)
     }
 }
 
@@ -722,9 +986,12 @@ pub struct CommandQueueState {
     created_at: Instant,
     /// Bounded pool of idle `CommandListKind::Copy` handles reused across `Signal`/`Wait`.
     sync_cmd_pool: Mutex<Vec<CommandListId>>,
-    /// Lazily initialized shared timeline-fence FIFO completion worker (created only when a
-    /// submission contains bottom-of-pipe guest-memory writes).
-    completion_worker: Mutex<Option<QueueCompletionWorker>>,
+    /// Lazily initialized shared timeline fence, scratch-buffer reaper, and optional FIFO
+    /// completion worker thread (the thread is spawned only when bottom-of-pipe guest-memory
+    /// writes are submitted).
+    timeline: Mutex<Option<QueueTimeline>>,
+    /// Lock-free indicator that `timeline` has been initialized.
+    has_timeline: AtomicBool,
     /// Registered COM object pointer cleared from `ACTIVE_QUEUES` on drop.
     com_this: AtomicUsize,
 }
@@ -752,17 +1019,30 @@ impl Drop for CommandQueueState {
                 }
             }
         }
-        let worker = self
-            .completion_worker
+        let timeline = self
+            .timeline
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        if let Some(mut worker) = worker {
-            let clean = worker.shutdown_and_join();
-            // Skip destroying the shared fence if a `wait_fence` failed (e.g. device loss) and
-            // completion could not be confirmed.
-            if clean {
-                self.host.destroy_fence(worker.fence);
+        if let Some(mut tl) = timeline {
+            if let Some(mut worker) = tl.worker.take() {
+                worker.shutdown_and_join();
+            }
+            let last_ticket = tl.reaper.last_submitted_ticket();
+            if !tl.reaper.is_failed()
+                && last_ticket > tl.last_worker_ticket
+                && !tl
+                    .reaper
+                    .wait_for_shutdown(last_ticket, COMPLETION_DROP_TIMEOUT)
+            {
+                tl.reaper.mark_failed();
+            }
+            if tl.reaper.is_failed() {
+                // Skip destroying the shared fence and any pending scratch buffers if completion
+                // could not be confirmed (e.g. device loss or stuck fence on shutdown).
+                crate::cmdlist::drop_b4g4r4a4_readbacks_for_fence(&self.host, tl.reaper.fence());
+            } else {
+                tl.reaper.drain_clean_and_destroy_fence(last_ticket);
             }
         }
         let this = self.com_this.load(Ordering::Acquire);
@@ -782,6 +1062,22 @@ impl Drop for CommandQueueState {
 }
 
 impl CommandQueueState {
+    fn maybe_reap_scratch(&self) {
+        if !self.has_timeline.load(Ordering::Acquire) {
+            return;
+        }
+        let reaper = {
+            let guard = self.timeline.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .filter(|tl| tl.reaper.has_pending())
+                .map(|tl| Arc::clone(&tl.reaper))
+        };
+        if let Some(reaper) = reaper {
+            reaper.reap_completed();
+        }
+    }
+
     fn acquire_sync_cmdlist(&self) -> gantry_host_api::GpuResult<CommandListId> {
         let cached = self
             .sync_cmd_pool
@@ -1363,7 +1659,8 @@ pub fn new_command_queue_for_origin(
             last_drawn_rtv0: Mutex::new(None),
             created_at: Instant::now(),
             sync_cmd_pool: Mutex::new(Vec::new()),
-            completion_worker: Mutex::new(None),
+            timeline: Mutex::new(None),
+            has_timeline: AtomicBool::new(false),
             com_this: AtomicUsize::new(0),
         },
     );
@@ -1840,20 +2137,38 @@ unsafe extern "win64" fn queue_execute_command_lists(
             })
             .collect();
 
-        if !pending_bop_writes.is_empty() {
-            // Hold `completion_worker` across lazy-init, ticket allocation, submit, and FIFO
-            // enqueue so monotonic timeline tickets always match host submission order.
-            // The worker thread locks only `worker.shared`, never `completion_worker`.
-            let mut worker_guard = obj
+        let has_scratch_flags: Vec<bool> = validated_lists
+            .iter()
+            .map(|cl| cl.state.has_scratch_buffers())
+            .collect();
+        let any_scratch = has_scratch_flags.iter().copied().any(|b| b);
+        let needs_timeline =
+            any_scratch || !pending_bop_writes.is_empty() || !pending_rbs.is_empty();
+
+        if needs_timeline {
+            // Hold `timeline` across lazy-init, ticket allocation, submit, and FIFO enqueue so
+            // monotonic timeline tickets always match host submission order. The completion worker
+            // thread never locks `timeline`.
+            let mut tl_guard = obj
                 .state
-                .completion_worker
+                .timeline
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if worker_guard.is_none() {
-                match QueueCompletionWorker::new(Arc::clone(&obj.state.host)) {
-                    Ok(w) => *worker_guard = Some(w),
+            if tl_guard.is_none() {
+                match obj.state.host.create_fence(0) {
+                    Ok(fence) => {
+                        let reaper =
+                            Arc::new(ScratchBufferReaper::new(Arc::clone(&obj.state.host), fence));
+                        *tl_guard = Some(QueueTimeline {
+                            reaper,
+                            next_ticket: 1,
+                            last_worker_ticket: 0,
+                            worker: None,
+                        });
+                        obj.state.has_timeline.store(true, Ordering::Release);
+                    }
                     Err(error) => {
-                        drop(worker_guard);
+                        drop(tl_guard);
                         destroy_pending_replays(pending_replays);
                         report_queue_diag_failure(
                             QueueDiagOperation::ExecuteCommandLists,
@@ -1869,13 +2184,13 @@ unsafe extern "win64" fn queue_execute_command_lists(
                     }
                 }
             }
-            let Some(worker) = worker_guard.as_ref() else {
-                drop(worker_guard);
+            let Some(tl) = tl_guard.as_mut() else {
+                drop(tl_guard);
                 destroy_pending_replays(pending_replays);
                 return;
             };
-            if worker.failed.load(Ordering::Acquire) {
-                drop(worker_guard);
+            if tl.reaper.is_failed() {
+                drop(tl_guard);
                 destroy_pending_replays(pending_replays);
                 report_queue_diag_failure(
                     QueueDiagOperation::ExecuteCommandLists,
@@ -1889,20 +2204,52 @@ unsafe extern "win64" fn queue_execute_command_lists(
                 );
                 return;
             }
-            let ticket = worker.next_ticket.fetch_add(1, Ordering::AcqRel);
-            let fence = worker.fence;
+            if !pending_bop_writes.is_empty() && tl.worker.is_none() {
+                match QueueCompletionWorker::new(&tl.reaper) {
+                    Ok(w) => tl.worker = Some(w),
+                    Err(error) => {
+                        drop(tl_guard);
+                        destroy_pending_replays(pending_replays);
+                        report_queue_diag_failure(
+                            QueueDiagOperation::ExecuteCommandLists,
+                            QueueDiagStage::Submit,
+                            obj.state.desc,
+                            num_command_lists,
+                            ids.len(),
+                            None,
+                            Some(any_resubmitted),
+                            &error,
+                        );
+                        return;
+                    }
+                }
+            }
+            let ticket = tl.next_ticket;
+            tl.next_ticket = tl.next_ticket.saturating_add(1);
+            let fence = tl.reaper.fence();
             for cl in &validated_lists {
                 cl.state.mark_submitted();
             }
             crate::trace::record_command_list_submission();
             let submit_desc = SubmitDesc::new(&ids).signalling(fence, ticket);
             let submit_res = obj.state.host.submit(&submit_desc);
+            // Destroy one-shot replay handles immediately after `submit` returns (Ok or Err);
+            // `HostGpu::destroy_command_list` defers Vulkan pool destruction until the GPU
+            // timeline passes the submission.
             destroy_pending_replays(pending_replays);
             match submit_res {
                 Ok(()) => {
-                    for cl in &validated_lists {
+                    tl.reaper.record_submitted(ticket);
+                    for (cl, has_scratch) in validated_lists
+                        .iter()
+                        .zip(has_scratch_flags.iter().copied())
+                    {
                         cl.state.apply_xbox_texture_state_transitions();
                         cl.state.apply_texture_state_transitions();
+                        if has_scratch {
+                            cl.state
+                                .record_scratch_retire(Arc::clone(&tl.reaper), ticket);
+                        }
                         if crate::trace::d3d12_trace_enabled()
                             && let Some(weak) = cl.state.last_drawn_rtv0()
                         {
@@ -1921,12 +2268,19 @@ unsafe extern "win64" fn queue_execute_command_lists(
                             pending_rbs,
                         );
                     }
-                    worker.enqueue(CompletionWorkItem {
-                        fence_value: ticket,
-                        bop_writes: pending_bop_writes,
-                        has_shared_readbacks,
-                    });
-                    drop(worker_guard);
+                    if (!pending_bop_writes.is_empty() || has_shared_readbacks)
+                        && let Some(worker) = tl.worker.as_ref()
+                    {
+                        worker.enqueue(CompletionWorkItem {
+                            fence_value: ticket,
+                            bop_writes: pending_bop_writes,
+                            has_shared_readbacks,
+                        });
+                        tl.last_worker_ticket = ticket;
+                    }
+                    let reaper = Arc::clone(&tl.reaper);
+                    drop(tl_guard);
+                    reaper.reap_completed();
                     crate::trace::record_completed_gpu_submission();
                     trace_queue_submit_ok(
                         QueueDiagOperation::ExecuteCommandLists,
@@ -1937,7 +2291,7 @@ unsafe extern "win64" fn queue_execute_command_lists(
                     );
                 }
                 Err(error) => {
-                    drop(worker_guard);
+                    drop(tl_guard);
                     report_queue_diag_failure(
                         QueueDiagOperation::ExecuteCommandLists,
                         QueueDiagStage::Submit,
@@ -1953,35 +2307,11 @@ unsafe extern "win64" fn queue_execute_command_lists(
             return;
         }
 
-        let rb_fence = if !pending_rbs.is_empty() {
-            match obj.state.host.create_fence(0) {
-                Ok(f) => Some(f),
-                Err(error) => {
-                    destroy_pending_replays(pending_replays);
-                    report_queue_diag_failure(
-                        QueueDiagOperation::ExecuteCommandLists,
-                        QueueDiagStage::Submit,
-                        obj.state.desc,
-                        num_command_lists,
-                        ids.len(),
-                        None,
-                        Some(any_resubmitted),
-                        &error,
-                    );
-                    return;
-                }
-            }
-        } else {
-            None
-        };
         for cl in &validated_lists {
             cl.state.mark_submitted();
         }
         crate::trace::record_command_list_submission();
-        let submit_desc = match rb_fence {
-            Some(f) => SubmitDesc::new(&ids).signalling(f, 1),
-            None => SubmitDesc::new(&ids),
-        };
+        let submit_desc = SubmitDesc::new(&ids);
         let submit_res = obj.state.host.submit(&submit_desc);
         // Destroy one-shot replay handles immediately after `submit` returns (Ok or Err);
         // `HostGpu::destroy_command_list` defers Vulkan pool destruction until the GPU
@@ -2005,17 +2335,9 @@ unsafe extern "win64" fn queue_execute_command_lists(
                             .unwrap_or_else(|p| p.into_inner()) = Some(weak);
                     }
                 }
-                // Never call `wait_idle()` inside `ExecuteCommandLists` (could deadlock against
-                // a pre-enqueued cross-queue `Wait`). Ready `B4G4R4A4` readbacks are repacked
-                // lazily on fence completion or destination buffer `Map()`.
-                if let Some(f) = rb_fence {
-                    crate::cmdlist::enqueue_b4g4r4a4_readbacks(
-                        Arc::clone(&obj.state.host),
-                        f,
-                        1,
-                        pending_rbs,
-                    );
-                }
+                // Reap any previously retired scratch buffers whose submission ticket has
+                // already completed, even when this submission carries no scratch buffers itself.
+                obj.state.maybe_reap_scratch();
                 // `HostGpu::submit` is asynchronous: this records a host-accepted submission,
                 // not yet confirmed retired on the GPU via a timeline fence wait (`wait_fence`
                 // lives in `fence.rs` and `dxgi.rs` `StagingReadback`).
@@ -5803,5 +6125,857 @@ mod tests {
             offscreen.state.inner.current_texture_state(),
             ResourceState::Common
         );
+    }
+
+    #[test]
+    fn scratch_buffer_reaper_retires_nonblockingly_and_handles_resubmit_multiqueue_drop_and_b4g4r4a4()
+     {
+        use super::*;
+        use crate::cmdlist::{BufferAddressRegistry, new_command_list};
+        use crate::heap::DescriptorRegistry;
+        use crate::resource::UploadTracker;
+        use crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT;
+        use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        // Hold the shared milestone test lock because this test submits via
+        // `queue_execute_command_lists`, which increments process-wide submission counters.
+        let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        struct ControlledTimelineHost {
+            inner: gantry_host_api::mock::MockHost,
+            fence_values: Mutex<HashMap<FenceId, u64>>,
+            create_fence_calls: AtomicU64,
+            destroy_fence_calls: AtomicU64,
+            destroyed_fences: Mutex<Vec<FenceId>>,
+            destroyed_buffers: Mutex<Vec<BufferId>>,
+            wait_idle_calls: AtomicU64,
+            fail_wait_idle: AtomicBool,
+            fail_wait_fence: AtomicBool,
+            stuck_fence: AtomicBool,
+            transient_timeouts_remaining: AtomicU32,
+            last_submit_signals: Mutex<Vec<(FenceId, u64)>>,
+        }
+
+        impl ControlledTimelineHost {
+            fn new() -> Self {
+                Self {
+                    inner: gantry_host_api::mock::MockHost::new(),
+                    fence_values: Mutex::new(HashMap::new()),
+                    create_fence_calls: AtomicU64::new(0),
+                    destroy_fence_calls: AtomicU64::new(0),
+                    destroyed_fences: Mutex::new(Vec::new()),
+                    destroyed_buffers: Mutex::new(Vec::new()),
+                    wait_idle_calls: AtomicU64::new(0),
+                    fail_wait_idle: AtomicBool::new(false),
+                    fail_wait_fence: AtomicBool::new(false),
+                    stuck_fence: AtomicBool::new(false),
+                    transient_timeouts_remaining: AtomicU32::new(0),
+                    last_submit_signals: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn advance_all_fences_to(&self, value: u64) {
+                let mut map = self.fence_values.lock().unwrap();
+                for v in map.values_mut() {
+                    if *v < value {
+                        *v = value;
+                    }
+                }
+            }
+
+            fn set_fence_value(&self, id: FenceId, value: u64) {
+                self.fence_values.lock().unwrap().insert(id, value);
+            }
+
+            fn last_signal(&self) -> Option<(FenceId, u64)> {
+                self.last_submit_signals.lock().unwrap().last().copied()
+            }
+        }
+
+        impl HostGpu for ControlledTimelineHost {
+            fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &gantry_host_api::device::Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, id: BufferId) {
+                self.destroyed_buffers.lock().unwrap().push(id);
+                self.inner.destroy_buffer(id);
+            }
+            fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(id)
+            }
+            fn buffer_address(
+                &self,
+                id: BufferId,
+            ) -> GpuResult<gantry_host_api::resource::GpuAddress> {
+                self.inner.buffer_address(id)
+            }
+            fn map_buffer(
+                &self,
+                id: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+                self.inner.map_buffer(id, offset, size)
+            }
+            fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(
+                &self,
+                desc: &gantry_host_api::resource::TextureDesc,
+            ) -> GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, id: TextureId) {
+                self.inner.destroy_texture(id);
+            }
+            fn texture_desc(
+                &self,
+                id: TextureId,
+            ) -> GpuResult<gantry_host_api::resource::TextureDesc> {
+                self.inner.texture_desc(id)
+            }
+            fn create_texture_view(
+                &self,
+                desc: &gantry_host_api::resource::TextureViewDesc,
+            ) -> GpuResult<gantry_host_api::TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, id: gantry_host_api::TextureViewId) {
+                self.inner.destroy_texture_view(id);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+            ) -> GpuResult<gantry_host_api::DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, id: gantry_host_api::DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(id);
+            }
+            fn write_descriptors(
+                &self,
+                heap: gantry_host_api::DescriptorHeapId,
+                first: u32,
+                descriptors: &[gantry_host_api::descriptor::Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, first, descriptors)
+            }
+            fn copy_descriptors(
+                &self,
+                copies: &[gantry_host_api::descriptor::DescriptorCopy],
+            ) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: gantry_host_api::descriptor::DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+            ) -> GpuResult<gantry_host_api::RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, id: gantry_host_api::RootSignatureId) {
+                self.inner.destroy_root_signature(id);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<gantry_host_api::GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn destroy_graphics_pipeline(&self, id: gantry_host_api::GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(id);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+            ) -> GpuResult<gantry_host_api::ComputePipelineId> {
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, id: gantry_host_api::ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(id);
+            }
+            fn create_command_list(
+                &self,
+                kind: gantry_host_api::command::CommandListKind,
+            ) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.inner.destroy_command_list(list);
+            }
+            fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+            fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+            fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+            fn barriers(
+                &self,
+                list: CommandListId,
+                barriers: &[gantry_host_api::command::Barrier],
+            ) -> GpuResult<()> {
+                self.inner.barriers(list, barriers)
+            }
+            fn copy_buffer(
+                &self,
+                list: CommandListId,
+                copy: &gantry_host_api::command::BufferCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+            fn copy_texture(
+                &self,
+                list: CommandListId,
+                copy: &gantry_host_api::command::TextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture(list, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                list: CommandListId,
+                copy: &gantry_host_api::command::BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_buffer_to_texture(list, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                list: CommandListId,
+                copy: &gantry_host_api::command::BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(list, copy)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: gantry_host_api::TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: gantry_host_api::TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &gantry_host_api::command::RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn set_viewports(
+                &self,
+                list: CommandListId,
+                vps: &[gantry_host_api::command::Viewport],
+            ) -> GpuResult<()> {
+                self.inner.set_viewports(list, vps)
+            }
+            fn set_scissors(
+                &self,
+                list: CommandListId,
+                scs: &[gantry_host_api::command::ScissorRect],
+            ) -> GpuResult<()> {
+                self.inner.set_scissors(list, scs)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                p: gantry_host_api::GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, p)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                p: gantry_host_api::ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, p)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: gantry_host_api::command::RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: gantry_host_api::command::RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: gantry_host_api::command::DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first: u32,
+                views: &[gantry_host_api::command::VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first, views)
+            }
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: gantry_host_api::command::IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+            fn draw(
+                &self,
+                list: CommandListId,
+                args: gantry_host_api::command::DrawArgs,
+            ) -> GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+            fn draw_indexed(
+                &self,
+                list: CommandListId,
+                args: gantry_host_api::command::DrawIndexedArgs,
+            ) -> GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+            fn dispatch(
+                &self,
+                list: CommandListId,
+                args: gantry_host_api::command::DispatchArgs,
+            ) -> GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+            fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+                self.create_fence_calls.fetch_add(1, Ordering::Relaxed);
+                let id = self.inner.create_fence(initial)?;
+                self.fence_values.lock().unwrap().insert(id, initial);
+                Ok(id)
+            }
+            fn destroy_fence(&self, id: FenceId) {
+                self.destroy_fence_calls.fetch_add(1, Ordering::Relaxed);
+                self.destroyed_fences.lock().unwrap().push(id);
+                self.fence_values.lock().unwrap().remove(&id);
+                self.inner.destroy_fence(id);
+            }
+            fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+                if self.fail_wait_fence.load(Ordering::Acquire) {
+                    return Err(GpuError::DeviceLost);
+                }
+                Ok(*self.fence_values.lock().unwrap().get(&id).unwrap_or(&0))
+            }
+            fn wait_fence(
+                &self,
+                id: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                if self.fail_wait_fence.load(Ordering::Acquire) {
+                    return Err(GpuError::DeviceLost);
+                }
+                let mut prev_timeouts = self.transient_timeouts_remaining.load(Ordering::Acquire);
+                while prev_timeouts > 0 {
+                    match self.transient_timeouts_remaining.compare_exchange_weak(
+                        prev_timeouts,
+                        prev_timeouts - 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            if let Some(ns) = timeout_ns {
+                                std::thread::sleep(Duration::from_nanos(ns));
+                            }
+                            return Err(GpuError::Timeout);
+                        }
+                        Err(next) => prev_timeouts = next,
+                    }
+                }
+                let cur = *self.fence_values.lock().unwrap().get(&id).unwrap_or(&0);
+                if cur >= value {
+                    return Ok(());
+                }
+                if self.stuck_fence.load(Ordering::Acquire) || timeout_ns.is_some() {
+                    if let Some(ns) = timeout_ns {
+                        std::thread::sleep(Duration::from_nanos(ns));
+                    }
+                    return Err(GpuError::Timeout);
+                }
+                Err(GpuError::Timeout)
+            }
+            fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                if let Some(sig) = desc.signal {
+                    self.last_submit_signals
+                        .lock()
+                        .unwrap()
+                        .push((sig.fence, sig.value));
+                }
+                self.inner.submit(desc)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.wait_idle_calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail_wait_idle.load(Ordering::Acquire) {
+                    return Err(GpuError::DeviceLost);
+                }
+                Ok(())
+            }
+            fn create_swapchain(
+                &self,
+                desc: &gantry_host_api::swapchain::SwapchainDesc,
+            ) -> GpuResult<gantry_host_api::SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, id: gantry_host_api::SwapchainId) {
+                self.inner.destroy_swapchain(id);
+            }
+            fn swapchain_info(
+                &self,
+                id: gantry_host_api::SwapchainId,
+            ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+                self.inner.swapchain_info(id)
+            }
+            fn resize_swapchain(
+                &self,
+                id: gantry_host_api::SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+                self.inner.resize_swapchain(id, width, height)
+            }
+            fn acquire_next_image(
+                &self,
+                id: gantry_host_api::SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+                self.inner.acquire_next_image(id, timeout_ns)
+            }
+            fn present(
+                &self,
+                id: gantry_host_api::SwapchainId,
+                image: gantry_host_api::swapchain::AcquiredImage,
+            ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+                self.inner.present(id, image)
+            }
+        }
+
+        let make_buf = |h: &Arc<dyn HostGpu>| {
+            h.create_buffer(
+                &BufferDesc::new(
+                    16,
+                    BufferUsage {
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Readback),
+            )
+            .unwrap()
+        };
+        let make_cl = |h: &Arc<dyn HostGpu>| {
+            new_command_list(
+                Arc::clone(h),
+                Arc::new(DescriptorRegistry::new()),
+                Arc::new(BufferAddressRegistry::default()),
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+            )
+            .unwrap()
+        };
+
+        // 1. Single submit + Reset while in flight -> 0 wait_idle, kept alive until ticket
+        // completes, destroyed on subsequent plain submit.
+        {
+            let h_impl = Arc::new(ControlledTimelineHost::new());
+            let host: Arc<dyn HostGpu> = h_impl.clone();
+            let queue = new_command_queue_for_origin(
+                Arc::clone(&host),
+                Arc::new(UploadTracker::default()),
+                D3D12_COMMAND_QUEUE_DESC::default(),
+                DeviceOrigin::Windows,
+            );
+            let cl = make_cl(&host);
+            let plain_cl = make_cl(&host);
+            let buf = make_buf(&host);
+            cl.state.push_scratch_buffer_for_test(buf);
+            assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+            let lists = [cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+            assert_eq!(h_impl.create_fence_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(h_impl.last_signal().unwrap().1, 1);
+
+            // Reset while fence is still 0: zero wait_idle, buffer stays alive.
+            assert_eq!(
+                unsafe {
+                    ((*cl.vtbl).reset)(cl.as_void_ptr(), std::ptr::null_mut(), std::ptr::null_mut())
+                },
+                S_OK
+            );
+            assert_eq!(h_impl.wait_idle_calls.load(Ordering::Relaxed), 0);
+            assert!(h_impl.destroyed_buffers.lock().unwrap().is_empty());
+
+            // Advance fence to 1 and submit a plain command list -> reaps buf non-blockingly.
+            h_impl.advance_all_fences_to(1);
+            assert_eq!(
+                unsafe { ((*plain_cl.vtbl).close)(plain_cl.as_void_ptr()) },
+                S_OK
+            );
+            let plain_lists = [plain_cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, plain_lists.as_ptr()) };
+            assert_eq!(h_impl.wait_idle_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(*h_impl.destroyed_buffers.lock().unwrap(), vec![buf]);
+
+            drop(cl);
+            drop(plain_cl);
+            drop(queue);
+            assert_eq!(h_impl.destroy_fence_calls.load(Ordering::Relaxed), 1);
+        }
+
+        // 2. Resubmission advances ticket to latest submission (kept alive past ticket 1,
+        // destroyed only once ticket 2 completes).
+        {
+            let h_impl = Arc::new(ControlledTimelineHost::new());
+            let host: Arc<dyn HostGpu> = h_impl.clone();
+            let queue = new_command_queue_for_origin(
+                Arc::clone(&host),
+                Arc::new(UploadTracker::default()),
+                D3D12_COMMAND_QUEUE_DESC::default(),
+                DeviceOrigin::Windows,
+            );
+            let cl = make_cl(&host);
+            let plain_cl = make_cl(&host);
+            let buf = make_buf(&host);
+            cl.state.push_scratch_buffer_for_test(buf);
+            assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+            let lists = [cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+            assert_eq!(h_impl.create_fence_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(h_impl.last_signal().unwrap().1, 2);
+
+            assert_eq!(
+                unsafe {
+                    ((*cl.vtbl).reset)(cl.as_void_ptr(), std::ptr::null_mut(), std::ptr::null_mut())
+                },
+                S_OK
+            );
+            assert_eq!(h_impl.wait_idle_calls.load(Ordering::Relaxed), 0);
+
+            h_impl.advance_all_fences_to(1);
+            assert_eq!(
+                unsafe { ((*plain_cl.vtbl).close)(plain_cl.as_void_ptr()) },
+                S_OK
+            );
+            let plain_lists = [plain_cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, plain_lists.as_ptr()) };
+            assert!(
+                h_impl.destroyed_buffers.lock().unwrap().is_empty(),
+                "buffer must remain alive until latest ticket (2) completes"
+            );
+
+            h_impl.advance_all_fences_to(2);
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, plain_lists.as_ptr()) };
+            assert_eq!(*h_impl.destroyed_buffers.lock().unwrap(), vec![buf]);
+            drop(cl);
+            drop(plain_cl);
+            drop(queue);
+        }
+
+        // 3. Queue drop before command list drop: late Reset/Drop destroys buffer without
+        // touching the already-destroyed fence.
+        {
+            let h_impl = Arc::new(ControlledTimelineHost::new());
+            let host: Arc<dyn HostGpu> = h_impl.clone();
+            let queue = new_command_queue_for_origin(
+                Arc::clone(&host),
+                Arc::new(UploadTracker::default()),
+                D3D12_COMMAND_QUEUE_DESC::default(),
+                DeviceOrigin::Windows,
+            );
+            let cl = make_cl(&host);
+            let buf = make_buf(&host);
+            cl.state.push_scratch_buffer_for_test(buf);
+            assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+            let lists = [cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+            h_impl.advance_all_fences_to(1);
+            drop(queue);
+            assert_eq!(h_impl.destroy_fence_calls.load(Ordering::Relaxed), 1);
+            assert!(h_impl.destroyed_buffers.lock().unwrap().is_empty());
+
+            drop(cl);
+            assert_eq!(h_impl.wait_idle_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(*h_impl.destroyed_buffers.lock().unwrap(), vec![buf]);
+            assert_eq!(h_impl.destroy_fence_calls.load(Ordering::Relaxed), 1);
+        }
+
+        // 4. Multi-queue resubmission waits on earlier queue fence (0 wait_idle) and retires on
+        // the last queue's reaper.
+        {
+            let h_impl = Arc::new(ControlledTimelineHost::new());
+            let host: Arc<dyn HostGpu> = h_impl.clone();
+            let q1 = new_command_queue_for_origin(
+                Arc::clone(&host),
+                Arc::new(UploadTracker::default()),
+                D3D12_COMMAND_QUEUE_DESC::default(),
+                DeviceOrigin::Windows,
+            );
+            let q2 = new_command_queue_for_origin(
+                Arc::clone(&host),
+                Arc::new(UploadTracker::default()),
+                D3D12_COMMAND_QUEUE_DESC::default(),
+                DeviceOrigin::Windows,
+            );
+            let cl = make_cl(&host);
+            let buf = make_buf(&host);
+            cl.state.push_scratch_buffer_for_test(buf);
+            assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+            let lists = [cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(q1.as_void_ptr(), 1, lists.as_ptr()) };
+            let (f1, t1) = h_impl.last_signal().unwrap();
+            unsafe { queue_execute_command_lists(q2.as_void_ptr(), 1, lists.as_ptr()) };
+            let (f2, t2) = h_impl.last_signal().unwrap();
+            assert_ne!(f1, f2);
+            h_impl.set_fence_value(f1, t1);
+            assert_eq!(
+                unsafe {
+                    ((*cl.vtbl).reset)(cl.as_void_ptr(), std::ptr::null_mut(), std::ptr::null_mut())
+                },
+                S_OK
+            );
+            assert_eq!(h_impl.wait_idle_calls.load(Ordering::Relaxed), 0);
+            assert!(h_impl.destroyed_buffers.lock().unwrap().is_empty());
+            h_impl.set_fence_value(f2, t2);
+            drop(cl);
+            drop(q2);
+            assert_eq!(*h_impl.destroyed_buffers.lock().unwrap(), vec![buf]);
+            drop(q1);
+        }
+
+        // 5. CommandQueueState::drop drains and destroys retired buffers on clean completion,
+        // and leaves both fence and buffers alive on DeviceLost or stuck fence.
+        {
+            let h_impl = Arc::new(ControlledTimelineHost::new());
+            let host: Arc<dyn HostGpu> = h_impl.clone();
+            let queue = new_command_queue_for_origin(
+                Arc::clone(&host),
+                Arc::new(UploadTracker::default()),
+                D3D12_COMMAND_QUEUE_DESC::default(),
+                DeviceOrigin::Windows,
+            );
+            let cl = make_cl(&host);
+            let buf = make_buf(&host);
+            cl.state.push_scratch_buffer_for_test(buf);
+            assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+            let lists = [cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+            drop(cl);
+            assert!(h_impl.destroyed_buffers.lock().unwrap().is_empty());
+            h_impl.advance_all_fences_to(1);
+            drop(queue);
+            assert_eq!(*h_impl.destroyed_buffers.lock().unwrap(), vec![buf]);
+            assert_eq!(h_impl.destroy_fence_calls.load(Ordering::Relaxed), 1);
+        }
+        {
+            // Transient slowness (>1 single 50ms poll) retries on Timeout and still drains cleanly.
+            let h_impl = Arc::new(ControlledTimelineHost::new());
+            h_impl
+                .transient_timeouts_remaining
+                .store(3, Ordering::Release);
+            let host: Arc<dyn HostGpu> = h_impl.clone();
+            let queue = new_command_queue_for_origin(
+                Arc::clone(&host),
+                Arc::new(UploadTracker::default()),
+                D3D12_COMMAND_QUEUE_DESC::default(),
+                DeviceOrigin::Windows,
+            );
+            let cl = make_cl(&host);
+            let buf = make_buf(&host);
+            cl.state.push_scratch_buffer_for_test(buf);
+            assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+            let lists = [cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+            drop(cl);
+            h_impl.advance_all_fences_to(1);
+            drop(queue);
+            assert_eq!(
+                h_impl.transient_timeouts_remaining.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(*h_impl.destroyed_buffers.lock().unwrap(), vec![buf]);
+            assert_eq!(h_impl.destroy_fence_calls.load(Ordering::Relaxed), 1);
+        }
+        {
+            let h_impl = Arc::new(ControlledTimelineHost::new());
+            h_impl.stuck_fence.store(true, Ordering::Release);
+            let host: Arc<dyn HostGpu> = h_impl.clone();
+            let queue = new_command_queue_for_origin(
+                Arc::clone(&host),
+                Arc::new(UploadTracker::default()),
+                D3D12_COMMAND_QUEUE_DESC::default(),
+                DeviceOrigin::Windows,
+            );
+            let cl = make_cl(&host);
+            let buf = make_buf(&host);
+            cl.state.push_scratch_buffer_for_test(buf);
+            assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+            let lists = [cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+            drop(cl);
+            let t0 = Instant::now();
+            drop(queue);
+            assert!(t0.elapsed() >= COMPLETION_DROP_TIMEOUT - Duration::from_millis(200));
+            assert!(t0.elapsed() < COMPLETION_DROP_TIMEOUT + Duration::from_secs(2));
+            assert!(h_impl.destroyed_buffers.lock().unwrap().is_empty());
+            assert_eq!(h_impl.destroy_fence_calls.load(Ordering::Relaxed), 0);
+        }
+        {
+            let h_impl = Arc::new(ControlledTimelineHost::new());
+            let host: Arc<dyn HostGpu> = h_impl.clone();
+            let queue = new_command_queue_for_origin(
+                Arc::clone(&host),
+                Arc::new(UploadTracker::default()),
+                D3D12_COMMAND_QUEUE_DESC::default(),
+                DeviceOrigin::Windows,
+            );
+            let cl = make_cl(&host);
+            let buf = make_buf(&host);
+            cl.state.push_scratch_buffer_for_test(buf);
+            assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+            let lists = [cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+            drop(cl);
+            h_impl.fail_wait_fence.store(true, Ordering::Release);
+            drop(queue);
+            assert!(h_impl.destroyed_buffers.lock().unwrap().is_empty());
+            assert_eq!(h_impl.destroy_fence_calls.load(Ordering::Relaxed), 0);
+        }
+
+        // 6. Never-submitted Drop destroys immediately with 0 wait_idle; raw-submit fallback
+        // calls wait_idle and leaves buffers alive if wait_idle fails.
+        {
+            let h_impl = Arc::new(ControlledTimelineHost::new());
+            let host: Arc<dyn HostGpu> = h_impl.clone();
+            let cl = make_cl(&host);
+            let buf = make_buf(&host);
+            cl.state.push_scratch_buffer_for_test(buf);
+            assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+            drop(cl);
+            assert_eq!(h_impl.wait_idle_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(*h_impl.destroyed_buffers.lock().unwrap(), vec![buf]);
+
+            let cl2 = make_cl(&host);
+            let buf2 = make_buf(&host);
+            cl2.state.push_scratch_buffer_for_test(buf2);
+            cl2.state.mark_submitted();
+            h_impl.fail_wait_idle.store(true, Ordering::Release);
+            assert_eq!(
+                unsafe {
+                    ((*cl2.vtbl).reset)(
+                        cl2.as_void_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                E_FAIL
+            );
+            assert_eq!(h_impl.wait_idle_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(*h_impl.destroyed_buffers.lock().unwrap(), vec![buf]);
+            drop(cl2);
+            assert_eq!(h_impl.wait_idle_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(*h_impl.destroyed_buffers.lock().unwrap(), vec![buf]);
+        }
+
+        // 7. B4G4R4A4 readback staging buffer is repacked before destruction when reaped.
+        {
+            use crate::resource::new_resource;
+            use crate::types::{D3D12_HEAP_PROPERTIES, D3D12_RESOURCE_DESC};
+
+            let h_impl = Arc::new(ControlledTimelineHost::new());
+            let host: Arc<dyn HostGpu> = h_impl.clone();
+            let tracker = Arc::new(UploadTracker::default());
+            let queue = new_command_queue_for_origin(
+                Arc::clone(&host),
+                Arc::clone(&tracker),
+                D3D12_COMMAND_QUEUE_DESC::default(),
+                DeviceOrigin::Windows,
+            );
+            let cl = make_cl(&host);
+            let staging = make_buf(&host);
+            let dst = make_buf(&host);
+            let dst_res = new_resource(
+                Arc::clone(&host),
+                ResourceHandle::Buffer(dst),
+                D3D12_RESOURCE_DESC {
+                    width: 16,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    ..D3D12_RESOURCE_DESC::default()
+                },
+                D3D12_HEAP_PROPERTIES::default(),
+                0,
+                MemoryClass::Readback,
+                0,
+                &tracker,
+            );
+            {
+                let mut m = host.map_buffer(staging, 0, 8).unwrap();
+                // Two BGRA8 texels: opaque red and opaque blue.
+                m.write(0, &[0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0xFF])
+                    .unwrap();
+                host.unmap_buffer(m);
+            }
+            cl.state.push_scratch_buffer_for_test(staging);
+            cl.state.push_b4g4r4a4_readback_for_test(
+                staging,
+                Arc::clone(&dst_res.state.inner),
+                dst,
+                2,
+                1,
+            );
+            assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+            let lists = [cl.as_void_ptr()];
+            unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, lists.as_ptr()) };
+            drop(cl);
+            assert!(h_impl.destroyed_buffers.lock().unwrap().is_empty());
+
+            h_impl.advance_all_fences_to(1);
+            drop(queue);
+            assert_eq!(*h_impl.destroyed_buffers.lock().unwrap(), vec![staging]);
+            let mut out = [0u8; 4];
+            let mut m = host.map_buffer(dst, 0, 4).unwrap();
+            m.read(0, &mut out).unwrap();
+            host.unmap_buffer(m);
+            assert_eq!(out, [0x00, 0xFF, 0x0F, 0xF0]);
+            drop(dst_res);
+        }
     }
 }
