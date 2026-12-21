@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use nyxia_os::{
@@ -557,13 +557,13 @@ impl VirtualMemoryState {
 /// Lifetime guard pinning a committed, CPU-readable guest virtual-memory range against
 /// `VirtualFree(MEM_DECOMMIT | MEM_RELEASE)` and `VirtualProtect` calls that revoke readability.
 pub struct VirtualRangePin {
-    state: Arc<Mutex<VirtualMemoryState>>,
+    state: Arc<RwLock<VirtualMemoryState>>,
     pin_id: u64,
 }
 
 impl Drop for VirtualRangePin {
     fn drop(&mut self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard
             .pinned_ranges
             .iter()
@@ -902,7 +902,7 @@ pub struct KernelContext {
     input: Arc<VirtualInput>,
     audio: Arc<RingBufferAudio>,
     handles: HandleTable,
-    virtual_memory: Arc<Mutex<VirtualMemoryState>>,
+    virtual_memory: Arc<RwLock<VirtualMemoryState>>,
     modules: ModuleManager,
     tls: TlsManager,
     heap: HeapManager,
@@ -1302,7 +1302,7 @@ impl std::fmt::Debug for KernelContext {
                 "guest_allocations",
                 &self
                     .virtual_memory
-                    .lock()
+                    .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .allocations
                     .len(),
@@ -1334,7 +1334,7 @@ impl KernelContext {
             input: Arc::new(VirtualInput::new()),
             audio,
             handles: HandleTable::new(),
-            virtual_memory: Arc::new(Mutex::new(VirtualMemoryState::default())),
+            virtual_memory: Arc::new(RwLock::new(VirtualMemoryState::default())),
             modules,
             tls: TlsManager::default(),
             heap: HeapManager::new(),
@@ -1597,7 +1597,7 @@ impl KernelContext {
     #[must_use]
     pub fn allocation_count(&self) -> usize {
         self.virtual_memory
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .allocations
             .len()
@@ -1866,7 +1866,7 @@ impl KernelContext {
 
             let mut guard = self
                 .virtual_memory
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner());
             guard.insert_reservation_and_piece(region, piece);
             set_last_error(ERROR_SUCCESS);
@@ -1876,7 +1876,7 @@ impl KernelContext {
         // Commit inside an existing guest reservation piece.
         let mut guard = self
             .virtual_memory
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let (target_base, page_start, page_end, is_placeholder) = {
             let Some(alloc) = guard.find_containing(addr, size) else {
@@ -1970,7 +1970,7 @@ impl KernelContext {
         );
         let mut guard = self
             .virtual_memory
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         guard.insert_reservation_and_piece(region, piece);
         set_last_error(ERROR_SUCCESS);
@@ -2005,7 +2005,7 @@ impl KernelContext {
         };
         let mut guard = self
             .virtual_memory
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let Some(alloc) = guard.allocations.get_mut(&addr) else {
             set_last_error(ERROR_INVALID_ADDRESS);
@@ -2044,7 +2044,7 @@ impl KernelContext {
     pub fn query_virtual_region(&self, addr: usize) -> Option<(usize, usize, usize, bool, u32)> {
         let guard = self
             .virtual_memory
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner());
         let alloc = guard.find_containing(addr, 1)?;
         let base = alloc.region.base();
@@ -2068,7 +2068,7 @@ impl KernelContext {
     pub fn query_virtual_allocation(&self, addr: usize) -> Option<VirtualAllocationInfo> {
         let guard = self
             .virtual_memory
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner());
         let alloc = guard.find_containing(addr, 1)?;
         let base = alloc.region.base();
@@ -2100,7 +2100,7 @@ impl KernelContext {
         let end = addr.checked_add(size)?;
         let mut guard = self
             .virtual_memory
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let mut cursor = addr;
         while cursor < end {
@@ -2150,7 +2150,7 @@ impl KernelContext {
 
         let mut guard = self
             .virtual_memory
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let (target_base, page_start, page_end, is_placeholder) = {
             let Some(alloc) = guard.find_containing(addr, size) else {
@@ -2204,7 +2204,7 @@ impl KernelContext {
     pub fn virtual_free(&self, addr: usize, size: usize, free_type: u32) -> bool {
         let mut guard = self
             .virtual_memory
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
 
         if free_type == MEM_RELEASE {
@@ -3215,7 +3215,7 @@ impl Drop for KernelContext {
         let reservations = {
             let mut guard = self
                 .virtual_memory
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner());
             guard.allocations.clear();
             std::mem::take(&mut guard.reservations)
@@ -7761,7 +7761,7 @@ mod stack_floor_tests {
         {
             let mut guard = kernel
                 .virtual_memory
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner());
             guard.pinned_ranges.push((u64::MAX, base, base + page));
         }
@@ -7771,7 +7771,7 @@ mod stack_floor_tests {
         {
             let mut guard = kernel
                 .virtual_memory
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner());
             guard.pinned_ranges.retain(|&(id, _, _)| id != u64::MAX);
         }
@@ -7805,6 +7805,94 @@ mod stack_floor_tests {
         assert!(kernel.virtual_free(base, 4 * page, MEM_DECOMMIT));
         assert_eq!(get_last_error(), ERROR_SUCCESS);
         assert_eq!(mem.decommit_calls(), 2);
+
+        assert!(kernel.virtual_free(base, 0, MEM_RELEASE));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn virtual_memory_rwlock_allows_concurrent_reads_and_safe_mutations() {
+        let dir = std::env::temp_dir().join(format!("nyxia-hle-vm-rwlock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let vfs = Arc::new(LooseDirVfs::open(&dir).expect("open vfs"));
+        let mem: Arc<dyn HostMemory> = default_memory().into();
+        let page = mem.page_size();
+        let kernel = KernelContext::new(vfs, mem, default_clock().into());
+
+        let base = kernel.virtual_alloc(0, 4 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert_ne!(base, 0);
+
+        // Two threads must be able to hold `.read()` simultaneously (would deadlock under Mutex).
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|s| {
+            let k1 = Arc::clone(&kernel);
+            let b1 = Arc::clone(&barrier);
+            let h1 = s.spawn(move || {
+                let g = k1.virtual_memory.read().unwrap_or_else(|e| e.into_inner());
+                b1.wait();
+                g.find_containing(base, 1).is_some()
+            });
+            let k2 = Arc::clone(&kernel);
+            let b2 = Arc::clone(&barrier);
+            let h2 = s.spawn(move || {
+                let g = k2.virtual_memory.read().unwrap_or_else(|e| e.into_inner());
+                b2.wait();
+                g.allocations.len()
+            });
+            assert!(h1.join().unwrap());
+            assert_eq!(h2.join().unwrap(), 1);
+        });
+
+        // Concurrent readers querying while a mutator pins/protects/allocates/frees.
+        let done = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let mut readers = Vec::new();
+            for _ in 0..4 {
+                let k = Arc::clone(&kernel);
+                let stop = Arc::clone(&done);
+                readers.push(s.spawn(move || {
+                    let mut seen = 0usize;
+                    while !stop.load(Ordering::Acquire) {
+                        let info = k
+                            .query_virtual_allocation(base)
+                            .expect("live allocation must stay mapped");
+                        assert_eq!(info.allocation_base, base);
+                        assert!(info.committed);
+                        let (_, alloc_base, _, committed, _) = k
+                            .query_virtual_region(base)
+                            .expect("live region must stay mapped");
+                        assert_eq!(alloc_base, base);
+                        assert!(committed);
+                        assert!(k.allocation_count() >= 1);
+                        seen += 1;
+                    }
+                    seen
+                }));
+            }
+
+            for iter in 0..32usize {
+                let extra = kernel.virtual_alloc(0, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                assert_ne!(extra, 0);
+                let pin = kernel
+                    .pin_virtual_range(extra, page)
+                    .expect("pin committed page");
+                assert!(kernel.virtual_protect(extra, page, PAGE_NOACCESS).is_err());
+                drop(pin);
+                let target_prot = if iter % 2 == 0 {
+                    PAGE_READONLY
+                } else {
+                    PAGE_READWRITE
+                };
+                assert!(kernel.virtual_protect(extra, page, target_prot).is_ok());
+                assert!(kernel.virtual_free(extra, 0, MEM_RELEASE));
+            }
+            done.store(true, Ordering::Release);
+
+            for r in readers {
+                let _ = r.join().unwrap();
+            }
+        });
 
         assert!(kernel.virtual_free(base, 0, MEM_RELEASE));
         let _ = std::fs::remove_dir_all(&dir);

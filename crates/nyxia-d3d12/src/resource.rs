@@ -1634,6 +1634,9 @@ impl ResourceInner {
                 && let Some(prev) = guard.as_mut()
                 && prev.len() == sync.size
             {
+                if src == prev.as_slice() {
+                    return Ok(UploadFlushOutcome::skipped_clean());
+                }
                 const CHUNK: usize = 4096;
                 let mut spans: Vec<Range<usize>> = Vec::new();
                 let mut offset = 0usize;
@@ -4409,6 +4412,68 @@ mod tests {
         let restored = res.state.inner.flush_upload_detailed().unwrap();
         assert_eq!(restored, UploadFlushOutcome::skipped_clean());
         assert!(state.lock().unwrap().map_calls.is_empty());
+    }
+
+    #[test]
+    fn guest_va_sync_clean_fast_path_detects_single_byte_mutations_at_bounds() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        // Include a non-4K tail so start, middle, and final-byte mutations cover full and partial
+        // chunks.
+        let size = 16 * 1024 + 137usize;
+        let mut guest_mem = vec![0x6Au8; size];
+        let readable = Arc::new(AtomicBool::new(true));
+        let query = make_guest_va_sync_query(guest_mem.as_ptr() as usize, size, readable);
+        let sync =
+            GuestVaSync::with_initial(guest_mem.as_ptr() as usize, size, query, guest_mem.clone());
+        let (res, buf_id) = make_guest_va_sync_buffer(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            &tracker,
+            guest_mem.as_ptr() as u64,
+            size,
+            sync,
+        );
+
+        assert_eq!(
+            res.state.inner.flush_upload_detailed().unwrap(),
+            UploadFlushOutcome::skipped_clean()
+        );
+        assert!(state.lock().unwrap().map_calls.is_empty());
+
+        let cases = [
+            (0usize, 0x11u8, 0u64, 4096u64),
+            (8 * 1024 + 73, 0x22u8, 8192u64, 4096u64),
+            (size - 1, 0x33u8, 16 * 1024u64, 137u64),
+        ];
+        for (idx, value, expected_off, expected_len) in cases {
+            state.lock().unwrap().map_calls.clear();
+            guest_mem[idx] = value;
+
+            let dirty = res.state.inner.flush_upload_detailed().unwrap();
+            assert_eq!(
+                dirty,
+                UploadFlushOutcome {
+                    buffers: 1,
+                    shadow_bytes: 0,
+                    guest_va_sync_bytes: expected_len,
+                    skipped_clean: 0,
+                }
+            );
+            assert_eq!(
+                state.lock().unwrap().map_calls,
+                vec![(buf_id, expected_off, expected_len)]
+            );
+            assert_eq!(read_host_bytes(&host, buf_id, idx as u64, 1), vec![value]);
+
+            // Immediately clean again with zero host mappings.
+            state.lock().unwrap().map_calls.clear();
+            assert_eq!(
+                res.state.inner.flush_upload_detailed().unwrap(),
+                UploadFlushOutcome::skipped_clean()
+            );
+            assert!(state.lock().unwrap().map_calls.is_empty());
+        }
     }
 
     #[test]
