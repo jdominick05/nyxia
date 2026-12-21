@@ -3213,41 +3213,31 @@ impl Recording {
         )
     }
 
-    fn try_draw_xbox_quadlist_instanced(
+    #[allow(clippy::too_many_arguments)]
+    fn bind_and_draw_temp_ib(
         &mut self,
         host: &dyn HostGpu,
         cmd: CommandListId,
-        vertex_count: u32,
+        idx_bytes: &[u8],
+        format: IndexFormat,
+        index_count: u32,
         instance_count: u32,
-        start_vertex: u32,
+        base_vertex: i32,
         start_instance: u32,
     ) -> TopoLowerOutcome {
-        if vertex_count < 4 || !vertex_count.is_multiple_of(4) {
-            return TopoLowerOutcome::Fallback("invalid_vertex_count");
-        }
-        let Ok(base_vertex) = i32::try_from(start_vertex) else {
-            return TopoLowerOutcome::Fallback("start_vertex_overflow");
-        };
-        let quads = vertex_count / 4;
-        let Some(index_count) = quads.checked_mul(6) else {
-            return TopoLowerOutcome::Fallback("size_overflow");
-        };
-        let Some(byte_len) = u64::from(index_count).checked_mul(4) else {
+        let Ok(byte_len) = u64::try_from(idx_bytes.len()) else {
             return TopoLowerOutcome::Fallback("size_overflow");
         };
         if byte_len > host.features().max_buffer_bytes {
             return TopoLowerOutcome::Fallback("temp_buffer_too_large");
         }
-        let Some(idx_bytes) = build_quadlist_u32_indices(quads) else {
-            return TopoLowerOutcome::Fallback("size_overflow");
-        };
         let Ok(ib_buf_id) = upload_temp_buffer(
             host,
             BufferUsage {
                 index: true,
                 ..BufferUsage::NONE
             },
-            &idx_bytes,
+            idx_bytes,
         ) else {
             return TopoLowerOutcome::Fallback("temp_buffer_alloc_failed");
         };
@@ -3257,7 +3247,7 @@ impl Recording {
             buffer: ib_buf_id,
             offset: 0,
             size: byte_len,
-            format: IndexFormat::Uint32,
+            format,
         };
         let bind_res = host.set_index_buffer(cmd, temp_ib);
         let draw_res = match bind_res {
@@ -3287,6 +3277,115 @@ impl Recording {
             Err(e) => Err(e),
         };
         TopoLowerOutcome::Handled(draw_res)
+    }
+
+    fn try_draw_xbox_quadlist_instanced(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        vertex_count: u32,
+        instance_count: u32,
+        start_vertex: u32,
+        start_instance: u32,
+    ) -> TopoLowerOutcome {
+        if vertex_count < 4 || !vertex_count.is_multiple_of(4) {
+            return TopoLowerOutcome::Fallback("invalid_vertex_count");
+        }
+        let Ok(base_vertex) = i32::try_from(start_vertex) else {
+            return TopoLowerOutcome::Fallback("start_vertex_overflow");
+        };
+        let quads = vertex_count / 4;
+        let Some(index_count) = quads.checked_mul(6) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(idx_bytes) = build_quadlist_u32_indices(quads) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        self.bind_and_draw_temp_ib(
+            host,
+            cmd,
+            &idx_bytes,
+            IndexFormat::Uint32,
+            index_count,
+            instance_count,
+            base_vertex,
+            start_instance,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_draw_xbox_quadlist_indexed(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        query: Option<&crate::exports::VirtualAllocationQueryCallback>,
+        index_count: u32,
+        instance_count: u32,
+        start_index: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    ) -> TopoLowerOutcome {
+        if index_count < 4 || !index_count.is_multiple_of(4) {
+            return TopoLowerOutcome::Fallback("invalid_index_count");
+        }
+        let quads = index_count / 4;
+        let Some(expanded_index_count) = quads.checked_mul(6) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(query) = query else {
+            return TopoLowerOutcome::Fallback("no_virtual_query");
+        };
+        let Some((_, guest_ib)) = self.guest_index_buffer else {
+            return TopoLowerOutcome::Fallback("no_readable_ib");
+        };
+        let Some(idx_fmt) = dxgi_to_index_format(guest_ib.format) else {
+            return TopoLowerOutcome::Fallback("unsupported_index_format");
+        };
+        let idx_size = match idx_fmt {
+            IndexFormat::Uint16 => 2u64,
+            IndexFormat::Uint32 => 4u64,
+        };
+        let Some(ib_start_off) = u64::from(start_index).checked_mul(idx_size) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(ib_len) = u64::from(index_count).checked_mul(idx_size) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        let Some(ib_end) = ib_start_off.checked_add(ib_len) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        if ib_end > u64::from(guest_ib.size_in_bytes) {
+            return TopoLowerOutcome::Fallback("ib_out_of_bounds");
+        }
+        let Some(ib_va) = guest_ib.buffer_location.checked_add(ib_start_off) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        if !is_committed_readable_guest_range(query, ib_va, ib_len) {
+            return TopoLowerOutcome::Fallback("no_readable_ib");
+        }
+        let Ok(ib_addr) = usize::try_from(ib_va) else {
+            return TopoLowerOutcome::Fallback("no_readable_ib");
+        };
+        let Ok(ib_len_usize) = usize::try_from(ib_len) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        // SAFETY: `is_committed_readable_guest_range` verified that
+        // `[ib_addr .. ib_addr + ib_len_usize)` is committed, CPU-readable, and bounded by
+        // `isize::MAX`.
+        let ib_bytes = unsafe { std::slice::from_raw_parts(ib_addr as *const u8, ib_len_usize) };
+        let Some(expanded_bytes) = expand_quadlist_indices(ib_bytes, idx_fmt, quads) else {
+            return TopoLowerOutcome::Fallback("size_overflow");
+        };
+        self.bind_and_draw_temp_ib(
+            host,
+            cmd,
+            &expanded_bytes,
+            idx_fmt,
+            expanded_index_count,
+            instance_count,
+            base_vertex,
+            start_instance,
+        )
     }
 }
 
@@ -3522,6 +3621,37 @@ fn build_quadlist_u32_indices(quads: u32) -> Option<Vec<u8>> {
         for idx in [base, base + 1, base + 2, base, base + 2, base + 3] {
             out.extend_from_slice(&idx.to_le_bytes());
         }
+    }
+    Some(out)
+}
+
+/// Expand `quads` groups of 4 guest indices `(a, b, c, d)` into `quads * 6` triangle-list indices
+/// `(a, b, c, a, c, d)` preserving the index element width (`Uint16` or `Uint32`).
+fn expand_quadlist_indices(src: &[u8], format: IndexFormat, quads: u32) -> Option<Vec<u8>> {
+    let elem_size = match format {
+        IndexFormat::Uint16 => 2usize,
+        IndexFormat::Uint32 => 4usize,
+    };
+    let in_quad_bytes = elem_size.checked_mul(4)?;
+    let total_in_bytes = (quads as usize).checked_mul(in_quad_bytes)?;
+    if src.len() < total_in_bytes {
+        return None;
+    }
+    let out_quad_bytes = elem_size.checked_mul(6)?;
+    let total_out_bytes = (quads as usize).checked_mul(out_quad_bytes)?;
+    let mut out = Vec::with_capacity(total_out_bytes);
+    for q in 0..(quads as usize) {
+        let base = q * in_quad_bytes;
+        let a = &src[base..base + elem_size];
+        let b = &src[base + elem_size..base + 2 * elem_size];
+        let c = &src[base + 2 * elem_size..base + 3 * elem_size];
+        let d = &src[base + 3 * elem_size..base + 4 * elem_size];
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        out.extend_from_slice(c);
+        out.extend_from_slice(a);
+        out.extend_from_slice(c);
+        out.extend_from_slice(d);
     }
     Some(out)
 }
@@ -4515,22 +4645,44 @@ unsafe extern "win64" fn cmd_draw_indexed_instanced(
         crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", reason);
         return;
     }
-    let lowered = if obj.state.is_xbox && rec.raw_topology == D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST {
-        let query = obj
-            .state
-            .uma_importer
-            .as_ref()
-            .and_then(|u| u.virtual_allocation_query());
-        Some(rec.try_draw_xbox_rectlist_indexed(
-            &*obj.state.host,
-            cmd,
-            query,
-            index_count_per_instance,
-            instance_count,
-            start_index_location,
-            base_vertex_location,
-            start_instance_location,
-        ))
+    let lowered = if obj.state.is_xbox {
+        match rec.raw_topology {
+            D3D_PRIMITIVE_TOPOLOGY_XBOX_RECTLIST => {
+                let query = obj
+                    .state
+                    .uma_importer
+                    .as_ref()
+                    .and_then(|u| u.virtual_allocation_query());
+                Some(rec.try_draw_xbox_rectlist_indexed(
+                    &*obj.state.host,
+                    cmd,
+                    query,
+                    index_count_per_instance,
+                    instance_count,
+                    start_index_location,
+                    base_vertex_location,
+                    start_instance_location,
+                ))
+            }
+            D3D_PRIMITIVE_TOPOLOGY_XBOX_QUADLIST => {
+                let query = obj
+                    .state
+                    .uma_importer
+                    .as_ref()
+                    .and_then(|u| u.virtual_allocation_query());
+                Some(rec.try_draw_xbox_quadlist_indexed(
+                    &*obj.state.host,
+                    cmd,
+                    query,
+                    index_count_per_instance,
+                    instance_count,
+                    start_index_location,
+                    base_vertex_location,
+                    start_instance_location,
+                ))
+            }
+            _ => None,
+        }
     } else {
         None
     };
@@ -18551,6 +18703,127 @@ mod tests {
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         assert_eq!(indices, vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+    }
+
+    #[test]
+    fn xbox_quadlist_indexed_u16_and_u32_expands_indices_and_restores_ib() {
+        // Two quads starting at start_index = 4 (leading sentinel quad skipped).
+        let ib16: Vec<u8> = [99u16, 98, 97, 96, 10, 11, 12, 13, 20, 21, 22, 23]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let ib32: Vec<u8> = [99u32, 98, 97, 96, 10, 11, 12, 13, 20, 21, 22, 23]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        for (ib_bytes, dxgi_fmt, expect_fmt_dbg, elem_size) in [
+            (ib16, crate::types::DXGI_FORMAT_R16_UINT, "Uint16", 2usize),
+            (ib32, crate::types::DXGI_FORMAT_R32_UINT, "Uint32", 4usize),
+        ] {
+            let ib_base = ib_bytes.as_ptr() as usize;
+            let ib_len = ib_bytes.len();
+            let query: crate::exports::VirtualAllocationQueryCallback =
+                Arc::new(move |addr: usize| {
+                    (addr >= ib_base && addr < ib_base + ib_len).then_some(
+                        crate::exports::GuestVirtualAllocation {
+                            allocation_base: ib_base,
+                            allocation_size: ib_len,
+                            region_base: ib_base,
+                            region_size: ib_len,
+                            committed: true,
+                            protection: 0x04,
+                        },
+                    )
+                });
+            let (host, buffer_addrs, cl, _pso) =
+                make_topo_test_env(true, Some(query), Vec::new(), Vec::new());
+            let h_ib = host
+                .create_buffer(&BufferDesc::new(
+                    ib_len as u64,
+                    BufferUsage {
+                        index: true,
+                        ..BufferUsage::NONE
+                    },
+                ))
+                .unwrap();
+            buffer_addrs.insert(ib_base as u64, ib_len as u64, h_ib);
+            let orig_ib = D3D12_INDEX_BUFFER_VIEW {
+                buffer_location: ib_base as u64,
+                size_in_bytes: ib_len as u32,
+                format: dxgi_fmt,
+            };
+            unsafe {
+                ((*cl.vtbl).ia_set_index_buffer)(cl.as_void_ptr(), &orig_ib);
+                ((*cl.vtbl).ia_set_primitive_topology)(
+                    cl.as_void_ptr(),
+                    D3D_PRIMITIVE_TOPOLOGY_XBOX_QUADLIST,
+                );
+                ((*cl.vtbl).draw_indexed_instanced)(cl.as_void_ptr(), 8, 2, 4, -3, 1);
+            }
+            let events = host.events.lock().unwrap().clone();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e == "draw_idx ic=12 inst=2 fi=0 bv=-3 finst=1")
+            );
+            assert_eq!(
+                events.last().unwrap(),
+                &format!("set_ib buf={} fmt={expect_fmt_dbg}", opaque_buffer_id(h_ib))
+            );
+            let temp_ib_id = cl.state.recording.lock().unwrap().scratch_buffers[0];
+            let raw = host
+                .uploaded_buffers
+                .lock()
+                .unwrap()
+                .get(&temp_ib_id)
+                .unwrap()
+                .clone();
+            let got: Vec<u32> = raw
+                .chunks_exact(elem_size)
+                .map(|c| {
+                    if elem_size == 2 {
+                        u32::from(u16::from_le_bytes([c[0], c[1]]))
+                    } else {
+                        u32::from_le_bytes(c.try_into().unwrap())
+                    }
+                })
+                .collect();
+            assert_eq!(got, vec![10, 11, 12, 10, 12, 13, 20, 21, 22, 20, 22, 23]);
+        }
+
+        // Unreadable IB falls back cleanly to plain draw_indexed without dropping the draw.
+        let (host, buffer_addrs, cl, _pso) = make_topo_test_env(true, None, Vec::new(), Vec::new());
+        let h_ib = host
+            .create_buffer(&BufferDesc::new(
+                16,
+                BufferUsage {
+                    index: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+            .unwrap();
+        buffer_addrs.insert(0x5000_0000, 16, h_ib);
+        let orig_ib = D3D12_INDEX_BUFFER_VIEW {
+            buffer_location: 0x5000_0000,
+            size_in_bytes: 16,
+            format: crate::types::DXGI_FORMAT_R32_UINT,
+        };
+        unsafe {
+            ((*cl.vtbl).ia_set_index_buffer)(cl.as_void_ptr(), &orig_ib);
+            ((*cl.vtbl).ia_set_primitive_topology)(
+                cl.as_void_ptr(),
+                D3D_PRIMITIVE_TOPOLOGY_XBOX_QUADLIST,
+            );
+            ((*cl.vtbl).draw_indexed_instanced)(cl.as_void_ptr(), 4, 1, 0, 0, 0);
+        }
+        assert!(host.uploaded_buffers.lock().unwrap().is_empty());
+        assert!(
+            host.events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "draw_idx ic=4 inst=1 fi=0 bv=0 finst=0")
+        );
     }
 
     #[test]
