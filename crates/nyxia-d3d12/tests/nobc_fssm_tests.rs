@@ -8140,3 +8140,146 @@ fn fragment_masked_image_sample_helper_lane_falls_back_to_approximate() {
         "fragment masked image sample Approximate fallback spirv-val"
     );
 }
+
+// --- Issue #498: Wave64 vertex shaders ---
+
+#[test]
+fn vertex_wave64_fssm_compiles_validates_and_sets_subgroup_64() {
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+    // Wave64 vertex shader:
+    // - v_mov_b32 v1, 0.0 (defined on all lanes before narrowing exec)
+    // - v_cmp_gt_u32 vcc, 4, v0
+    // - s_and_saveexec_b64 s[0:1], vcc
+    // - s_and_b64 s[2:3], s[0:1], vcc (sets live SCC, reads odd upper half s1)
+    // - s_cbranch_scc1 +1
+    // - v_mov_b32 v1, 1.0
+    // - s_mov_b64 exec, s[0:1]
+    // - exp pos0 v1, v1, v1, v1 (done)
+    // - s_endpgm
+    let mut isa = vec![
+        vop1(1, 1, 0x80),       // v_mov_b32 v1, 0.0
+        0x7D88_0084,            // v_cmp_gt_u32 vcc, 4, v0
+        sop1(0x24, 0, 0x6A),    // s_and_saveexec_b64 s[0:1], vcc
+        sop2(0x0F, 2, 0, 0x6A), // s_and_b64 s[2:3], s[0:1], vcc
+        0xBF85_0001,            // s_cbranch_scc1 +1
+        vop1(1, 1, 0xF2),       // v_mov_b32 v1, 1.0
+        sop1(0x04, 0x7E, 0),    // s_mov_b64 exec, s[0:1]
+    ];
+    isa.extend_from_slice(&exp_inst(12, 0xF, 1, 1, 1, 1, false, true, false));
+    isa.push(S_ENDPGM);
+    let dxil = wrap_fssm_in_nobc_dxil(1, &build_fssm_image(&isa, 3));
+    let dxbc = build_dxbc_container(&[(b"ISG1", &vs_isg), (b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
+    let container = parse_dxbc_container(&dxbc).expect("parse W64 VS DXBC");
+
+    let compiled =
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Vertex, None)
+            .expect("Wave64 vertex shader compiles");
+    assert_eq!(compiled.words[0], SPIRV_MAGIC);
+    assert_eq!(compiled.required_subgroup_size, Some(64));
+    assert_eq!(
+        validate_with_spirv_val(&compiled.words),
+        None,
+        "Wave64 vertex spirv-val"
+    );
+
+    // ShaderCache must preserve required_subgroup_size on both miss and hit.
+    let cache = ShaderCache::new();
+    let miss = cache
+        .get_or_compile_with_root_info(&dxbc, ShaderStage::Vertex, None)
+        .expect("cache miss compile");
+    assert!(!miss.cache_hit);
+    assert_eq!(miss.required_subgroup_size, Some(64));
+    let hit = cache
+        .get_or_compile_with_root_info(&dxbc, ShaderStage::Vertex, None)
+        .expect("cache hit compile");
+    assert!(hit.cache_hit);
+    assert_eq!(hit.required_subgroup_size, Some(64));
+
+    // Also verify patched-ISA rebuild (elided prolog s_swappc_b64) preserves wave64 = true.
+    let s_swappc = |dst: u32, src: u32| -> u32 { 0xBE80_2100 | (dst << 16) | src };
+    let mut patched_isa = vec![s_swappc(4, 4)];
+    patched_isa.extend_from_slice(&isa);
+    let patched_dxil = wrap_fssm_in_nobc_dxil(1, &build_fssm_image(&patched_isa, 3));
+    let patched_dxbc = build_dxbc_container(&[
+        (b"ISG1", &vs_isg),
+        (b"OSG1", &vs_osg),
+        (b"DXIL", &patched_dxil),
+    ]);
+    let patched_container = parse_dxbc_container(&patched_dxbc).expect("parse patched W64 VS DXBC");
+    let patched_compiled = compile_nobc_fssm_to_spirv_with_meta(
+        &patched_container,
+        &patched_dxil,
+        ShaderStage::Vertex,
+        None,
+    )
+    .expect("Wave64 vertex shader with elided swappc compiles");
+    assert_eq!(patched_compiled.words[0], SPIRV_MAGIC);
+    assert_eq!(patched_compiled.required_subgroup_size, Some(64));
+    assert_eq!(
+        validate_with_spirv_val(&patched_compiled.words),
+        None,
+        "patched Wave64 vertex spirv-val"
+    );
+}
+
+#[test]
+fn vertex_wave32_fssm_keeps_wave32_and_mixed_masks_fail_closed() {
+    let vs_isg = build_sig1_chunk(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let vs_osg = build_sig1_chunk(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+    let compile_vs = |isa: &[u32]| {
+        let dxil = wrap_fssm_in_nobc_dxil(1, &build_fssm_image(isa, 3));
+        let dxbc =
+            build_dxbc_container(&[(b"ISG1", &vs_isg), (b"OSG1", &vs_osg), (b"DXIL", &dxil)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse VS DXBC");
+        compile_nobc_fssm_to_spirv_with_meta(&container, &dxil, ShaderStage::Vertex, None)
+    };
+
+    // Wave32 vertex shader with Wave32-only mask op (`s_and_saveexec_b32`).
+    let mut w32_isa = vec![
+        vop1(1, 1, 0x80),    // v_mov_b32 v1, 0.0
+        0x7D88_0084,         // v_cmp_gt_u32 vcc_lo, 4, v0
+        sop1(0x3C, 0, 0x6A), // s_and_saveexec_b32 s0, vcc_lo
+        0xBF85_0001,         // s_cbranch_scc1 +1
+        vop1(1, 1, 0xF2),    // v_mov_b32 v1, 1.0
+        sop1(0x03, 0x7E, 0), // s_mov_b32 exec_lo, s0
+    ];
+    w32_isa.extend_from_slice(&exp_inst(12, 0xF, 1, 1, 1, 1, false, true, false));
+    w32_isa.push(S_ENDPGM);
+    let w32 = compile_vs(&w32_isa).expect("Wave32 vertex shader compiles");
+    assert_eq!(w32.words[0], SPIRV_MAGIC);
+    assert_eq!(w32.required_subgroup_size, Some(32));
+    assert_eq!(
+        validate_with_spirv_val(&w32.words),
+        None,
+        "Wave32 vertex spirv-val"
+    );
+
+    // Explicit `exec_hi` contradicting Wave32-only `s_and_saveexec_b32` fails closed.
+    let mut hi_w32_isa = vec![
+        sop1(0x3C, 4, 0x7E), // s_and_saveexec_b32 s4, exec_lo
+        sop1(0x03, 0x7F, 0), // s_mov_b32 exec_hi, s0
+    ];
+    hi_w32_isa.extend_from_slice(&exp_inst(12, 0xF, 0, 0, 0, 0, false, true, false));
+    hi_w32_isa.push(S_ENDPGM);
+    assert!(matches!(
+        compile_vs(&hi_w32_isa),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM shader mixes hi-half Wave64 mask registers with Wave32-only mask operations"
+        ))
+    ));
+
+    // Ambiguous 32-bit + 64-bit mask ops fail closed without unambiguous wave width.
+    let mut mixed_isa = vec![
+        sop2(0x0F, 0x6A, 0, 2), // s_and_b64 vcc, s[0:1], s[2:3]
+        sop1(0x03, 0x7E, 0),    // s_mov_b32 exec_lo, s0
+    ];
+    mixed_isa.extend_from_slice(&exp_inst(12, 0xF, 0, 0, 0, 0, false, true, false));
+    mixed_isa.push(S_ENDPGM);
+    assert!(matches!(
+        compile_vs(&mixed_isa),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM shader mixes 32-bit and 64-bit mask operations without unambiguous wave width"
+        ))
+    ));
+}
