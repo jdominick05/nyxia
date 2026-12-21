@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::boot_summary::PipelineCacheSummary;
+use crate::boot_summary::{PipelineCacheSummary, ShaderCacheSummary};
 use crate::native_surface::{
     NativePresentStatus, NativeWindowTarget, present_mode_candidates_for_cap, present_mode_label,
 };
@@ -171,6 +171,17 @@ pub enum RuntimeState {
     Stopped,
 }
 
+/// Privacy-safe runtime telemetry retained for `--launch` summary reporting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LaunchSessionTelemetry {
+    pub(crate) resolved_entry: Option<String>,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) faulted: bool,
+    pub(crate) gpu_initialized: bool,
+    pub(crate) pipeline_cache_summary: Option<PipelineCacheSummary>,
+    pub(crate) shader_cache_summary: Option<ShaderCacheSummary>,
+}
+
 /// Handle to a running (or completed) guest emulation session.
 pub struct LaunchSession {
     pub title_name: String,
@@ -187,6 +198,7 @@ pub struct LaunchSession {
     pub audio_volume: Arc<AtomicU32>,
     session_host: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
     shader_cache: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
+    telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
     native_presenter: Arc<Mutex<Option<Weak<NativeSwapchainPresenter>>>>,
     native_presenter_dropped: Arc<AtomicBool>,
     native_presenter_attached: Arc<AtomicBool>,
@@ -212,6 +224,7 @@ impl LaunchSession {
     ) -> Self {
         Self::spawn_session(
             "Nyxia D3D12 Homebrew Demo".to_string(),
+            None,
             None,
             device,
             validation,
@@ -277,6 +290,7 @@ impl LaunchSession {
             audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host: Arc::new(Mutex::new(None)),
             shader_cache: Arc::new(Mutex::new(None)),
+            telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
             native_presenter: Arc::new(Mutex::new(None)),
             native_presenter_dropped: Arc::new(AtomicBool::new(true)),
             native_presenter_attached: Arc::new(AtomicBool::new(false)),
@@ -359,6 +373,7 @@ impl LaunchSession {
             audio_volume,
             session_host: Arc::new(Mutex::new(None)),
             shader_cache: Arc::new(Mutex::new(None)),
+            telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
             native_presenter: Arc::new(Mutex::new(None)),
             native_presenter_dropped: Arc::new(AtomicBool::new(true)),
             native_presenter_attached: Arc::new(AtomicBool::new(false)),
@@ -379,6 +394,7 @@ impl LaunchSession {
     pub fn start_title(
         title_name: String,
         path: PathBuf,
+        entry_override: Option<String>,
         device: Option<usize>,
         validation: bool,
         frame_cap_mode: FrameCapMode,
@@ -390,6 +406,7 @@ impl LaunchSession {
         Self::spawn_session(
             title_name,
             Some(path),
+            entry_override,
             device,
             validation,
             frame_cap_mode,
@@ -545,6 +562,27 @@ impl LaunchSession {
         Arc::clone(&self.native_teardown_done)
     }
 
+    /// Snapshot privacy-safe runtime telemetry retained for `--launch` summary reporting.
+    #[must_use]
+    pub(crate) fn telemetry_snapshot(&self) -> LaunchSessionTelemetry {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Wait (bounded) until the reaper thread finishes shutdown, cache flushing, and runtime join.
+    pub(crate) fn wait_for_teardown(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !self.native_teardown_done.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     /// Return `true` if this session renders through a CPU/egui upscaler path rather than
     /// direct guest backbuffer presentation.
     #[must_use]
@@ -563,6 +601,7 @@ impl LaunchSession {
     fn spawn_session(
         title_name: String,
         title_path: Option<PathBuf>,
+        entry_override: Option<String>,
         device: Option<usize>,
         validation: bool,
         frame_cap_mode: FrameCapMode,
@@ -584,6 +623,7 @@ impl LaunchSession {
         let frame_cap = Arc::new(AtomicU8::new(frame_cap_to_u8(frame_cap_mode)));
         let session_host = Arc::new(Mutex::new(None));
         let shader_cache_slot = Arc::new(Mutex::new(None));
+        let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
         let native_presenter = Arc::new(Mutex::new(None));
         let native_presenter_dropped = Arc::new(AtomicBool::new(true));
         let native_presenter_attached = Arc::new(AtomicBool::new(false));
@@ -608,6 +648,7 @@ impl LaunchSession {
         let cap_bg = Arc::clone(&frame_cap);
         let session_host_bg = Arc::clone(&session_host);
         let shader_cache_bg = Arc::clone(&shader_cache_slot);
+        let telemetry_bg = Arc::clone(&telemetry);
 
         let handle = std::thread::Builder::new()
             .name("nyxia-guest-runtime".to_string())
@@ -616,6 +657,7 @@ impl LaunchSession {
                 ensure_guest_stack_guarantee();
                 run_session_thread(
                     title_path,
+                    entry_override,
                     device,
                     validation,
                     pipeline_cache_path,
@@ -629,6 +671,7 @@ impl LaunchSession {
                     cap_bg,
                     session_host_bg,
                     shader_cache_bg,
+                    telemetry_bg,
                 );
             })
             .expect("spawn guest runtime thread");
@@ -648,6 +691,7 @@ impl LaunchSession {
             audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host,
             shader_cache: shader_cache_slot,
+            telemetry,
             native_presenter,
             native_presenter_dropped,
             native_presenter_attached,
@@ -1300,6 +1344,7 @@ struct SessionHostShutdownGuard {
     native_attached: Option<Arc<AtomicBool>>,
     pipeline_cache_saver: Option<PipelineCacheSaver>,
     shader_cache_saver: Option<ShaderCacheSaver>,
+    telemetry: Option<Arc<Mutex<LaunchSessionTelemetry>>>,
     quiesce: bool,
 }
 
@@ -1327,6 +1372,12 @@ impl SessionHostShutdownGuard {
         }
         if let Some(mut saver) = self.shader_cache_saver.take() {
             saver.save_once();
+            if let Some(telemetry) = &self.telemetry {
+                telemetry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .shader_cache_summary = Some(saver.summary());
+            }
         }
     }
 }
@@ -1377,12 +1428,14 @@ pub fn run_homebrew_demo_cli(
     let cap = Arc::new(AtomicU8::new(frame_cap_to_u8(FrameCapMode::Uncapped)));
     let session_host = Arc::new(Mutex::new(None));
     let shader_cache_slot = Arc::new(Mutex::new(None));
+    let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
     let handle = std::thread::Builder::new()
         .name("nyxia-homebrew-cli".to_string())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             ensure_guest_stack_guarantee();
             run_session_thread(
+                None,
                 None,
                 device,
                 validation,
@@ -1397,6 +1450,7 @@ pub fn run_homebrew_demo_cli(
                 cap,
                 session_host,
                 shader_cache_slot,
+                telemetry,
             );
         })
         .context("spawn headless homebrew thread")?;
@@ -1460,6 +1514,7 @@ pub fn run_homebrew_demo_cli(
 #[allow(clippy::too_many_arguments)]
 fn run_session_thread(
     title_path: Option<PathBuf>,
+    entry_override: Option<String>,
     device: Option<usize>,
     validation: bool,
     pipeline_cache_path: Option<PathBuf>,
@@ -1473,9 +1528,11 @@ fn run_session_thread(
     frame_cap: Arc<AtomicU8>,
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
     shader_cache_slot: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
+    telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
 ) {
     let logs_for_cache = Arc::clone(&logs);
     let logs_for_shader_cache = Arc::clone(&logs);
+    let telemetry_for_pipeline = Arc::clone(&telemetry);
     let shader_cache_setup = shader_cache_path.map(|sp| {
         let (loaded, outcome) = nyxia_d3d12::ShaderCache::load_from_path(&sp);
         let diag = format_shader_cache_load_diagnostic(outcome);
@@ -1498,6 +1555,7 @@ fn run_session_thread(
     let wiring_fallback = native_wiring.as_ref().map(|w| Arc::clone(&w.fallback_slot));
     run_session_thread_with_init_and_shader_cache(
         title_path,
+        entry_override,
         move || {
             let requested_target = wiring_target
                 .as_ref()
@@ -1559,6 +1617,10 @@ fn run_session_thread(
                 let cache_summary =
                     PipelineCacheSummary::from_init_status(cache_init_status, load_outcome);
                 let diag = format_pipeline_cache_init_diagnostic(&cache_summary);
+                telemetry_for_pipeline
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pipeline_cache_summary = Some(cache_summary);
                 if std::env::var_os("NYXIA_TRACE").is_none() {
                     eprintln!("{diag}");
                 }
@@ -1584,6 +1646,10 @@ fn run_session_thread(
                         PipelineCacheLoadOutcome::Missing,
                     );
                     let diag = format_pipeline_cache_init_diagnostic(&cache_summary);
+                    telemetry_for_pipeline
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .pipeline_cache_summary = Some(cache_summary);
                     if std::env::var_os("NYXIA_TRACE").is_none() {
                         eprintln!("{diag}");
                     }
@@ -1603,6 +1669,7 @@ fn run_session_thread(
         frame_cap,
         session_host_slot,
         shader_cache_slot,
+        telemetry,
     );
 }
 
@@ -1620,8 +1687,10 @@ fn run_session_with_host(
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
 ) {
     let shader_cache_slot = Arc::new(Mutex::new(None));
+    let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
     run_session_thread_with_init_and_shader_cache(
         title_path,
+        None,
         move || Ok((raw_host, None)),
         None,
         None,
@@ -1634,12 +1703,14 @@ fn run_session_with_host(
         frame_cap,
         session_host_slot,
         shader_cache_slot,
+        telemetry,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_session_thread_with_init_and_shader_cache<F>(
     title_path: Option<PathBuf>,
+    entry_override: Option<String>,
     init_host: F,
     shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
     shader_cache_saver: Option<ShaderCacheSaver>,
@@ -1652,12 +1723,14 @@ fn run_session_thread_with_init_and_shader_cache<F>(
     frame_cap: Arc<AtomicU8>,
     session_host_slot: Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
     shader_cache_slot: Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
+    telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
 ) where
     F: FnOnce() -> Result<(Arc<dyn HostGpu>, Option<PipelineCacheSaver>)>,
 {
     let baseline = validation_errors();
     let res = run_session_inner(
         title_path,
+        entry_override,
         init_host,
         shader_cache,
         shader_cache_saver,
@@ -1669,6 +1742,7 @@ fn run_session_thread_with_init_and_shader_cache<F>(
         &frame_cap,
         &session_host_slot,
         &shader_cache_slot,
+        &telemetry,
     );
     let errs = validation_errors().saturating_sub(baseline);
     val_errs.store(errs, Ordering::Release);
@@ -1733,6 +1807,7 @@ fn teardown_after_fault<G>(
 #[allow(clippy::too_many_arguments)]
 fn run_session_inner<F>(
     title_path: Option<PathBuf>,
+    entry_override: Option<String>,
     init_host: F,
     shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
     shader_cache_saver: Option<ShaderCacheSaver>,
@@ -1744,6 +1819,7 @@ fn run_session_inner<F>(
     frame_cap: &Arc<AtomicU8>,
     session_host_slot: &Arc<Mutex<Option<Arc<SessionHostGpu>>>>,
     shader_cache_slot: &Arc<Mutex<Option<Arc<nyxia_d3d12::ShaderCache>>>>,
+    telemetry: &Arc<Mutex<LaunchSessionTelemetry>>,
 ) -> Result<()>
 where
     F: FnOnce() -> Result<(Arc<dyn HostGpu>, Option<PipelineCacheSaver>)>,
@@ -1775,7 +1851,11 @@ where
         Arc::new(LayeredVfs::new(vec![reader])?)
     };
 
-    let exe_vfs_path = resolve_guest_executable(&*vfs)?;
+    let exe_vfs_path = resolve_guest_executable(&*vfs, entry_override.as_deref())?;
+    telemetry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .resolved_entry = Some(exe_vfs_path.clone());
     push_log(logs, format!("Resolved guest executable: {exe_vfs_path}"));
 
     let exe_bytes = read_vfs_all(&*vfs, &exe_vfs_path)
@@ -1803,6 +1883,10 @@ where
 
     push_log(logs, "Initializing GPU host...");
     let (raw_host, pipeline_cache_saver) = init_host()?;
+    telemetry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .gpu_initialized = true;
     let session_host = Arc::new(SessionHostGpu::new(raw_host));
     *session_host_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&session_host));
     let native_attached = native_wiring.as_ref().map(|w| Arc::clone(&w.attached_flag));
@@ -1813,6 +1897,7 @@ where
         native_attached,
         pipeline_cache_saver,
         shader_cache_saver,
+        telemetry: Some(Arc::clone(telemetry)),
         quiesce: true,
     };
 
@@ -2020,6 +2105,10 @@ where
                 // detach and unload all modules before `_tls_guard` drops.
                 unsafe { kernel.unload_modules() };
             }
+            telemetry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .exit_code = Some(code as i32);
             push_log(logs, format!("Guest returned exit code {code}"));
             Ok(())
         }
@@ -2027,6 +2116,7 @@ where
             exception_code,
             rip,
         }) => {
+            telemetry.lock().unwrap_or_else(|p| p.into_inner()).faulted = true;
             let fault_rva = lookup_module_base_for_pc(rip).map(|base| rip.saturating_sub(base));
             let thread_summary = kernel.handles().try_thread_summary();
             let has_live_threads =
@@ -2097,9 +2187,9 @@ fn read_vfs_all(vfs: &dyn TitleVfs, path: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn resolve_guest_executable(vfs: &dyn TitleVfs) -> Result<String> {
+fn resolve_guest_executable(vfs: &dyn TitleVfs, entry_override: Option<&str>) -> Result<String> {
     let all_files = crate::boot_cli::collect_vfs_files_sorted(vfs)?;
-    crate::boot_cli::resolve_entry_executable(vfs, &all_files, None)
+    crate::boot_cli::resolve_entry_executable(vfs, &all_files, entry_override)
 }
 
 fn inspect_unresolved_imports(
@@ -3310,7 +3400,14 @@ mod tests {
         fs::write(tmp.path().join("MicrosoftGame.config"), xml).unwrap();
         fs::write(tmp.path().join("Game").join("MyTitle.exe"), b"MZ").unwrap();
         let vfs = LooseDirVfs::open(tmp.path()).unwrap();
-        assert_eq!(resolve_guest_executable(&vfs).unwrap(), "Game/MyTitle.exe");
+        assert_eq!(
+            resolve_guest_executable(&vfs, None).unwrap(),
+            "Game/MyTitle.exe"
+        );
+        assert_eq!(
+            resolve_guest_executable(&vfs, Some("bin/Alt.exe")).unwrap(),
+            "bin/Alt.exe"
+        );
     }
 
     #[test]
@@ -4597,6 +4694,7 @@ mod tests {
             audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host: Arc::clone(&slot),
             shader_cache: Arc::new(Mutex::new(None)),
+            telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
             native_presenter: Arc::new(Mutex::new(None)),
             native_presenter_dropped: Arc::new(AtomicBool::new(true)),
             native_presenter_attached: Arc::new(AtomicBool::new(false)),
@@ -4638,6 +4736,7 @@ mod tests {
             audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host,
             shader_cache: Arc::new(Mutex::new(None)),
+            telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
             native_presenter: Arc::new(Mutex::new(None)),
             native_presenter_dropped: Arc::new(AtomicBool::new(true)),
             native_presenter_attached: Arc::new(AtomicBool::new(false)),
@@ -4708,7 +4807,7 @@ mod tests {
         let registry = crate::boot_cli::build_full_hle_registry();
         let logs = Mutex::new(Vec::new());
         let vfs = LooseDirVfs::open(tmp.path()).unwrap();
-        let resolved = resolve_guest_executable(&vfs).unwrap();
+        let resolved = resolve_guest_executable(&vfs, None).unwrap();
         assert_eq!(resolved, "Content/Bin/app.exe");
         let diag =
             inspect_unresolved_imports(&resolved, &app_bytes, &registry, &vfs, &logs).unwrap();
@@ -4869,6 +4968,7 @@ mod tests {
             native_attached: Some(Arc::clone(&attached)),
             pipeline_cache_saver: None,
             shader_cache_saver: None,
+            telemetry: None,
             quiesce: true,
         };
         guard.shutdown_now(true);
@@ -4927,6 +5027,7 @@ mod tests {
             audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             session_host: Arc::clone(&slot),
             shader_cache: Arc::new(Mutex::new(None)),
+            telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
             native_presenter: Arc::new(Mutex::new(Some(weak))),
             native_presenter_dropped: Arc::clone(&presenter_dropped),
             native_presenter_attached: Arc::new(AtomicBool::new(true)),

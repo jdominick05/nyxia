@@ -85,7 +85,7 @@ pub(crate) struct LateFrameDumpOutcome {
 }
 
 impl LateFrameDumpOutcome {
-    fn summary_entries(&self) -> Vec<FrameAtDumpSummary> {
+    pub(crate) fn summary_entries(&self) -> Vec<FrameAtDumpSummary> {
         self.frame_at
             .iter()
             .map(|entry| FrameAtDumpSummary {
@@ -1064,7 +1064,7 @@ fn counter_summary_from_snapshot(
     }
 }
 
-fn host_resources_summary_from_stats(
+pub(crate) fn host_resources_summary_from_stats(
     stats: nyxia_d3d12::SessionHostResourceStats,
 ) -> HostResourcesSummary {
     HostResourcesSummary {
@@ -1087,7 +1087,7 @@ fn host_resources_summary_from_stats(
     }
 }
 
-fn fssm_summary_delta(
+pub(crate) fn fssm_summary_delta(
     after: nyxia_d3d12::FssmEmitCounters,
     before: nyxia_d3d12::FssmEmitCounters,
 ) -> FssmShaderCompilationSummary {
@@ -1154,7 +1154,7 @@ impl Drop for FssmEmitDeltaGuard<'_> {
     }
 }
 
-fn milestones_summary_from_snapshot(
+pub(crate) fn milestones_summary_from_snapshot(
     snapshot: nyxia_d3d12::trace::GpuExecutionMilestonesSnapshot,
 ) -> BootGpuMilestonesSummary {
     BootGpuMilestonesSummary {
@@ -1202,7 +1202,7 @@ impl Drop for MilestoneDeltaGuard<'_> {
     }
 }
 
-fn upload_flush_summary_from_snapshot(
+pub(crate) fn upload_flush_summary_from_snapshot(
     snapshot: nyxia_d3d12::trace::UploadFlushSnapshot,
 ) -> UploadFlushSummary {
     UploadFlushSummary {
