@@ -23,10 +23,9 @@ use crate::boot_cli::{
     milestones_summary_from_snapshot, upload_flush_summary_from_snapshot,
 };
 use crate::boot_summary::{
-    BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootGpuMilestonesSummary,
-    BootHleSummary, BootProbeStatus, BootProbeSummary, FssmShaderCompilationSummary,
-    GpuRuntimeKind, HostResourcesSummary, UploadFlushSummary, write_bytes_atomic,
-    write_summary_json,
+    BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootGpuMilestonesSummary, BootHleSummary,
+    BootProbeStatus, BootProbeSummary, FssmShaderCompilationSummary, GpuRuntimeKind,
+    HostResourcesSummary, UploadFlushSummary, write_bytes_atomic, write_summary_json,
 };
 use crate::config::{GameWindowConfig, MouseReleaseShortcut};
 use crate::headless_png::encode_rgba_png;
@@ -57,6 +56,7 @@ pub struct LaunchRequest {
     pub validation: bool,
     pub fullscreen: bool,
     pub timeout_ms: Option<u64>,
+    pub trace_hle: bool,
     pub probe_summary_json: Option<PathBuf>,
     pub dump_first_nonblack_frame: Option<PathBuf>,
     pub dump_last_frame: Option<PathBuf>,
@@ -66,6 +66,7 @@ pub struct LaunchRequest {
 /// Per-window capture, timeout, and summary state attached only to `--launch` sessions.
 pub struct CliLaunchState {
     pub timeout_ms: Option<u64>,
+    pub trace_hle: bool,
     pub probe_summary_json: Option<PathBuf>,
     nonblack_dumper: Option<FirstNonBlackFrameDumper>,
     nonblack_spawn_error: Option<String>,
@@ -111,6 +112,7 @@ impl CliLaunchState {
 
         Self {
             timeout_ms: req.timeout_ms,
+            trace_hle: req.trace_hle,
             probe_summary_json: req.probe_summary_json.clone(),
             nonblack_dumper,
             nonblack_spawn_error,
@@ -132,6 +134,8 @@ pub(crate) fn build_launch_probe_summary(
     elapsed_ms: u64,
     runtime_state: &RuntimeState,
     telemetry: &LaunchSessionTelemetry,
+    trace_hle: bool,
+    recent_calls_retained: usize,
     frames_presented: u64,
     nonblack_outcome: &FirstNonBlackFrameDumpOutcome,
     late_outcome: &LateFrameDumpOutcome,
@@ -166,10 +170,10 @@ pub(crate) fn build_launch_probe_summary(
         elapsed_ms,
         entry: telemetry.resolved_entry.clone(),
         gpu_runtime,
-        faults: BootFaultSummary::default(),
+        faults: telemetry.faults,
         hle: BootHleSummary {
-            trace_requested: false,
-            recent_calls_retained: 0,
+            trace_requested: trace_hle,
+            recent_calls_retained,
         },
         d3d12: BootD3d12Summary {
             trace_enabled: std::env::var_os(crate::boot_summary::D3D12_TRACE_ENV).is_some(),
@@ -287,12 +291,15 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
             nyxia_d3d12::trace::snapshot_upload_flush_stats()
                 .saturating_sub(cli_state.baseline_upload_flush),
         );
+        let recent_calls_retained = nyxia_hle::recent_hle_calls(usize::MAX).len();
         let summary = build_launch_probe_summary(
             timed_out,
             cli_state.timeout_ms,
             elapsed_ms,
             &runtime_state,
             &telemetry,
+            cli_state.trace_hle,
+            recent_calls_retained,
             win.session.frame_sink.frame_count(),
             &nonblack_outcome,
             &late_outcome,
@@ -460,6 +467,7 @@ impl SuppressedHotkeyKeys {
 ///
 /// Guards `Tab` with `!modifiers.shift` and `Enter` with `!modifiers.alt` so window
 /// hotkeys (`Shift+Tab`, `Alt+Enter`) do not leak into guest controller input.
+#[cfg(test)]
 #[must_use]
 pub fn keyboard_to_gamepad_state(input: &egui::InputState) -> GamepadState {
     keyboard_to_gamepad_state_suppressed(input, SuppressedHotkeyKeys::default())
@@ -1894,11 +1902,17 @@ mod tests {
 
     #[test]
     fn build_launch_probe_summary_maps_status_and_preserves_telemetry() {
+        use crate::boot_summary::BootFaultSummary;
         let mut telemetry = LaunchSessionTelemetry {
             resolved_entry: Some("bin/app.exe".to_string()),
             exit_code: Some(0),
             faulted: false,
             gpu_initialized: true,
+            faults: BootFaultSummary {
+                host_fault_logs: 1,
+                guest_faults: 2,
+                guest_breakpoints: 1,
+            },
             pipeline_cache_summary: None,
             shader_cache_summary: None,
         };
@@ -1932,6 +1946,8 @@ mod tests {
                 adapter_name: "Secret GPU Name".to_string(),
             },
             &telemetry,
+            true,
+            7,
             4,
             &nonblack,
             &late,
@@ -1947,6 +1963,11 @@ mod tests {
         assert_eq!(ok.exit_code, Some(0));
         assert_eq!(ok.timeout_ms, 5000);
         assert_eq!(ok.elapsed_ms, 1234);
+        assert_eq!(ok.faults.host_fault_logs, 1);
+        assert_eq!(ok.faults.guest_faults, 2);
+        assert_eq!(ok.faults.guest_breakpoints, 1);
+        assert!(ok.hle.trace_requested);
+        assert_eq!(ok.hle.recent_calls_retained, 7);
         assert!(ok.first_nonblack_frame_dumped);
         assert_eq!(ok.first_nonblack_frame_index, Some(2));
         assert!(ok.last_frame_dumped);
@@ -1961,6 +1982,8 @@ mod tests {
             260,
             &RuntimeState::Starting,
             &telemetry,
+            false,
+            0,
             0,
             &FirstNonBlackFrameDumpOutcome::default(),
             &LateFrameDumpOutcome::default(),
@@ -1978,6 +2001,8 @@ mod tests {
             40,
             &RuntimeState::Failed("boom".to_string()),
             &telemetry,
+            false,
+            0,
             0,
             &FirstNonBlackFrameDumpOutcome::default(),
             &LateFrameDumpOutcome::default(),
@@ -1997,6 +2022,8 @@ mod tests {
             10,
             &RuntimeState::Failed("boom".to_string()),
             &telemetry,
+            false,
+            0,
             0,
             &FirstNonBlackFrameDumpOutcome::default(),
             &LateFrameDumpOutcome::default(),

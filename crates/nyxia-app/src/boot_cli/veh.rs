@@ -483,7 +483,7 @@ pub(super) mod veh {
             .is_ok()
     }
 
-    pub(in crate::boot_cli) fn snapshot_fault_counts() -> (u32, u32, u32) {
+    pub(crate) fn snapshot_fault_counts() -> (u32, u32, u32) {
         (
             HOST_FAULT_LOG_COUNT.load(Ordering::Acquire),
             GUEST_FAULT_COUNT.load(Ordering::Acquire),
@@ -842,12 +842,12 @@ pub(super) mod veh {
         (stored_base, size_of_image)
     }
 
-    pub(in crate::boot_cli) struct DiagnosticVehGuard {
+    pub(crate) struct DiagnosticVehGuard {
         handle: *mut c_void,
     }
 
     impl DiagnosticVehGuard {
-        pub(in crate::boot_cli) fn install() -> Self {
+        pub(crate) fn install() -> Self {
             reset_host_fault_log_count();
             let _ = snapshot_host_image_bounds();
             // SAFETY: `diagnostic_veh_handler` has `extern "system"` ABI and never unwinds.
@@ -857,7 +857,7 @@ pub(super) mod veh {
 
         /// Snapshot the active guest entry thread's host TLS slot 0 and guest static TLS block
         /// into lock-free atomics for zero-allocation VEH fault reporting.
-        pub(in crate::boot_cli) fn snapshot_thread_tls(entry_image: &LoadedImage) {
+        pub(crate) fn snapshot_thread_tls(entry_image: &LoadedImage) {
             let tls_table_raw: usize;
             // SAFETY: Reading the Win64 TEB `ThreadLocalStoragePointer` (`gs:[0x58]`) is valid on x86_64 Windows.
             unsafe {
@@ -925,4 +925,4 @@ pub(super) mod veh {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub(super) use veh::DiagnosticVehGuard;
+pub(crate) use veh::{DiagnosticVehGuard, snapshot_fault_counts};

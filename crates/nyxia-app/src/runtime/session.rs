@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::boot_summary::PipelineCacheSummary;
+use crate::boot_summary::{BootFaultSummary, PipelineCacheSummary};
 use crate::native_surface::{NativePresentStatus, present_mode_label};
 use crate::pipeline_cache::{
     PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
@@ -89,6 +89,51 @@ extern "win64" fn guest_paced_sleep(ms: u32) {
 }
 }
 
+struct SessionHleTraceGuard {
+    prev: bool,
+    active: bool,
+}
+
+impl SessionHleTraceGuard {
+    fn new(enabled: bool) -> Self {
+        if enabled {
+            nyxia_hle::clear_hle_trace();
+            let prev = nyxia_hle::hle_trace_stderr_enabled();
+            nyxia_hle::set_hle_trace_stderr(true);
+            Self { prev, active: true }
+        } else {
+            Self {
+                prev: false,
+                active: false,
+            }
+        }
+    }
+}
+
+impl Drop for SessionHleTraceGuard {
+    fn drop(&mut self) {
+        if self.active {
+            nyxia_hle::set_hle_trace_stderr(self.prev);
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn snapshot_veh_faults() -> BootFaultSummary {
+    let (host_fault_logs, guest_faults, guest_breakpoints) =
+        crate::boot_cli::snapshot_fault_counts();
+    BootFaultSummary {
+        host_fault_logs,
+        guest_faults,
+        guest_breakpoints,
+    }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn snapshot_veh_faults() -> BootFaultSummary {
+    BootFaultSummary::default()
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) fn ensure_guest_stack_guarantee() {
     #[link(name = "kernel32")]
@@ -141,6 +186,7 @@ pub fn run_homebrew_demo_cli(
                 None,
                 device,
                 validation,
+                false,
                 None,
                 None,
                 None,
@@ -220,6 +266,7 @@ pub(super) fn run_session_thread(
     entry_override: Option<String>,
     device: Option<usize>,
     validation: bool,
+    trace_hle: bool,
     pipeline_cache_path: Option<PathBuf>,
     shader_cache_path: Option<PathBuf>,
     native_wiring: Option<NativePresentWiring>,
@@ -234,6 +281,7 @@ pub(super) fn run_session_thread(
     cache_savers: Arc<CacheSaverSlots>,
     telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
 ) {
+    let _hle_trace_guard = SessionHleTraceGuard::new(trace_hle);
     let logs_for_cache = Arc::clone(&logs);
     let logs_for_shader_cache = Arc::clone(&logs);
     let telemetry_for_pipeline = Arc::clone(&telemetry);
@@ -483,6 +531,8 @@ fn teardown_after_fault<G>(
     kernel_guard: nyxia_hle::KernelGuard,
     #[cfg(all(windows, target_arch = "x86_64"))]
     guest_exception_dispatch: nyxia_hle::HostExceptionDispatchGuard,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    guest_diagnostic_veh: crate::boot_cli::DiagnosticVehGuard,
     loaded: Arc<nyxia_hle::LoadedImage>,
     d3d_ctx: Arc<D3D12RuntimeContext>,
     kernel: Arc<KernelContext>,
@@ -494,6 +544,10 @@ fn teardown_after_fault<G>(
         drop(kernel_guard);
         #[cfg(all(windows, target_arch = "x86_64"))]
         std::mem::forget(guest_exception_dispatch);
+        // Stateless diagnostic handler always returns EXCEPTION_CONTINUE_SEARCH; removing it
+        // prevents duplicate registrations and double-counting in subsequent sessions.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        drop(guest_diagnostic_veh);
         std::mem::forget(loaded);
         std::mem::forget(d3d_ctx);
         std::mem::forget(kernel);
@@ -505,6 +559,8 @@ fn teardown_after_fault<G>(
         drop(tls_guard);
         #[cfg(all(windows, target_arch = "x86_64"))]
         drop(guest_exception_dispatch);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        drop(guest_diagnostic_veh);
         drop(d3d_guard);
         drop(kernel_guard);
         drop(d3d_ctx);
@@ -744,14 +800,20 @@ where
     let _d3d_guard = d3d_ctx.enter();
 
     #[cfg(all(windows, target_arch = "x86_64"))]
+    let guest_diagnostic_veh = crate::boot_cli::DiagnosticVehGuard::install();
+    // Tail VEH registration after the diagnostic First VEH; drops before `guest_diagnostic_veh`.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     let guest_exception_dispatch = nyxia_hle::HostExceptionDispatchGuard::install();
     #[cfg(all(windows, target_arch = "x86_64"))]
     kernel.set_worker_fault_recovery(true);
 
-    let _tls_guard = kernel
-        .modules()
-        .enter_guest_static_tls()
-        .with_context(|| format!("enter guest static TLS for '{exe_vfs_path}'"))?;
+    let _tls_guard = match kernel.modules().enter_guest_static_tls() {
+        Ok(guard) => guard,
+        Err(e) => {
+            telemetry.lock().unwrap_or_else(|p| p.into_inner()).faults = snapshot_veh_faults();
+            return Err(e).with_context(|| format!("enter guest static TLS for '{exe_vfs_path}'"));
+        }
+    };
 
     let load_opts = LoadOptions {
         resolve_delay_imports: true,
@@ -762,6 +824,7 @@ where
     let loaded = match unsafe { kernel.load_module(&exe_vfs_path, Some(load_opts)) } {
         Ok(img) => img,
         Err(e) => {
+            telemetry.lock().unwrap_or_else(|p| p.into_inner()).faults = snapshot_veh_faults();
             // SAFETY: This thread owns module lifecycle; clean up any partially loaded modules.
             unsafe { kernel.unload_modules() };
             return Err(e).with_context(|| format!("load PE32+ executable {exe_vfs_path}"));
@@ -769,6 +832,7 @@ where
     };
 
     if loaded.entry_point_rva() == 0 {
+        telemetry.lock().unwrap_or_else(|p| p.into_inner()).faults = snapshot_veh_faults();
         // SAFETY: This thread owns module lifecycle; no guest entry point will run.
         unsafe { kernel.unload_modules() };
         return Err(anyhow!(
@@ -777,12 +841,15 @@ where
     }
 
     push_log(logs, "Executing native Win64 guest entry point...");
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    crate::boot_cli::DiagnosticVehGuard::snapshot_thread_tls(&loaded);
     let entry_base = loaded.base() as u64;
     // SAFETY: Entry point is a valid Win64 function inside the loaded PE32+ image;
     // `call_entry_u64_catching_faults` installs the landing pad for `ExitProcess` and
     // unhandled guest-fault recovery, passing `entry_base` in RCX per Win64 convention.
     match unsafe { loaded.call_entry_u64_catching_faults(entry_base) } {
         Ok(GuestEntryOutcome::Exited(code)) => {
+            let faults = snapshot_veh_faults();
             let worker_fault_count = kernel.worker_fault_count();
             if worker_fault_count > 0 {
                 if let Some(wf) = kernel.first_worker_fault() {
@@ -813,6 +880,8 @@ where
                     _kernel_guard,
                     #[cfg(all(windows, target_arch = "x86_64"))]
                     guest_exception_dispatch,
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    guest_diagnostic_veh,
                     loaded,
                     d3d_ctx,
                     kernel,
@@ -822,10 +891,10 @@ where
                 // detach and unload all modules before `_tls_guard` drops.
                 unsafe { kernel.unload_modules() };
             }
-            telemetry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .exit_code = Some(code as i32);
+            let mut tel = telemetry.lock().unwrap_or_else(|p| p.into_inner());
+            tel.exit_code = Some(code as i32);
+            tel.faults = faults;
+            drop(tel);
             push_log(logs, format!("Guest returned exit code {code}"));
             Ok(())
         }
@@ -833,7 +902,12 @@ where
             exception_code,
             rip,
         }) => {
-            telemetry.lock().unwrap_or_else(|p| p.into_inner()).faulted = true;
+            let faults = snapshot_veh_faults();
+            {
+                let mut tel = telemetry.lock().unwrap_or_else(|p| p.into_inner());
+                tel.faulted = true;
+                tel.faults = faults;
+            }
             let fault_rva = lookup_module_base_for_pc(rip).map(|base| rip.saturating_sub(base));
             let thread_summary = kernel.handles().try_thread_summary();
             let has_live_threads =
@@ -846,6 +920,28 @@ where
                 None => format!("Guest faulted (exception=0x{exception_code:08X} [{exc_name}])"),
             };
             push_log(logs, fault_msg.clone());
+            let recent_calls = nyxia_hle::recent_hle_calls(32);
+            push_log(logs, "Recent HLE Calls:");
+            if recent_calls.is_empty() {
+                push_log(logs, "  (none)");
+            } else {
+                for call in &recent_calls {
+                    push_log(logs, format!("  {call}"));
+                }
+            }
+            if std::env::var_os("NYXIA_TRACE").is_none() {
+                eprintln!("[nyxia-launch] {fault_msg}");
+                if nyxia_hle::hle_trace_stderr_enabled() {
+                    eprintln!("[nyxia-launch] Recent HLE Calls:");
+                    if recent_calls.is_empty() {
+                        eprintln!("[nyxia-launch]   (none)");
+                    } else {
+                        for call in &recent_calls {
+                            eprintln!("[nyxia-launch]   {call}");
+                        }
+                    }
+                }
+            }
             let worker_fault_count = kernel.worker_fault_count();
             if worker_fault_count > 0
                 && let Some(wf) = kernel.first_worker_fault()
@@ -874,6 +970,8 @@ where
                 _kernel_guard,
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 guest_exception_dispatch,
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                guest_diagnostic_veh,
                 loaded,
                 d3d_ctx,
                 kernel,
@@ -881,6 +979,8 @@ where
             Err(anyhow!("{fault_msg}"))
         }
         Err(e) => {
+            let faults = snapshot_veh_faults();
+            telemetry.lock().unwrap_or_else(|p| p.into_inner()).faults = faults;
             // SAFETY: This thread owns module lifecycle; clean up after invocation failure.
             unsafe { kernel.unload_modules() };
             Err(e).with_context(|| format!("execute {exe_vfs_path}"))
