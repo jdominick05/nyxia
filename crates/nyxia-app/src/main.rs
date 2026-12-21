@@ -133,11 +133,11 @@ struct Cli {
     #[arg(long = "timeout-ms", value_name = "N")]
     timeout_ms: Option<u64>,
 
-    /// Echo HLE API calls to stderr and append recent HLE calls to --boot-probe output.
+    /// Echo HLE API calls to stderr and append recent HLE calls to --boot-probe or --launch output.
     #[arg(long = "trace-hle")]
     trace_hle: bool,
 
-    /// Enable D3D12 stderr tracing for --boot-probe (equivalent to NYXIA_TRACE_D3D12=1).
+    /// Enable D3D12 stderr tracing for --boot-probe or --launch (equivalent to NYXIA_TRACE_D3D12=1).
     #[arg(long = "trace-d3d12")]
     trace_d3d12: bool,
 
@@ -313,6 +313,7 @@ fn main() -> Result<()> {
             validation: cli.validation,
             fullscreen: cli.fullscreen,
             timeout_ms: cli.timeout_ms,
+            trace_hle: cli.trace_hle,
             probe_summary_json: cli.probe_summary_json,
             dump_first_nonblack_frame: cli.dump_first_nonblack_frame,
             dump_last_frame: cli.dump_last_frame,
@@ -437,8 +438,8 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         }
     }
 
-    if cli.trace_hle && cli.boot_probe.is_none() {
-        bail!("--trace-hle requires --boot-probe");
+    if cli.trace_hle && cli.boot_probe.is_none() && cli.launch.is_none() {
+        bail!("--trace-hle requires --boot-probe or --launch");
     }
 
     if cli.verbose && cli.quiet {
@@ -449,8 +450,8 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         bail!("--verbose and --quiet require --boot-probe");
     }
 
-    if cli.trace_d3d12 && cli.boot_probe.is_none() {
-        bail!("--trace-d3d12 requires --boot-probe");
+    if cli.trace_d3d12 && cli.boot_probe.is_none() && cli.launch.is_none() {
+        bail!("--trace-d3d12 requires --boot-probe or --launch");
     }
 
     if cli.probe_summary_json.is_some() && cli.boot_probe.is_none() && cli.launch.is_none() {
@@ -704,12 +705,34 @@ mod tests {
     #[test]
     fn cli_validates_trace_hle_flag() {
         let cli = Cli::parse_from(["nyxia-app", "--trace-hle"]);
-        assert!(validate_cli(&cli).is_err());
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--trace-hle requires --boot-probe or --launch"
+        );
 
         let cli = Cli::parse_from(["nyxia-app", "--dry-run-boot", "title.szvd", "--trace-hle"]);
-        assert!(validate_cli(&cli).is_err());
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--trace-hle requires --boot-probe or --launch"
+        );
+
+        let cli = Cli::parse_from(["nyxia-app", "--smoke", "--trace-hle"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--trace-hle requires --boot-probe or --launch"
+        );
+
+        let cli = Cli::parse_from(["nyxia-app", "--bench", "--trace-hle"]);
+        assert_eq!(
+            validate_cli(&cli).unwrap_err().to_string(),
+            "--trace-hle requires --boot-probe or --launch"
+        );
 
         let cli = Cli::parse_from(["nyxia-app", "--boot-probe", "title.szvd", "--trace-hle"]);
+        assert!(validate_cli(&cli).is_ok());
+        assert!(cli.trace_hle);
+
+        let cli = Cli::parse_from(["nyxia-app", "--launch", "title.szvd", "--trace-hle"]);
         assert!(validate_cli(&cli).is_ok());
         assert!(cli.trace_hle);
     }
@@ -719,25 +742,25 @@ mod tests {
         let cli = Cli::parse_from(["nyxia-app", "--trace-d3d12"]);
         assert_eq!(
             validate_cli(&cli).unwrap_err().to_string(),
-            "--trace-d3d12 requires --boot-probe"
+            "--trace-d3d12 requires --boot-probe or --launch"
         );
 
         let cli = Cli::parse_from(["nyxia-app", "--dry-run-boot", "title.szvd", "--trace-d3d12"]);
         assert_eq!(
             validate_cli(&cli).unwrap_err().to_string(),
-            "--trace-d3d12 requires --boot-probe"
+            "--trace-d3d12 requires --boot-probe or --launch"
         );
 
         let cli = Cli::parse_from(["nyxia-app", "--smoke", "--trace-d3d12"]);
         assert_eq!(
             validate_cli(&cli).unwrap_err().to_string(),
-            "--trace-d3d12 requires --boot-probe"
+            "--trace-d3d12 requires --boot-probe or --launch"
         );
 
         let cli = Cli::parse_from(["nyxia-app", "--bench", "--trace-d3d12"]);
         assert_eq!(
             validate_cli(&cli).unwrap_err().to_string(),
-            "--trace-d3d12 requires --boot-probe"
+            "--trace-d3d12 requires --boot-probe or --launch"
         );
 
         // Value-less flag: `--trace-d3d12=1` is a clap error.
@@ -759,6 +782,21 @@ mod tests {
             "--trace-d3d12",
         ]);
         assert!(validate_cli(&cli).is_ok());
+        assert!(cli.trace_d3d12);
+
+        let cli = Cli::parse_from(["nyxia-app", "--launch", "title.szvd", "--trace-d3d12"]);
+        assert!(validate_cli(&cli).is_ok());
+        assert!(cli.trace_d3d12);
+
+        let cli = Cli::parse_from([
+            "nyxia-app",
+            "--launch",
+            "title.szvd",
+            "--trace-hle",
+            "--trace-d3d12",
+        ]);
+        assert!(validate_cli(&cli).is_ok());
+        assert!(cli.trace_hle);
         assert!(cli.trace_d3d12);
     }
 
@@ -1704,8 +1742,6 @@ mod tests {
         // Boot-probe-only flags remain rejected with --launch.
         for bad in [
             vec!["--stage", "entry"],
-            vec!["--trace-hle"],
-            vec!["--trace-d3d12"],
             vec!["--verbose"],
             vec!["--quiet"],
             vec!["--dump-first-frame", "f0.png"],
@@ -1741,6 +1777,8 @@ mod tests {
             "--fullscreen",
             "--timeout-ms",
             "3000",
+            "--trace-hle",
+            "--trace-d3d12",
             "--probe-summary-json",
             "summary.json",
             "--dump-first-nonblack-frame",
@@ -1756,6 +1794,8 @@ mod tests {
         assert!(validate_cli(&cli_full).is_ok());
         assert!(cli_full.fullscreen);
         assert!(cli_full.validation);
+        assert!(cli_full.trace_hle);
+        assert!(cli_full.trace_d3d12);
         assert_eq!(cli_full.device, Some(0));
         assert_eq!(cli_full.timeout_ms, Some(3000));
         assert_eq!(cli_full.entry.as_deref(), Some("bin/game.exe"));

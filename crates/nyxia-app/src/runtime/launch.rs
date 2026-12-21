@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::boot_summary::{PipelineCacheSummary, ShaderCacheSummary};
+use crate::boot_summary::{BootFaultSummary, PipelineCacheSummary, ShaderCacheSummary};
 use crate::native_surface::{NativePresentStatus, NativeWindowTarget};
 use crate::pipeline_cache::resolve_gui_cache_paths;
 use nyxia_d3d12::{FrameSink, NativeSwapchainPresenter, SessionHostGpu};
@@ -60,6 +60,7 @@ pub(crate) struct LaunchSessionTelemetry {
     pub(crate) exit_code: Option<i32>,
     pub(crate) faulted: bool,
     pub(crate) gpu_initialized: bool,
+    pub(crate) faults: BootFaultSummary,
     pub(crate) pipeline_cache_summary: Option<PipelineCacheSummary>,
     pub(crate) shader_cache_summary: Option<ShaderCacheSummary>,
 }
@@ -116,6 +117,7 @@ impl LaunchSession {
             shader_cache_override,
             shader_cache_enabled,
             native_window,
+            false,
         )
     }
 
@@ -287,6 +289,7 @@ impl LaunchSession {
         shader_cache_override: Option<PathBuf>,
         shader_cache_enabled: bool,
         native_window: Option<NativeWindowTarget>,
+        trace_hle: bool,
     ) -> Self {
         Self::spawn_session(
             title_name,
@@ -299,6 +302,7 @@ impl LaunchSession {
             shader_cache_override,
             shader_cache_enabled,
             native_window,
+            trace_hle,
         )
     }
 
@@ -501,6 +505,7 @@ impl LaunchSession {
         shader_cache_override: Option<PathBuf>,
         shader_cache_enabled: bool,
         native_window: Option<NativeWindowTarget>,
+        trace_hle: bool,
     ) -> Self {
         let config_path = crate::config::resolve_portable_config_path();
         let (cfg, cfg_status) = crate::config::load_config(&config_path);
@@ -566,6 +571,7 @@ impl LaunchSession {
                     entry_override,
                     device,
                     validation,
+                    trace_hle,
                     pipeline_cache_path,
                     shader_cache_path,
                     native_wiring,

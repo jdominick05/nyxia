@@ -28,6 +28,8 @@ pub(crate) use summary::{
     host_resources_summary_from_stats, milestones_summary_from_snapshot,
     thread_summary_has_live_threads, upload_flush_summary_from_snapshot,
 };
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use veh::{DiagnosticVehGuard, snapshot_fault_counts};
 pub(crate) use vfs::{
     collect_search_dirs, collect_vfs_files_sorted, format_launch_plan, parent_dir,
     resolve_entry_executable,

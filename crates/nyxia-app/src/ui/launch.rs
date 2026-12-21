@@ -222,6 +222,7 @@ impl NyxiaApp {
             self.shader_cache_path.clone(),
             self.config.shader_cache_enabled,
             native_target,
+            false,
         );
         self.title_windows.push(TitleWindowSession::new(
             id,
@@ -299,6 +300,7 @@ impl NyxiaApp {
             self.shader_cache_path.clone(),
             self.config.shader_cache_enabled,
             native_target,
+            req.trace_hle,
         );
         let mut win = TitleWindowSession::new(
             id,
