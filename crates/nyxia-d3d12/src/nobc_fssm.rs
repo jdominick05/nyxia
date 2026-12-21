@@ -3963,6 +3963,42 @@ impl ScalarConstVal {
     }
 }
 
+fn fold_s_bfm_b32(raw_width: u32, raw_shift: u32) -> u32 {
+    let width = raw_width & 31;
+    let shift = raw_shift & 31;
+    (1u32.wrapping_shl(width).wrapping_sub(1)).wrapping_shl(shift)
+}
+
+fn fold_s_bfe(val: u32, ctl: u32, signed: bool) -> u32 {
+    let offset = ctl & 31;
+    let width = (ctl >> 16) & 0x7F;
+    if width == 0 {
+        return 0;
+    }
+    let end = offset.saturating_add(width).min(32);
+    let eff_width = end - offset;
+    let top = val.wrapping_shl(32 - end);
+    if signed {
+        (top as i32).wrapping_shr(32 - eff_width) as u32
+    } else {
+        top.wrapping_shr(32 - eff_width)
+    }
+}
+
+fn fold_scalar_bitwise_u32(name: &str, a: u32, b: u32) -> Option<u32> {
+    match name {
+        "s_and_b32" | "s_and_b64" => Some(a & b),
+        "s_or_b32" | "s_or_b64" => Some(a | b),
+        "s_xor_b32" | "s_xor_b64" => Some(a ^ b),
+        "s_andn2_b32" | "s_andn2_b64" => Some(a & !b),
+        "s_orn2_b32" | "s_orn2_b64" => Some(a | !b),
+        "s_nand_b32" | "s_nand_b64" => Some(!(a & b)),
+        "s_nor_b32" | "s_nor_b64" => Some(!(a | b)),
+        "s_xnor_b32" | "s_xnor_b64" => Some(!(a ^ b)),
+        _ => None,
+    }
+}
+
 fn resolve_inline_static_samplers(
     program: &ir::Program,
     base_offset: u32,
@@ -4010,6 +4046,41 @@ fn resolve_inline_static_samplers(
                 _ => ScalarConstVal::Bottom,
             }
         };
+    let read_op_pair = |state: &HashMap<Value, ScalarConstVal>,
+                        inst: &ir::Inst,
+                        op: Operand|
+     -> (ScalarConstVal, ScalarConstVal) {
+        match op {
+            Operand::Const(c @ 128..=192) => (
+                ScalarConstVal::Const(u32::from(c - 128)),
+                ScalarConstVal::Const(0),
+            ),
+            Operand::Const(c @ 193..=208) => {
+                let val = -i64::from(c - 192);
+                (
+                    ScalarConstVal::Const(val as u32),
+                    ScalarConstVal::Const((val >> 32) as u32),
+                )
+            }
+            Operand::Literal(lit) => (ScalarConstVal::Const(lit), ScalarConstVal::Const(0)),
+            Operand::Scalar {
+                code: gfx10::NULL, ..
+            } => (ScalarConstVal::Const(0), ScalarConstVal::Const(0)),
+            Operand::Scalar { code, dwords: 2 } => {
+                let lo = inst
+                    .read(Reg::S(code))
+                    .map(|v| read_val(state, v))
+                    .unwrap_or(ScalarConstVal::Bottom);
+                let hi = code
+                    .checked_add(1)
+                    .and_then(|c| inst.read(Reg::S(c)))
+                    .map(|v| read_val(state, v))
+                    .unwrap_or(ScalarConstVal::Bottom);
+                (lo, hi)
+            }
+            _ => (ScalarConstVal::Bottom, ScalarConstVal::Bottom),
+        }
+    };
     let update = |state: &mut HashMap<Value, ScalarConstVal>, v: Value, next: ScalarConstVal| {
         let cur = state.get(&v).copied().unwrap_or(ScalarConstVal::Top);
         if cur != next {
@@ -4018,6 +4089,35 @@ fn resolve_inline_static_samplers(
         } else {
             false
         }
+    };
+    let update_pair = |state: &mut HashMap<Value, ScalarConstVal>,
+                       inst: &ir::Inst,
+                       lo_next: ScalarConstVal,
+                       hi_next: ScalarConstVal| {
+        let s_writes: Vec<Value> = inst
+            .writes
+            .iter()
+            .filter_map(|&(r, v)| matches!(r, Reg::S(_)).then_some(v))
+            .collect();
+        if s_writes.len() != 2 {
+            let mut dirty = false;
+            for v in s_writes {
+                dirty |= update(state, v, ScalarConstVal::Bottom);
+            }
+            return dirty;
+        }
+        let mut dirty = update(state, s_writes[0], lo_next);
+        dirty |= update(state, s_writes[1], hi_next);
+        dirty
+    };
+    let invalidate_scc = |inst: &ir::Inst, scc_zero: &mut HashMap<Value, bool>| {
+        let mut dirty = false;
+        for &(reg, val) in &inst.writes {
+            if reg == Reg::Scc && scc_zero.remove(&val).is_some() {
+                dirty = true;
+            }
+        }
+        dirty
     };
 
     const MAX_CONST_ITERS: usize = 64;
@@ -4069,55 +4169,295 @@ fn resolve_inline_static_samplers(
                         };
                         changed |= update(&mut state, *dst_val, next);
                     }
-                    "s_mov_b64" => {
-                        let s_writes: Vec<Value> = inst
-                            .writes
-                            .iter()
-                            .filter_map(|&(r, v)| matches!(r, Reg::S(_)).then_some(v))
-                            .collect();
-                        if s_writes.len() != 2 {
-                            for v in s_writes {
-                                changed |= update(&mut state, v, ScalarConstVal::Bottom);
-                            }
-                            continue;
+                    "s_addk_i32" | "s_mulk_i32" => {
+                        if let Some((_, dst_val)) =
+                            inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
+                        {
+                            let next = match &inst.fields {
+                                Fields::Sop {
+                                    dst: Some(dst),
+                                    imm: Some(imm),
+                                    ..
+                                } => {
+                                    let imm_i32 = i32::from(*imm as i16);
+                                    match (name, read_op_u32(&state, inst, *dst)) {
+                                        (_, ScalarConstVal::Top) => ScalarConstVal::Top,
+                                        ("s_addk_i32", ScalarConstVal::Const(x)) => {
+                                            ScalarConstVal::Const(x.wrapping_add(imm_i32 as u32))
+                                        }
+                                        ("s_mulk_i32", ScalarConstVal::Const(x)) => {
+                                            ScalarConstVal::Const(x.wrapping_mul(imm_i32 as u32))
+                                        }
+                                        ("s_addk_i32", ScalarConstVal::PcRelLo(base)) => {
+                                            i64::from(base)
+                                                .checked_add(i64::from(imm_i32))
+                                                .and_then(|v| u32::try_from(v).ok())
+                                                .map_or(
+                                                    ScalarConstVal::Bottom,
+                                                    ScalarConstVal::PcRelLo,
+                                                )
+                                        }
+                                        _ => ScalarConstVal::Bottom,
+                                    }
+                                }
+                                _ => ScalarConstVal::Bottom,
+                            };
+                            changed |= update(&mut state, *dst_val, next);
                         }
+                        changed |= invalidate_scc(inst, &mut scc_zero);
+                    }
+                    "s_not_b32" => {
+                        if let Some((_, dst_val)) =
+                            inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
+                        {
+                            let next = match &inst.fields {
+                                Fields::Sop { src, .. } if src.len() == 1 => {
+                                    match read_op_u32(&state, inst, src[0]) {
+                                        ScalarConstVal::Top => ScalarConstVal::Top,
+                                        ScalarConstVal::Const(x) => ScalarConstVal::Const(!x),
+                                        _ => ScalarConstVal::Bottom,
+                                    }
+                                }
+                                _ => ScalarConstVal::Bottom,
+                            };
+                            changed |= update(&mut state, *dst_val, next);
+                        }
+                        changed |= invalidate_scc(inst, &mut scc_zero);
+                    }
+                    "s_bitset0_b32" | "s_bitset1_b32" => {
+                        if let Some((_, dst_val)) =
+                            inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
+                        {
+                            let next = match &inst.fields {
+                                Fields::Sop {
+                                    dst: Some(dst),
+                                    src,
+                                    ..
+                                } if src.len() == 1 => {
+                                    let old = read_op_u32(&state, inst, *dst);
+                                    let bit = read_op_u32(&state, inst, src[0]);
+                                    match (old, bit) {
+                                        (ScalarConstVal::Top, _) | (_, ScalarConstVal::Top) => {
+                                            ScalarConstVal::Top
+                                        }
+                                        (ScalarConstVal::Const(x), ScalarConstVal::Const(b)) => {
+                                            let mask = 1u32 << (b & 31);
+                                            let res = if name == "s_bitset1_b32" {
+                                                x | mask
+                                            } else {
+                                                x & !mask
+                                            };
+                                            ScalarConstVal::Const(res)
+                                        }
+                                        _ => ScalarConstVal::Bottom,
+                                    }
+                                }
+                                _ => ScalarConstVal::Bottom,
+                            };
+                            changed |= update(&mut state, *dst_val, next);
+                        }
+                        changed |= invalidate_scc(inst, &mut scc_zero);
+                    }
+                    "s_mov_b64" => {
                         let (lo_next, hi_next) = match &inst.fields {
-                            Fields::Sop { src, .. } if src.len() == 1 => match src[0] {
-                                Operand::Const(c @ 128..=192) => (
-                                    ScalarConstVal::Const(u32::from(c - 128)),
-                                    ScalarConstVal::Const(0),
-                                ),
-                                Operand::Const(c @ 193..=208) => {
-                                    let val = -i64::from(c - 192);
-                                    (
-                                        ScalarConstVal::Const(val as u32),
-                                        ScalarConstVal::Const((val >> 32) as u32),
-                                    )
-                                }
-                                Operand::Literal(lit) => {
-                                    (ScalarConstVal::Const(lit), ScalarConstVal::Const(0))
-                                }
-                                Operand::Scalar {
-                                    code: gfx10::NULL, ..
-                                } => (ScalarConstVal::Const(0), ScalarConstVal::Const(0)),
-                                Operand::Scalar { code, dwords: 2 } => {
-                                    let lo = inst
-                                        .read(Reg::S(code))
-                                        .map(|v| read_val(&state, v))
-                                        .unwrap_or(ScalarConstVal::Bottom);
-                                    let hi = code
-                                        .checked_add(1)
-                                        .and_then(|c| inst.read(Reg::S(c)))
-                                        .map(|v| read_val(&state, v))
-                                        .unwrap_or(ScalarConstVal::Bottom);
-                                    (lo, hi)
-                                }
-                                _ => (ScalarConstVal::Bottom, ScalarConstVal::Bottom),
-                            },
+                            Fields::Sop { src, .. } if src.len() == 1 => {
+                                read_op_pair(&state, inst, src[0])
+                            }
                             _ => (ScalarConstVal::Bottom, ScalarConstVal::Bottom),
                         };
-                        changed |= update(&mut state, s_writes[0], lo_next);
-                        changed |= update(&mut state, s_writes[1], hi_next);
+                        changed |= update_pair(&mut state, inst, lo_next, hi_next);
+                    }
+                    "s_not_b64" => {
+                        let (lo_next, hi_next) = match &inst.fields {
+                            Fields::Sop { src, .. } if src.len() == 1 => {
+                                let (lo, hi) = read_op_pair(&state, inst, src[0]);
+                                let inv = |v| match v {
+                                    ScalarConstVal::Top => ScalarConstVal::Top,
+                                    ScalarConstVal::Const(x) => ScalarConstVal::Const(!x),
+                                    _ => ScalarConstVal::Bottom,
+                                };
+                                (inv(lo), inv(hi))
+                            }
+                            _ => (ScalarConstVal::Bottom, ScalarConstVal::Bottom),
+                        };
+                        changed |= update_pair(&mut state, inst, lo_next, hi_next);
+                        changed |= invalidate_scc(inst, &mut scc_zero);
+                    }
+                    "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64" | "s_orn2_b64"
+                    | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64" => {
+                        let (lo_next, hi_next) = match &inst.fields {
+                            Fields::Sop { src, .. } if src.len() == 2 => {
+                                let (a_lo, a_hi) = read_op_pair(&state, inst, src[0]);
+                                let (b_lo, b_hi) = read_op_pair(&state, inst, src[1]);
+                                let lane = |a, b| match (a, b) {
+                                    (ScalarConstVal::Top, _) | (_, ScalarConstVal::Top) => {
+                                        ScalarConstVal::Top
+                                    }
+                                    (ScalarConstVal::Const(x), ScalarConstVal::Const(y)) => {
+                                        fold_scalar_bitwise_u32(name, x, y)
+                                            .map_or(ScalarConstVal::Bottom, ScalarConstVal::Const)
+                                    }
+                                    _ => ScalarConstVal::Bottom,
+                                };
+                                (lane(a_lo, b_lo), lane(a_hi, b_hi))
+                            }
+                            _ => (ScalarConstVal::Bottom, ScalarConstVal::Bottom),
+                        };
+                        changed |= update_pair(&mut state, inst, lo_next, hi_next);
+                        changed |= invalidate_scc(inst, &mut scc_zero);
+                    }
+                    "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" => {
+                        let (lo_next, hi_next) = match &inst.fields {
+                            Fields::Sop { src, .. } if src.len() == 2 => {
+                                let (lo, hi) = read_op_pair(&state, inst, src[0]);
+                                let sh = read_op_u32(&state, inst, src[1]);
+                                match (lo, hi, sh) {
+                                    (ScalarConstVal::Top, _, _)
+                                    | (_, ScalarConstVal::Top, _)
+                                    | (_, _, ScalarConstVal::Top) => {
+                                        (ScalarConstVal::Top, ScalarConstVal::Top)
+                                    }
+                                    (
+                                        ScalarConstVal::Const(l),
+                                        ScalarConstVal::Const(h),
+                                        ScalarConstVal::Const(b),
+                                    ) => {
+                                        let val = (u64::from(h) << 32) | u64::from(l);
+                                        let amt = b & 63;
+                                        let res = match name {
+                                            "s_lshl_b64" => val.wrapping_shl(amt),
+                                            "s_lshr_b64" => val.wrapping_shr(amt),
+                                            _ => ((val as i64).wrapping_shr(amt)) as u64,
+                                        };
+                                        (
+                                            ScalarConstVal::Const(res as u32),
+                                            ScalarConstVal::Const((res >> 32) as u32),
+                                        )
+                                    }
+                                    _ => (ScalarConstVal::Bottom, ScalarConstVal::Bottom),
+                                }
+                            }
+                            _ => (ScalarConstVal::Bottom, ScalarConstVal::Bottom),
+                        };
+                        changed |= update_pair(&mut state, inst, lo_next, hi_next);
+                        changed |= invalidate_scc(inst, &mut scc_zero);
+                    }
+                    "s_bitset0_b64" | "s_bitset1_b64" => {
+                        let (lo_next, hi_next) = match &inst.fields {
+                            Fields::Sop {
+                                dst: Some(dst),
+                                src,
+                                ..
+                            } if src.len() == 1 => {
+                                let (lo_old, hi_old) = read_op_pair(&state, inst, *dst);
+                                let bit = read_op_u32(&state, inst, src[0]);
+                                let apply = |old, b: u32| match old {
+                                    ScalarConstVal::Top => ScalarConstVal::Top,
+                                    ScalarConstVal::Const(x) => {
+                                        let mask = 1u32 << b;
+                                        let res = if name == "s_bitset1_b64" {
+                                            x | mask
+                                        } else {
+                                            x & !mask
+                                        };
+                                        ScalarConstVal::Const(res)
+                                    }
+                                    _ => ScalarConstVal::Bottom,
+                                };
+                                match bit {
+                                    ScalarConstVal::Top => {
+                                        (ScalarConstVal::Top, ScalarConstVal::Top)
+                                    }
+                                    ScalarConstVal::Const(b) => {
+                                        let b = b & 63;
+                                        if b < 32 {
+                                            (apply(lo_old, b), hi_old)
+                                        } else {
+                                            (lo_old, apply(hi_old, b - 32))
+                                        }
+                                    }
+                                    _ => (ScalarConstVal::Bottom, ScalarConstVal::Bottom),
+                                }
+                            }
+                            _ => (ScalarConstVal::Bottom, ScalarConstVal::Bottom),
+                        };
+                        changed |= update_pair(&mut state, inst, lo_next, hi_next);
+                        changed |= invalidate_scc(inst, &mut scc_zero);
+                    }
+                    "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" | "s_lshl1_add_u32"
+                    | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" | "s_andn2_b32"
+                    | "s_orn2_b32" | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" | "s_bfm_b32"
+                    | "s_bfe_u32" | "s_bfe_i32" | "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16"
+                    | "s_pack_hh_b32_b16" | "s_mul_i32" | "s_mul_hi_u32" | "s_mul_hi_i32"
+                    | "s_cselect_b32" => {
+                        if let Some((_, dst_val)) =
+                            inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
+                        {
+                            let next = match &inst.fields {
+                                Fields::Sop { src, .. } if src.len() == 2 => {
+                                    let a = read_op_u32(&state, inst, src[0]);
+                                    let b = read_op_u32(&state, inst, src[1]);
+                                    match (a, b) {
+                                        (ScalarConstVal::Top, _) | (_, ScalarConstVal::Top) => {
+                                            ScalarConstVal::Top
+                                        }
+                                        (ScalarConstVal::Const(x), ScalarConstVal::Const(y)) => {
+                                            let res = match name {
+                                                "s_lshl_b32" => Some(x.wrapping_shl(y & 31)),
+                                                "s_lshr_b32" => Some(x.wrapping_shr(y & 31)),
+                                                "s_ashr_i32" => {
+                                                    Some(((x as i32).wrapping_shr(y & 31)) as u32)
+                                                }
+                                                "s_lshl1_add_u32" => {
+                                                    Some(x.wrapping_shl(1).wrapping_add(y))
+                                                }
+                                                "s_lshl2_add_u32" => {
+                                                    Some(x.wrapping_shl(2).wrapping_add(y))
+                                                }
+                                                "s_lshl3_add_u32" => {
+                                                    Some(x.wrapping_shl(3).wrapping_add(y))
+                                                }
+                                                "s_lshl4_add_u32" => {
+                                                    Some(x.wrapping_shl(4).wrapping_add(y))
+                                                }
+                                                "s_bfm_b32" => Some(fold_s_bfm_b32(x, y)),
+                                                "s_bfe_u32" => Some(fold_s_bfe(x, y, false)),
+                                                "s_bfe_i32" => Some(fold_s_bfe(x, y, true)),
+                                                "s_pack_ll_b32_b16" => {
+                                                    Some((x & 0xFFFF) | ((y & 0xFFFF) << 16))
+                                                }
+                                                "s_pack_lh_b32_b16" => {
+                                                    Some((x & 0xFFFF) | (y & 0xFFFF_0000))
+                                                }
+                                                "s_pack_hh_b32_b16" => {
+                                                    Some((x >> 16) | (y & 0xFFFF_0000))
+                                                }
+                                                "s_mul_i32" => Some(x.wrapping_mul(y)),
+                                                "s_mul_hi_u32" => Some(
+                                                    ((u64::from(x) * u64::from(y)) >> 32) as u32,
+                                                ),
+                                                "s_mul_hi_i32" => Some(
+                                                    ((i64::from(x as i32)
+                                                        .wrapping_mul(i64::from(y as i32)))
+                                                        >> 32)
+                                                        as u32,
+                                                ),
+                                                "s_cselect_b32" => (x == y).then_some(x),
+                                                _ => fold_scalar_bitwise_u32(name, x, y),
+                                            };
+                                            res.map_or(
+                                                ScalarConstVal::Bottom,
+                                                ScalarConstVal::Const,
+                                            )
+                                        }
+                                        _ => ScalarConstVal::Bottom,
+                                    }
+                                }
+                                _ => ScalarConstVal::Bottom,
+                            };
+                            changed |= update(&mut state, *dst_val, next);
+                        }
+                        changed |= invalidate_scc(inst, &mut scc_zero);
                     }
                     "s_getpc_b64" => {
                         let s_writes: Vec<Value> = inst
@@ -8010,5 +8350,184 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn fold_helpers_handle_gfx10_edge_cases() {
+        assert_eq!(fold_s_bfm_b32(0, 0), 0);
+        assert_eq!(fold_s_bfm_b32(0, 17), 0);
+        assert_eq!(fold_s_bfm_b32(32, 0), 0, "width is masked by & 31");
+        assert_eq!(fold_s_bfm_b32(4, 28), 0xF000_0000);
+        assert_eq!(fold_s_bfm_b32(31, 1), 0xFFFF_FFFE);
+        assert_eq!(fold_s_bfm_b32(3, 32 + 26), 0x1C00_0000);
+
+        // s_bfe_u32 / s_bfe_i32: src1[4:0] = offset, src1[22:16] = width (0..=127)
+        assert_eq!(fold_s_bfe(0x1234_5678, 16, false), 0, "width == 0");
+        assert_eq!(fold_s_bfe(0x1234_5678, 16, true), 0, "width == 0");
+        assert_eq!(fold_s_bfe(0x1234_5678, (8 << 16) | 0, false), 0x78);
+        assert_eq!(fold_s_bfe(0x1234_5678, (32 << 16) | 0, false), 0x1234_5678);
+        assert_eq!(fold_s_bfe(0x1234_5678, (8 << 16) | 28, false), 0x1);
+        assert_eq!(fold_s_bfe(0xFFFF_FFFF, (127 << 16) | 31, false), 0x1);
+        assert_eq!(fold_s_bfe(0x0000_0080, (8 << 16) | 0, true), 0xFFFF_FF80);
+        assert_eq!(fold_s_bfe(0x8000_0000, (16 << 16) | 31, true), 0xFFFF_FFFF);
+
+        let a = 0xF0F0_00FFu32;
+        let b = 0x0FF0_0F0Fu32;
+        for suffix in ["b32", "b64"] {
+            assert_eq!(
+                fold_scalar_bitwise_u32(&format!("s_and_{suffix}"), a, b),
+                Some(a & b)
+            );
+            assert_eq!(
+                fold_scalar_bitwise_u32(&format!("s_or_{suffix}"), a, b),
+                Some(a | b)
+            );
+            assert_eq!(
+                fold_scalar_bitwise_u32(&format!("s_xor_{suffix}"), a, b),
+                Some(a ^ b)
+            );
+            assert_eq!(
+                fold_scalar_bitwise_u32(&format!("s_andn2_{suffix}"), a, b),
+                Some(a & !b)
+            );
+            assert_eq!(
+                fold_scalar_bitwise_u32(&format!("s_orn2_{suffix}"), a, b),
+                Some(a | !b)
+            );
+            assert_eq!(
+                fold_scalar_bitwise_u32(&format!("s_nand_{suffix}"), a, b),
+                Some(!(a & b))
+            );
+            assert_eq!(
+                fold_scalar_bitwise_u32(&format!("s_nor_{suffix}"), a, b),
+                Some(!(a | b))
+            );
+            assert_eq!(
+                fold_scalar_bitwise_u32(&format!("s_xnor_{suffix}"), a, b),
+                Some(!(a ^ b))
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_inline_static_samplers_folds_all_scalar_alu_and_invalidates_scc() {
+        let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+        let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+            0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+        };
+        let sopk = |op: u32, sdst: u32, imm: i16| {
+            0xB000_0000 | (op << 23) | (sdst << 16) | (imm as u16 as u32)
+        };
+        let s_lit = |sdst: u32, lit: u32| [sop1(0x03, sdst, 0xFF), lit];
+        let run = |words: &[u32]| {
+            let mut bytes = Vec::with_capacity(words.len() * 4);
+            for w in words {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            let prog = ir::build(&bytes, false, 16).expect("build synthetic IR");
+            resolve_inline_static_samplers(&prog, 0).expect("resolve inline static samplers")
+        };
+
+        // Case 1: 32-bit shift, shift-add, negated logic, bitfield, pack, mul, addk, mulk.
+        let mut isa1 = vec![
+            sop2(0x1E, 16, 128 + 1, 128 + 28), // s_lshl_b32 s16, 1, 28 -> 0x1000_0000
+            sop2(0x20, 16, 16, 128 + 4),       // s_lshr_b32 s16, s16, 4 -> 0x0100_0000
+            sop2(0x22, 16, 16, 128 + 2),       // s_ashr_i32 s16, s16, 2 -> 0x0040_0000
+            sop2(0x2E, 16, 16, 128 + 1),       // s_lshl1_add_u32 -> 0x0080_0001
+            sop2(0x2F, 16, 16, 128 + 2),       // s_lshl2_add_u32 -> 0x0200_0006
+            sop2(0x30, 16, 16, 128 + 3),       // s_lshl3_add_u32 -> 0x1000_0033
+            sop2(0x31, 16, 16, 128 + 4),       // s_lshl4_add_u32 -> 0x0000_0334
+            sopk(0x0F, 16, -4),                // s_addk_i32 s16, -4 -> 0x0000_0330
+            sopk(0x10, 16, 2),                 // s_mulk_i32 s16, 2 -> 0x0000_0660
+            // s17: s_not_b32 + s_andn2 + s_orn2 + s_nand + s_nor + s_xnor
+            sop1(0x07, 17, 128 + 0),        // !0 = 0xFFFF_FFFF
+            sop2(0x14, 17, 17, 128 + 0x0F), // & !0x0F = 0xFFFF_FFF0
+            sop2(0x16, 17, 128 + 0x05, 17), // 0x05 | !0xFFFF_FFF0 = 0x0F
+            sop2(0x18, 17, 17, 128 + 0x03), // !(0x0F & 0x03) = 0xFFFF_FFFC
+            sop2(0x1A, 17, 17, 128 + 0x01), // !(0xFFFF_FFFC | 1) = 0x02
+            sop2(0x1C, 17, 17, 128 + 0x02), // !(2 ^ 2) = 0xFFFF_FFFF
+                                            // s18: s_bfe_u32, s_bfe_i32, s_pack_ll/lh/hh_b32_b16
+        ];
+        isa1.extend_from_slice(&s_lit(20, 0x1234_5678));
+        isa1.extend_from_slice(&s_lit(21, (8 << 16) | 8)); // offset 8, width 8 -> 0x56
+        isa1.extend_from_slice(&s_lit(22, (8 << 16) | 0)); // offset 0, width 8 -> 0x78
+        isa1.push(sop2(0x27, 18, 20, 21)); // s_bfe_u32 -> 0x56
+        isa1.push(sop2(0x28, 23, 18, 22)); // s_bfe_i32 -> 0x56
+        isa1.extend_from_slice(&s_lit(24, 0xAABB_1122));
+        isa1.push(sop2(0x32, 18, 24, 23)); // s_pack_ll_b32_b16 -> 0x0056_1122
+        isa1.push(sop2(0x33, 25, 18, 24)); // s_pack_lh_b32_b16 -> 0xAABB_1122
+        isa1.push(sop2(0x34, 18, 25, 24)); // s_pack_hh_b32_b16 -> 0xAABB_AABB
+        // s19: s_mul_i32, s_mul_hi_u32, s_mul_hi_i32
+        isa1.extend_from_slice(&s_lit(26, 0x8000_0000));
+        isa1.push(sop2(0x35, 19, 26, 128 + 4)); // s_mul_hi_u32(0x8000_0000, 4) -> 2
+        isa1.push(sop2(0x36, 27, 26, 128 + 2)); // s_mul_hi_i32(-2^31, 2) -> -1
+        isa1.push(sop2(0x26, 19, 19, 27)); // s_mul_i32(2, -1) -> 0xFFFF_FFFE
+        isa1.extend_from_slice(&[
+            0xF080_0F08, // image_sample v[6:9], v[4:5], s[4:11], s[16:19] dim:2D
+            0x0081_0604,
+            0xBF81_0000, // s_endpgm
+        ]);
+        let (samplers1, sites1) = run(&isa1);
+        assert_eq!(sites1.len(), 1);
+        assert_eq!(samplers1.len(), 1);
+        assert_eq!(
+            samplers1[0].words,
+            [0x0000_0660, 0xFFFF_FFFF, 0xAABB_AABB, 0xFFFF_FFFE]
+        );
+
+        // Case 2: 64-bit shift, not, bitwise, bitset0/1.
+        let mut isa2 = Vec::new();
+        isa2.extend_from_slice(&s_lit(16, 0x0000_000F));
+        isa2.extend_from_slice(&s_lit(17, 0x0000_0000));
+        isa2.push(sop2(0x1F, 16, 16, 128 + 30)); // s_lshl_b64 -> 0x0000_0003_C000_0000
+        isa2.push(sop2(0x21, 16, 16, 128 + 2)); // s_lshr_b64 -> 0x0000_0000_F000_0000
+        isa2.push(sop1(0x1E, 16, 128 + 63)); // s_bitset1_b64 bit 63 -> 0x8000_0000_F000_0000
+        isa2.push(sop2(0x23, 16, 16, 128 + 4)); // s_ashr_i64 -> 0xF800_0000_0F00_0000
+        isa2.push(sop1(0x1C, 16, 128 + 27)); // s_bitset0_b64 bit 27 -> 0xF800_0000_0700_0000
+        isa2.push(sop1(0x08, 16, 16)); // s_not_b64 -> 0x07FF_FFFF_F8FF_FFFF
+        isa2.extend_from_slice(&s_lit(18, 0x0000_000F));
+        isa2.extend_from_slice(&s_lit(19, 0x0000_0000));
+        isa2.push(sop2(0x0F, 18, 18, 128 + 0x05)); // s_and_b64 -> 0x0000_0000_0000_0005
+        isa2.push(sop2(0x11, 18, 18, 128 + 0x02)); // s_or_b64 -> 0x0000_0000_0000_0007
+        isa2.push(sop2(0x13, 18, 18, 128 + 0x01)); // s_xor_b64 -> 0x0000_0000_0000_0006
+        isa2.push(sop2(0x15, 18, 18, 128 + 0x02)); // s_andn2_b64 -> 0x0000_0000_0000_0004
+        isa2.extend_from_slice(&[
+            0xF080_0F08, // image_sample v[6:9], v[4:5], s[4:11], s[16:19] dim:2D
+            0x0081_0604,
+            0xBF81_0000,
+        ]);
+        let (samplers2, _) = run(&isa2);
+        assert_eq!(samplers2.len(), 1);
+        assert_eq!(
+            samplers2[0].words,
+            [0xF8FF_FFFF, 0x07FF_FFFF, 0x0000_0004, 0x0000_0000]
+        );
+
+        // Case 3: SCC overwrite by s_lshl_b32 between s_add_u32 and s_addc_u32 must
+        // invalidate known-zero carry so PcRelHi does NOT fold .rodata.
+        // Rodata starts at word 12 (byte 48, 16-byte aligned); pc+4 is 4 -> delta = 44.
+        let isa3 = vec![
+            sop1(0x1F, 12, 0),        // [0]    s_getpc_b64 s[12:13] (pc+4 = 4)
+            sop2(0x00, 12, 12, 0xFF), // [1..2] s_add_u32 s12, s12, 44 (sets scc_zero = true)
+            44,
+            sop2(0x1E, 14, 128 + 1, 128 + 4), // [3]    s_lshl_b32 s14, 1, 4 (clobbers SCC)
+            sop2(0x04, 13, 13, 128),          // [4]    s_addc_u32 s13, s13, 0 (unknown carry)
+            0xF400_0000 | (0x02 << 18) | (16 << 6) | (12 >> 1), // [5..6] s_load_dwordx4
+            0x7D << 25,
+            0xF080_0F08, // [7..8] image_sample
+            0x0081_0604,
+            0xBF81_0000, // [9]    s_endpgm
+            0xBF80_0000, // [10]   nop pad
+            0xBF80_0000, // [11]   nop pad to byte 48
+            0x0000_0092, // [12..15] rodata S# (4-byte and 16-byte aligned)
+            0x00C0_0000,
+            0x0840_0000,
+            0x8000_0000,
+        ];
+        let (samplers3, sites3) = run(&isa3);
+        assert!(
+            samplers3.is_empty() && sites3.is_empty(),
+            "SCC clobber by s_lshl_b32 must prevent s_addc_u32 from folding PcRelHi"
+        );
     }
 }
