@@ -1,0 +1,367 @@
+//! Boot-probe facts, telemetry delta guards, fault classification, and thread summaries.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use crate::boot_summary::{
+    BootFaultSummary, BootGpuMilestonesSummary, BootProbeStatus, FssmShaderCompilationSummary,
+    GpuRuntimeKind, HostResourcesSummary, PipelineCacheSummary, ResourceCounterSummary,
+    ShaderCacheSummary, UploadFlushSummary,
+};
+use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver};
+use nyxia_d3d12::SessionHostGpu;
+use nyxia_hle::lookup_module_base_for_pc;
+
+/// RAII guard that configures `nyxia_hle` stderr tracing for the scope of a boot probe
+/// and restores the prior setting on drop.
+pub(super) struct HleTraceStderrGuard {
+    prev: bool,
+}
+
+impl HleTraceStderrGuard {
+    pub(super) fn new(enabled: bool) -> Self {
+        let prev = nyxia_hle::hle_trace_stderr_enabled();
+        nyxia_hle::set_hle_trace_stderr(enabled);
+        Self { prev }
+    }
+}
+
+impl Drop for HleTraceStderrGuard {
+    fn drop(&mut self) {
+        nyxia_hle::set_hle_trace_stderr(self.prev);
+    }
+}
+
+pub(super) fn append_recent_hle_calls(out: &mut String) {
+    let calls = nyxia_hle::recent_hle_calls(32);
+    out.push_str("Recent HLE Calls:\n");
+    if calls.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for call in calls {
+            let _ = writeln!(out, "  {call}");
+        }
+    }
+}
+
+pub(super) fn append_thread_summary(out: &mut String, summary: &nyxia_hle::handles::ThreadSummary) {
+    let _ = writeln!(
+        out,
+        "Thread Summary: created={} running={} suspended={} exited={} open_thread_handles={} unknown={} table_contended={}",
+        summary.created,
+        summary.running,
+        summary.suspended,
+        summary.exited,
+        summary.open_thread_handles,
+        summary.unknown,
+        summary.table_contended
+    );
+    if summary.table_contended {
+        out.push_str("Pending Thread Handles: (unavailable)\n");
+        return;
+    }
+    if summary.open_thread_handles == 0 {
+        out.push_str("Pending Thread Handles: (none)\n");
+        return;
+    }
+    let shown = summary
+        .pending_handles
+        .iter()
+        .map(|handle| format!("{handle:#x}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let extra = summary
+        .open_thread_handles
+        .saturating_sub(summary.pending_handles.len());
+    if extra > 0 {
+        let _ = writeln!(out, "Pending Thread Handles: {shown} (+{extra} more)");
+    } else {
+        let _ = writeln!(out, "Pending Thread Handles: {shown}");
+    }
+}
+
+pub(super) struct SessionHostShutdownGuard {
+    pub(super) host: Option<Arc<SessionHostGpu>>,
+    pub(super) pipeline_cache_saver: Option<PipelineCacheSaver>,
+    pub(super) shader_cache_saver: Option<ShaderCacheSaver>,
+    pub(super) shader_cache_out: Option<Arc<std::sync::Mutex<Option<ShaderCacheSummary>>>>,
+    pub(super) quiesce: bool,
+}
+
+impl SessionHostShutdownGuard {
+    pub(super) fn shutdown_now(&mut self, quiesce: bool) {
+        if let Some(host) = self.host.take() {
+            host.shutdown_quiesce(quiesce);
+        }
+        if let Some(mut saver) = self.pipeline_cache_saver.take() {
+            saver.save_once();
+        }
+        if let Some(mut saver) = self.shader_cache_saver.take() {
+            saver.save_once();
+            if let Some(slot) = &self.shader_cache_out {
+                *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(saver.summary());
+            }
+        }
+    }
+}
+
+impl Drop for SessionHostShutdownGuard {
+    fn drop(&mut self) {
+        self.shutdown_now(self.quiesce);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn fault_exception_name(code: u32) -> &'static str {
+    match code {
+        nyxia_hle::EXCEPTION_ACCESS_VIOLATION => "EXCEPTION_ACCESS_VIOLATION",
+        nyxia_hle::EXCEPTION_ILLEGAL_INSTRUCTION => "EXCEPTION_ILLEGAL_INSTRUCTION",
+        nyxia_hle::EXCEPTION_INT_DIVIDE_BY_ZERO => "EXCEPTION_INT_DIVIDE_BY_ZERO",
+        nyxia_hle::EXCEPTION_PRIV_INSTRUCTION => "EXCEPTION_PRIV_INSTRUCTION",
+        nyxia_hle::EXCEPTION_STACK_OVERFLOW => "EXCEPTION_STACK_OVERFLOW",
+        nyxia_hle::EXCEPTION_BREAKPOINT => "EXCEPTION_BREAKPOINT",
+        nyxia_hle::EXCEPTION_SINGLE_STEP => "EXCEPTION_SINGLE_STEP",
+        _ => "UNKNOWN_EXCEPTION",
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn fault_exception_name(_code: u32) -> &'static str {
+    "UNKNOWN_EXCEPTION"
+}
+
+pub(crate) fn format_worker_fault_line(
+    count: u64,
+    fault: nyxia_hle::kernel::GuestFaultInfo,
+) -> String {
+    let name = fault_exception_name(fault.exception_code);
+    match lookup_module_base_for_pc(fault.rip).map(|base| fault.rip.saturating_sub(base)) {
+        Some(rva) => format!(
+            "Worker Faults Recovered: count={count} first_tid={} exception=0x{:08X} [{name}] rva=0x{rva:X}",
+            fault.thread_id, fault.exception_code
+        ),
+        None => format!(
+            "Worker Faults Recovered: count={count} first_tid={} exception=0x{:08X} [{name}]",
+            fault.thread_id, fault.exception_code
+        ),
+    }
+}
+
+pub(crate) fn thread_summary_has_live_threads(summary: &nyxia_hle::handles::ThreadSummary) -> bool {
+    summary.table_contended
+        || summary.running > 0
+        || summary.suspended > 0
+        || summary.unknown > 0
+        || summary.created > summary.exited as u64
+}
+
+/// Structured facts collected alongside the human-readable boot-probe report.
+pub(crate) struct BootProbeFacts {
+    pub(super) status: BootProbeStatus,
+    pub(super) exit_code: Option<i32>,
+    pub(super) fault_exception_code: Option<u32>,
+    pub(super) entry: String,
+    pub(super) gpu_runtime: GpuRuntimeKind,
+    pub(super) faults: BootFaultSummary,
+    pub(super) hle_recent_calls_retained: usize,
+    pub(super) gpu_milestones: BootGpuMilestonesSummary,
+    pub(super) host_resources: Option<HostResourcesSummary>,
+    pub(super) fssm_shader_compilation: FssmShaderCompilationSummary,
+    pub(super) upload_flush: UploadFlushSummary,
+    pub(super) pipeline_cache: Option<PipelineCacheSummary>,
+    pub(super) shader_cache: Option<ShaderCacheSummary>,
+}
+
+fn counter_summary_from_snapshot(
+    snapshot: nyxia_d3d12::ResourceCounterSnapshot,
+) -> ResourceCounterSummary {
+    ResourceCounterSummary {
+        live: snapshot.live,
+        peak: snapshot.peak,
+        created: snapshot.created,
+        destroyed: snapshot.destroyed,
+    }
+}
+
+pub(crate) fn host_resources_summary_from_stats(
+    stats: nyxia_d3d12::SessionHostResourceStats,
+) -> HostResourcesSummary {
+    HostResourcesSummary {
+        command_lists: counter_summary_from_snapshot(stats.command_lists),
+        buffers: counter_summary_from_snapshot(stats.buffers),
+        textures: counter_summary_from_snapshot(stats.textures),
+        texture_views: counter_summary_from_snapshot(stats.texture_views),
+        graphics_pipelines: counter_summary_from_snapshot(stats.graphics_pipelines),
+        compute_pipelines: counter_summary_from_snapshot(stats.compute_pipelines),
+        heaps: counter_summary_from_snapshot(stats.heaps),
+        descriptor_heaps: counter_summary_from_snapshot(stats.descriptor_heaps),
+        fences: counter_summary_from_snapshot(stats.fences),
+        root_signatures: counter_summary_from_snapshot(stats.root_signatures),
+        live_buffer_bytes: stats.live_buffer_bytes,
+        peak_buffer_bytes: stats.peak_buffer_bytes,
+        live_texture_estimated_bytes: stats.live_texture_estimated_bytes,
+        peak_texture_estimated_bytes: stats.peak_texture_estimated_bytes,
+        live_heap_bytes: stats.live_heap_bytes,
+        peak_heap_bytes: stats.peak_heap_bytes,
+    }
+}
+
+pub(crate) fn fssm_summary_delta(
+    after: nyxia_d3d12::FssmEmitCounters,
+    before: nyxia_d3d12::FssmEmitCounters,
+) -> FssmShaderCompilationSummary {
+    FssmShaderCompilationSummary {
+        strict_ok: after.strict_ok.saturating_sub(before.strict_ok),
+        approx_fallback_ok: after
+            .approx_fallback_ok
+            .saturating_sub(before.approx_fallback_ok),
+        bvh_stub_fallback_ok: after
+            .bvh_stub_fallback_ok
+            .saturating_sub(before.bvh_stub_fallback_ok),
+        approx_and_bvh_stub_ok: after
+            .approx_and_bvh_stub_ok
+            .saturating_sub(before.approx_and_bvh_stub_ok),
+    }
+}
+
+pub(super) struct HostResourcesSnapshotGuard<'a> {
+    pub(super) host: Option<Arc<SessionHostGpu>>,
+    pub(super) out: &'a mut Option<HostResourcesSummary>,
+    pub(super) finalized: bool,
+}
+
+impl HostResourcesSnapshotGuard<'_> {
+    pub(super) fn finalize(&mut self) -> Option<HostResourcesSummary> {
+        if !self.finalized {
+            self.finalized = true;
+            *self.out = self
+                .host
+                .as_ref()
+                .map(|host| host_resources_summary_from_stats(host.resource_stats()));
+        }
+        *self.out
+    }
+}
+
+impl Drop for HostResourcesSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(super) struct FssmEmitDeltaGuard<'a> {
+    pub(super) before: Option<nyxia_d3d12::FssmEmitCounters>,
+    pub(super) out: &'a mut FssmShaderCompilationSummary,
+    pub(super) finalized: bool,
+}
+
+impl FssmEmitDeltaGuard<'_> {
+    pub(super) fn finalize(&mut self) -> FssmShaderCompilationSummary {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(before) = self.before {
+                *self.out = fssm_summary_delta(nyxia_d3d12::fssm_emit_counters(), before);
+            }
+        }
+        *self.out
+    }
+}
+
+impl Drop for FssmEmitDeltaGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(crate) fn milestones_summary_from_snapshot(
+    snapshot: nyxia_d3d12::trace::GpuExecutionMilestonesSnapshot,
+) -> BootGpuMilestonesSummary {
+    BootGpuMilestonesSummary {
+        successful_compute_psos: snapshot.successful_compute_psos,
+        successful_graphics_psos: snapshot.successful_graphics_psos,
+        compute_dispatches: snapshot.compute_dispatches,
+        draw_calls: snapshot.draw_calls,
+        command_list_submissions: snapshot.command_list_submissions,
+        completed_gpu_submissions: snapshot.completed_gpu_submissions,
+        presented_frames: snapshot.presented_frames,
+        draw_calls_attempted: snapshot.draw_calls_attempted,
+        draw_calls_rejected: snapshot.draw_calls_rejected,
+        compute_dispatches_attempted: snapshot.compute_dispatches_attempted,
+        compute_dispatches_rejected: snapshot.compute_dispatches_rejected,
+        execute_indirect_calls: snapshot.execute_indirect_calls,
+        render_target_clears: snapshot.render_target_clears,
+        cmdlist_close_errors: snapshot.cmdlist_close_errors,
+        cmdlist_reset_errors: snapshot.cmdlist_reset_errors,
+    }
+}
+
+pub(super) struct MilestoneDeltaGuard<'a> {
+    pub(super) before: Option<nyxia_d3d12::trace::GpuExecutionMilestonesSnapshot>,
+    pub(super) out: &'a mut BootGpuMilestonesSummary,
+    pub(super) finalized: bool,
+}
+
+impl MilestoneDeltaGuard<'_> {
+    pub(super) fn finalize(&mut self) -> BootGpuMilestonesSummary {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(before) = self.before {
+                let delta =
+                    nyxia_d3d12::trace::snapshot_gpu_execution_milestones().saturating_sub(before);
+                *self.out = milestones_summary_from_snapshot(delta);
+            }
+        }
+        *self.out
+    }
+}
+
+impl Drop for MilestoneDeltaGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(crate) fn upload_flush_summary_from_snapshot(
+    snapshot: nyxia_d3d12::trace::UploadFlushSnapshot,
+) -> UploadFlushSummary {
+    UploadFlushSummary {
+        upload_flush_calls: snapshot.upload_flush_calls,
+        submit_flush_calls: snapshot.submit_flush_calls,
+        unmap_flush_calls: snapshot.unmap_flush_calls,
+        upload_flush_buffers: snapshot.upload_flush_buffers,
+        upload_flush_bytes: snapshot.upload_flush_bytes,
+        shadow_bytes: snapshot.shadow_bytes,
+        guest_va_sync_bytes: snapshot.guest_va_sync_bytes,
+        upload_flush_us: snapshot.upload_flush_us,
+        max_submission_flush_bytes: snapshot.max_submission_flush_bytes,
+        max_submission_flush_buffers: snapshot.max_submission_flush_buffers,
+        max_submission_flush_us: snapshot.max_submission_flush_us,
+        upload_flush_skipped_clean: snapshot.upload_flush_skipped_clean,
+    }
+}
+
+pub(super) struct UploadFlushDeltaGuard<'a> {
+    pub(super) before: Option<nyxia_d3d12::trace::UploadFlushSnapshot>,
+    pub(super) out: &'a mut UploadFlushSummary,
+    pub(super) finalized: bool,
+}
+
+impl UploadFlushDeltaGuard<'_> {
+    pub(super) fn finalize(&mut self) -> UploadFlushSummary {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(before) = self.before {
+                let delta =
+                    nyxia_d3d12::trace::snapshot_upload_flush_stats().saturating_sub(before);
+                *self.out = upload_flush_summary_from_snapshot(delta);
+            }
+        }
+        *self.out
+    }
+}
+
+impl Drop for UploadFlushDeltaGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
