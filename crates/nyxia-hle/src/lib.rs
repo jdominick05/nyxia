@@ -25,6 +25,7 @@ pub mod tls;
 pub mod tls_bridge;
 pub mod ucrt;
 pub mod user32;
+pub mod wasapi;
 pub mod win32_extra;
 pub mod winhttp;
 pub mod winrt;

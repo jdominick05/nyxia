@@ -1289,16 +1289,29 @@ unsafe extern "win64" fn win64_co_create_guid(pguid: *mut GUID) -> i32 {
 }
 
 nyxia_guest_fn! {
-unsafe extern "win64" fn win64_co_create_instance(
-    _rclsid: *const GUID,
-    _p_unk_outer: *mut c_void,
+pub(crate) unsafe extern "win64" fn win64_co_create_instance(
+    rclsid: *const GUID,
+    p_unk_outer: *mut c_void,
     _dw_cls_context: u32,
-    _riid: *const GUID,
+    riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> i32 {
-    if !ppv.is_null() {
-        // SAFETY: `ppv` is non-null.
-        unsafe { *ppv = std::ptr::null_mut() };
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` is non-null.
+    unsafe { *ppv = std::ptr::null_mut() };
+    if rclsid.is_null() || riid.is_null() {
+        return E_INVALIDARG;
+    }
+    if !p_unk_outer.is_null() {
+        return crate::wasapi::CLASS_E_NOAGGREGATION;
+    }
+    // SAFETY: both `rclsid` and `riid` were verified non-null above.
+    let clsid = unsafe { std::ptr::read_unaligned(rclsid) };
+    let target_iid = unsafe { std::ptr::read_unaligned(riid) };
+    if let Some(hr) = unsafe { crate::wasapi::try_co_create_instance(clsid, target_iid, ppv) } {
+        return hr;
     }
     REGDB_E_CLASSNOTREG
 }
