@@ -910,7 +910,7 @@ impl CommandQueueState {
             return S_OK;
         }
 
-        // One-shot synchronous path for FIRST_FRAME / FIRST_NONBLACK exact frame capture.
+        // One-shot synchronous path for FIRST_FRAME exact frame-0 capture.
         if sink.needs_sync_readback() {
             let drained = if self.has_async_readback.load(Ordering::Acquire) {
                 let mut guard = self.readback.lock().unwrap_or_else(|p| p.into_inner());

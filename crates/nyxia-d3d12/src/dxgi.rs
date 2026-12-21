@@ -215,12 +215,12 @@ pub fn frame_has_nonblack_rgb(rgba: &[u8]) -> bool {
 
 /// Readback demand bit: capture the very first presented frame synchronously.
 const READBACK_DEMAND_FIRST_FRAME: u8 = 1 << 0;
-/// Readback demand bit: capture frames synchronously until a non-black RGB frame latches.
+/// Readback demand bit: capture frames via async 2-slot ring until a non-black RGB frame latches.
 const READBACK_DEMAND_FIRST_NONBLACK: u8 = 1 << 1;
 /// Readback demand bit: continuous async ring-buffered readback while a consumer holds a guard.
 const READBACK_DEMAND_CONTINUOUS: u8 = 1 << 2;
-/// One-shot demand mask requiring synchronous frame-0 / first-nonblack capture.
-const READBACK_DEMAND_SYNC_MASK: u8 = READBACK_DEMAND_FIRST_FRAME | READBACK_DEMAND_FIRST_NONBLACK;
+/// One-shot demand mask requiring synchronous frame-0 capture.
+const READBACK_DEMAND_SYNC_MASK: u8 = READBACK_DEMAND_FIRST_FRAME;
 
 /// RAII guard keeping continuous readback enabled on a [`FrameSink`] while alive.
 ///
@@ -287,8 +287,8 @@ impl FrameSink {
         self.readback_demand.load(Ordering::Acquire) != 0
     }
 
-    /// Returns `true` when a one-shot synchronous capture (`FIRST_FRAME` or `FIRST_NONBLACK`)
-    /// is still pending and requires immediate frame harvest.
+    /// Returns `true` when a one-shot synchronous capture (`FIRST_FRAME`) is still pending and
+    /// requires immediate frame-0 harvest.
     #[must_use]
     #[inline]
     pub fn needs_sync_readback(&self) -> bool {
@@ -439,6 +439,12 @@ impl FrameSink {
 
     /// Publish a newly presented frame and wake any waiting consumers.
     pub fn publish(&self, frame: PresentedFrame) {
+        crate::trace::trace_present_readback_sample(
+            frame.frame_index,
+            frame.width,
+            frame.height,
+            &frame.rgba8,
+        );
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let prev_count = guard.count;
         let mut captured: Option<Arc<PresentedFrame>> = None;
@@ -1548,8 +1554,8 @@ impl ReadbackSlot {
 
 /// Reusable staging buffer, command list, and timeline fence for synchronous 2D texture readback.
 ///
-/// Used by one-shot `FIRST_FRAME` / `FIRST_NONBLACK` captures where exact frame-0 harvest is
-/// required immediately on `Present` / `PresentX`.
+/// Used by one-shot `FIRST_FRAME` capture where exact frame-0 harvest is required immediately on
+/// `Present` / `PresentX`.
 pub(crate) struct StagingReadback {
     host: Arc<dyn HostGpu>,
     slot: ReadbackSlot,
@@ -2772,6 +2778,37 @@ mod tests {
                 .wait_for_first_nonblack_frame(Duration::from_millis(10))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn frame_sink_readback_demand_sync_mask_covers_first_frame_only() {
+        let sink = FrameSink::new();
+        assert!(!sink.needs_readback());
+        assert!(!sink.needs_sync_readback());
+
+        // FIRST_NONBLACK alone uses the async ring (needs_readback == true, needs_sync_readback == false).
+        sink.enable_first_nonblack_frame_capture();
+        assert!(sink.needs_readback());
+        assert!(!sink.needs_sync_readback());
+
+        // Adding FIRST_FRAME forces synchronous frame-0 capture.
+        sink.enable_first_frame_capture();
+        assert!(sink.needs_readback());
+        assert!(sink.needs_sync_readback());
+
+        // Black frame 0 latches first_frame and clears FIRST_FRAME, transitioning to async ring.
+        sink.publish(sample_frame(0, [0, 0, 0, 255]));
+        assert!(sink.first_frame().is_some());
+        assert!(sink.first_nonblack_frame().is_none());
+        assert!(sink.needs_readback());
+        assert!(!sink.needs_sync_readback());
+
+        // Non-black frame 1 latches first_nonblack_frame and clears remaining demand.
+        sink.publish(sample_frame(1, [4, 0, 0, 255]));
+        assert_eq!(sink.first_nonblack_frame().expect("non-black latched").0, 1);
+        assert!(!sink.needs_readback());
+        assert!(!sink.needs_sync_readback());
+        assert_eq!(sink.readback_demand_bits(), 0);
     }
 
     #[test]

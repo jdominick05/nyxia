@@ -1938,7 +1938,7 @@ fn first_nonblack_capture_clears_demand_after_latch_and_bypasses() {
     let sink = Arc::new(FrameSink::new());
     sink.enable_first_nonblack_frame_capture();
     assert!(sink.needs_readback());
-    assert!(sink.needs_sync_readback());
+    assert!(!sink.needs_sync_readback());
 
     let queue = make_queue(Arc::clone(&dyn_host));
     queue.set_frame_sink(Some(Arc::clone(&sink)));
@@ -1968,24 +1968,33 @@ fn first_nonblack_capture_clears_demand_after_latch_and_bypasses() {
         Some(lit_pixels.clone()),
     );
 
-    // Frames 0 and 1 are black -> demand stays set.
+    // Frames 0 and 1 are black -> submitted to the 2-slot async ring without blocking waits.
     assert_eq!(queue.present_resource(&black), S_OK);
     assert!(sink.needs_readback());
     assert!(sink.first_nonblack_frame().is_none());
+    assert_eq!(host.submits.load(Ordering::SeqCst), 1);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 0);
+
     assert_eq!(queue.present_resource(&black), S_OK);
     assert!(sink.needs_readback());
+    assert!(sink.first_nonblack_frame().is_none());
     assert_eq!(host.submits.load(Ordering::SeqCst), 2);
-    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 2);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 0);
 
-    // Frame 2 is non-black -> latches index 2 and clears demand.
+    // Frame 2 is non-black -> submitted asynchronously; flush drains slot 0 and latches index 2.
     assert_eq!(queue.present_resource(&lit), S_OK);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 3);
+    queue.flush_readback().expect("flush async readback");
+
     let (idx, frame) = sink.first_nonblack_frame().expect("non-black latched");
     assert_eq!(idx, 2);
     assert_eq!(frame.rgba8, lit_pixels);
     assert!(!sink.needs_readback());
     assert_eq!(sink.readback_demand_bits(), 0);
-    assert_eq!(host.submits.load(Ordering::SeqCst), 3);
-    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 3);
+    let submits_after_latch = host.submits.load(Ordering::SeqCst);
+    let waits_after_latch = host.wait_fences.load(Ordering::SeqCst);
+    assert_eq!(submits_after_latch, 3);
+    assert_eq!(waits_after_latch, 1);
 
     // Subsequent frames bypass readback completely.
     for _ in 0..3 {
@@ -1993,10 +2002,81 @@ fn first_nonblack_capture_clears_demand_after_latch_and_bypasses() {
     }
     assert_eq!(queue.presented_frame_count(), 6);
     assert_eq!(sink.frame_count(), 6);
-    assert_eq!(host.submits.load(Ordering::SeqCst), 3);
-    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 3);
+    assert_eq!(host.submits.load(Ordering::SeqCst), submits_after_latch);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), waits_after_latch);
 
     drop(queue);
+    host.assert_balanced_handles();
+}
+
+#[test]
+fn first_frame_and_nonblack_transition_sync_to_async_and_drain_on_drop() {
+    let (host, dyn_host) = host_pair(ReadbackFaults::default());
+    let sink = Arc::new(FrameSink::new());
+    sink.enable_first_frame_capture();
+    sink.enable_first_nonblack_frame_capture();
+    assert!(sink.needs_readback());
+    assert!(sink.needs_sync_readback());
+
+    let queue = make_queue(Arc::clone(&dyn_host));
+    queue.set_frame_sink(Some(Arc::clone(&sink)));
+    let black_pixels = vec![0, 0, 0, 255, 0, 0, 0, 255];
+    let black = make_texture_resource(
+        &host,
+        &dyn_host,
+        2,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(black_pixels.clone()),
+    );
+    let lit_pixels = vec![9, 0, 0, 255, 0, 0, 0, 255];
+    let lit = make_texture_resource(
+        &host,
+        &dyn_host,
+        2,
+        1,
+        Format::R8G8B8A8Unorm,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        3,
+        Some(lit_pixels.clone()),
+    );
+
+    // Frame 0 captures synchronously, latching first_frame and transitioning to async ring.
+    assert_eq!(queue.present_resource(&black), S_OK);
+    assert_eq!(
+        sink.first_frame().expect("frame 0 latched").rgba8,
+        black_pixels
+    );
+    assert!(sink.first_nonblack_frame().is_none());
+    assert!(sink.needs_readback());
+    assert!(!sink.needs_sync_readback());
+    assert_eq!(host.submits.load(Ordering::SeqCst), 1);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 1);
+
+    // Frame 1 (black) and frame 2 (lit) run asynchronously with no blocking waits on Present.
+    assert_eq!(queue.present_resource(&black), S_OK);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 2);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 1);
+    assert_eq!(queue.present_resource(&lit), S_OK);
+    assert_eq!(host.submits.load(Ordering::SeqCst), 3);
+    assert_eq!(host.wait_fences.load(Ordering::SeqCst), 1);
+
+    // Dropping the queue drains the pending async ring slot and latches frame 2.
+    drop(queue);
+    let (idx, frame) = sink
+        .first_nonblack_frame()
+        .expect("non-black frame drained on queue drop");
+    assert_eq!(idx, 2);
+    assert_eq!(frame.rgba8, lit_pixels);
+    assert!(!sink.needs_readback());
+    assert_eq!(sink.readback_demand_bits(), 0);
+    assert_eq!(sink.frame_count(), 3);
     host.assert_balanced_handles();
 }
 
