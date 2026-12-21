@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use nyxia_hle::gamecore::{
-    GameInputGamepadState, XGResourceDesc, XGResourceLayout, XMemWorkingSetStatistics,
+    GameInputGamepadState, XGPackedMipInfo, XGResourceDesc, XGResourceLayout, XGSubresourceTiling,
+    XGTileShape, XMemWorkingSetStatistics,
 };
 use nyxia_hle::pe::{
     IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
@@ -885,8 +886,9 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
     let xg_create: nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(*const XGResourceDesc, *mut *mut c_void) -> i32
     ) = unsafe { std::mem::transmute(resolve("xg_xs", "XGCreateTextureComputer")) };
-    let xg_swizzle: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u32, u32, u32, u32) -> u32) =
-        unsafe { std::mem::transmute(resolve("xg_xs", "XGSuggestSwizzleMode")) };
+    let xg_swizzle: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const XGResourceDesc, u32, *mut u32) -> i32
+    ) = unsafe { std::mem::transmute(resolve("xg_xs", "XGSuggestSwizzleMode")) };
     unsafe {
         let dummy_desc = 1usize;
         let mut blob: *mut c_void = std::ptr::null_mut();
@@ -908,7 +910,7 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         assert_eq!(release_b(blob), 0);
 
         let desc = XGResourceDesc {
-            dimension: 4,
+            dimension: 3, // Texture2D
             _pad0: 0,
             alignment: 65_536,
             width: 256,
@@ -918,36 +920,47 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
             format: 28,
             sample_count: 1,
             sample_quality: 0,
-            tile_mode: 1,
+            tile_mode: 0x102,
             misc_flags: 0,
         };
         let mut comp: *mut c_void = std::ptr::null_mut();
         assert_eq!(xg_create(&desc, &mut comp), 0);
         let c_vtbl = *(comp as *const *const usize);
+        let add_ref_c: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32) =
+            std::mem::transmute(*c_vtbl.add(0));
+        let release_c: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32) =
+            std::mem::transmute(*c_vtbl.add(1));
         let get_layout: nyxia_guest_fn_ptr!(
             unsafe extern "win64" fn(*mut c_void, *mut XGResourceLayout) -> i32
-        ) = std::mem::transmute(*c_vtbl.add(3));
+        ) = std::mem::transmute(*c_vtbl.add(2));
         let get_res_size: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64) =
-            std::mem::transmute(*c_vtbl.add(4));
-        let release_c: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32) =
-            std::mem::transmute(*c_vtbl.add(2));
+            std::mem::transmute(*c_vtbl.add(3));
         let mut layout = XGResourceLayout::default();
-        assert_ne!(get_layout(comp, &mut layout), 0); // E_NOTIMPL
-        assert!(get_res_size(comp) >= 256 * 256 * 4);
+        assert_eq!(get_layout(comp, &mut layout), 0);
+        assert_eq!(layout.planes, 1);
+        assert_eq!(layout.dimension, 3);
+        assert_eq!(layout.plane[0].mip_layout[0].pitch_bytes, 256 * 4);
+        assert_eq!(layout.size_bytes, 256 * 256 * 4);
+        assert_eq!(get_res_size(comp), 256 * 256 * 4);
+        assert_eq!(add_ref_c(comp), 2);
+        assert_eq!(release_c(comp), 1);
         assert_eq!(release_c(comp), 0);
-        assert_eq!(xg_swizzle(256, 256, 0, 0), 1);
+
+        let mut suggested = 0u32;
+        assert_eq!(xg_swizzle(&desc, 0, &mut suggested), 0);
+        assert_eq!(suggested, 0x102);
 
         // Verify 16-bpp (DXGI_FORMAT_R32G32B32A32_FLOAT = 2) scales size accordingly
         let desc16 = XGResourceDesc { format: 2, ..desc };
         let mut comp16: *mut c_void = std::ptr::null_mut();
         assert_eq!(xg_create(&desc16, &mut comp16), 0);
-        assert!(get_res_size(comp16) >= 256 * 256 * 16);
+        assert_eq!(get_res_size(comp16), 256 * 256 * 16);
         assert_eq!(release_c(comp16), 0);
 
-        // Verify BC1 (DXGI_FORMAT_BC1_UNORM = 71) 256x256 linear uses 4x4 block addressing (32 KiB -> 64 KiB aligned, not 512 KiB)
+        // Verify BC1 (DXGI_FORMAT_BC1_UNORM = 71) 256x256 linear uses 4x4 block addressing (32 KiB -> 64 KiB aligned)
         let desc_bc1 = XGResourceDesc {
             format: 71,
-            tile_mode: 0,
+            tile_mode: 0x100,
             ..desc
         };
         let mut comp_bc1: *mut c_void = std::ptr::null_mut();
@@ -955,10 +968,10 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         assert_eq!(get_res_size(comp_bc1), 65_536);
         assert_eq!(release_c(comp_bc1), 0);
 
-        // Verify BC1 tiled (8x8 texel = 2x2 block) texel offset addressing
+        // Verify BC1 non-linear texel offset addressing matches tightly packed layout
         let desc_bc1_tiled = XGResourceDesc {
             format: 71,
-            tile_mode: 1,
+            tile_mode: 0x102,
             ..desc
         };
         let mut comp_bc1_t: *mut c_void = std::ptr::null_mut();
@@ -966,9 +979,9 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         let ct_vtbl = *(comp_bc1_t as *const *const usize);
         let get_texel_off: nyxia_guest_fn_ptr!(
             unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u64, u32, u32) -> u64
-        ) = std::mem::transmute(*ct_vtbl.add(7));
-        assert_eq!(get_texel_off(comp_bc1_t, 0, 0, 8, 0, 0, 0), 32);
-        assert_eq!(get_texel_off(comp_bc1_t, 0, 0, 32, 0, 0, 0), 128);
+        ) = std::mem::transmute(*ct_vtbl.add(6));
+        assert_eq!(get_texel_off(comp_bc1_t, 0, 0, 8, 0, 0, 0), 16);
+        assert_eq!(get_texel_off(comp_bc1_t, 0, 0, 32, 0, 0, 0), 64);
         assert_eq!(release_c(comp_bc1_t), 0);
     }
 
@@ -3424,5 +3437,777 @@ fn ucrt_vsscanf_float_scanset_percent_n_eof_and_strtod() {
             (-0.0f64).to_bits()
         );
         assert_eq!(*errno_p, 34); // ERANGE
+    }
+}
+
+#[test]
+fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
+    use nyxia_hle::gamecore::{XGMipLevelLayout, XGPlaneLayout};
+
+    const S_OK: i32 = 0;
+    const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+
+    // Public struct size & offset checks.
+    assert_eq!(std::mem::size_of::<XGResourceDesc>(), 0x38);
+    assert_eq!(std::mem::size_of::<XGMipLevelLayout>(), 0x70);
+    assert_eq!(std::mem::size_of::<XGPlaneLayout>(), 0x6C8);
+    assert_eq!(
+        std::mem::offset_of!(XGPlaneLayout, array_slice_stride_bytes),
+        0x10
+    );
+    assert_eq!(std::mem::offset_of!(XGPlaneLayout, mip_layout), 0x38);
+    assert_eq!(std::mem::size_of::<XGResourceLayout>(), 0x1B38);
+    assert_eq!(std::mem::offset_of!(XGResourceLayout, dimension), 0x14);
+    assert_eq!(std::mem::offset_of!(XGResourceLayout, plane), 0x18);
+    assert_eq!(std::mem::size_of::<XGPackedMipInfo>(), 12);
+    assert_eq!(std::mem::size_of::<XGTileShape>(), 12);
+    assert_eq!(std::mem::size_of::<XGSubresourceTiling>(), 12);
+
+    let reg = make_registry();
+    let resolve = |module: &str, name: &str| -> usize {
+        reg.resolve(
+            module,
+            &ImportSymbol::Name {
+                hint: 0,
+                name: name.to_string(),
+            },
+        )
+        .unwrap_or_else(|| panic!("missing {module}!{name}"))
+    };
+
+    type CreateFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const XGResourceDesc, *mut *mut c_void) -> i32
+    );
+    type SuggestFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*const XGResourceDesc, u32, *mut u32) -> i32);
+    type AddRefFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32);
+    type ReleaseFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32);
+    type GetLayoutFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut XGResourceLayout) -> i32);
+    type GetSizeFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64);
+    type GetAlignFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64);
+    type GetMipOffFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32) -> u64);
+    type GetTexelOffFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u64, u32, u32) -> u64
+    );
+    type GetTexelCoordFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            u64,
+            *mut u32,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+            *mut u32,
+            *mut u32,
+        ) -> i32
+    );
+    type CopyIntoFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            *const c_void,
+            u32,
+            u32,
+        ) -> i32
+    );
+    type CopyFromFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            *const c_void,
+            u32,
+            u32,
+        ) -> i32
+    );
+    type GetTilingFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut u32,
+            *mut XGPackedMipInfo,
+            *mut XGTileShape,
+            *mut u32,
+            u32,
+            *mut XGSubresourceTiling,
+        ) -> i32
+    );
+
+    let xg_create: CreateFn =
+        unsafe { std::mem::transmute(resolve("xg_xs", "XGCreateTextureComputer")) };
+    let xg_suggest: SuggestFn =
+        unsafe { std::mem::transmute(resolve("xg_xs", "XGSuggestSwizzleMode")) };
+
+    struct Vtbl {
+        add_ref: AddRefFn,
+        release: ReleaseFn,
+        get_layout: GetLayoutFn,
+        get_size: GetSizeFn,
+        get_align: GetAlignFn,
+        get_mip_off: GetMipOffFn,
+        get_texel_off: GetTexelOffFn,
+        get_texel_coord: GetTexelCoordFn,
+        copy_into: CopyIntoFn,
+        copy_from: CopyFromFn,
+        get_tiling: GetTilingFn,
+    }
+
+    unsafe fn load_vtbl(comp: *mut c_void) -> Vtbl {
+        let vt = unsafe { *(comp as *const *const usize) };
+        unsafe {
+            Vtbl {
+                add_ref: std::mem::transmute(*vt.add(0)),
+                release: std::mem::transmute(*vt.add(1)),
+                get_layout: std::mem::transmute(*vt.add(2)),
+                get_size: std::mem::transmute(*vt.add(3)),
+                get_align: std::mem::transmute(*vt.add(4)),
+                get_mip_off: std::mem::transmute(*vt.add(5)),
+                get_texel_off: std::mem::transmute(*vt.add(6)),
+                get_texel_coord: std::mem::transmute(*vt.add(7)),
+                copy_into: std::mem::transmute(*vt.add(8)),
+                copy_from: std::mem::transmute(*vt.add(9)),
+                get_tiling: std::mem::transmute(*vt.add(10)),
+            }
+        }
+    }
+
+    unsafe {
+        // Null checks on creation and suggest.
+        let mut comp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(xg_create(std::ptr::null(), &mut comp), E_INVALIDARG);
+        let dummy = XGResourceDesc::default();
+        assert_eq!(xg_create(&dummy, std::ptr::null_mut()), E_INVALIDARG);
+        let mut suggested = 0u32;
+        assert_eq!(
+            xg_suggest(std::ptr::null(), 0, &mut suggested),
+            E_INVALIDARG
+        );
+        assert_eq!(xg_suggest(&dummy, 0, std::ptr::null_mut()), E_INVALIDARG);
+
+        // XGSuggestSwizzleMode rules.
+        let buf_desc = XGResourceDesc {
+            dimension: 1,
+            width: 1024,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            ..XGResourceDesc::default()
+        };
+        assert_eq!(xg_suggest(&buf_desc, 0, &mut suggested), S_OK);
+        assert_eq!(suggested, 0x100);
+
+        let tex1d_desc = XGResourceDesc {
+            dimension: 2,
+            width: 256,
+            height: 99, // ignored for 1D
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            ..XGResourceDesc::default()
+        };
+        assert_eq!(xg_suggest(&tex1d_desc, 0, &mut suggested), S_OK);
+        assert_eq!(suggested, 0x100);
+
+        let tex2d_desc = XGResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 256,
+            height: 256,
+            depth_or_array_size: 1,
+            mip_levels: 0, // full mip chain -> 9 mips
+            format: 28,    // R8G8B8A8_UNORM
+            sample_count: 1,
+            tile_mode: 0x102,
+            ..XGResourceDesc::default()
+        };
+        assert_eq!(xg_suggest(&tex2d_desc, 0, &mut suggested), S_OK);
+        assert_eq!(suggested, 0x102);
+        assert_eq!(xg_suggest(&tex2d_desc, 1, &mut suggested), S_OK);
+        assert_eq!(suggested, 0x100);
+        let row_major_desc = XGResourceDesc {
+            tile_mode: 1,
+            ..tex2d_desc
+        };
+        assert_eq!(xg_suggest(&row_major_desc, 0, &mut suggested), S_OK);
+        assert_eq!(suggested, 0x100);
+
+        // Slot 0 = AddRef, slot 1 = Release, slot 2 = GetResourceLayout (no UAF!).
+        assert_eq!(xg_create(&tex2d_desc, &mut comp), S_OK);
+        let vt = load_vtbl(comp);
+        assert_eq!((vt.add_ref)(comp), 2);
+        let mut layout = XGResourceLayout::default();
+        assert_eq!((vt.get_layout)(comp, &mut layout), S_OK);
+        assert_eq!((vt.get_layout)(comp, std::ptr::null_mut()), E_INVALIDARG);
+        assert_eq!(
+            (vt.get_layout)(std::ptr::null_mut(), &mut layout),
+            E_INVALIDARG
+        );
+        assert_eq!(layout.dimension, 3);
+        assert_eq!(layout.planes, 1);
+        assert_eq!(layout.base_alignment_bytes, 65_536);
+        assert_eq!((vt.get_align)(comp), 65_536);
+        // Full 256x256 RGBA8 mip chain = 349_524 bytes -> 393_216 (6 * 64 KiB) aligned.
+        assert_eq!(layout.plane[0].size_bytes, 349_524);
+        assert_eq!(layout.size_bytes, 393_216);
+        assert_eq!((vt.get_size)(comp), 393_216);
+        assert_eq!((vt.get_mip_off)(comp, 0, 0), 0);
+        assert_eq!((vt.get_mip_off)(comp, 0, 1), 256 * 256 * 4);
+        assert_eq!(layout.plane[0].mip_layout[8].size_bytes, 4);
+        // Null-this safety across slots.
+        assert_eq!((vt.add_ref)(std::ptr::null_mut()), 0);
+        assert_eq!((vt.release)(std::ptr::null_mut()), 0);
+        assert_eq!((vt.get_size)(std::ptr::null_mut()), 0);
+        assert_eq!((vt.get_align)(std::ptr::null_mut()), 0);
+        assert_eq!((vt.get_mip_off)(std::ptr::null_mut(), 0, 0), 0);
+        assert_eq!(
+            (vt.get_texel_off)(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            (vt.get_texel_coord)(
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            (vt.copy_into)(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null(),
+                0,
+                0,
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            (vt.copy_from)(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null(),
+                0,
+                0,
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            (vt.get_tiling)(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+
+        // GetResourceTiling for 256x256 RGBA8 (9 mips, tile shape 128x128x1).
+        let mut num_tiles = 0u32;
+        let mut packed = XGPackedMipInfo::default();
+        let mut shape = XGTileShape::default();
+        let mut count = 0u32;
+        assert_eq!(
+            (vt.get_tiling)(
+                comp,
+                &mut num_tiles,
+                &mut packed,
+                &mut shape,
+                &mut count,
+                0,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        assert_eq!(
+            shape,
+            XGTileShape {
+                width_in_texels: 128,
+                height_in_texels: 128,
+                depth_in_texels: 1
+            }
+        );
+        assert_eq!(packed.num_standard_mips, 2); // 256x256 (2x2=4 tiles) and 128x128 (1x1=1 tile)
+        assert_eq!(packed.num_packed_mips, 7);
+        assert_eq!(packed.start_tile_index_in_overall_resource, 5);
+        assert_eq!(packed.num_tiles_for_packed_mips, 1);
+        assert_eq!(num_tiles, 6);
+        assert_eq!(count, 9);
+
+        let mut sr_tilings = [XGSubresourceTiling::default(); 3];
+        let mut cap = 3u32;
+        assert_eq!(
+            (vt.get_tiling)(
+                comp,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut cap,
+                1,
+                sr_tilings.as_mut_ptr(),
+            ),
+            S_OK
+        );
+        assert_eq!(cap, 3);
+        // Subresource 1 = mip 1 (128x128): 1x1x1 tile at offset 4.
+        assert_eq!(
+            sr_tilings[0],
+            XGSubresourceTiling {
+                width_in_tiles: 1,
+                height_in_tiles: 1,
+                depth_in_tiles: 1,
+                start_tile_index_in_overall_resource: 4,
+            }
+        );
+        // Subresource 2 = mip 2 (64x64): packed.
+        assert_eq!(sr_tilings[1].start_tile_index_in_overall_resource, u32::MAX);
+        // Release twice -> freed cleanly.
+        assert_eq!((vt.release)(comp), 1);
+        assert_eq!((vt.release)(comp), 0);
+
+        // Buffer (dimension == 1) layout + CopyInto/CopyFrom round-trip.
+        let mut bcomp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(xg_create(&buf_desc, &mut bcomp), S_OK);
+        let bvt = load_vtbl(bcomp);
+        let mut blayout = XGResourceLayout::default();
+        assert_eq!((bvt.get_layout)(bcomp, &mut blayout), S_OK);
+        assert_eq!(blayout.dimension, 1);
+        assert_eq!(blayout.planes, 1);
+        assert_eq!(blayout.size_bytes, 65_536);
+        let mut b_backing = vec![0u8; blayout.size_bytes as usize];
+        let b_src: Vec<u8> = (0..1024).map(|i| (i * 7) as u8).collect();
+        let mut b_dst = vec![0u8; 1024];
+        assert_eq!(
+            (bvt.copy_into)(
+                bcomp,
+                b_backing.as_mut_ptr().cast(),
+                0,
+                0,
+                b_src.as_ptr().cast(),
+                0,
+                0
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (bvt.copy_from)(
+                bcomp,
+                b_dst.as_mut_ptr().cast(),
+                0,
+                0,
+                b_backing.as_ptr().cast(),
+                0,
+                0
+            ),
+            S_OK
+        );
+        assert_eq!(b_src, b_dst);
+        assert_eq!(
+            (bvt.copy_into)(
+                bcomp,
+                b_backing.as_mut_ptr().cast(),
+                1,
+                0,
+                b_src.as_ptr().cast(),
+                0,
+                0
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!((bvt.release)(bcomp), 0);
+
+        // Texture1D (dimension == 2) forces height = 1 and accepts cpu_row_pitch == 0.
+        let mut t1comp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(xg_create(&tex1d_desc, &mut t1comp), S_OK);
+        let t1vt = load_vtbl(t1comp);
+        let mut t1layout = XGResourceLayout::default();
+        assert_eq!((t1vt.get_layout)(t1comp, &mut t1layout), S_OK);
+        assert_eq!(t1layout.plane[0].mip_layout[0].padded_height_elements, 1);
+        let mut t1_backing = vec![0u8; t1layout.size_bytes as usize];
+        let t1_src: Vec<u8> = (0..(256 * 4)).map(|i| (i % 251) as u8).collect();
+        let mut t1_dst = vec![0u8; t1_src.len()];
+        assert_eq!(
+            (t1vt.copy_into)(
+                t1comp,
+                t1_backing.as_mut_ptr().cast(),
+                0,
+                0,
+                t1_src.as_ptr().cast(),
+                0,
+                0,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (t1vt.copy_from)(
+                t1comp,
+                t1_dst.as_mut_ptr().cast(),
+                0,
+                0,
+                t1_backing.as_ptr().cast(),
+                0,
+                0,
+            ),
+            S_OK
+        );
+        assert_eq!(t1_src, t1_dst);
+        assert_eq!((t1vt.release)(t1comp), 0);
+
+        // Texture2D array (linear layout = 0x100 -> 256-byte pitch alignment) + Copy round-trip.
+        let arr_desc = XGResourceDesc {
+            dimension: 3,
+            alignment: 65_536,
+            width: 30,
+            height: 12,
+            depth_or_array_size: 3,
+            mip_levels: 2,
+            format: 28, // 4 B/px -> mip0 row=120 -> pitch=256; mip1 15x6 row=60 -> pitch=256
+            sample_count: 1,
+            tile_mode: 0x100,
+            ..XGResourceDesc::default()
+        };
+        let mut acomp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(xg_create(&arr_desc, &mut acomp), S_OK);
+        let avt = load_vtbl(acomp);
+        let mut alayout = XGResourceLayout::default();
+        assert_eq!((avt.get_layout)(acomp, &mut alayout), S_OK);
+        assert_eq!(alayout.plane[0].mip_layout[0].pitch_bytes, 256);
+        assert_eq!(alayout.plane[0].mip_layout[1].pitch_bytes, 256);
+        assert_eq!(alayout.plane[0].mip_layout[0].offset_bytes, 0);
+        assert_eq!(alayout.plane[0].mip_layout[1].offset_bytes, 256 * 12);
+        assert_eq!(
+            alayout.plane[0].array_slice_stride_bytes,
+            256 * 12 + 256 * 6
+        );
+        assert_eq!(
+            alayout.plane[0].size_bytes,
+            alayout.plane[0].array_slice_stride_bytes * 3
+        );
+        let mut a_backing = vec![0xCCu8; alayout.size_bytes as usize];
+        // Test slice 2, mip 1 -> subresource = 1 + 2 * 2 = 5.
+        let row_bytes = 15 * 4;
+        let src_row_pitch = 80u32;
+        let mut a_src = vec![0u8; src_row_pitch as usize * 6];
+        for y in 0..6 {
+            for b in 0..row_bytes {
+                a_src[y * src_row_pitch as usize + b] = ((y * 37 + b * 3) & 0xFF) as u8;
+            }
+        }
+        assert_eq!(
+            (avt.copy_into)(
+                acomp,
+                a_backing.as_mut_ptr().cast(),
+                0,
+                5,
+                a_src.as_ptr().cast(),
+                src_row_pitch,
+                0,
+            ),
+            S_OK
+        );
+        // Reject too-small row pitch and out-of-range subresource.
+        assert_eq!(
+            (avt.copy_into)(
+                acomp,
+                a_backing.as_mut_ptr().cast(),
+                0,
+                5,
+                a_src.as_ptr().cast(),
+                (row_bytes - 1) as u32,
+                0,
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            (avt.copy_into)(
+                acomp,
+                a_backing.as_mut_ptr().cast(),
+                0,
+                6,
+                a_src.as_ptr().cast(),
+                src_row_pitch,
+                0,
+            ),
+            E_INVALIDARG
+        );
+        let mut a_dst = vec![0u8; row_bytes * 6];
+        assert_eq!(
+            (avt.copy_from)(
+                acomp,
+                a_dst.as_mut_ptr().cast(),
+                0,
+                5,
+                a_backing.as_ptr().cast(),
+                row_bytes as u32,
+                0,
+            ),
+            S_OK
+        );
+        for y in 0..6 {
+            assert_eq!(
+                &a_dst[y * row_bytes..(y + 1) * row_bytes],
+                &a_src[y * src_row_pitch as usize..y * src_row_pitch as usize + row_bytes]
+            );
+        }
+        // Texel offset <-> coordinate round-trip on slice 2, mip 1, (x=7, y=4).
+        let off = (avt.get_texel_off)(acomp, 0, 1, 7, 4, 2, 0);
+        let (mut op, mut om, mut ox, mut oy, mut oz, mut os) = (0u32, 0u32, 0u64, 0u64, 0u32, 0u32);
+        assert_eq!(
+            (avt.get_texel_coord)(
+                acomp, off, &mut op, &mut om, &mut ox, &mut oy, &mut oz, &mut os
+            ),
+            S_OK
+        );
+        assert_eq!((op, om, ox, oy, oz, os), (0, 1, 7, 4, 2, 0));
+        assert_eq!((avt.release)(acomp), 0);
+
+        // Texture3D (dimension == 4) depth decays per mip + Copy round-trip.
+        let t3_desc = XGResourceDesc {
+            dimension: 4,
+            alignment: 65_536,
+            width: 8,
+            height: 6,
+            depth_or_array_size: 4,
+            mip_levels: 2,
+            format: 28,
+            sample_count: 1,
+            tile_mode: 0x102, // tightly packed
+            ..XGResourceDesc::default()
+        };
+        let mut t3comp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(xg_create(&t3_desc, &mut t3comp), S_OK);
+        let t3vt = load_vtbl(t3comp);
+        let mut t3layout = XGResourceLayout::default();
+        assert_eq!((t3vt.get_layout)(t3comp, &mut t3layout), S_OK);
+        assert_eq!(
+            t3layout.plane[0].mip_layout[0].slice_2d_size_bytes,
+            8 * 4 * 6
+        );
+        assert_eq!(t3layout.plane[0].mip_layout[0].size_bytes, 8 * 4 * 6 * 4);
+        assert_eq!(
+            t3layout.plane[0].mip_layout[1].slice_2d_size_bytes,
+            4 * 4 * 3
+        );
+        assert_eq!(t3layout.plane[0].mip_layout[1].size_bytes, 4 * 4 * 3 * 2);
+        let mut t3_backing = vec![0u8; t3layout.size_bytes as usize];
+        let t3_src: Vec<u8> = (0..(4 * 4 * 3 * 2)).map(|i| (i * 11) as u8).collect();
+        let mut t3_dst = vec![0u8; t3_src.len()];
+        // Reject too-small slice pitch for 3D mip with depth > 1.
+        assert_eq!(
+            (t3vt.copy_into)(
+                t3comp,
+                t3_backing.as_mut_ptr().cast(),
+                0,
+                1,
+                t3_src.as_ptr().cast(),
+                16,
+                16,
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            (t3vt.copy_into)(
+                t3comp,
+                t3_backing.as_mut_ptr().cast(),
+                0,
+                1,
+                t3_src.as_ptr().cast(),
+                16,
+                48,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (t3vt.copy_from)(
+                t3comp,
+                t3_dst.as_mut_ptr().cast(),
+                0,
+                1,
+                t3_backing.as_ptr().cast(),
+                16,
+                48,
+            ),
+            S_OK
+        );
+        assert_eq!(t3_src, t3_dst);
+        let off3 = (t3vt.get_texel_off)(t3comp, 0, 1, 2, 1, 1, 0);
+        assert_eq!(
+            (t3vt.get_texel_coord)(
+                t3comp, off3, &mut op, &mut om, &mut ox, &mut oy, &mut oz, &mut os
+            ),
+            S_OK
+        );
+        assert_eq!((op, om, ox, oy, oz, os), (0, 1, 2, 1, 1, 0));
+        assert_eq!((t3vt.release)(t3comp), 0);
+
+        // Dual-plane depth-stencil formats (20=D32S8, 45=D24S8, 118=D16S8) + plane 0/1 round-trip.
+        for (fmt, depth_bpe) in [(20u32, 4u64), (45, 4), (118, 2)] {
+            let ds_desc = XGResourceDesc {
+                dimension: 3,
+                alignment: 65_536,
+                width: 16,
+                height: 16,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: fmt,
+                sample_count: 1,
+                tile_mode: 0x102,
+                ..XGResourceDesc::default()
+            };
+            let mut dscomp: *mut c_void = std::ptr::null_mut();
+            assert_eq!(xg_create(&ds_desc, &mut dscomp), S_OK);
+            let dsvt = load_vtbl(dscomp);
+            let mut dslayout = XGResourceLayout::default();
+            assert_eq!((dsvt.get_layout)(dscomp, &mut dslayout), S_OK);
+            assert_eq!(dslayout.planes, 2, "format {fmt} should expose 2 planes");
+            assert_eq!(dslayout.plane[0].bytes_per_element, depth_bpe);
+            assert_eq!(dslayout.plane[1].bytes_per_element, 1);
+            assert!(
+                dslayout.plane[1].base_offset_bytes >= dslayout.plane[0].size_bytes,
+                "format {fmt} planes must not overlap"
+            );
+            assert_eq!(
+                dslayout.plane[1].base_offset_bytes % dslayout.plane[1].base_alignment_bytes,
+                0
+            );
+            let mut ds_backing = vec![0u8; dslayout.size_bytes as usize];
+            let p0_src: Vec<u8> = (0..(16 * 16 * depth_bpe as usize))
+                .map(|i| (i ^ 0x5A) as u8)
+                .collect();
+            let p1_src: Vec<u8> = (0..(16 * 16)).map(|i| (i ^ 0xA5) as u8).collect();
+            let mut p0_dst = vec![0u8; p0_src.len()];
+            let mut p1_dst = vec![0u8; p1_src.len()];
+            assert_eq!(
+                (dsvt.copy_into)(
+                    dscomp,
+                    ds_backing.as_mut_ptr().cast(),
+                    0,
+                    0,
+                    p0_src.as_ptr().cast(),
+                    (16 * depth_bpe) as u32,
+                    0
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (dsvt.copy_into)(
+                    dscomp,
+                    ds_backing.as_mut_ptr().cast(),
+                    1,
+                    0,
+                    p1_src.as_ptr().cast(),
+                    16,
+                    0
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (dsvt.copy_from)(
+                    dscomp,
+                    p0_dst.as_mut_ptr().cast(),
+                    0,
+                    0,
+                    ds_backing.as_ptr().cast(),
+                    (16 * depth_bpe) as u32,
+                    0
+                ),
+                S_OK
+            );
+            assert_eq!(
+                (dsvt.copy_from)(
+                    dscomp,
+                    p1_dst.as_mut_ptr().cast(),
+                    1,
+                    0,
+                    ds_backing.as_ptr().cast(),
+                    16,
+                    0
+                ),
+                S_OK
+            );
+            assert_eq!(p0_src, p0_dst);
+            assert_eq!(p1_src, p1_dst);
+            assert_eq!((dsvt.release)(dscomp), 0);
+        }
+
+        // Format element sizes spot check (16B, 12B, 8B, 4B, 2B incl. 115, 1B, BC1, BC7).
+        for (fmt, expected_bpe, expect_bc_tiling) in [
+            (2u32, 16u64, false),
+            (6, 12, false),
+            (10, 8, false),
+            (28, 4, false),
+            (87, 4, false),
+            (49, 2, false),
+            (115, 2, false),
+            (61, 1, false),
+            (71, 8, true),
+            (98, 16, true),
+        ] {
+            let fdesc = XGResourceDesc {
+                dimension: 3,
+                alignment: 65_536,
+                width: 64,
+                height: 64,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: fmt,
+                sample_count: 1,
+                tile_mode: 0x102,
+                ..XGResourceDesc::default()
+            };
+            let mut fcomp: *mut c_void = std::ptr::null_mut();
+            assert_eq!(xg_create(&fdesc, &mut fcomp), S_OK);
+            let fvt = load_vtbl(fcomp);
+            let mut flayout = XGResourceLayout::default();
+            assert_eq!((fvt.get_layout)(fcomp, &mut flayout), S_OK);
+            assert_eq!(
+                flayout.plane[0].bytes_per_element, expected_bpe,
+                "fmt={fmt}"
+            );
+            if expect_bc_tiling {
+                let mut fshape = XGTileShape::default();
+                assert_eq!(
+                    (fvt.get_tiling)(
+                        fcomp,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut fshape,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                    ),
+                    S_OK
+                );
+                let expected_w = if expected_bpe == 8 { 512 } else { 256 };
+                assert_eq!(fshape.width_in_texels, expected_w);
+                assert_eq!(fshape.height_in_texels, 256);
+            }
+            assert_eq!((fvt.release)(fcomp), 0);
+        }
+
+        // Unaligned XGResourceDesc read test.
+        let mut raw = vec![0u8; std::mem::size_of::<XGResourceDesc>() + 3];
+        let unaligned_ptr = raw.as_mut_ptr().add(3) as *mut XGResourceDesc;
+        std::ptr::write_unaligned(unaligned_ptr, tex2d_desc);
+        let mut ucomp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(xg_create(unaligned_ptr, &mut ucomp), S_OK);
+        let uvt = load_vtbl(ucomp);
+        assert_eq!((uvt.get_size)(ucomp), 393_216);
+        assert_eq!((uvt.release)(ucomp), 0);
     }
 }
