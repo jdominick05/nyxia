@@ -27,9 +27,47 @@ fn main() {
 
     emit_git_rerun_hints(&manifest_dir);
     let git_sha = resolve_git_sha(&manifest_dir);
+    let gantry_sha = resolve_gantry_sha(&manifest_dir);
 
     println!("cargo:rustc-env=NYXIA_RELEASE_TAG={release_tag}");
     println!("cargo:rustc-env=NYXIA_GIT_SHA={git_sha}");
+    println!("cargo:rustc-env=NYXIA_GANTRY_SHA={gantry_sha}");
+}
+
+fn resolve_gantry_sha(manifest_dir: &Path) -> String {
+    let workspace_toml = manifest_dir.join("../../Cargo.toml");
+    if workspace_toml.exists() {
+        println!("cargo:rerun-if-changed={}", workspace_toml.display());
+    }
+    let Ok(contents) = fs::read_to_string(&workspace_toml) else {
+        return "unknown".to_string();
+    };
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if !(trimmed.starts_with("gantry-host ")
+            || trimmed.starts_with("gantry-host=")
+            || trimmed.starts_with("gfx10-spv "))
+        {
+            continue;
+        }
+        if let Some(idx) = trimmed.find("rev") {
+            let after = &trimmed[idx + 3..];
+            if let Some(eq_idx) = after.find('=') {
+                let val = after[eq_idx + 1..].trim_start();
+                if let Some(rest) = val.strip_prefix('"')
+                    && let Some(end) = rest.find('"')
+                {
+                    let rev = &rest[..end];
+                    if let Some(short) = rev.get(..7)
+                        && short.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return short.to_ascii_lowercase();
+                    }
+                }
+            }
+        }
+    }
+    "unknown".to_string()
 }
 
 fn resolve_git_sha(manifest_dir: &Path) -> String {

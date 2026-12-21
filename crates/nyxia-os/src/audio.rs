@@ -1,7 +1,7 @@
 //! Clean-room bounded ring-buffer [`HostAudio`] backend.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -160,15 +160,27 @@ pub struct AudioPlaybackStream {
 }
 
 impl AudioPlaybackStream {
-    /// Start a background playback thread draining `ring` until dropped or [`Self::stop`] is called.
+    /// Start a background playback thread draining `ring` at full volume until dropped or
+    /// [`Self::stop`] is called.
     #[must_use]
     pub fn start(ring: Arc<RingBufferAudio>, muted: Arc<AtomicBool>) -> Self {
+        Self::start_with_volume(ring, muted, Arc::new(AtomicU32::new(1.0f32.to_bits())))
+    }
+
+    /// Start a background playback thread draining `ring` with a shared atomic master gain
+    /// (`f32::to_bits()` in `0.0..=1.0`) until dropped or [`Self::stop`] is called.
+    #[must_use]
+    pub fn start_with_volume(
+        ring: Arc<RingBufferAudio>,
+        muted: Arc<AtomicBool>,
+        volume_bits: Arc<AtomicU32>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("nyxia-audio-out".to_string())
             .spawn(move || {
-                playback_thread_main(&ring, &muted, &stop_bg);
+                playback_thread_main(&ring, &muted, &volume_bits, &stop_bg);
             })
             .ok();
         Self {
@@ -197,9 +209,19 @@ impl Drop for AudioPlaybackStream {
     }
 }
 
+fn decode_volume_gain(bits: u32) -> f32 {
+    let raw = f32::from_bits(bits);
+    if raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
 fn fill_i16_from_ring(
     ring: &RingBufferAudio,
     muted: &AtomicBool,
+    volume_bits: &AtomicU32,
     scratch: &mut [f32],
     out: &mut [i16],
 ) {
@@ -209,8 +231,13 @@ fn fill_i16_from_ring(
         out.fill(0);
         return;
     }
+    let gain = decode_volume_gain(volume_bits.load(Ordering::Acquire));
+    if gain == 0.0 {
+        out.fill(0);
+        return;
+    }
     for (dst, &src) in out.iter_mut().zip(scratch.iter()) {
-        let clamped = src.clamp(-1.0, 1.0);
+        let clamped = (src * gain).clamp(-1.0, 1.0);
         *dst = (clamped * 32767.0).round() as i16;
     }
 }
@@ -224,7 +251,12 @@ fn silent_drain_loop(ring: &RingBufferAudio, stop: &AtomicBool, samples_per_buf:
 }
 
 #[cfg(windows)]
-fn playback_thread_main(ring: &RingBufferAudio, muted: &AtomicBool, stop: &AtomicBool) {
+fn playback_thread_main(
+    ring: &RingBufferAudio,
+    muted: &AtomicBool,
+    volume_bits: &AtomicU32,
+    stop: &AtomicBool,
+) {
     use windows_sys::Win32::Media::Audio::{
         CALLBACK_NULL, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WHDR_DONE,
         waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
@@ -292,7 +324,7 @@ fn playback_thread_main(ring: &RingBufferAudio, muted: &AtomicBool, stop: &Atomi
         let prep_res = unsafe { waveOutPrepareHeader(hwo, &mut hdrs[i], hdr_size) };
         if prep_res == MMSYSERR_NOERROR {
             prepared[i] = true;
-            fill_i16_from_ring(ring, muted, &mut scratch, &mut pcm_bufs[i]);
+            fill_i16_from_ring(ring, muted, volume_bits, &mut scratch, &mut pcm_bufs[i]);
             // SAFETY: Header is prepared and buffer remains valid until `waveOutUnprepareHeader`.
             if unsafe { waveOutWrite(hwo, &mut hdrs[i], hdr_size) } == MMSYSERR_NOERROR {
                 in_queue[i] = true;
@@ -320,7 +352,7 @@ fn playback_thread_main(ring: &RingBufferAudio, muted: &AtomicBool, stop: &Atomi
         for i in 0..NUM_BUFFERS {
             let ready = !in_queue[i] || (hdrs[i].dwFlags & WHDR_DONE) != 0;
             if prepared[i] && ready {
-                fill_i16_from_ring(ring, muted, &mut scratch, &mut pcm_bufs[i]);
+                fill_i16_from_ring(ring, muted, volume_bits, &mut scratch, &mut pcm_bufs[i]);
                 // SAFETY: Header was returned (`WHDR_DONE`) or never queued and remains prepared.
                 if unsafe { waveOutWrite(hwo, &mut hdrs[i], hdr_size) } == MMSYSERR_NOERROR {
                     in_queue[i] = true;
@@ -357,7 +389,12 @@ fn playback_thread_main(ring: &RingBufferAudio, muted: &AtomicBool, stop: &Atomi
 }
 
 #[cfg(not(windows))]
-fn playback_thread_main(ring: &RingBufferAudio, _muted: &AtomicBool, stop: &AtomicBool) {
+fn playback_thread_main(
+    ring: &RingBufferAudio,
+    _muted: &AtomicBool,
+    _volume_bits: &AtomicU32,
+    stop: &AtomicBool,
+) {
     let frames_per_buf = (ring.sample_rate_hz() / 50).max(64) as usize;
     let samples_per_buf = frames_per_buf * (ring.channels().max(1) as usize);
     silent_drain_loop(ring, stop, samples_per_buf);
@@ -381,6 +418,56 @@ mod tests {
         thread::sleep(Duration::from_millis(40));
         stream.stop();
         // Calling stop twice or dropping after stop must be idempotent.
+        stream.stop();
+    }
+
+    #[test]
+    fn fill_i16_respects_volume_gain_and_mute() {
+        let ring = RingBufferAudio::new(48_000, 2, 16).expect("valid ring");
+        let muted = AtomicBool::new(false);
+        let volume = AtomicU32::new(1.0f32.to_bits());
+        let mut scratch = [0.0f32; 4];
+        let mut out = [0i16; 4];
+
+        // Full volume
+        let _ = ring.submit_pcm_f32(&[0.5, -0.5, 1.0, -1.0]);
+        fill_i16_from_ring(&ring, &muted, &volume, &mut scratch, &mut out);
+        assert_eq!(out, [16384, -16384, 32767, -32767]);
+
+        // Half volume
+        volume.store(0.5f32.to_bits(), Ordering::Release);
+        let _ = ring.submit_pcm_f32(&[0.5, -0.5, 1.0, -1.0]);
+        fill_i16_from_ring(&ring, &muted, &volume, &mut scratch, &mut out);
+        assert_eq!(out, [8192, -8192, 16384, -16384]);
+
+        // Zero volume silences output
+        volume.store(0.0f32.to_bits(), Ordering::Release);
+        let _ = ring.submit_pcm_f32(&[0.5, -0.5, 1.0, -1.0]);
+        fill_i16_from_ring(&ring, &muted, &volume, &mut scratch, &mut out);
+        assert_eq!(out, [0, 0, 0, 0]);
+
+        // Mute overrides non-zero gain
+        volume.store(1.0f32.to_bits(), Ordering::Release);
+        muted.store(true, Ordering::Release);
+        let _ = ring.submit_pcm_f32(&[0.5, -0.5, 1.0, -1.0]);
+        fill_i16_from_ring(&ring, &muted, &volume, &mut scratch, &mut out);
+        assert_eq!(out, [0, 0, 0, 0]);
+
+        // Out-of-range and NaN gains normalize safely
+        assert_eq!(decode_volume_gain((-0.5f32).to_bits()), 0.0);
+        assert_eq!(decode_volume_gain(2.5f32.to_bits()), 1.0);
+        assert_eq!(decode_volume_gain(f32::NAN.to_bits()), 1.0);
+        assert_eq!(decode_volume_gain(f32::INFINITY.to_bits()), 1.0);
+    }
+
+    #[test]
+    fn audio_playback_stream_with_volume_starts_and_stops() {
+        let ring = Arc::new(RingBufferAudio::new(48_000, 2, 4096).expect("valid ring"));
+        let muted = Arc::new(AtomicBool::new(false));
+        let volume = Arc::new(AtomicU32::new(0.4f32.to_bits()));
+        let _ = ring.submit_pcm_f32(&[0.25f32; 256]);
+        let mut stream = AudioPlaybackStream::start_with_volume(ring, muted, volume);
+        thread::sleep(Duration::from_millis(25));
         stream.stop();
     }
 }
