@@ -8,10 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
-use gantry_host_api::command::Extent3;
+use gantry_host_api::command::{
+    Barrier, BufferTextureCopy, CommandListKind, Extent3, Offset3, SubmitDesc, TextureSubresource,
+};
 use gantry_host_api::resource::{
-    BufferDesc, BufferUsage, Format, MemoryClass, ResourceState as GpuResourceState, TextureAspect,
-    TextureDesc, TextureUsage,
+    BufferDesc, BufferUsage, Format, MemoryClass, ResourceState as GpuResourceState,
+    SubresourceRange, TextureAspect, TextureDesc, TextureUsage,
 };
 use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu, TextureId};
 
@@ -25,8 +27,9 @@ use crate::exports::{
     VirtualAllocationQueryCallback, WatchedBufferMemory,
 };
 use crate::types::{
-    D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+    D3D12_BOX, D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, DXGI_FORMAT_B4G4R4A4_UNORM, unpack_b4g4r4a4_to_b8g8r8a8,
 };
 
 /// Coherence dirty state for one subresource of a dual depth+UAV texture pair.
@@ -1371,7 +1374,7 @@ static RESOURCE_VTBL: ID3D12ResourceVtbl = ID3D12ResourceVtbl {
     unmap: resource_unmap,
     get_desc: resource_get_desc,
     get_gpu_virtual_address: resource_get_gpu_virtual_address,
-    write_to_subresource: stub_write_to_subresource,
+    write_to_subresource: resource_write_to_subresource,
     read_from_subresource: stub_read_from_subresource,
     get_heap_properties: resource_get_heap_properties,
 };
@@ -1857,15 +1860,237 @@ unsafe extern "win64" fn stub_get_device(
 }
 
 nyxia_guest_fn! {
-unsafe extern "win64" fn stub_write_to_subresource(
-    _this: *mut c_void,
-    _dst_subresource: u32,
-    _dst_box: *const c_void,
-    _src_data: *const c_void,
-    _src_row_pitch: u32,
-    _src_depth_pitch: u32,
+unsafe extern "win64" fn resource_write_to_subresource(
+    this: *mut c_void,
+    dst_subresource: u32,
+    dst_box: *const c_void,
+    src_data: *const c_void,
+    src_row_pitch: u32,
+    src_depth_pitch: u32,
 ) -> HRESULT {
-    E_NOTIMPL
+    // SAFETY: Caller passes a valid `ID3D12Resource`.
+    let Some(obj) = (unsafe { ID3D12Resource::from_raw(this) }) else {
+        return E_INVALIDARG;
+    };
+    let inner = &obj.state.inner;
+    let ResourceHandle::Texture { id: tex_id, format } = inner.handle else {
+        return E_NOTIMPL;
+    };
+    if inner.desc.format != DXGI_FORMAT_B4G4R4A4_UNORM || format != Format::B8G8R8A8Unorm {
+        return E_NOTIMPL;
+    }
+    if src_data.is_null() {
+        return E_INVALIDARG;
+    }
+    let rd = &inner.desc;
+    let is_1d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    let is_3d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let base_w = (rd.width as u32).max(1);
+    let base_h = if is_1d { 1 } else { rd.height.max(1) };
+    let base_d = if is_3d {
+        u32::from(rd.depth_or_array_size).max(1)
+    } else {
+        1
+    };
+    let mip_levels = if rd.mip_levels == 0 {
+        32 - base_w.max(base_h).max(base_d).leading_zeros()
+    } else {
+        u32::from(rd.mip_levels)
+    };
+    let array_size = if is_3d {
+        1
+    } else {
+        u32::from(rd.depth_or_array_size).max(1)
+    };
+    let mip = dst_subresource % mip_levels;
+    let layer = dst_subresource / mip_levels;
+    if layer >= array_size {
+        return E_INVALIDARG;
+    }
+    let sub_w = (base_w >> mip).max(1);
+    let sub_h = (base_h >> mip).max(1);
+    let sub_d = (base_d >> mip).max(1);
+    let (offset, extent) = if dst_box.is_null() {
+        (Offset3::ZERO, Extent3::new(sub_w, sub_h, sub_d))
+    } else {
+        // SAFETY: Caller passes a readable `D3D12_BOX` when `dst_box` is non-null.
+        let b = unsafe { std::ptr::read_unaligned(dst_box.cast::<D3D12_BOX>()) };
+        if b.right < b.left
+            || b.bottom < b.top
+            || b.back < b.front
+            || b.right > sub_w
+            || b.bottom > sub_h
+            || b.back > sub_d
+        {
+            return E_INVALIDARG;
+        }
+        let w = b.right - b.left;
+        let h = b.bottom - b.top;
+        let d = b.back - b.front;
+        if w == 0 || h == 0 || d == 0 {
+            return S_OK;
+        }
+        (Offset3::new(b.left, b.top, b.front), Extent3::new(w, h, d))
+    };
+
+    let Some(src_row_bytes) = extent.width.checked_mul(2) else {
+        return E_INVALIDARG;
+    };
+    let eff_src_row_pitch = if src_row_pitch == 0 && extent.height == 1 {
+        src_row_bytes
+    } else {
+        src_row_pitch
+    };
+    if eff_src_row_pitch < src_row_bytes {
+        return E_INVALIDARG;
+    }
+    let Some(src_slice_min) = u64::from(eff_src_row_pitch).checked_mul(u64::from(extent.height))
+    else {
+        return E_INVALIDARG;
+    };
+    let eff_src_depth_pitch = if src_depth_pitch == 0 && extent.depth == 1 {
+        src_slice_min
+    } else {
+        u64::from(src_depth_pitch)
+    };
+    if eff_src_depth_pitch < src_slice_min {
+        return E_INVALIDARG;
+    }
+    let total_src_len = u64::from(extent.depth - 1)
+        .checked_mul(eff_src_depth_pitch)
+        .and_then(|v| {
+            v.checked_add(
+                u64::from(extent.height - 1).checked_mul(u64::from(eff_src_row_pitch))?,
+            )
+        })
+        .and_then(|v| v.checked_add(u64::from(src_row_bytes)));
+    let Some(total_src_len) = total_src_len.filter(|&n| n <= isize::MAX as u64) else {
+        return E_INVALIDARG;
+    };
+
+    let Some(dst_row_bytes) = extent.width.checked_mul(4) else {
+        return E_INVALIDARG;
+    };
+    let Some(dst_row_pitch) =
+        dst_row_bytes.checked_next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+    else {
+        return E_INVALIDARG;
+    };
+    let Some(dst_slice_pitch) = dst_row_pitch.checked_mul(extent.height) else {
+        return E_INVALIDARG;
+    };
+    let Some(staging_size) = u64::from(dst_slice_pitch).checked_mul(u64::from(extent.depth))
+    else {
+        return E_INVALIDARG;
+    };
+
+    let host = &inner.host;
+    let staging_desc = BufferDesc::new(
+        staging_size,
+        BufferUsage {
+            copy_source: true,
+            ..BufferUsage::NONE
+        },
+    )
+    .in_memory(MemoryClass::Upload);
+    let Ok(staging_id) = host.create_buffer(&staging_desc) else {
+        return E_FAIL;
+    };
+
+    // SAFETY: Caller supplies a readable buffer covering `total_src_len` bytes, bounded above by
+    // `isize::MAX`.
+    let src_bytes = unsafe { std::slice::from_raw_parts(src_data.cast::<u8>(), total_src_len as usize) };
+    let mut dst_row = vec![0u8; dst_row_bytes as usize];
+    let write_res = host
+        .map_buffer(staging_id, 0, staging_size)
+        .and_then(|mut mapped| {
+            let mut r = Ok(());
+            'outer: for z in 0..u64::from(extent.depth) {
+                for y in 0..u64::from(extent.height) {
+                    let src_off =
+                        (z * eff_src_depth_pitch + y * u64::from(eff_src_row_pitch)) as usize;
+                    let src_end = src_off + src_row_bytes as usize;
+                    unpack_b4g4r4a4_to_b8g8r8a8(&src_bytes[src_off..src_end], &mut dst_row);
+                    let dst_off = z * u64::from(dst_slice_pitch) + y * u64::from(dst_row_pitch);
+                    if let Err(e) = mapped.write(dst_off, &dst_row) {
+                        r = Err(e);
+                        break 'outer;
+                    }
+                }
+            }
+            host.unmap_buffer(mapped);
+            r
+        });
+    if write_res.is_err() {
+        host.destroy_buffer(staging_id);
+        return E_FAIL;
+    }
+
+    let Ok(cmd) = host.create_command_list(CommandListKind::Graphics) else {
+        host.destroy_buffer(staging_id);
+        return E_FAIL;
+    };
+    let range = SubresourceRange {
+        aspect: TextureAspect::Color,
+        base_mip: mip,
+        mip_count: 1,
+        base_layer: layer,
+        layer_count: 1,
+    };
+    let copy = BufferTextureCopy {
+        buffer: staging_id,
+        buffer_offset: 0,
+        row_pitch: dst_row_pitch,
+        slice_pitch: dst_slice_pitch,
+        texture: TextureSubresource {
+            texture: tex_id,
+            subresource: range,
+            offset,
+        },
+        extent,
+    };
+    let to_dst = Barrier::texture(
+        tex_id,
+        range,
+        GpuResourceState::Common,
+        GpuResourceState::CopyDest,
+    );
+    let to_common = Barrier::texture(
+        tex_id,
+        range,
+        GpuResourceState::CopyDest,
+        GpuResourceState::Common,
+    );
+    let rec_res = host
+        .begin_command_list(cmd)
+        .and_then(|()| host.barriers(cmd, &[to_dst]))
+        .and_then(|()| host.copy_buffer_to_texture(cmd, &copy))
+        .and_then(|()| host.barriers(cmd, &[to_common]))
+        .and_then(|()| host.end_command_list(cmd));
+    if rec_res.is_err() {
+        host.destroy_command_list(cmd);
+        host.destroy_buffer(staging_id);
+        return E_FAIL;
+    }
+    let submit_res = host.submit(&SubmitDesc {
+        command_lists: &[cmd],
+        wait: None,
+        signal: None,
+    });
+    if submit_res.is_err() {
+        host.destroy_command_list(cmd);
+        host.destroy_buffer(staging_id);
+        return E_FAIL;
+    }
+    let idle_res = host.wait_idle();
+    host.destroy_command_list(cmd);
+    if idle_res.is_ok() {
+        host.destroy_buffer(staging_id);
+        S_OK
+    } else {
+        // Leave `staging_id` alive if GPU quiescence could not be confirmed.
+        E_FAIL
+    }
 }
 }
 
@@ -1923,6 +2148,7 @@ mod tests {
         map_calls: Vec<(BufferId, u64, u64)>,
         events: Vec<&'static str>,
         fail_buffers: HashSet<BufferId>,
+        captured_copies: Vec<(BufferTextureCopy, Vec<u8>)>,
     }
 
     struct RecordingHost {
@@ -2080,7 +2306,18 @@ mod tests {
             list: CommandListId,
             copy: &BufferTextureCopy,
         ) -> GpuResult<()> {
-            self.inner.copy_buffer_to_texture(list, copy)
+            let sz = self.inner.buffer_desc(copy.buffer)?.size;
+            let mut data = vec![0u8; sz as usize];
+            let mut mapped = self.inner.map_buffer(copy.buffer, 0, sz)?;
+            mapped.read(0, &mut data)?;
+            self.inner.unmap_buffer(mapped);
+            self.inner.copy_buffer_to_texture(list, copy)?;
+            self.state
+                .lock()
+                .unwrap()
+                .captured_copies
+                .push((*copy, data));
+            Ok(())
         }
         fn copy_texture_to_buffer(
             &self,
@@ -3060,5 +3297,101 @@ mod tests {
         let restored = res.state.inner.flush_upload_detailed().unwrap();
         assert_eq!(restored, UploadFlushOutcome::skipped_clean());
         assert!(state.lock().unwrap().map_calls.is_empty());
+    }
+
+    #[test]
+    fn write_to_subresource_b4g4r4a4_unpacks_to_b8g8r8a8() {
+        use crate::types::{
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_SAMPLE_DESC,
+        };
+
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host = RecordingHost::with_shared_state(Arc::clone(&state));
+        let dyn_host: Arc<dyn HostGpu> = host;
+        let tracker = UploadTracker::default();
+        let tex_id = dyn_host
+            .create_texture(&TextureDesc::texture_2d(
+                2,
+                2,
+                Format::B8G8R8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    copy_dest: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 2,
+            height: 2,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_B4G4R4A4_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            flags: 0,
+        };
+        let res = new_resource(
+            Arc::clone(&dyn_host),
+            ResourceHandle::Texture {
+                id: tex_id,
+                format: Format::B8G8R8A8Unorm,
+            },
+            rd,
+            D3D12_HEAP_PROPERTIES {
+                ty: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            0,
+            MemoryClass::Device,
+            0,
+            &tracker,
+        );
+
+        // Two rows with non-tight source row pitch = 8 bytes (4 bytes texels + 4 bytes pad).
+        let mut src = vec![0u8; 16];
+        src[0..2].copy_from_slice(&0x000Fu16.to_le_bytes());
+        src[2..4].copy_from_slice(&0x00F0u16.to_le_bytes());
+        src[8..10].copy_from_slice(&0x0F00u16.to_le_bytes());
+        src[10..12].copy_from_slice(&0xF000u16.to_le_bytes());
+
+        let hr = unsafe {
+            resource_write_to_subresource(
+                res.as_void_ptr(),
+                0,
+                std::ptr::null(),
+                src.as_ptr() as *const c_void,
+                8,
+                16,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 1);
+        let (copy, data) = &st.captured_copies[0];
+        assert_eq!(copy.row_pitch, 256);
+        assert_eq!(copy.extent, Extent3::texture_2d(2, 2));
+        assert_eq!(&data[0..8], &[255, 0, 0, 0, 0, 255, 0, 0]);
+        assert_eq!(&data[256..264], &[0, 0, 255, 0, 0, 0, 0, 255]);
+        drop(st);
+
+        // Row pitch smaller than width * 2 is rejected cleanly.
+        let bad_hr = unsafe {
+            resource_write_to_subresource(
+                res.as_void_ptr(),
+                0,
+                std::ptr::null(),
+                src.as_ptr() as *const c_void,
+                2,
+                16,
+            )
+        };
+        assert_eq!(bad_hr, E_INVALIDARG);
     }
 }

@@ -203,8 +203,9 @@ use crate::types::{
     D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE,
     D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
     D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC_X, DXGI_FORMAT, DXGI_FORMAT_B5G5R5A1_UNORM,
-    DXGI_FORMAT_B5G6R5_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC_X, DXGI_FORMAT, DXGI_FORMAT_B4G4R4A4_UNORM,
+    DXGI_FORMAT_B5G5R5A1_UNORM, DXGI_FORMAT_B5G6R5_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
     DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC2_UNORM,
     DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB,
     DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM,
@@ -1432,10 +1433,13 @@ fn format_support_for_dxgi(format: DXGI_FORMAT) -> (u32, u32) {
                 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
             uav_rw_s2,
         ),
-        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
-            (color_rt_s1 | D3D12_FORMAT_SUPPORT1_DISPLAY, 0)
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        | DXGI_FORMAT_B8G8R8X8_UNORM
+        | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB => (color_rt_s1 | D3D12_FORMAT_SUPPORT1_DISPLAY, 0),
+        DXGI_FORMAT_B5G6R5_UNORM | DXGI_FORMAT_B5G5R5A1_UNORM | DXGI_FORMAT_B4G4R4A4_UNORM => {
+            (color_rt_s1, 0)
         }
-        DXGI_FORMAT_B5G6R5_UNORM | DXGI_FORMAT_B5G5R5A1_UNORM => (color_rt_s1, 0),
         DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT => (
             color_rt_s1
                 | D3D12_FORMAT_SUPPORT1_BUFFER
@@ -20063,6 +20067,316 @@ mod tests {
         release_com(list_ptr);
         release_com(alloc_ptr);
         release_com(dsv_heap);
+        release_com(srv_heap);
+    }
+
+    #[test]
+    fn b4g4r4a4_and_b8g8r8x8_resource_views_alloc_and_pso() {
+        use crate::com::{IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE};
+        use crate::types::{
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_DESCRIPTOR_HEAP_DESC,
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_ALLOCATION_INFO,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        };
+
+        let _milestone_guard = GPU_MILESTONE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let host = Arc::new(ProxyHost::new());
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let xbox_dev = create_device_with_callbacks_and_origin(
+            Arc::clone(&host_dyn),
+            None,
+            None,
+            None,
+            None,
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let xbox_this = xbox_dev.as_void_ptr();
+
+        let release_com = |ptr: *mut c_void| {
+            if !ptr.is_null() {
+                unsafe {
+                    let vtbl = *(ptr as *const *const IUnknownVtbl);
+                    ((*vtbl).release)(ptr);
+                }
+            }
+        };
+
+        // 1. GetResourceAllocationInfo uses 2 B/texel for DXGI_FORMAT_B4G4R4A4_UNORM (2560x1440).
+        let b4444_rt_desc = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 2560,
+            height: 1440,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_B4G4R4A4_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        };
+        let mut alloc_info = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let info_ptr = unsafe {
+            ((*xbox_dev.vtbl).get_resource_allocation_info)(
+                xbox_this,
+                &mut alloc_info as *mut _ as *mut c_void,
+                0,
+                1,
+                &b4444_rt_desc,
+            )
+        };
+        assert!(!info_ptr.is_null());
+        let expected_2b_aligned = (2560u64 * 1440 * 2).next_multiple_of(65536);
+        assert_eq!(alloc_info.size_in_bytes, expected_2b_aligned);
+        assert_eq!(alloc_info.alignment, 65536);
+
+        // 2. GetCopyableFootprints preserves DXGI_FORMAT_B4G4R4A4_UNORM and 2 B/texel row size.
+        let mut fp_desc = b4444_rt_desc;
+        fp_desc.width = 4;
+        fp_desc.height = 2;
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut num_rows = 0u32;
+        let mut row_size = 0u64;
+        let mut total_bytes = 0u64;
+        unsafe {
+            ((*xbox_dev.vtbl).get_copyable_footprints)(
+                xbox_this,
+                &fp_desc,
+                0,
+                1,
+                0,
+                &mut fp,
+                &mut num_rows,
+                &mut row_size,
+                &mut total_bytes,
+            );
+        }
+        assert_eq!(fp.format, DXGI_FORMAT_B4G4R4A4_UNORM);
+        assert_eq!(fp.row_pitch, 256);
+        assert_eq!(num_rows, 2);
+        assert_eq!(row_size, 8);
+        assert_eq!(total_bytes, 256 + 8);
+
+        // 3. Slot 133 accepts 2560x1440 B4G4R4A4_UNORM ALLOW_RENDER_TARGET and preserves GetDesc.
+        let mut b4444_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                dev_xbox_create_placed_resource_x(
+                    xbox_this,
+                    0x6000_0000,
+                    &b4444_rt_desc as *const D3D12_RESOURCE_DESC as usize,
+                    D3D12_BARRIER_LAYOUT_RENDER_TARGET as usize,
+                    0,
+                    &IID_ID3D12RESOURCE as *const GUID as usize,
+                    &mut b4444_ptr as *mut *mut c_void as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            },
+            S_OK
+        );
+        let b4444_res = unsafe { ID3D12Resource::from_raw(b4444_ptr) }.unwrap();
+        assert_eq!(
+            b4444_res.state.inner.desc.format,
+            DXGI_FORMAT_B4G4R4A4_UNORM
+        );
+        assert!(matches!(
+            b4444_res.state.inner.handle,
+            ResourceHandle::Texture {
+                format: Format::B8G8R8A8Unorm,
+                ..
+            }
+        ));
+
+        // 4. Format support queries report expected color RT support for 115, 88, and 93.
+        for fmt in [
+            DXGI_FORMAT_B4G4R4A4_UNORM,
+            DXGI_FORMAT_B8G8R8X8_UNORM,
+            DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
+        ] {
+            let (s1, _) = format_support_for_dxgi(fmt);
+            assert_ne!(s1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET, 0);
+        }
+
+        // 5. RTV, SRV, UAV creation and graphics PSO creation succeed for 115, 88, and 93.
+        let mut rtv_heap: *mut c_void = std::ptr::null_mut();
+        let rtv_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            num_descriptors: 4,
+            flags: 0,
+            node_mask: 0,
+        };
+        assert_eq!(
+            unsafe {
+                ((*xbox_dev.vtbl).create_descriptor_heap)(
+                    xbox_this,
+                    &rtv_desc,
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut rtv_heap,
+                )
+            },
+            S_OK
+        );
+        let mut srv_heap: *mut c_void = std::ptr::null_mut();
+        let srv_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 8,
+            flags: 0,
+            node_mask: 0,
+        };
+        assert_eq!(
+            unsafe {
+                ((*xbox_dev.vtbl).create_descriptor_heap)(
+                    xbox_this,
+                    &srv_desc,
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut srv_heap,
+                )
+            },
+            S_OK
+        );
+        let rtv_heap_obj = unsafe { ID3D12DescriptorHeap::from_raw(rtv_heap) }.unwrap();
+        let rtv_cpu = unsafe { ((*rtv_heap_obj.vtbl).get_cpu_handle)(rtv_heap) };
+        let srv_heap_obj = unsafe { ID3D12DescriptorHeap::from_raw(srv_heap) }.unwrap();
+        let srv_cpu = unsafe { ((*srv_heap_obj.vtbl).get_cpu_handle)(srv_heap) };
+
+        let rtv_view = D3D12_RENDER_TARGET_VIEW_DESC {
+            format: DXGI_FORMAT_B4G4R4A4_UNORM,
+            view_dimension: 4, // TEXTURE2D
+            mip_slice: 0,
+            plane_slice: 0,
+        };
+        unsafe {
+            ((*xbox_dev.vtbl).create_render_target_view)(xbox_this, b4444_ptr, &rtv_view, rtv_cpu);
+        }
+        assert!(matches!(
+            rtv_heap_obj.state.entry.slots.read().unwrap()[0],
+            CpuDescriptorSlot::Rtv {
+                format: Format::B8G8R8A8Unorm,
+                width: 2560,
+                height: 1440,
+                ..
+            }
+        ));
+        let srv_view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            format: DXGI_FORMAT_B4G4R4A4_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            shader_4_component_mapping: 0x1688,
+            first_element_or_mip: 0,
+            num_elements_or_mips: 1,
+            structure_byte_stride: 0,
+        };
+        unsafe {
+            ((*xbox_dev.vtbl).create_shader_resource_view)(
+                xbox_this, b4444_ptr, &srv_view, srv_cpu,
+            );
+        }
+
+        // Verify UAV creation with B4G4R4A4_UNORM resource.
+        let b4444_uav_desc = D3D12_RESOURCE_DESC {
+            width: 16,
+            height: 16,
+            flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..b4444_rt_desc
+        };
+        let mut b4444_uav_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                dev_xbox_create_placed_resource_x(
+                    xbox_this,
+                    0x6100_0000,
+                    &b4444_uav_desc as *const D3D12_RESOURCE_DESC as usize,
+                    D3D12_BARRIER_LAYOUT_RENDER_TARGET as usize,
+                    0,
+                    &IID_ID3D12RESOURCE as *const GUID as usize,
+                    &mut b4444_uav_ptr as *mut *mut c_void as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            },
+            S_OK
+        );
+        let uav_view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            format: DXGI_FORMAT_B4G4R4A4_UNORM,
+            view_dimension: 4, // TEXTURE2D
+            first_element_or_mip: 0,
+            num_elements_or_plane: 0,
+            structure_byte_stride: 0,
+        };
+        let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: srv_cpu.ptr + 32,
+        };
+        unsafe {
+            ((*xbox_dev.vtbl).create_unordered_access_view)(
+                xbox_this,
+                b4444_uav_ptr,
+                std::ptr::null_mut(),
+                &uav_view,
+                uav_cpu,
+            );
+        }
+
+        // Verify graphics PSO creation for all three formats.
+        let rs_id = host_dyn
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let rs = new_root_signature(Arc::clone(&host_dyn), rs_id, Vec::new(), Vec::new());
+        let minimal_spirv: Vec<u8> = [0x0723_0203u32, 0x0001_0600, 0, 1, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        for fmt in [
+            DXGI_FORMAT_B4G4R4A4_UNORM,
+            DXGI_FORMAT_B8G8R8X8_UNORM,
+            DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
+        ] {
+            let mut pso_desc: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
+            pso_desc.root_signature = rs.as_ptr() as *mut c_void;
+            pso_desc.vs = D3D12_SHADER_BYTECODE {
+                shader_bytecode: minimal_spirv.as_ptr() as *const c_void,
+                byte_length: minimal_spirv.len(),
+            };
+            pso_desc.ps = D3D12_SHADER_BYTECODE {
+                shader_bytecode: minimal_spirv.as_ptr() as *const c_void,
+                byte_length: minimal_spirv.len(),
+            };
+            pso_desc.num_render_targets = 1;
+            pso_desc.rtv_formats[0] = fmt;
+            pso_desc.primitive_topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            pso_desc.sample_desc = DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            };
+            let mut pso_out: *mut c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                ((*xbox_dev.vtbl).create_graphics_pipeline_state)(
+                    xbox_this,
+                    &pso_desc,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut pso_out,
+                )
+            };
+            assert_eq!(hr, S_OK, "graphics PSO failed for DXGI_FORMAT {fmt}");
+            assert!(!pso_out.is_null());
+            release_com(pso_out);
+        }
+
+        release_com(b4444_uav_ptr);
+        release_com(b4444_ptr);
+        release_com(rtv_heap);
         release_com(srv_heap);
     }
 }

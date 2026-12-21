@@ -57,8 +57,9 @@ use crate::types::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, DXGI_FORMAT, DXGI_FORMAT_UNKNOWN,
-    d3d_topology_to_gantry, d3d12_state_to_gantry, dxgi_to_format, dxgi_to_index_format,
+    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, DXGI_FORMAT,
+    DXGI_FORMAT_B4G4R4A4_UNORM, DXGI_FORMAT_UNKNOWN, d3d_topology_to_gantry, d3d12_state_to_gantry,
+    dxgi_to_format, dxgi_to_index_format, unpack_b4g4r4a4_to_b8g8r8a8,
 };
 
 /// Registry of live buffer GPU virtual address ranges for `IASetVertexBuffers`,
@@ -3464,14 +3465,151 @@ unsafe extern "win64" fn cmd_copy_texture_region(
             let extent = box_extent.unwrap_or_else(|| {
                 Extent3::new(fp.width.max(1), fp.height.max(1), fp.depth.max(1))
             });
-            let slice_pitch = fp.row_pitch.saturating_mul(extent.height);
-            let copy = BufferTextureCopy {
-                buffer: buf_id,
-                buffer_offset: fp.offset,
-                row_pitch: fp.row_pitch,
-                slice_pitch,
-                texture: dst_sub.at(Offset3::new(dst_x, dst_y, dst_z)),
-                extent,
+            let copy = if dst_res.state.inner.desc.format == DXGI_FORMAT_B4G4R4A4_UNORM
+                && format == Format::B8G8R8A8Unorm
+            {
+                if extent.width == 0 || extent.height == 0 || extent.depth == 0 {
+                    return;
+                }
+                let Some(src_row_bytes) = extent.width.checked_mul(2) else {
+                    rec.record_err(Err(GpuError::OutOfRange));
+                    return;
+                };
+                if fp.row_pitch < src_row_bytes {
+                    rec.record_err(Err(GpuError::InvalidArgument("row pitch is too small")));
+                    return;
+                }
+                let Some(dst_row_bytes) = extent.width.checked_mul(4) else {
+                    rec.record_err(Err(GpuError::OutOfRange));
+                    return;
+                };
+                let Some(dst_row_pitch) =
+                    dst_row_bytes.checked_next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+                else {
+                    rec.record_err(Err(GpuError::OutOfRange));
+                    return;
+                };
+                let Some(dst_slice_pitch) = dst_row_pitch.checked_mul(extent.height) else {
+                    rec.record_err(Err(GpuError::OutOfRange));
+                    return;
+                };
+                let Some(staging_size) =
+                    u64::from(dst_slice_pitch).checked_mul(u64::from(extent.depth))
+                else {
+                    rec.record_err(Err(GpuError::OutOfRange));
+                    return;
+                };
+                let fp_h = fp.height.max(extent.height);
+                let Some(src_slice_pitch) = u64::from(fp.row_pitch).checked_mul(u64::from(fp_h))
+                else {
+                    rec.record_err(Err(GpuError::OutOfRange));
+                    return;
+                };
+                let src_origin_off = u64::from(src_offset.z)
+                    .checked_mul(src_slice_pitch)
+                    .and_then(|v| {
+                        v.checked_add(u64::from(src_offset.y).checked_mul(u64::from(fp.row_pitch))?)
+                    })
+                    .and_then(|v| v.checked_add(u64::from(src_offset.x).checked_mul(2)?));
+                let Some(src_base_off) = src_origin_off.and_then(|v| fp.offset.checked_add(v))
+                else {
+                    rec.record_err(Err(GpuError::OutOfRange));
+                    return;
+                };
+                let src_span = u64::from(extent.depth - 1)
+                    .checked_mul(src_slice_pitch)
+                    .and_then(|v| {
+                        v.checked_add(
+                            u64::from(extent.height - 1).checked_mul(u64::from(fp.row_pitch))?,
+                        )
+                    })
+                    .and_then(|v| v.checked_add(u64::from(src_row_bytes)));
+                let Some(src_span) = src_span.filter(|&n| usize::try_from(n).is_ok()) else {
+                    rec.record_err(Err(GpuError::OutOfRange));
+                    return;
+                };
+                // Flush any persistently mapped CPU shadow writes into the host buffer first.
+                let _ = src_res.state.inner.flush_upload_if_mapped();
+                let mut src_bytes = vec![0u8; src_span as usize];
+                let read_res = obj
+                    .state
+                    .host
+                    .map_buffer(buf_id, src_base_off, src_span)
+                    .and_then(|mut mapped| {
+                        let r = mapped.read(0, &mut src_bytes);
+                        obj.state.host.unmap_buffer(mapped);
+                        r
+                    });
+                if let Err(e) = read_res {
+                    rec.record_err(Err(e));
+                    return;
+                }
+                let staging_desc = BufferDesc::new(
+                    staging_size,
+                    BufferUsage {
+                        copy_source: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload);
+                let staging_id = match obj.state.host.create_buffer(&staging_desc) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        rec.record_err(Err(e));
+                        return;
+                    }
+                };
+                let mut dst_row = vec![0u8; dst_row_bytes as usize];
+                let write_res = obj
+                    .state
+                    .host
+                    .map_buffer(staging_id, 0, staging_size)
+                    .and_then(|mut mapped| {
+                        let mut r = Ok(());
+                        'outer: for z in 0..u64::from(extent.depth) {
+                            for y in 0..u64::from(extent.height) {
+                                let src_off = (z * src_slice_pitch + y * u64::from(fp.row_pitch))
+                                    as usize;
+                                let src_end = src_off + src_row_bytes as usize;
+                                unpack_b4g4r4a4_to_b8g8r8a8(
+                                    &src_bytes[src_off..src_end],
+                                    &mut dst_row,
+                                );
+                                let dst_off =
+                                    z * u64::from(dst_slice_pitch) + y * u64::from(dst_row_pitch);
+                                if let Err(e) = mapped.write(dst_off, &dst_row) {
+                                    r = Err(e);
+                                    break 'outer;
+                                }
+                            }
+                        }
+                        obj.state.host.unmap_buffer(mapped);
+                        r
+                    });
+                if let Err(e) = write_res {
+                    obj.state.host.destroy_buffer(staging_id);
+                    rec.record_err(Err(e));
+                    return;
+                }
+                rec.scratch_buffers.push(staging_id);
+                BufferTextureCopy {
+                    buffer: staging_id,
+                    buffer_offset: 0,
+                    row_pitch: dst_row_pitch,
+                    slice_pitch: dst_slice_pitch,
+                    texture: dst_sub.at(Offset3::new(dst_x, dst_y, dst_z)),
+                    extent,
+                }
+            } else {
+                let slice_pitch = fp.row_pitch.saturating_mul(extent.height);
+                BufferTextureCopy {
+                    buffer: buf_id,
+                    buffer_offset: fp.offset,
+                    row_pitch: fp.row_pitch,
+                    slice_pitch,
+                    texture: dst_sub.at(Offset3::new(dst_x, dst_y, dst_z)),
+                    extent,
+                }
             };
             let r = obj.state.host.copy_buffer_to_texture(cmd, &copy);
             rec.record_op(r, ReplayOp::CopyBufferToTexture(copy));
@@ -9098,6 +9236,7 @@ mod tests {
         created_count: AtomicUsize,
         destroyed_count: AtomicUsize,
         table_calls: Mutex<Vec<(CommandListId, u32, Vec<DescriptorRange>)>>,
+        captured_copies: Mutex<Vec<(BufferTextureCopy, Vec<u8>)>>,
     }
 
     impl ReplayTestHost {
@@ -9112,6 +9251,7 @@ mod tests {
                 created_count: AtomicUsize::new(0),
                 destroyed_count: AtomicUsize::new(0),
                 table_calls: Mutex::new(Vec::new()),
+                captured_copies: Mutex::new(Vec::new()),
             }
         }
 
@@ -9317,7 +9457,16 @@ mod tests {
             list: CommandListId,
             copy: &BufferTextureCopy,
         ) -> GpuResult<()> {
+            let sz = self.inner.buffer_desc(copy.buffer)?.size;
+            let mut data = vec![0u8; sz as usize];
+            let mut mapped = self.inner.map_buffer(copy.buffer, 0, sz)?;
+            mapped.read(0, &mut data)?;
+            self.inner.unmap_buffer(mapped);
             self.inner.copy_buffer_to_texture(list, copy)?;
+            self.captured_copies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((*copy, data));
             self.record(list, "copy_buffer_to_texture");
             Ok(())
         }
@@ -9879,5 +10028,177 @@ mod tests {
             (d32_buf.subresource.base_mip, d32_buf.subresource.base_layer),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn copy_texture_region_b4g4r4a4_unpacks_to_b8g8r8a8() {
+        use crate::resource::{UploadTracker, new_resource};
+        use crate::types::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_COPY_LOCATION_UNION,
+            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        };
+        use gantry_host_api::resource::{TextureDesc, TextureUsage};
+
+        let host = Arc::new(ReplayTestHost::new());
+        let dyn_host: Arc<dyn HostGpu> = host.clone();
+        let tracker = UploadTracker::default();
+
+        // Create 2x2 B4G4R4A4_UNORM destination texture backed by B8G8R8A8Unorm.
+        let tex_id = dyn_host
+            .create_texture(&TextureDesc::texture_2d(
+                2,
+                2,
+                Format::B8G8R8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    copy_dest: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let tex_rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 2,
+            height: 2,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_B4G4R4A4_UNORM,
+            sample_desc: crate::types::DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            flags: 0,
+        };
+        let dst_res = new_resource(
+            Arc::clone(&dyn_host),
+            ResourceHandle::Texture {
+                id: tex_id,
+                format: Format::B8G8R8A8Unorm,
+            },
+            tex_rd,
+            D3D12_HEAP_PROPERTIES {
+                ty: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            0,
+            MemoryClass::Device,
+            0,
+            &tracker,
+        );
+
+        // Create upload buffer with 2 rows (row_pitch = 256):
+        // row 0: [0x0000, 0xFFFF], row 1: [0x0F00, 0xF841]
+        let buf_size = 512u64;
+        let buf_id = dyn_host
+            .create_buffer(
+                &BufferDesc::new(
+                    buf_size,
+                    BufferUsage {
+                        copy_source: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .unwrap();
+        {
+            let mut m = dyn_host.map_buffer(buf_id, 0, buf_size).unwrap();
+            let mut row0 = Vec::new();
+            row0.extend_from_slice(&0x0000u16.to_le_bytes());
+            row0.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            let mut row1 = Vec::new();
+            row1.extend_from_slice(&0x0F00u16.to_le_bytes());
+            row1.extend_from_slice(&0xF841u16.to_le_bytes());
+            m.write(0, &row0).unwrap();
+            m.write(256, &row1).unwrap();
+            dyn_host.unmap_buffer(m);
+        }
+        let buf_rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width: buf_size,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: crate::types::DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: 0,
+        };
+        let src_res = new_resource(
+            Arc::clone(&dyn_host),
+            ResourceHandle::Buffer(buf_id),
+            buf_rd,
+            D3D12_HEAP_PROPERTIES {
+                ty: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            },
+            0,
+            MemoryClass::Upload,
+            0x1000,
+            &tracker,
+        );
+
+        let desc_reg = Arc::new(DescriptorRegistry::default());
+        let buf_reg = Arc::new(BufferAddressRegistry::default());
+        let list = new_command_list(
+            Arc::clone(&dyn_host),
+            desc_reg,
+            buf_reg,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            resource: dst_res.as_void_ptr(),
+            ty: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            u: D3D12_TEXTURE_COPY_LOCATION_UNION {
+                subresource_index: 0,
+            },
+        };
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            resource: src_res.as_void_ptr(),
+            ty: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            u: D3D12_TEXTURE_COPY_LOCATION_UNION {
+                placed_footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    offset: 0,
+                    format: DXGI_FORMAT_B4G4R4A4_UNORM,
+                    width: 2,
+                    height: 2,
+                    depth: 1,
+                    row_pitch: 256,
+                },
+            },
+        };
+        unsafe {
+            cmd_copy_texture_region(
+                list.as_void_ptr(),
+                &dst_loc,
+                0,
+                0,
+                0,
+                &src_loc,
+                std::ptr::null(),
+            );
+        }
+
+        let captured = host.captured_copies.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let (copy, data) = &captured[0];
+        assert_ne!(copy.buffer, buf_id);
+        assert_eq!(copy.row_pitch, 256);
+        assert_eq!(copy.extent, Extent3::texture_2d(2, 2));
+        // Row 0: 0x0000 -> [0,0,0,0], 0xFFFF -> [255,255,255,255]
+        assert_eq!(&data[0..8], &[0, 0, 0, 0, 255, 255, 255, 255]);
+        // Row 1: 0x0F00 -> [0,0,255,0], 0xF841 -> [17,68,136,255]
+        assert_eq!(&data[256..264], &[0, 0, 255, 0, 17, 68, 136, 255]);
     }
 }
