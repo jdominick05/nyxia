@@ -94,23 +94,23 @@ use crate::shader::ShaderCache;
 use crate::shader_cache::new_shader_cache_session;
 use crate::trace::{
     CreateResourceFailureDiag, DepthUavViewDiag, PsoDiagEvent, PsoFailureCategory,
-    PsoHostErrDetail, PsoTraceStage, ResourceHeapDiag, ResourceInitialSpecDiag,
-    XboxCreateSrvXInlineMeta, classify_host_pipeline_error, classify_shader_bridge_error,
-    d3d12_trace_enabled, is_depth_or_typeless_texture, next_pso_ordinal,
-    record_successful_compute_pso, record_successful_graphics_pso,
+    PsoHostErrDetail, PsoStreamRejectDetail, PsoTraceStage, ResourceHeapDiag,
+    ResourceInitialSpecDiag, XboxCreateSrvXInlineMeta, classify_host_pipeline_error,
+    classify_shader_bridge_error, d3d12_trace_enabled, is_depth_or_typeless_texture,
+    next_pso_ordinal, record_successful_compute_pso, record_successful_graphics_pso,
     snapshot_gpu_execution_milestones, trace_create_command_signature,
     trace_create_descriptor_heap, trace_create_pipeline_state, trace_create_pipeline_state_slot,
     trace_create_query_heap, trace_create_reserved_resource2, trace_create_resource_failure,
     trace_create_root_signature_failure, trace_create_sampler2, trace_create_shader_cache_session,
     trace_depth_uav_view, trace_device_slot, trace_open_existing_heap_from_address, trace_pso_diag,
     trace_pso_host_err_detail, trace_pso_slow_compile, trace_pso_spirv_budget_exceeded,
-    trace_rtv_dsv_create, trace_va_translate_miss_with_span, trace_xbox_create_command_list,
-    trace_xbox_create_command_queue, trace_xbox_create_committed_resource3,
-    trace_xbox_create_compute_pipeline_state_x, trace_xbox_create_placed_resource_x,
-    trace_xbox_create_sampler_x, trace_xbox_create_shader_resource_view_x_with_meta,
-    trace_xbox_create_unordered_access_view_x, trace_xbox_get_resource_allocation_info1,
-    trace_xbox_map_virtual_memory_x, trace_xbox_schedule_frame_event_x,
-    trace_xbox_set_frame_interval_x,
+    trace_pso_stream_reject, trace_rtv_dsv_create, trace_va_translate_miss_with_span,
+    trace_xbox_create_command_list, trace_xbox_create_command_queue,
+    trace_xbox_create_committed_resource3, trace_xbox_create_compute_pipeline_state_x,
+    trace_xbox_create_placed_resource_x, trace_xbox_create_sampler_x,
+    trace_xbox_create_shader_resource_view_x_with_meta, trace_xbox_create_unordered_access_view_x,
+    trace_xbox_get_resource_allocation_info1, trace_xbox_map_virtual_memory_x,
+    trace_xbox_schedule_frame_event_x, trace_xbox_set_frame_interval_x,
 };
 use crate::types::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2, D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -2473,15 +2473,53 @@ unsafe fn create_graphics_pipeline_state_object_with_budget(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     max_spirv_words: usize,
 ) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
-    if d.vs.shader_bytecode.is_null()
-        || d.vs.byte_length == 0
-        || d.ps.shader_bytecode.is_null()
-        || d.ps.byte_length == 0
-    {
+    unsafe { create_graphics_pipeline_state_object_with_budget_slot(dev, d, max_spirv_words, 10) }
+}
+
+unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
+    dev: &ID3D12Device,
+    d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    max_spirv_words: usize,
+    slot: u32,
+) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
+    if d.vs.shader_bytecode.is_null() || d.vs.byte_length == 0 {
+        trace_pso_stream_reject(&PsoStreamRejectDetail {
+            slot,
+            reason: "missing_vs",
+            subobject_type: None,
+            mask: 0,
+            ds1_bounds: false,
+            ib_cut: 0,
+            rts_count: d.num_render_targets,
+            hr: E_INVALIDARG,
+        });
+        return Err(E_INVALIDARG);
+    }
+    if d.ps.shader_bytecode.is_null() || d.ps.byte_length == 0 {
+        trace_pso_stream_reject(&PsoStreamRejectDetail {
+            slot,
+            reason: "missing_ps",
+            subobject_type: None,
+            mask: 0,
+            ds1_bounds: false,
+            ib_cut: 0,
+            rts_count: d.num_render_targets,
+            hr: E_INVALIDARG,
+        });
         return Err(E_INVALIDARG);
     }
     // SAFETY: Valid `ID3D12RootSignature` pointer.
     let Some(rs) = (unsafe { ID3D12RootSignature::from_raw(d.root_signature) }) else {
+        trace_pso_stream_reject(&PsoStreamRejectDetail {
+            slot,
+            reason: "invalid_desc",
+            subobject_type: None,
+            mask: 0,
+            ds1_bounds: false,
+            ib_cut: 0,
+            rts_count: d.num_render_targets,
+            hr: E_INVALIDARG,
+        });
         return Err(E_INVALIDARG);
     };
     // SAFETY: Caller passes valid VS bytecode slice.
@@ -2908,6 +2946,38 @@ struct CreatePipelineStateTrace {
     subobject_count: u32,
     subobject_mask: u32,
     riid: Option<GUID>,
+    reject_reason: Option<&'static str>,
+    reject_subobj: Option<u32>,
+    ds1_bounds: bool,
+    ib_cut: u32,
+    rts_count: u32,
+}
+
+impl CreatePipelineStateTrace {
+    fn note_first_unsupported(&mut self, reason: &'static str, subobj: u32) {
+        if self.reject_reason.is_none() {
+            self.reject_reason = Some(reason);
+            self.reject_subobj = Some(subobj);
+        }
+    }
+
+    fn set_reject(&mut self, reason: &'static str, subobj: Option<u32>) {
+        self.reject_reason = Some(reason);
+        self.reject_subobj = subobj;
+    }
+
+    fn emit_reject(&self, slot: u32, reason: &'static str, hr: HRESULT) {
+        trace_pso_stream_reject(&PsoStreamRejectDetail {
+            slot,
+            reason,
+            subobject_type: self.reject_subobj,
+            mask: self.subobject_mask,
+            ds1_bounds: self.ds1_bounds,
+            ib_cut: self.ib_cut,
+            rts_count: self.rts_count,
+            hr,
+        });
+    }
 }
 
 struct ParsedPipelineStateStream {
@@ -2969,21 +3039,25 @@ unsafe fn parse_pipeline_state_stream(
     let mut cursor = 0usize;
     while cursor < size_in_bytes {
         if size_in_bytes - cursor < 4 {
+            trace.set_reject("invalid_desc", None);
             return Err(E_INVALIDARG);
         }
         // SAFETY: `cursor + 4 <= size_in_bytes` within the validated stream buffer.
         let subobject_type = unsafe { std::ptr::read_unaligned(base.add(cursor).cast::<u32>()) };
         if subobject_type == 23 || subobject_type >= D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MAX_VALID {
+            trace.set_reject("unknown_subobject", Some(subobject_type));
             return Err(E_INVALIDARG);
         }
         let bit = 1u32 << subobject_type;
         if out.seen_mask & bit != 0 {
+            trace.set_reject("duplicate_subobject", Some(subobject_type));
             return Err(E_INVALIDARG);
         }
         let next_mask = out.seen_mask | bit;
         if (next_mask & DS_FAMILY_MASK).count_ones() > 1
             || (next_mask & RS_FAMILY_MASK).count_ones() > 1
         {
+            trace.set_reject("duplicate_subobject", Some(subobject_type));
             return Err(E_INVALIDARG);
         }
         out.seen_mask = next_mask;
@@ -2992,15 +3066,19 @@ unsafe fn parse_pipeline_state_stream(
 
         let Some((payload_align, payload_size)) = pipeline_stream_subobject_layout(subobject_type)
         else {
+            trace.set_reject("unknown_subobject", Some(subobject_type));
             return Err(E_INVALIDARG);
         };
         let Some(payload_off) = checked_align_up(cursor + 4, payload_align) else {
+            trace.set_reject("invalid_desc", Some(subobject_type));
             return Err(E_INVALIDARG);
         };
         let Some(payload_end) = payload_off.checked_add(payload_size) else {
+            trace.set_reject("invalid_desc", Some(subobject_type));
             return Err(E_INVALIDARG);
         };
         if payload_end > size_in_bytes {
+            trace.set_reject("invalid_desc", Some(subobject_type));
             return Err(E_INVALIDARG);
         }
 
@@ -3049,6 +3127,7 @@ unsafe fn parse_pipeline_state_stream(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT => {
                     let il = std::ptr::read_unaligned(ptr.cast::<D3D12_INPUT_LAYOUT_DESC>());
                     if il.num_elements > 0 && il.input_element_descs.is_null() {
+                        trace.set_reject("invalid_desc", Some(subobject_type));
                         return Err(E_INVALIDARG);
                     }
                     out.input_layout = Some(il);
@@ -3056,8 +3135,16 @@ unsafe fn parse_pipeline_state_stream(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE => {
                     match std::ptr::read_unaligned(ptr.cast::<u32>()) {
                         0 => {}
-                        1 | 2 => out.saw_unsupported = true,
-                        _ => return Err(E_INVALIDARG),
+                        val @ (1 | 2) => {
+                            trace.ib_cut = val;
+                            trace
+                                .note_first_unsupported("unsupported_ib_strip_cut", subobject_type);
+                            out.saw_unsupported = true;
+                        }
+                        _ => {
+                            trace.set_reject("invalid_desc", Some(subobject_type));
+                            return Err(E_INVALIDARG);
+                        }
                     }
                 }
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY => {
@@ -3068,13 +3155,24 @@ unsafe fn parse_pipeline_state_stream(
                         | D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE => {
                             out.primitive_topology = Some(topo);
                         }
-                        D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH => out.saw_unsupported = true,
-                        _ => return Err(E_INVALIDARG),
+                        D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH => {
+                            trace.note_first_unsupported(
+                                "unsupported_patch_topology",
+                                subobject_type,
+                            );
+                            out.saw_unsupported = true;
+                        }
+                        _ => {
+                            trace.set_reject("invalid_desc", Some(subobject_type));
+                            return Err(E_INVALIDARG);
+                        }
                     }
                 }
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS => {
                     let rt = std::ptr::read_unaligned(ptr.cast::<D3D12_RT_FORMAT_ARRAY>());
+                    trace.rts_count = rt.num_render_targets;
                     if rt.num_render_targets > 8 {
+                        trace.set_reject("invalid_desc", Some(subobject_type));
                         return Err(E_INVALIDARG);
                     }
                     out.rt_formats = rt;
@@ -3085,6 +3183,7 @@ unsafe fn parse_pipeline_state_stream(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC => {
                     let sd = std::ptr::read_unaligned(ptr.cast::<DXGI_SAMPLE_DESC>());
                     if sd.count == 0 {
+                        trace.set_reject("invalid_desc", Some(subobject_type));
                         return Err(E_INVALIDARG);
                     }
                     out.sample_desc = Some(sd);
@@ -3096,6 +3195,7 @@ unsafe fn parse_pipeline_state_stream(
                     let cached =
                         std::ptr::read_unaligned(ptr.cast::<D3D12_CACHED_PIPELINE_STATE>());
                     if cached.p_cached_blob.is_null() && cached.cached_blob_size_in_bytes != 0 {
+                        trace.set_reject("invalid_desc", Some(subobject_type));
                         return Err(E_INVALIDARG);
                     }
                 }
@@ -3105,6 +3205,8 @@ unsafe fn parse_pipeline_state_stream(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 => {
                     let ds1 = std::ptr::read_unaligned(ptr.cast::<D3D12_DEPTH_STENCIL_DESC1>());
                     if ds1.depth_bounds_test_enable != 0 {
+                        trace.ds1_bounds = true;
+                        trace.note_first_unsupported("unsupported_depth_bounds", subobject_type);
                         out.saw_unsupported = true;
                     } else {
                         out.depth_stencil = Some(ds1.prefix());
@@ -3117,10 +3219,12 @@ unsafe fn parse_pipeline_state_stream(
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS => {
                     let bc = std::ptr::read_unaligned(ptr.cast::<D3D12_SHADER_BYTECODE>());
                     if bc.shader_bytecode.is_null() && bc.byte_length != 0 {
+                        trace.set_reject("invalid_desc", Some(subobject_type));
                         return Err(E_INVALIDARG);
                     }
                     if bc.byte_length != 0 {
                         out.effective_shader_mask |= bit;
+                        trace.note_first_unsupported("unsupported_shader_stage", subobject_type);
                         out.saw_unsupported = true;
                     }
                 }
@@ -3130,16 +3234,22 @@ unsafe fn parse_pipeline_state_stream(
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SERIALIZED_ROOT_SIGNATURE => {
+                    trace.note_first_unsupported("unsupported_subobject", subobject_type);
                     out.saw_unsupported = true;
                 }
-                _ => return Err(E_INVALIDARG),
+                _ => {
+                    trace.set_reject("unknown_subobject", Some(subobject_type));
+                    return Err(E_INVALIDARG);
+                }
             }
         }
 
         let Some(next_cursor) = checked_align_up(payload_end, STREAM_ALIGN) else {
+            trace.set_reject("invalid_desc", Some(subobject_type));
             return Err(E_INVALIDARG);
         };
         if next_cursor > size_in_bytes && payload_end < size_in_bytes {
+            trace.set_reject("invalid_desc", Some(subobject_type));
             return Err(E_INVALIDARG);
         }
         cursor = next_cursor;
@@ -3182,47 +3292,59 @@ unsafe fn create_pipeline_state_inner(
 
     trace_device_slot(slot, "CreatePipelineState", this);
     if pp_pipeline_state.is_null() {
+        trace.emit_reject(slot, "invalid_desc", E_POINTER);
         return E_POINTER;
     }
     if !(pp_pipeline_state as usize).is_multiple_of(STREAM_ALIGN) {
+        trace.emit_reject(slot, "invalid_desc", E_INVALIDARG);
         return E_INVALIDARG;
     }
     // SAFETY: Non-null, aligned out pointer; zeroed before any other validation.
     unsafe { *pp_pipeline_state = std::ptr::null_mut() };
     if !is_active_device(this) {
+        trace.emit_reject(slot, "invalid_desc", E_INVALIDARG);
         return E_INVALIDARG;
     }
     // SAFETY: `is_active_device(this)` confirmed a live registered `ID3D12Device` pointer.
     let Some(dev) = (unsafe { ID3D12Device::from_raw(this) }) else {
+        trace.emit_reject(slot, "invalid_desc", E_INVALIDARG);
         return E_INVALIDARG;
     };
     if desc.is_null() {
+        trace.emit_reject(slot, "invalid_desc", E_INVALIDARG);
         return E_INVALIDARG;
     }
     // SAFETY: Non-null descriptor pointer; copied with an unaligned read.
     let stream_desc = unsafe { std::ptr::read_unaligned(desc) };
     if stream_desc.size_in_bytes == 0 || stream_desc.p_pipeline_state_subobject_stream.is_null() {
+        trace.emit_reject(slot, "empty_stream", E_INVALIDARG);
         return E_INVALIDARG;
     }
     trace.stream_present = true;
     if stream_desc.size_in_bytes > isize::MAX as usize {
+        trace.emit_reject(slot, "invalid_desc", E_INVALIDARG);
         return E_INVALIDARG;
     }
     let base = stream_desc.p_pipeline_state_subobject_stream as *const u8;
     if !(base as usize).is_multiple_of(STREAM_ALIGN) {
+        trace.emit_reject(slot, "invalid_desc", E_INVALIDARG);
         return E_INVALIDARG;
     }
     if (base as usize)
         .checked_add(stream_desc.size_in_bytes)
         .is_none()
     {
+        trace.emit_reject(slot, "invalid_desc", E_INVALIDARG);
         return E_INVALIDARG;
     }
 
     let parsed =
         match unsafe { parse_pipeline_state_stream(base, stream_desc.size_in_bytes, trace) } {
             Ok(parsed) => parsed,
-            Err(hr) => return hr,
+            Err(hr) => {
+                trace.emit_reject(slot, trace.reject_reason.unwrap_or("invalid_desc"), hr);
+                return hr;
+            }
         };
 
     let has_cs = parsed.seen_mask & (1 << D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) != 0;
@@ -3231,16 +3353,23 @@ unsafe fn create_pipeline_state_inner(
 
     if has_cs && (has_gfx_shader || has_gfx_only_state) {
         trace.kind = "mixed";
+        trace.emit_reject(slot, "mixed_cs_gfx", E_INVALIDARG);
         return E_INVALIDARG;
     }
     if parsed.saw_unsupported {
         trace.kind = "unsupported";
+        trace.emit_reject(
+            slot,
+            trace.reject_reason.unwrap_or("unsupported_subobject"),
+            E_NOTIMPL,
+        );
         return E_NOTIMPL;
     }
 
     let pso = if has_cs {
         trace.kind = "compute";
         let Some(cs) = parsed.cs else {
+            trace.emit_reject(slot, "missing_cs", E_INVALIDARG);
             return E_INVALIDARG;
         };
         let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -3253,7 +3382,16 @@ unsafe fn create_pipeline_state_inner(
         };
         let (root_sig, rs_meta) = match unsafe { validate_compute_pipeline_state(&cs_desc) } {
             Ok(validated) => validated,
-            Err(hr) => return hr,
+            Err(hr) => {
+                let reason = if cs_desc.cs.shader_bytecode.is_null() || cs_desc.cs.byte_length == 0
+                {
+                    "missing_cs"
+                } else {
+                    "invalid_desc"
+                };
+                trace.emit_reject(slot, reason, hr);
+                return hr;
+            }
         };
         match unsafe { create_compute_pipeline_state_object(dev, &cs_desc, root_sig, &rs_meta) } {
             Ok(pso) => pso,
@@ -3261,7 +3399,12 @@ unsafe fn create_pipeline_state_inner(
         }
     } else if parsed.vs.is_some() || parsed.ps.is_some() {
         trace.kind = "graphics";
-        let (Some(vs), Some(ps)) = (parsed.vs, parsed.ps) else {
+        let Some(vs) = parsed.vs else {
+            trace.emit_reject(slot, "missing_vs", E_INVALIDARG);
+            return E_INVALIDARG;
+        };
+        let Some(ps) = parsed.ps else {
+            trace.emit_reject(slot, "missing_ps", E_INVALIDARG);
             return E_INVALIDARG;
         };
         let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -3283,12 +3426,25 @@ unsafe fn create_pipeline_state_inner(
             node_mask: parsed.node_mask.unwrap_or(0),
             flags: parsed.flags.unwrap_or(0),
         };
-        match unsafe { create_graphics_pipeline_state_object(dev, &gfx_desc) } {
+        match unsafe {
+            create_graphics_pipeline_state_object_with_budget_slot(
+                dev,
+                &gfx_desc,
+                max_host_spirv_words(),
+                slot,
+            )
+        } {
             Ok(pso) => pso,
             Err(hr) => return hr,
         }
     } else {
         trace.kind = "none";
+        let reason = if trace.subobject_count == 0 {
+            "empty_stream"
+        } else {
+            "invalid_desc"
+        };
+        trace.emit_reject(slot, reason, E_INVALIDARG);
         return E_INVALIDARG;
     };
 
@@ -4324,6 +4480,7 @@ unsafe extern "win64" fn dev_create_render_target_view(
             dev.state.host.destroy_texture_view(old);
         }
     }
+    crate::resource::register_trace_rtv_resource(&dev.state.host, id, &res.state.inner);
     trace_rtv_dsv_create("RTV", "ok", tex_fmt, view_fmt_name, dim, base_mip);
 }
 }
@@ -24062,5 +24219,138 @@ mod tests {
         assert_eq!(ops.destroyed_fences.len(), ops.created_fences.len());
         assert!(!ops.created_fences.is_empty());
         assert!(!ops.created_buffers.is_empty());
+    }
+
+    #[test]
+    fn parse_pipeline_state_stream_records_reject_reasons() {
+        let append_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+        let align_stream = |buf: &mut Vec<u8>, align: usize| {
+            while !buf.len().is_multiple_of(align) {
+                buf.push(0);
+            }
+        };
+
+        // Unknown subobject 23.
+        let mut unk23 = Vec::new();
+        append_u32(&mut unk23, 23);
+        align_stream(&mut unk23, 8);
+        let mut t = CreatePipelineStateTrace::default();
+        assert_eq!(
+            unsafe { parse_pipeline_state_stream(unk23.as_ptr(), unk23.len(), &mut t) }.err(),
+            Some(E_INVALIDARG)
+        );
+        assert_eq!(t.reject_reason, Some("unknown_subobject"));
+        assert_eq!(t.reject_subobj, Some(23));
+
+        // Unsupported DEPTH_STENCIL1 with depth_bounds_test_enable != 0.
+        let mut ds1 = D3D12_DEPTH_STENCIL_DESC1::default();
+        ds1.depth_bounds_test_enable = 1;
+        let mut bounds_stream = Vec::new();
+        append_u32(
+            &mut bounds_stream,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+        );
+        align_stream(&mut bounds_stream, 4);
+        let ds1_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&ds1 as *const D3D12_DEPTH_STENCIL_DESC1).cast::<u8>(),
+                size_of::<D3D12_DEPTH_STENCIL_DESC1>(),
+            )
+        };
+        bounds_stream.extend_from_slice(ds1_bytes);
+        align_stream(&mut bounds_stream, STREAM_ALIGN);
+        let mut t = CreatePipelineStateTrace::default();
+        let parsed = unsafe {
+            parse_pipeline_state_stream(bounds_stream.as_ptr(), bounds_stream.len(), &mut t)
+        }
+        .expect("parses with saw_unsupported");
+        assert!(parsed.saw_unsupported);
+        assert!(t.ds1_bounds);
+        assert_eq!(t.reject_reason, Some("unsupported_depth_bounds"));
+        assert_eq!(
+            t.reject_subobj,
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)
+        );
+
+        // Unsupported IB_STRIP_CUT_VALUE.
+        let mut ib_stream = Vec::new();
+        append_u32(
+            &mut ib_stream,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
+        );
+        align_stream(&mut ib_stream, 4);
+        append_u32(&mut ib_stream, 2);
+        align_stream(&mut ib_stream, STREAM_ALIGN);
+        let mut t = CreatePipelineStateTrace::default();
+        let parsed =
+            unsafe { parse_pipeline_state_stream(ib_stream.as_ptr(), ib_stream.len(), &mut t) }
+                .expect("parses with saw_unsupported");
+        assert!(parsed.saw_unsupported);
+        assert_eq!(t.ib_cut, 2);
+        assert_eq!(t.reject_reason, Some("unsupported_ib_strip_cut"));
+        assert_eq!(
+            t.reject_subobj,
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE)
+        );
+
+        // Duplicate subobject.
+        let mut dup_stream = Vec::new();
+        append_u32(
+            &mut dup_stream,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK,
+        );
+        append_u32(&mut dup_stream, 1);
+        append_u32(
+            &mut dup_stream,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK,
+        );
+        append_u32(&mut dup_stream, 1);
+        let mut t = CreatePipelineStateTrace::default();
+        assert_eq!(
+            unsafe { parse_pipeline_state_stream(dup_stream.as_ptr(), dup_stream.len(), &mut t) }
+                .err(),
+            Some(E_INVALIDARG)
+        );
+        assert_eq!(t.reject_reason, Some("duplicate_subobject"));
+        assert_eq!(
+            t.reject_subobj,
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK)
+        );
+
+        // Patch topology and render target count tracking.
+        let mut patch_rt_stream = Vec::new();
+        append_u32(
+            &mut patch_rt_stream,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+        );
+        let rt = D3D12_RT_FORMAT_ARRAY {
+            rt_formats: [DXGI_FORMAT_R8G8B8A8_UNORM; 8],
+            num_render_targets: 2,
+        };
+        let rt_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&rt as *const D3D12_RT_FORMAT_ARRAY).cast::<u8>(),
+                size_of::<D3D12_RT_FORMAT_ARRAY>(),
+            )
+        };
+        patch_rt_stream.extend_from_slice(rt_bytes);
+        align_stream(&mut patch_rt_stream, STREAM_ALIGN);
+        append_u32(
+            &mut patch_rt_stream,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+        );
+        append_u32(&mut patch_rt_stream, D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH);
+        let mut t = CreatePipelineStateTrace::default();
+        let parsed = unsafe {
+            parse_pipeline_state_stream(patch_rt_stream.as_ptr(), patch_rt_stream.len(), &mut t)
+        }
+        .expect("parses with saw_unsupported");
+        assert!(parsed.saw_unsupported);
+        assert_eq!(t.rts_count, 2);
+        assert_eq!(t.reject_reason, Some("unsupported_patch_topology"));
+        assert_eq!(
+            t.reject_subobj,
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY)
+        );
     }
 }

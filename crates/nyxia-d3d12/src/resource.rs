@@ -2408,6 +2408,7 @@ impl Drop for ResourceInner {
                 if let Some(on_drop) = self.on_drop.take() {
                     on_drop();
                 }
+                unregister_trace_rtv_resource(&self.host, id);
                 let mut can_destroy_texture = true;
                 if let Some(backing) = self.xbox_texture_backing.take() {
                     can_destroy_texture = backing.destroy_host_resources(self.host.as_ref());
@@ -2599,6 +2600,70 @@ pub fn is_active_resource(this: *const c_void) -> bool {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .contains(&key)
+}
+
+/// Trace-only registry mapping `(host_ptr, TextureId)` to `Weak<ResourceInner>` for RTVs.
+///
+/// Never initialized or locked when `NYXIA_TRACE_D3D12` is disabled. Uses `Weak` so destroyed
+/// resources are never retained.
+static TRACE_RTV_RESOURCES: OnceLock<RwLock<HashMap<(usize, TextureId), Weak<ResourceInner>>>> =
+    OnceLock::new();
+
+fn trace_rtv_resources() -> &'static RwLock<HashMap<(usize, TextureId), Weak<ResourceInner>>> {
+    TRACE_RTV_RESOURCES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+#[inline]
+fn host_arc_key(host: &Arc<dyn HostGpu>) -> usize {
+    Arc::as_ptr(host) as *const () as usize
+}
+
+/// Record a weak reference to a texture resource with an RTV while `NYXIA_TRACE_D3D12` is active.
+pub(crate) fn register_trace_rtv_resource(
+    host: &Arc<dyn HostGpu>,
+    tex_id: TextureId,
+    inner: &Arc<ResourceInner>,
+) {
+    if !crate::trace::d3d12_trace_enabled() {
+        return;
+    }
+    let mut map = trace_rtv_resources()
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    if map.len() >= 1024 {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    map.insert((host_arc_key(host), tex_id), Arc::downgrade(inner));
+}
+
+/// Look up the weak resource reference for `tex_id` on `host` while `NYXIA_TRACE_D3D12` is active.
+pub(crate) fn lookup_trace_rtv_resource(
+    host: &Arc<dyn HostGpu>,
+    tex_id: TextureId,
+) -> Option<Weak<ResourceInner>> {
+    if !crate::trace::d3d12_trace_enabled() {
+        return None;
+    }
+    trace_rtv_resources()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(host_arc_key(host), tex_id))
+        .filter(|w| w.strong_count() > 0)
+        .cloned()
+}
+
+/// Remove a dropped texture resource's weak entry from the trace RTV registry when tracing is on.
+fn unregister_trace_rtv_resource(host: &Arc<dyn HostGpu>, tex_id: TextureId) {
+    if !crate::trace::d3d12_trace_enabled() {
+        return;
+    }
+    if let Some(map) = TRACE_RTV_RESOURCES.get() {
+        let mut guard = map.write().unwrap_or_else(|p| p.into_inner());
+        let key = (host_arc_key(host), tex_id);
+        if guard.get(&key).is_some_and(|w| w.strong_count() == 0) {
+            guard.remove(&key);
+        }
+    }
 }
 
 /// `ID3D12Resource` Win64 COM vtable.

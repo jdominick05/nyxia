@@ -105,8 +105,17 @@ pub const XBOX_QUEUE_EXECUTE_COMMAND_LISTS_X_DISCOVERY_INDEX: usize =
 /// Maximum plane count accepted by Xbox `PresentX`.
 const XBOX_QUEUE_PRESENT_X_MAX_PLANES: u32 = 4;
 
-/// Process-wide cap on `NYXIA_TRACE_D3D12`-gated `PresentX` trace lines.
-const QUEUE_PRESENT_X_TRACE_CAP: u32 = 64;
+/// Initial call window for `NYXIA_TRACE_D3D12`-gated `PresentX` trace lines (`0..16`).
+const QUEUE_PRESENT_X_INITIAL_CAP: u64 = 16;
+
+/// Steady-state inclusive sampling windows for `PresentX` trace lines.
+const QUEUE_PRESENT_X_SAMPLE_WINDOWS: &[(u64, u64)] = &[(500, 504), (1000, 1004), (2000, 2004)];
+
+/// Separate cap for the first `PresentX` calls observed with `plane_count > 1`.
+const QUEUE_PRESENT_X_MULTIPLANE_CAP: u32 = 8;
+
+/// Presented frame index at which the one-shot trace-only offscreen RTV pixel probe runs.
+const DIAG_RTV_READBACK_FRAME: u64 = 500;
 
 /// Process-wide cap on `NYXIA_TRACE_D3D12`-gated `ExecuteCommandListsX` trace lines.
 const QUEUE_EXECUTE_COMMAND_LISTS_X_TRACE_CAP: u32 = 64;
@@ -707,6 +716,8 @@ pub struct CommandQueueState {
     has_async_readback: AtomicBool,
     /// Count of validated direct-present calls (both published and headless).
     presented_frames: AtomicU64,
+    /// Weak reference to the last drawn RTV0 resource (populated only when tracing is enabled).
+    last_drawn_rtv0: Mutex<Option<Weak<crate::resource::ResourceInner>>>,
     /// Creation timestamp used for `PresentedFrame::elapsed_ms`.
     created_at: Instant,
     /// Bounded pool of idle `CommandListKind::Copy` handles reused across `Signal`/`Wait`.
@@ -912,8 +923,9 @@ impl CommandQueueState {
         let tex_state = resource.state.inner.current_texture_state();
 
         let Some(sink) = self.resolve_frame_sink() else {
-            self.presented_frames.fetch_add(1, Ordering::AcqRel);
+            let frame_index = self.presented_frames.fetch_add(1, Ordering::AcqRel);
             crate::trace::record_presented_frame();
+            self.maybe_probe_offscreen_rtv(frame_index, tex_id);
             return S_OK;
         };
 
@@ -937,8 +949,9 @@ impl CommandQueueState {
                     }
                 }
             }
-            self.presented_frames.fetch_add(1, Ordering::AcqRel);
+            let frame_index = self.presented_frames.fetch_add(1, Ordering::AcqRel);
             crate::trace::record_presented_frame();
+            self.maybe_probe_offscreen_rtv(frame_index, tex_id);
             sink.advance_without_readback();
             return S_OK;
         }
@@ -991,6 +1004,7 @@ impl CommandQueueState {
 
             let frame_index = self.presented_frames.fetch_add(1, Ordering::AcqRel);
             crate::trace::record_presented_frame();
+            self.maybe_probe_offscreen_rtv(frame_index, tex_id);
             let elapsed_ms = self.created_at.elapsed().as_secs_f64() * 1000.0;
             sink.publish_with_meta(
                 PresentedFrame {
@@ -1063,12 +1077,101 @@ impl CommandQueueState {
                 .set_tracked_texture_state(gantry_host_api::resource::ResourceState::Common);
         }
 
-        self.presented_frames.fetch_add(1, Ordering::AcqRel);
+        let submitted_frame = self.presented_frames.fetch_add(1, Ordering::AcqRel);
         crate::trace::record_presented_frame();
+        self.maybe_probe_offscreen_rtv(submitted_frame, tex_id);
         for h in harvested.into_iter().flatten() {
             sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
         }
         S_OK
+    }
+
+    /// Run the one-shot `NYXIA_TRACE_D3D12`-only offscreen RTV pixel probe at frame 500.
+    fn maybe_probe_offscreen_rtv(&self, frame_index: u64, presented_tex: TextureId) {
+        if !crate::trace::d3d12_trace_enabled() || frame_index != DIAG_RTV_READBACK_FRAME {
+            return;
+        }
+        static FIRED: AtomicBool = AtomicBool::new(false);
+        self.maybe_probe_offscreen_rtv_with(&FIRED, frame_index, presented_tex, |l| {
+            emit_queue_diag_line(&l)
+        });
+    }
+
+    fn maybe_probe_offscreen_rtv_with(
+        &self,
+        fired: &AtomicBool,
+        frame_index: u64,
+        presented_tex: TextureId,
+        emit: impl FnOnce(String),
+    ) {
+        if frame_index != DIAG_RTV_READBACK_FRAME || fired.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = self
+            .last_drawn_rtv0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(weak) = weak else {
+            return;
+        };
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        if !Arc::ptr_eq(&inner.host, &self.host) {
+            return;
+        }
+        let ResourceHandle::Texture {
+            id: diag_tex,
+            format,
+        } = inner.handle
+        else {
+            return;
+        };
+        if diag_tex == presented_tex {
+            return;
+        }
+        let desc = inner.desc;
+        if desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.width == 0
+            || desc.height == 0
+            || desc.width > u64::from(u32::MAX)
+            || desc.sample_desc.count > 1
+            || desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != 0
+            || !is_direct_present_format_supported(format)
+        {
+            return;
+        }
+        let width = desc.width as u32;
+        let height = desc.height;
+        if compute_readback_layout(width, height, 4).is_err() {
+            return;
+        }
+        let tex_state = inner.current_texture_state();
+        let mut rb = match StagingReadback::new(Arc::clone(&self.host)) {
+            Ok(rb) => rb,
+            Err(_) => return,
+        };
+        let rgba8_res = rb.readback_texture_rgba8(diag_tex, width, height, format, tex_state);
+        drop(rb);
+        let Ok(rgba8) = rgba8_res else {
+            return;
+        };
+        if tex_state == gantry_host_api::resource::ResourceState::Undefined {
+            inner.set_tracked_texture_state(gantry_host_api::resource::ResourceState::Common);
+        }
+        let (max_rgb, max_alpha, nonzero_px) = compute_rgba8_pixel_stats(&rgba8);
+        emit(crate::trace::format_diag_rtv_readback_trace(
+            frame_index,
+            diag_tex,
+            width,
+            height,
+            format,
+            tex_state,
+            max_rgb,
+            max_alpha,
+            nonzero_px,
+        ));
     }
 
     /// Raw-pointer wrapper around [`Self::present_resource`].
@@ -1257,6 +1360,7 @@ pub fn new_command_queue_for_origin(
             readback_flusher: Mutex::new(None),
             has_async_readback: AtomicBool::new(false),
             presented_frames: AtomicU64::new(0),
+            last_drawn_rtv0: Mutex::new(None),
             created_at: Instant::now(),
             sync_cmd_pool: Mutex::new(Vec::new()),
             completion_worker: Mutex::new(None),
@@ -1340,12 +1444,12 @@ unsafe extern "win64" fn xbox_queue_present_x(
     _p_present_params: usize,
 ) -> i32 {
     if !is_active_queue(this) {
-        trace_present_x(0, 0, 0, E_INVALIDARG);
+        trace_present_x(0, 0, 0, None, None, E_INVALIDARG);
         return E_INVALIDARG;
     }
     let planes = plane_count as u32;
     if !(1..=XBOX_QUEUE_PRESENT_X_MAX_PLANES).contains(&planes) || p_plane_params == 0 {
-        trace_present_x(planes, 0, 0, E_INVALIDARG);
+        trace_present_x(planes, 0, 0, None, None, E_INVALIDARG);
         return E_INVALIDARG;
     }
     // SAFETY: Caller passes a readable array of at least `planes` elements of
@@ -1354,7 +1458,7 @@ unsafe extern "win64" fn xbox_queue_present_x(
         std::ptr::read_unaligned(p_plane_params as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS)
     };
     if plane0.resource_count == 0 || plane0.pp_resources.is_null() {
-        trace_present_x(planes, plane0.token, plane0.resource_count, E_INVALIDARG);
+        trace_present_x(planes, plane0.token, plane0.resource_count, None, None, E_INVALIDARG);
         return E_INVALIDARG;
     }
     // SAFETY: `plane0.pp_resources` was checked non-null and `plane0.resource_count > 0`;
@@ -1363,12 +1467,53 @@ unsafe extern "win64" fn xbox_queue_present_x(
     // SAFETY: `this` is registered in `ACTIVE_QUEUES`, so it refers to a live
     // `ID3D12CommandQueue` COM object for the duration of this call.
     let Some(queue) = (unsafe { ID3D12CommandQueue::from_raw(this) }) else {
-        trace_present_x(planes, plane0.token, plane0.resource_count, E_INVALIDARG);
+        trace_present_x(planes, plane0.token, plane0.resource_count, None, None, E_INVALIDARG);
         return E_INVALIDARG;
+    };
+    let (trace_call, plane0_tex, plane1_tex) = if crate::trace::d3d12_trace_enabled() {
+        let call = should_emit_present_x_trace(
+            &QUEUE_PRESENT_X_TRACE_ORDINAL,
+            &QUEUE_PRESENT_X_MULTIPLANE_COUNT,
+            planes,
+        );
+        let (p0, p1) = if call.is_some() {
+            let p0 = live_resource_texture_id(res_ptr);
+            let p1 = if planes >= 2 {
+                // SAFETY: `planes >= 2`, so caller supplies at least 2 elements at the 72-byte
+                // `D3D12XBOX_PRESENT_PLANE_PARAMETERS` stride; `read_unaligned` tolerates arbitrary
+                // alignment, and `plane_resource0_texture_id` validates pointers before reading.
+                (p_plane_params as usize)
+                    .checked_add(size_of::<D3D12XBOX_PRESENT_PLANE_PARAMETERS>())
+                    .and_then(|addr| unsafe {
+                        let plane1 = std::ptr::read_unaligned(
+                            addr as *const D3D12XBOX_PRESENT_PLANE_PARAMETERS,
+                        );
+                        plane_resource0_texture_id(&plane1)
+                    })
+            } else {
+                None
+            };
+            (p0, p1)
+        } else {
+            (None, None)
+        };
+        (call, p0, p1)
+    } else {
+        (None, None, None)
     };
     // SAFETY: `present_resource_ptr` rejects null and misaligned resource pointers.
     let hr = unsafe { queue.state.present_resource_ptr(res_ptr) };
-    trace_present_x(planes, plane0.token, plane0.resource_count, hr);
+    if let Some(call) = trace_call {
+        emit_queue_diag_line(&format_present_x_trace(
+            call,
+            planes,
+            plane0.token,
+            plane0.resource_count,
+            plane0_tex,
+            plane1_tex,
+            hr,
+        ));
+    }
     hr
 }
 }
@@ -1758,6 +1903,14 @@ unsafe extern "win64" fn queue_execute_command_lists(
                     for cl in &validated_lists {
                         cl.state.apply_xbox_texture_state_transitions();
                         cl.state.apply_texture_state_transitions();
+                        if crate::trace::d3d12_trace_enabled()
+                            && let Some(weak) = cl.state.last_drawn_rtv0()
+                        {
+                            *obj.state
+                                .last_drawn_rtv0
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner()) = Some(weak);
+                        }
                     }
                     let has_shared_readbacks = !pending_rbs.is_empty();
                     if has_shared_readbacks {
@@ -1843,6 +1996,14 @@ unsafe extern "win64" fn queue_execute_command_lists(
                 for cl in &validated_lists {
                     cl.state.apply_xbox_texture_state_transitions();
                     cl.state.apply_texture_state_transitions();
+                    if crate::trace::d3d12_trace_enabled()
+                        && let Some(weak) = cl.state.last_drawn_rtv0()
+                    {
+                        *obj.state
+                            .last_drawn_rtv0
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = Some(weak);
+                    }
                 }
                 // Never call `wait_idle()` inside `ExecuteCommandLists` (could deadlock against
                 // a pre-enqueued cross-queue `Wait`). Ready `B4G4R4A4` readbacks are repacked
@@ -2503,36 +2664,140 @@ fn trace_resume_x(hr: HRESULT) {
     emit_queue_diag_line(&format_resume_x_trace(hr));
 }
 
-/// Process-wide `PresentX` trace counter; touched only when `NYXIA_TRACE_D3D12` is set.
-static QUEUE_PRESENT_X_TRACE_STATE: AtomicU32 = AtomicU32::new(0);
+/// Compute `(max_rgb, max_alpha, nonzero_px)` over tightly-packed RGBA8 bytes.
+fn compute_rgba8_pixel_stats(rgba8: &[u8]) -> (u8, u8, u64) {
+    let mut max_rgb = 0u8;
+    let mut max_alpha = 0u8;
+    let mut nonzero_px = 0u64;
+    for px in rgba8.chunks_exact(4) {
+        let rgb = px[0].max(px[1]).max(px[2]);
+        if rgb > max_rgb {
+            max_rgb = rgb;
+        }
+        if px[3] > max_alpha {
+            max_alpha = px[3];
+        }
+        if (px[0] | px[1] | px[2] | px[3]) != 0 {
+            nonzero_px += 1;
+        }
+    }
+    (max_rgb, max_alpha, nonzero_px)
+}
+
+/// Safely extract an opaque texture ID from a live `ID3D12Resource` pointer, validating
+/// non-nullness, alignment, and `ACTIVE_RESOURCES` membership before dereferencing.
+fn live_resource_texture_id(res_ptr: *mut c_void) -> Option<u64> {
+    if res_ptr.is_null()
+        || !(res_ptr as usize).is_multiple_of(align_of::<ID3D12Resource>())
+        || !crate::resource::is_active_resource(res_ptr)
+    {
+        return None;
+    }
+    // SAFETY: `res_ptr` was checked non-null, aligned, and registered in `ACTIVE_RESOURCES`.
+    let res = unsafe { ID3D12Resource::from_raw(res_ptr) }?;
+    match res.state.inner.handle {
+        ResourceHandle::Texture { id, .. } => Some(crate::trace::opaque_texture_id(id)),
+        ResourceHandle::Buffer(_) => None,
+    }
+}
+
+/// Safely extract the first resource's opaque texture ID from a copied `PresentX` plane struct.
+///
+/// # Safety
+/// If `plane.pp_resources` is non-null and `plane.resource_count > 0`, it must point to at least
+/// one readable `*mut c_void`.
+unsafe fn plane_resource0_texture_id(plane: &D3D12XBOX_PRESENT_PLANE_PARAMETERS) -> Option<u64> {
+    if plane.resource_count == 0
+        || plane.pp_resources.is_null()
+        || !(plane.pp_resources as usize).is_multiple_of(align_of::<*mut c_void>())
+    {
+        return None;
+    }
+    // SAFETY: `pp_resources` was checked non-null, aligned, and `resource_count > 0`.
+    let res_ptr = unsafe { std::ptr::read_unaligned(plane.pp_resources) };
+    live_resource_texture_id(res_ptr)
+}
+
+/// Process-wide `PresentX` call counter; touched only when `NYXIA_TRACE_D3D12` is set.
+static QUEUE_PRESENT_X_TRACE_ORDINAL: AtomicU64 = AtomicU64::new(0);
+
+/// Separate cap counter for the first 8 `PresentX` calls with `plane_count > 1`.
+static QUEUE_PRESENT_X_MULTIPLANE_COUNT: AtomicU32 = AtomicU32::new(0);
 
 fn format_present_x_trace(
+    call: u64,
     plane_count: u32,
     token: u64,
     resource_count: u32,
+    plane0_tex: Option<u64>,
+    plane1_tex: Option<u64>,
     hr: HRESULT,
 ) -> String {
+    let mut p0 = String::with_capacity(20);
+    let mut p1 = String::with_capacity(20);
+    match plane0_tex {
+        Some(id) => p0.push_str(&id.to_string()),
+        None => p0.push_str("none"),
+    }
+    match plane1_tex {
+        Some(id) => p1.push_str(&id.to_string()),
+        None => p1.push_str("none"),
+    }
     format!(
-        "[nyxia-d3d12] ID3D12CommandQueue::PresentX (plane_count={plane_count}, token={token}, resource_count={resource_count}) -> hr={}",
+        "[nyxia-d3d12] ID3D12CommandQueue::PresentX (call={call}, plane_count={plane_count}, token={token}, resource_count={resource_count}, plane0_tex={p0}, plane1_tex={p1}) -> hr={}",
         crate::trace::format_hr(hr)
     )
 }
 
-fn trace_present_x(plane_count: u32, token: u64, resource_count: u32, hr: HRESULT) {
+fn should_emit_present_x_trace(
+    ordinal_counter: &AtomicU64,
+    multiplane_counter: &AtomicU32,
+    plane_count: u32,
+) -> Option<u64> {
+    let ordinal = ordinal_counter.fetch_add(1, Ordering::Relaxed);
+    if crate::trace::should_trace_sampled_ordinal(
+        ordinal,
+        QUEUE_PRESENT_X_INITIAL_CAP,
+        QUEUE_PRESENT_X_SAMPLE_WINDOWS,
+    ) {
+        return Some(ordinal);
+    }
+    if plane_count > 1
+        && crate::trace::take_saturating_trace_budget(
+            multiplane_counter,
+            QUEUE_PRESENT_X_MULTIPLANE_CAP,
+        )
+    {
+        return Some(ordinal);
+    }
+    None
+}
+
+fn trace_present_x(
+    plane_count: u32,
+    token: u64,
+    resource_count: u32,
+    plane0_tex: Option<u64>,
+    plane1_tex: Option<u64>,
+    hr: HRESULT,
+) {
     if !crate::trace::d3d12_trace_enabled() {
         return;
     }
-    if !claim_queue_trace_slot(
-        &QUEUE_PRESENT_X_TRACE_STATE,
-        true,
-        QUEUE_PRESENT_X_TRACE_CAP,
-    ) {
+    let Some(call) = should_emit_present_x_trace(
+        &QUEUE_PRESENT_X_TRACE_ORDINAL,
+        &QUEUE_PRESENT_X_MULTIPLANE_COUNT,
+        plane_count,
+    ) else {
         return;
-    }
+    };
     emit_queue_diag_line(&format_present_x_trace(
+        call,
         plane_count,
         token,
         resource_count,
+        plane0_tex,
+        plane1_tex,
         hr,
     ));
 }
@@ -4925,6 +5190,617 @@ mod tests {
         assert_eq!(
             stuck_host_impl.destroy_fence_calls.load(Ordering::Relaxed),
             0
+        );
+    }
+
+    #[test]
+    fn present_x_trace_formatting_and_multiplane_sampling() {
+        use super::*;
+        // Formatting with both planes present vs absent.
+        let line_both = format_present_x_trace(500, 2, 77, 1, Some(10), Some(20), S_OK);
+        assert_eq!(
+            line_both,
+            "[nyxia-d3d12] ID3D12CommandQueue::PresentX (call=500, plane_count=2, token=77, resource_count=1, plane0_tex=10, plane1_tex=20) -> hr=0x00000000 (S_OK)"
+        );
+        let line_none = format_present_x_trace(0, 1, 1, 1, None, None, E_INVALIDARG);
+        assert_eq!(
+            line_none,
+            "[nyxia-d3d12] ID3D12CommandQueue::PresentX (call=0, plane_count=1, token=1, resource_count=1, plane0_tex=none, plane1_tex=none) -> hr=0x80070057 (E_INVALIDARG)"
+        );
+
+        // Sampling: 0..16, 500..=504, 1000..=1004, 2000..=2004 (16 + 5 + 5 + 5 = 31).
+        let ord = AtomicU64::new(0);
+        let mp = AtomicU32::new(0);
+        let mut sampled = Vec::new();
+        for _ in 0..2100 {
+            if let Some(c) = should_emit_present_x_trace(&ord, &mp, 1) {
+                sampled.push(c);
+            }
+        }
+        assert_eq!(sampled.len(), 31);
+        assert!(sampled.contains(&0));
+        assert!(sampled.contains(&15));
+        assert!(!sampled.contains(&16));
+        assert!(sampled.contains(&500));
+        assert!(sampled.contains(&504));
+        assert!(sampled.contains(&1000));
+        assert!(sampled.contains(&1004));
+        assert!(sampled.contains(&2000));
+        assert!(sampled.contains(&2004));
+
+        // Multiplane switch after call 2100 is never starved, capped at 8 calls.
+        let mut mp_calls = Vec::new();
+        for _ in 0..20 {
+            if let Some(c) = should_emit_present_x_trace(&ord, &mp, 2) {
+                mp_calls.push(c);
+            }
+        }
+        assert_eq!(mp_calls.len(), QUEUE_PRESENT_X_MULTIPLANE_CAP as usize);
+        assert_eq!(mp_calls[0], 2100);
+        assert_eq!(mp_calls[7], 2107);
+
+        // Safe pointer helper rejects null, misaligned, and unregistered pointers.
+        assert_eq!(live_resource_texture_id(std::ptr::null_mut()), None);
+        assert_eq!(live_resource_texture_id(0x13 as *mut c_void), None);
+        let fake_plane = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+            resource_count: 1,
+            pp_resources: std::ptr::null(),
+            ..Default::default()
+        };
+        assert_eq!(unsafe { plane_resource0_texture_id(&fake_plane) }, None);
+        let misaligned_pp = 0x13 as *const *mut c_void;
+        let fake_plane2 = D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+            resource_count: 1,
+            pp_resources: misaligned_pp,
+            ..Default::default()
+        };
+        assert_eq!(unsafe { plane_resource0_texture_id(&fake_plane2) }, None);
+    }
+
+    #[test]
+    fn diag_rtv_readback_probe_stats_skips_and_clean_teardown() {
+        use super::*;
+        use gantry_host_api::resource::{MemoryClass, ResourceState, TextureDesc, TextureUsage};
+
+        assert_eq!(
+            compute_rgba8_pixel_stats(&[0, 0, 0, 0, 10, 200, 30, 128, 0, 0, 0, 255]),
+            (200, 255, 2)
+        );
+        assert_eq!(compute_rgba8_pixel_stats(&[0, 0, 0, 0]), (0, 0, 0));
+
+        struct ProbeHost {
+            inner: gantry_host_api::mock::MockHost,
+            create_buf: AtomicU64,
+            destroy_buf: AtomicU64,
+            create_cmd: AtomicU64,
+            destroy_cmd: AtomicU64,
+            create_fence: AtomicU64,
+            destroy_fence: AtomicU64,
+            barriers: Mutex<Vec<(ResourceState, ResourceState)>>,
+        }
+        impl ProbeHost {
+            fn new() -> Self {
+                Self {
+                    inner: gantry_host_api::mock::MockHost::new(),
+                    create_buf: AtomicU64::new(0),
+                    destroy_buf: AtomicU64::new(0),
+                    create_cmd: AtomicU64::new(0),
+                    destroy_cmd: AtomicU64::new(0),
+                    create_fence: AtomicU64::new(0),
+                    destroy_fence: AtomicU64::new(0),
+                    barriers: Mutex::new(Vec::new()),
+                }
+            }
+        }
+        impl HostGpu for ProbeHost {
+            fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &gantry_host_api::device::Features {
+                self.inner.features()
+            }
+            fn create_buffer(
+                &self,
+                desc: &gantry_host_api::resource::BufferDesc,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::BufferId> {
+                self.create_buf.fetch_add(1, Ordering::Relaxed);
+                self.inner.create_buffer(desc)
+            }
+            fn destroy_buffer(&self, id: gantry_host_api::BufferId) {
+                self.destroy_buf.fetch_add(1, Ordering::Relaxed);
+                self.inner.destroy_buffer(id);
+            }
+            fn buffer_desc(
+                &self,
+                id: gantry_host_api::BufferId,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::resource::BufferDesc> {
+                self.inner.buffer_desc(id)
+            }
+            fn buffer_address(
+                &self,
+                id: gantry_host_api::BufferId,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::resource::GpuAddress> {
+                self.inner.buffer_address(id)
+            }
+            fn map_buffer(
+                &self,
+                id: gantry_host_api::BufferId,
+                offset: u64,
+                size: u64,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::resource::MappedRange<'_>>
+            {
+                self.inner.map_buffer(id, offset, size)
+            }
+            fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(&self, desc: &TextureDesc) -> gantry_host_api::GpuResult<TextureId> {
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, id: TextureId) {
+                self.inner.destroy_texture(id);
+            }
+            fn texture_desc(&self, id: TextureId) -> gantry_host_api::GpuResult<TextureDesc> {
+                self.inner.texture_desc(id)
+            }
+            fn create_texture_view(
+                &self,
+                desc: &gantry_host_api::resource::TextureViewDesc,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::TextureViewId> {
+                self.inner.create_texture_view(desc)
+            }
+            fn destroy_texture_view(&self, id: gantry_host_api::TextureViewId) {
+                self.inner.destroy_texture_view(id);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, id: gantry_host_api::DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(id);
+            }
+            fn write_descriptors(
+                &self,
+                heap: gantry_host_api::DescriptorHeapId,
+                first: u32,
+                descriptors: &[gantry_host_api::descriptor::Descriptor],
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.write_descriptors(heap, first, descriptors)
+            }
+            fn copy_descriptors(
+                &self,
+                copies: &[gantry_host_api::descriptor::DescriptorCopy],
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: gantry_host_api::descriptor::DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, id: gantry_host_api::RootSignatureId) {
+                self.inner.destroy_root_signature(id);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn destroy_graphics_pipeline(&self, id: gantry_host_api::GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(id);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::ComputePipelineId> {
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, id: gantry_host_api::ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(id);
+            }
+            fn create_command_list(
+                &self,
+                kind: gantry_host_api::command::CommandListKind,
+            ) -> gantry_host_api::GpuResult<CommandListId> {
+                self.create_cmd.fetch_add(1, Ordering::Relaxed);
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.destroy_cmd.fetch_add(1, Ordering::Relaxed);
+                self.inner.destroy_command_list(list);
+            }
+            fn begin_command_list(&self, list: CommandListId) -> gantry_host_api::GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+            fn end_command_list(&self, list: CommandListId) -> gantry_host_api::GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+            fn reset_command_list(&self, list: CommandListId) -> gantry_host_api::GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+            fn barriers(
+                &self,
+                list: CommandListId,
+                barriers: &[gantry_host_api::command::Barrier],
+            ) -> gantry_host_api::GpuResult<()> {
+                let mut log = self.barriers.lock().unwrap();
+                for b in barriers {
+                    if matches!(
+                        b.target,
+                        gantry_host_api::command::BarrierTarget::Texture { .. }
+                    ) {
+                        log.push((b.before, b.after));
+                    }
+                }
+                self.inner.barriers(list, barriers)
+            }
+            fn copy_buffer(
+                &self,
+                list: CommandListId,
+                copy: &gantry_host_api::command::BufferCopy,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+            fn copy_texture(
+                &self,
+                list: CommandListId,
+                copy: &gantry_host_api::command::TextureCopy,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.copy_texture(list, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                list: CommandListId,
+                copy: &gantry_host_api::command::BufferTextureCopy,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.copy_buffer_to_texture(list, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                list: CommandListId,
+                copy: &gantry_host_api::command::BufferTextureCopy,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.copy_texture_to_buffer(list, copy)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: gantry_host_api::TextureViewId,
+                color: [f32; 4],
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: gantry_host_api::TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &gantry_host_api::command::RenderPassDesc<'_>,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> gantry_host_api::GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn set_viewports(
+                &self,
+                list: CommandListId,
+                vps: &[gantry_host_api::command::Viewport],
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.set_viewports(list, vps)
+            }
+            fn set_scissors(
+                &self,
+                list: CommandListId,
+                scs: &[gantry_host_api::command::ScissorRect],
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.set_scissors(list, scs)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                p: gantry_host_api::GraphicsPipelineId,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, p)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                p: gantry_host_api::ComputePipelineId,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, p)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: gantry_host_api::command::RootConstants<'_>,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: gantry_host_api::command::RootDescriptor,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: gantry_host_api::command::DescriptorTable<'_>,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first: u32,
+                views: &[gantry_host_api::command::VertexBufferView],
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first, views)
+            }
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: gantry_host_api::command::IndexBufferView,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+            fn draw(
+                &self,
+                list: CommandListId,
+                args: gantry_host_api::command::DrawArgs,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+            fn draw_indexed(
+                &self,
+                list: CommandListId,
+                args: gantry_host_api::command::DrawIndexedArgs,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+            fn dispatch(
+                &self,
+                list: CommandListId,
+                args: gantry_host_api::command::DispatchArgs,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+            fn create_fence(&self, value: u64) -> gantry_host_api::GpuResult<FenceId> {
+                self.create_fence.fetch_add(1, Ordering::Relaxed);
+                self.inner.create_fence(value)
+            }
+            fn destroy_fence(&self, id: FenceId) {
+                self.destroy_fence.fetch_add(1, Ordering::Relaxed);
+                self.inner.destroy_fence(id);
+            }
+            fn fence_value(&self, id: FenceId) -> gantry_host_api::GpuResult<u64> {
+                self.inner.fence_value(id)
+            }
+            fn submit(&self, desc: &SubmitDesc<'_>) -> gantry_host_api::GpuResult<()> {
+                self.inner.submit(desc)
+            }
+            fn wait_fence(
+                &self,
+                id: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> gantry_host_api::GpuResult<()> {
+                self.inner.wait_fence(id, value, timeout_ns)
+            }
+            fn wait_idle(&self) -> gantry_host_api::GpuResult<()> {
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(
+                &self,
+                desc: &gantry_host_api::swapchain::SwapchainDesc,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+            fn swapchain_info(
+                &self,
+                swapchain: gantry_host_api::SwapchainId,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+            fn acquire_next_image(
+                &self,
+                swapchain: gantry_host_api::SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+            fn present(
+                &self,
+                swapchain: gantry_host_api::SwapchainId,
+                image: gantry_host_api::swapchain::AcquiredImage,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+            fn resize_swapchain(
+                &self,
+                swapchain: gantry_host_api::SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+        }
+
+        let probe_host = Arc::new(ProbeHost::new());
+        let host_dyn: Arc<dyn HostGpu> = probe_host.clone();
+        let tracker = UploadTracker::default();
+        let queue = new_command_queue(
+            Arc::clone(&host_dyn),
+            Arc::new(UploadTracker::default()),
+            D3D12_COMMAND_QUEUE_DESC::default(),
+        );
+        let tex_desc = TextureDesc::texture_2d(
+            2,
+            2,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                render_target: true,
+                copy_source: true,
+                sampled: true,
+                ..Default::default()
+            },
+        )
+        .starting_in(ResourceState::ShaderResource);
+        let offscreen_id = host_dyn.create_texture(&tex_desc).expect("offscreen");
+        let presented_id = host_dyn.create_texture(&tex_desc).expect("presented");
+        let rtv_desc = crate::types::D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            width: 2,
+            height: 2,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: crate::types::DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: crate::types::DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            ..Default::default()
+        };
+        let offscreen = crate::resource::new_resource(
+            Arc::clone(&host_dyn),
+            ResourceHandle::Texture {
+                id: offscreen_id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            rtv_desc,
+            crate::types::D3D12_HEAP_PROPERTIES::default(),
+            0,
+            MemoryClass::Device,
+            0,
+            &tracker,
+        );
+        offscreen
+            .state
+            .inner
+            .set_tracked_texture_state(ResourceState::ShaderResource);
+
+        *queue.state.last_drawn_rtv0.lock().unwrap() = Some(Arc::downgrade(&offscreen.state.inner));
+
+        // Wrong frame -> skipped without setting fired flag.
+        let fired = AtomicBool::new(false);
+        let mut emitted = Vec::new();
+        queue
+            .state
+            .maybe_probe_offscreen_rtv_with(&fired, 499, presented_id, |l| emitted.push(l));
+        assert!(emitted.is_empty());
+        assert!(!fired.load(Ordering::Acquire));
+
+        // Same texture as presented -> skipped cleanly.
+        let same_fired = AtomicBool::new(false);
+        queue
+            .state
+            .maybe_probe_offscreen_rtv_with(&same_fired, 500, offscreen_id, |l| emitted.push(l));
+        assert!(emitted.is_empty());
+        assert!(same_fired.load(Ordering::Acquire));
+
+        // Dead Weak -> skipped cleanly.
+        let dead_res = crate::resource::new_resource(
+            Arc::clone(&host_dyn),
+            ResourceHandle::Texture {
+                id: presented_id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            rtv_desc,
+            crate::types::D3D12_HEAP_PROPERTIES::default(),
+            0,
+            MemoryClass::Device,
+            0,
+            &tracker,
+        );
+        let dead_weak = Arc::downgrade(&dead_res.state.inner);
+        drop(dead_res);
+        assert!(dead_weak.upgrade().is_none());
+        *queue.state.last_drawn_rtv0.lock().unwrap() = Some(dead_weak);
+        let dead_fired = AtomicBool::new(false);
+        queue
+            .state
+            .maybe_probe_offscreen_rtv_with(&dead_fired, 500, offscreen_id, |l| emitted.push(l));
+        assert!(emitted.is_empty());
+
+        // Live offscreen texture at frame 500 -> emits once, uses tracked state, tears down cleanly.
+        *queue.state.last_drawn_rtv0.lock().unwrap() = Some(Arc::downgrade(&offscreen.state.inner));
+        queue
+            .state
+            .maybe_probe_offscreen_rtv_with(&fired, 500, presented_id, |l| emitted.push(l));
+        assert_eq!(emitted.len(), 1);
+        assert!(emitted[0].starts_with("[nyxia-d3d12] diag_rtv_readback frame=500 "));
+        assert!(emitted[0].contains("dims=2x2 fmt=R8G8B8A8Unorm state=ShaderResource "));
+        assert_eq!(
+            *probe_host.barriers.lock().unwrap(),
+            vec![
+                (ResourceState::ShaderResource, ResourceState::CopySource),
+                (ResourceState::CopySource, ResourceState::ShaderResource),
+            ]
+        );
+        assert_eq!(
+            probe_host.create_buf.load(Ordering::Relaxed),
+            probe_host.destroy_buf.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            probe_host.create_cmd.load(Ordering::Relaxed),
+            probe_host.destroy_cmd.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            probe_host.create_fence.load(Ordering::Relaxed),
+            probe_host.destroy_fence.load(Ordering::Relaxed)
+        );
+        assert_eq!(probe_host.create_buf.load(Ordering::Relaxed), 1);
+
+        // Second call at frame 500 is blocked by the one-shot flag.
+        queue
+            .state
+            .maybe_probe_offscreen_rtv_with(&fired, 500, presented_id, |l| emitted.push(l));
+        assert_eq!(emitted.len(), 1);
+
+        // Undefined state is promoted to Common after probe.
+        offscreen
+            .state
+            .inner
+            .set_tracked_texture_state(ResourceState::Undefined);
+        let undef_fired = AtomicBool::new(false);
+        probe_host.barriers.lock().unwrap().clear();
+        queue
+            .state
+            .maybe_probe_offscreen_rtv_with(&undef_fired, 500, presented_id, |l| emitted.push(l));
+        assert_eq!(emitted.len(), 2);
+        assert!(emitted[1].contains("state=Undefined "));
+        assert_eq!(
+            *probe_host.barriers.lock().unwrap(),
+            vec![
+                (ResourceState::Undefined, ResourceState::CopySource),
+                (ResourceState::CopySource, ResourceState::Common),
+            ]
+        );
+        assert_eq!(
+            offscreen.state.inner.current_texture_state(),
+            ResourceState::Common
         );
     }
 }
