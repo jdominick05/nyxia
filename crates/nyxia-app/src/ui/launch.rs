@@ -263,10 +263,11 @@ impl NyxiaApp {
             let session = LaunchSession::start_bench(device, req.validation, settings);
             let mut win =
                 TitleWindowSession::new(id, LaunchTarget::Bench, session, None, &session_win_cfg);
-            win.launch_cli = Some(CliLaunchState::from_request(
-                &req,
-                Arc::clone(&win.session.frame_sink),
-            ));
+            let mut cli_launch =
+                CliLaunchState::from_request(&req, Arc::clone(&win.session.frame_sink));
+            // The built-in bench runner does not execute a guest PE or wire HLE stderr tracing.
+            cli_launch.trace_hle = false;
+            win.launch_cli = Some(cli_launch);
             self.title_windows.push(win);
             return;
         }

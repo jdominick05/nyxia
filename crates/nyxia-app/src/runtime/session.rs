@@ -544,8 +544,10 @@ fn teardown_after_fault<G>(
         drop(kernel_guard);
         #[cfg(all(windows, target_arch = "x86_64"))]
         std::mem::forget(guest_exception_dispatch);
+        // Stateless diagnostic handler always returns EXCEPTION_CONTINUE_SEARCH; removing it
+        // prevents duplicate registrations and double-counting in subsequent sessions.
         #[cfg(all(windows, target_arch = "x86_64"))]
-        std::mem::forget(guest_diagnostic_veh);
+        drop(guest_diagnostic_veh);
         std::mem::forget(loaded);
         std::mem::forget(d3d_ctx);
         std::mem::forget(kernel);
@@ -805,10 +807,13 @@ where
     #[cfg(all(windows, target_arch = "x86_64"))]
     kernel.set_worker_fault_recovery(true);
 
-    let _tls_guard = kernel
-        .modules()
-        .enter_guest_static_tls()
-        .with_context(|| format!("enter guest static TLS for '{exe_vfs_path}'"))?;
+    let _tls_guard = match kernel.modules().enter_guest_static_tls() {
+        Ok(guard) => guard,
+        Err(e) => {
+            telemetry.lock().unwrap_or_else(|p| p.into_inner()).faults = snapshot_veh_faults();
+            return Err(e).with_context(|| format!("enter guest static TLS for '{exe_vfs_path}'"));
+        }
+    };
 
     let load_opts = LoadOptions {
         resolve_delay_imports: true,
@@ -819,6 +824,7 @@ where
     let loaded = match unsafe { kernel.load_module(&exe_vfs_path, Some(load_opts)) } {
         Ok(img) => img,
         Err(e) => {
+            telemetry.lock().unwrap_or_else(|p| p.into_inner()).faults = snapshot_veh_faults();
             // SAFETY: This thread owns module lifecycle; clean up any partially loaded modules.
             unsafe { kernel.unload_modules() };
             return Err(e).with_context(|| format!("load PE32+ executable {exe_vfs_path}"));
@@ -826,6 +832,7 @@ where
     };
 
     if loaded.entry_point_rva() == 0 {
+        telemetry.lock().unwrap_or_else(|p| p.into_inner()).faults = snapshot_veh_faults();
         // SAFETY: This thread owns module lifecycle; no guest entry point will run.
         unsafe { kernel.unload_modules() };
         return Err(anyhow!(
