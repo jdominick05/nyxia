@@ -3266,7 +3266,7 @@ mod uma_placed_sync_tests {
         assert_eq!(imports.len(), 1);
         assert_eq!(imports[0].1, guest.addr());
         assert_eq!(imports[0].0.memory, MemoryClass::Upload);
-        assert_eq!(imports[0].0.size, 4096);
+        assert_eq!(imports[0].0.size, 8192);
         assert!(imports[0].0.usage.copy_source);
         assert!(imports[0].0.usage.copy_dest);
         assert!(imports[0].0.usage.vertex);
@@ -3288,7 +3288,7 @@ mod uma_placed_sync_tests {
             dev.state
                 .buffer_addrs
                 .resolve_host_address(&*host, guest.addr() as u64 + 64),
-            Some((UmaRecordingHost::bda_for(buf_id) + 64, 4096 - 64))
+            Some((UmaRecordingHost::bda_for(buf_id) + 64, 8192 - 64))
         );
 
         let mut mapped: *mut c_void = std::ptr::null_mut();
@@ -3299,7 +3299,7 @@ mod uma_placed_sync_tests {
         assert_eq!(mapped as usize, guest.addr());
         unsafe { ((*res.vtbl).unmap)(res_ptr, 0, std::ptr::null()) };
 
-        // Pin must remain live until after wait_idle() and destroy_buffer().
+        // Shared slab pin must stay live until the owning device/importer drops.
         assert!(
             !pin_events
                 .lock()
@@ -3309,6 +3309,15 @@ mod uma_placed_sync_tests {
         );
         host.clear_events();
         assert_eq!(unsafe { release_com(res_ptr) }, 0);
+        assert!(host.events().is_empty());
+        assert!(
+            !pin_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.starts_with("pin_drop:"))
+        );
+        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
         let events = host.events();
         assert_eq!(
             events,
@@ -3319,12 +3328,10 @@ mod uma_placed_sync_tests {
         );
         assert_eq!(
             pin_events.lock().unwrap().last().map(String::as_str),
-            Some("pin_drop:4096")
+            Some("pin_drop:8192")
         );
-        // Guest memory must still be intact and untouched after resource drop.
+        // Guest memory must still be intact and untouched after device and resource drop.
         assert_eq!(guest.read_bytes(0, 64), vec![0xA5; 64]);
-
-        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
     }
 
     #[test]
@@ -3341,10 +3348,10 @@ mod uma_placed_sync_tests {
             Arc::clone(&committed),
             PAGE_READWRITE,
         );
-        let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
-        let pin_events = Arc::new(Mutex::new(Vec::new()));
-        let pinner = TestMemoryPinner::new(true, Arc::clone(&pin_events));
-        let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(Arc::clone(&query)), Some(pinner));
+        // When host memory import is unavailable, unaligned placed buffers fall back to
+        // Upload + GuestVaSync.
+        let host = Arc::new(UmaRecordingHost::new(None));
+        let dev_ptr = create_xbox_dev(Arc::clone(&host), Some(Arc::clone(&query)), None);
 
         let rd =
             D3D12_RESOURCE_DESC::buffer(len as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -3399,26 +3406,58 @@ mod uma_placed_sync_tests {
         assert_eq!(host.buffer_bytes(buf_id), updated);
 
         assert_eq!(unsafe { release_com(res_ptr) }, 0);
+        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
 
-        // Import error on an aligned buffer must also fall back to Upload + sync.
+        // Import error on an aligned buffer must also fall back to Upload + sync, while a
+        // sub-page-aligned buffer on a working import host aliases the shared UMA slab.
         committed.store(true, Ordering::Release);
-        *host.fail_import.lock().unwrap() = Some(GpuError::Unsupported("import rejected"));
+        let host_err = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
+        *host_err.fail_import.lock().unwrap() = Some(GpuError::Unsupported("import rejected"));
+        let pin_events = Arc::new(Mutex::new(Vec::new()));
+        let pinner = TestMemoryPinner::new(true, Arc::clone(&pin_events));
+        let dev_err_ptr = create_xbox_dev(
+            Arc::clone(&host_err),
+            Some(Arc::clone(&query)),
+            Some(pinner),
+        );
         let rd_aligned = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
-        let res_ptr2 = unsafe { call_slot133(dev_ptr, guest.addr() as u64, &rd_aligned) };
-        assert_eq!(host.import_calls.lock().unwrap().len(), 1);
-        let creates = host.create_calls.lock().unwrap().clone();
-        assert_eq!(creates.len(), 2);
-        assert_eq!(creates[1].memory, MemoryClass::Upload);
+        let res_ptr2 = unsafe { call_slot133(dev_err_ptr, guest.addr() as u64, &rd_aligned) };
+        assert!(!host_err.import_calls.lock().unwrap().is_empty());
+        let creates = host_err.create_calls.lock().unwrap().clone();
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0].memory, MemoryClass::Upload);
         let res2 = unsafe { &*(res_ptr2 as *const ID3D12Resource) };
         let ResourceHandle::Buffer(buf_id2) = res2.state.inner.handle else {
             panic!("expected buffer");
         };
         assert_eq!(
-            host.buffer_bytes(buf_id2)[offset..offset + len],
+            host_err.buffer_bytes(buf_id2)[offset..offset + len],
             vec![0xCC; len]
         );
         assert_eq!(unsafe { release_com(res_ptr2) }, 0);
-        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+        assert_eq!(unsafe { release_com(dev_err_ptr) }, 0);
+
+        let host_alias = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
+        let pin_events_alias = Arc::new(Mutex::new(Vec::new()));
+        let pinner_alias = TestMemoryPinner::new(true, Arc::clone(&pin_events_alias));
+        let dev_alias_ptr = create_xbox_dev(
+            Arc::clone(&host_alias),
+            Some(Arc::clone(&query)),
+            Some(pinner_alias),
+        );
+        let alias_ptr = unsafe { call_slot133(dev_alias_ptr, (guest.addr() + offset) as u64, &rd) };
+        assert_eq!(host_alias.import_calls.lock().unwrap().len(), 1);
+        assert!(host_alias.create_calls.lock().unwrap().is_empty());
+        let mut alias_mapped: *mut c_void = std::ptr::null_mut();
+        let alias_res = unsafe { &*(alias_ptr as *const ID3D12Resource) };
+        assert_eq!(
+            unsafe { ((*alias_res.vtbl).map)(alias_ptr, 0, std::ptr::null(), &mut alias_mapped) },
+            S_OK
+        );
+        assert_eq!(alias_mapped as usize, guest.addr() + offset);
+        unsafe { ((*alias_res.vtbl).unmap)(alias_ptr, 0, std::ptr::null()) };
+        assert_eq!(unsafe { release_com(alias_ptr) }, 0);
+        assert_eq!(unsafe { release_com(dev_alias_ptr) }, 0);
 
         // Without a GuestMemoryPinner, even aligned buffers fall back to Upload + sync.
         let host_no_pin = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));

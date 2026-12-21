@@ -237,6 +237,14 @@ fn compute_uma_auto_import_window_with_cap(
     Some((win_start, win_size))
 }
 
+struct ImportedUmaSlab {
+    base: u64,
+    size: u64,
+    buf_id: BufferId,
+    pin: Box<dyn crate::exports::GuestMemoryPin>,
+    range_guard: crate::resource::HostImportRangeGuard,
+}
+
 /// Shared Xbox UMA guest-VA auto-importer owning the lifetime pins of imported host buffers.
 ///
 /// Shared via `Arc` between `DeviceState` and Xbox-origin `CommandListState` instances so every
@@ -252,15 +260,9 @@ pub struct UmaAutoImporter {
     max_window: u64,
     active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
     /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss, paired
-    /// with their lifetime pins and non-overlap range reservations. Also serializes concurrent
-    /// auto-imports.
-    imported_regions: Mutex<
-        Vec<(
-            BufferId,
-            Box<dyn crate::exports::GuestMemoryPin>,
-            crate::resource::HostImportRangeGuard,
-        )>,
-    >,
+    /// with their base/size, lifetime pins, and non-overlap range reservations. Also serializes
+    /// concurrent auto-imports.
+    imported_regions: Mutex<Vec<ImportedUmaSlab>>,
 }
 
 impl UmaAutoImporter {
@@ -298,6 +300,104 @@ impl UmaAutoImporter {
     fn with_max_window_for_test(mut self, max_window: u64) -> Self {
         self.max_window = max_window;
         self
+    }
+
+    fn find_covering_slab(
+        slabs: &[ImportedUmaSlab],
+        va: u64,
+        size: u64,
+    ) -> Option<(BufferId, u64)> {
+        let req_end = va.checked_add(size)?;
+        for slab in slabs.iter().rev() {
+            let slab_end = slab.base.saturating_add(slab.size);
+            if va >= slab.base && req_end <= slab_end {
+                return Some((slab.buf_id, va - slab.base));
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_import_clamped_slab_locked(
+        &self,
+        imported: &mut Vec<ImportedUmaSlab>,
+        guest_va_usize: usize,
+        clamp_min_len: u64,
+        win_start: u64,
+        win_end: u64,
+        align: u64,
+    ) -> Result<(u64, u64, BufferId), &'static str> {
+        let (Ok(win_start_usize), Ok(win_end_usize), Ok(align_usize), Ok(clamp_min_usize)) = (
+            usize::try_from(win_start),
+            usize::try_from(win_end),
+            usize::try_from(align),
+            usize::try_from(clamp_min_len.max(1)),
+        ) else {
+            return Err("unaligned");
+        };
+        let Some(pinner) = self.memory_pinner.as_ref() else {
+            return Err("no_pinner");
+        };
+        let Some((clamped_start_usize, clamped_end_usize, range_guard)) =
+            self.active_host_imports.try_reserve_clamped(
+                guest_va_usize,
+                clamp_min_usize,
+                win_start_usize,
+                win_end_usize,
+                align_usize,
+            )
+        else {
+            return Err("import_overlap");
+        };
+        let Some(clamped_size_usize) = clamped_end_usize.checked_sub(clamped_start_usize) else {
+            drop(range_guard);
+            return Err("unaligned");
+        };
+        let clamped_start = clamped_start_usize as u64;
+        let clamped_size = clamped_size_usize as u64;
+        let Some(pin) = pinner.pin_readable(clamped_start_usize, clamped_size_usize) else {
+            drop(range_guard);
+            return Err("pin_failed");
+        };
+        let desc = BufferDesc::new(
+            clamped_size,
+            BufferUsage {
+                copy_source: true,
+                copy_dest: true,
+                vertex: true,
+                index: true,
+                constant: true,
+                shader_read: true,
+                unordered_access: true,
+                indirect: true,
+            },
+        )
+        .in_memory(MemoryClass::Upload);
+        // SAFETY: `is_committed_readable_guest_range` verified coverage for `[win_start .. win_end)`
+        // which contains `[clamped_start .. clamped_start + clamped_size)`, `range_guard`
+        // atomically reserved the clamped interval via `try_reserve_clamped` against overlapping
+        // live host imports across the device, `pin` guarantees that the clamped range stays
+        // committed and CPU-readable until after `wait_idle()` and `destroy_buffer()` in
+        // `UmaAutoImporter::drop` (both are leaked via `mem::forget` if `wait_idle()` fails), and
+        // both clamped base and size are multiples of `host_memory_import_alignment()`.
+        let buf_id = match unsafe { self.host.import_host_buffer(&desc, clamped_start_usize) } {
+            Ok(id) => id,
+            Err(_) => {
+                drop(pin);
+                drop(range_guard);
+                return Err("import_failed");
+            }
+        };
+        imported.push(ImportedUmaSlab {
+            base: clamped_start,
+            size: clamped_size,
+            buf_id,
+            pin,
+            range_guard,
+        });
+        self.buffer_addrs
+            .insert(clamped_start, clamped_size, buf_id);
+        Ok((clamped_start, clamped_size, buf_id))
     }
 
     fn ensure_imported<T: Copy>(
@@ -350,10 +450,14 @@ impl UmaAutoImporter {
         if info.region_base == 0 || info.region_size == 0 {
             return fallback_existing("unmapped_va");
         }
-        let Some(pinner) = self.memory_pinner.as_ref() else {
+        if self.memory_pinner.is_none() {
             return fallback_existing("no_pinner");
-        };
-        let Some(align) = self.host.host_memory_import_alignment().filter(|&a| a != 0) else {
+        }
+        let Some(align) = self
+            .host
+            .host_memory_import_alignment()
+            .filter(|&a| a != 0 && a.is_power_of_two())
+        else {
             return fallback_existing("no_import_align");
         };
         let Some((win_start, win_size)) = compute_uma_auto_import_window_with_cap(
@@ -384,14 +488,14 @@ impl UmaAutoImporter {
                 Ok(existing.expect("checked Some"))
             };
         }
-        let (Ok(win_start_usize), Ok(win_size_usize)) =
-            (usize::try_from(win_start), usize::try_from(win_size))
-        else {
-            return fallback_existing("unaligned");
-        };
         if !is_committed_readable_guest_range(query, win_start, win_size) {
             return fallback_existing("unreadable");
         }
+        let clamp_min_len = if require_full_span {
+            min_span
+        } else {
+            min_span.min(win_rem).max(1)
+        };
         let mut imported = self
             .imported_regions
             .lock()
@@ -400,46 +504,16 @@ impl UmaAutoImporter {
         if let Some(res) = resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span) {
             return Ok(res);
         }
-        let Some(range_guard) = self
-            .active_host_imports
-            .try_reserve(win_start_usize, win_size_usize)
-        else {
-            return fallback_existing("import_overlap");
-        };
-        let Some(pin) = pinner.pin_readable(win_start_usize, win_size_usize) else {
-            return fallback_existing("pin_failed");
-        };
-        let desc = BufferDesc::new(
-            win_size,
-            BufferUsage {
-                copy_source: true,
-                copy_dest: true,
-                vertex: true,
-                index: true,
-                constant: true,
-                shader_read: true,
-                unordered_access: true,
-                indirect: true,
-            },
-        )
-        .in_memory(MemoryClass::Upload);
-        // SAFETY: `is_committed_readable_guest_range` verified coverage, `range_guard` reserves
-        // `[win_start .. win_start + win_size)` against overlapping live host imports across the
-        // device, `pin` guarantees that the range stays committed and CPU-readable against release,
-        // decommit, and unreadable protection changes until after `wait_idle()` and
-        // `destroy_buffer()` in `UmaAutoImporter::drop` (both are leaked via `mem::forget` if
-        // `wait_idle()` fails), and both base and size are multiples of
-        // `host_memory_import_alignment()`.
-        let buf_id = match unsafe { self.host.import_host_buffer(&desc, win_start_usize) } {
-            Ok(id) => id,
-            Err(_) => {
-                drop(pin);
-                drop(range_guard);
-                return fallback_existing("import_failed");
-            }
-        };
-        imported.push((buf_id, pin, range_guard));
-        self.buffer_addrs.insert(win_start, win_size, buf_id);
+        if let Err(err) = self.try_import_clamped_slab_locked(
+            &mut imported,
+            guest_va_usize,
+            clamp_min_len,
+            win_start,
+            win_end,
+            align,
+        ) {
+            return fallback_existing(err);
+        }
         drop(imported);
         if require_full_span {
             resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
@@ -449,6 +523,76 @@ impl UmaAutoImporter {
                 .or_else(|| resolve_any(&self.buffer_addrs, &*self.host, guest_va))
                 .ok_or("import_failed")
         }
+    }
+
+    /// Resolve a covering host slab strictly owned by `self` for `[va .. va + size)`, or
+    /// auto-import a gap-clamped committed readable Xbox UMA slab covering it.
+    ///
+    /// Returns `Some((slab_buf_id, va - slab_base))` only when `slab_buf_id` is owned by `self`,
+    /// guaranteeing that any resource retaining `Arc<UmaAutoImporter>` strictly outlives the
+    /// underlying host buffer. Never aliases unrelated entries in `BufferAddressRegistry`.
+    pub(crate) fn resolve_or_import_slab(&self, va: u64, size: u64) -> Option<(BufferId, u64)> {
+        if !self.is_xbox || va == 0 || size == 0 || size > self.max_window {
+            return None;
+        }
+        let _ = va.checked_add(size)?;
+        let align = self
+            .host
+            .host_memory_import_alignment()
+            .filter(|&a| a != 0 && a.is_power_of_two())?;
+        {
+            let imported = self
+                .imported_regions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(hit) = Self::find_covering_slab(&imported, va, size) {
+                return Some(hit);
+            }
+        }
+        let query = self.virtual_allocation_query.as_ref()?;
+        self.memory_pinner.as_ref()?;
+        let va_usize = usize::try_from(va).ok()?;
+        let info = query(va_usize)?;
+        if !info.committed
+            || !is_readable_page_protection(info.protection)
+            || info.region_base == 0
+            || info.region_size == 0
+        {
+            return None;
+        }
+        let (win_start, win_size) = compute_uma_auto_import_window_with_cap(
+            va,
+            size,
+            info.region_base as u64,
+            info.region_size as u64,
+            align,
+            self.max_window,
+        )?;
+        let win_end = win_start.checked_add(win_size)?;
+        if win_end.saturating_sub(va) < size {
+            return None;
+        }
+        if !is_committed_readable_guest_range(query, win_start, win_size) {
+            return None;
+        }
+        let mut imported = self
+            .imported_regions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(hit) = Self::find_covering_slab(&imported, va, size) {
+            return Some(hit);
+        }
+        let (slab_base, _slab_size, buf_id) = self
+            .try_import_clamped_slab_locked(
+                &mut imported,
+                va_usize,
+                size,
+                win_start,
+                win_end,
+                align,
+            )
+            .ok()?;
+        Some((buf_id, va - slab_base))
     }
 
     /// Resolve a guest VA to `(BufferId, offset, remaining_size)` covering at least
@@ -497,15 +641,15 @@ impl Drop for UmaAutoImporter {
             .unwrap_or_else(|p| p.into_inner());
         if !imported.is_empty() {
             if self.host.wait_idle().is_ok() {
-                for (id, pin, range_guard) in imported.drain(..) {
-                    self.host.destroy_buffer(id);
-                    drop(pin);
-                    drop(range_guard);
+                for slab in imported.drain(..) {
+                    self.host.destroy_buffer(slab.buf_id);
+                    drop(slab.pin);
+                    drop(slab.range_guard);
                 }
             } else {
-                for (_id, pin, range_guard) in imported.drain(..) {
-                    std::mem::forget(pin);
-                    std::mem::forget(range_guard);
+                for slab in imported.drain(..) {
+                    std::mem::forget(slab.pin);
+                    std::mem::forget(slab.range_guard);
                 }
             }
         }
@@ -3204,10 +3348,17 @@ unsafe extern "win64" fn cmd_copy_buffer_region(
         return;
     };
     let cmd = seg.id;
+    let (Some(dst_off), Some(src_off)) = (
+        dst_offset.checked_add(dst.state.inner.host_buffer_offset()),
+        src_offset.checked_add(src.state.inner.host_buffer_offset()),
+    ) else {
+        rec.record_err(Err(GpuError::OutOfRange));
+        return;
+    };
     let copy = BufferCopy::new(
-        BufferRange::new(src_buf, src_offset, num_bytes),
+        BufferRange::new(src_buf, src_off, num_bytes),
         dst_buf,
-        dst_offset,
+        dst_off,
     );
     let r = obj.state.host.copy_buffer(cmd, &copy);
     rec.record_op(r, ReplayOp::CopyBuffer(copy));
@@ -4460,6 +4611,12 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                     rec.record_err(Err(GpuError::OutOfRange));
                     return;
                 }
+                let Some(host_dst_base_off) =
+                    dst_base_off.checked_add(dst_res.state.inner.host_buffer_offset())
+                else {
+                    rec.record_err(Err(GpuError::OutOfRange));
+                    return;
+                };
                 let Some(staging_row_bytes) = extent.width.checked_mul(4) else {
                     rec.record_err(Err(GpuError::OutOfRange));
                     return;
@@ -4502,7 +4659,7 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                     staging_slice_pitch,
                     dst_res: Arc::clone(&dst_res.state.inner),
                     dst_buf_id: buf_id,
-                    dst_base_off,
+                    dst_base_off: host_dst_base_off,
                     dst_row_pitch: fp.row_pitch,
                     dst_slice_pitch,
                     extent,
@@ -4516,10 +4673,16 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                     extent,
                 }
             } else {
+                let Some(buffer_offset) =
+                    fp.offset.checked_add(dst_res.state.inner.host_buffer_offset())
+                else {
+                    rec.record_err(Err(GpuError::OutOfRange));
+                    return;
+                };
                 let slice_pitch = fp.row_pitch.saturating_mul(extent.height);
                 BufferTextureCopy {
                     buffer: buf_id,
-                    buffer_offset: fp.offset,
+                    buffer_offset,
                     row_pitch: fp.row_pitch,
                     slice_pitch,
                     texture: src_sub.at(src_offset),
@@ -4637,7 +4800,9 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                         v.checked_add(u64::from(src_offset.y).checked_mul(u64::from(fp.row_pitch))?)
                     })
                     .and_then(|v| v.checked_add(u64::from(src_offset.x).checked_mul(2)?));
-                let Some(src_base_off) = src_origin_off.and_then(|v| fp.offset.checked_add(v))
+                let Some(src_base_off) = src_origin_off
+                    .and_then(|v| fp.offset.checked_add(v))
+                    .and_then(|v| v.checked_add(src_res.state.inner.host_buffer_offset()))
                 else {
                     rec.record_err(Err(GpuError::OutOfRange));
                     return;
@@ -4727,10 +4892,16 @@ unsafe extern "win64" fn cmd_copy_texture_region(
                     extent,
                 }
             } else {
+                let Some(buffer_offset) =
+                    fp.offset.checked_add(src_res.state.inner.host_buffer_offset())
+                else {
+                    rec.record_err(Err(GpuError::OutOfRange));
+                    return;
+                };
                 let slice_pitch = fp.row_pitch.saturating_mul(extent.height);
                 BufferTextureCopy {
                     buffer: buf_id,
-                    buffer_offset: fp.offset,
+                    buffer_offset,
                     row_pitch: fp.row_pitch,
                     slice_pitch,
                     texture: dst_sub.at(Offset3::new(dst_x, dst_y, dst_z)),
@@ -4926,7 +5097,13 @@ unsafe extern "win64" fn cmd_copy_resource(
     match (dst.state.inner.handle, src.state.inner.handle) {
         (ResourceHandle::Buffer(dst_buf), ResourceHandle::Buffer(src_buf)) => {
             let size = dst.state.inner.desc.width.min(src.state.inner.desc.width);
-            let copy = BufferCopy::new(BufferRange::new(src_buf, 0, size), dst_buf, 0);
+            let dst_off = dst.state.inner.host_buffer_offset();
+            let src_off = src.state.inner.host_buffer_offset();
+            if dst_off.checked_add(size).is_none() || src_off.checked_add(size).is_none() {
+                rec.record_err(Err(GpuError::OutOfRange));
+                return;
+            }
+            let copy = BufferCopy::new(BufferRange::new(src_buf, src_off, size), dst_buf, dst_off);
             let r = obj.state.host.copy_buffer(cmd, &copy);
             rec.record_op(r, ReplayOp::CopyBuffer(copy));
         }
@@ -7856,6 +8033,7 @@ unsafe fn record_clear_uav(
                         && len.is_multiple_of(4)
                         && off.checked_add(len).is_some_and(|end| end <= buf_size)
                 });
+            let host_base_off = res.state.inner.host_buffer_offset();
             if can_fill_buffer {
                 let word = u32::from_le_bytes([
                     fill_bytes[0],
@@ -7876,7 +8054,11 @@ unsafe fn record_clear_uav(
                 let r = obj.state.host.barriers(cmd, &[barrier_to_dst]);
                 rec.record_op(r, ReplayOp::Barriers(vec![barrier_to_dst]));
                 for (off, len) in spans {
-                    let fill = BufferFill::new(dst_buf, off, len, word);
+                    let Some(dst_off) = off.checked_add(host_base_off) else {
+                        rec.record_err(Err(GpuError::OutOfRange));
+                        return;
+                    };
+                    let fill = BufferFill::new(dst_buf, dst_off, len, word);
                     let r = obj.state.host.fill_buffer(cmd, &fill);
                     rec.record_op(r, ReplayOp::FillBuffer(fill));
                 }
@@ -7946,8 +8128,12 @@ unsafe fn record_clear_uav(
                 let mut remaining = len;
                 while remaining > 0 {
                     let take = remaining.min(chunk_bytes);
+                    let Some(dst_cursor) = cursor.checked_add(host_base_off) else {
+                        rec.record_err(Err(GpuError::OutOfRange));
+                        return;
+                    };
                     let copy =
-                        BufferCopy::new(BufferRange::new(staging_id, 0, take), dst_buf, cursor);
+                        BufferCopy::new(BufferRange::new(staging_id, 0, take), dst_buf, dst_cursor);
                     let r = obj.state.host.copy_buffer(cmd, &copy);
                     rec.record_op(r, ReplayOp::CopyBuffer(copy));
                     cursor += take;
@@ -11366,6 +11552,8 @@ mod tests {
         deferred_waits: Mutex<Vec<(FenceId, u64)>>,
         import_align: Mutex<Option<u64>>,
         imported_descs: Mutex<Vec<(BufferId, BufferDesc)>>,
+        imported_ptrs: Mutex<Vec<(usize, u64)>>,
+        captured_buffer_copies: Mutex<Vec<BufferCopy>>,
         fail_wait_idle: AtomicBool,
         lifecycle_events: Mutex<Vec<&'static str>>,
         root_descriptor_calls: Mutex<Vec<RootDescriptor>>,
@@ -11389,6 +11577,8 @@ mod tests {
                 deferred_waits: Mutex::new(Vec::new()),
                 import_align: Mutex::new(None),
                 imported_descs: Mutex::new(Vec::new()),
+                imported_ptrs: Mutex::new(Vec::new()),
+                captured_buffer_copies: Mutex::new(Vec::new()),
                 fail_wait_idle: AtomicBool::new(false),
                 lifecycle_events: Mutex::new(Vec::new()),
                 root_descriptor_calls: Mutex::new(Vec::new()),
@@ -11464,6 +11654,10 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .push((id, *desc));
+            self.imported_ptrs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((host_ptr, desc.size));
             Ok(id)
         }
         fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
@@ -11613,6 +11807,10 @@ mod tests {
         }
         fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
             self.inner.copy_buffer(list, copy)?;
+            self.captured_buffer_copies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(*copy);
             self.record(list, "copy_buffer");
             Ok(())
         }
@@ -14298,5 +14496,201 @@ mod tests {
         drop(depth_res);
         drop(buf_res);
         drop(tex_res);
+    }
+
+    #[test]
+    fn uma_auto_importer_clamps_windows_and_isolates_slab_ownership() {
+        use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+        use crate::resource::ActiveHostImportRegistry;
+        use std::alloc::{Layout, alloc_zeroed, dealloc};
+
+        const ALIGN: usize = 4096;
+        const REGION_SIZE: usize = ALIGN * 8;
+        const PAGE_READWRITE: u32 = 0x04;
+
+        struct NoopPin;
+        impl GuestMemoryPin for NoopPin {}
+        struct OkPinner;
+        impl GuestMemoryPinner for OkPinner {
+            fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                Some(Box::new(NoopPin))
+            }
+        }
+
+        let layout = Layout::from_size_align(REGION_SIZE, ALIGN).unwrap();
+        let raw = unsafe { alloc_zeroed(layout) };
+        assert!(!raw.is_null());
+        let base = raw as usize;
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            (addr >= base && addr < base + REGION_SIZE).then_some(GuestVirtualAllocation {
+                allocation_base: base,
+                allocation_size: REGION_SIZE,
+                region_base: base,
+                region_size: REGION_SIZE,
+                committed: true,
+                protection: PAGE_READWRITE,
+            })
+        });
+        let host_impl = Arc::new(ReplayTestHost::new());
+        *host_impl.import_align.lock().unwrap() = Some(ALIGN as u64);
+        let host: Arc<dyn HostGpu> = host_impl.clone();
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let active_imports = Arc::new(ActiveHostImportRegistry::default());
+        let uma = UmaAutoImporter::new(
+            Arc::clone(&host),
+            Arc::clone(&buffer_addrs),
+            Some(query),
+            Some(Arc::new(OkPinner)),
+            true,
+        )
+        .with_active_host_imports(Arc::clone(&active_imports))
+        .with_max_window_for_test(REGION_SIZE as u64);
+
+        // Hold lower [base, base + 4096) and upper [base + 24576, base + 32768) reservations.
+        let _lower = active_imports.try_reserve(base, ALIGN).expect("lower");
+        let _upper = active_imports
+            .try_reserve(base + ALIGN * 6, ALIGN * 2)
+            .expect("upper");
+
+        // An auto-import inside the middle gap clamps to [base + 4096, base + 24576) with no
+        // import_overlap error.
+        let (slab_id, off, rem) = uma
+            .resolve_or_auto_import_buffer((base + ALIGN + 0x200) as u64, 128)
+            .expect("clamped auto import");
+        assert_eq!(off, 0x200);
+        assert_eq!(rem, (ALIGN * 5 - 0x200) as u64);
+        assert_eq!(
+            *host_impl.imported_ptrs.lock().unwrap(),
+            vec![(base + ALIGN, (ALIGN * 5) as u64)]
+        );
+
+        // Oversized request (> max_window) returns None so caller falls back to standalone import.
+        assert!(
+            uma.resolve_or_import_slab((base + ALIGN) as u64, REGION_SIZE as u64 + 1)
+                .is_none()
+        );
+
+        // Register an unrelated standalone buffer in buffer_addrs inside the lower reservation.
+        let foreign_buf = host
+            .create_buffer(&BufferDesc::new(
+                ALIGN as u64,
+                BufferUsage {
+                    copy_source: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+            .expect("foreign");
+        buffer_addrs.insert(base as u64, ALIGN as u64, foreign_buf);
+
+        // `resolve_or_import_slab` must NEVER alias `foreign_buf` (not owned by `uma`), and
+        // cannot reserve [base, base + ALIGN) because `_lower` owns it -> returns None.
+        assert!(uma.resolve_or_import_slab(base as u64, 256).is_none());
+        // Inside the owned slab it succeeds with exact offset.
+        assert_eq!(
+            uma.resolve_or_import_slab((base + ALIGN + 0x980) as u64, 208),
+            Some((slab_id, 0x980))
+        );
+
+        host.destroy_buffer(foreign_buf);
+        drop(uma);
+        unsafe { dealloc(raw, layout) };
+    }
+
+    #[test]
+    fn copy_buffer_and_copy_resource_honor_host_buffer_offset() {
+        use crate::resource::new_resource_with_aliased_host_import;
+        use crate::types::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, DXGI_FORMAT_UNKNOWN,
+            DXGI_SAMPLE_DESC,
+        };
+
+        let host_impl = Arc::new(ReplayTestHost::new());
+        let host: Arc<dyn HostGpu> = host_impl.clone();
+        let slab_id = host
+            .create_buffer(
+                &BufferDesc::new(
+                    4096,
+                    BufferUsage {
+                        copy_source: true,
+                        copy_dest: true,
+                        ..BufferUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Upload),
+            )
+            .expect("slab");
+        let tracker = crate::resource::UploadTracker::default();
+        let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+        let make_desc = |width: u64| D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let src = new_resource_with_aliased_host_import(
+            Arc::clone(&host),
+            ResourceHandle::Buffer(slab_id),
+            0x100,
+            make_desc(256),
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Upload,
+            0x5000_0100,
+            &tracker,
+            0x5000_0100,
+            Arc::clone(&owner),
+        );
+        let dst = new_resource_with_aliased_host_import(
+            Arc::clone(&host),
+            ResourceHandle::Buffer(slab_id),
+            0x500,
+            make_desc(128),
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Upload,
+            0x5000_0500,
+            &tracker,
+            0x5000_0500,
+            Arc::clone(&owner),
+        );
+        let cl = new_command_list(
+            Arc::clone(&host),
+            Arc::new(DescriptorRegistry::default()),
+            Arc::new(BufferAddressRegistry::default()),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("cmdlist");
+        let cl_ptr = cl.as_void_ptr();
+        unsafe {
+            cmd_copy_buffer_region(cl_ptr, dst.as_void_ptr(), 16, src.as_void_ptr(), 32, 64);
+            cmd_copy_resource(cl_ptr, dst.as_void_ptr(), src.as_void_ptr());
+        }
+        let recorded = host_impl.captured_buffer_copies.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].src.buffer, slab_id);
+        assert_eq!(recorded[0].src.offset, 0x100 + 32);
+        assert_eq!(recorded[0].src.size, 64);
+        assert_eq!(recorded[0].dst_buffer, slab_id);
+        assert_eq!(recorded[0].dst_offset, 0x500 + 16);
+        assert_eq!(recorded[1].src.offset, 0x100);
+        assert_eq!(recorded[1].src.size, 128);
+        assert_eq!(recorded[1].dst_offset, 0x500);
+
+        drop(cl);
+        drop(src);
+        drop(dst);
+        host.destroy_buffer(slab_id);
     }
 }
