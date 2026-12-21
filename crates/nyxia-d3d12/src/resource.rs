@@ -1568,6 +1568,98 @@ impl XboxTextureGuestBacking {
 
         Ok(total_guest_bytes)
     }
+
+    /// Compare guest UMA memory against the last flushed snapshot (or check for any non-zero byte
+    /// when never flushed) and asynchronously upload only dirty subresources.
+    ///
+    /// Never holds `upload_state` across [`Self::upload_subresources`]. Returns `0` with zero GPU
+    /// work when the range is unreadable or all subresources are clean.
+    pub(crate) fn upload_dirty_subresources(&self, host: &Arc<dyn HostGpu>) -> GpuResult<u64> {
+        if self.layout.total_size == 0
+            || !is_committed_readable_guest_range(
+                &self.query,
+                self.base_addr as u64,
+                self.layout.total_size as u64,
+            )
+        {
+            return Ok(0);
+        }
+        let dirty_subs: Vec<usize> = {
+            let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+            // SAFETY: `is_committed_readable_guest_range` verified that
+            // `[self.base_addr .. self.base_addr + self.layout.total_size)` is committed, readable,
+            // and bounded by `isize::MAX`.
+            let guest_bytes = unsafe {
+                std::slice::from_raw_parts(self.base_addr as *const u8, self.layout.total_size)
+            };
+            match st.last_flushed.as_ref() {
+                Some(prev) if prev.len() == self.layout.total_size => self
+                    .layout
+                    .subresources
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, sub)| {
+                        let range = sub.offset..sub.offset + sub.size;
+                        (guest_bytes[range.clone()] != prev[range]).then_some(idx)
+                    })
+                    .collect(),
+                _ => self
+                    .layout
+                    .subresources
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, sub)| {
+                        let range = sub.offset..sub.offset + sub.size;
+                        has_any_nonzero_byte(&guest_bytes[range]).then_some(idx)
+                    })
+                    .collect(),
+            }
+        };
+        if dirty_subs.is_empty() {
+            return Ok(0);
+        }
+        self.upload_subresources(host, &dirty_subs)
+    }
+
+    /// Wait for any pending upload submissions and destroy staging buffers and the lazy timeline
+    /// fence.
+    ///
+    /// Returns `true` when all host upload resources were destroyed and the owning texture may be
+    /// safely destroyed, or `false` if waiting failed so the caller must leave the texture alive.
+    pub(crate) fn destroy_host_resources(&self, host: &dyn HostGpu) -> bool {
+        let (fence, last_val, pending) = {
+            let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                st.fence.take(),
+                st.last_submitted_value,
+                std::mem::take(&mut st.pending_staging),
+            )
+        };
+        if let Some(fence_id) = fence {
+            let can_destroy = if last_val > 0 {
+                host.wait_fence(fence_id, last_val, None).is_ok()
+            } else {
+                true
+            };
+            if can_destroy {
+                for (_, buf_id) in pending {
+                    host.destroy_buffer(buf_id);
+                }
+                host.destroy_fence(fence_id);
+                true
+            } else {
+                // If waiting failed, leave in-flight staging buffers, fence, and texture alive.
+                false
+            }
+        } else if last_val == 0 {
+            for (_, buf_id) in pending {
+                host.destroy_buffer(buf_id);
+            }
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Shared inner resource state so `ID3D12CommandQueue::ExecuteCommandLists` can
@@ -2318,40 +2410,7 @@ impl Drop for ResourceInner {
                 }
                 let mut can_destroy_texture = true;
                 if let Some(backing) = self.xbox_texture_backing.take() {
-                    let (fence, last_val, pending) = {
-                        let mut st = backing
-                            .upload_state
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        (
-                            st.fence.take(),
-                            st.last_submitted_value,
-                            std::mem::take(&mut st.pending_staging),
-                        )
-                    };
-                    if let Some(fence_id) = fence {
-                        let can_destroy = if last_val > 0 {
-                            self.host.wait_fence(fence_id, last_val, None).is_ok()
-                        } else {
-                            true
-                        };
-                        if can_destroy {
-                            for (_, buf_id) in pending {
-                                self.host.destroy_buffer(buf_id);
-                            }
-                            self.host.destroy_fence(fence_id);
-                        } else {
-                            // If waiting failed, leave in-flight staging buffers, fence, and
-                            // texture alive.
-                            can_destroy_texture = false;
-                        }
-                    } else if last_val == 0 {
-                        for (_, buf_id) in pending {
-                            self.host.destroy_buffer(buf_id);
-                        }
-                    } else {
-                        can_destroy_texture = false;
-                    }
+                    can_destroy_texture = backing.destroy_host_resources(self.host.as_ref());
                 }
                 if let Some(dual) = self.dual_depth_uav.take() {
                     let companions = {

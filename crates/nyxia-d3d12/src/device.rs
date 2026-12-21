@@ -93,20 +93,21 @@ use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature
 use crate::shader::ShaderCache;
 use crate::shader_cache::new_shader_cache_session;
 use crate::trace::{
-    CreateResourceFailureDiag, DepthUavViewDiag, PsoDiagEvent, PsoFailureCategory, PsoTraceStage,
-    ResourceHeapDiag, ResourceInitialSpecDiag, classify_host_pipeline_error,
-    classify_shader_bridge_error, d3d12_trace_enabled, is_depth_or_typeless_texture,
-    next_pso_ordinal, record_successful_compute_pso, record_successful_graphics_pso,
+    CreateResourceFailureDiag, DepthUavViewDiag, PsoDiagEvent, PsoFailureCategory,
+    PsoHostErrDetail, PsoTraceStage, ResourceHeapDiag, ResourceInitialSpecDiag,
+    XboxCreateSrvXInlineMeta, classify_host_pipeline_error, classify_shader_bridge_error,
+    d3d12_trace_enabled, is_depth_or_typeless_texture, next_pso_ordinal,
+    record_successful_compute_pso, record_successful_graphics_pso,
     snapshot_gpu_execution_milestones, trace_create_command_signature,
     trace_create_descriptor_heap, trace_create_pipeline_state, trace_create_pipeline_state_slot,
     trace_create_query_heap, trace_create_reserved_resource2, trace_create_resource_failure,
     trace_create_root_signature_failure, trace_create_sampler2, trace_create_shader_cache_session,
     trace_depth_uav_view, trace_device_slot, trace_open_existing_heap_from_address, trace_pso_diag,
-    trace_pso_slow_compile, trace_pso_spirv_budget_exceeded, trace_rtv_dsv_create,
-    trace_va_translate_miss_with_span, trace_xbox_create_command_list,
+    trace_pso_host_err_detail, trace_pso_slow_compile, trace_pso_spirv_budget_exceeded,
+    trace_rtv_dsv_create, trace_va_translate_miss_with_span, trace_xbox_create_command_list,
     trace_xbox_create_command_queue, trace_xbox_create_committed_resource3,
     trace_xbox_create_compute_pipeline_state_x, trace_xbox_create_placed_resource_x,
-    trace_xbox_create_sampler_x, trace_xbox_create_shader_resource_view_x,
+    trace_xbox_create_sampler_x, trace_xbox_create_shader_resource_view_x_with_meta,
     trace_xbox_create_unordered_access_view_x, trace_xbox_get_resource_allocation_info1,
     trace_xbox_map_virtual_memory_x, trace_xbox_schedule_frame_event_x,
     trace_xbox_set_frame_interval_x,
@@ -944,8 +945,10 @@ pub struct DeviceState {
     pub texture_addrs: Arc<TextureAddressRegistry>,
     /// Live Xbox slot-133 dual depth+UAV companion texture states keyed by primary `depth_id`.
     pub dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
-    /// Device-owned textures synthesized inline by Xbox-origin `CreateShaderResourceViewX`.
-    pub(crate) xbox_inline_textures: Mutex<HashMap<InlineTextureKey, TextureVaEntry>>,
+    /// Device-owned textures synthesized inline by Xbox-origin `CreateShaderResourceViewX` and
+    /// `CreateUnorderedAccessViewX`, paired with their optional guest UMA upload backing.
+    pub(crate) xbox_inline_textures:
+        Mutex<HashMap<InlineTextureKey, (TextureVaEntry, Option<Arc<XboxTextureGuestBacking>>)>>,
     /// Device-owned texture views created over `xbox_inline_textures`, destroyed before them on drop.
     pub(crate) xbox_inline_texture_views: Mutex<Vec<TextureViewId>>,
     /// Optional host event signaler for `ID3D12Fence::SetEventOnCompletion`.
@@ -999,8 +1002,13 @@ impl Drop for DeviceState {
                 for view in inline_views.drain(..) {
                     self.host.destroy_texture_view(view);
                 }
-                for (_, entry) in inline_textures.drain() {
-                    self.host.destroy_texture(entry.texture_id);
+                for (_, (entry, backing)) in inline_textures.drain() {
+                    let can_destroy = backing
+                        .as_ref()
+                        .is_none_or(|b| b.destroy_host_resources(&*self.host));
+                    if can_destroy {
+                        self.host.destroy_texture(entry.texture_id);
+                    }
                 }
             } else {
                 inline_views.clear();
@@ -2733,7 +2741,24 @@ unsafe fn create_graphics_pipeline_state_object_with_budget(
         Err(err) => {
             if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us)
             {
+                let err_name = classify_host_pipeline_error(&err);
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                let mut rt_fmt_names = [""; 8];
+                let rt_len = render_targets.len().min(rt_fmt_names.len());
+                for (dst, rt) in rt_fmt_names[..rt_len]
+                    .iter_mut()
+                    .zip(&render_targets[..rt_len])
+                {
+                    *dst = format_name(rt.format);
+                }
+                trace_pso_host_err_detail(&PsoHostErrDetail {
+                    ordinal: ord,
+                    vs_sg: vs_subgroup_size,
+                    ps_sg: ps_subgroup_size,
+                    rt_formats: &rt_fmt_names[..rt_len],
+                    dsv_format: depth_format.map(format_name),
+                    err: err_name,
+                });
                 trace_pso_diag(PsoDiagEvent {
                     ordinal: ord,
                     stage: PsoTraceStage::Vertex,
@@ -2749,7 +2774,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget(
                     duration_us: ps_us,
                     cache_hit: ps_cache_hit,
                     category: PsoFailureCategory::HostPipelineError,
-                    error: classify_host_pipeline_error(&err),
+                    error: err_name,
                     ok_count,
                 });
             }
@@ -8116,6 +8141,7 @@ unsafe fn xbox_create_sampler_x_inner(
 struct XboxCreateSrvXTrace {
     desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC_X>,
     status: &'static str,
+    inline_meta: Option<XboxCreateSrvXInlineMeta>,
 }
 
 nyxia_guest_fn! {
@@ -8141,6 +8167,7 @@ unsafe extern "win64" fn dev_xbox_create_shader_resource_view_x(
     let mut trace = XboxCreateSrvXTrace {
         desc: None,
         status: "skipped-invalid-device",
+        inline_meta: None,
     };
     // SAFETY: Pointer validation happens inside the inner helper; trailing stack args are ignored.
     let hr = unsafe {
@@ -8152,7 +8179,14 @@ unsafe extern "win64" fn dev_xbox_create_shader_resource_view_x(
             &mut trace,
         )
     };
-    trace_xbox_create_shader_resource_view_x(this, trace.desc.as_ref(), dest, trace.status, hr);
+    trace_xbox_create_shader_resource_view_x_with_meta(
+        this,
+        trace.desc.as_ref(),
+        dest,
+        trace.status,
+        hr,
+        trace.inline_meta,
+    );
     hr
 }
 }
@@ -8379,7 +8413,7 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
                 E_FAIL
             };
         }
-        let (entry, is_inline) = match resolve_or_create_xbox_texture(
+        let (entry, is_inline, uploaded_bytes) = match resolve_or_create_xbox_texture(
             &dev.state,
             &res_desc,
             srv_desc.gpu_virtual_address,
@@ -8404,6 +8438,11 @@ unsafe fn xbox_create_shader_resource_view_x_inner(
                 return S_OK;
             }
         };
+        trace.inline_meta = Some(XboxCreateSrvXInlineMeta {
+            inline: is_inline,
+            layout: res_desc.layout,
+            uploaded: uploaded_bytes,
+        });
         let dual = dev
             .state
             .dual_depth_uav_textures
@@ -8848,7 +8887,7 @@ fn resolve_or_create_xbox_texture(
     guest_va: u64,
     desc_format: DXGI_FORMAT,
     require_uav: bool,
-) -> Result<(TextureVaEntry, bool), &'static str> {
+) -> Result<(TextureVaEntry, bool, u64), &'static str> {
     if let Some(entry) = state.texture_addrs.resolve(guest_va) {
         if texture_va_entry_matches(&entry, res_desc) {
             let is_dual = state
@@ -8868,7 +8907,7 @@ fn resolve_or_create_xbox_texture(
                     return Err("unsupported_usage");
                 }
             }
-            return Ok((entry, false));
+            return Ok((entry, false, 0));
         }
     }
     let Some(expanded_mips) = expanded_texture_mip_levels(res_desc) else {
@@ -8922,8 +8961,22 @@ fn resolve_or_create_xbox_texture(
         .xbox_inline_textures
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if let Some(&cached) = cache.get(&key) {
-        return Ok((cached, true));
+    if let Some((cached, backing)) = cache.get(&key).cloned() {
+        // Release the inline cache mutex before submitting any GPU upload.
+        drop(cache);
+        let uploaded = backing
+            .as_ref()
+            .and_then(|b| b.upload_dirty_subresources(&state.host).ok())
+            .unwrap_or(0);
+        return Ok((cached, true, uploaded));
+    }
+    let backing_spec = state.virtual_allocation_query.as_ref().and_then(|query| {
+        let base_addr = usize::try_from(guest_va).ok().filter(|&a| a != 0)?;
+        let layout = compute_xbox_texture_layout(&gantry_rd)?;
+        Some((base_addr, layout, query.clone()))
+    });
+    if backing_spec.is_some() {
+        tex_desc.usage.copy_dest = true;
     }
     let Ok(tex_id) = state.host.create_texture(&tex_desc) else {
         return Err("host-create-failed");
@@ -8937,8 +8990,41 @@ fn resolve_or_create_xbox_texture(
         depth_or_array: key.depth_or_array,
         mip_levels: key.mip_levels,
     };
-    cache.insert(key, entry);
-    Ok((entry, true))
+    let backing = backing_spec.map(|(base_addr, layout, query)| {
+        Arc::new(XboxTextureGuestBacking::new(
+            base_addr,
+            layout,
+            query,
+            gantry_rd.format,
+            format,
+            tex_id,
+            tex_desc.initial_state,
+        ))
+    });
+    cache.insert(key, (entry, backing.clone()));
+    // Release the inline cache mutex before submitting any GPU upload.
+    drop(cache);
+    let uploaded = if let Some(ref b) = backing
+        && is_committed_readable_guest_range(
+            &b.query,
+            b.base_addr as u64,
+            b.layout.total_size as u64,
+        ) {
+        // SAFETY: `is_committed_readable_guest_range` verified that
+        // `[b.base_addr .. b.base_addr + b.layout.total_size)` is committed, readable, and
+        // bounded by `isize::MAX`.
+        let guest_bytes =
+            unsafe { std::slice::from_raw_parts(b.base_addr as *const u8, b.layout.total_size) };
+        if has_any_nonzero_byte(guest_bytes) {
+            let all_subs: Vec<usize> = (0..b.layout.subresources.len()).collect();
+            b.upload_subresources(&state.host, &all_subs).unwrap_or(0)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    Ok((entry, true, uploaded))
 }
 
 struct XboxCreateUavXTrace {
@@ -9184,7 +9270,7 @@ unsafe fn xbox_create_unordered_access_view_x_inner(
             }
             return;
         }
-        let (entry, is_inline) = match resolve_or_create_xbox_texture(
+        let (entry, is_inline, _uploaded_bytes) = match resolve_or_create_xbox_texture(
             &dev.state,
             &res_desc,
             uav_desc.gpu_virtual_address,
@@ -23344,5 +23430,637 @@ mod tests {
         drop(dev2);
         // SAFETY: all COM objects and host imports referencing `backing` have been dropped.
         unsafe { dealloc(backing, layout) };
+    }
+
+    #[test]
+    fn xbox_inline_srv_x_uploads_dirty_refreshes_and_cleans_up_on_drop() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::com::IID_ID3D12DESCRIPTOR_HEAP;
+        use gantry_host_api::command::{
+            Barrier as GBarrier, BufferCopy, BufferFill, BufferTextureCopy, CommandListKind,
+            DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView,
+            RenderPassDesc, RootConstants, RootDescriptor, ScissorRect, SubmitDesc, TextureCopy,
+            VertexBufferView, Viewport,
+        };
+        use gantry_host_api::descriptor::{
+            Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+        };
+        use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+        use gantry_host_api::mock::MockHost;
+        use gantry_host_api::pipeline::{
+            ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc,
+        };
+        use gantry_host_api::resource::{
+            BufferDesc, MemoryHeapDesc, TextureDesc as GTextureDesc, TextureViewDesc,
+        };
+        use gantry_host_api::swapchain::{
+            AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo,
+        };
+        use gantry_host_api::{
+            BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuAddress,
+            GpuResult, GraphicsPipelineId, HeapId, HostGpu, MappedRange, RootSignatureId,
+            SwapchainId, TextureId, TextureViewId,
+        };
+
+        #[derive(Default)]
+        struct InlineTexOps {
+            created_textures: Vec<GTextureDesc>,
+            destroyed_textures: Vec<TextureId>,
+            created_views: Vec<TextureViewId>,
+            destroyed_views: Vec<TextureViewId>,
+            created_buffers: Vec<BufferId>,
+            destroyed_buffers: Vec<BufferId>,
+            created_fences: Vec<FenceId>,
+            destroyed_fences: Vec<FenceId>,
+            b2t_copies: Vec<(u32, Vec<u8>)>, // (base_mip, first row bytes)
+            wait_idle_calls: u32,
+        }
+
+        struct InlineTexHost {
+            inner: MockHost,
+            ops: Arc<Mutex<InlineTexOps>>,
+        }
+
+        impl InlineTexHost {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    inner: MockHost::new(),
+                    ops: Arc::new(Mutex::new(InlineTexOps::default())),
+                })
+            }
+        }
+
+        impl HostGpu for InlineTexHost {
+            fn adapter_info(&self) -> &AdapterInfo {
+                self.inner.adapter_info()
+            }
+            fn device_info(&self) -> DeviceInfo {
+                self.inner.device_info()
+            }
+            fn features(&self) -> &Features {
+                self.inner.features()
+            }
+            fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                let id = self.inner.create_buffer(desc)?;
+                self.ops.lock().unwrap().created_buffers.push(id);
+                Ok(id)
+            }
+            fn destroy_buffer(&self, buffer: BufferId) {
+                self.ops.lock().unwrap().destroyed_buffers.push(buffer);
+                self.inner.destroy_buffer(buffer);
+            }
+            fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+                self.inner.buffer_desc(buffer)
+            }
+            fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+                self.inner.buffer_address(buffer)
+            }
+            fn map_buffer(
+                &self,
+                buffer: BufferId,
+                offset: u64,
+                size: u64,
+            ) -> GpuResult<MappedRange<'_>> {
+                self.inner.map_buffer(buffer, offset, size)
+            }
+            fn unmap_buffer(&self, range: MappedRange<'_>) {
+                self.inner.unmap_buffer(range);
+            }
+            fn create_texture(&self, desc: &GTextureDesc) -> GpuResult<TextureId> {
+                self.ops.lock().unwrap().created_textures.push(desc.clone());
+                self.inner.create_texture(desc)
+            }
+            fn destroy_texture(&self, texture: TextureId) {
+                self.ops.lock().unwrap().destroyed_textures.push(texture);
+                self.inner.destroy_texture(texture);
+            }
+            fn texture_desc(&self, texture: TextureId) -> GpuResult<GTextureDesc> {
+                self.inner.texture_desc(texture)
+            }
+            fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+                let id = self.inner.create_texture_view(desc)?;
+                self.ops.lock().unwrap().created_views.push(id);
+                Ok(id)
+            }
+            fn destroy_texture_view(&self, view: TextureViewId) {
+                self.ops.lock().unwrap().destroyed_views.push(view);
+                self.inner.destroy_texture_view(view);
+            }
+            fn create_descriptor_heap(
+                &self,
+                desc: &DescriptorHeapDesc,
+            ) -> GpuResult<DescriptorHeapId> {
+                self.inner.create_descriptor_heap(desc)
+            }
+            fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+                self.inner.destroy_descriptor_heap(heap);
+            }
+            fn write_descriptors(
+                &self,
+                heap: DescriptorHeapId,
+                start: u32,
+                descriptors: &[Descriptor],
+            ) -> GpuResult<()> {
+                self.inner.write_descriptors(heap, start, descriptors)
+            }
+            fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+                self.inner.copy_descriptors(copies)
+            }
+            fn descriptors_written(&self, range: DescriptorRange) {
+                self.inner.descriptors_written(range);
+            }
+            fn create_root_signature(
+                &self,
+                desc: &RootSignatureDesc<'_>,
+            ) -> GpuResult<RootSignatureId> {
+                self.inner.create_root_signature(desc)
+            }
+            fn destroy_root_signature(&self, sig: RootSignatureId) {
+                self.inner.destroy_root_signature(sig);
+            }
+            fn create_graphics_pipeline(
+                &self,
+                desc: &GraphicsPipelineDesc<'_>,
+            ) -> GpuResult<GraphicsPipelineId> {
+                self.inner.create_graphics_pipeline(desc)
+            }
+            fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+                self.inner.destroy_graphics_pipeline(pipeline);
+            }
+            fn create_compute_pipeline(
+                &self,
+                desc: &ComputePipelineDesc<'_>,
+            ) -> GpuResult<ComputePipelineId> {
+                self.inner.create_compute_pipeline(desc)
+            }
+            fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+                self.inner.destroy_compute_pipeline(pipeline);
+            }
+            fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+                self.inner.create_command_list(kind)
+            }
+            fn destroy_command_list(&self, list: CommandListId) {
+                self.inner.destroy_command_list(list);
+            }
+            fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.begin_command_list(list)
+            }
+            fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_command_list(list)
+            }
+            fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.reset_command_list(list)
+            }
+            fn barriers(&self, list: CommandListId, barriers: &[GBarrier]) -> GpuResult<()> {
+                self.inner.barriers(list, barriers)
+            }
+            fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+                self.inner.copy_buffer(list, copy)
+            }
+            fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+                self.inner.copy_texture(list, copy)
+            }
+            fn copy_buffer_to_texture(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                let row_bytes = (copy.extent.width * 4) as usize;
+                let mut bytes = vec![0u8; row_bytes];
+                if let Ok(mut mapped) =
+                    self.inner
+                        .map_buffer(copy.buffer, copy.buffer_offset, row_bytes as u64)
+                {
+                    let _ = mapped.read(0, &mut bytes);
+                    self.inner.unmap_buffer(mapped);
+                }
+                self.ops
+                    .lock()
+                    .unwrap()
+                    .b2t_copies
+                    .push((copy.texture.subresource.base_mip, bytes));
+                self.inner.copy_buffer_to_texture(list, copy)
+            }
+            fn copy_texture_to_buffer(
+                &self,
+                list: CommandListId,
+                copy: &BufferTextureCopy,
+            ) -> GpuResult<()> {
+                self.inner.copy_texture_to_buffer(list, copy)
+            }
+            fn fill_buffer(&self, list: CommandListId, fill: &BufferFill) -> GpuResult<()> {
+                self.inner.fill_buffer(list, fill)
+            }
+            fn clear_render_target(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                color: [f32; 4],
+            ) -> GpuResult<()> {
+                self.inner.clear_render_target(list, view, color)
+            }
+            fn clear_depth_stencil(
+                &self,
+                list: CommandListId,
+                view: TextureViewId,
+                depth: f32,
+                stencil: u8,
+            ) -> GpuResult<()> {
+                self.inner.clear_depth_stencil(list, view, depth, stencil)
+            }
+            fn begin_render_pass(
+                &self,
+                list: CommandListId,
+                desc: &RenderPassDesc<'_>,
+            ) -> GpuResult<()> {
+                self.inner.begin_render_pass(list, desc)
+            }
+            fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+                self.inner.end_render_pass(list)
+            }
+            fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+                self.inner.set_viewports(list, viewports)
+            }
+            fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+                self.inner.set_scissors(list, scissors)
+            }
+            fn bind_graphics_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: GraphicsPipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_graphics_pipeline(list, pipeline)
+            }
+            fn bind_compute_pipeline(
+                &self,
+                list: CommandListId,
+                pipeline: ComputePipelineId,
+            ) -> GpuResult<()> {
+                self.inner.bind_compute_pipeline(list, pipeline)
+            }
+            fn set_root_constants(
+                &self,
+                list: CommandListId,
+                constants: RootConstants<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_root_constants(list, constants)
+            }
+            fn set_root_descriptor(
+                &self,
+                list: CommandListId,
+                descriptor: RootDescriptor,
+            ) -> GpuResult<()> {
+                self.inner.set_root_descriptor(list, descriptor)
+            }
+            fn set_descriptor_table(
+                &self,
+                list: CommandListId,
+                table: DescriptorTable<'_>,
+            ) -> GpuResult<()> {
+                self.inner.set_descriptor_table(list, table)
+            }
+            fn set_vertex_buffers(
+                &self,
+                list: CommandListId,
+                first_slot: u32,
+                views: &[VertexBufferView],
+            ) -> GpuResult<()> {
+                self.inner.set_vertex_buffers(list, first_slot, views)
+            }
+            fn set_index_buffer(
+                &self,
+                list: CommandListId,
+                view: IndexBufferView,
+            ) -> GpuResult<()> {
+                self.inner.set_index_buffer(list, view)
+            }
+            fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+                self.inner.draw(list, args)
+            }
+            fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+                self.inner.draw_indexed(list, args)
+            }
+            fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+                self.inner.dispatch(list, args)
+            }
+            fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+                let id = self.inner.create_fence(initial_value)?;
+                self.ops.lock().unwrap().created_fences.push(id);
+                Ok(id)
+            }
+            fn destroy_fence(&self, fence: FenceId) {
+                self.ops.lock().unwrap().destroyed_fences.push(fence);
+                self.inner.destroy_fence(fence);
+            }
+            fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+                self.inner.fence_value(fence)
+            }
+            fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+                self.inner.submit(desc)
+            }
+            fn wait_fence(
+                &self,
+                fence: FenceId,
+                value: u64,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<()> {
+                self.inner.wait_fence(fence, value, timeout_ns)
+            }
+            fn wait_idle(&self) -> GpuResult<()> {
+                self.ops.lock().unwrap().wait_idle_calls += 1;
+                self.inner.wait_idle()
+            }
+            fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+                self.inner.create_swapchain(desc)
+            }
+            fn destroy_swapchain(&self, swapchain: SwapchainId) {
+                self.inner.destroy_swapchain(swapchain);
+            }
+            fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+                self.inner.swapchain_info(swapchain)
+            }
+            fn acquire_next_image(
+                &self,
+                swapchain: SwapchainId,
+                timeout_ns: Option<u64>,
+            ) -> GpuResult<AcquiredImage> {
+                self.inner.acquire_next_image(swapchain, timeout_ns)
+            }
+            fn present(
+                &self,
+                swapchain: SwapchainId,
+                image: AcquiredImage,
+            ) -> GpuResult<PresentResult> {
+                self.inner.present(swapchain, image)
+            }
+            fn resize_swapchain(
+                &self,
+                swapchain: SwapchainId,
+                width: u32,
+                height: u32,
+            ) -> GpuResult<SwapchainInfo> {
+                self.inner.resize_swapchain(swapchain, width, height)
+            }
+            fn create_reserved_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+                self.inner.create_reserved_buffer(desc)
+            }
+            fn create_reserved_texture(&self, desc: &GTextureDesc) -> GpuResult<TextureId> {
+                self.inner.create_reserved_texture(desc)
+            }
+            fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+                self.inner.create_heap(desc)
+            }
+            fn destroy_heap(&self, heap: HeapId) {
+                self.inner.destroy_heap(heap);
+            }
+            fn create_placed_buffer(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &BufferDesc,
+            ) -> GpuResult<BufferId> {
+                self.inner.create_placed_buffer(heap, offset, desc)
+            }
+            fn create_placed_texture(
+                &self,
+                heap: HeapId,
+                offset: u64,
+                desc: &GTextureDesc,
+            ) -> GpuResult<TextureId> {
+                self.inner.create_placed_texture(heap, offset, desc)
+            }
+        }
+
+        // 2x1 RGBA8 with 2 mips (mip 0 = 8 bytes at offset 0, mip 1 = 4 bytes at offset 8).
+        let mut guest_nonzero = vec![0u8; 4096];
+        guest_nonzero[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        guest_nonzero[8..12].copy_from_slice(&[9, 10, 11, 12]);
+        let mut guest_zero = vec![0u8; 4096];
+        let ranges = vec![
+            (guest_nonzero.as_ptr() as usize, guest_nonzero.len()),
+            (guest_zero.as_ptr() as usize, guest_zero.len()),
+        ];
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr| {
+            ranges.iter().find_map(|&(base, len)| {
+                (addr >= base && addr < base + len).then_some(
+                    crate::exports::GuestVirtualAllocation {
+                        allocation_base: base,
+                        allocation_size: len,
+                        region_base: base,
+                        region_size: len,
+                        committed: true,
+                        protection: 0x04,
+                    },
+                )
+            })
+        });
+
+        let host = InlineTexHost::new();
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let dev = create_device_with_callbacks_and_origin(
+            host_dyn,
+            None,
+            Some(query),
+            None,
+            None,
+            None,
+            DeviceOrigin::Xbox,
+        );
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 4,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        };
+        let mut heap_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                dev_create_descriptor_heap(
+                    dev.as_void_ptr(),
+                    &heap_desc,
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut heap_ptr,
+                )
+            },
+            S_OK
+        );
+        let dest = unsafe {
+            let heap = crate::heap::ID3D12DescriptorHeap::from_raw(heap_ptr).unwrap();
+            D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: heap.state.entry.cpu_base(),
+            }
+        };
+
+        let rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 2,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 2,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let srv_nonzero = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            first_element_or_mip: 0,
+            num_elements_or_mips: 2,
+            gpu_virtual_address: guest_nonzero.as_ptr() as u64,
+            ..Default::default()
+        };
+
+        // 1. Initial creation uploads both mips with exact guest bytes and sets copy_dest = true.
+        let mut trace = XboxCreateSrvXTrace {
+            desc: None,
+            status: "",
+            inline_meta: None,
+        };
+        let hr = unsafe {
+            xbox_create_shader_resource_view_x_inner(
+                dev.as_void_ptr(),
+                &rd,
+                &srv_nonzero,
+                dest,
+                &mut trace,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert_eq!(trace.status, "written");
+        assert_eq!(
+            trace.inline_meta,
+            Some(XboxCreateSrvXInlineMeta {
+                inline: true,
+                layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                uploaded: 12,
+            })
+        );
+        {
+            let ops = host.ops.lock().unwrap();
+            assert_eq!(ops.created_textures.len(), 1);
+            assert!(ops.created_textures[0].usage.copy_dest);
+            assert_eq!(
+                ops.b2t_copies,
+                vec![(0, vec![1, 2, 3, 4, 5, 6, 7, 8]), (1, vec![9, 10, 11, 12]),]
+            );
+        }
+
+        // 2. Clean cache hit skips GPU upload entirely.
+        host.ops.lock().unwrap().b2t_copies.clear();
+        let mut trace = XboxCreateSrvXTrace {
+            desc: None,
+            status: "",
+            inline_meta: None,
+        };
+        assert_eq!(
+            unsafe {
+                xbox_create_shader_resource_view_x_inner(
+                    dev.as_void_ptr(),
+                    &rd,
+                    &srv_nonzero,
+                    dest,
+                    &mut trace,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(trace.inline_meta.unwrap().uploaded, 0);
+        assert!(host.ops.lock().unwrap().b2t_copies.is_empty());
+
+        // 3. Mutating only mip 1 re-uploads only mip 1 with updated bytes.
+        guest_nonzero[8..12].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let mut trace = XboxCreateSrvXTrace {
+            desc: None,
+            status: "",
+            inline_meta: None,
+        };
+        assert_eq!(
+            unsafe {
+                xbox_create_shader_resource_view_x_inner(
+                    dev.as_void_ptr(),
+                    &rd,
+                    &srv_nonzero,
+                    dest,
+                    &mut trace,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(trace.inline_meta.unwrap().uploaded, 4);
+        assert_eq!(
+            host.ops.lock().unwrap().b2t_copies,
+            vec![(1, vec![0xAA, 0xBB, 0xCC, 0xDD])]
+        );
+
+        // 4. All-zero initial inline texture skips initial upload and uploads once mutated.
+        host.ops.lock().unwrap().b2t_copies.clear();
+        let srv_zero = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            gpu_virtual_address: guest_zero.as_ptr() as u64,
+            ..srv_nonzero
+        };
+        let mut trace = XboxCreateSrvXTrace {
+            desc: None,
+            status: "",
+            inline_meta: None,
+        };
+        assert_eq!(
+            unsafe {
+                xbox_create_shader_resource_view_x_inner(
+                    dev.as_void_ptr(),
+                    &rd,
+                    &srv_zero,
+                    dest,
+                    &mut trace,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(trace.inline_meta.unwrap().uploaded, 0);
+        assert!(host.ops.lock().unwrap().b2t_copies.is_empty());
+
+        guest_zero[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        let mut trace = XboxCreateSrvXTrace {
+            desc: None,
+            status: "",
+            inline_meta: None,
+        };
+        assert_eq!(
+            unsafe {
+                xbox_create_shader_resource_view_x_inner(
+                    dev.as_void_ptr(),
+                    &rd,
+                    &srv_zero,
+                    dest,
+                    &mut trace,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(trace.inline_meta.unwrap().uploaded, 8);
+        assert_eq!(
+            host.ops.lock().unwrap().b2t_copies,
+            vec![(0, vec![0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0])]
+        );
+
+        // 5. DeviceState::drop waits idle and cleans up views, staging buffers, fences, and textures.
+        unsafe {
+            let vtbl = *(heap_ptr as *const *const IUnknownVtbl);
+            ((*vtbl).release)(heap_ptr);
+        }
+        drop(dev);
+        let ops = host.ops.lock().unwrap();
+        assert!(ops.wait_idle_calls >= 1);
+        assert_eq!(ops.destroyed_textures.len(), ops.created_textures.len());
+        assert_eq!(ops.destroyed_views.len(), ops.created_views.len());
+        assert_eq!(ops.destroyed_buffers.len(), ops.created_buffers.len());
+        assert_eq!(ops.destroyed_fences.len(), ops.created_fences.len());
+        assert!(!ops.created_fences.is_empty());
+        assert!(!ops.created_buffers.is_empty());
     }
 }
