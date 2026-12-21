@@ -13110,8 +13110,13 @@ fn xbox_vs_windows_copy_descriptors_shader_visible_source() {
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             );
         }
-        let expected_slot =
-            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(buf_addr, 256)));
+        let expected_slot = if origin == DeviceOrigin::Xbox {
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::structured(
+                buf_addr, 256, 16,
+            )))
+        } else {
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(BufferView::raw(buf_addr, 256)))
+        };
         if origin == DeviceOrigin::Windows {
             assert_eq!(host.copy_count(), 0);
             assert_eq!(
@@ -13191,7 +13196,7 @@ fn xbox_direct_memcpy_table_bindless_uav_and_clear() {
         .unwrap();
     let buf_addr = host.buffer_address(buf_id).unwrap();
     dev.state.buffer_addrs.insert(buf_addr, 512, buf_id);
-    let cbv_desc = Descriptor::Buffer(BufferView::raw(buf_addr, 256));
+    let cbv_desc = Descriptor::Buffer(BufferView::structured(buf_addr, 256, 16));
     write_test_cbv(&dev, buf_addr, 256, staging.state.entry.cpu_base());
 
     // Create a 2D array UAV with non-zero mip/layer metadata on staging slot 1.
@@ -13275,7 +13280,7 @@ fn xbox_direct_memcpy_table_bindless_uav_and_clear() {
     }
     // Persistent CBV created directly in placed slot 4.
     write_test_cbv(&dev, buf_addr, 128, base + 4 * DESCRIPTOR_HANDLE_INCREMENT);
-    let persistent_cbv = Descriptor::Buffer(BufferView::raw(buf_addr, 128));
+    let persistent_cbv = Descriptor::Buffer(BufferView::structured(buf_addr, 128, 16));
 
     // Direct CPU memcpy of tokens BEFORE SetGraphicsRootDescriptorTable (slots 2 and 3).
     let tok0 = unsafe { *(staging.state.entry.cpu_base() as *const [u64; 4]) };
@@ -13414,7 +13419,7 @@ fn xbox_chained_create_memcpy_copy_descriptors_coherent() {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
         );
     }
-    let expected = Descriptor::Buffer(BufferView::raw(buf_addr, 256));
+    let expected = Descriptor::Buffer(BufferView::structured(buf_addr, 256, 16));
     assert_eq!(
         sv_dst.state.entry.slots.read().unwrap()[2],
         CpuDescriptorSlot::Shader(expected)

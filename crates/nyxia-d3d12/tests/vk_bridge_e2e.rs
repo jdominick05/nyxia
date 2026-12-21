@@ -8987,3 +8987,392 @@ fn xbox_slot_133_sampled_depth_stencil_shader_resource_e2e() {
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn xbox_heap_cbv_indexed_and_scalar_loads_e2e() {
+    use gantry_host_api::descriptor::DescriptorKind;
+    use gantry_host_api::pipeline::TableRange;
+    use nyxia_d3d12::cmdlist::ID3D12XboxGraphicsCommandListVtbl;
+    use nyxia_d3d12::com::IID_ID3D12DEVICE11;
+    use nyxia_d3d12::heap::ID3D12DescriptorHeap;
+    use nyxia_d3d12::trace::guid_to_bytes;
+    use nyxia_d3d12::types::{
+        D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    };
+    use nyxia_d3d12::{D3D12RuntimeContext, FrameSink, win64_d3d12_xbox_create_device};
+
+    fn encode_smem(opcode: u32, sdata: u32, sbase: u32, offset: u32) -> [u32; 2] {
+        let w0 = 0xF400_0000 | (opcode << 18) | (sdata << 6) | (sbase >> 1);
+        let w1 = (0x7D << 25) | (offset & 0x1F_FFFF);
+        [w0, w1]
+    }
+
+    fn encode_mubuf_ex(
+        opcode: u32,
+        vdata: u32,
+        vaddr: u32,
+        srsrc_base: u32,
+        offset: u16,
+        offen: bool,
+        idxen: bool,
+    ) -> [u32; 2] {
+        let null_soffset = gfx10_spv::gfx10::NULL as u32;
+        let w0 = 0xE000_0000
+            | (opcode << 18)
+            | u32::from(offset)
+            | if offen { 1 << 12 } else { 0 }
+            | if idxen { 1 << 13 } else { 0 };
+        let w1 = (null_soffset << 24) | ((srsrc_base / 4) << 16) | (vdata << 8) | vaddr;
+        [w0, w1]
+    }
+
+    fn build_indexed_and_scalar_cbv_nyxs() -> Vec<u8> {
+        let mut words = Vec::new();
+        // s[4:7] = V# from descriptor table range 0 slot 0 at s[2:3].
+        words.extend(encode_smem(0x02, 4, 2, 0)); // s_load_dwordx4 s[4:7], s[2:3], 0x0
+        // s[12:15] = static scalar CBV load at byte offset 0x20 (register 2).
+        words.extend(encode_smem(0x0A, 12, 4, 0x20)); // s_buffer_load_dwordx4 s[12:15], s[4:7], 0x20
+        // v[4:7] = dynamically indexed CBV load at constant-register index v0 (0..4).
+        words.extend(encode_mubuf_ex(0x0E, 4, 0, 4, 0, false, true)); // buffer_load_dwordx4 v[4:7], v0, s[4:7] idxen
+        // Store indexed row at byte offset v0 * 16 in output UAV s[8:11].
+        words.push(0x3404_0084); // v_lshlrev_b32 v2, 4, v0
+        words.extend(encode_mubuf_ex(0x1E, 4, 2, 8, 0, true, false)); // buffer_store_dwordx4 v[4:7], v2, s[8:11] offen
+        // Copy scalar row 2 to v[12:15] and store at fixed byte offset 64 (slot 4).
+        for i in 0u32..4 {
+            words.push(0x7E00_0200 | ((12 + i) << 17) | (12 + i)); // v_mov_b32 v(12+i), s(12+i)
+        }
+        words.extend(encode_mubuf_ex(0x1E, 12, 0, 8, 64, false, false)); // buffer_store_dwordx4 v[12:15], v0, s[8:11] offset:64
+        words.push(0xBF81_0000); // s_endpgm
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+
+        NyxsShaderPackage {
+            stage: ShaderStage::Compute,
+            workgroup: [4, 1, 1],
+            code,
+            inputs: vec![NyxsInput {
+                is_sgpr: false,
+                reg: 0,
+                kind: NyxsInputKind::ThreadIdInGroup(0),
+            }],
+            exports: Vec::new(),
+            root_shapes: vec![NyxsRootShape::Table(1), NyxsRootShape::Descriptor],
+            sgpr_bindings: vec![
+                (2, NyxsSgprBinding::TableLo { field: 0, range: 0 }),
+                (3, NyxsSgprBinding::TableHi { field: 0, range: 0 }),
+                (8, NyxsSgprBinding::Descriptor { field: 1, dword: 0 }),
+                (9, NyxsSgprBinding::Descriptor { field: 1, dword: 1 }),
+                (10, NyxsSgprBinding::Descriptor { field: 1, dword: 2 }),
+                (11, NyxsSgprBinding::Descriptor { field: 1, dword: 3 }),
+            ],
+            initialized_sgprs: None,
+            lds_dwords: 0,
+            wave64: false,
+            has_static_samplers: false,
+        }
+        .encode()
+    }
+
+    const CB_BYTES: u64 = 256;
+    const OUT_BYTES: u64 = 256;
+    const CB_ROWS: [[u32; 4]; 4] = [
+        [0x1011_1213, 0x1415_1617, 0x1819_1A1B, 0x1C1D_1E1F],
+        [0x2021_2223, 0x2425_2627, 0x2829_2A2B, 0x2C2D_2E2F],
+        [0x3031_3233, 0x3435_3637, 0x3839_3A3B, 0x3C3D_3E3F],
+        [0x4041_4243, 0x4445_4647, 0x4849_4A4B, 0x4C4D_4E4F],
+    ];
+
+    let baseline = validation_errors();
+    let vk_ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(vk_ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let rt_ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None);
+    let _guard = rt_ctx.enter();
+
+    let dev_riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut dp: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &dev_riid,
+                &mut dp,
+            )
+        },
+        S_OK
+    );
+
+    unsafe {
+        let dvt = &*(*(dp as *const nyxia_d3d12::device::ID3D12Device)).vtbl;
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr
+            ),
+            S_OK
+        );
+
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr
+            ),
+            S_OK
+        );
+
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr
+            ),
+            S_OK
+        );
+
+        let upload_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+
+        let mut cb_ptr: *mut c_void = std::ptr::null_mut();
+        let mut uav_ptr: *mut c_void = std::ptr::null_mut();
+        let mut readback_ptr: *mut c_void = std::ptr::null_mut();
+
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &upload_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(CB_BYTES, 0),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut cb_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(OUT_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut uav_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &readback_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(OUT_BYTES, 0),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut readback_ptr
+            ),
+            S_OK
+        );
+
+        // Populate 4 distinct 16-byte constant registers in the CBV buffer.
+        let cb_vt = &*(*(cb_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut cb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!((cb_vt.map)(cb_ptr, 0, std::ptr::null(), &mut cb_map), S_OK);
+        std::ptr::write_bytes(cb_map as *mut u8, 0, CB_BYTES as usize);
+        std::ptr::copy_nonoverlapping(
+            CB_ROWS.as_ptr() as *const u8,
+            cb_map as *mut u8,
+            std::mem::size_of_val(&CB_ROWS),
+        );
+        (cb_vt.unmap)(cb_ptr, 0, std::ptr::null());
+        let cb_va = (cb_vt.get_gpu_virtual_address)(cb_ptr);
+
+        // Create a shader-visible CBV_SRV_UAV descriptor heap and populate slot 0 via Xbox CBV.
+        let mut heap_ptr: *mut c_void = std::ptr::null_mut();
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 1,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        };
+        assert_eq!(
+            (dvt.create_descriptor_heap)(dp, &heap_desc, &IID_ID3D12DESCRIPTOR_HEAP, &mut heap_ptr),
+            S_OK
+        );
+        let hvt = &*(*(heap_ptr as *const ID3D12DescriptorHeap)).vtbl;
+        let cpu0 = (hvt.get_cpu_handle)(heap_ptr);
+        let gpu0 = (hvt.get_gpu_handle)(heap_ptr);
+        let cbv_desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            buffer_location: cb_va,
+            size_in_bytes: CB_BYTES as u32,
+        };
+        (dvt.create_constant_buffer_view)(dp, &cbv_desc, cpu0);
+
+        let nyrs = NyrsRootSignature {
+            parameters: vec![
+                RootParamMeta::Table {
+                    shader_register: 0,
+                    register_space: 0,
+                    ranges: vec![TableRange::new(DescriptorKind::ConstantBufferView, 1)],
+                },
+                RootParamMeta::Uav {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            ],
+            static_samplers: Vec::new(),
+        }
+        .encode();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                nyrs.as_ptr() as *const c_void,
+                nyrs.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr
+            ),
+            S_OK
+        );
+
+        let nyxs = build_indexed_and_scalar_cbv_nyxs();
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: nyxs.as_ptr() as *const c_void,
+                byte_length: nyxs.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr
+            ),
+            S_OK
+        );
+
+        let uav_vt = &*(*(uav_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let uav_va = (uav_vt.get_gpu_virtual_address)(uav_ptr);
+
+        // Xbox-origin command list uses the Xbox vtable layout for root/heap methods.
+        let cl_vt = &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl
+            as *const _ as *const ID3D12XboxGraphicsCommandListVtbl;
+        let xvt = &*cl_vt;
+        let b_uav = [D3D12_RESOURCE_BARRIER::transition(
+            uav_ptr,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )];
+        (xvt.resource_barrier)(cl_ptr, 1, b_uav.as_ptr());
+        let heaps = [heap_ptr];
+        (xvt.set_descriptor_heaps)(cl_ptr, 1, heaps.as_ptr());
+        (xvt.set_pipeline_state)(cl_ptr, pso_ptr);
+        (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (xvt.set_compute_root_descriptor_table)(cl_ptr, 0, gpu0);
+        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 1, uav_va);
+        (xvt.dispatch)(cl_ptr, 1, 1, 1);
+
+        let b_readback = [D3D12_RESOURCE_BARRIER::transition(
+            uav_ptr,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        (xvt.resource_barrier)(cl_ptr, 1, b_readback.as_ptr());
+        (xvt.copy_buffer_region)(cl_ptr, readback_ptr, 0, uav_ptr, 0, OUT_BYTES);
+        assert_eq!((xvt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+
+        let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        let rb_vt = &*(*(readback_ptr as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+        let mut rb_map: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (rb_vt.map)(readback_ptr, 0, std::ptr::null(), &mut rb_map),
+            S_OK
+        );
+        let mut got = [[0u32; 4]; 5];
+        std::ptr::copy_nonoverlapping(
+            rb_map as *const u8,
+            got.as_mut_ptr() as *mut u8,
+            std::mem::size_of_val(&got),
+        );
+        (rb_vt.unmap)(readback_ptr, 0, std::ptr::null());
+
+        for idx in 0..4 {
+            assert_eq!(
+                got[idx], CB_ROWS[idx],
+                "dynamically indexed CBV load row {idx} mismatch (got {:08x?}, want {:08x?})",
+                got[idx], CB_ROWS[idx]
+            );
+        }
+        assert_eq!(
+            got[4], CB_ROWS[2],
+            "scalar s_buffer_load_dwordx4 at offset 0x20 mismatch"
+        );
+
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+        com_release(heap_ptr);
+        com_release(readback_ptr);
+        com_release(uav_ptr);
+        com_release(cb_ptr);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+        com_release(dp);
+    }
+    drop(_guard);
+    drop(rt_ctx);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "xbox_heap_cbv_indexed_and_scalar_loads_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
