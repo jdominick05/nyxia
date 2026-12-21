@@ -33,7 +33,7 @@ Verified against `main` (`crates/nyxia-d3d12`). For pinned `gfx10-spv` IR/root/p
   - `TIDIG_COMP_CNT`: bits `[12:11]` (`0/1/2` = 1/2/3 VGPR components)
   - `LDS_SIZE`: bits `[23:15]` × 512 B
 - **Hand-assembled GFX10 test word encoding.** In VOP1/VOP2, `src0` encodes SGPRs as `0..255` (`128+` = inline immediates) and VGPRs as `256 + reg`, while VOP2 `vsrc1` is the raw VGPR number. `vop1(op, dst, 2)` moves from `s2`, not `v2`.
-- **`wave64` detection in `nobc_fssm.rs`.** Both `ShaderStage::Compute` and `ShaderStage::Fragment` run `detect_wave64(&decoded)?` and thread the flag through initial build and patched-ISA rebuild; `Vertex` still hard-codes `wave64 = false`.
+- **`wave64` detection in `nobc_fssm.rs`.** `ShaderStage::Vertex`, `ShaderStage::Fragment`, and `ShaderStage::Compute` all run `detect_wave64(&decoded)?` and thread the flag through initial `ir::build` and patched-ISA rebuild.
 - **Two root-layout producers in `nobc_fssm.rs`.** Changes to root-table layouts must audit both `root_block_from_nyrs` and the legacy `user_data` branch of `build_root_layout_and_bindings` (which derives table `range` from `root_dword_offset / 2`).
 - **Raw barycentrics fail before `with_raw_barycentrics`.** `derive_stage_inputs` maps barycentric VGPRs only from `v_interp_p1/p2` sources, so a raw `v0`/`v1` read without `v_interp_*` fails as unmapped before `ParamWidths::default().with_raw_barycentrics(true)` applies.
 - **FSSM diagnostic dedupers are process-global statics.** Emission/cap tests must spawn the env-gated child runner and count its stderr rather than asserting in-process.

@@ -3415,7 +3415,7 @@ fn fields_has_exec_hi_mask(fields: &Fields) -> bool {
     }
 }
 
-/// Detect whether a decoded compute or fragment shader executes in Wave64 mode.
+/// Detect whether a decoded vertex, fragment, or compute shader executes in Wave64 mode.
 ///
 /// Scans all instruction encodings for explicit `exec_hi` (`127`) mask operands
 /// and classifies SALU mask ops:
@@ -3555,7 +3555,7 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
         None
     };
 
-    // Validate raw decoding upfront and detect Wave64 lane-mask usage for compute and fragment.
+    // Validate raw decoding upfront and detect Wave64 lane-mask usage.
     let decoded = gfx10::decode(&unpacked.isa).map_err(|e| {
         maybe_emit_fssm_spv_err_diag(
             expected_stage,
@@ -3568,11 +3568,7 @@ pub fn compile_nobc_fssm_to_spirv_with_meta(
         );
         ShaderBridgeError::Gfx10Spv(e)
     })?;
-    let wave64 = if matches!(expected_stage, ShaderStage::Compute | ShaderStage::Fragment) {
-        detect_wave64(&decoded)?
-    } else {
-        false
-    };
+    let wave64 = detect_wave64(&decoded)?;
     let spv_err = |phase: &'static str, err: gfx10_spv::ShaderError| -> ShaderBridgeError {
         maybe_emit_fssm_spv_err_diag(
             expected_stage,
