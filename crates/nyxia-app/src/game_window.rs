@@ -226,6 +226,7 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
     win.session.frame_sink.flush_pending_readbacks();
     win.session.stop();
     let _ = win.session.wait_for_teardown(Duration::from_secs(5));
+    let _ = win.session.flush_caches(Duration::from_secs(2));
 
     let nonblack_outcome = if let Some(mut dumper) = cli_state.nonblack_dumper.take() {
         let mut res = dumper.finish();
