@@ -28,6 +28,9 @@ use crate::library::{
     self, EntryKind, LibraryEntry, LibraryKindFilter, VerifyStatus, format_iec_bytes,
     synthetic_showcase_entries,
 };
+use crate::native_surface::{
+    NativePresentStatus, NativePresentationSurface, PendingScreenshot, PendingSurfaceDestroy,
+};
 use crate::perf_hud::PerfOverlayLevel;
 use crate::runtime::LaunchSession;
 use crate::smoke::{SmokeReport, VulkanDeviceSummary};
@@ -73,7 +76,12 @@ pub struct TitleWindowSession {
     pub launch_target: LaunchTarget,
     pub session: LaunchSession,
     pub game_window: GameWindowState,
-    _readback_guard: nyxia_d3d12::dxgi::FrameSinkReadbackGuard,
+    pub readback_guard: Option<nyxia_d3d12::dxgi::FrameSinkReadbackGuard>,
+    pub native_surface: Option<NativePresentationSurface>,
+    pub native_present_status: NativePresentStatus,
+    pub pending_screenshot: Option<PendingScreenshot>,
+    pub last_surface_extent: Option<(u32, u32)>,
+    pub last_surface_visible: Option<bool>,
     pub texture: Option<TextureHandle>,
     pub last_frame_index: Option<u64>,
     pub fps_ema: f32,
@@ -92,18 +100,27 @@ impl TitleWindowSession {
         session_id: u64,
         launch_target: LaunchTarget,
         session: LaunchSession,
+        native_surface: Option<NativePresentationSurface>,
         cfg: &config::GameWindowConfig,
     ) -> Self {
         session.set_audio_volume(cfg.audio_volume);
         session.set_audio_muted(cfg.audio_muted);
-        let readback_guard = session.frame_sink.acquire_continuous_readback();
+        let readback_guard = Some(session.frame_sink.acquire_continuous_readback());
+        let initial_status = session
+            .native_present_fallback()
+            .unwrap_or(NativePresentStatus::ReadbackStartup);
         Self {
             session_id,
             viewport_id: ViewportId::from_hash_of(("nyxia_title_viewport", session_id)),
             launch_target,
             session,
             game_window: GameWindowState::from_config(cfg),
-            _readback_guard: readback_guard,
+            readback_guard,
+            native_surface,
+            native_present_status: initial_status,
+            pending_screenshot: None,
+            last_surface_extent: None,
+            last_surface_visible: None,
             texture: None,
             last_frame_index: None,
             fps_ema: 0.0,
@@ -186,6 +203,7 @@ pub struct NyxiaApp {
     pub inspect_vfs_entries: Vec<VfsDirEntry>,
     pub inspect_vfs_err: Option<String>,
     pub title_windows: Vec<TitleWindowSession>,
+    pending_surface_destroys: Vec<PendingSurfaceDestroy>,
     next_session_id: u64,
     pub ffx_probe: FidelityFxProbeStatus,
 
@@ -302,6 +320,7 @@ impl NyxiaApp {
             inspect_vfs_entries: Vec::new(),
             inspect_vfs_err: None,
             title_windows: Vec::new(),
+            pending_surface_destroys: Vec::new(),
             next_session_id: 1,
             ffx_probe: probe_fidelityfx_sdk(),
             art_cache_dir: artwork::resolve_art_cache_dir(),
@@ -414,6 +433,7 @@ impl NyxiaApp {
             inspect_vfs_entries: Vec::new(),
             inspect_vfs_err: None,
             title_windows: Vec::new(),
+            pending_surface_destroys: Vec::new(),
             next_session_id: 1,
             ffx_probe: FidelityFxProbeStatus::MissingSdk {
                 searched_dirs: vec![PathBuf::from("./fidelityfx")],
@@ -3821,6 +3841,17 @@ impl NyxiaApp {
             return;
         }
         let id = self.alloc_session_id();
+        let native_surface = if self.deterministic {
+            None
+        } else {
+            NativePresentationSurface::create(
+                self.config.game_window.width.max(1.0) as u32,
+                self.config.game_window.height.max(1.0) as u32,
+            )
+        };
+        let native_target = native_surface
+            .as_ref()
+            .map(NativePresentationSurface::target);
         let session = LaunchSession::start_homebrew_demo(
             Some(self.config.selected_device),
             true,
@@ -3828,11 +3859,13 @@ impl NyxiaApp {
             self.pipeline_cache_path.clone(),
             self.shader_cache_path.clone(),
             self.config.shader_cache_enabled,
+            native_target,
         );
         self.title_windows.push(TitleWindowSession::new(
             id,
             LaunchTarget::HomebrewDemo,
             session,
+            native_surface,
             &self.config.game_window,
         ));
     }
@@ -3862,6 +3895,7 @@ impl NyxiaApp {
             id,
             LaunchTarget::Homebrew3dDemo,
             session,
+            None,
             &self.config.game_window,
         ));
     }
@@ -3888,6 +3922,7 @@ impl NyxiaApp {
             id,
             LaunchTarget::Bench,
             session,
+            None,
             &self.config.game_window,
         ));
     }
@@ -3907,6 +3942,17 @@ impl NyxiaApp {
             return;
         }
         let id = self.alloc_session_id();
+        let native_surface = if self.deterministic {
+            None
+        } else {
+            NativePresentationSurface::create(
+                self.config.game_window.width.max(1.0) as u32,
+                self.config.game_window.height.max(1.0) as u32,
+            )
+        };
+        let native_target = native_surface
+            .as_ref()
+            .map(NativePresentationSurface::target);
         let session = LaunchSession::start_title(
             entry.display_name.clone(),
             entry.path.clone(),
@@ -3916,16 +3962,20 @@ impl NyxiaApp {
             self.pipeline_cache_path.clone(),
             self.shader_cache_path.clone(),
             self.config.shader_cache_enabled,
+            native_target,
         );
         self.title_windows.push(TitleWindowSession::new(
             id,
             LaunchTarget::Title(entry),
             session,
+            native_surface,
             &self.config.game_window,
         ));
     }
 
     fn show_launch_viewport(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        self.pending_surface_destroys
+            .retain_mut(|entry| !entry.poll_destroy());
         if self.title_windows.is_empty() {
             return;
         }
@@ -3946,6 +3996,8 @@ impl NyxiaApp {
         };
         let outcome = crate::game_window::show_launch_viewports(ctx, &mut self.title_windows, env);
 
+        self.pending_surface_destroys
+            .extend(outcome.pending_destroys);
         let removed_any = !outcome.to_remove.is_empty();
         for idx in outcome.to_remove.into_iter().rev() {
             self.title_windows.remove(idx);
@@ -3963,6 +4015,28 @@ impl NyxiaApp {
                 LaunchTarget::Bench => self.start_bench(),
                 LaunchTarget::Title(entry) => self.start_title_launch(entry),
             }
+        }
+    }
+}
+
+impl Drop for NyxiaApp {
+    fn drop(&mut self) {
+        for mut win in self.title_windows.drain(..) {
+            if let Some(surface) = &mut win.native_surface {
+                surface.detach_to_hidden_popup();
+            }
+            win.readback_guard = None;
+            win.session.stop();
+            if let Some(surface) = win.native_surface.take() {
+                self.pending_surface_destroys
+                    .push(PendingSurfaceDestroy::new(
+                        surface,
+                        win.session.native_teardown_done(),
+                    ));
+            }
+        }
+        for entry in self.pending_surface_destroys.drain(..) {
+            entry.wait_and_destroy(Duration::from_secs(2));
         }
     }
 }

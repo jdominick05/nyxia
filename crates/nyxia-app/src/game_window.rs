@@ -21,6 +21,10 @@ use crate::boot_summary::write_bytes_atomic;
 use crate::config::{GameWindowConfig, MouseReleaseShortcut};
 use crate::headless_png::encode_rgba_png;
 use crate::library::LibraryEntry;
+use crate::native_surface::{
+    PendingScreenshot, PendingSurfaceDestroy, ReadbackGateInputs, compute_surface_sync_plan,
+    evaluate_native_present_gate,
+};
 use crate::overlay::{
     self, OverlayParams, OverlayState, ToastNotification, render_in_game_overlay,
     render_startup_pipeline_screen, render_toast,
@@ -206,11 +210,13 @@ pub fn save_frame_screenshot_atomic(
 }
 
 /// Outcome returned by [`show_launch_viewports`] so `NyxiaApp` can apply config changes,
-/// close stopped sessions, and relaunch restarted titles cleanly.
-#[derive(Debug, Default)]
+/// close stopped sessions, defer Win32 `HWND` destruction until teardown completes, and
+/// relaunch restarted titles cleanly.
+#[derive(Default)]
 pub struct LaunchViewportOutcome {
     pub to_remove: Vec<usize>,
     pub restart_targets: Vec<LaunchTarget>,
+    pub pending_destroys: Vec<PendingSurfaceDestroy>,
     pub config_dirty: bool,
 }
 
@@ -240,6 +246,10 @@ pub fn show_launch_viewports(
     let icon = Arc::new(artwork::build_nx_window_icon(env.palette));
     let single_window = title_windows.len() == 1;
     let palette = env.palette;
+    let mut claimed_parents: Vec<usize> = title_windows
+        .iter()
+        .filter_map(|w| w.native_surface.as_ref()?.parent_hwnd())
+        .collect();
 
     for (idx, win) in title_windows.iter_mut().enumerate() {
         let mut close_requested = false;
@@ -675,6 +685,7 @@ pub fn show_launch_viewports(
                     shader_cache: cache_stats,
                     fssm_fallbacks: fssm,
                     validation_errors: val_errs,
+                    present_mode_label: win.native_present_status.label(),
                     nyxia_sha: version::GIT_SHA,
                     gantry_sha: version::GANTRY_GIT_SHA,
                 };
@@ -708,6 +719,8 @@ pub fn show_launch_viewports(
                 fullscreen: win.game_window.fullscreen,
                 always_on_top: win.game_window.always_on_top,
                 preserve_aspect_ratio: env.game_window_cfg.preserve_aspect_ratio,
+                native_vulkan_present_enabled: env.game_window_cfg.native_vulkan_present,
+                native_present_status: win.native_present_status,
                 mouse_capture_enabled: env.game_window_cfg.mouse_capture,
                 mouse_captured: win.game_window.mouse_captured,
                 mouse_release_shortcut: env.game_window_cfg.mouse_release_shortcut,
@@ -754,50 +767,127 @@ pub fn show_launch_viewports(
                 &mut return_to_library,
             );
 
-            // Handle F12 / overlay screenshot action
+            // Handle F12 / overlay screenshot action (one-shot readback when in zero-readback native mode)
+            let mut save_frame_now: Option<&PresentedFrame> = None;
+            let now = Instant::now();
             if take_screenshot_now {
-                if let Some(frame) = &latest {
-                    let dir = resolve_screenshots_dir(env.game_window_cfg.screenshots_dir.as_deref());
-                    let toast = match save_frame_screenshot_atomic(
-                        &dir,
-                        frame,
-                        &mut win.game_window.screenshot_seq,
-                    ) {
-                        Ok(saved) => {
-                            let name = saved
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("screenshot.png");
-                            ToastNotification::new(
-                                format!("Saved screenshot: {name}"),
-                                false,
-                                Instant::now(),
-                            )
-                        }
-                        Err(err) => ToastNotification::new(
-                            format!("Screenshot failed: {err}"),
-                            true,
-                            Instant::now(),
-                        ),
-                    };
-                    win.game_window.toast = Some(toast);
+                if win.readback_guard.is_none() {
+                    // Continuous readback is currently off: arm temporary readback until a fresh frame arrives.
+                    win.pending_screenshot = Some(PendingScreenshot {
+                        baseline_frame_index: latest.as_ref().map(|f| f.frame_index),
+                        started_at: now,
+                    });
+                } else if let Some(frame) = &latest {
+                    save_frame_now = Some(frame);
                 } else {
                     win.game_window.toast = Some(ToastNotification::new(
                         "No frame available yet to capture",
                         true,
-                        Instant::now(),
+                        now,
+                    ));
+                }
+            } else if let Some(pending) = win.pending_screenshot {
+                let latest_idx = latest.as_ref().map(|f| f.frame_index);
+                if pending.is_ready(latest_idx) {
+                    win.pending_screenshot = None;
+                    save_frame_now = latest.as_ref();
+                } else if pending.is_timed_out(now) {
+                    win.pending_screenshot = None;
+                    win.game_window.toast = Some(ToastNotification::new(
+                        "Timed out waiting for a fresh frame to capture",
+                        true,
+                        now,
                     ));
                 }
             }
+            if let Some(frame) = save_frame_now {
+                let dir = resolve_screenshots_dir(env.game_window_cfg.screenshots_dir.as_deref());
+                let toast = match save_frame_screenshot_atomic(
+                    &dir,
+                    frame,
+                    &mut win.game_window.screenshot_seq,
+                ) {
+                    Ok(saved) => {
+                        let name = saved
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("screenshot.png");
+                        ToastNotification::new(format!("Saved screenshot: {name}"), false, now)
+                    }
+                    Err(err) => ToastNotification::new(
+                        format!("Screenshot failed: {err}"),
+                        true,
+                        now,
+                    ),
+                };
+                win.game_window.toast = Some(toast);
+            }
 
             // Render active corner toast notification
-            let now = Instant::now();
             if let Some(toast) = &win.game_window.toast {
                 if toast.is_active(now) {
                     render_toast(vp_ctx, win.session_id, palette, toast, now);
                 } else {
                     win.game_window.toast = None;
                 }
+            }
+
+            // Gate native Vulkan presentation visibility and zero-readback demand.
+            let toast_active = win.game_window.toast.as_ref().is_some_and(|t| t.is_active(now));
+            let gate = evaluate_native_present_gate(&ReadbackGateInputs {
+                has_native_presenter: win.session.has_native_presenter(),
+                native_enabled_in_config: env.game_window_cfg.native_vulkan_present,
+                frame_count,
+                runtime_is_running_or_starting: matches!(
+                    runtime_state,
+                    RuntimeState::Starting | RuntimeState::Running { .. }
+                ),
+                overlay_open: win.game_window.overlay.open,
+                perf_hud_visible: env.game_window_cfg.perf_overlay
+                    != crate::perf_hud::PerfOverlayLevel::Off,
+                toast_active,
+                screenshot_pending: win.pending_screenshot.is_some(),
+                session_uses_cpu_upscaler: win.session.uses_cpu_upscaler(),
+                fallback_reason: win.session.native_present_fallback(),
+            });
+            win.native_present_status = gate.status;
+            if gate.hold_readback_guard && win.readback_guard.is_none() {
+                win.readback_guard = Some(win.session.frame_sink.acquire_continuous_readback());
+            } else if !gate.hold_readback_guard && win.readback_guard.is_some() {
+                win.readback_guard = None;
+            }
+
+            // Keep Windows child presentation HWND synchronized in physical pixels.
+            if let Some(surface) = &mut win.native_surface {
+                if !surface.is_parent_attached()
+                    && !close_requested
+                    && !return_to_library
+                    && !restart_title
+                {
+                    let attach_title = format!("Nyxia — {}", win.session.title_name);
+                    if surface.attach_to_viewport_by_title(&attach_title, &claimed_parents) {
+                        if let Some(parent) = surface.parent_hwnd() {
+                            claimed_parents.push(parent);
+                        }
+                        win.last_surface_extent = None;
+                        win.last_surface_visible = None;
+                    }
+                }
+                let (client_w, client_h) = surface.parent_client_size();
+                let sync_plan = compute_surface_sync_plan(
+                    client_w,
+                    client_h,
+                    gate.show_native_surface,
+                    win.last_surface_extent,
+                    win.last_surface_visible,
+                );
+                if sync_plan.should_resize_presenter {
+                    win.session
+                        .request_native_resize(sync_plan.resize_extent.0, sync_plan.resize_extent.1);
+                }
+                surface.apply_sync(sync_plan);
+                win.last_surface_extent = Some(sync_plan.resize_extent);
+                win.last_surface_visible = Some(sync_plan.show_window);
             }
 
             // Send ViewportCommand transitions only when state changes (not every frame)
@@ -849,7 +939,20 @@ pub fn show_launch_viewports(
             if restart_title {
                 outcome.restart_targets.push(win.launch_target.clone());
             }
+            if let Some(surface) = &mut win.native_surface {
+                if let Some(parent) = surface.parent_hwnd() {
+                    claimed_parents.retain(|&p| p != parent);
+                }
+                surface.detach_to_hidden_popup();
+            }
+            win.readback_guard = None;
             win.session.stop();
+            if let Some(surface) = win.native_surface.take() {
+                outcome.pending_destroys.push(PendingSurfaceDestroy::new(
+                    surface,
+                    win.session.native_teardown_done(),
+                ));
+            }
             outcome.to_remove.push(idx);
         }
     }
@@ -886,6 +989,10 @@ fn apply_overlay_actions(
     }
     if act.toggle_preserve_aspect {
         env.game_window_cfg.preserve_aspect_ratio = !env.game_window_cfg.preserve_aspect_ratio;
+        outcome.config_dirty = true;
+    }
+    if act.toggle_native_vulkan_present {
+        env.game_window_cfg.native_vulkan_present = !env.game_window_cfg.native_vulkan_present;
         outcome.config_dirty = true;
     }
     if act.toggle_mouse_capture {

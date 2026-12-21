@@ -307,6 +307,7 @@ pub struct PerfHudSnapshot {
     pub shader_cache: Option<ShaderCacheStats>,
     pub fssm_fallbacks: FssmEmitCounters,
     pub validation_errors: usize,
+    pub present_mode_label: &'static str,
     pub nyxia_sha: &'static str,
     pub gantry_sha: &'static str,
 }
@@ -596,6 +597,14 @@ pub fn render_perf_hud(
                         } else {
                             value_color
                         },
+                    );
+
+                    hud_kv(
+                        ui,
+                        "Presentation",
+                        snap.present_mode_label,
+                        label_color,
+                        value_color,
                     );
 
                     hud_kv(

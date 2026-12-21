@@ -10,6 +10,7 @@ use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS};
 
 use crate::bench::{BenchPage, BenchSuiteReport};
 use crate::config::MouseReleaseShortcut;
+use crate::native_surface::NativePresentStatus;
 use crate::perf_hud::PerfOverlayLevel;
 use crate::theme::{self, AnimatedButton, ButtonVariant, ThemePalette};
 use crate::upscale::{FrameCapMode, UpscalerBackend, UpscalerQuality};
@@ -87,6 +88,7 @@ pub struct OverlayAction {
     pub toggle_fullscreen: bool,
     pub toggle_always_on_top: bool,
     pub toggle_preserve_aspect: bool,
+    pub toggle_native_vulkan_present: bool,
     pub toggle_mouse_capture: bool,
     pub toggle_pause: bool,
     pub take_screenshot: bool,
@@ -112,6 +114,8 @@ pub struct OverlayParams<'a> {
     pub fullscreen: bool,
     pub always_on_top: bool,
     pub preserve_aspect_ratio: bool,
+    pub native_vulkan_present_enabled: bool,
+    pub native_present_status: NativePresentStatus,
     pub mouse_capture_enabled: bool,
     pub mouse_captured: bool,
     pub mouse_release_shortcut: MouseReleaseShortcut,
@@ -485,6 +489,26 @@ fn render_display_page(
     if ui.checkbox(&mut on_top, "Always on top").changed() {
         action.toggle_always_on_top = true;
     }
+    ui.add_space(4.0);
+    let mut native_present = params.native_vulkan_present_enabled;
+    if ui
+        .checkbox(
+            &mut native_present,
+            "Native Vulkan swapchain presentation (zero readback on Windows)",
+        )
+        .changed()
+    {
+        action.toggle_native_vulkan_present = true;
+    }
+    ui.label(
+        RichText::new(format!("Status: {}", params.native_present_status.label()))
+            .size(11.0)
+            .color(if params.native_present_status.is_native_active() {
+                palette.badge_ok_fg
+            } else {
+                palette.text_muted
+            }),
+    );
     ui.add_space(10.0);
     ui.separator();
     ui.add_space(8.0);
