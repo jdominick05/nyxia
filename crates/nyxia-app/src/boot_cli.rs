@@ -2456,6 +2456,130 @@ fn compute_host_rva(rip: usize, base: usize, size: usize) -> Option<usize> {
     }
 }
 
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+mod veh_sibling {
+    use std::io::{Cursor, Write as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub(super) const SIBLING_STACK_SCAN_QWORDS: usize = 128;
+    pub(super) const MAX_SIBLING_FRAMES: usize = 6;
+    pub(super) const MAX_SIBLING_THREADS: usize = 64;
+    pub(super) const SIBLING_LINE_BUF_LEN: usize = 256;
+
+    static VEH_SIBLING_DUMPED: AtomicBool = AtomicBool::new(false);
+
+    /// Claim the one-shot sibling thread dump slot for the current boot-probe session.
+    pub(super) fn try_claim_dump() -> bool {
+        VEH_SIBLING_DUMPED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Reset the one-shot sibling thread dump guard (called on VEH install and drop).
+    pub(super) fn reset_dump_guard() {
+        VEH_SIBLING_DUMPED.store(false, Ordering::Release);
+    }
+
+    /// Compact, allocation-free snapshot of a sibling thread that references guest code.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct SiblingThreadSnapshot {
+        pub(super) tid: u32,
+        pub(super) rip_host: u64,
+        pub(super) rip_rva: Option<u64>,
+        pub(super) frames: [u64; MAX_SIBLING_FRAMES],
+        pub(super) frame_count: usize,
+    }
+
+    /// Build a [`SiblingThreadSnapshot`] from a captured RIP and scanned stack qwords.
+    ///
+    /// Returns `None` when neither `rip` nor any scanned stack qword (within
+    /// [`SIBLING_STACK_SCAN_QWORDS`]) falls inside a registered guest module span.
+    pub(super) fn build_snapshot<F>(
+        tid: u32,
+        rip: u64,
+        stack_qwords: &[u64],
+        mut lookup_base: F,
+    ) -> Option<SiblingThreadSnapshot>
+    where
+        F: FnMut(usize) -> Option<usize>,
+    {
+        let rip_rva =
+            lookup_base(rip as usize).map(|base| (rip as usize).saturating_sub(base) as u64);
+        let mut frames = [0u64; MAX_SIBLING_FRAMES];
+        let mut frame_count = 0usize;
+        for &val in stack_qwords.iter().take(SIBLING_STACK_SCAN_QWORDS) {
+            if frame_count == MAX_SIBLING_FRAMES {
+                break;
+            }
+            if let Some(base) = lookup_base(val as usize) {
+                frames[frame_count] = (val as usize).saturating_sub(base) as u64;
+                frame_count += 1;
+            }
+        }
+        if rip_rva.is_none() && frame_count == 0 {
+            return None;
+        }
+        Some(SiblingThreadSnapshot {
+            tid,
+            rip_host: rip,
+            rip_rva,
+            frames,
+            frame_count,
+        })
+    }
+
+    /// Format a [`SiblingThreadSnapshot`] into a caller-provided buffer without heap allocation.
+    pub(super) fn format_snapshot(snapshot: &SiblingThreadSnapshot, buf: &mut [u8]) -> usize {
+        let mut cursor = Cursor::new(buf);
+        let _ = write!(cursor, "[nyxia-veh]   sibling tid={} ", snapshot.tid);
+        if let Some(rva) = snapshot.rip_rva {
+            let _ = write!(cursor, "rip=rva=0x{rva:08X}");
+        } else {
+            let _ = write!(cursor, "rip=host=0x{:X}", snapshot.rip_host);
+        }
+        let _ = write!(cursor, " frames=[");
+        let count = snapshot.frame_count.min(MAX_SIBLING_FRAMES);
+        for (i, &frame_rva) in snapshot.frames[..count].iter().enumerate() {
+            if i > 0 {
+                let _ = write!(cursor, ", ");
+            }
+            let _ = write!(cursor, "0x{frame_rva:08X}");
+        }
+        let _ = writeln!(cursor, "]");
+        cursor.position() as usize
+    }
+
+    /// Tracks the bounded number of emitted sibling thread snapshots.
+    pub(super) struct BoundedSnapshotCounter {
+        count: usize,
+        limit: usize,
+    }
+
+    impl BoundedSnapshotCounter {
+        pub(super) const fn new(limit: usize) -> Self {
+            Self { count: 0, limit }
+        }
+
+        pub(super) fn can_accept(&self) -> bool {
+            self.count < self.limit
+        }
+
+        pub(super) fn record(&mut self) -> bool {
+            if self.count < self.limit {
+                self.count += 1;
+                true
+            } else {
+                false
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn count(&self) -> usize {
+            self.count
+        }
+    }
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod veh {
     use std::ffi::c_void;
@@ -2495,6 +2619,13 @@ mod veh {
     const READABLE_PROTECT_MASK: u32 =
         PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
     const STACK_SCAN_QWORDS: usize = 32;
+
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const THREAD_GET_CONTEXT: u32 = 0x0008;
+    const CONTEXT_AMD64: u32 = 0x0010_0000;
+    const CONTEXT_CONTROL: u32 = CONTEXT_AMD64 | 0x0000_0001;
 
     #[repr(C)]
     struct ExceptionRecord {
@@ -2567,6 +2698,105 @@ mod veh {
         context_record: *mut Win64Context,
     }
 
+    /// Full 16-byte-aligned Win64 `CONTEXT` storage (1232 bytes) for `GetThreadContext`.
+    #[repr(C, align(16))]
+    struct FullWin64Context {
+        _pad0: [u8; 0x30],
+        context_flags: u32,
+        _pad1: [u8; 0x64],
+        rsp: u64,
+        _pad2: [u8; 0x58],
+        rip: u64,
+        _pad3: [u8; 0x3D0],
+    }
+
+    impl FullWin64Context {
+        const fn zeroed() -> Self {
+            Self {
+                _pad0: [0; 0x30],
+                context_flags: 0,
+                _pad1: [0; 0x64],
+                rsp: 0,
+                _pad2: [0; 0x58],
+                rip: 0,
+                _pad3: [0; 0x3D0],
+            }
+        }
+    }
+
+    const _: () = {
+        assert!(size_of::<FullWin64Context>() == 0x4D0);
+        assert!(std::mem::align_of::<FullWin64Context>() == 16);
+        assert!(offset_of!(FullWin64Context, context_flags) == 0x30);
+        assert!(offset_of!(FullWin64Context, rsp) == 0x98);
+        assert!(offset_of!(FullWin64Context, rip) == 0xF8);
+    };
+
+    /// Win32 `THREADENTRY32` layout for `Thread32First` / `Thread32Next`.
+    #[repr(C)]
+    struct ThreadEntry32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: u32,
+    }
+
+    const _: () = {
+        assert!(size_of::<ThreadEntry32>() == 28);
+        assert!(offset_of!(ThreadEntry32, th32_thread_id) == 8);
+        assert!(offset_of!(ThreadEntry32, th32_owner_process_id) == 12);
+    };
+
+    struct HandleGuard(*mut c_void);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is an owned Win32 handle.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct SuspendedThreadGuard {
+        handle: *mut c_void,
+    }
+
+    impl SuspendedThreadGuard {
+        unsafe fn suspend(tid: u32) -> Option<Self> {
+            // SAFETY: `OpenThread` returns null on failure or an owned handle with the requested rights.
+            let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, tid) };
+            if handle.is_null() {
+                return None;
+            }
+            // SAFETY: `handle` is valid and grants `THREAD_SUSPEND_RESUME`.
+            let prev_count = unsafe { SuspendThread(handle) };
+            if prev_count == u32::MAX {
+                // SAFETY: `handle` is valid and owned by this function on failure.
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return None;
+            }
+            Some(Self { handle })
+        }
+    }
+
+    impl Drop for SuspendedThreadGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.handle` is a valid suspended thread handle owned by this guard.
+            unsafe {
+                let _ = ResumeThread(self.handle);
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+
     type VectoredExceptionHandler =
         unsafe extern "system" fn(exception_info: *mut ExceptionPointers) -> i32;
 
@@ -2579,6 +2809,28 @@ mod veh {
         fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
         fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetCurrentProcessId() -> u32;
+        fn GetCurrentThreadId() -> u32;
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Thread32First(h_snapshot: *mut c_void, lpte: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(h_snapshot: *mut c_void, lpte: *mut ThreadEntry32) -> i32;
+        fn OpenThread(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_thread_id: u32,
+        ) -> *mut c_void;
+        fn SuspendThread(h_thread: *mut c_void) -> u32;
+        fn ResumeThread(h_thread: *mut c_void) -> u32;
+        fn GetThreadContext(h_thread: *mut c_void, lp_context: *mut FullWin64Context) -> i32;
+        fn ReadProcessMemory(
+            h_process: *mut c_void,
+            lp_base_address: *const c_void,
+            lp_buffer: *mut c_void,
+            n_size: usize,
+            lp_number_of_bytes_read: *mut usize,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
         fn VirtualQuery(
             lp_address: *const c_void,
             lp_buffer: *mut MemoryBasicInformation,
@@ -2609,6 +2861,7 @@ mod veh {
         HOST_FAULT_LOG_COUNT.store(0, Ordering::Release);
         GUEST_FAULT_COUNT.store(0, Ordering::Release);
         GUEST_BREAKPOINT_COUNT.store(0, Ordering::Release);
+        super::veh_sibling::reset_dump_guard();
     }
 
     pub(super) fn try_claim_host_fault_log_slot() -> bool {
@@ -2731,6 +2984,99 @@ mod veh {
         unsafe { write_stderr(&scan_buf[..len]) };
     }
 
+    #[inline(never)]
+    unsafe fn emit_sibling_thread_snapshots() {
+        use super::veh_sibling::{
+            BoundedSnapshotCounter, MAX_SIBLING_THREADS, SIBLING_LINE_BUF_LEN,
+            SIBLING_STACK_SCAN_QWORDS, build_snapshot, format_snapshot,
+        };
+
+        // SAFETY: `GetCurrentProcess`, `GetCurrentProcessId`, and `GetCurrentThreadId` are always safe.
+        let (process, current_pid, current_tid) = unsafe {
+            (
+                GetCurrentProcess(),
+                GetCurrentProcessId(),
+                GetCurrentThreadId(),
+            )
+        };
+        // SAFETY: `TH32CS_SNAPTHREAD` uses a kernel snapshot and does not acquire the loader lock.
+        let snap_handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap_handle.is_null() || snap_handle == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let _snap_guard = HandleGuard(snap_handle);
+
+        let mut entry = ThreadEntry32 {
+            dw_size: size_of::<ThreadEntry32>() as u32,
+            cnt_usage: 0,
+            th32_thread_id: 0,
+            th32_owner_process_id: 0,
+            tp_base_pri: 0,
+            tp_delta_pri: 0,
+            dw_flags: 0,
+        };
+        // SAFETY: `snap_handle` is valid and `entry.dw_size` is initialized to `size_of::<ThreadEntry32>()`.
+        let mut has_entry = unsafe { Thread32First(snap_handle, &mut entry) } != 0;
+        let mut counter = BoundedSnapshotCounter::new(MAX_SIBLING_THREADS);
+        let mut raw_stack = [0u64; SIBLING_STACK_SCAN_QWORDS];
+        let mut line_buf = [0u8; SIBLING_LINE_BUF_LEN];
+
+        while has_entry && counter.can_accept() {
+            let tid = if entry.dw_size >= 16 && entry.th32_owner_process_id == current_pid {
+                entry.th32_thread_id
+            } else {
+                0
+            };
+            if tid != 0 && tid != current_tid {
+                let mut ctx = FullWin64Context::zeroed();
+                ctx.context_flags = CONTEXT_CONTROL;
+                let mut bytes_read = 0usize;
+                let captured = {
+                    // SAFETY: `tid` is a sibling thread in the current process (`tid != current_tid`).
+                    let Some(guard) = (unsafe { SuspendedThreadGuard::suspend(tid) }) else {
+                        has_entry = unsafe { Thread32Next(snap_handle, &mut entry) } != 0;
+                        continue;
+                    };
+                    // SAFETY: `guard.handle` is suspended and `ctx` is 16-byte aligned and 1232 bytes long.
+                    let ok = unsafe { GetThreadContext(guard.handle, &mut ctx) } != 0;
+                    if ok && ctx.rsp != 0 {
+                        // SAFETY: `ReadProcessMemory` safely copies readable bytes without faulting on guard pages.
+                        let _ = unsafe {
+                            ReadProcessMemory(
+                                process,
+                                ctx.rsp as *const c_void,
+                                raw_stack.as_mut_ptr().cast::<c_void>(),
+                                size_of_val(&raw_stack),
+                                &mut bytes_read,
+                            )
+                        };
+                    }
+                    ok.then_some((
+                        ctx.rip,
+                        (bytes_read.min(size_of_val(&raw_stack))) / size_of::<u64>(),
+                    ))
+                };
+                // `SuspendedThreadGuard` is already dropped here so the sibling thread has resumed
+                // before module-span resolution or stderr output.
+                if let Some((rip, qwords_read)) = captured
+                    && let Some(snapshot) = build_snapshot(
+                        tid,
+                        rip,
+                        &raw_stack[..qwords_read],
+                        lookup_module_base_for_pc,
+                    )
+                {
+                    let len = format_snapshot(&snapshot, &mut line_buf);
+                    // SAFETY: `line_buf[..len]` is valid formatted output on the stack.
+                    unsafe { write_stderr(&line_buf[..len]) };
+                    let _ = counter.record();
+                }
+            }
+            // SAFETY: `snap_handle` is valid and `entry` was initialized for `Thread32First`.
+            has_entry = unsafe { Thread32Next(snap_handle, &mut entry) } != 0;
+        }
+    }
+
     unsafe extern "system" fn diagnostic_veh_handler(
         exception_info: *mut ExceptionPointers,
     ) -> i32 {
@@ -2840,6 +3186,11 @@ mod veh {
 
         // SAFETY: Stack scan validates every qword address via `VirtualQuery` before reading.
         unsafe { emit_stack_scan(ctx.rsp as usize) };
+        if module_base.is_some() && super::veh_sibling::try_claim_dump() {
+            // SAFETY: Runs at most once per session, skips the faulting thread, resumes each
+            // sibling before resolving spans or writing stderr, and uses stack buffers only.
+            unsafe { emit_sibling_thread_snapshots() };
+        }
 
         EXCEPTION_CONTINUE_SEARCH
     }
@@ -2957,6 +3308,7 @@ mod veh {
             VEH_HOST_TLS_SLOT0.store(0, Ordering::Release);
             VEH_GUEST_TLS_BLOCK.store(0, Ordering::Release);
             VEH_GUEST_TLS_INDEX.store(0, Ordering::Release);
+            super::veh_sibling::reset_dump_guard();
             if !self.handle.is_null() {
                 // SAFETY: `self.handle` was returned by `AddVectoredExceptionHandler`.
                 unsafe {
@@ -4390,6 +4742,166 @@ mod tests {
             "test function address 0x{fn_addr:X} should fall inside host image [0x{base:X}, 0x{:X})",
             base.saturating_add(size)
         );
+    }
+
+    #[test]
+    fn veh_sibling_build_snapshot_filters_host_only_and_caps_frames() {
+        let mod_a: (usize, usize) = (0x0001_0000_0000, 0x0002_0000);
+        let mod_b: (usize, usize) = (0x0002_0000_0000, 0x0001_0000);
+        let lookup = |addr: usize| -> Option<usize> {
+            for (base, size) in [mod_a, mod_b] {
+                if addr >= base && addr < base.saturating_add(size) {
+                    return Some(base);
+                }
+            }
+            None
+        };
+
+        // Host-only RIP and host-only stack must be skipped.
+        let host_stack = [0x7FF8_0000_1111u64, 0x7FF8_0000_2222, 0x0];
+        assert!(veh_sibling::build_snapshot(10, 0x7FF8_0000_9999, &host_stack, lookup).is_none());
+
+        // Guest RIP with empty/host-only stack is still retained.
+        let guest_only =
+            veh_sibling::build_snapshot(11, (mod_a.0 + 0x1234) as u64, &host_stack, lookup)
+                .expect("guest RIP must be retained");
+        assert_eq!(guest_only.tid, 11);
+        assert_eq!(guest_only.rip_rva, Some(0x1234));
+        assert_eq!(guest_only.frame_count, 0);
+
+        // Host RIP with > MAX_SIBLING_FRAMES guest qwords keeps the first 6 hits across modules.
+        let mixed_stack = [
+            0x7FF8_1000_0000u64,
+            (mod_a.0 + 0x0100) as u64,
+            (mod_b.0 + 0x0200) as u64,
+            0xDEAD_BEEF,
+            (mod_a.0 + 0x0300) as u64,
+            (mod_b.0 + 0x0400) as u64,
+            (mod_a.0 + 0x0500) as u64,
+            (mod_b.0 + 0x0600) as u64,
+            (mod_a.0 + 0x0700) as u64,
+        ];
+        let capped = veh_sibling::build_snapshot(12, 0x7FF8_1234_5678, &mixed_stack, lookup)
+            .expect("host RIP with guest frames must be retained");
+        assert_eq!(capped.rip_rva, None);
+        assert_eq!(capped.rip_host, 0x7FF8_1234_5678);
+        assert_eq!(capped.frame_count, veh_sibling::MAX_SIBLING_FRAMES);
+        assert_eq!(
+            capped.frames,
+            [0x0100, 0x0200, 0x0300, 0x0400, 0x0500, 0x0600]
+        );
+
+        // Guest qwords beyond SIBLING_STACK_SCAN_QWORDS (128) must not be scanned.
+        let mut long_stack = vec![0x7FF8_0000_0001u64; veh_sibling::SIBLING_STACK_SCAN_QWORDS + 4];
+        long_stack[veh_sibling::SIBLING_STACK_SCAN_QWORDS] = (mod_a.0 + 0x0800) as u64;
+        assert!(veh_sibling::build_snapshot(13, 0x7FF8_0000_0002, &long_stack, lookup).is_none());
+    }
+
+    #[test]
+    fn veh_sibling_format_snapshot_matches_compact_format() {
+        let mut buf = [0u8; veh_sibling::SIBLING_LINE_BUF_LEN];
+
+        let guest = veh_sibling::SiblingThreadSnapshot {
+            tid: 42,
+            rip_host: 0x0001_0000_1234,
+            rip_rva: Some(0x1234),
+            frames: [0x2000, 0x3ABC, 0, 0, 0, 0],
+            frame_count: 2,
+        };
+        let len = veh_sibling::format_snapshot(&guest, &mut buf);
+        assert_eq!(
+            std::str::from_utf8(&buf[..len]).unwrap(),
+            "[nyxia-veh]   sibling tid=42 rip=rva=0x00001234 frames=[0x00002000, 0x00003ABC]\n"
+        );
+
+        let host = veh_sibling::SiblingThreadSnapshot {
+            tid: 99,
+            rip_host: 0x7FF8_0011_2233,
+            rip_rva: None,
+            frames: [0x0400, 0, 0, 0, 0, 0],
+            frame_count: 1,
+        };
+        let len = veh_sibling::format_snapshot(&host, &mut buf);
+        assert_eq!(
+            std::str::from_utf8(&buf[..len]).unwrap(),
+            "[nyxia-veh]   sibling tid=99 rip=host=0x7FF800112233 frames=[0x00000400]\n"
+        );
+
+        let no_frames = veh_sibling::SiblingThreadSnapshot {
+            tid: 7,
+            rip_host: 0x0001_0000_0010,
+            rip_rva: Some(0x10),
+            frames: [0; veh_sibling::MAX_SIBLING_FRAMES],
+            frame_count: 0,
+        };
+        let len = veh_sibling::format_snapshot(&no_frames, &mut buf);
+        assert_eq!(
+            std::str::from_utf8(&buf[..len]).unwrap(),
+            "[nyxia-veh]   sibling tid=7 rip=rva=0x00000010 frames=[]\n"
+        );
+
+        let worst_case = veh_sibling::SiblingThreadSnapshot {
+            tid: u32::MAX,
+            rip_host: u64::MAX,
+            rip_rva: None,
+            frames: [u32::MAX as u64; veh_sibling::MAX_SIBLING_FRAMES],
+            frame_count: veh_sibling::MAX_SIBLING_FRAMES,
+        };
+        let len = veh_sibling::format_snapshot(&worst_case, &mut buf);
+        assert!(
+            len < buf.len(),
+            "worst-case line must fit without truncation"
+        );
+        assert!(
+            std::str::from_utf8(&buf[..len]).unwrap().ends_with("]\n"),
+            "worst-case formatted line must not truncate"
+        );
+    }
+
+    #[test]
+    fn veh_sibling_bounded_snapshot_counter_caps_at_limit() {
+        let mut counter =
+            veh_sibling::BoundedSnapshotCounter::new(veh_sibling::MAX_SIBLING_THREADS);
+        for i in 0..veh_sibling::MAX_SIBLING_THREADS {
+            assert!(counter.can_accept(), "slot {i} should be accepted");
+            assert!(counter.record(), "record {i} should succeed");
+        }
+        assert!(!counter.can_accept(), "65th slot must be rejected");
+        assert!(!counter.record(), "65th record must fail");
+        assert_eq!(counter.count(), veh_sibling::MAX_SIBLING_THREADS);
+    }
+
+    #[test]
+    fn veh_sibling_dump_once_guard_and_reset() {
+        #[cfg(target_arch = "x86_64")]
+        let _trace_lock = TRACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        veh_sibling::reset_dump_guard();
+        assert!(veh_sibling::try_claim_dump(), "first claim must succeed");
+        assert!(!veh_sibling::try_claim_dump(), "second claim must fail");
+        assert!(!veh_sibling::try_claim_dump(), "third claim must fail");
+
+        veh_sibling::reset_dump_guard();
+        assert!(
+            veh_sibling::try_claim_dump(),
+            "claim must succeed after reset"
+        );
+
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let guard = DiagnosticVehGuard::install();
+            assert!(
+                veh_sibling::try_claim_dump(),
+                "DiagnosticVehGuard::install() must reset sibling dump guard"
+            );
+            drop(guard);
+            assert!(
+                veh_sibling::try_claim_dump(),
+                "dropping DiagnosticVehGuard must reset sibling dump guard"
+            );
+        }
+
+        veh_sibling::reset_dump_guard();
     }
 
     #[test]
