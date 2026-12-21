@@ -8,6 +8,10 @@ use crate::artwork;
 use crate::config::{
     ConfigStorageStatus, MouseReleaseShortcut, NyxiaConfig, UserProfileConfig, default_thread_count,
 };
+use crate::input_mapping::{
+    BindableKey, ControlSlot, InputMapping, InputPreset, contextual_hotkey_note,
+    reserved_hotkey_reason,
+};
 use crate::library;
 use crate::perf_hud::PerfOverlayLevel;
 use crate::theme::{self, ThemeId, ThemePalette};
@@ -199,6 +203,8 @@ impl NyxiaApp {
                             .clicked()
                         {
                             self.config = NyxiaConfig::default();
+                            self.capturing_control = None;
+                            self.controls_feedback = None;
                             self.packer_chunk_kib = self.config.default_chunk_kib;
                             self.packer_zstd_level = self.config.default_zstd_level;
                             self.packer_threads = default_thread_count();
@@ -749,7 +755,315 @@ impl NyxiaApp {
 
             ui.add_space(5.0);
             self.render_user_profile_card(ui, palette);
+
+            ui.add_space(5.0);
+            self.render_controls_card(ui, palette);
         });
+    }
+
+    fn render_controls_card(&mut self, ui: &mut Ui, palette: &ThemePalette) {
+        let release_shortcut = self.config.game_window.mouse_release_shortcut;
+        let mut persist = false;
+        let mut captured_this_frame = false;
+
+        // Capture the next physical key press while a slot is waiting to be rebound.
+        if let Some(target_slot) = self.capturing_control {
+            let pressed_key = ui.ctx().input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } => Some(*key),
+                    _ => None,
+                })
+            });
+            if let Some(egui_key) = pressed_key {
+                self.capturing_control = None;
+                captured_this_frame = true;
+                if let Some(focused_id) = ui.ctx().memory(|m| m.focused()) {
+                    ui.ctx().memory_mut(|m| m.surrender_focus(focused_id));
+                }
+                match BindableKey::from_egui_key(egui_key) {
+                    None => {
+                        self.controls_feedback = Some(Err(format!(
+                            "Key `{}` is not supported for controller binding.",
+                            egui_key.name()
+                        )));
+                    }
+                    Some(bk) => {
+                        if let Some(reason) = reserved_hotkey_reason(bk, release_shortcut) {
+                            self.controls_feedback =
+                                Some(Err(format!("{} is reserved for {reason}.", bk.label())));
+                        } else {
+                            let displaced = self
+                                .config
+                                .game_window
+                                .input_mapping
+                                .rebind_slot(target_slot, bk);
+                            self.controls_feedback = displaced.map(|old| {
+                                Ok(format!(
+                                    "Moved {} from {} to {} ({} is now unbound).",
+                                    bk.label(),
+                                    old.label(),
+                                    target_slot.label(),
+                                    old.label()
+                                ))
+                            });
+                            persist = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        theme::card_frame(palette)
+            .inner_margin(Margin::symmetric(13, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Controls & Input Mapping")
+                            .size(15.0)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                    theme::pill_badge(
+                        ui,
+                        self.config.game_window.input_mapping.preset.label(),
+                        palette.accent_soft_bg,
+                        palette.accent_soft,
+                        palette.border,
+                    );
+                    let unbound_count = self
+                        .config
+                        .game_window
+                        .input_mapping
+                        .unbound_primary_count();
+                    if unbound_count > 0 {
+                        theme::pill_badge(
+                            ui,
+                            &format!("{unbound_count} UNBOUND"),
+                            palette.badge_warn_bg,
+                            palette.badge_warn_fg,
+                            palette.badge_warn_border,
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme::animated_button("Reset to Defaults", palette))
+                            .clicked()
+                        {
+                            self.config.game_window.input_mapping = InputMapping::default();
+                            self.capturing_control = None;
+                            self.controls_feedback = None;
+                            persist = true;
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Preset:")
+                            .size(12.5)
+                            .strong()
+                            .color(palette.text_secondary),
+                    );
+                    for preset in InputPreset::SELECTABLE {
+                        let selected = self.config.game_window.input_mapping.preset == preset;
+                        let btn =
+                            theme::animated_pill_button(preset.label(), selected, palette).small();
+                        if ui.add(btn).clicked() {
+                            self.config.game_window.input_mapping.apply_preset(preset);
+                            self.capturing_control = None;
+                            self.controls_feedback = None;
+                            persist = true;
+                        }
+                    }
+                    if self.config.game_window.input_mapping.preset == InputPreset::Custom {
+                        theme::pill_badge(
+                            ui,
+                            "Custom",
+                            palette.badge_warn_bg,
+                            palette.badge_warn_fg,
+                            palette.badge_warn_border,
+                        );
+                    }
+                });
+
+                if let Some(feedback) = &self.controls_feedback {
+                    ui.add_space(3.0);
+                    let (msg, color) = match feedback {
+                        Ok(s) => (s.as_str(), palette.accent_bright),
+                        Err(e) => (e.as_str(), palette.badge_warn_fg),
+                    };
+                    ui.label(RichText::new(msg).size(11.5).color(color));
+                }
+
+                ui.add_space(6.0);
+                const GROUPS: &[(&str, &[ControlSlot])] = &[
+                    (
+                        "Face & Menu",
+                        &[
+                            ControlSlot::A,
+                            ControlSlot::AAlt,
+                            ControlSlot::B,
+                            ControlSlot::X,
+                            ControlSlot::Y,
+                            ControlSlot::Menu,
+                            ControlSlot::View,
+                        ],
+                    ),
+                    (
+                        "Shoulders, Triggers & Clicks",
+                        &[
+                            ControlSlot::LeftBumper,
+                            ControlSlot::RightBumper,
+                            ControlSlot::LeftTrigger,
+                            ControlSlot::RightTrigger,
+                            ControlSlot::LeftThumb,
+                            ControlSlot::RightThumb,
+                        ],
+                    ),
+                    (
+                        "D-Pad",
+                        &[
+                            ControlSlot::DpadUp,
+                            ControlSlot::DpadDown,
+                            ControlSlot::DpadLeft,
+                            ControlSlot::DpadRight,
+                        ],
+                    ),
+                    (
+                        "Left Stick",
+                        &[
+                            ControlSlot::LeftStickUp,
+                            ControlSlot::LeftStickDown,
+                            ControlSlot::LeftStickLeft,
+                            ControlSlot::LeftStickRight,
+                        ],
+                    ),
+                    (
+                        "Right Stick",
+                        &[
+                            ControlSlot::RightStickUp,
+                            ControlSlot::RightStickDown,
+                            ControlSlot::RightStickLeft,
+                            ControlSlot::RightStickRight,
+                        ],
+                    ),
+                ];
+
+                for (group_idx, (group_title, slots)) in GROUPS.iter().enumerate() {
+                    ui.label(
+                        RichText::new(*group_title)
+                            .size(12.0)
+                            .strong()
+                            .color(palette.text_secondary),
+                    );
+                    egui::Grid::new(("nyxia_settings_controls_grid", group_idx))
+                        .num_columns(4)
+                        .spacing([14.0, 4.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for &slot in *slots {
+                                let bound = self.config.game_window.input_mapping.get_slot(slot);
+                                let capturing = self.capturing_control == Some(slot);
+                                ui.label(
+                                    RichText::new(slot.label())
+                                        .size(12.0)
+                                        .color(palette.text_primary),
+                                );
+                                let btn_label = if capturing {
+                                    "Press key...".to_string()
+                                } else {
+                                    bound.map_or("Unbound", BindableKey::label).to_string()
+                                };
+                                let btn = if capturing {
+                                    accent_button(&btn_label, palette).small()
+                                } else {
+                                    theme::animated_button(&btn_label, palette).small()
+                                };
+                                if ui.add(btn).clicked() && !captured_this_frame {
+                                    self.capturing_control =
+                                        if capturing { None } else { Some(slot) };
+                                    self.controls_feedback = None;
+                                }
+                                if capturing {
+                                    if ui
+                                        .add(theme::animated_button("Cancel", palette).small())
+                                        .clicked()
+                                    {
+                                        self.capturing_control = None;
+                                    }
+                                    ui.label(
+                                        RichText::new("Waiting for key")
+                                            .size(11.0)
+                                            .color(palette.accent_soft),
+                                    );
+                                } else if let Some(bk) = bound {
+                                    if ui
+                                        .add(theme::animated_button("Clear", palette).small())
+                                        .clicked()
+                                    {
+                                        self.config.game_window.input_mapping.clear_slot(slot);
+                                        self.controls_feedback = None;
+                                        persist = true;
+                                    }
+                                    if let Some(reason) =
+                                        reserved_hotkey_reason(bk, release_shortcut)
+                                    {
+                                        theme::pill_badge(
+                                            ui,
+                                            &format!("CONFLICT: {reason}"),
+                                            palette.badge_err_bg,
+                                            palette.danger,
+                                            palette.danger,
+                                        );
+                                    } else if let Some(note) = contextual_hotkey_note(bk) {
+                                        ui.label(
+                                            RichText::new(note)
+                                                .size(11.0)
+                                                .color(palette.text_muted),
+                                        );
+                                    } else {
+                                        ui.label("");
+                                    }
+                                } else {
+                                    ui.label("");
+                                    if slot != ControlSlot::AAlt {
+                                        theme::pill_badge(
+                                            ui,
+                                            "UNBOUND",
+                                            palette.badge_warn_bg,
+                                            palette.badge_warn_fg,
+                                            palette.badge_warn_border,
+                                        );
+                                    } else {
+                                        ui.label("");
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+
+                ui.label(
+                    RichText::new(format!(
+                        "Reserved hotkeys: F3 (Perf HUD) · F11 (Fullscreen) · F12 (Screenshot) · {}. Shift+Tab, Alt+Enter, and Esc (when overlay is open) stay guarded automatically. Mouse-look is deferred to a follow-up update.",
+                        release_shortcut.label()
+                    ))
+                    .size(11.0)
+                    .color(palette.text_muted),
+                );
+            });
+
+        if persist && !self.deterministic {
+            self.persist_config();
+        }
     }
 
     fn render_user_profile_card(&mut self, ui: &mut Ui, palette: &ThemePalette) {
@@ -941,6 +1255,18 @@ impl NyxiaApp {
                             theme::animated_pill_button(sc.label(), selected, palette).small();
                         if ui.add(btn).clicked() && !selected {
                             self.config.game_window.mouse_release_shortcut = sc;
+                            let cleared = self.config.game_window.input_mapping.normalize(sc);
+                            if !cleared.is_empty() {
+                                let names = cleared
+                                    .iter()
+                                    .map(|s| s.label())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                self.controls_feedback = Some(Err(format!(
+                                    "Cleared conflicting binding(s) for {}: {names}.",
+                                    sc.label()
+                                )));
+                            }
                             changed = true;
                         }
                     }

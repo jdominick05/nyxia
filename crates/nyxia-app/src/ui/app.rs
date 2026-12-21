@@ -123,6 +123,8 @@ impl NyxiaApp {
             pending_launch: launch_request,
             shader_cache_snapshot,
             shader_cache_feedback: None,
+            capturing_control: None,
+            controls_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
         }
     }
@@ -240,6 +242,8 @@ impl NyxiaApp {
             pending_launch: None,
             shader_cache_snapshot: crate::pipeline_cache::DiskCacheSnapshot::default(),
             shader_cache_feedback: None,
+            capturing_control: None,
+            controls_feedback: None,
             gamepad_poller: HostGamepadPoller::new(),
         }
     }

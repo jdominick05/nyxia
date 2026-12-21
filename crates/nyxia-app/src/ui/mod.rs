@@ -202,5 +202,7 @@ pub struct NyxiaApp {
     pending_launch: Option<LaunchRequest>,
     shader_cache_snapshot: crate::pipeline_cache::DiskCacheSnapshot,
     shader_cache_feedback: Option<String>,
+    capturing_control: Option<crate::input_mapping::ControlSlot>,
+    controls_feedback: Option<Result<String, String>>,
     gamepad_poller: HostGamepadPoller,
 }

@@ -29,6 +29,7 @@ use crate::boot_summary::{
 };
 use crate::config::{GameWindowConfig, MouseReleaseShortcut};
 use crate::headless_png::encode_rgba_png;
+use crate::input_mapping::{BindableKey, InputMapping};
 use crate::library::LibraryEntry;
 use crate::native_surface::{
     PendingScreenshot, PendingSurfaceDestroy, ReadbackGateInputs, compute_surface_sync_plan,
@@ -463,84 +464,70 @@ impl SuppressedHotkeyKeys {
     }
 }
 
-/// Translate held keyboard keys into a virtual [`GamepadState`].
-///
-/// Guards `Tab` with `!modifiers.shift` and `Enter` with `!modifiers.alt` so window
-/// hotkeys (`Shift+Tab`, `Alt+Enter`) do not leak into guest controller input.
-#[cfg(test)]
+/// Pure translation from a configured [`InputMapping`] and key-held predicate into a
+/// virtual [`GamepadState`] with full digital deflection on triggers and thumbsticks.
 #[must_use]
-pub fn keyboard_to_gamepad_state(input: &egui::InputState) -> GamepadState {
-    keyboard_to_gamepad_state_suppressed(input, SuppressedHotkeyKeys::default())
-}
+pub fn mapping_to_gamepad(mapping: &InputMapping, pressed: impl Fn(Key) -> bool) -> GamepadState {
+    let held =
+        |slot: Option<BindableKey>| -> bool { slot.is_some_and(|k| pressed(k.to_egui_key())) };
 
-/// Translate held keyboard keys into a virtual [`GamepadState`], ignoring any hotkey-owned
-/// keys that are still latched in `suppressed` until released.
-#[must_use]
-pub fn keyboard_to_gamepad_state_suppressed(
-    input: &egui::InputState,
-    suppressed: SuppressedHotkeyKeys,
-) -> GamepadState {
     let mut buttons: u32 = 0;
-
-    // Face buttons
-    if input.key_down(Key::Space)
-        || (input.key_down(Key::Enter) && !input.modifiers.alt && !suppressed.enter)
-    {
+    if held(mapping.a) || held(mapping.a_alt) {
         buttons |= BTN_A;
     }
-    if input.key_down(Key::Backspace) {
+    if held(mapping.b) {
         buttons |= BTN_B;
     }
-    if input.key_down(Key::X) {
+    if held(mapping.x) {
         buttons |= BTN_X;
     }
-    if input.key_down(Key::Y) {
+    if held(mapping.y) {
         buttons |= BTN_Y;
     }
-
-    // Menu / View
-    if input.key_down(Key::Escape) && !suppressed.escape {
+    if held(mapping.menu) {
         buttons |= BTN_START;
     }
-    if input.key_down(Key::Tab) && !input.modifiers.shift && !suppressed.tab {
+    if held(mapping.view) {
         buttons |= BTN_BACK;
     }
-
-    // D-Pad
-    if input.key_down(Key::ArrowUp) {
+    if held(mapping.dpad_up) {
         buttons |= BTN_DPAD_UP;
     }
-    if input.key_down(Key::ArrowDown) {
+    if held(mapping.dpad_down) {
         buttons |= BTN_DPAD_DOWN;
     }
-    if input.key_down(Key::ArrowLeft) {
+    if held(mapping.dpad_left) {
         buttons |= BTN_DPAD_LEFT;
     }
-    if input.key_down(Key::ArrowRight) {
+    if held(mapping.dpad_right) {
         buttons |= BTN_DPAD_RIGHT;
     }
-
-    // Bumpers and stick clicks (sampled with key_down so holding works continuously)
-    if input.key_down(Key::Q) {
+    if held(mapping.left_bumper) {
         buttons |= BTN_LEFT_SHOULDER;
     }
-    if input.key_down(Key::E) {
+    if held(mapping.right_bumper) {
         buttons |= BTN_RIGHT_SHOULDER;
     }
-    if input.key_down(Key::F) {
+    if held(mapping.left_thumb) {
         buttons |= BTN_LEFT_THUMB;
     }
-    if input.key_down(Key::H) {
+    if held(mapping.right_thumb) {
         buttons |= BTN_RIGHT_THUMB;
     }
 
-    let left_trigger = if input.key_down(Key::Z) { 255 } else { 0 };
-    let right_trigger = if input.key_down(Key::C) { 255 } else { 0 };
+    let left_trigger = if held(mapping.left_trigger) { 255 } else { 0 };
+    let right_trigger = if held(mapping.right_trigger) { 255 } else { 0 };
 
-    let thumb_lx = digital_axis(input.key_down(Key::A), input.key_down(Key::D));
-    let thumb_ly = digital_axis(input.key_down(Key::S), input.key_down(Key::W));
-    let thumb_rx = digital_axis(input.key_down(Key::J), input.key_down(Key::L));
-    let thumb_ry = digital_axis(input.key_down(Key::K), input.key_down(Key::I));
+    let thumb_lx = digital_axis(
+        held(mapping.left_stick_left),
+        held(mapping.left_stick_right),
+    );
+    let thumb_ly = digital_axis(held(mapping.left_stick_down), held(mapping.left_stick_up));
+    let thumb_rx = digital_axis(
+        held(mapping.right_stick_left),
+        held(mapping.right_stick_right),
+    );
+    let thumb_ry = digital_axis(held(mapping.right_stick_down), held(mapping.right_stick_up));
 
     GamepadState {
         connected: true,
@@ -553,6 +540,41 @@ pub fn keyboard_to_gamepad_state_suppressed(
         thumb_rx,
         thumb_ry,
     }
+}
+
+/// Translate held keyboard keys into a virtual [`GamepadState`] using the default mapping.
+///
+/// Guards `Tab` with `!modifiers.shift` and `Enter` with `!modifiers.alt` so window
+/// hotkeys (`Shift+Tab`, `Alt+Enter`) do not leak into guest controller input.
+#[cfg(test)]
+#[must_use]
+pub fn keyboard_to_gamepad_state(input: &egui::InputState) -> GamepadState {
+    keyboard_to_gamepad_state_suppressed(
+        input,
+        &InputMapping::default(),
+        SuppressedHotkeyKeys::default(),
+    )
+}
+
+/// Translate held keyboard keys into a virtual [`GamepadState`] using `mapping`, ignoring any
+/// hotkey-owned keys that are still latched in `suppressed` until released.
+#[must_use]
+pub fn keyboard_to_gamepad_state_suppressed(
+    input: &egui::InputState,
+    mapping: &InputMapping,
+    suppressed: SuppressedHotkeyKeys,
+) -> GamepadState {
+    mapping_to_gamepad(mapping, |key| {
+        if !input.key_down(key) {
+            return false;
+        }
+        match key {
+            Key::Escape => !suppressed.escape,
+            Key::Tab => !input.modifiers.shift && !suppressed.tab,
+            Key::Enter => !input.modifiers.alt && !suppressed.enter,
+            _ => true,
+        }
+    })
 }
 
 /// Check whether the configured mouse-release shortcut fired in this frame's input state.
@@ -880,6 +902,7 @@ pub fn show_launch_viewports(
                         }
                         kb_state = keyboard_to_gamepad_state_suppressed(
                             i,
+                            &env.game_window_cfg.input_mapping,
                             win.game_window.suppressed_hotkey_keys,
                         );
                     }
@@ -1197,6 +1220,7 @@ pub fn show_launch_viewports(
                 can_pause: win.session.can_pause(),
                 is_paused: win.session.is_paused(),
                 hw_slots: env.hw_slots,
+                input_mapping: &env.game_window_cfg.input_mapping,
                 bench_active_page,
                 bench_report_running: win.bench_report_running,
                 bench_report_status: win.bench_report_status.as_ref(),
@@ -1465,6 +1489,7 @@ fn apply_overlay_actions(
     }
     if let Some(sc) = act.new_mouse_release_shortcut {
         env.game_window_cfg.mouse_release_shortcut = sc;
+        let _ = env.game_window_cfg.input_mapping.normalize(sc);
         outcome.config_dirty = true;
     }
     if let Some(cap) = act.new_frame_cap {
@@ -1816,11 +1841,12 @@ mod tests {
         assert!(suppressed.escape);
 
         // Frame 2: Overlay is now closed, Escape is STILL held -> Start must NOT fire.
+        let default_map = InputMapping::default();
         let f2 = input_with(&[Key::Escape], egui::Modifiers::NONE);
         suppressed.release_inactive(&f2);
         assert!(suppressed.escape);
         assert_eq!(
-            keyboard_to_gamepad_state_suppressed(&f2, suppressed).buttons,
+            keyboard_to_gamepad_state_suppressed(&f2, &default_map, suppressed).buttons,
             0
         );
 
@@ -1833,7 +1859,7 @@ mod tests {
         let f4 = input_with(&[Key::Escape], egui::Modifiers::NONE);
         suppressed.release_inactive(&f4);
         assert_eq!(
-            keyboard_to_gamepad_state_suppressed(&f4, suppressed).buttons,
+            keyboard_to_gamepad_state_suppressed(&f4, &default_map, suppressed).buttons,
             BTN_START
         );
 
@@ -1844,14 +1870,14 @@ mod tests {
         let t2 = input_with(&[Key::Tab], egui::Modifiers::NONE);
         suppressed_tab.release_inactive(&t2);
         assert_eq!(
-            keyboard_to_gamepad_state_suppressed(&t2, suppressed_tab).buttons,
+            keyboard_to_gamepad_state_suppressed(&t2, &default_map, suppressed_tab).buttons,
             0
         );
         let t3 = input_with(&[], egui::Modifiers::NONE);
         suppressed_tab.release_inactive(&t3);
         let t4 = input_with(&[Key::Tab], egui::Modifiers::NONE);
         assert_eq!(
-            keyboard_to_gamepad_state_suppressed(&t4, suppressed_tab).buttons,
+            keyboard_to_gamepad_state_suppressed(&t4, &default_map, suppressed_tab).buttons,
             BTN_BACK
         );
 
@@ -1863,22 +1889,102 @@ mod tests {
         let e2 = input_with(&[Key::Enter], egui::Modifiers::NONE);
         suppressed_enter.release_inactive(&e2);
         assert_eq!(
-            keyboard_to_gamepad_state_suppressed(&e2, suppressed_enter).buttons,
+            keyboard_to_gamepad_state_suppressed(&e2, &default_map, suppressed_enter).buttons,
             0
         );
         let e2_with_space = input_with(&[Key::Enter, Key::Space], egui::Modifiers::NONE);
         suppressed_enter.release_inactive(&e2_with_space);
         assert_eq!(
-            keyboard_to_gamepad_state_suppressed(&e2_with_space, suppressed_enter).buttons,
+            keyboard_to_gamepad_state_suppressed(&e2_with_space, &default_map, suppressed_enter)
+                .buttons,
             BTN_A
         );
         let e3 = input_with(&[], egui::Modifiers::NONE);
         suppressed_enter.release_inactive(&e3);
         let e4 = input_with(&[Key::Enter], egui::Modifiers::NONE);
         assert_eq!(
-            keyboard_to_gamepad_state_suppressed(&e4, suppressed_enter).buttons,
+            keyboard_to_gamepad_state_suppressed(&e4, &default_map, suppressed_enter).buttons,
             BTN_A
         );
+
+        // Hotkey guards still apply when Tab/Enter/Escape are rebound to other buttons.
+        let mut custom = InputMapping::pc_action();
+        custom.rebind_slot(crate::input_mapping::ControlSlot::B, BindableKey::Escape);
+        custom.rebind_slot(crate::input_mapping::ControlSlot::X, BindableKey::Tab);
+        custom.rebind_slot(crate::input_mapping::ControlSlot::Y, BindableKey::Enter);
+
+        let guard_esc = input_with(&[Key::Escape], egui::Modifiers::NONE);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(
+                &guard_esc,
+                &custom,
+                SuppressedHotkeyKeys {
+                    escape: true,
+                    ..Default::default()
+                },
+            )
+            .buttons,
+            0
+        );
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(
+                &guard_esc,
+                &custom,
+                SuppressedHotkeyKeys::default(),
+            )
+            .buttons,
+            BTN_B
+        );
+        let guard_tab = input_with(&[Key::Tab], egui::Modifiers::SHIFT);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(
+                &guard_tab,
+                &custom,
+                SuppressedHotkeyKeys::default(),
+            )
+            .buttons,
+            0
+        );
+        let guard_enter = input_with(&[Key::Enter], egui::Modifiers::ALT);
+        assert_eq!(
+            keyboard_to_gamepad_state_suppressed(
+                &guard_enter,
+                &custom,
+                SuppressedHotkeyKeys::default(),
+            )
+            .buttons,
+            0
+        );
+    }
+
+    #[test]
+    fn mapping_to_gamepad_honors_presets_rebinds_and_unbound_slots() {
+        use crate::input_mapping::ControlSlot;
+
+        let pc = InputMapping::pc_action();
+        let state = mapping_to_gamepad(&pc, |k| {
+            matches!(k, Key::R | Key::ArrowUp | Key::I | Key::Z | Key::X)
+        });
+        assert!(state.connected);
+        assert_eq!(state.buttons, BTN_X | BTN_DPAD_UP);
+        assert_eq!(state.left_trigger, 255);
+        assert_eq!(state.right_trigger, 255);
+        assert_eq!(state.thumb_ry, 32_767);
+        assert_eq!(state.thumb_lx, 0);
+
+        // Unbound slots never fire even when their former default key is held.
+        let mut custom = InputMapping::standard_gamepad();
+        custom.clear_slot(ControlSlot::A);
+        custom.clear_slot(ControlSlot::AAlt);
+        custom.rebind_slot(ControlSlot::A, BindableKey::G);
+        let unbound_old = mapping_to_gamepad(&custom, |k| matches!(k, Key::Space | Key::Enter));
+        assert_eq!(unbound_old.buttons, 0);
+        let bound_new = mapping_to_gamepad(&custom, |k| k == Key::G);
+        assert_eq!(bound_new.buttons, BTN_A);
+
+        // Opposing digital stick directions cancel to 0.
+        let cancelled = mapping_to_gamepad(&pc, |k| matches!(k, Key::A | Key::D | Key::W | Key::S));
+        assert_eq!((cancelled.thumb_lx, cancelled.thumb_ly), (0, 0));
     }
 
     #[test]
