@@ -217,7 +217,11 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                 SpvBuilder::emit(&mut self.bb_term[bb], OP_RETURN, &[]);
                 terminated = true;
             }
-            _ => unreachable!("non-terminator passed to emit_terminator"),
+            _ => {
+                return Err(ShaderBridgeError::UnsupportedDxil(
+                    "unsupported terminator in DXIL",
+                ));
+            }
         }
         Ok(terminated)
     }

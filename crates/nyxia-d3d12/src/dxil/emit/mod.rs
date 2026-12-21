@@ -236,7 +236,13 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                         self.emit_call(*res_id, *ty, *callee, args)?;
                     }
                     LlvmInst::Phi { .. } => {}
-                    term => {
+                    term @ (LlvmInst::Br { .. }
+                    | LlvmInst::BrCond { .. }
+                    | LlvmInst::Unreachable
+                    | LlvmInst::Switch { .. }
+                    | LlvmInst::UnsupportedTerminator(_)
+                    | LlvmInst::AuditPlaceholder { .. }
+                    | LlvmInst::Ret(_)) => {
                         terminated = self.emit_terminator(bb, term)?;
                     }
                 }
