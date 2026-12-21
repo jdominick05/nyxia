@@ -10,6 +10,7 @@ pub mod abi;
 
 pub use self::exports::register_kernel_exports;
 pub use self::fs::translate_guest_path;
+pub(crate) use self::memory::PhysicalMapTargetOutcome;
 pub use self::memory::{VirtualAllocationInfo, VirtualRangePin};
 pub(crate) use self::threads::WorkerContextGuard;
 #[cfg(test)]

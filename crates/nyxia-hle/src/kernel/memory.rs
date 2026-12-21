@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
-use nyxia_os::{ALLOCATION_GRANULARITY, MemoryProtection, VirtualRegion};
+use nyxia_os::{ALLOCATION_GRANULARITY, MemoryProtection, PhysicalMapping, VirtualRegion};
 
 use crate::error::{HleError, HleResult};
 
@@ -14,6 +14,17 @@ use super::{
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
     PAGE_WRITECOMBINE, PAGE_WRITECOPY, set_last_error,
 };
+
+/// Result of attempting a physical-page map or unmap against a guest virtual range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PhysicalMapTargetOutcome {
+    /// Range belongs to a `MEM_PHYSICAL` reservation and the operation succeeded.
+    Mapped,
+    /// Range belongs to a non-`MEM_PHYSICAL` reservation (caller may use fallback).
+    NotPhysical,
+    /// Range is unmapped, pinned, misaligned, or the host OS call failed.
+    Failed,
+}
 
 #[derive(Debug)]
 pub(super) struct HostReservation {
@@ -40,6 +51,7 @@ pub(super) struct GuestAllocation {
     reservation_base: usize,
     pub(super) is_placeholder: bool,
     was_placeholder: bool,
+    pub(super) is_physical: bool,
     xmem_flags: u64,
     pub(super) page_count: usize,
     /// Coalesced run-length map keyed by run start page index (`0 <= k < page_count`).
@@ -73,6 +85,7 @@ impl GuestAllocation {
             reservation_base,
             is_placeholder: true,
             was_placeholder: false,
+            is_physical: false,
             xmem_flags,
             page_count,
             runs: Self::new_runs(page_count, PageState::UNCOMMITTED),
@@ -411,6 +424,7 @@ impl KernelContext {
                 reservation_base: base,
                 is_placeholder: false,
                 was_placeholder: false,
+                is_physical: false,
                 xmem_flags: 0,
                 page_count,
                 runs: GuestAllocation::new_runs(page_count, PageState::UNCOMMITTED),
@@ -559,6 +573,221 @@ impl KernelContext {
         guard.insert_reservation_and_piece(region, piece);
         set_last_error(ERROR_SUCCESS);
         base
+    }
+
+    /// Reserve a `MEM_PHYSICAL` virtual address range suitable for real physical-page
+    /// aliasing via `XMemMapPhysicalPages` / `XMemMapPhysicalPagesScatter`.
+    ///
+    /// Pages start reserved and uncommitted (`PAGE_NOACCESS`) until physical pages are mapped.
+    pub fn virtual_alloc_physical(&self, addr: usize, size: usize, xmem_flags: u64) -> usize {
+        if size == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if addr != 0 && !addr.is_multiple_of(ALLOCATION_GRANULARITY) {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(reserve_size) = align_up_usize(size, ALLOCATION_GRANULARITY) else {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        };
+        let hint = if addr != 0 { Some(addr) } else { None };
+        let region =
+            match self
+                .memory
+                .reserve_physical_at(hint, reserve_size, ALLOCATION_GRANULARITY)
+            {
+                Ok(region) => region,
+                Err(_) => {
+                    set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return 0;
+                }
+            };
+        let base = region.base();
+        let host_size = region.size();
+        let write_watch = region.is_write_watched();
+        let page_size = self.memory.page_size();
+        let page_count = host_size / page_size;
+        let piece = GuestAllocation {
+            region: VirtualRegion::from_raw(base, host_size, write_watch),
+            reservation_base: base,
+            is_placeholder: false,
+            was_placeholder: false,
+            is_physical: true,
+            xmem_flags,
+            page_count,
+            runs: GuestAllocation::new_runs(page_count, PageState::UNCOMMITTED),
+            page_size,
+        };
+        let mut guard = self
+            .virtual_memory
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert_reservation_and_piece(region, piece);
+        set_last_error(ERROR_SUCCESS);
+        base
+    }
+
+    /// Return `Some(true)` when `[addr, addr + size)` lies inside a `MEM_PHYSICAL` reservation,
+    /// `Some(false)` for a regular reservation, or `None` when not contained in any live allocation.
+    #[must_use]
+    pub(crate) fn is_physical_range(&self, addr: usize, size: usize) -> Option<bool> {
+        let guard = self
+            .virtual_memory
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .find_containing(addr, size)
+            .map(|alloc| alloc.is_physical)
+    }
+
+    /// Map contiguous physical-section runs into `[addr, addr + total_len)`.
+    ///
+    /// Each entry's `va_offset` in `runs` is relative to `addr`.
+    pub(crate) fn map_physical_runs(
+        &self,
+        addr: usize,
+        total_len: usize,
+        runs: &[PhysicalMapping],
+    ) -> PhysicalMapTargetOutcome {
+        if addr == 0
+            || total_len == 0
+            || !addr.is_multiple_of(ALLOCATION_GRANULARITY)
+            || !total_len.is_multiple_of(ALLOCATION_GRANULARITY)
+        {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return PhysicalMapTargetOutcome::Failed;
+        }
+        let Some(end) = addr.checked_add(total_len) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return PhysicalMapTargetOutcome::Failed;
+        };
+        let mut guard = self
+            .virtual_memory
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some((base, is_physical, is_placeholder, page_size)) =
+            guard.find_containing(addr, total_len).map(|a| {
+                (
+                    a.region.base(),
+                    a.is_physical,
+                    a.is_placeholder,
+                    a.page_size,
+                )
+            })
+        else {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return PhysicalMapTargetOutcome::Failed;
+        };
+        if !is_physical {
+            return PhysicalMapTargetOutcome::NotPhysical;
+        }
+        if is_placeholder || guard.has_overlapping_pin(addr, end) {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return PhysicalMapTargetOutcome::Failed;
+        }
+        let rel_offset = addr - base;
+        let shifted_runs: Vec<PhysicalMapping> = runs
+            .iter()
+            .map(|r| PhysicalMapping {
+                va_offset: rel_offset + r.va_offset,
+                len: r.len,
+                section: Arc::clone(&r.section),
+                section_offset: r.section_offset,
+            })
+            .collect();
+        let Some(alloc) = guard.allocations.get_mut(&base) else {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return PhysicalMapTargetOutcome::Failed;
+        };
+        if self
+            .memory
+            .map_physical_runs(&alloc.region, rel_offset, total_len, &shifted_runs)
+            .is_err()
+        {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return PhysicalMapTargetOutcome::Failed;
+        }
+        let first_idx = rel_offset / page_size;
+        let last_idx = (rel_offset + total_len) / page_size;
+        alloc.set_range_state(first_idx..last_idx, PageState::UNCOMMITTED);
+        for run in &shifted_runs {
+            let r_first = run.va_offset / page_size;
+            let r_last = (run.va_offset + run.len) / page_size;
+            alloc.set_range_state(
+                r_first..r_last,
+                PageState {
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                },
+            );
+        }
+        set_last_error(ERROR_SUCCESS);
+        PhysicalMapTargetOutcome::Mapped
+    }
+
+    /// Unmap physical-page views overlapping `[addr, addr + total_len)` while preserving
+    /// the underlying `MEM_PHYSICAL` reservation.
+    pub(crate) fn unmap_physical_range(
+        &self,
+        addr: usize,
+        total_len: usize,
+    ) -> PhysicalMapTargetOutcome {
+        if addr == 0
+            || total_len == 0
+            || !addr.is_multiple_of(ALLOCATION_GRANULARITY)
+            || !total_len.is_multiple_of(ALLOCATION_GRANULARITY)
+        {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return PhysicalMapTargetOutcome::Failed;
+        }
+        let Some(end) = addr.checked_add(total_len) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return PhysicalMapTargetOutcome::Failed;
+        };
+        let mut guard = self
+            .virtual_memory
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some((base, is_physical, is_placeholder, page_size)) =
+            guard.find_containing(addr, total_len).map(|a| {
+                (
+                    a.region.base(),
+                    a.is_physical,
+                    a.is_placeholder,
+                    a.page_size,
+                )
+            })
+        else {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return PhysicalMapTargetOutcome::Failed;
+        };
+        if !is_physical {
+            return PhysicalMapTargetOutcome::NotPhysical;
+        }
+        if is_placeholder || guard.has_overlapping_pin(addr, end) {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return PhysicalMapTargetOutcome::Failed;
+        }
+        let rel_offset = addr - base;
+        let Some(alloc) = guard.allocations.get_mut(&base) else {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return PhysicalMapTargetOutcome::Failed;
+        };
+        if self
+            .memory
+            .unmap_physical(&alloc.region, rel_offset, total_len)
+            .is_err()
+        {
+            set_last_error(ERROR_INVALID_ADDRESS);
+            return PhysicalMapTargetOutcome::Failed;
+        }
+        let first_idx = rel_offset / page_size;
+        let last_idx = (rel_offset + total_len) / page_size;
+        alloc.set_range_state(first_idx..last_idx, PageState::UNCOMMITTED);
+        set_last_error(ERROR_SUCCESS);
+        PhysicalMapTargetOutcome::Mapped
     }
 
     /// Replace an exact placeholder piece for `XMemVirtualAlloc` with

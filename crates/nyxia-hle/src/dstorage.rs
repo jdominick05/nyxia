@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 use nyxia_vfs::{TitleVfs, VfsFileHandle};
 
 use crate::exports::ExportRegistry;
+use crate::gamecore::{
+    PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, read_physical_pages, write_physical_pages,
+};
 use crate::gdk::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_OK};
 use crate::kernel::{KernelContext, translate_guest_path};
 
@@ -856,10 +859,18 @@ struct DStorageStatusArrayObject {
     entries: Mutex<Vec<StatusEntry>>,
 }
 
-#[derive(Clone, Copy)]
+struct QueuedRequestXbox {
+    req: DStorageRequestXbox,
+    dst_pages: Option<Vec<u64>>,
+    dst_page_offset: usize,
+    src_pages: Option<Vec<u64>>,
+    src_page_offset: usize,
+    enqueue_error: Option<i32>,
+}
+
 enum QueuedOp {
     Request(DStorageRequest),
-    RequestXbox(DStorageRequestXbox),
+    RequestXbox(QueuedRequestXbox),
     Status { array: usize, index: u32 },
     SetEvent(usize),
 }
@@ -1656,6 +1667,40 @@ unsafe extern "win64" fn queue_enqueue_request(this: *mut c_void, request: *cons
 }
 }
 
+fn snapshot_page_array(
+    page_array: *const usize,
+    page_offset: u16,
+    byte_len: usize,
+) -> Result<Vec<u64>, i32> {
+    if byte_len == 0 {
+        return Ok(Vec::new());
+    }
+    if byte_len > MAX_DSTORAGE_REQUEST_BYTES {
+        return Err(E_INVALIDARG);
+    }
+    if page_array.is_null() {
+        return Err(E_POINTER);
+    }
+    let span = (page_offset as usize)
+        .checked_add(byte_len)
+        .ok_or(E_INVALIDARG)?;
+    let num_pages = span.div_ceil(XMEM_PAGE_SIZE_DEFAULT);
+    let mut pfns = Vec::with_capacity(num_pages);
+    for i in 0..num_pages {
+        // SAFETY: caller guarantees `page_array` points to at least `num_pages` readable entries.
+        let pfn = unsafe { std::ptr::read_unaligned(page_array.add(i)) as u64 };
+        pfns.push(pfn);
+    }
+    Ok(pfns)
+}
+
+fn map_physical_io_error(err: PhysicalPageIoError) -> i32 {
+    match err {
+        PhysicalPageIoError::InvalidPfn | PhysicalPageIoError::OutOfBounds => E_INVALIDARG,
+        PhysicalPageIoError::AllocationFailed => E_FAIL,
+    }
+}
+
 nyxia_guest_fn! {
 unsafe extern "win64" fn queue_enqueue_request_xbox(
     this: *mut c_void,
@@ -1670,8 +1715,49 @@ unsafe extern "win64" fn queue_enqueue_request_xbox(
     }
     // SAFETY: `request` is non-null and readable.
     let req = unsafe { *request };
+    let opts = req.options;
+    let mut dst_pages = None;
+    let mut dst_page_offset = 0usize;
+    let mut src_pages = None;
+    let mut src_page_offset = 0usize;
+    let mut enqueue_error = None;
+
+    if opts.bcpack_mode() == 0 && opts.swizzle_mode() == 0 {
+        let dst_len = req.destination_size as usize;
+        let src_len = req.source_size as usize;
+        if dst_len > MAX_DSTORAGE_REQUEST_BYTES || src_len > MAX_DSTORAGE_REQUEST_BYTES {
+            enqueue_error = Some(E_INVALIDARG);
+        } else {
+            if opts.destination_is_physical_pages() {
+                // SAFETY: `destination.pages` is active when `destination_is_physical_pages()` is set.
+                let pages = unsafe { req.destination.pages };
+                dst_page_offset = pages.destination_page_offset as usize;
+                match snapshot_page_array(
+                    pages.destination_page_array,
+                    pages.destination_page_offset,
+                    dst_len,
+                ) {
+                    Ok(v) => dst_pages = Some(v),
+                    Err(hr) => enqueue_error = Some(hr),
+                }
+            }
+            if enqueue_error.is_none() && opts.source_is_physical_pages() {
+                // SAFETY: `source.pages` is active when `source_is_physical_pages()` is set.
+                let pages = unsafe { req.source.pages };
+                src_page_offset = pages.source_page_offset as usize;
+                match snapshot_page_array(
+                    pages.source_page_array,
+                    pages.source_page_offset,
+                    src_len,
+                ) {
+                    Ok(v) => src_pages = Some(v),
+                    Err(hr) => enqueue_error = Some(hr),
+                }
+            }
+        }
+    }
+
     if crate::trace::hle_trace_stderr_enabled() {
-        let opts = req.options;
         let src_off = if opts.source_is_physical_pages() {
             // SAFETY: `source.pages` is active when `source_is_physical_pages()` is set.
             unsafe { u64::from(req.source.pages.source_page_offset) }
@@ -1685,13 +1771,15 @@ unsafe extern "win64" fn queue_enqueue_request_xbox(
             unsafe { req.source.source as u64 }
         };
         crate::trace::record_hle_call(format!(
-            "IDStorageQueueX::EnqueueRequest(this={:#x}, opts={:#x}, src_type={}, zlib={}, bcpack={}, swizzle={}, dst_size={}, src_off={:#x}, src_size={}, tag={:#x})",
+            "IDStorageQueueX::EnqueueRequest(this={:#x}, opts={:#x}, src_type={}, zlib={}, bcpack={}, swizzle={}, dst_phys={}, src_phys={}, dst_size={}, src_off={:#x}, src_size={}, tag={:#x})",
             this as usize,
             opts.as_u64,
             opts.source_type(),
             opts.zlib_decompress(),
             opts.bcpack_mode(),
             opts.swizzle_mode(),
+            opts.destination_is_physical_pages(),
+            opts.source_is_physical_pages(),
             req.destination_size,
             src_off,
             req.source_size,
@@ -1701,7 +1789,14 @@ unsafe extern "win64" fn queue_enqueue_request_xbox(
     obj.pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(QueuedOp::RequestXbox(req));
+        .push(QueuedOp::RequestXbox(QueuedRequestXbox {
+            req,
+            dst_pages,
+            dst_page_offset,
+            src_pages,
+            src_page_offset,
+            enqueue_error,
+        }));
 }
 }
 
@@ -1831,34 +1926,34 @@ fn execute_request(req: &DStorageRequest) -> i32 {
     }
 }
 
-fn decompress_zlib_into(compressed: &[u8], dst: &mut [u8]) -> i32 {
+fn decompress_zlib_into(compressed: &[u8], dst: &mut [u8]) -> Result<usize, i32> {
     use std::io::Read;
 
     let mut decoder = flate2::read::ZlibDecoder::new(compressed);
     let mut written = 0usize;
     while written < dst.len() {
         match decoder.read(&mut dst[written..]) {
-            Ok(0) => return S_OK,
+            Ok(0) => return Ok(written),
             Ok(n) => written += n,
-            Err(_) => return E_FAIL,
+            Err(_) => return Err(E_FAIL),
         }
     }
     // Probe one extra byte so `ZlibDecoder` completes EOF + Adler-32 validation
     // and rejects streams whose decompressed length exceeds `dst.len()`.
     let mut extra = [0u8; 1];
     match decoder.read(&mut extra) {
-        Ok(0) => S_OK,
-        Ok(_) | Err(_) => E_FAIL,
+        Ok(0) => Ok(written),
+        Ok(_) | Err(_) => Err(E_FAIL),
     }
 }
 
-fn execute_request_xbox(req: &DStorageRequestXbox) -> i32 {
+fn execute_request_xbox(queued: &QueuedRequestXbox) -> i32 {
+    if let Some(hr) = queued.enqueue_error {
+        return hr;
+    }
+    let req = &queued.req;
     let opts = req.options;
-    if opts.bcpack_mode() != 0
-        || opts.swizzle_mode() != 0
-        || opts.destination_is_physical_pages()
-        || opts.source_is_physical_pages()
-    {
+    if opts.bcpack_mode() != 0 || opts.swizzle_mode() != 0 {
         return E_NOTIMPL;
     }
     let dst_len = req.destination_size as usize;
@@ -1869,86 +1964,219 @@ fn execute_request_xbox(req: &DStorageRequestXbox) -> i32 {
     if dst_len == 0 {
         return if src_len == 0 { S_OK } else { E_INVALIDARG };
     }
-    // SAFETY: `destination.destination` is active when `!opts.destination_is_physical_pages()`.
-    let dst_ptr = unsafe { req.destination.destination };
-    if dst_ptr.is_null() {
-        return E_POINTER;
+    if !opts.zlib_decompress() && src_len > dst_len {
+        return E_INVALIDARG;
     }
-    // SAFETY: `dst_ptr` is non-null and writable for `dst_len` bytes.
-    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
 
-    match opts.source_type() {
-        0 => {
-            // SAFETY: `source.file` is active when `source_type == 0` and
-            // `!opts.source_is_physical_pages()`.
-            let src = unsafe { req.source.file };
-            if src.file.is_null() {
-                return E_POINTER;
-            }
-            // SAFETY: `src.file` is an `IDStorageFile*` (`DStorageFileObject`).
-            let file = unsafe { &*(src.file as *const DStorageFileObject) };
-            if file.closed.load(Ordering::Acquire) {
-                return E_INVALIDARG;
-            }
-            let Some(end) = src.file_offset.checked_add(u64::from(req.source_size)) else {
-                return E_HANDLE_EOF;
+    let dst_is_phys = opts.destination_is_physical_pages();
+    let src_is_phys = opts.source_is_physical_pages();
+
+    if !dst_is_phys {
+        // SAFETY: `destination.destination` is active when `!dst_is_phys`.
+        let dst_ptr = unsafe { req.destination.destination };
+        if dst_ptr.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: `dst_ptr` is non-null and writable for `dst_len` bytes.
+        let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
+
+        if !src_is_phys && !opts.zlib_decompress() {
+            return match opts.source_type() {
+                0 => {
+                    // SAFETY: `source.file` is active when `source_type == 0` and `!src_is_phys`.
+                    let src = unsafe { req.source.file };
+                    if src.file.is_null() {
+                        return E_POINTER;
+                    }
+                    // SAFETY: `src.file` is an `IDStorageFile*` (`DStorageFileObject`).
+                    let file = unsafe { &*(src.file as *const DStorageFileObject) };
+                    if file.closed.load(Ordering::Acquire) {
+                        return E_INVALIDARG;
+                    }
+                    let Some(end) = src.file_offset.checked_add(u64::from(req.source_size)) else {
+                        return E_HANDLE_EOF;
+                    };
+                    if end > file.file_size {
+                        return E_HANDLE_EOF;
+                    }
+                    match file
+                        .vfs
+                        .read_at(&file.handle, src.file_offset, &mut dst_slice[..src_len])
+                    {
+                        Ok(n) if n == src_len => S_OK,
+                        Ok(_) => E_HANDLE_EOF,
+                        Err(_) => E_FAIL,
+                    }
+                }
+                1 => {
+                    // SAFETY: `source.source` is active when `source_type == 1` and `!src_is_phys`.
+                    let src_ptr = unsafe { req.source.source };
+                    if src_len > 0 && src_ptr.is_null() {
+                        return E_POINTER;
+                    }
+                    if src_len > 0 {
+                        // SAFETY: `src_ptr` is non-null and readable for `src_len` bytes.
+                        let src_slice =
+                            unsafe { std::slice::from_raw_parts(src_ptr as *const u8, src_len) };
+                        dst_slice[..src_len].copy_from_slice(src_slice);
+                    }
+                    S_OK
+                }
+                _ => E_INVALIDARG,
             };
-            if end > file.file_size {
-                return E_HANDLE_EOF;
-            }
+        }
+
+        if src_is_phys {
+            let Some(src_pfns) = queued.src_pages.as_deref() else {
+                return E_POINTER;
+            };
             if !opts.zlib_decompress() {
-                if src_len > dst_len {
+                return match read_physical_pages(
+                    src_pfns,
+                    queued.src_page_offset,
+                    &mut dst_slice[..src_len],
+                ) {
+                    Ok(()) => S_OK,
+                    Err(err) => map_physical_io_error(err),
+                };
+            }
+            let mut compressed = vec![0u8; src_len];
+            if let Err(err) = read_physical_pages(src_pfns, queued.src_page_offset, &mut compressed)
+            {
+                return map_physical_io_error(err);
+            }
+            return match decompress_zlib_into(&compressed, dst_slice) {
+                Ok(_) => S_OK,
+                Err(hr) => hr,
+            };
+        }
+
+        // `!dst_is_phys && !src_is_phys && opts.zlib_decompress()`
+        return match opts.source_type() {
+            0 => {
+                // SAFETY: `source.file` is active when `source_type == 0` and `!src_is_phys`.
+                let src = unsafe { req.source.file };
+                if src.file.is_null() {
+                    return E_POINTER;
+                }
+                // SAFETY: `src.file` is an `IDStorageFile*` (`DStorageFileObject`).
+                let file = unsafe { &*(src.file as *const DStorageFileObject) };
+                if file.closed.load(Ordering::Acquire) {
                     return E_INVALIDARG;
                 }
-                match file
-                    .vfs
-                    .read_at(&file.handle, src.file_offset, &mut dst_slice[..src_len])
-                {
-                    Ok(n) if n == src_len => S_OK,
-                    Ok(_) => E_HANDLE_EOF,
-                    Err(_) => E_FAIL,
+                let Some(end) = src.file_offset.checked_add(u64::from(req.source_size)) else {
+                    return E_HANDLE_EOF;
+                };
+                if end > file.file_size {
+                    return E_HANDLE_EOF;
                 }
-            } else {
                 let mut compressed = vec![0u8; src_len];
                 match file
                     .vfs
                     .read_at(&file.handle, src.file_offset, &mut compressed)
                 {
-                    Ok(n) if n == src_len => decompress_zlib_into(&compressed, dst_slice),
+                    Ok(n) if n == src_len => match decompress_zlib_into(&compressed, dst_slice) {
+                        Ok(_) => S_OK,
+                        Err(hr) => hr,
+                    },
                     Ok(_) => E_HANDLE_EOF,
                     Err(_) => E_FAIL,
                 }
             }
-        }
-        1 => {
-            // SAFETY: `source.source` is active when `source_type == 1` and
-            // `!opts.source_is_physical_pages()`.
-            let src_ptr = unsafe { req.source.source };
-            if src_len > 0 && src_ptr.is_null() {
-                return E_POINTER;
-            }
-            if !opts.zlib_decompress() {
-                if src_len > dst_len {
-                    return E_INVALIDARG;
+            1 => {
+                // SAFETY: `source.source` is active when `source_type == 1` and `!src_is_phys`.
+                let src_ptr = unsafe { req.source.source };
+                if src_len > 0 && src_ptr.is_null() {
+                    return E_POINTER;
                 }
-                if src_len > 0 {
-                    // SAFETY: `src_ptr` is non-null and readable for `src_len` bytes.
-                    let src_slice =
-                        unsafe { std::slice::from_raw_parts(src_ptr as *const u8, src_len) };
-                    dst_slice[..src_len].copy_from_slice(src_slice);
-                }
-                S_OK
-            } else {
                 let src_slice = if src_len == 0 {
                     &[]
                 } else {
                     // SAFETY: `src_ptr` is non-null and readable for `src_len` bytes.
                     unsafe { std::slice::from_raw_parts(src_ptr as *const u8, src_len) }
                 };
-                decompress_zlib_into(src_slice, dst_slice)
+                match decompress_zlib_into(src_slice, dst_slice) {
+                    Ok(_) => S_OK,
+                    Err(hr) => hr,
+                }
             }
+            _ => E_INVALIDARG,
+        };
+    }
+
+    // Physical-page destination path (`dst_is_phys == true`).
+    let Some(dst_pfns) = queued.dst_pages.as_deref() else {
+        return E_POINTER;
+    };
+    let src_bytes: std::borrow::Cow<'_, [u8]> = if src_is_phys {
+        let Some(src_pfns) = queued.src_pages.as_deref() else {
+            return E_POINTER;
+        };
+        let mut buf = vec![0u8; src_len];
+        if let Err(err) = read_physical_pages(src_pfns, queued.src_page_offset, &mut buf) {
+            return map_physical_io_error(err);
         }
-        _ => E_INVALIDARG,
+        std::borrow::Cow::Owned(buf)
+    } else {
+        match opts.source_type() {
+            0 => {
+                // SAFETY: `source.file` is active when `source_type == 0` and `!src_is_phys`.
+                let src = unsafe { req.source.file };
+                if src.file.is_null() {
+                    return E_POINTER;
+                }
+                // SAFETY: `src.file` is an `IDStorageFile*` (`DStorageFileObject`).
+                let file = unsafe { &*(src.file as *const DStorageFileObject) };
+                if file.closed.load(Ordering::Acquire) {
+                    return E_INVALIDARG;
+                }
+                let Some(end) = src.file_offset.checked_add(u64::from(req.source_size)) else {
+                    return E_HANDLE_EOF;
+                };
+                if end > file.file_size {
+                    return E_HANDLE_EOF;
+                }
+                let mut buf = vec![0u8; src_len];
+                match file.vfs.read_at(&file.handle, src.file_offset, &mut buf) {
+                    Ok(n) if n == src_len => std::borrow::Cow::Owned(buf),
+                    Ok(_) => return E_HANDLE_EOF,
+                    Err(_) => return E_FAIL,
+                }
+            }
+            1 => {
+                // SAFETY: `source.source` is active when `source_type == 1` and `!src_is_phys`.
+                let src_ptr = unsafe { req.source.source };
+                if src_len > 0 && src_ptr.is_null() {
+                    return E_POINTER;
+                }
+                if src_len == 0 {
+                    std::borrow::Cow::Borrowed(&[])
+                } else {
+                    // SAFETY: `src_ptr` is non-null and readable for `src_len` bytes.
+                    std::borrow::Cow::Borrowed(unsafe {
+                        std::slice::from_raw_parts(src_ptr as *const u8, src_len)
+                    })
+                }
+            }
+            _ => return E_INVALIDARG,
+        }
+    };
+
+    if !opts.zlib_decompress() {
+        return match write_physical_pages(dst_pfns, queued.dst_page_offset, &src_bytes) {
+            Ok(()) => S_OK,
+            Err(err) => map_physical_io_error(err),
+        };
+    }
+
+    let mut decompressed = vec![0u8; dst_len];
+    let written = match decompress_zlib_into(&src_bytes, &mut decompressed) {
+        Ok(n) => n,
+        Err(hr) => return hr,
+    };
+    match write_physical_pages(dst_pfns, queued.dst_page_offset, &decompressed[..written]) {
+        Ok(()) => S_OK,
+        Err(err) => map_physical_io_error(err),
     }
 }
 
@@ -2012,7 +2240,7 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                     if batch_hr == S_OK {
                         batch_hr = hr;
                     }
-                    record_request_failure(obj, hr, req.cancellation_tag);
+                    record_request_failure(obj, hr, req.req.cancellation_tag);
                 }
             }
             QueuedOp::Status { array, index } => {
@@ -2052,7 +2280,7 @@ unsafe extern "win64" fn queue_cancel_requests_with_tag(this: *mut c_void, mask:
     let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|op| match op {
         QueuedOp::Request(req) => (req.cancellation_tag & mask) != value,
-        QueuedOp::RequestXbox(req) => (req.cancellation_tag & mask) != value,
+        QueuedOp::RequestXbox(req) => (req.req.cancellation_tag & mask) != value,
         _ => true,
     });
 }

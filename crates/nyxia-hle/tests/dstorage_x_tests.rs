@@ -8,15 +8,16 @@ use std::sync::{Arc, RwLock};
 use nyxia_hle::dstorage::{
     ByHandleFileInformation, DSTORAGE_REQUEST_SOURCE_MEMORY, DStorageErrorRecord,
     DStoragePriorityStats, DStorageQueueDesc, DStorageQueueDesc1, DStorageQueueDescXbox,
-    DStorageQueueInfo1, DStorageQueueInfoXbox, DStorageRequestDestinationXbox,
-    DStorageRequestOptionsXbox, DStorageRequestSourceFileXbox, DStorageRequestSourceXbox,
-    DStorageRequestXbox, DStorageStats, E_NOTIMPL, IDStorageFactoryVtbl, IDStorageFactoryX2Vtbl,
-    IDStorageFileVtbl, IDStorageQueueX2Vtbl, IDStorageStatusArrayVtbl, IID_IDSTORAGE_FACTORY,
-    IID_IDSTORAGE_FACTORY_X, IID_IDSTORAGE_FACTORY_X1, IID_IDSTORAGE_FACTORY_X2, IID_IUNKNOWN,
-    win64_dstorage_get_factory, win64_xcrdapi_dstorage_get_factory,
+    DStorageQueueInfo1, DStorageQueueInfoXbox, DStorageRequestDestinationPagesXbox,
+    DStorageRequestDestinationXbox, DStorageRequestOptionsXbox, DStorageRequestSourceFileXbox,
+    DStorageRequestSourcePagesXbox, DStorageRequestSourceXbox, DStorageRequestXbox, DStorageStats,
+    E_NOTIMPL, IDStorageFactoryVtbl, IDStorageFactoryX2Vtbl, IDStorageFileVtbl,
+    IDStorageQueueX2Vtbl, IDStorageStatusArrayVtbl, IID_IDSTORAGE_FACTORY, IID_IDSTORAGE_FACTORY_X,
+    IID_IDSTORAGE_FACTORY_X1, IID_IDSTORAGE_FACTORY_X2, IID_IUNKNOWN, win64_dstorage_get_factory,
+    win64_xcrdapi_dstorage_get_factory,
 };
 use nyxia_hle::gamecore::win64_game_input_create;
-use nyxia_hle::gdk::{E_FAIL, E_NOINTERFACE, E_POINTER, S_OK};
+use nyxia_hle::gdk::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_OK};
 use nyxia_hle::kernel::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use nyxia_hle::{
     KernelContext, clear_hle_trace, hle_trace_stderr_enabled, recent_hle_calls,
@@ -1379,12 +1380,10 @@ fn dstorage_xbox_corrupt_zlib_and_unsupported_flags_and_cancel() {
         }
     }
 
-    // Unsupported flags: bcpack, swizzle, dst physical pages, src physical pages -> E_NOTIMPL.
+    // Unsupported flags: bcpack and swizzle return E_NOTIMPL.
     let unsupported_opts = [
         DStorageRequestOptionsXbox::new(1, false, 1, 0, false, false),
         DStorageRequestOptionsXbox::new(1, false, 0, 1, false, false),
-        DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
-        DStorageRequestOptionsXbox::new(1, false, 0, 0, false, true),
     ];
     for (j, opts) in unsupported_opts.iter().enumerate() {
         let req = DStorageRequestXbox {
@@ -1428,7 +1427,7 @@ fn dstorage_xbox_corrupt_zlib_and_unsupported_flags_and_cancel() {
     unsafe {
         (q_vtbl.retrieve_error_record)(queue_ptr, &mut err_rec);
     }
-    assert_eq!(err_rec.failure_count, 8);
+    assert_eq!(err_rec.failure_count, 6);
     assert_eq!(err_rec.first_failure_hresult, E_FAIL);
     assert_eq!(err_rec.failed_request_tag, 0x2001);
 
@@ -1480,4 +1479,405 @@ fn dstorage_xbox_corrupt_zlib_and_unsupported_flags_and_cancel() {
         (q_vtbl.release)(queue_ptr);
         (f_vtbl.release)(factory_ptr);
     }
+}
+
+#[test]
+fn dstorage_xbox_physical_pages_raw_zlib_and_errors() {
+    use nyxia_hle::kernel::{MEM_PHYSICAL, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS};
+    use nyxia_hle::register_gamecore_exports;
+
+    const PHYS_PAGE: usize = 65_536;
+
+    let _trace_r = TRACE_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let temp = TempDir::new("xs-phys-e2e");
+
+    // Payload spanning a 64 KiB page boundary when written with a non-zero offset.
+    let offset = PHYS_PAGE - 300;
+    let payload: Vec<u8> = (0..1200u32)
+        .map(|i| ((i * 53) ^ (i >> 3) ^ 0xA5) as u8)
+        .collect();
+    let compressed = zlib_compress(&payload);
+    fs::write(temp.path().join("raw.bin"), &payload).unwrap();
+    fs::write(temp.path().join("packed.zlib"), &compressed).unwrap();
+
+    let (ctx, _guard) = enter_temp_kernel(&temp);
+    let mut exports = nyxia_hle::ExportRegistry::new();
+    register_gamecore_exports(&mut exports);
+    let resolve = |name: &str| {
+        exports
+            .resolve(
+                "xmem.dll",
+                &nyxia_hle::pe::ImportSymbol::Name {
+                    name: name.to_string(),
+                    hint: 0,
+                },
+            )
+            .unwrap_or_else(|| panic!("missing xmem!{name}"))
+    };
+    let xmem_valloc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
+    let xmem_alloc_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
+    let xmem_free_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *const u64) -> i32) =
+        unsafe { std::mem::transmute(resolve("XMemFreePhysicalPages")) };
+    let xmem_map_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
+
+    let mut page_count = 6u64;
+    let mut pfns = [0u64; 6];
+    let va_a = unsafe {
+        assert_eq!(xmem_alloc_phys(0, &mut page_count, pfns.as_mut_ptr()), 1);
+        xmem_valloc(
+            std::ptr::null_mut(),
+            6 * PHYS_PAGE,
+            MEM_RESERVE | MEM_PHYSICAL,
+            0,
+            PAGE_NOACCESS,
+        )
+    };
+    let va_alias = unsafe {
+        xmem_valloc(
+            std::ptr::null_mut(),
+            2 * PHYS_PAGE,
+            MEM_RESERVE | MEM_PHYSICAL,
+            0,
+            PAGE_NOACCESS,
+        )
+    };
+    assert!(!va_a.is_null() && !va_alias.is_null());
+    unsafe {
+        assert_eq!(xmem_map_phys(va_a, 6, pfns.as_ptr()), va_a);
+        assert_eq!(xmem_map_phys(va_alias, 2, pfns.as_ptr()), va_alias);
+    }
+
+    let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+    let mut raw_file: *mut c_void = std::ptr::null_mut();
+    let mut zlib_file: *mut c_void = std::ptr::null_mut();
+    let mut status_ptr: *mut c_void = std::ptr::null_mut();
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    let raw_w: Vec<u16> = "D:\\raw.bin\0".encode_utf16().collect();
+    let zlib_w: Vec<u16> = "D:\\packed.zlib\0".encode_utf16().collect();
+    let desc_x = DStorageQueueDescXbox::default();
+    unsafe {
+        assert_eq!(
+            win64_xcrdapi_dstorage_get_factory(std::ptr::null(), &mut factory_ptr),
+            S_OK
+        );
+    }
+    let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryX2Vtbl>) };
+    let f_vtbl = unsafe { &*factory.lp_vtbl };
+    unsafe {
+        assert_eq!(
+            (f_vtbl.open_file)(factory_ptr, raw_w.as_ptr(), std::ptr::null(), &mut raw_file),
+            S_OK
+        );
+        assert_eq!(
+            (f_vtbl.open_file)(
+                factory_ptr,
+                zlib_w.as_ptr(),
+                std::ptr::null(),
+                &mut zlib_file
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (f_vtbl.create_status_array)(
+                factory_ptr,
+                16,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut status_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (f_vtbl.create_queue)(factory_ptr, &desc_x, std::ptr::null(), &mut queue_ptr),
+            S_OK
+        );
+    }
+    let q = unsafe { &*(queue_ptr as *const ComObject<IDStorageQueueX2Vtbl>) };
+    let q_vtbl = unsafe { &*q.lp_vtbl };
+    let st = unsafe { &*(status_ptr as *const ComObject<IDStorageStatusArrayVtbl>) };
+    let st_vtbl = unsafe { &*st.lp_vtbl };
+
+    // 0: File -> Pages (raw, crosses 64 KiB boundary). Overwrite stack PFN slice before Submit!
+    let mut dst_pfn_buf = [pfns[0] as usize, pfns[1] as usize];
+    let req0 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(0, false, 0, 0, true, false),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: dst_pfn_buf.as_ptr(),
+                destination_page_offset: offset as u16,
+            },
+        },
+        destination_size: payload.len() as u32,
+        source: DStorageRequestSourceXbox {
+            file: DStorageRequestSourceFileXbox {
+                file: raw_file,
+                file_offset: 0,
+            },
+        },
+        source_size: payload.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0x4000,
+        name: std::ptr::null(),
+    };
+    unsafe {
+        (q_vtbl.enqueue_request)(queue_ptr, &req0);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 0);
+    }
+    // Mutate the stack array after enqueue to prove enqueue-time snapshotting.
+    dst_pfn_buf = [0, 0];
+    let _ = dst_pfn_buf;
+
+    // 1: File -> Pages (zlib, crosses 64 KiB boundary on pages [2, 3]).
+    let dst_pfn_23 = [pfns[2] as usize, pfns[3] as usize];
+    let req1 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(0, true, 0, 0, true, false),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: dst_pfn_23.as_ptr(),
+                destination_page_offset: offset as u16,
+            },
+        },
+        destination_size: payload.len() as u32,
+        source: DStorageRequestSourceXbox {
+            file: DStorageRequestSourceFileXbox {
+                file: zlib_file,
+                file_offset: 0,
+            },
+        },
+        source_size: compressed.len() as u32,
+        intermediate_size: compressed.len() as u32,
+        cancellation_tag: 0x4001,
+        name: std::ptr::null(),
+    };
+
+    // 2: Memory -> Pages (zlib, into pages [4, 5] at offset 0).
+    let dst_pfn_45 = [pfns[4] as usize, pfns[5] as usize];
+    let req2 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, true, 0, 0, true, false),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: dst_pfn_45.as_ptr(),
+                destination_page_offset: 0,
+            },
+        },
+        destination_size: payload.len() as u32,
+        source: DStorageRequestSourceXbox {
+            source: compressed.as_ptr() as *const c_void,
+        },
+        source_size: compressed.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0x4002,
+        name: std::ptr::null(),
+    };
+
+    // 3: Memory -> Pages (raw compressed bytes staged into page 5 for pages->memory zlib test).
+    let src_comp_pfn = [pfns[5] as usize];
+    let comp_offset = 1024usize;
+    let req3 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: src_comp_pfn.as_ptr(),
+                destination_page_offset: comp_offset as u16,
+            },
+        },
+        destination_size: compressed.len() as u32,
+        source: DStorageRequestSourceXbox {
+            source: compressed.as_ptr() as *const c_void,
+        },
+        source_size: compressed.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0x4003,
+        name: std::ptr::null(),
+    };
+
+    unsafe {
+        (q_vtbl.enqueue_request)(queue_ptr, &req1);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 1);
+        (q_vtbl.enqueue_request)(queue_ptr, &req2);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 2);
+        (q_vtbl.enqueue_request)(queue_ptr, &req3);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 3);
+        (q_vtbl.submit)(queue_ptr);
+    }
+
+    for idx in 0..4 {
+        unsafe {
+            assert!((st_vtbl.is_complete)(status_ptr, idx));
+            assert_eq!((st_vtbl.get_hresult)(status_ptr, idx), S_OK);
+        }
+    }
+
+    // Verify immediate visibility through aliased VA (`va_alias`) and `va_a`.
+    unsafe {
+        let alias_slice =
+            std::slice::from_raw_parts(va_alias.cast::<u8>().add(offset), payload.len());
+        assert_eq!(alias_slice, payload.as_slice());
+
+        let z_slice = std::slice::from_raw_parts(
+            va_a.cast::<u8>().add(2 * PHYS_PAGE + offset),
+            payload.len(),
+        );
+        assert_eq!(z_slice, payload.as_slice());
+
+        let m_slice =
+            std::slice::from_raw_parts(va_a.cast::<u8>().add(4 * PHYS_PAGE), payload.len());
+        assert_eq!(m_slice, payload.as_slice());
+    }
+
+    // 4: Pages -> Memory (raw, crosses boundary from pages [0, 1]).
+    let mut mem_from_phys_raw = vec![0u8; payload.len()];
+    let src_pfn_01 = [pfns[0] as usize, pfns[1] as usize];
+    let req4 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, true),
+        destination: DStorageRequestDestinationXbox {
+            destination: mem_from_phys_raw.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: payload.len() as u32,
+        source: DStorageRequestSourceXbox {
+            pages: DStorageRequestSourcePagesXbox {
+                source_page_array: src_pfn_01.as_ptr(),
+                source_page_offset: offset as u16,
+            },
+        },
+        source_size: payload.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0x4004,
+        name: std::ptr::null(),
+    };
+
+    // 5: Pages -> Memory (zlib, from page 5 offset 1024).
+    let mut mem_from_phys_zlib = vec![0u8; payload.len()];
+    let req5 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(0, true, 0, 0, false, true),
+        destination: DStorageRequestDestinationXbox {
+            destination: mem_from_phys_zlib.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: payload.len() as u32,
+        source: DStorageRequestSourceXbox {
+            pages: DStorageRequestSourcePagesXbox {
+                source_page_array: src_comp_pfn.as_ptr(),
+                source_page_offset: comp_offset as u16,
+            },
+        },
+        source_size: compressed.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0x4005,
+        name: std::ptr::null(),
+    };
+
+    // 6: Pages -> Pages (raw, overlapping copy inside page 4 offset 0 -> offset 256).
+    let pfn_4 = [pfns[4] as usize];
+    let req6 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(0, false, 0, 0, true, true),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: pfn_4.as_ptr(),
+                destination_page_offset: 256,
+            },
+        },
+        destination_size: payload.len() as u32,
+        source: DStorageRequestSourceXbox {
+            pages: DStorageRequestSourcePagesXbox {
+                source_page_array: pfn_4.as_ptr(),
+                source_page_offset: 0,
+            },
+        },
+        source_size: payload.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0x4006,
+        name: std::ptr::null(),
+    };
+
+    // 7: Null destination page array -> E_POINTER.
+    let req7 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: std::ptr::null(),
+                destination_page_offset: 0,
+            },
+        },
+        destination_size: 64,
+        source: DStorageRequestSourceXbox {
+            source: payload.as_ptr() as *const c_void,
+        },
+        source_size: 64,
+        intermediate_size: 0,
+        cancellation_tag: 0x4007,
+        name: std::ptr::null(),
+    };
+
+    // 8: Freed/invalid PFN -> E_INVALIDARG.
+    let bad_pfn = [0xDEAD_BEEF_usize];
+    let req8 = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: bad_pfn.as_ptr(),
+                destination_page_offset: 0,
+            },
+        },
+        destination_size: 64,
+        source: DStorageRequestSourceXbox {
+            source: payload.as_ptr() as *const c_void,
+        },
+        source_size: 64,
+        intermediate_size: 0,
+        cancellation_tag: 0x4008,
+        name: std::ptr::null(),
+    };
+
+    unsafe {
+        (q_vtbl.enqueue_request)(queue_ptr, &req4);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 4);
+        (q_vtbl.enqueue_request)(queue_ptr, &req5);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 5);
+        (q_vtbl.enqueue_request)(queue_ptr, &req6);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 6);
+        (q_vtbl.enqueue_request)(queue_ptr, &req7);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 7);
+        (q_vtbl.enqueue_request)(queue_ptr, &req8);
+        (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 8);
+        (q_vtbl.submit)(queue_ptr);
+    }
+
+    assert_eq!(mem_from_phys_raw, payload);
+    assert_eq!(mem_from_phys_zlib, payload);
+    unsafe {
+        let overlap_slice =
+            std::slice::from_raw_parts(va_a.cast::<u8>().add(4 * PHYS_PAGE + 256), payload.len());
+        assert_eq!(overlap_slice, payload.as_slice());
+
+        assert_eq!((st_vtbl.get_hresult)(status_ptr, 4), S_OK);
+        assert_eq!((st_vtbl.get_hresult)(status_ptr, 5), S_OK);
+        assert_eq!((st_vtbl.get_hresult)(status_ptr, 6), S_OK);
+        assert_eq!((st_vtbl.get_hresult)(status_ptr, 7), E_POINTER);
+        assert_eq!((st_vtbl.get_hresult)(status_ptr, 8), E_INVALIDARG);
+
+        let mut err_rec = DStorageErrorRecord::default();
+        (q_vtbl.retrieve_error_record)(queue_ptr, &mut err_rec);
+        assert_eq!(err_rec.failure_count, 2);
+        assert_eq!(err_rec.first_failure_hresult, E_POINTER);
+        assert_eq!(err_rec.failed_request_tag, 0x4007);
+
+        let f1 = &*(raw_file as *const ComObject<IDStorageFileVtbl>);
+        let f2 = &*(zlib_file as *const ComObject<IDStorageFileVtbl>);
+        ((*f1.lp_vtbl).release)(raw_file);
+        ((*f2.lp_vtbl).release)(zlib_file);
+        (st_vtbl.release)(status_ptr);
+        (q_vtbl.close)(queue_ptr);
+        (q_vtbl.release)(queue_ptr);
+        (f_vtbl.release)(factory_ptr);
+
+        assert_eq!(xmem_free_phys(6, pfns.as_ptr()), 1);
+    }
+    assert!(ctx.virtual_free(va_alias as usize, 0, MEM_RELEASE));
+    assert!(ctx.virtual_free(va_a as usize, 0, MEM_RELEASE));
 }
