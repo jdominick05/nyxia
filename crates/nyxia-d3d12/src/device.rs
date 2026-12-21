@@ -25,7 +25,11 @@ use gantry_host_api::{
 #[cfg(test)]
 use crate::allocator::new_command_allocator;
 use crate::allocator::new_command_allocator_for_origin;
-use crate::cmdlist::{BufferAddressRegistry, new_command_list, new_xbox_command_list};
+use crate::cmdlist::{
+    BufferAddressRegistry, UmaAutoImporter, new_command_list, new_xbox_command_list_with_uma,
+};
+#[cfg(test)]
+use crate::cmdlist::{MAX_UMA_AUTO_IMPORT_WINDOW, compute_uma_auto_import_window};
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GUID,
     HRESULT, IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST, IID_ID3D12DEVICE, IID_ID3D12DEVICE1,
@@ -56,9 +60,7 @@ use crate::device_stubs::{
     dev_set_stable_power_state, dev_shader_cache_control,
 };
 use crate::dxgi::LUID;
-use crate::exports::{
-    GuestAllocationOutcome, GuestMemoryPin, GuestMemoryPinner, GuestResourceAllocator,
-};
+use crate::exports::{GuestAllocationOutcome, GuestMemoryPinner, GuestResourceAllocator};
 use crate::fence::{FenceEventSignaler, new_fence_with_flags};
 use crate::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, HeapCpuBacking, HeapEntry,
@@ -79,10 +81,10 @@ use crate::query_heap::{new_query_heap, validate_query_heap_desc};
 use crate::queue::new_command_queue_for_origin;
 use crate::resource::{
     DualDepthUavRegistry, DualDepthUavState, GuestAllocation, GuestVaSync, ID3D12Resource,
-    ResourceHandle, UploadTracker, is_committed_readable_guest_range, is_readable_page_protection,
-    new_reserved_resource, new_resource, new_resource_with_drop_hook,
-    new_resource_with_dual_depth_uav, new_resource_with_external_host_import,
-    new_resource_with_guest_allocation, new_resource_with_guest_va_sync,
+    ResourceHandle, UploadTracker, is_committed_readable_guest_range, new_reserved_resource,
+    new_resource, new_resource_with_drop_hook, new_resource_with_dual_depth_uav,
+    new_resource_with_external_host_import, new_resource_with_guest_allocation,
+    new_resource_with_guest_va_sync,
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::ShaderCache;
@@ -961,12 +963,9 @@ pub struct DeviceState {
     pub(crate) frame_pipeline_token: AtomicU64,
     /// Virtual memory ranges registered via Xbox-origin slot 74.
     pub xbox_virtual_mappings: Mutex<Vec<XboxVirtualMemoryMapping>>,
-    /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss, paired
-    /// with their lifetime pins keeping each guest range alive until after `wait_idle()` and
-    /// `destroy_buffer()`.
-    ///
-    /// Also serializes concurrent auto-imports so a region is imported at most once.
-    pub(crate) uma_imported_regions: Mutex<Vec<(BufferId, Box<dyn GuestMemoryPin>)>>,
+    /// Shared Xbox UMA guest-VA auto-importer retaining pins until after `wait_idle()` and
+    /// `destroy_buffer()` across both this device and any live Xbox command lists.
+    pub(crate) uma_importer: Arc<UmaAutoImporter>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -979,10 +978,6 @@ impl Drop for DeviceState {
         if this != 0 {
             device_registry::unregister_device(this as *mut c_void);
         }
-        let imported = self
-            .uma_imported_regions
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner());
         let inline_views = self
             .xbox_inline_texture_views
             .get_mut()
@@ -991,7 +986,7 @@ impl Drop for DeviceState {
             .xbox_inline_textures
             .get_mut()
             .unwrap_or_else(|p| p.into_inner());
-        if !imported.is_empty() || !inline_views.is_empty() || !inline_textures.is_empty() {
+        if !inline_views.is_empty() || !inline_textures.is_empty() {
             if self.host.wait_idle().is_ok() {
                 for view in inline_views.drain(..) {
                     self.host.destroy_texture_view(view);
@@ -999,16 +994,9 @@ impl Drop for DeviceState {
                 for (_, entry) in inline_textures.drain() {
                     self.host.destroy_texture(entry.texture_id);
                 }
-                for (id, pin) in imported.drain(..) {
-                    self.host.destroy_buffer(id);
-                    drop(pin);
-                }
             } else {
                 inline_views.clear();
                 inline_textures.clear();
-                for (_id, pin) in imported.drain(..) {
-                    std::mem::forget(pin);
-                }
             }
         }
     }
@@ -1222,6 +1210,14 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         DeviceOrigin::Windows => &DEVICE_VTBL,
         DeviceOrigin::Xbox => &XBOX_DEVICE_VTBL,
     };
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let uma_importer = Arc::new(UmaAutoImporter::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        virtual_allocation_query.clone(),
+        memory_pinner.clone(),
+        device_origin == DeviceOrigin::Xbox,
+    ));
     let dev = ComObject::new(
         vtbl,
         DeviceState {
@@ -1229,7 +1225,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             shader_cache: shader_cache.unwrap_or_else(|| Arc::new(ShaderCache::new())),
             descriptors: Arc::new(DescriptorRegistry::new()),
             upload_tracker: Arc::new(UploadTracker::with_dirty_page_tracker(dirty_page_tracker)),
-            buffer_addrs: Arc::new(BufferAddressRegistry::default()),
+            buffer_addrs,
             texture_addrs: Arc::new(TextureAddressRegistry::default()),
             dual_depth_uav_textures: Arc::new(RwLock::new(HashMap::new())),
             xbox_inline_textures: Mutex::new(HashMap::new()),
@@ -1244,7 +1240,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             xbox_frame_event_count: AtomicU32::new(0),
             frame_pipeline_token: AtomicU64::new(0),
             xbox_virtual_mappings: Mutex::new(Vec::new()),
-            uma_imported_regions: Mutex::new(Vec::new()),
+            uma_importer,
             com_this: AtomicUsize::new(0),
         },
     );
@@ -1387,11 +1383,12 @@ unsafe extern "win64" fn dev_create_command_list(
             ty,
             initial_state,
         ),
-        DeviceOrigin::Xbox => new_xbox_command_list(
+        DeviceOrigin::Xbox => new_xbox_command_list_with_uma(
             Arc::clone(&dev.state.host),
             Arc::clone(&dev.state.descriptors),
             Arc::clone(&dev.state.buffer_addrs),
             Arc::clone(&dev.state.dual_depth_uav_textures),
+            Some(Arc::clone(&dev.state.uma_importer)),
             ty,
             initial_state,
         ),
@@ -3368,184 +3365,13 @@ fn resolve_descriptor_destination(
     Some(resolved)
 }
 
-/// Maximum default byte span of a bounded Xbox UMA auto-import subrange window (16 MiB).
-const MAX_UMA_AUTO_IMPORT_WINDOW: u64 = 16 * 1024 * 1024;
-/// Default alignment granularity for bounded Xbox UMA auto-import subrange windows (64 KiB).
-const UMA_AUTO_IMPORT_GRANULARITY: u64 = 64 * 1024;
-
-#[inline]
-fn align_down_u64(val: u64, align: u64) -> u64 {
-    (val / align) * align
-}
-
-#[inline]
-fn align_up_u64(val: u64, align: u64) -> Option<u64> {
-    let rem = val % align;
-    if rem == 0 {
-        Some(val)
-    } else {
-        val.checked_add(align - rem)
-    }
-}
-
-/// Compute a bounded, host-import-aligned `(win_start, win_size)` subrange window inside
-/// `[region_base .. region_base + region_size)` covering `guest_va` (and up to `min_span` bytes).
-///
-/// For normal regions `<= MAX_UMA_AUTO_IMPORT_WINDOW` whose base and size are already multiples of
-/// `align`, the full region is returned directly. For larger coalesced arenas or unaligned region
-/// bounds, a bounded window aligned to at least `max(align, 64 KiB)` (and always an exact multiple
-/// of `align`) is returned, expanded up to 16 MiB within the region so neighboring views reuse the
-/// cached import without importing an entire multi-hundred-MiB arena.
-pub(crate) fn compute_uma_auto_import_window(
-    guest_va: u64,
-    min_span: u64,
-    region_base: u64,
-    region_size: u64,
-    align: u64,
-) -> Option<(u64, u64)> {
-    if guest_va == 0 || region_base == 0 || region_size == 0 || align == 0 {
-        return None;
-    }
-    let region_end = region_base.checked_add(region_size)?;
-    if guest_va < region_base || guest_va >= region_end {
-        return None;
-    }
-    if region_size <= MAX_UMA_AUTO_IMPORT_WINDOW
-        && region_base % align == 0
-        && region_size % align == 0
-    {
-        return Some((region_base, region_size));
-    }
-
-    let region_base_up = align_up_u64(region_base, align)?;
-    let region_end_down = align_down_u64(region_end, align);
-    if region_base_up >= region_end_down || guest_va < region_base_up || guest_va >= region_end_down
-    {
-        return None;
-    }
-
-    // Ensure `gran` is at least 64 KiB (when representable) and always an exact multiple of `align`.
-    let gran = align_up_u64(UMA_AUTO_IMPORT_GRANULARITY, align).unwrap_or(align);
-    let win_start = align_down_u64(guest_va, gran).max(region_base_up);
-    if win_start > guest_va || win_start % align != 0 {
-        return None;
-    }
-
-    let req_span = min_span.max(1);
-    let req_end = guest_va.saturating_add(req_span).min(region_end_down);
-    let req_span_aligned = align_up_u64(req_end.saturating_sub(win_start), align)
-        .unwrap_or(region_end_down - win_start);
-    let default_cap = align_down_u64(MAX_UMA_AUTO_IMPORT_WINDOW, align).max(gran);
-    let max_span = default_cap.max(req_span_aligned);
-    let win_end = align_down_u64(
-        win_start.saturating_add(max_span).min(region_end_down),
-        align,
-    );
-    let win_size = win_end.checked_sub(win_start)?;
-    if win_size == 0 || win_size % align != 0 || guest_va >= win_end {
-        return None;
-    }
-    Some((win_start, win_size))
-}
-
 fn resolve_or_auto_import_xbox_host_address(
     dev: &DeviceState,
     guest_va: u64,
     min_span_bytes: u64,
 ) -> Result<(u64, u64), &'static str> {
-    if let Some(res) = dev.buffer_addrs.resolve_host_address(&*dev.host, guest_va) {
-        return Ok(res);
-    }
-    if guest_va == 0 {
-        return Err("zero_va");
-    }
-    if dev.device_origin != DeviceOrigin::Xbox {
-        return Err("unmapped_va");
-    }
-    let Some(query) = dev.virtual_allocation_query.as_ref() else {
-        return Err("no_query");
-    };
-    let Ok(guest_va_usize) = usize::try_from(guest_va) else {
-        return Err("unmapped_va");
-    };
-    let Some(info) = query(guest_va_usize) else {
-        return Err("unmapped_va");
-    };
-    if !info.committed {
-        return Err("uncommitted");
-    }
-    if !is_readable_page_protection(info.protection) {
-        return Err("unreadable");
-    }
-    if info.region_base == 0 || info.region_size == 0 {
-        return Err("unmapped_va");
-    }
-    let Some(pinner) = dev.memory_pinner.as_ref() else {
-        return Err("no_pinner");
-    };
-    let Some(align) = dev.host.host_memory_import_alignment().filter(|&a| a != 0) else {
-        return Err("no_import_align");
-    };
-    let Some((win_start, win_size)) = compute_uma_auto_import_window(
-        guest_va,
-        min_span_bytes,
-        info.region_base as u64,
-        info.region_size as u64,
-        align,
-    ) else {
-        return Err("unaligned");
-    };
-    let (Ok(win_start_usize), Ok(win_size_usize)) =
-        (usize::try_from(win_start), usize::try_from(win_size))
-    else {
-        return Err("unaligned");
-    };
-    if !is_committed_readable_guest_range(query, win_start, win_size) {
-        return Err("unreadable");
-    }
-    let mut imported = dev
-        .uma_imported_regions
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    // Double-checked locking prevents duplicate concurrent imports of the same region.
-    if let Some(res) = dev.buffer_addrs.resolve_host_address(&*dev.host, guest_va) {
-        return Ok(res);
-    }
-    let Some(pin) = pinner.pin_readable(win_start_usize, win_size_usize) else {
-        return Err("pin_failed");
-    };
-    let desc = BufferDesc::new(
-        win_size,
-        BufferUsage {
-            copy_source: true,
-            copy_dest: true,
-            vertex: true,
-            index: true,
-            constant: true,
-            shader_read: true,
-            unordered_access: true,
-            indirect: true,
-        },
-    )
-    .in_memory(MemoryClass::Upload);
-    // SAFETY: `is_committed_readable_guest_range` verified coverage and `pin` guarantees that
-    // `[win_start .. win_start + win_size)` stays committed and CPU-readable against release,
-    // decommit, and unreadable protection changes until after `wait_idle()` and
-    // `destroy_buffer()` in `DeviceState::drop` (or is leaked via `mem::forget` if `wait_idle()`
-    // fails), and both base and size are multiples of `host_memory_import_alignment()`.
-    let buf_id = match unsafe { dev.host.import_host_buffer(&desc, win_start_usize) } {
-        Ok(id) => id,
-        Err(_) => {
-            drop(pin);
-            return Err("import_failed");
-        }
-    };
-    imported.push((buf_id, pin));
-    dev.buffer_addrs.insert(win_start, win_size, buf_id);
-    drop(imported);
-    dev.buffer_addrs
-        .resolve_host_address(&*dev.host, guest_va)
-        .ok_or("import_failed")
+    dev.uma_importer
+        .resolve_or_auto_import_host_address(guest_va, min_span_bytes)
 }
 
 nyxia_guest_fn! {
@@ -7634,11 +7460,12 @@ unsafe fn xbox_create_command_list_x_inner(
         Some(unsafe { std::ptr::read_unaligned(riid) })
     };
     trace.riid = riid_copy;
-    let Ok(command_list) = new_xbox_command_list(
+    let Ok(command_list) = new_xbox_command_list_with_uma(
         Arc::clone(&dev.state.host),
         Arc::clone(&dev.state.descriptors),
         Arc::clone(&dev.state.buffer_addrs),
         Arc::clone(&dev.state.dual_depth_uav_textures),
+        Some(Arc::clone(&dev.state.uma_importer)),
         ty,
         initial_state,
     ) else {
@@ -13446,15 +13273,23 @@ mod tests {
             }
         });
 
-        let make_state =
-            |host: Arc<dyn HostGpu>,
-             query: Option<crate::exports::VirtualAllocationQueryCallback>,
-             pinner: Option<Arc<dyn GuestMemoryPinner>>| DeviceState {
+        let make_state = |host: Arc<dyn HostGpu>,
+                          query: Option<crate::exports::VirtualAllocationQueryCallback>,
+                          pinner: Option<Arc<dyn GuestMemoryPinner>>| {
+            let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+            let uma_importer = Arc::new(UmaAutoImporter::new(
+                Arc::clone(&host),
+                Arc::clone(&buffer_addrs),
+                query.clone(),
+                pinner.clone(),
+                true,
+            ));
+            DeviceState {
                 host,
                 shader_cache: Arc::new(ShaderCache::new()),
                 descriptors: Arc::new(DescriptorRegistry::default()),
                 upload_tracker: Arc::new(UploadTracker::default()),
-                buffer_addrs: Arc::new(BufferAddressRegistry::default()),
+                buffer_addrs,
                 texture_addrs: Arc::new(TextureAddressRegistry::default()),
                 dual_depth_uav_textures: Arc::new(RwLock::new(HashMap::new())),
                 xbox_inline_textures: Mutex::new(HashMap::new()),
@@ -13469,9 +13304,10 @@ mod tests {
                 xbox_frame_event_count: AtomicU32::new(0),
                 frame_pipeline_token: AtomicU64::new(0),
                 xbox_virtual_mappings: Mutex::new(Vec::new()),
-                uma_imported_regions: Mutex::new(Vec::new()),
+                uma_importer,
                 com_this: AtomicUsize::new(0),
-            };
+            }
+        };
 
         let host_ok: Arc<dyn HostGpu> = Arc::new(AlignHost {
             inner: MockHost::new(),

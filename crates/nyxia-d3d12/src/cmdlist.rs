@@ -37,7 +37,7 @@ use crate::heap::{
 use crate::pipeline::{GraphicsPipelineTemplate, ID3D12PipelineState, PipelineKind};
 use crate::resource::{
     DirtyState, DualDepthUavRegistry, DualDepthUavState, ID3D12Resource, ResourceHandle,
-    ResourceInner,
+    ResourceInner, is_committed_readable_guest_range, is_readable_page_protection,
 };
 use crate::root_sig::{ID3D12RootSignature, RootParamMeta};
 use crate::trace::{
@@ -93,6 +93,22 @@ impl BufferAddressRegistry {
         None
     }
 
+    /// Resolve a GPU virtual address to `(BufferId, offset, remaining_size)`, preferring the
+    /// newest entry whose `remaining_size >= min_span`.
+    pub fn resolve_covering(&self, address: u64, min_span: u64) -> Option<(BufferId, u64, u64)> {
+        let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        for &(base, size, id) in guard.iter().rev() {
+            if address >= base && address < base.saturating_add(size) {
+                let offset = address - base;
+                let rem = size - offset;
+                if rem >= min_span {
+                    return Some((id, offset, rem));
+                }
+            }
+        }
+        None
+    }
+
     /// Resolve a guest GPU virtual address to its live host buffer device address and remaining
     /// byte count.
     ///
@@ -102,6 +118,362 @@ impl BufferAddressRegistry {
         let (buf_id, offset, rem) = self.resolve(gpu_va)?;
         let base = host.buffer_address(buf_id).ok().filter(|&b| b != 0)?;
         base.checked_add(offset).map(|addr| (addr, rem))
+    }
+
+    /// Resolve a guest GPU virtual address to its live host buffer device address and remaining
+    /// byte count, preferring the newest entry whose `remaining_size >= min_span`.
+    pub fn resolve_host_address_covering(
+        &self,
+        host: &dyn HostGpu,
+        gpu_va: u64,
+        min_span: u64,
+    ) -> Option<(u64, u64)> {
+        let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        for &(base, size, id) in guard.iter().rev() {
+            if gpu_va >= base && gpu_va < base.saturating_add(size) {
+                let offset = gpu_va - base;
+                let rem = size - offset;
+                if rem >= min_span
+                    && let Ok(host_base) = host.buffer_address(id)
+                    && host_base != 0
+                    && let Some(addr) = host_base.checked_add(offset)
+                {
+                    return Some((addr, rem));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Maximum default byte span of a bounded Xbox UMA auto-import subrange window (16 MiB).
+pub(crate) const MAX_UMA_AUTO_IMPORT_WINDOW: u64 = 16 * 1024 * 1024;
+/// Default alignment granularity for bounded Xbox UMA auto-import subrange windows (64 KiB).
+const UMA_AUTO_IMPORT_GRANULARITY: u64 = 64 * 1024;
+
+#[inline]
+fn align_down_u64(val: u64, align: u64) -> u64 {
+    (val / align) * align
+}
+
+/// Compute a bounded, host-import-aligned `(win_start, win_size)` subrange window inside
+/// `[region_base .. region_base + region_size)` covering `guest_va` (and up to `min_span` bytes).
+///
+/// For normal regions `<= MAX_UMA_AUTO_IMPORT_WINDOW` whose base and size are already multiples of
+/// `align`, the full region is returned directly. For larger coalesced arenas or unaligned region
+/// bounds, a bounded window aligned to at least `max(align, 64 KiB)` (and always an exact multiple
+/// of `align`) is returned, expanded up to 16 MiB within the region so neighboring views reuse the
+/// cached import without importing an entire multi-hundred-MiB arena.
+pub(crate) fn compute_uma_auto_import_window(
+    guest_va: u64,
+    min_span: u64,
+    region_base: u64,
+    region_size: u64,
+    align: u64,
+) -> Option<(u64, u64)> {
+    compute_uma_auto_import_window_with_cap(
+        guest_va,
+        min_span,
+        region_base,
+        region_size,
+        align,
+        MAX_UMA_AUTO_IMPORT_WINDOW,
+    )
+}
+
+fn compute_uma_auto_import_window_with_cap(
+    guest_va: u64,
+    min_span: u64,
+    region_base: u64,
+    region_size: u64,
+    align: u64,
+    max_window: u64,
+) -> Option<(u64, u64)> {
+    if guest_va == 0 || region_base == 0 || region_size == 0 || align == 0 || max_window == 0 {
+        return None;
+    }
+    let region_end = region_base.checked_add(region_size)?;
+    if guest_va < region_base || guest_va >= region_end {
+        return None;
+    }
+    if region_size <= max_window && region_base % align == 0 && region_size % align == 0 {
+        return Some((region_base, region_size));
+    }
+
+    let region_base_up = align_up_u64(region_base, align)?;
+    let region_end_down = align_down_u64(region_end, align);
+    if region_base_up >= region_end_down || guest_va < region_base_up || guest_va >= region_end_down
+    {
+        return None;
+    }
+
+    // Ensure `gran` is at least 64 KiB (when representable) and always an exact multiple of `align`.
+    let gran = align_up_u64(UMA_AUTO_IMPORT_GRANULARITY.min(max_window), align).unwrap_or(align);
+    let win_start = align_down_u64(guest_va, gran).max(region_base_up);
+    if win_start > guest_va || win_start % align != 0 {
+        return None;
+    }
+
+    let req_span = min_span.max(1);
+    let req_end = guest_va.saturating_add(req_span).min(region_end_down);
+    let req_span_aligned = align_up_u64(req_end.saturating_sub(win_start), align)
+        .unwrap_or(region_end_down - win_start);
+    let default_cap = align_down_u64(max_window, align).max(gran);
+    let max_span = default_cap.max(req_span_aligned);
+    let win_end = align_down_u64(
+        win_start.saturating_add(max_span).min(region_end_down),
+        align,
+    );
+    let win_size = win_end.checked_sub(win_start)?;
+    if win_size == 0 || win_size % align != 0 || guest_va >= win_end {
+        return None;
+    }
+    Some((win_start, win_size))
+}
+
+/// Shared Xbox UMA guest-VA auto-importer owning the lifetime pins of imported host buffers.
+///
+/// Shared via `Arc` between `DeviceState` and Xbox-origin `CommandListState` instances so every
+/// imported `(BufferId, Box<dyn GuestMemoryPin>)` stays pinned until after `wait_idle()` and
+/// `destroy_buffer()` complete when the last owner drops (or is leaked via `std::mem::forget` if
+/// `wait_idle()` fails).
+pub struct UmaAutoImporter {
+    host: Arc<dyn HostGpu>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+    memory_pinner: Option<Arc<dyn crate::exports::GuestMemoryPinner>>,
+    is_xbox: bool,
+    max_window: u64,
+    /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss, paired
+    /// with their lifetime pins. Also serializes concurrent auto-imports.
+    imported_regions: Mutex<Vec<(BufferId, Box<dyn crate::exports::GuestMemoryPin>)>>,
+}
+
+impl UmaAutoImporter {
+    /// Construct a new shared UMA auto-importer.
+    pub fn new(
+        host: Arc<dyn HostGpu>,
+        buffer_addrs: Arc<BufferAddressRegistry>,
+        virtual_allocation_query: Option<crate::exports::VirtualAllocationQueryCallback>,
+        memory_pinner: Option<Arc<dyn crate::exports::GuestMemoryPinner>>,
+        is_xbox: bool,
+    ) -> Self {
+        Self {
+            host,
+            buffer_addrs,
+            virtual_allocation_query,
+            memory_pinner,
+            is_xbox,
+            max_window: MAX_UMA_AUTO_IMPORT_WINDOW,
+            imported_regions: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_max_window_for_test(mut self, max_window: u64) -> Self {
+        self.max_window = max_window;
+        self
+    }
+
+    fn ensure_imported<T: Copy>(
+        &self,
+        guest_va: u64,
+        min_span_bytes: u64,
+        require_full_span: bool,
+        resolve_covering: impl Fn(&BufferAddressRegistry, &dyn HostGpu, u64, u64) -> Option<(T, u64)>,
+        resolve_any: impl Fn(&BufferAddressRegistry, &dyn HostGpu, u64) -> Option<(T, u64)>,
+    ) -> Result<(T, u64), &'static str> {
+        let min_span = min_span_bytes.max(1);
+        if let Some(res) = resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span) {
+            return Ok(res);
+        }
+        let existing = resolve_any(&self.buffer_addrs, &*self.host, guest_va);
+        let fallback_existing = |err: &'static str| {
+            if require_full_span {
+                if existing.is_some() {
+                    Err("span_exceeds_buffer")
+                } else {
+                    Err(err)
+                }
+            } else if let Some(ex) = existing {
+                Ok(ex)
+            } else {
+                Err(err)
+            }
+        };
+        if guest_va == 0 {
+            return Err("zero_va");
+        }
+        if !self.is_xbox {
+            return fallback_existing("unmapped_va");
+        }
+        let Some(query) = self.virtual_allocation_query.as_ref() else {
+            return fallback_existing("no_query");
+        };
+        let Ok(guest_va_usize) = usize::try_from(guest_va) else {
+            return fallback_existing("unmapped_va");
+        };
+        let Some(info) = query(guest_va_usize) else {
+            return fallback_existing("unmapped_va");
+        };
+        if !info.committed {
+            return fallback_existing("uncommitted");
+        }
+        if !is_readable_page_protection(info.protection) {
+            return fallback_existing("unreadable");
+        }
+        if info.region_base == 0 || info.region_size == 0 {
+            return fallback_existing("unmapped_va");
+        }
+        let Some(pinner) = self.memory_pinner.as_ref() else {
+            return fallback_existing("no_pinner");
+        };
+        let Some(align) = self.host.host_memory_import_alignment().filter(|&a| a != 0) else {
+            return fallback_existing("no_import_align");
+        };
+        let Some((win_start, win_size)) = compute_uma_auto_import_window_with_cap(
+            guest_va,
+            min_span,
+            info.region_base as u64,
+            info.region_size as u64,
+            align,
+            self.max_window,
+        ) else {
+            return fallback_existing("unaligned");
+        };
+        let Some(win_end) = win_start.checked_add(win_size) else {
+            return fallback_existing("unaligned");
+        };
+        let win_rem = win_end.saturating_sub(guest_va);
+        if require_full_span && win_rem < min_span {
+            return Err("span_exceeds_buffer");
+        }
+        if let Some((_, existing_rem)) = existing
+            && win_rem <= existing_rem
+        {
+            // No wider committed window extends past the existing buffer; keep the existing
+            // entry (for best-effort callers) or fail closed (for exact-span callers).
+            return if require_full_span {
+                Err("span_exceeds_buffer")
+            } else {
+                Ok(existing.expect("checked Some"))
+            };
+        }
+        let (Ok(win_start_usize), Ok(win_size_usize)) =
+            (usize::try_from(win_start), usize::try_from(win_size))
+        else {
+            return fallback_existing("unaligned");
+        };
+        if !is_committed_readable_guest_range(query, win_start, win_size) {
+            return fallback_existing("unreadable");
+        }
+        let mut imported = self
+            .imported_regions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // Double-checked locking prevents duplicate concurrent imports of the same region.
+        if let Some(res) = resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span) {
+            return Ok(res);
+        }
+        let Some(pin) = pinner.pin_readable(win_start_usize, win_size_usize) else {
+            return fallback_existing("pin_failed");
+        };
+        let desc = BufferDesc::new(
+            win_size,
+            BufferUsage {
+                copy_source: true,
+                copy_dest: true,
+                vertex: true,
+                index: true,
+                constant: true,
+                shader_read: true,
+                unordered_access: true,
+                indirect: true,
+            },
+        )
+        .in_memory(MemoryClass::Upload);
+        // SAFETY: `is_committed_readable_guest_range` verified coverage and `pin` guarantees that
+        // `[win_start .. win_start + win_size)` stays committed and CPU-readable against release,
+        // decommit, and unreadable protection changes until after `wait_idle()` and
+        // `destroy_buffer()` in `UmaAutoImporter::drop` (or is leaked via `mem::forget` if
+        // `wait_idle()` fails), and both base and size are multiples of
+        // `host_memory_import_alignment()`.
+        let buf_id = match unsafe { self.host.import_host_buffer(&desc, win_start_usize) } {
+            Ok(id) => id,
+            Err(_) => {
+                drop(pin);
+                return fallback_existing("import_failed");
+            }
+        };
+        imported.push((buf_id, pin));
+        self.buffer_addrs.insert(win_start, win_size, buf_id);
+        drop(imported);
+        if require_full_span {
+            resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
+                .ok_or("span_exceeds_buffer")
+        } else {
+            resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
+                .or_else(|| resolve_any(&self.buffer_addrs, &*self.host, guest_va))
+                .ok_or("import_failed")
+        }
+    }
+
+    /// Resolve a guest VA to `(BufferId, offset, remaining_size)` covering at least
+    /// `min_span_bytes`, auto-importing a covering committed readable Xbox UMA window on miss.
+    pub fn resolve_or_auto_import_buffer(
+        &self,
+        guest_va: u64,
+        min_span_bytes: u64,
+    ) -> Result<(BufferId, u64, u64), &'static str> {
+        self.ensure_imported(
+            guest_va,
+            min_span_bytes,
+            true,
+            |reg, _host, va, span| {
+                reg.resolve_covering(va, span)
+                    .map(|(id, off, rem)| ((id, off), rem))
+            },
+            |reg, _host, va| reg.resolve(va).map(|(id, off, rem)| ((id, off), rem)),
+        )
+        .map(|((id, off), rem)| (id, off, rem))
+    }
+
+    /// Resolve a guest VA to `(host_device_address, remaining_size)`, auto-importing a committed
+    /// readable Xbox UMA window on miss or when a prior capped window ends before `min_span_bytes`
+    /// inside a larger committed guest region.
+    pub fn resolve_or_auto_import_host_address(
+        &self,
+        guest_va: u64,
+        min_span_bytes: u64,
+    ) -> Result<(u64, u64), &'static str> {
+        self.ensure_imported(
+            guest_va,
+            min_span_bytes,
+            false,
+            |reg, host, va, span| reg.resolve_host_address_covering(host, va, span),
+            |reg, host, va| reg.resolve_host_address(host, va),
+        )
+    }
+}
+
+impl Drop for UmaAutoImporter {
+    fn drop(&mut self) {
+        let imported = self
+            .imported_regions
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
+        if !imported.is_empty() {
+            if self.host.wait_idle().is_ok() {
+                for (id, pin) in imported.drain(..) {
+                    self.host.destroy_buffer(id);
+                    drop(pin);
+                }
+            } else {
+                for (_id, pin) in imported.drain(..) {
+                    std::mem::forget(pin);
+                }
+            }
+        }
     }
 }
 
@@ -1712,6 +2084,8 @@ pub struct CommandListState {
     pub buffer_addrs: Arc<BufferAddressRegistry>,
     /// Live Xbox slot-133 dual depth+UAV texture registry.
     pub dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
+    /// Shared Xbox UMA guest-VA auto-importer retaining pins past `DeviceState` drop.
+    pub uma_importer: Option<Arc<UmaAutoImporter>>,
     /// True for Xbox-origin command lists (fail-closed guest-VA translation).
     is_xbox: bool,
     recording: Mutex<Recording>,
@@ -2073,6 +2447,7 @@ pub fn new_command_list(
         descriptors,
         buffer_addrs,
         Arc::new(RwLock::new(HashMap::new())),
+        None,
         list_type,
         initial_pso,
         false,
@@ -2086,6 +2461,28 @@ pub fn new_xbox_command_list(
     descriptors: Arc<DescriptorRegistry>,
     buffer_addrs: Arc<BufferAddressRegistry>,
     dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    initial_pso: *mut c_void,
+) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
+    new_xbox_command_list_with_uma(
+        host,
+        descriptors,
+        buffer_addrs,
+        dual_depth_uav_textures,
+        None,
+        list_type,
+        initial_pso,
+    )
+}
+
+/// Create a new Xbox-origin `ID3D12GraphicsCommandList` COM object with an optional shared
+/// [`UmaAutoImporter`] for zero-copy UMA guest-VA buffer resolution.
+pub fn new_xbox_command_list_with_uma(
+    host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
+    uma_importer: Option<Arc<UmaAutoImporter>>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
@@ -2106,6 +2503,7 @@ pub fn new_xbox_command_list(
         descriptors,
         buffer_addrs,
         dual_depth_uav_textures,
+        uma_importer,
         list_type,
         initial_pso,
         true,
@@ -2119,6 +2517,7 @@ fn new_command_list_with_vtbl(
     descriptors: Arc<DescriptorRegistry>,
     buffer_addrs: Arc<BufferAddressRegistry>,
     dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
+    uma_importer: Option<Arc<UmaAutoImporter>>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
     is_xbox: bool,
@@ -2170,6 +2569,7 @@ fn new_command_list_with_vtbl(
             descriptors,
             buffer_addrs,
             dual_depth_uav_textures,
+            uma_importer,
             is_xbox,
             recording: Mutex::new(rec),
             com_this: AtomicUsize::new(0),
@@ -5272,10 +5672,12 @@ fn record_root_descriptor(
     gpu_va: D3D12_GPU_VIRTUAL_ADDRESS,
     kind: RootDescriptorKind,
 ) {
-    let translated = obj
-        .state
-        .buffer_addrs
-        .resolve_host_address(&*obj.state.host, gpu_va);
+    const ROOT_DESC_MIN_SPAN: u64 = 256;
+    let translated_covering = obj.state.buffer_addrs.resolve_host_address_covering(
+        &*obj.state.host,
+        gpu_va,
+        ROOT_DESC_MIN_SPAN,
+    );
     let mut rec = obj
         .state
         .recording
@@ -5292,19 +5694,56 @@ fn record_root_descriptor(
     if !kind.matches(meta) {
         return;
     }
-    let (addr, size) = if let Some((host_addr, rem)) = translated {
+    let (addr, size) = if let Some((host_addr, rem)) = translated_covering {
         (host_addr, rem)
     } else if obj.state.is_xbox {
         drop(rec);
-        let reason = if gpu_va == 0 {
-            "zero_va"
-        } else {
-            "unmapped_va"
+        let fallback = match obj.state.uma_importer.as_ref() {
+            Some(importer) => {
+                importer.resolve_or_auto_import_host_address(gpu_va, ROOT_DESC_MIN_SPAN)
+            }
+            None => obj
+                .state
+                .buffer_addrs
+                .resolve_host_address(&*obj.state.host, gpu_va)
+                .ok_or(if gpu_va == 0 {
+                    "zero_va"
+                } else {
+                    "unmapped_va"
+                }),
         };
-        trace_va_translate_miss("SetRootDescriptor", reason);
+        let (host_addr, rem) = match fallback {
+            Ok(res) => res,
+            Err(reason) => {
+                trace_va_translate_miss("SetRootDescriptor", reason);
+                return;
+            }
+        };
+        rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let phase = if is_compute {
+            &mut rec.compute_root
+        } else {
+            &mut rec.graphics_root
+        };
+        // Re-validate after releasing and reacquiring `rec` in case roots changed concurrently.
+        let Some(meta) = phase.params.get(param_index as usize) else {
+            return;
+        };
+        if !kind.matches(meta) {
+            return;
+        }
+        phase.descriptors.insert(param_index, (host_addr, rem));
+        phase.dirty = true;
         return;
     } else {
-        (gpu_va, 256)
+        obj.state
+            .buffer_addrs
+            .resolve_host_address(&*obj.state.host, gpu_va)
+            .unwrap_or((gpu_va, ROOT_DESC_MIN_SPAN))
     };
     phase.descriptors.insert(param_index, (addr, size));
     phase.dirty = true;
@@ -5394,6 +5833,47 @@ unsafe extern "win64" fn cmd_set_graphics_root_unordered_access_view(
 }
 }
 
+fn resolve_cmdlist_buffer(
+    state: &CommandListState,
+    op: &'static str,
+    buffer_location: u64,
+    size_in_bytes: u32,
+) -> Option<(BufferId, u64)> {
+    let required = u64::from(size_in_bytes);
+    let min_span = required.max(1);
+    if let Some((buf, off, rem)) = state
+        .buffer_addrs
+        .resolve_covering(buffer_location, min_span)
+        && rem >= required
+    {
+        return Some((buf, off));
+    }
+    if state.is_xbox {
+        let res = match state.uma_importer.as_ref() {
+            Some(importer) => importer.resolve_or_auto_import_buffer(buffer_location, min_span),
+            None => Err(if state.buffer_addrs.resolve(buffer_location).is_some() {
+                "span_exceeds_buffer"
+            } else if buffer_location == 0 {
+                "zero_va"
+            } else {
+                "unmapped_va"
+            }),
+        };
+        match res {
+            Ok((buf, off, rem)) if rem >= required => return Some((buf, off)),
+            Ok(_) => {
+                trace_va_translate_miss(op, "span_exceeds_buffer");
+            }
+            Err(reason) => {
+                trace_va_translate_miss(op, reason);
+            }
+        }
+    } else if state.buffer_addrs.resolve(buffer_location).is_some() {
+        trace_va_translate_miss(op, "span_exceeds_buffer");
+    }
+    None
+}
+
 nyxia_guest_fn! {
 unsafe extern "win64" fn cmd_ia_set_index_buffer(
     this: *mut c_void,
@@ -5404,16 +5884,28 @@ unsafe extern "win64" fn cmd_ia_set_index_buffer(
         return;
     };
     if view.is_null() {
+        let mut rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        rec.index_buffer = None;
         crate::trace::trace_cmdlist_ia_set_index_buffer(false, 0, false);
         return;
     }
     // SAFETY: Checked non-null.
     let v = unsafe { *view };
-    let Some((buffer, offset, _)) = obj.state.buffer_addrs.resolve(v.buffer_location) else {
+    let Some(format) = dxgi_to_index_format(v.format) else {
+        trace_va_translate_miss("IASetIndexBuffer", "unsupported_index_format");
         crate::trace::trace_cmdlist_ia_set_index_buffer(true, v.format, false);
         return;
     };
-    let Some(format) = dxgi_to_index_format(v.format) else {
+    let Some((buffer, offset)) = resolve_cmdlist_buffer(
+        &obj.state,
+        "IASetIndexBuffer",
+        v.buffer_location,
+        v.size_in_bytes,
+    ) else {
         crate::trace::trace_cmdlist_ia_set_index_buffer(true, v.format, false);
         return;
     };
@@ -5477,7 +5969,12 @@ unsafe extern "win64" fn cmd_ia_set_vertex_buffers(
     };
     let mut mapped = Vec::with_capacity(slice.len());
     for v in slice {
-        let Some((buffer, offset, _)) = obj.state.buffer_addrs.resolve(v.buffer_location) else {
+        let Some((buffer, offset)) = resolve_cmdlist_buffer(
+            &obj.state,
+            "IASetVertexBuffers",
+            v.buffer_location,
+            v.size_in_bytes,
+        ) else {
             crate::trace::trace_cmdlist_ia_set_vertex_buffers(
                 start_slot,
                 num_views,
@@ -9583,6 +10080,11 @@ mod tests {
         captured_readbacks: Mutex<Vec<BufferTextureCopy>>,
         allow_deferred_waits: AtomicBool,
         deferred_waits: Mutex<Vec<(FenceId, u64)>>,
+        import_align: Mutex<Option<u64>>,
+        imported_descs: Mutex<Vec<(BufferId, BufferDesc)>>,
+        fail_wait_idle: AtomicBool,
+        lifecycle_events: Mutex<Vec<&'static str>>,
+        root_descriptor_calls: Mutex<Vec<RootDescriptor>>,
     }
 
     impl ReplayTestHost {
@@ -9601,6 +10103,11 @@ mod tests {
                 captured_readbacks: Mutex::new(Vec::new()),
                 allow_deferred_waits: AtomicBool::new(false),
                 deferred_waits: Mutex::new(Vec::new()),
+                import_align: Mutex::new(None),
+                imported_descs: Mutex::new(Vec::new()),
+                fail_wait_idle: AtomicBool::new(false),
+                lifecycle_events: Mutex::new(Vec::new()),
+                root_descriptor_calls: Mutex::new(Vec::new()),
             }
         }
 
@@ -9644,7 +10151,36 @@ mod tests {
             self.inner.create_buffer(desc)
         }
         fn destroy_buffer(&self, buffer: BufferId) {
+            self.lifecycle_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push("destroy_buffer");
             self.inner.destroy_buffer(buffer);
+        }
+        fn host_memory_import_alignment(&self) -> Option<u64> {
+            *self.import_align.lock().unwrap_or_else(|p| p.into_inner())
+        }
+        unsafe fn import_host_buffer(
+            &self,
+            desc: &BufferDesc,
+            host_ptr: usize,
+        ) -> GpuResult<BufferId> {
+            let id = if self
+                .import_align
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+            {
+                self.inner.create_buffer(desc)?
+            } else {
+                // SAFETY: Forwarded to `MockHost` which validates and tracks buffers for tests.
+                unsafe { self.inner.import_host_buffer(desc, host_ptr) }?
+            };
+            self.imported_descs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((id, *desc));
+            Ok(id)
         }
         fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
             self.inner.buffer_desc(buffer)
@@ -9910,6 +10446,10 @@ mod tests {
             descriptor: RootDescriptor,
         ) -> GpuResult<()> {
             self.inner.set_root_descriptor(list, descriptor)?;
+            self.root_descriptor_calls
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(descriptor);
             self.record(list, "set_root_descriptor");
             Ok(())
         }
@@ -10008,6 +10548,13 @@ mod tests {
                 "deadlock: wait_idle called with unsatisfied cross-queue wait"
             );
             self.wait_idle_calls.fetch_add(1, Ordering::Relaxed);
+            self.lifecycle_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push("wait_idle");
+            if self.fail_wait_idle.load(Ordering::Acquire) {
+                return Err(GpuError::DeviceLost);
+            }
             self.inner.wait_idle()
         }
         fn create_swapchain(
@@ -10932,5 +11479,746 @@ mod tests {
         assert!(out[..256].iter().all(|&b| b == 0xAA));
         assert!(out[260..768].iter().all(|&b| b == 0xAA));
         assert!(out[772..].iter().all(|&b| b == 0xAA));
+    }
+
+    #[test]
+    fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
+        use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+        use crate::types::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT,
+        };
+
+        const PAGE: usize = 4096;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_READWRITE: u32 = 0x04;
+
+        struct TrackingPin {
+            events: Arc<Mutex<Vec<&'static str>>>,
+            drop_count: Arc<AtomicUsize>,
+        }
+        impl GuestMemoryPin for TrackingPin {}
+        impl Drop for TrackingPin {
+            fn drop(&mut self) {
+                self.drop_count.fetch_add(1, Ordering::Relaxed);
+                self.events
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push("pin_drop");
+            }
+        }
+        struct TrackingPinner {
+            events: Arc<Mutex<Vec<&'static str>>>,
+            drop_count: Arc<AtomicUsize>,
+            pin_count: AtomicUsize,
+        }
+        impl GuestMemoryPinner for TrackingPinner {
+            fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                self.pin_count.fetch_add(1, Ordering::Relaxed);
+                Some(Box::new(TrackingPin {
+                    events: Arc::clone(&self.events),
+                    drop_count: Arc::clone(&self.drop_count),
+                }))
+            }
+        }
+
+        // Back the synthetic guest VA with real aligned readable memory so any host backend
+        // checking readability works cleanly.
+        let backing = vec![0u8; PAGE * 2];
+        let base_va = (backing.as_ptr() as usize + PAGE - 1) & !(PAGE - 1);
+        let base_va_u64 = base_va as u64;
+        let unmapped_va = 0x0000_07FF_0000_0000u64;
+        let uncommitted_va = base_va_u64 + 0x10_0000;
+        let unreadable_va = base_va_u64 + 0x20_0000;
+
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+            let va = addr as u64;
+            if (base_va_u64..base_va_u64 + PAGE as u64).contains(&va) {
+                Some(GuestVirtualAllocation {
+                    allocation_base: base_va,
+                    allocation_size: PAGE,
+                    region_base: base_va,
+                    region_size: PAGE,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                })
+            } else if va == uncommitted_va {
+                Some(GuestVirtualAllocation {
+                    allocation_base: addr,
+                    allocation_size: PAGE,
+                    region_base: addr,
+                    region_size: PAGE,
+                    committed: false,
+                    protection: PAGE_READWRITE,
+                })
+            } else if va == unreadable_va {
+                Some(GuestVirtualAllocation {
+                    allocation_base: addr,
+                    allocation_size: PAGE,
+                    region_base: addr,
+                    region_size: PAGE,
+                    committed: true,
+                    protection: PAGE_NOACCESS,
+                })
+            } else {
+                None
+            }
+        });
+
+        let host = Arc::new(ReplayTestHost::new());
+        *host.import_align.lock().unwrap() = Some(PAGE as u64);
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pin_drops = Arc::new(AtomicUsize::new(0));
+        let pinner = Arc::new(TrackingPinner {
+            events: Arc::clone(&events),
+            drop_count: Arc::clone(&pin_drops),
+            pin_count: AtomicUsize::new(0),
+        });
+        let pinner_dyn: Arc<dyn GuestMemoryPinner> = pinner.clone();
+
+        let uma = Arc::new(UmaAutoImporter::new(
+            Arc::clone(&host_dyn),
+            Arc::clone(&buffer_addrs),
+            Some(Arc::clone(&query)),
+            Some(Arc::clone(&pinner_dyn)),
+            true,
+        ));
+
+        let descriptors = Arc::new(DescriptorRegistry::new());
+        let cl = new_xbox_command_list_with_uma(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            Arc::clone(&buffer_addrs),
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(Arc::clone(&uma)),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("xbox cmdlist");
+
+        // Set up a minimal graphics pipeline + root signature so DrawIndexedInstanced executes.
+        let rt_tex = host_dyn
+            .create_texture(&gantry_host_api::resource::TextureDesc::texture_2d(
+                16,
+                16,
+                Format::R8G8B8A8Unorm,
+                gantry_host_api::resource::TextureUsage {
+                    render_target: true,
+                    ..gantry_host_api::resource::TextureUsage::NONE
+                },
+            ))
+            .expect("rt tex");
+        let rt_view = host_dyn
+            .create_texture_view(&gantry_host_api::resource::TextureViewDesc::level_zero(
+                rt_tex,
+                Format::R8G8B8A8Unorm,
+            ))
+            .expect("rt view");
+        let (rtv_storage, _) = crate::heap::try_alloc_descriptor_heap_storage(1).expect("storage");
+        let rtv_heap = crate::heap::new_descriptor_heap(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            crate::types::D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                num_descriptors: 1,
+                flags: 0,
+                node_mask: 0,
+            },
+            None,
+            crate::heap::HeapCpuBacking::Owned(rtv_storage),
+            vec![CpuDescriptorSlot::Rtv {
+                view: rt_view,
+                texture: rt_tex,
+                format: Format::R8G8B8A8Unorm,
+                width: 16,
+                height: 16,
+                mip: 0,
+            }],
+        )
+        .expect("rtv heap");
+        let rtv_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: rtv_heap.state.entry.cpu_base(),
+        };
+        let rs_id = host_dyn
+            .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[
+                gantry_host_api::pipeline::RootParameter::Cbv {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+                gantry_host_api::pipeline::RootParameter::Srv {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            ]))
+            .expect("rs");
+        let rs = crate::root_sig::new_root_signature(
+            Arc::clone(&host_dyn),
+            rs_id,
+            vec![
+                RootParamMeta::Cbv {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+                RootParamMeta::Srv {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            ],
+            Vec::new(),
+        );
+        let vs_words = Arc::new(vec![0u32; 1]);
+        let ps_words = Arc::new(vec![0u32; 1]);
+        let cs_words = vec![0u32; 1];
+        let tmpl = GraphicsPipelineTemplate {
+            root_signature: rs_id,
+            vs_words,
+            ps_words,
+            vertices: Vec::new(),
+            render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
+                Format::R8G8B8A8Unorm,
+            )],
+            depth_format: None,
+            depth: gantry_host_api::pipeline::DepthState::default(),
+            raster: gantry_host_api::pipeline::RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: None,
+            fragment_subgroup_size: None,
+            variants: Mutex::new(HashMap::new()),
+        };
+        let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
+        let cs_pipe = host_dyn
+            .create_compute_pipeline(&gantry_host_api::pipeline::ComputePipelineDesc::new(
+                rs_id,
+                gantry_host_api::pipeline::ShaderDesc::new(
+                    gantry_host_api::pipeline::ShaderStage::Compute,
+                    gantry_host_api::pipeline::ShaderCode::Spirv(&cs_words),
+                    "main",
+                ),
+            ))
+            .expect("cs pipe");
+        let cs_pso = crate::pipeline::new_compute_pipeline(Arc::clone(&host_dyn), cs_pipe);
+
+        // Bind a raw committed Xbox UMA guest VA as index buffer, vertex buffer, and root views.
+        let vp = D3D12_VIEWPORT {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: 16.0,
+            height: 16.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let sc = D3D12_RECT {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 16,
+        };
+        let ib_view = D3D12_INDEX_BUFFER_VIEW {
+            buffer_location: base_va_u64 + 64,
+            size_in_bytes: 12,
+            format: DXGI_FORMAT_R16_UINT,
+        };
+        let vb_view = D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: base_va_u64 + 128,
+            size_in_bytes: 48,
+            stride_in_bytes: 16,
+        };
+        let cl_ptr = cl.as_void_ptr();
+        let xvt = unsafe { &*(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+        let xvt = unsafe { &**xvt };
+        unsafe {
+            (xvt.set_pipeline_state)(cl_ptr, pso.as_void_ptr());
+            (xvt.rs_set_viewports)(cl_ptr, 1, &vp);
+            (xvt.rs_set_scissor_rects)(cl_ptr, 1, &sc);
+            (xvt.set_graphics_root_signature)(cl_ptr, rs.as_void_ptr());
+            (xvt.set_compute_root_signature)(cl_ptr, rs.as_void_ptr());
+            (xvt.om_set_render_targets)(cl_ptr, 1, &rtv_cpu, 0, std::ptr::null());
+            (xvt.ia_set_primitive_topology)(cl_ptr, 4); // TRIANGLELIST
+            (xvt.ia_set_index_buffer)(cl_ptr, &ib_view);
+            (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &vb_view);
+            (xvt.set_graphics_root_constant_buffer_view)(cl_ptr, 0, base_va_u64 + 256);
+            (xvt.set_compute_root_shader_resource_view)(cl_ptr, 1, base_va_u64 + 512);
+            (xvt.draw_indexed_instanced)(cl_ptr, 3, 1, 0, 0, 0);
+            (xvt.set_pipeline_state)(cl_ptr, cs_pso.as_void_ptr());
+            (xvt.dispatch)(cl_ptr, 1, 1, 1);
+        }
+
+        // Verify the region was imported once with all required buffer usages and Upload memory.
+        assert_eq!(pinner.pin_count.load(Ordering::Relaxed), 1);
+        let imported = host.imported_descs.lock().unwrap().clone();
+        assert_eq!(imported.len(), 1);
+        let (imported_id, imported_desc) = imported[0];
+        assert_eq!(imported_desc.size, PAGE as u64);
+        assert_eq!(imported_desc.memory, MemoryClass::Upload);
+        assert!(imported_desc.usage.copy_source);
+        assert!(imported_desc.usage.copy_dest);
+        assert!(imported_desc.usage.vertex);
+        assert!(imported_desc.usage.index);
+        assert!(imported_desc.usage.constant);
+        assert!(imported_desc.usage.shader_read);
+        assert!(imported_desc.usage.unordered_access);
+        assert!(imported_desc.usage.indirect);
+
+        // Verify IB, VB, and both root descriptors resolved to the imported buffer.
+        let expected_bda = host_dyn.buffer_address(imported_id).expect("bda");
+        {
+            let rec = cl.state.recording.lock().unwrap();
+            let bound_ib = rec.index_buffer.expect("index buffer bound");
+            assert_eq!(bound_ib.buffer, imported_id);
+            assert_eq!(bound_ib.offset, 64);
+            assert_eq!(bound_ib.size, 12);
+            let (_, vbs) = rec
+                .vertex_buffers
+                .iter()
+                .find(|(s, _)| *s == 0)
+                .expect("vb slot 0 bound");
+            assert_eq!(vbs[0].buffer, imported_id);
+            assert_eq!(vbs[0].offset, 128);
+            assert_eq!(rec.last_error, None);
+        }
+        let root_calls = host.root_descriptor_calls.lock().unwrap().clone();
+        assert_eq!(root_calls.len(), 2);
+        assert_eq!(root_calls[0].parameter, 0);
+        assert_eq!(root_calls[0].address, expected_bda + 256);
+        assert_eq!(root_calls[1].parameter, 1);
+        assert_eq!(root_calls[1].address, expected_bda + 512);
+
+        // Close succeeds (DrawIndexedInstanced was NOT rejected with "no index buffer bound").
+        assert_eq!(unsafe { (xvt.close)(cl_ptr) }, S_OK);
+
+        // Failed resolutions (bad format, zero, uncommitted, unreadable, unmapped) fail closed
+        // without mutating existing bindings or triggering additional pins/imports.
+        unsafe {
+            let bad_fmt_ib = D3D12_INDEX_BUFFER_VIEW {
+                buffer_location: base_va_u64 + 64,
+                size_in_bytes: 12,
+                format: 0, // unsupported format
+            };
+            (xvt.ia_set_index_buffer)(cl_ptr, &bad_fmt_ib);
+            for bad_va in [0, uncommitted_va, unreadable_va, unmapped_va] {
+                let bad_ib = D3D12_INDEX_BUFFER_VIEW {
+                    buffer_location: bad_va,
+                    size_in_bytes: 12,
+                    format: DXGI_FORMAT_R32_UINT,
+                };
+                let bad_vb = D3D12_VERTEX_BUFFER_VIEW {
+                    buffer_location: bad_va,
+                    size_in_bytes: 16,
+                    stride_in_bytes: 16,
+                };
+                (xvt.ia_set_index_buffer)(cl_ptr, &bad_ib);
+                (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &bad_vb);
+                (xvt.set_graphics_root_constant_buffer_view)(cl_ptr, 0, bad_va);
+                (xvt.set_compute_root_shader_resource_view)(cl_ptr, 1, bad_va);
+            }
+        }
+        assert_eq!(pinner.pin_count.load(Ordering::Relaxed), 1);
+        {
+            let rec = cl.state.recording.lock().unwrap();
+            let bound_ib = rec.index_buffer.expect("ib preserved after failed calls");
+            assert_eq!(bound_ib.buffer, imported_id);
+            assert_eq!(bound_ib.offset, 64);
+            let (_, vbs) = rec
+                .vertex_buffers
+                .iter()
+                .find(|(s, _)| *s == 0)
+                .expect("vb preserved after failed calls");
+            assert_eq!(vbs[0].buffer, imported_id);
+            assert_eq!(vbs[0].offset, 128);
+            assert_eq!(
+                rec.graphics_root.descriptors.get(&0),
+                Some(&(expected_bda + 256, PAGE as u64 - 256))
+            );
+            assert_eq!(
+                rec.compute_root.descriptors.get(&1),
+                Some(&(expected_bda + 512, PAGE as u64 - 512))
+            );
+        }
+
+        // IASetIndexBuffer(NULL) clears rec.index_buffer.
+        unsafe {
+            (xvt.ia_set_index_buffer)(cl_ptr, std::ptr::null());
+        }
+        assert!(cl.state.recording.lock().unwrap().index_buffer.is_none());
+
+        // Pin stays alive after dropping the device-side `Arc<UmaAutoImporter>` while the command
+        // list still holds its clone, and drops only after `wait_idle()` + `destroy_buffer()`.
+        host.lifecycle_events.lock().unwrap().clear();
+        drop(uma);
+        assert_eq!(pin_drops.load(Ordering::Relaxed), 0);
+        drop(cl);
+        assert_eq!(pin_drops.load(Ordering::Relaxed), 1);
+        let lifecycle = host.lifecycle_events.lock().unwrap().clone();
+        let wait_pos = lifecycle
+            .iter()
+            .position(|&e| e == "wait_idle")
+            .expect("wait_idle called");
+        let destroy_pos = lifecycle
+            .iter()
+            .position(|&e| e == "destroy_buffer")
+            .expect("destroy_buffer called");
+        assert!(wait_pos < destroy_pos);
+        assert_eq!(*events.lock().unwrap(), vec!["pin_drop"]);
+
+        // Ensure guest backing lives until after teardown.
+        drop(backing);
+    }
+
+    #[test]
+    fn windows_cmdlist_does_not_auto_import_uma_and_wait_idle_failure_leaks_pin() {
+        use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+        use crate::types::{D3D12_COMMAND_LIST_TYPE_DIRECT, DXGI_FORMAT_R16_UINT};
+
+        const PAGE: usize = 4096;
+        const PAGE_READWRITE: u32 = 0x04;
+
+        struct CountPin(Arc<AtomicUsize>);
+        impl GuestMemoryPin for CountPin {}
+        impl Drop for CountPin {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        struct CountPinner {
+            pins: AtomicUsize,
+            drops: Arc<AtomicUsize>,
+        }
+        impl GuestMemoryPinner for CountPinner {
+            fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                self.pins.fetch_add(1, Ordering::Relaxed);
+                Some(Box::new(CountPin(Arc::clone(&self.drops))))
+            }
+        }
+
+        let backing = vec![0u8; PAGE * 2];
+        let base_va = (backing.as_ptr() as usize + PAGE - 1) & !(PAGE - 1);
+        let base_va_u64 = base_va as u64;
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+            let va = addr as u64;
+            (base_va_u64..base_va_u64 + PAGE as u64)
+                .contains(&va)
+                .then_some(GuestVirtualAllocation {
+                    allocation_base: base_va,
+                    allocation_size: PAGE,
+                    region_base: base_va,
+                    region_size: PAGE,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                })
+        });
+
+        let host = Arc::new(ReplayTestHost::new());
+        *host.import_align.lock().unwrap() = Some(PAGE as u64);
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let pinner = Arc::new(CountPinner {
+            pins: AtomicUsize::new(0),
+            drops: Arc::clone(&drops),
+        });
+        let pinner_dyn: Arc<dyn GuestMemoryPinner> = pinner.clone();
+
+        // Windows-origin command list never auto-imports IB/VB/root descriptors.
+        let win_cl = new_command_list(
+            Arc::clone(&host_dyn),
+            Arc::new(DescriptorRegistry::new()),
+            Arc::clone(&buffer_addrs),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("windows cmdlist");
+        let wvt = unsafe { &*win_cl.vtbl };
+        let ib_view = D3D12_INDEX_BUFFER_VIEW {
+            buffer_location: base_va_u64,
+            size_in_bytes: 12,
+            format: DXGI_FORMAT_R16_UINT,
+        };
+        let vb_view = D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: base_va_u64,
+            size_in_bytes: 16,
+            stride_in_bytes: 16,
+        };
+        unsafe {
+            (wvt.ia_set_index_buffer)(win_cl.as_void_ptr(), &ib_view);
+            (wvt.ia_set_vertex_buffers)(win_cl.as_void_ptr(), 0, 1, &vb_view);
+        }
+        assert!(
+            win_cl
+                .state
+                .recording
+                .lock()
+                .unwrap()
+                .index_buffer
+                .is_none()
+        );
+        assert!(
+            win_cl
+                .state
+                .recording
+                .lock()
+                .unwrap()
+                .vertex_buffers
+                .is_empty()
+        );
+        assert_eq!(pinner.pins.load(Ordering::Relaxed), 0);
+
+        // Windows-origin UmaAutoImporter also refuses auto-import.
+        let win_uma = UmaAutoImporter::new(
+            Arc::clone(&host_dyn),
+            Arc::clone(&buffer_addrs),
+            Some(Arc::clone(&query)),
+            Some(Arc::clone(&pinner_dyn)),
+            false,
+        );
+        assert_eq!(
+            win_uma.resolve_or_auto_import_buffer(base_va_u64, 16),
+            Err("unmapped_va")
+        );
+        assert_eq!(pinner.pins.load(Ordering::Relaxed), 0);
+
+        // Wait-idle failure leaks pins rather than unpinning potentially in-flight memory.
+        let xbox_uma = UmaAutoImporter::new(
+            Arc::clone(&host_dyn),
+            Arc::clone(&buffer_addrs),
+            Some(query),
+            Some(pinner_dyn),
+            true,
+        );
+        assert!(
+            xbox_uma
+                .resolve_or_auto_import_buffer(base_va_u64, 16)
+                .is_ok()
+        );
+        assert_eq!(pinner.pins.load(Ordering::Relaxed), 1);
+        host.fail_wait_idle.store(true, Ordering::Release);
+        drop(xbox_uma);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(backing);
+    }
+
+    #[test]
+    fn xbox_cmdlist_uma_straddling_capped_window_and_span_enforcement() {
+        use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+        use crate::types::{D3D12_COMMAND_LIST_TYPE_DIRECT, DXGI_FORMAT_R16_UINT};
+
+        const PAGE: usize = 4096;
+        const CAP: u64 = 64 * 1024;
+        const REGION_SIZE: usize = 256 * 1024;
+        const PAGE_READWRITE: u32 = 0x04;
+
+        struct NoopPin;
+        impl GuestMemoryPin for NoopPin {}
+        struct CountPinner(AtomicUsize);
+        impl GuestMemoryPinner for CountPinner {
+            fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Some(Box::new(NoopPin))
+            }
+        }
+
+        let backing = vec![0u8; REGION_SIZE + PAGE];
+        let base_va = (backing.as_ptr() as usize + PAGE - 1) & !(PAGE - 1);
+        let base_va_u64 = base_va as u64;
+        let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+            let va = addr as u64;
+            (base_va_u64..base_va_u64 + REGION_SIZE as u64)
+                .contains(&va)
+                .then_some(GuestVirtualAllocation {
+                    allocation_base: base_va,
+                    allocation_size: REGION_SIZE,
+                    region_base: base_va,
+                    region_size: REGION_SIZE,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                })
+        });
+
+        let host = Arc::new(ReplayTestHost::new());
+        *host.import_align.lock().unwrap() = Some(PAGE as u64);
+        let host_dyn: Arc<dyn HostGpu> = host.clone();
+        let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+        let pinner = Arc::new(CountPinner(AtomicUsize::new(0)));
+        let uma = Arc::new(
+            UmaAutoImporter::new(
+                Arc::clone(&host_dyn),
+                Arc::clone(&buffer_addrs),
+                Some(query),
+                Some(pinner.clone()),
+                true,
+            )
+            .with_max_window_for_test(CAP),
+        );
+
+        let descriptors = Arc::new(DescriptorRegistry::new());
+        let cl = new_xbox_command_list_with_uma(
+            Arc::clone(&host_dyn),
+            Arc::clone(&descriptors),
+            Arc::clone(&buffer_addrs),
+            Arc::new(RwLock::new(HashMap::new())),
+            Some(Arc::clone(&uma)),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            std::ptr::null_mut(),
+        )
+        .expect("xbox cmdlist");
+
+        let rs_id = host_dyn
+            .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[
+                gantry_host_api::pipeline::RootParameter::Cbv {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            ]))
+            .expect("rs");
+        let rs = crate::root_sig::new_root_signature(
+            Arc::clone(&host_dyn),
+            rs_id,
+            vec![RootParamMeta::Cbv {
+                shader_register: 0,
+                register_space: 0,
+            }],
+            Vec::new(),
+        );
+
+        let cl_ptr = cl.as_void_ptr();
+        let xvt = unsafe { &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+
+        // 1. First bind imports a capped 64 KiB window at the start of the 256 KiB region.
+        let ib1 = D3D12_INDEX_BUFFER_VIEW {
+            buffer_location: base_va_u64 + 64,
+            size_in_bytes: 32,
+            format: DXGI_FORMAT_R16_UINT,
+        };
+        unsafe {
+            (xvt.set_graphics_root_signature)(cl_ptr, rs.as_void_ptr());
+            (xvt.ia_set_index_buffer)(cl_ptr, &ib1);
+        }
+        assert_eq!(pinner.0.load(Ordering::Relaxed), 1);
+        let first_ib = cl
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .index_buffer
+            .expect("ib1 bound");
+        let first_desc = host_dyn.buffer_desc(first_ib.buffer).expect("desc1");
+        assert_eq!(first_desc.size, CAP);
+        let first_end = base_va_u64 + first_desc.size;
+
+        // 2. Second bind straddles the end of the first capped window (last 32 bytes + 96 bytes
+        // into the next page of the committed region) for IB, VB, and root CBV.
+        let straddle_va = first_end - 32;
+        let ib2 = D3D12_INDEX_BUFFER_VIEW {
+            buffer_location: straddle_va,
+            size_in_bytes: 128,
+            format: DXGI_FORMAT_R16_UINT,
+        };
+        let vb2 = D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: straddle_va,
+            size_in_bytes: 128,
+            stride_in_bytes: 16,
+        };
+        unsafe {
+            (xvt.ia_set_index_buffer)(cl_ptr, &ib2);
+            (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &vb2);
+            (xvt.set_graphics_root_constant_buffer_view)(cl_ptr, 0, straddle_va);
+        }
+        assert!(
+            pinner.0.load(Ordering::Relaxed) >= 2,
+            "straddling bind must import a covering window"
+        );
+        let (ib2_bound, vb2_bound, root_bound) = {
+            let rec = cl.state.recording.lock().unwrap();
+            let ib = rec.index_buffer.expect("ib2 bound");
+            let vb = rec.vertex_buffers[0].1[0];
+            let root = *rec.graphics_root.descriptors.get(&0).expect("root0 bound");
+            assert_eq!(rec.last_error, None);
+            (ib, vb, root)
+        };
+        let ib2_desc = host_dyn.buffer_desc(ib2_bound.buffer).expect("ib2 desc");
+        assert!(ib2_bound.offset + ib2_bound.size <= ib2_desc.size);
+        let vb2_desc = host_dyn.buffer_desc(vb2_bound.buffer).expect("vb2 desc");
+        assert!(vb2_bound.offset + vb2_bound.size <= vb2_desc.size);
+        assert!(root_bound.1 >= 256, "root descriptor must expand past cap");
+
+        // 3. Binding back at the start of the first window still succeeds cleanly.
+        let pins_before_back = pinner.0.load(Ordering::Relaxed);
+        unsafe {
+            (xvt.ia_set_index_buffer)(cl_ptr, &ib1);
+        }
+        assert_eq!(pinner.0.load(Ordering::Relaxed), pins_before_back);
+        let ib1_again = cl
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .index_buffer
+            .expect("ib1 rebound");
+        assert_eq!(ib1_again.size, 32);
+
+        // 4. Binding past the end of the committed guest region fails closed without importing.
+        let pins_before_oob = pinner.0.load(Ordering::Relaxed);
+        let oob_ib = D3D12_INDEX_BUFFER_VIEW {
+            buffer_location: base_va_u64 + REGION_SIZE as u64 - 32,
+            size_in_bytes: 128,
+            format: DXGI_FORMAT_R16_UINT,
+        };
+        let oob_vb = D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: base_va_u64 + REGION_SIZE as u64 - 32,
+            size_in_bytes: 128,
+            stride_in_bytes: 16,
+        };
+        unsafe {
+            (xvt.ia_set_index_buffer)(cl_ptr, &oob_ib);
+            (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &oob_vb);
+        }
+        assert_eq!(pinner.0.load(Ordering::Relaxed), pins_before_oob);
+        {
+            let rec = cl.state.recording.lock().unwrap();
+            assert_eq!(rec.index_buffer.expect("ib preserved"), ib1_again);
+            assert_eq!(rec.vertex_buffers[0].1[0], vb2_bound);
+        }
+
+        // 5. Explicit small placed/committed buffer (64 bytes outside the UMA region):
+        //    - IB/VB requesting 128 bytes fails closed (`span_exceeds_buffer`).
+        //    - Root CBV at its base keeps its true 64-byte remaining size (never 256).
+        let explicit_va = 0x0000_0500_0000_0000u64;
+        let explicit_buf = host_dyn
+            .create_buffer(&BufferDesc::new(
+                64,
+                BufferUsage {
+                    vertex: true,
+                    index: true,
+                    constant: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+            .expect("explicit 64B buffer");
+        buffer_addrs.insert(explicit_va, 64, explicit_buf);
+        let explicit_bda = host_dyn.buffer_address(explicit_buf).expect("explicit bda");
+        let too_wide_ib = D3D12_INDEX_BUFFER_VIEW {
+            buffer_location: explicit_va,
+            size_in_bytes: 128,
+            format: DXGI_FORMAT_R16_UINT,
+        };
+        unsafe {
+            (xvt.ia_set_index_buffer)(cl_ptr, &too_wide_ib);
+            (xvt.set_graphics_root_constant_buffer_view)(cl_ptr, 0, explicit_va);
+        }
+        assert_eq!(pinner.0.load(Ordering::Relaxed), pins_before_oob);
+        {
+            let rec = cl.state.recording.lock().unwrap();
+            assert_eq!(rec.index_buffer.expect("ib preserved"), ib1_again);
+            assert_eq!(
+                rec.graphics_root.descriptors.get(&0),
+                Some(&(explicit_bda, 64))
+            );
+        }
+
+        drop(cl);
+        drop(uma);
+        host_dyn.destroy_buffer(explicit_buf);
+        drop(backing);
     }
 }
