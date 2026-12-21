@@ -22,7 +22,7 @@ use gantry_host_api::resource::{
     copy_compatible,
 };
 use gantry_host_api::{
-    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, GpuError, GpuResult,
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuError, GpuResult,
     GraphicsPipelineId, HostGpu, TextureId, TextureViewId,
 };
 
@@ -1085,7 +1085,7 @@ impl PhaseRootState {
 }
 
 #[derive(Clone)]
-struct PendingB4g4r4a4Readback {
+pub(crate) struct PendingB4g4r4a4Readback {
     staging_id: BufferId,
     staging_row_pitch: u32,
     staging_slice_pitch: u32,
@@ -1095,6 +1095,211 @@ struct PendingB4g4r4a4Readback {
     dst_row_pitch: u32,
     dst_slice_pitch: u64,
     extent: Extent3,
+}
+
+struct PendingB4g4r4a4Submission {
+    host: Arc<dyn HostGpu>,
+    fence: FenceId,
+    value: u64,
+    readbacks: Vec<PendingB4g4r4a4Readback>,
+}
+
+static PENDING_B4G4R4A4_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PENDING_B4G4R4A4_SUBMISSIONS: OnceLock<Mutex<Vec<PendingB4g4r4a4Submission>>> =
+    OnceLock::new();
+
+fn pending_b4g4r4a4_submissions() -> &'static Mutex<Vec<PendingB4g4r4a4Submission>> {
+    PENDING_B4G4R4A4_SUBMISSIONS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn repack_b4g4r4a4_readbacks(
+    host: &dyn HostGpu,
+    readbacks: &[PendingB4g4r4a4Readback],
+) -> GpuResult<()> {
+    for rb in readbacks {
+        let src_row_bytes = rb.extent.width.checked_mul(4).ok_or(GpuError::OutOfRange)?;
+        let dst_row_bytes = rb.extent.width.checked_mul(2).ok_or(GpuError::OutOfRange)?;
+        let staging_span = u64::from(rb.extent.depth - 1)
+            .checked_mul(u64::from(rb.staging_slice_pitch))
+            .and_then(|v| {
+                v.checked_add(
+                    u64::from(rb.extent.height - 1).checked_mul(u64::from(rb.staging_row_pitch))?,
+                )
+            })
+            .and_then(|v| v.checked_add(u64::from(src_row_bytes)))
+            .filter(|&n| usize::try_from(n).is_ok())
+            .ok_or(GpuError::OutOfRange)?;
+        let mut src_bytes = vec![0u8; staging_span as usize];
+        let mut mapped = host.map_buffer(rb.staging_id, 0, staging_span)?;
+        let read_res = mapped.read(0, &mut src_bytes);
+        host.unmap_buffer(mapped);
+        read_res?;
+        let mut packed_row = vec![0u8; dst_row_bytes as usize];
+        for z in 0..u64::from(rb.extent.depth) {
+            for y in 0..u64::from(rb.extent.height) {
+                let src_off = (z * u64::from(rb.staging_slice_pitch)
+                    + y * u64::from(rb.staging_row_pitch)) as usize;
+                let src_end = src_off + src_row_bytes as usize;
+                pack_b8g8r8a8_to_b4g4r4a4(&src_bytes[src_off..src_end], &mut packed_row);
+                let dst_off = rb
+                    .dst_base_off
+                    .checked_add(
+                        z.checked_mul(rb.dst_slice_pitch)
+                            .ok_or(GpuError::OutOfRange)?,
+                    )
+                    .and_then(|v| v.checked_add(y.checked_mul(u64::from(rb.dst_row_pitch))?))
+                    .ok_or(GpuError::OutOfRange)?;
+                rb.dst_res
+                    .write_readback_bytes(rb.dst_buf_id, dst_off, &packed_row)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Register a submitted batch of `DXGI_FORMAT_B4G4R4A4_UNORM` texture-to-buffer readbacks to be
+/// repacked once `fence` reaches `value`, without blocking `ExecuteCommandLists`.
+pub(crate) fn enqueue_b4g4r4a4_readbacks(
+    host: Arc<dyn HostGpu>,
+    fence: FenceId,
+    value: u64,
+    readbacks: Vec<PendingB4g4r4a4Readback>,
+) {
+    if readbacks.is_empty() {
+        host.destroy_fence(fence);
+        return;
+    }
+    let mut guard = pending_b4g4r4a4_submissions()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.push(PendingB4g4r4a4Submission {
+        host,
+        fence,
+        value,
+        readbacks,
+    });
+    PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
+}
+
+/// Non-blockingly repack and retire any pending `B4G4R4A4` readbacks on `host` whose submission
+/// fence has reached completion.
+pub(crate) fn flush_ready_b4g4r4a4_readbacks(host: &Arc<dyn HostGpu>) {
+    if PENDING_B4G4R4A4_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let ready: Vec<PendingB4g4r4a4Submission> = {
+        let mut guard = pending_b4g4r4a4_submissions()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut i = 0;
+        let mut drained = Vec::new();
+        while i < guard.len() {
+            let is_ready = Arc::ptr_eq(&guard[i].host, host)
+                && guard[i]
+                    .host
+                    .fence_value(guard[i].fence)
+                    .is_ok_and(|v| v >= guard[i].value);
+            if is_ready {
+                drained.push(guard.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
+        drained
+    };
+    for sub in ready {
+        let _ = repack_b4g4r4a4_readbacks(sub.host.as_ref(), &sub.readbacks);
+        sub.host.destroy_fence(sub.fence);
+    }
+}
+
+/// Wait only on the submission fences of pending `B4G4R4A4` readbacks targeting `buf_id` and
+/// repack them before the caller reads the mapped buffer.
+pub(crate) fn flush_b4g4r4a4_readbacks_for_buffer(
+    host: &Arc<dyn HostGpu>,
+    buf_id: BufferId,
+) -> GpuResult<()> {
+    if PENDING_B4G4R4A4_COUNT.load(Ordering::Acquire) == 0 {
+        return Ok(());
+    }
+    let matching: Vec<PendingB4g4r4a4Submission> = {
+        let mut guard = pending_b4g4r4a4_submissions()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut i = 0;
+        let mut drained = Vec::new();
+        while i < guard.len() {
+            let hits = Arc::ptr_eq(&guard[i].host, host)
+                && guard[i].readbacks.iter().any(|rb| rb.dst_buf_id == buf_id);
+            if hits {
+                drained.push(guard.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
+        drained
+    };
+    let mut first_err = None;
+    for sub in matching {
+        let wait_res = sub.host.wait_fence(sub.fence, sub.value, None);
+        if let Err(e) = wait_res {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+            // Leave fence alive if completion could not be confirmed; re-enqueue entry.
+            let mut guard = pending_b4g4r4a4_submissions()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.push(sub);
+            PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
+            continue;
+        }
+        if let Err(e) = repack_b4g4r4a4_readbacks(sub.host.as_ref(), &sub.readbacks)
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+        sub.host.destroy_fence(sub.fence);
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Drain and repack any pending `B4G4R4A4` readbacks referencing `staging_ids` after GPU
+/// quiescence (`wait_idle`) has been confirmed, prior to destroying those staging buffers.
+fn flush_b4g4r4a4_readbacks_for_staging(host: &Arc<dyn HostGpu>, staging_ids: &[BufferId]) {
+    if staging_ids.is_empty() || PENDING_B4G4R4A4_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let matching: Vec<PendingB4g4r4a4Submission> = {
+        let mut guard = pending_b4g4r4a4_submissions()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut i = 0;
+        let mut drained = Vec::new();
+        while i < guard.len() {
+            let hits = Arc::ptr_eq(&guard[i].host, host)
+                && guard[i]
+                    .readbacks
+                    .iter()
+                    .any(|rb| staging_ids.contains(&rb.staging_id));
+            if hits {
+                drained.push(guard.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        PENDING_B4G4R4A4_COUNT.store(guard.len(), Ordering::Release);
+        drained
+    };
+    for sub in matching {
+        let _ = repack_b4g4r4a4_readbacks(sub.host.as_ref(), &sub.readbacks);
+        sub.host.destroy_fence(sub.fence);
+    }
 }
 
 struct Recording {
@@ -1556,66 +1761,12 @@ impl CommandListState {
         guard.submitted_since_reset = true;
     }
 
-    /// Returns `true` if this command list recorded any texture-to-buffer
-    /// `DXGI_FORMAT_B4G4R4A4_UNORM` readback repacks that must run after GPU completion.
-    pub(crate) fn has_pending_b4g4r4a4_readbacks(&self) -> bool {
+    /// Snapshot any pending texture-to-buffer `DXGI_FORMAT_B4G4R4A4_UNORM` readback repacks
+    /// recorded on this command list so resubmission enqueues them per submission without
+    /// blocking `ExecuteCommandLists`.
+    pub(crate) fn snapshot_pending_b4g4r4a4_readbacks(&self) -> Vec<PendingB4g4r4a4Readback> {
         let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        !guard.pending_b4g4r4a4_readbacks.is_empty()
-    }
-
-    /// Repack staged `B8G8R8A8_UNORM` readback buffers into their destination guest
-    /// `DXGI_FORMAT_B4G4R4A4_UNORM` buffers.
-    ///
-    /// Callers must ensure the GPU submission has completed (e.g., via `wait_idle()`) first.
-    pub(crate) fn flush_pending_b4g4r4a4_readbacks(&self) -> GpuResult<()> {
-        let readbacks = {
-            let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.pending_b4g4r4a4_readbacks.is_empty() {
-                return Ok(());
-            }
-            guard.pending_b4g4r4a4_readbacks.clone()
-        };
-        for rb in readbacks {
-            let src_row_bytes = rb.extent.width.checked_mul(4).ok_or(GpuError::OutOfRange)?;
-            let dst_row_bytes = rb.extent.width.checked_mul(2).ok_or(GpuError::OutOfRange)?;
-            let staging_span = u64::from(rb.extent.depth - 1)
-                .checked_mul(u64::from(rb.staging_slice_pitch))
-                .and_then(|v| {
-                    v.checked_add(
-                        u64::from(rb.extent.height - 1)
-                            .checked_mul(u64::from(rb.staging_row_pitch))?,
-                    )
-                })
-                .and_then(|v| v.checked_add(u64::from(src_row_bytes)))
-                .filter(|&n| usize::try_from(n).is_ok())
-                .ok_or(GpuError::OutOfRange)?;
-            let mut src_bytes = vec![0u8; staging_span as usize];
-            let mut mapped = self.host.map_buffer(rb.staging_id, 0, staging_span)?;
-            let read_res = mapped.read(0, &mut src_bytes);
-            self.host.unmap_buffer(mapped);
-            read_res?;
-            let mut packed_row = vec![0u8; dst_row_bytes as usize];
-            for z in 0..u64::from(rb.extent.depth) {
-                for y in 0..u64::from(rb.extent.height) {
-                    let src_off = (z * u64::from(rb.staging_slice_pitch)
-                        + y * u64::from(rb.staging_row_pitch))
-                        as usize;
-                    let src_end = src_off + src_row_bytes as usize;
-                    pack_b8g8r8a8_to_b4g4r4a4(&src_bytes[src_off..src_end], &mut packed_row);
-                    let dst_off = rb
-                        .dst_base_off
-                        .checked_add(
-                            z.checked_mul(rb.dst_slice_pitch)
-                                .ok_or(GpuError::OutOfRange)?,
-                        )
-                        .and_then(|v| v.checked_add(y.checked_mul(u64::from(rb.dst_row_pitch))?))
-                        .ok_or(GpuError::OutOfRange)?;
-                    rb.dst_res
-                        .write_readback_bytes(rb.dst_buf_id, dst_off, &packed_row)?;
-                }
-            }
-        }
-        Ok(())
+        guard.pending_b4g4r4a4_readbacks.clone()
     }
 
     /// Materialize fresh one-shot [`CommandListId`] segments by replaying the recorded host
@@ -1735,6 +1886,7 @@ impl Drop for CommandListState {
         // failure (e.g. device loss) intentionally skip destroying potentially in-flight
         // buffer memory. Command-list handles defer destruction inside `HostGpu`.
         if quiesced {
+            flush_b4g4r4a4_readbacks_for_staging(&self.host, &pending);
             for buf_id in pending {
                 self.host.destroy_buffer(buf_id);
             }
@@ -2147,10 +2299,12 @@ unsafe fn cmd_reset_inner(
             });
             id
         };
-        for buf_id in rec.scratch_buffers.drain(..) {
+        let drained: Vec<BufferId> = rec.scratch_buffers.drain(..).collect();
+        rec.pending_b4g4r4a4_readbacks.clear();
+        flush_b4g4r4a4_readbacks_for_staging(&obj.state.host, &drained);
+        for buf_id in drained {
             obj.state.host.destroy_buffer(buf_id);
         }
-        rec.pending_b4g4r4a4_readbacks.clear();
         if obj.state.host.begin_command_list(seg_id).is_err() {
             crate::trace::record_cmdlist_reset_error();
             crate::trace::trace_cmdlist_lifecycle_error("Reset", "begin_failed");
@@ -9427,6 +9581,8 @@ mod tests {
         table_calls: Mutex<Vec<(CommandListId, u32, Vec<DescriptorRange>)>>,
         captured_copies: Mutex<Vec<(BufferTextureCopy, Vec<u8>)>>,
         captured_readbacks: Mutex<Vec<BufferTextureCopy>>,
+        allow_deferred_waits: AtomicBool,
+        deferred_waits: Mutex<Vec<(FenceId, u64)>>,
     }
 
     impl ReplayTestHost {
@@ -9443,6 +9599,8 @@ mod tests {
                 table_calls: Mutex::new(Vec::new()),
                 captured_copies: Mutex::new(Vec::new()),
                 captured_readbacks: Mutex::new(Vec::new()),
+                allow_deferred_waits: AtomicBool::new(false),
+                deferred_waits: Mutex::new(Vec::new()),
             }
         }
 
@@ -9812,7 +9970,26 @@ mod tests {
             self.inner.fence_value(fence)
         }
         fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
-            self.inner.submit(desc)
+            if self.allow_deferred_waits.load(Ordering::Acquire)
+                && let Some(wait) = desc.wait
+                && self.inner.fence_value(wait.fence).unwrap_or(0) < wait.value
+            {
+                self.deferred_waits
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((wait.fence, wait.value));
+                return Ok(());
+            }
+            let r = self.inner.submit(desc);
+            if r.is_ok()
+                && let Some(sig) = desc.signal
+            {
+                self.deferred_waits
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|&(f, v)| !(f == sig.fence && sig.value >= v));
+            }
+            r
         }
         fn wait_fence(
             &self,
@@ -9823,6 +10000,13 @@ mod tests {
             self.inner.wait_fence(fence, value, timeout_ns)
         }
         fn wait_idle(&self) -> GpuResult<()> {
+            assert!(
+                self.deferred_waits
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_empty(),
+                "deadlock: wait_idle called with unsatisfied cross-queue wait"
+            );
             self.wait_idle_calls.fetch_add(1, Ordering::Relaxed);
             self.inner.wait_idle()
         }
@@ -10645,9 +10829,12 @@ mod tests {
             dyn_host.unmap_buffer(m);
         }
 
-        // Close and execute through ID3D12CommandQueue::ExecuteCommandLists.
-        assert_eq!(unsafe { ((*list.vtbl).close)(list.as_void_ptr()) }, S_OK);
-        let queue = new_command_queue(
+        // Close and execute through ID3D12CommandQueue::ExecuteCommandLists WITHOUT blocking
+        // on `wait_idle()`, even with a pre-enqueued cross-queue `Wait(fence, 1)` on queue B.
+        use crate::fence::new_fence;
+        let fence_id = dyn_host.create_fence(0).unwrap();
+        let fence = new_fence(Arc::clone(&dyn_host), fence_id, 0, None);
+        let queue_a = new_command_queue(
             Arc::clone(&dyn_host),
             Arc::new(UploadTracker::default()),
             D3D12_COMMAND_QUEUE_DESC {
@@ -10655,14 +10842,83 @@ mod tests {
                 ..Default::default()
             },
         );
+        let queue_b = new_command_queue(
+            Arc::clone(&dyn_host),
+            Arc::new(UploadTracker::default()),
+            D3D12_COMMAND_QUEUE_DESC {
+                ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            },
+        );
+
+        // Persistently map readback buffer BEFORE ExecuteCommandLists.
+        let mut mapped_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*readback_res.vtbl).map)(
+                    readback_res.as_void_ptr(),
+                    0,
+                    std::ptr::null(),
+                    &mut mapped_ptr,
+                )
+            },
+            S_OK
+        );
+        assert!(!mapped_ptr.is_null());
+
+        // Pre-enqueue cross-queue Wait(fence, 1) on queue B (modeling real VkHost timeline
+        // semantics where Wait may be submitted before the producer Signal). If ExecuteCommandLists
+        // calls wait_idle() while this wait is unsatisfied, ReplayTestHost::wait_idle panics.
+        host.allow_deferred_waits.store(true, Ordering::Release);
+        assert_eq!(
+            unsafe { ((*queue_b.vtbl).wait)(queue_b.as_void_ptr(), fence.as_void_ptr(), 1) },
+            S_OK
+        );
+        assert_eq!(host.deferred_waits.lock().unwrap().len(), 1);
+
+        // Execute producer command list on queue A: must NOT call wait_idle().
+        assert_eq!(unsafe { ((*list.vtbl).close)(list.as_void_ptr()) }, S_OK);
         let lists = [list.as_void_ptr()];
         unsafe {
-            ((*queue.vtbl).execute_command_lists)(queue.as_void_ptr(), 1, lists.as_ptr());
+            ((*queue_a.vtbl).execute_command_lists)(queue_a.as_void_ptr(), 1, lists.as_ptr());
         }
-        assert!(host.wait_idle_calls.load(Ordering::Relaxed) >= 1);
+        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
 
-        // Verify repacked 2 B/texel output landed at offset=256 and offset=256+512, leaving
-        // surrounding sentinel bytes untouched.
+        // Signal fence on queue A, then observe completion through GetCompletedValue.
+        assert_eq!(
+            unsafe { ((*queue_a.vtbl).signal)(queue_a.as_void_ptr(), fence.as_void_ptr(), 1) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { ((*fence.vtbl).get_completed_value)(fence.as_void_ptr()) },
+            1
+        );
+        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
+
+        // Verify repacked 2 B/texel output is visible through BOTH the persistently mapped
+        // shadow pointer and the underlying host readback buffer.
+        let mapped_slice =
+            unsafe { std::slice::from_raw_parts(mapped_ptr as *const u8, readback_size as usize) };
+        assert_eq!(
+            u16::from_le_bytes([mapped_slice[256], mapped_slice[257]]),
+            expected_texels[0]
+        );
+        assert_eq!(
+            u16::from_le_bytes([mapped_slice[258], mapped_slice[259]]),
+            expected_texels[1]
+        );
+        assert_eq!(
+            u16::from_le_bytes([mapped_slice[768], mapped_slice[769]]),
+            expected_texels[2]
+        );
+        assert_eq!(
+            u16::from_le_bytes([mapped_slice[770], mapped_slice[771]]),
+            expected_texels[3]
+        );
+        unsafe {
+            ((*readback_res.vtbl).unmap)(readback_res.as_void_ptr(), 0, std::ptr::null());
+        }
+
         let mut out = vec![0u8; readback_size as usize];
         {
             let mut m = dyn_host.map_buffer(readback_id, 0, readback_size).unwrap();

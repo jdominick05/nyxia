@@ -1386,14 +1386,40 @@ unsafe extern "win64" fn queue_execute_command_lists(
         }
     }
     if !ids.is_empty() {
-        let any_b4g4r4a4_readbacks = validated_lists
+        let pending_rbs: Vec<_> = validated_lists
             .iter()
-            .any(|cl| cl.state.has_pending_b4g4r4a4_readbacks());
+            .flat_map(|cl| cl.state.snapshot_pending_b4g4r4a4_readbacks())
+            .collect();
+        let rb_fence = if !pending_rbs.is_empty() {
+            match obj.state.host.create_fence(0) {
+                Ok(f) => Some(f),
+                Err(error) => {
+                    destroy_pending_replays(pending_replays);
+                    report_queue_diag_failure(
+                        QueueDiagOperation::ExecuteCommandLists,
+                        QueueDiagStage::Submit,
+                        obj.state.desc,
+                        num_command_lists,
+                        ids.len(),
+                        None,
+                        Some(any_resubmitted),
+                        &error,
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         for cl in &validated_lists {
             cl.state.mark_submitted();
         }
         crate::trace::record_command_list_submission();
-        let submit_res = obj.state.host.submit(&SubmitDesc::new(&ids));
+        let submit_desc = match rb_fence {
+            Some(f) => SubmitDesc::new(&ids).signalling(f, 1),
+            None => SubmitDesc::new(&ids),
+        };
+        let submit_res = obj.state.host.submit(&submit_desc);
         // Destroy one-shot replay handles immediately after `submit` returns (Ok or Err);
         // `HostGpu::destroy_command_list` defers Vulkan pool destruction until the GPU
         // timeline passes the submission, preventing unbounded command-pool retention when
@@ -1401,25 +1427,16 @@ unsafe extern "win64" fn queue_execute_command_lists(
         destroy_pending_replays(pending_replays);
         match submit_res {
             Ok(()) => {
-                if any_b4g4r4a4_readbacks {
-                    let flush_res = obj.state.host.wait_idle().and_then(|()| {
-                        for cl in &validated_lists {
-                            cl.state.flush_pending_b4g4r4a4_readbacks()?;
-                        }
-                        Ok(())
-                    });
-                    if let Err(error) = flush_res {
-                        report_queue_diag_failure(
-                            QueueDiagOperation::ExecuteCommandLists,
-                            QueueDiagStage::Submit,
-                            obj.state.desc,
-                            num_command_lists,
-                            ids.len(),
-                            None,
-                            Some(any_resubmitted),
-                            &error,
-                        );
-                    }
+                // Never call `wait_idle()` inside `ExecuteCommandLists` (could deadlock against
+                // a pre-enqueued cross-queue `Wait`). Ready `B4G4R4A4` readbacks are repacked
+                // lazily on fence completion or destination buffer `Map()`.
+                if let Some(f) = rb_fence {
+                    crate::cmdlist::enqueue_b4g4r4a4_readbacks(
+                        Arc::clone(&obj.state.host),
+                        f,
+                        1,
+                        pending_rbs,
+                    );
                 }
                 // `HostGpu::submit` is asynchronous: this records a host-accepted submission,
                 // not yet confirmed retired on the GPU via a timeline fence wait (`wait_fence`

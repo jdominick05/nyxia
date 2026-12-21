@@ -928,6 +928,11 @@ impl ResourceInner {
         }
         let size = self.desc.width;
         let size_usize = size as usize;
+        if self.memory_class == MemoryClass::Readback {
+            // Wait only on pending B4G4R4A4 readback submissions targeting this buffer before
+            // taking `self.shadow` so we never deadlock or nest locks.
+            let _ = crate::cmdlist::flush_b4g4r4a4_readbacks_for_buffer(&self.host, buf_id);
+        }
         let mut guard = self.shadow.lock().unwrap_or_else(|p| p.into_inner());
         let shadow = guard.get_or_insert_with(|| {
             let backing = if self.memory_class == MemoryClass::Upload
