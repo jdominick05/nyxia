@@ -8,7 +8,15 @@ mod xg_types;
 mod xg_xs;
 mod xmem;
 
-pub use self::gameinput::{GameInputGamepadState, win64_game_input_create};
+pub use self::gameinput::{
+    GAMEINPUT_ASYNC_ENUMERATION, GAMEINPUT_BATTERY_NOT_PRESENT, GAMEINPUT_BLOCKING_ENUMERATION,
+    GAMEINPUT_DEVICE_CONNECTED, GAMEINPUT_DEVICE_INPUT_ENABLED, GAMEINPUT_E_DEVICE_DISCONNECTED,
+    GAMEINPUT_E_DEVICE_NOT_FOUND, GAMEINPUT_E_READING_NOT_FOUND, GAMEINPUT_E_REFERENCE_TOO_OLD,
+    GAMEINPUT_FAMILY_VIRTUAL, GAMEINPUT_KIND_GAMEPAD, GAMEINPUT_KIND_KEYBOARD,
+    GAMEINPUT_KIND_MOUSE, GAMEINPUT_KIND_RACING_WHEEL, GAMEINPUT_NO_ENUMERATION,
+    GameInputBatteryState, GameInputDeviceInfo, GameInputGamepadState, GameInputUsage,
+    GameInputVersion, win64_game_input_create,
+};
 pub use self::xg_types::{
     XGMipLevelLayout, XGPackedMipInfo, XGPlaneLayout, XGResourceDesc, XGResourceLayout,
     XGSubresourceTiling, XGTileShape,
