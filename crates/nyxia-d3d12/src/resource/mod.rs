@@ -91,7 +91,9 @@ pub struct ResourceInner {
     pub heap_flags: D3D12_HEAP_FLAGS,
     /// Memory class (`Device`, `Upload`, or `Readback`).
     pub memory_class: MemoryClass,
-    /// Cached GPU virtual address (`0` for textures).
+    /// Cached GPU virtual address (`0` for Windows-origin, reserved, heap-placed, and host-only
+    /// committed textures; guest VA for Xbox-origin placed and guest-allocated committed
+    /// textures).
     pub gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
     /// Whether this resource was created as a reserved resource (`GetHeapProperties` returns
     /// `E_INVALIDARG` for reserved resources).
@@ -131,7 +133,8 @@ pub struct ResourceInner {
     dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
     /// Shared kill-switch forcing conservative full-range upload flushes.
     force_full_flush: Arc<AtomicBool>,
-    /// Optional cleanup hook invoked before the host resource handle is destroyed on drop.
+    /// Optional cleanup hook invoked before the host resource handle is destroyed and before any
+    /// guest allocation is freed on drop.
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 

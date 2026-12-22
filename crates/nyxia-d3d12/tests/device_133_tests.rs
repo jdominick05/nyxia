@@ -330,7 +330,8 @@ fn xbox_slot_133_creates_buffer_and_texture_and_handles_qi_and_probe() {
         assert!(!raw_out.is_null());
         assert_eq!(unsafe { com_release(raw_out) }, 0);
 
-        // Valid 2D texture creation: descriptor preserved, GPU VA reports 0.
+        // Valid 2D texture creation: descriptor preserved, GPU VA reports placement VA,
+        // registered only in texture_addrs (never buffer_addrs), and unregistered on release.
         let tex_desc = D3D12_RESOURCE_DESC::texture_2d(
             DXGI_FORMAT_R8G8B8A8_UNORM,
             64,
@@ -357,9 +358,11 @@ fn xbox_slot_133_creates_buffer_and_texture_and_handles_qi_and_probe() {
         assert_eq!(hr, S_OK);
         assert!(!tex_out.is_null());
         assert_eq!(resource_desc(tex_out), tex_desc);
-        assert_eq!(resource_gpu_va(tex_out), 0);
+        assert_eq!(resource_gpu_va(tex_out), tex_va as u64);
         assert!(dev.state.buffer_addrs.resolve(tex_va as u64).is_none());
+        assert!(dev.state.texture_addrs.resolve(tex_va as u64).is_some());
         assert_eq!(unsafe { com_release(tex_out) }, 0);
+        assert!(dev.state.texture_addrs.resolve(tex_va as u64).is_none());
 
         // Capability probe: valid desc with null out pointer returns S_FALSE and
         // does not register a buffer address.
@@ -1712,4 +1715,292 @@ fn xbox_slot_133_maps_host_errors() {
             rec.set_fail_create_texture(None);
         }
     });
+}
+
+#[test]
+fn xbox_slot_133_texture_subpaths_return_placement_va_and_clean_up_texture_addrs() {
+    use nyxia_d3d12::exports::GuestVirtualAllocation;
+
+    let riid = (&IID_ID3D12RESOURCE as *const GUID) as usize;
+    let bad_riid = (&bogus_guid() as *const GUID) as usize;
+
+    // 1. Fallback `texture` sub-path (no virtual_allocation_query).
+    {
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        with_xbox_device(host, |dev_ptr, f133, _| {
+            let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+            let tex_va = 0x0000_0006_1000_0000usize;
+            let mut tex_desc = D3D12_RESOURCE_DESC::texture_2d(
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                32,
+                16,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            );
+            tex_desc.mip_levels = 3;
+            let mut out: *mut c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                f133(
+                    dev_ptr,
+                    tex_va,
+                    (&tex_desc as *const D3D12_RESOURCE_DESC) as usize,
+                    D3D12_BARRIER_LAYOUT_RENDER_TARGET as usize,
+                    0,
+                    riid,
+                    (&mut out as *mut *mut c_void) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(hr, S_OK);
+            let res = unsafe { &*(out as *const ID3D12Resource) };
+            let ResourceHandle::Texture { id: tex_id, format } = res.state.inner.handle else {
+                panic!("expected texture handle");
+            };
+            assert!(res.state.inner.dual_depth_uav.is_none());
+            // Fallback path has no `xbox_texture_backing`, so Map returns E_INVALIDARG.
+            let mut mapped: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { ((*res.vtbl).map)(out, 0, std::ptr::null(), &mut mapped) },
+                E_INVALIDARG
+            );
+            assert_eq!(resource_gpu_va(out), tex_va as u64);
+            assert!(dev.state.buffer_addrs.resolve(tex_va as u64).is_none());
+            let entry = dev
+                .state
+                .texture_addrs
+                .resolve(tex_va as u64)
+                .expect("fallback texture must register in texture_addrs");
+            assert_eq!(entry.texture_id, tex_id);
+            assert_eq!(entry.format, format);
+            assert_eq!(entry.width, 32);
+            assert_eq!(entry.height, 16);
+            assert_eq!(entry.depth_or_array, 1);
+            assert_eq!(entry.mip_levels, 3);
+            assert_eq!(unsafe { com_release(out) }, 0);
+            assert!(dev.state.texture_addrs.resolve(tex_va as u64).is_none());
+
+            // Failed QI cleans up texture_addrs.
+            let bad_va = 0x0000_0006_1100_0000usize;
+            let mut bad_out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+            let hr = unsafe {
+                f133(
+                    dev_ptr,
+                    bad_va,
+                    (&tex_desc as *const D3D12_RESOURCE_DESC) as usize,
+                    D3D12_BARRIER_LAYOUT_RENDER_TARGET as usize,
+                    0,
+                    bad_riid,
+                    (&mut bad_out as *mut *mut c_void) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(hr, E_NOINTERFACE);
+            assert!(bad_out.is_null());
+            assert!(dev.state.texture_addrs.resolve(bad_va as u64).is_none());
+            assert!(dev.state.buffer_addrs.resolve(bad_va as u64).is_none());
+        });
+    }
+
+    // 2. `texture-xbox-uma` sub-path (with virtual_allocation_query + readable guest backing).
+    {
+        let mut guest_mem = vec![0x5Au8; 64 * 1024];
+        let base = guest_mem.as_mut_ptr() as usize;
+        let len = guest_mem.len();
+        let query: nyxia_d3d12::exports::VirtualAllocationQueryCallback =
+            Arc::new(move |addr: usize| {
+                if addr >= base && addr < base + len {
+                    Some(GuestVirtualAllocation {
+                        allocation_base: base,
+                        allocation_size: len,
+                        region_base: base,
+                        region_size: len,
+                        committed: true,
+                        protection: 0x04, // PAGE_READWRITE
+                    })
+                } else {
+                    None
+                }
+            });
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None)
+            .with_virtual_allocation_query(query);
+        let _guard = ctx.enter();
+        let dev_ptr = create_xbox_device_ptr(&ctx);
+        let f133 = slot133_fn(dev_ptr);
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+
+        let mut tex_desc = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            16,
+            16,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        // Exercise mip_levels=0 expansion (16x16 -> 5 mips).
+        tex_desc.mip_levels = 0;
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            f133(
+                dev_ptr,
+                base,
+                (&tex_desc as *const D3D12_RESOURCE_DESC) as usize,
+                D3D12_BARRIER_LAYOUT_COMMON as usize,
+                0,
+                riid,
+                (&mut out as *mut *mut c_void) as usize,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let res = unsafe { &*(out as *const ID3D12Resource) };
+        let ResourceHandle::Texture { id: tex_id, format } = res.state.inner.handle else {
+            panic!("expected texture handle");
+        };
+        assert!(res.state.inner.dual_depth_uav.is_none());
+        // Confirm `texture-xbox-uma` backing is attached via Map returning `base`.
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { ((*res.vtbl).map)(out, 0, std::ptr::null(), &mut mapped) },
+            S_OK
+        );
+        assert_eq!(mapped as usize, base);
+        unsafe { ((*res.vtbl).unmap)(out, 0, std::ptr::null()) };
+
+        assert_eq!(resource_gpu_va(out), base as u64);
+        assert!(dev.state.buffer_addrs.resolve(base as u64).is_none());
+        let entry = dev
+            .state
+            .texture_addrs
+            .resolve(base as u64)
+            .expect("texture-xbox-uma must register in texture_addrs");
+        assert_eq!(entry.texture_id, tex_id);
+        assert_eq!(entry.format, format);
+        assert_eq!(entry.width, 16);
+        assert_eq!(entry.height, 16);
+        assert_eq!(entry.depth_or_array, 1);
+        assert_eq!(entry.mip_levels, 5);
+        assert_eq!(unsafe { com_release(out) }, 0);
+        assert!(dev.state.texture_addrs.resolve(base as u64).is_none());
+
+        // Failed QI on texture-xbox-uma cleans up texture_addrs.
+        let mut bad_out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        let hr = unsafe {
+            f133(
+                dev_ptr,
+                base,
+                (&tex_desc as *const D3D12_RESOURCE_DESC) as usize,
+                D3D12_BARRIER_LAYOUT_COMMON as usize,
+                0,
+                bad_riid,
+                (&mut bad_out as *mut *mut c_void) as usize,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        assert_eq!(hr, E_NOINTERFACE);
+        assert!(bad_out.is_null());
+        assert!(dev.state.texture_addrs.resolve(base as u64).is_none());
+        assert!(dev.state.buffer_addrs.resolve(base as u64).is_none());
+
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+        drop(guest_mem);
+    }
+
+    // 3. `texture-dual-depth-uav` sub-path (ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS).
+    {
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        with_xbox_device(host, |dev_ptr, f133, _| {
+            let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+            let dual_va = 0x0000_0006_2000_0000usize;
+            let dual_desc = D3D12_RESOURCE_DESC::texture_2d(
+                DXGI_FORMAT_R32_TYPELESS,
+                64,
+                32,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            );
+            let mut out: *mut c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                f133(
+                    dev_ptr,
+                    dual_va,
+                    (&dual_desc as *const D3D12_RESOURCE_DESC) as usize,
+                    D3D12_BARRIER_LAYOUT_COMMON as usize,
+                    0,
+                    riid,
+                    (&mut out as *mut *mut c_void) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(hr, S_OK);
+            let res = unsafe { &*(out as *const ID3D12Resource) };
+            let ResourceHandle::Texture { id: tex_id, format } = res.state.inner.handle else {
+                panic!("expected dual depth+UAV texture handle");
+            };
+            assert!(res.state.inner.dual_depth_uav.is_some());
+            assert_eq!(format, Format::D32Float);
+            assert_eq!(resource_gpu_va(out), dual_va as u64);
+            assert!(dev.state.buffer_addrs.resolve(dual_va as u64).is_none());
+            let entry = dev
+                .state
+                .texture_addrs
+                .resolve(dual_va as u64)
+                .expect("texture-dual-depth-uav must register in texture_addrs");
+            assert_eq!(entry.texture_id, tex_id);
+            assert_eq!(entry.format, Format::D32Float);
+            assert_eq!(entry.width, 64);
+            assert_eq!(entry.height, 32);
+            assert!(
+                dev.state
+                    .dual_depth_uav_textures
+                    .read()
+                    .unwrap()
+                    .contains_key(&tex_id)
+            );
+            assert_eq!(unsafe { com_release(out) }, 0);
+            assert!(dev.state.texture_addrs.resolve(dual_va as u64).is_none());
+            assert!(
+                !dev.state
+                    .dual_depth_uav_textures
+                    .read()
+                    .unwrap()
+                    .contains_key(&tex_id)
+            );
+
+            // Failed QI cleans up both texture_addrs and dual_depth_uav_textures.
+            let bad_va = 0x0000_0006_2100_0000usize;
+            let mut bad_out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+            let hr = unsafe {
+                f133(
+                    dev_ptr,
+                    bad_va,
+                    (&dual_desc as *const D3D12_RESOURCE_DESC) as usize,
+                    D3D12_BARRIER_LAYOUT_COMMON as usize,
+                    0,
+                    bad_riid,
+                    (&mut bad_out as *mut *mut c_void) as usize,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(hr, E_NOINTERFACE);
+            assert!(bad_out.is_null());
+            assert!(dev.state.texture_addrs.resolve(bad_va as u64).is_none());
+            assert!(dev.state.dual_depth_uav_textures.read().unwrap().is_empty());
+        });
+    }
 }

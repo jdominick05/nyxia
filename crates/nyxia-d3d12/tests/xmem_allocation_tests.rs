@@ -93,7 +93,7 @@ macro_rules! forward_hostgpu_rest {
         }
 
         fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
-            self.inner.create_texture_view(desc)
+            self.create_texture_view_impl(desc)
         }
 
         fn destroy_texture_view(&self, view: TextureViewId) {
@@ -355,11 +355,11 @@ macro_rules! forward_hostgpu_rest {
         }
 
         fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
-            self.inner.create_heap(desc)
+            self.create_heap_impl(desc)
         }
 
         fn destroy_heap(&self, heap: HeapId) {
-            self.inner.destroy_heap(heap);
+            self.destroy_heap_impl(heap);
         }
 
         fn create_placed_buffer(
@@ -369,6 +369,19 @@ macro_rules! forward_hostgpu_rest {
             desc: &BufferDesc,
         ) -> GpuResult<BufferId> {
             self.inner.create_placed_buffer(heap, offset, desc)
+        }
+
+        fn create_placed_texture(
+            &self,
+            heap: HeapId,
+            offset: u64,
+            desc: &TextureDesc,
+        ) -> GpuResult<TextureId> {
+            self.create_placed_texture_impl(heap, offset, desc)
+        }
+
+        fn create_reserved_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.create_reserved_texture_impl(desc)
         }
     };
 }
@@ -389,8 +402,10 @@ struct RecordingHost {
     textures: Mutex<HashMap<TextureId, TextureDesc>>,
     next_buffer: AtomicU32,
     next_texture: AtomicU32,
+    next_texture_view: AtomicU32,
     created_buffers: Mutex<Vec<BufferDesc>>,
     created_textures: Mutex<Vec<TextureDesc>>,
+    created_texture_views: Mutex<Vec<TextureViewDesc>>,
     destroyed_buffers: Mutex<Vec<BufferId>>,
     destroyed_textures: Mutex<Vec<TextureId>>,
     copied_b2t: Mutex<Vec<(BufferTextureCopy, Vec<u8>)>>,
@@ -418,8 +433,10 @@ impl RecordingHost {
             textures: Mutex::new(HashMap::new()),
             next_buffer: AtomicU32::new(0),
             next_texture: AtomicU32::new(0),
+            next_texture_view: AtomicU32::new(0),
             created_buffers: Mutex::new(Vec::new()),
             created_textures: Mutex::new(Vec::new()),
+            created_texture_views: Mutex::new(Vec::new()),
             destroyed_buffers: Mutex::new(Vec::new()),
             destroyed_textures: Mutex::new(Vec::new()),
             copied_b2t: Mutex::new(Vec::new()),
@@ -435,12 +452,67 @@ impl RecordingHost {
         }
     }
 
+    fn with_placed_and_sparse(events: Arc<Mutex<Vec<String>>>) -> Self {
+        let mut host = Self::new(events);
+        host.features.placed_resources = true;
+        host.features.sparse_resources = true;
+        host
+    }
+
     fn mint_buffer(&self) -> BufferId {
         BufferId::new(self.next_buffer.fetch_add(1, Ordering::Relaxed), 1)
     }
 
     fn mint_texture(&self) -> TextureId {
         TextureId::new(self.next_texture.fetch_add(1, Ordering::Relaxed), 1)
+    }
+
+    fn mint_texture_view(&self) -> TextureViewId {
+        TextureViewId::new(self.next_texture_view.fetch_add(1, Ordering::Relaxed), 1)
+    }
+
+    fn create_texture_view_impl(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.created_texture_views.lock().unwrap().push(*desc);
+        if self.textures.lock().unwrap().contains_key(&desc.texture) {
+            Ok(self.mint_texture_view())
+        } else {
+            self.inner.create_texture_view(desc)
+        }
+    }
+
+    fn create_heap_impl(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+        if self.features.placed_resources {
+            Ok(HeapId::new(0, 1))
+        } else {
+            self.inner.create_heap(desc)
+        }
+    }
+
+    fn destroy_heap_impl(&self, heap: HeapId) {
+        if !self.features.placed_resources {
+            self.inner.destroy_heap(heap);
+        }
+    }
+
+    fn create_placed_texture_impl(
+        &self,
+        _heap: HeapId,
+        _offset: u64,
+        desc: &TextureDesc,
+    ) -> GpuResult<TextureId> {
+        self.created_textures.lock().unwrap().push(*desc);
+        self.log("create_placed_texture");
+        let id = self.mint_texture();
+        self.textures.lock().unwrap().insert(id, *desc);
+        Ok(id)
+    }
+
+    fn create_reserved_texture_impl(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.created_textures.lock().unwrap().push(*desc);
+        self.log("create_reserved_texture");
+        let id = self.mint_texture();
+        self.textures.lock().unwrap().insert(id, *desc);
+        Ok(id)
     }
 
     fn log(&self, event: &str) {
@@ -639,7 +711,15 @@ impl HostGpu for RecordingHost {
         first: u32,
         descriptors: &[Descriptor],
     ) -> GpuResult<()> {
-        self.inner.write_descriptors(heap, first, descriptors)
+        if descriptors
+            .iter()
+            .any(|d| matches!(d, Descriptor::Texture(_) | Descriptor::StorageTexture(_)))
+            && !self.created_texture_views.lock().unwrap().is_empty()
+        {
+            Ok(())
+        } else {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
     }
 
     fn descriptors_written(&self, range: DescriptorRange) {
@@ -2473,6 +2553,598 @@ fn xbox_committed_texture_map_unmap_and_post_unmap_flush() {
         assert_eq!(hr, S_OK);
         assert_eq!(resource_map(res).0, E_INVALIDARG);
         assert_eq!(unsafe { com_release(res) }, 0);
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+    }
+}
+
+fn desc_to_desc1(rd: &D3D12_RESOURCE_DESC) -> nyxia_d3d12::types::D3D12_RESOURCE_DESC1 {
+    nyxia_d3d12::types::D3D12_RESOURCE_DESC1 {
+        dimension: rd.dimension,
+        alignment: rd.alignment,
+        width: rd.width,
+        height: rd.height,
+        depth_or_array_size: rd.depth_or_array_size,
+        mip_levels: rd.mip_levels,
+        format: rd.format,
+        sample_desc: rd.sample_desc,
+        layout: rd.layout,
+        flags: rd.flags,
+        sampler_feedback_mip_region: nyxia_d3d12::types::D3D12_MIP_REGION {
+            width: 0,
+            height: 0,
+            depth: 0,
+        },
+    }
+}
+
+fn call_committed_slot(
+    dev_ptr: *mut c_void,
+    slot: u32,
+    hp: &D3D12_HEAP_PROPERTIES,
+    desc: &D3D12_RESOURCE_DESC,
+    riid: Option<&GUID>,
+) -> (HRESULT, *mut c_void) {
+    let dev = unsafe { &*(dev_ptr as *const nyxia_d3d12::device::ID3D12Device) };
+    let vtbl = unsafe { &*dev.vtbl };
+    let riid_ptr = riid.map_or(std::ptr::null(), |guid| guid as *const GUID);
+    match slot {
+        27 => call_slot27(
+            dev_ptr,
+            hp,
+            D3D12_HEAP_FLAG_NONE,
+            desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            riid,
+        ),
+        69 => {
+            let d1 = desc_to_desc1(desc);
+            let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+            let hr = unsafe {
+                (vtbl.create_committed_resource2)(
+                    dev_ptr,
+                    hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &d1,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    riid_ptr,
+                    &mut out,
+                )
+            };
+            (hr, out)
+        }
+        76 => {
+            let d1 = desc_to_desc1(desc);
+            let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+            let hr = unsafe {
+                (vtbl.create_committed_resource3)(
+                    dev_ptr,
+                    hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &d1,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    riid_ptr,
+                    &mut out,
+                )
+            };
+            (hr, out)
+        }
+        127 => call_slot127(
+            dev_ptr,
+            hp,
+            D3D12_HEAP_FLAG_NONE,
+            desc,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            riid,
+        ),
+        other => panic!("unexpected committed resource slot {other}"),
+    }
+}
+
+#[test]
+fn xbox_committed_textures_return_guest_va_register_texture_addrs_and_remove_before_free() {
+    use nyxia_d3d12::com::IID_ID3D12DESCRIPTOR_HEAP;
+    use nyxia_d3d12::device::ID3D12Device;
+    use nyxia_d3d12::heap::ID3D12DescriptorHeap;
+    use nyxia_d3d12::resource::ResourceHandle;
+    use nyxia_d3d12::types::{
+        D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_SHADER_RESOURCE_VIEW_DESC_X,
+        D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT_D32_FLOAT,
+    };
+
+    type Slot70XboxSrvXFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT
+    );
+
+    // 1. All 4 Xbox committed texture creation slots (27, 69, 76, 127):
+    //    - GetGPUVirtualAddress() returns guest.address
+    //    - buffer_addrs stays unpolluted
+    //    - texture_addrs registers expanded mip_levels and resolves directly in CreateShaderResourceViewX
+    //    - Drop (and failed QI) removes texture_addrs STRICTLY BEFORE GuestAllocation::free()
+    let mut tdesc_mip0 =
+        D3D12_RESOURCE_DESC::texture_2d(DXGI_FORMAT_R8G8B8A8_UNORM, 8, 8, D3D12_RESOURCE_FLAG_NONE);
+    tdesc_mip0.mip_levels = 0; // expands to 4 mips (8->4->2->1)
+    let hp = heap_props(D3D12_HEAP_TYPE_DEFAULT);
+
+    for slot in [27u32, 69, 76, 127] {
+        let backing_ok = AlignedBacking::new(64 * 1024, 65_536);
+        let backing_qi_fail = AlignedBacking::new(64 * 1024, 65_536);
+        let addr_ok = backing_ok.as_ptr() as usize;
+        let addr_qi_fail = backing_qi_fail.as_ptr() as usize;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(RecordingHost::new(events.clone()));
+        let allocator = RecordingAllocator::new(
+            [
+                GuestAllocationOutcome::Allocated(addr_ok),
+                GuestAllocationOutcome::Allocated(addr_qi_fail),
+            ],
+            events.clone(),
+        );
+        let dev_ptr = create_device_ptr(host.clone(), Some(allocator.clone()), true);
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        let texture_addrs = Arc::clone(&dev.state.texture_addrs);
+        let free_saw_removed = Arc::new(Mutex::new(Vec::<(usize, bool)>::new()));
+        {
+            let texture_addrs = Arc::clone(&texture_addrs);
+            let free_saw_removed = Arc::clone(&free_saw_removed);
+            allocator.set_on_free(Some(Arc::new(move |addr, _| {
+                let is_absent = texture_addrs.resolve(addr as u64).is_none();
+                free_saw_removed.lock().unwrap().push((addr, is_absent));
+            })));
+        }
+
+        let (hr, res_ptr) =
+            call_committed_slot(dev_ptr, slot, &hp, &tdesc_mip0, Some(&IID_ID3D12RESOURCE));
+        assert_eq!(hr, S_OK, "slot {slot}: committed texture creation failed");
+        assert!(!res_ptr.is_null(), "slot {slot}");
+        assert_eq!(
+            resource_gpu_va(res_ptr),
+            addr_ok as u64,
+            "slot {slot}: GetGPUVirtualAddress must return guest.address"
+        );
+        assert!(
+            dev.state.buffer_addrs.resolve(addr_ok as u64).is_none(),
+            "slot {slot}: committed texture must not pollute buffer_addrs"
+        );
+        let res = unsafe { &*(res_ptr as *const ID3D12Resource) };
+        let ResourceHandle::Texture { id: tex_id, format } = res.state.inner.handle else {
+            panic!("slot {slot}: expected texture handle");
+        };
+        let entry = dev
+            .state
+            .texture_addrs
+            .resolve(addr_ok as u64)
+            .expect("committed Xbox texture must register in texture_addrs");
+        assert_eq!(entry.texture_id, tex_id, "slot {slot}");
+        assert_eq!(entry.format, format, "slot {slot}");
+        assert_eq!(
+            entry.dimension, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            "slot {slot}"
+        );
+        assert_eq!(entry.width, 8, "slot {slot}");
+        assert_eq!(entry.height, 8, "slot {slot}");
+        assert_eq!(entry.depth_or_array, 1, "slot {slot}");
+        assert_eq!(
+            entry.mip_levels, 4,
+            "slot {slot}: mip_levels=0 must expand to 4"
+        );
+
+        // Resolve via Xbox CreateShaderResourceViewX (slot 70) using GetGPUVirtualAddress().
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 4,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            node_mask: 0,
+        };
+        let mut heap_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_descriptor_heap)(
+                    dev_ptr,
+                    &heap_desc,
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut heap_ptr,
+                )
+            },
+            S_OK
+        );
+        let heap = unsafe { &*(heap_ptr as *const ID3D12DescriptorHeap) };
+        let base_handle = unsafe { ((*heap.vtbl).get_cpu_handle)(heap_ptr) };
+        let srv_x = D3D12_SHADER_RESOURCE_VIEW_DESC_X {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            view_dimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            first_element_or_mip: (4u64 << 32),
+            gpu_virtual_address: resource_gpu_va(res_ptr),
+            ..Default::default()
+        };
+        let tex_count_before = host.created_textures.lock().unwrap().len();
+        let vtbl_words = unsafe { *(dev_ptr as *const *const usize) };
+        let slot70: Slot70XboxSrvXFn = unsafe { std::mem::transmute(*vtbl_words.add(70)) };
+        let srv_hr = unsafe {
+            slot70(
+                dev_ptr,
+                std::ptr::from_ref(&tdesc_mip0).cast_mut().cast(),
+                std::ptr::from_ref(&srv_x) as u64,
+                base_handle.ptr as *const D3D12_RESOURCE_DESC,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(
+            srv_hr, S_OK,
+            "slot {slot}: CreateShaderResourceViewX failed"
+        );
+        assert_eq!(
+            host.created_textures.lock().unwrap().len(),
+            tex_count_before,
+            "slot {slot}: SRV X must reuse committed texture from texture_addrs instead of creating an inline texture"
+        );
+        let views = host.created_texture_views.lock().unwrap();
+        assert_eq!(
+            views.len(),
+            1,
+            "slot {slot}: expected one created texture view"
+        );
+        assert_eq!(
+            views[0].texture, tex_id,
+            "slot {slot}: view must target committed tex_id"
+        );
+        drop(views);
+        assert_eq!(unsafe { com_release(heap_ptr) }, 0);
+
+        // Release: on_drop removes texture_addrs BEFORE destroy_texture and BEFORE allocator.free().
+        events.lock().unwrap().clear();
+        assert_eq!(unsafe { com_release(res_ptr) }, 0);
+        assert!(dev.state.texture_addrs.resolve(addr_ok as u64).is_none());
+        let evs = events.lock().unwrap().clone();
+        let destroy_pos = evs.iter().position(|e| e == "destroy_texture").unwrap();
+        let free_pos = evs.iter().position(|e| e == "free").unwrap();
+        assert!(
+            destroy_pos < free_pos,
+            "slot {slot}: destroy_texture must precede free"
+        );
+
+        // Failed QI (bogus_guid) also removes texture_addrs BEFORE allocator.free().
+        let (bad_hr, bad_out) =
+            call_committed_slot(dev_ptr, slot, &hp, &tdesc_mip0, Some(&bogus_guid()));
+        assert_eq!(bad_hr, E_NOINTERFACE, "slot {slot}");
+        assert!(bad_out.is_null(), "slot {slot}");
+        assert!(
+            dev.state
+                .texture_addrs
+                .resolve(addr_qi_fail as u64)
+                .is_none()
+        );
+
+        assert_eq!(
+            *free_saw_removed.lock().unwrap(),
+            vec![(addr_ok, true), (addr_qi_fail, true)],
+            "slot {slot}: texture_addrs must already be removed before allocator.free() runs"
+        );
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+        drop(backing_ok);
+        drop(backing_qi_fail);
+    }
+
+    // 2. 3D texture (depth_or_array=depth), 2D array (depth_or_array=array_layers),
+    //    and depth-stencil texture (xbox_texture_backing=None, yet gpu_address & texture_addrs populated).
+    {
+        let mut tex3d = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            16,
+            8,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        tex3d.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        tex3d.depth_or_array_size = 6;
+        tex3d.mip_levels = 2;
+
+        let mut tex2d_arr = D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            16,
+            16,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        tex2d_arr.depth_or_array_size = 5;
+        tex2d_arr.mip_levels = 3;
+
+        let depth_desc = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 32,
+            height: 16,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_D32_FLOAT,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        };
+
+        let va_3d = 0x5100_0000usize;
+        let va_arr = 0x5200_0000usize;
+        let va_depth = 0x5300_0000usize;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(RecordingHost::new(events.clone()));
+        let allocator = RecordingAllocator::new(
+            [
+                GuestAllocationOutcome::Allocated(va_3d),
+                GuestAllocationOutcome::Allocated(va_arr),
+                GuestAllocationOutcome::Allocated(va_depth),
+            ],
+            events,
+        );
+        let dev_ptr = create_device_ptr(host, Some(allocator), true);
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+
+        for (desc, va, expected_depth_or_array, expected_mips, label) in [
+            (&tex3d, va_3d, 6u16, 2u16, "3d"),
+            (&tex2d_arr, va_arr, 5u16, 3u16, "2d-array"),
+            (&depth_desc, va_depth, 1u16, 1u16, "depth-stencil"),
+        ] {
+            let (hr, res_ptr) =
+                call_committed_slot(dev_ptr, 127, &hp, desc, Some(&IID_ID3D12RESOURCE));
+            assert_eq!(hr, S_OK, "{label}");
+            assert_eq!(resource_gpu_va(res_ptr), va as u64, "{label}");
+            let entry = dev
+                .state
+                .texture_addrs
+                .resolve(va as u64)
+                .unwrap_or_else(|| panic!("{label}: missing texture_addrs entry"));
+            assert_eq!(entry.dimension, desc.dimension, "{label}");
+            assert_eq!(entry.width, desc.width, "{label}");
+            assert_eq!(entry.height, desc.height, "{label}");
+            assert_eq!(entry.depth_or_array, expected_depth_or_array, "{label}");
+            assert_eq!(entry.mip_levels, expected_mips, "{label}");
+            assert!(
+                dev.state.buffer_addrs.resolve(va as u64).is_none(),
+                "{label}"
+            );
+            assert_eq!(unsafe { com_release(res_ptr) }, 0);
+            assert!(
+                dev.state.texture_addrs.resolve(va as u64).is_none(),
+                "{label}"
+            );
+        }
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+    }
+}
+
+#[test]
+fn committed_textures_return_zero_without_xbox_guest_allocation_and_on_windows_origin() {
+    use nyxia_d3d12::device::ID3D12Device;
+
+    let tdesc = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        16,
+        16,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    let hp = heap_props(D3D12_HEAP_TYPE_DEFAULT);
+
+    // 1. Xbox with NO guest allocator -> gpu_address == 0 on all 4 committed slots.
+    {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(RecordingHost::new(events));
+        let dev_ptr = create_device_ptr(host, None, true);
+        for slot in [27u32, 69, 76, 127] {
+            let (hr, res_ptr) =
+                call_committed_slot(dev_ptr, slot, &hp, &tdesc, Some(&IID_ID3D12RESOURCE));
+            assert_eq!(hr, S_OK, "xbox no-alloc slot {slot}");
+            assert_eq!(resource_gpu_va(res_ptr), 0, "xbox no-alloc slot {slot}");
+            assert_eq!(unsafe { com_release(res_ptr) }, 0);
+        }
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+    }
+
+    // 2. Xbox with guest allocator returning Skipped -> gpu_address == 0 on all 4 committed slots.
+    {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(RecordingHost::new(events.clone()));
+        let allocator = RecordingAllocator::new(
+            [
+                GuestAllocationOutcome::Skipped,
+                GuestAllocationOutcome::Skipped,
+                GuestAllocationOutcome::Skipped,
+                GuestAllocationOutcome::Skipped,
+            ],
+            events,
+        );
+        let dev_ptr = create_device_ptr(host, Some(allocator), true);
+        for slot in [27u32, 69, 76, 127] {
+            let (hr, res_ptr) =
+                call_committed_slot(dev_ptr, slot, &hp, &tdesc, Some(&IID_ID3D12RESOURCE));
+            assert_eq!(hr, S_OK, "xbox skipped slot {slot}");
+            assert_eq!(resource_gpu_va(res_ptr), 0, "xbox skipped slot {slot}");
+            assert_eq!(unsafe { com_release(res_ptr) }, 0);
+        }
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+    }
+
+    // 3. Windows-origin WITH a GuestResourceAllocator allocating non-zero addresses ->
+    //    GetGPUVirtualAddress MUST remain 0 and texture_addrs MUST NOT be populated!
+    {
+        let addrs = [0x6100_0000usize, 0x6200_0000usize, 0x6300_0000usize];
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(RecordingHost::new(events.clone()));
+        let allocator = RecordingAllocator::new(
+            addrs.into_iter().map(GuestAllocationOutcome::Allocated),
+            events,
+        );
+        let dev_ptr = create_device_ptr(host, Some(allocator.clone()), false);
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        for (slot, addr) in [27u32, 69, 76].into_iter().zip(addrs) {
+            let (hr, res_ptr) =
+                call_committed_slot(dev_ptr, slot, &hp, &tdesc, Some(&IID_ID3D12RESOURCE));
+            assert_eq!(hr, S_OK, "windows slot {slot}");
+            assert_eq!(
+                resource_gpu_va(res_ptr),
+                0,
+                "windows slot {slot}: GetGPUVirtualAddress must stay 0 even with guest allocation"
+            );
+            assert!(
+                dev.state.texture_addrs.resolve(addr as u64).is_none(),
+                "windows slot {slot}: texture_addrs must not be populated"
+            );
+            assert!(
+                dev.state.buffer_addrs.resolve(addr as u64).is_none(),
+                "windows slot {slot}: buffer_addrs must not be populated"
+            );
+            assert_eq!(unsafe { com_release(res_ptr) }, 0);
+        }
+        assert_eq!(allocator.frees().len(), 3);
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+    }
+}
+
+#[test]
+fn reserved_and_heap_placed_textures_keep_zero_gpu_va() {
+    use nyxia_d3d12::com::IID_ID3D12HEAP;
+    use nyxia_d3d12::device::ID3D12Device;
+    use nyxia_d3d12::types::{D3D12_HEAP_DESC, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE};
+
+    let tdesc = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        16,
+        16,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    let tdesc1 = desc_to_desc1(&tdesc);
+
+    for xbox_origin in [false, true] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(RecordingHost::with_placed_and_sparse(events.clone()));
+        let allocator =
+            RecordingAllocator::new([GuestAllocationOutcome::Allocated(0x7000_0000)], events);
+        let dev_ptr = create_device_ptr(host, Some(allocator.clone()), xbox_origin);
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        let vtbl = unsafe { &*dev.vtbl };
+
+        // Create heap for heap-based placed textures.
+        let hdesc = D3D12_HEAP_DESC {
+            size_in_bytes: 1024 * 1024,
+            properties: heap_props(D3D12_HEAP_TYPE_DEFAULT),
+            alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+            flags: D3D12_HEAP_FLAG_NONE,
+        };
+        let mut heap_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (vtbl.create_heap)(dev_ptr, &hdesc, &IID_ID3D12HEAP, &mut heap_ptr) },
+            S_OK
+        );
+
+        // Slot 29: CreatePlacedResource texture stays 0 on both Windows and Xbox.
+        let mut placed0: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (vtbl.create_placed_resource)(
+                    dev_ptr,
+                    heap_ptr,
+                    0,
+                    &tdesc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut placed0,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(resource_gpu_va(placed0), 0);
+        assert_eq!(unsafe { com_release(placed0) }, 0);
+
+        // Slot 77: CreatePlacedResource2 texture stays 0 on both Windows and Xbox.
+        let mut placed2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (vtbl.create_placed_resource2)(
+                    dev_ptr,
+                    heap_ptr,
+                    0,
+                    &tdesc1,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut placed2,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(resource_gpu_va(placed2), 0);
+        assert_eq!(unsafe { com_release(placed2) }, 0);
+
+        if !xbox_origin {
+            // Slot 70 (Windows): CreatePlacedResource1 texture stays 0.
+            let mut placed1: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    (vtbl.create_placed_resource1)(
+                        dev_ptr,
+                        heap_ptr,
+                        0,
+                        &tdesc1,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        std::ptr::null(),
+                        &IID_ID3D12RESOURCE,
+                        &mut placed1,
+                    )
+                },
+                S_OK
+            );
+            assert_eq!(resource_gpu_va(placed1), 0);
+            assert_eq!(unsafe { com_release(placed1) }, 0);
+
+            // Slot 78 (Windows): CreateReservedResource2 texture stays 0.
+            let mut reserved_desc = tdesc;
+            reserved_desc.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+            let mut reserved_out: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    (vtbl.create_reserved_resource2)(
+                        dev_ptr,
+                        (&reserved_desc as *const D3D12_RESOURCE_DESC) as usize,
+                        D3D12_BARRIER_LAYOUT_COMMON as usize,
+                        0,
+                        0,
+                        0,
+                        0,
+                        (&IID_ID3D12RESOURCE as *const GUID) as usize,
+                        (&mut reserved_out as *mut *mut c_void) as usize,
+                    )
+                },
+                S_OK
+            );
+            assert_eq!(resource_gpu_va(reserved_out), 0);
+            assert_eq!(unsafe { com_release(reserved_out) }, 0);
+        }
+
+        // Neither heap-based placed nor reserved textures consult the guest allocator or populate texture_addrs.
+        assert!(allocator.allocations().is_empty());
+        assert!(dev.state.texture_addrs.resolve(0x7000_0000).is_none());
+        assert_eq!(unsafe { com_release(heap_ptr) }, 0);
         assert_eq!(unsafe { com_release(dev_ptr) }, 0);
     }
 }

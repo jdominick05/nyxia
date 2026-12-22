@@ -3689,7 +3689,7 @@ mod uma_placed_sync_tests {
             panic!("expected placed texture handle");
         };
         assert_eq!(placed_fmt, Format::R8G8B8A8Unorm);
-        assert_eq!(res.state.inner.gpu_address, 0);
+        assert_eq!(res.state.inner.gpu_address, GUEST_VA);
         assert_eq!(host.tex_creates.lock().unwrap().len(), 1);
 
         let reg_entry = dev

@@ -322,8 +322,8 @@ pub fn new_reserved_resource(
     )
 }
 
-/// Create an `ID3D12Resource` COM object owning an optional guest allocation and optional Xbox
-/// UMA texture guest backing.
+/// Create an `ID3D12Resource` COM object owning an optional guest allocation, optional Xbox
+/// UMA texture guest backing, and optional drop hook invoked before host/guest teardown.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_resource_with_guest_allocation_and_xbox_texture_backing(
     host: Arc<dyn HostGpu>,
@@ -337,6 +337,7 @@ pub(crate) fn new_resource_with_guest_allocation_and_xbox_texture_backing(
     reserved: bool,
     guest_allocation: Option<GuestAllocation>,
     xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 ) -> ComPtr<ID3D12Resource> {
     new_resource_inner(
         host,
@@ -358,7 +359,7 @@ pub(crate) fn new_resource_with_guest_allocation_and_xbox_texture_backing(
         None,
         xbox_texture_backing,
         None,
-        None,
+        on_drop,
     )
 }
 

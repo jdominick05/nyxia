@@ -73,9 +73,9 @@ use super::resources::{
     classify_committed_heap_flags, create_committed_buffer_with_guest,
     create_committed_texture_with_guest, d3d12_resource_desc_to_gantry_with_state,
     fail_resource_create, fail_resource_create_host, map_resource_host_error,
-    read_resource_desc_prefix, resolve_or_create_xbox_texture, validate_committed_heap_properties,
-    validate_committed_resource_shape, validate_resource_barrier_layout,
-    xbox_committed_texture_layout_and_footprint,
+    read_resource_desc_prefix, register_committed_xbox_texture_va, resolve_or_create_xbox_texture,
+    validate_committed_heap_properties, validate_committed_resource_shape,
+    validate_resource_barrier_layout, xbox_committed_texture_layout_and_footprint,
 };
 use super::{
     DeviceOrigin, ID3D12Device, TextureVaEntry, XboxVirtualMemoryMapping, is_active_device,
@@ -2494,7 +2494,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
                     D3D12_HEAP_FLAG_NONE,
                     MemoryClass::Device,
-                    0,
+                    resource_location,
                     &dev.state.upload_tracker,
                     dual,
                     on_drop,
@@ -2540,7 +2540,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
                     D3D12_HEAP_FLAG_NONE,
                     MemoryClass::Device,
-                    0,
+                    resource_location,
                     &dev.state.upload_tracker,
                     backing,
                     on_drop,
@@ -2561,7 +2561,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
                     D3D12_HEAP_FLAG_NONE,
                     MemoryClass::Device,
-                    0,
+                    resource_location,
                     &dev.state.upload_tracker,
                     on_drop,
                 );
@@ -2789,6 +2789,7 @@ unsafe fn xbox_create_committed_resource3_inner(
         buffer_registration,
         guest_allocation,
         xbox_backing,
+        on_drop,
         initial_tex_state,
     ) = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
@@ -2807,6 +2808,7 @@ unsafe fn xbox_create_committed_resource3_inner(
                     addr,
                     Some((addr, rd.width, buf_id)),
                     guest,
+                    None,
                     None,
                     gantry_host_api::resource::ResourceState::Common,
                 )
@@ -2847,13 +2849,22 @@ unsafe fn xbox_create_committed_resource3_inner(
                         tex_desc.initial_state,
                         dev.state.upload_tracker.staging_reaper(),
                     );
+                    let (gpu_address, on_drop) = register_committed_xbox_texture_va(
+                        &dev.state,
+                        guest.as_ref(),
+                        &rd,
+                        &tex_desc,
+                        format,
+                        tex_id,
+                    );
                     trace.backing = "texture";
                     (
                         ResourceHandle::Texture { id: tex_id, format },
-                        0,
+                        gpu_address,
                         None,
                         guest,
                         xbox_backing,
+                        on_drop,
                         tex_desc.initial_state,
                     )
                 }
@@ -2883,6 +2894,7 @@ unsafe fn xbox_create_committed_resource3_inner(
         false,
         guest_allocation,
         xbox_backing,
+        on_drop,
     );
     res.state.inner.set_tracked_texture_state(initial_tex_state);
     let hr = return_com_interface(res, riid_ptr, ppv_resource);
