@@ -134,6 +134,40 @@ pub trait DirtyPageTracker: Send + Sync {
     fn allocate_watched(&self, min_size: usize) -> Option<Box<dyn WatchedBufferMemory>>;
 }
 
+/// Single validated, coalesced Xbox GPU virtual-memory page mapping operation emitted by
+/// `ID3D12CommandQueue` slot `31` (`+0xF8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XboxPageMappingOp {
+    /// Alias `byte_len` bytes from `[backing_va .. backing_va + byte_len)` into
+    /// `[dest_va .. dest_va + byte_len)`.
+    Map {
+        /// 64 KiB-aligned destination GPU virtual address.
+        dest_va: u64,
+        /// 64 KiB-aligned source backing virtual address.
+        backing_va: u64,
+        /// Non-zero byte length (multiple of 64 KiB).
+        byte_len: u64,
+    },
+    /// Unmap `byte_len` bytes at `[dest_va .. dest_va + byte_len)` while preserving the
+    /// underlying reservation.
+    Unmap {
+        /// 64 KiB-aligned destination GPU virtual address.
+        dest_va: u64,
+        /// Non-zero byte length (multiple of 64 KiB).
+        byte_len: u64,
+    },
+}
+
+/// Host/HLE callback applying validated Xbox virtual-memory page mapping batches without
+/// coupling `nyxia-d3d12` to `nyxia-hle` or `nyxia-os`.
+pub trait XboxVirtualMemoryMapper: Send + Sync {
+    /// Apply a pre-validated, coalesced batch of map/unmap operations.
+    ///
+    /// Returns `true` if every operation succeeded, or `false` if any destination or
+    /// backing range was invalid, unmapped, misaligned, or pinned.
+    fn apply_page_mappings(&self, ops: &[XboxPageMappingOp]) -> bool;
+}
+
 /// Active D3D12/DXGI runtime state bound during guest PE32+ execution.
 pub struct D3D12RuntimeContext {
     /// Host GPU backend (`VkHost` or `MockHost`).
@@ -152,6 +186,8 @@ pub struct D3D12RuntimeContext {
     pub dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
     /// Optional shared [`ShaderCache`] (used to wire persistent disk caching across devices).
     pub shader_cache: Option<Arc<ShaderCache>>,
+    /// Optional Xbox virtual-memory page mapper backing `ID3D12CommandQueue` slot `31` (`+0xF8`).
+    pub xbox_vm_mapper: Option<Arc<dyn XboxVirtualMemoryMapper>>,
 }
 
 thread_local! {
@@ -195,12 +231,13 @@ impl D3D12RuntimeContext {
             memory_pinner: None,
             dirty_page_tracker: None,
             shader_cache: None,
+            xbox_vm_mapper: None,
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// resource allocator, memory pinner, dirty-page tracker, and shader cache with `query`
-    /// installed. Call before `enter()`.
+    /// resource allocator, memory pinner, dirty-page tracker, shader cache, and Xbox VM mapper
+    /// with `query` installed. Call before `enter()`.
     #[must_use]
     pub fn with_virtual_allocation_query(
         self: Arc<Self>,
@@ -215,12 +252,13 @@ impl D3D12RuntimeContext {
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
             shader_cache: self.shader_cache.clone(),
+            xbox_vm_mapper: self.xbox_vm_mapper.clone(),
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// virtual-allocation query, memory pinner, dirty-page tracker, and shader cache with
-    /// `allocator` installed. Call before `enter()`.
+    /// virtual-allocation query, memory pinner, dirty-page tracker, shader cache, and Xbox VM
+    /// mapper with `allocator` installed. Call before `enter()`.
     #[must_use]
     pub fn with_guest_resource_allocator(
         self: Arc<Self>,
@@ -235,12 +273,13 @@ impl D3D12RuntimeContext {
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
             shader_cache: self.shader_cache.clone(),
+            xbox_vm_mapper: self.xbox_vm_mapper.clone(),
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// virtual-allocation query, resource allocator, dirty-page tracker, and shader cache with
-    /// `pinner` installed. Call before `enter()`.
+    /// virtual-allocation query, resource allocator, dirty-page tracker, shader cache, and Xbox
+    /// VM mapper with `pinner` installed. Call before `enter()`.
     #[must_use]
     pub fn with_guest_memory_pinner(
         self: Arc<Self>,
@@ -255,12 +294,13 @@ impl D3D12RuntimeContext {
             memory_pinner: Some(pinner),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
             shader_cache: self.shader_cache.clone(),
+            xbox_vm_mapper: self.xbox_vm_mapper.clone(),
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// virtual-allocation query, resource allocator, memory pinner, and shader cache with
-    /// `tracker` installed. Call before `enter()`.
+    /// virtual-allocation query, resource allocator, memory pinner, shader cache, and Xbox VM
+    /// mapper with `tracker` installed. Call before `enter()`.
     #[must_use]
     pub fn with_dirty_page_tracker(
         self: Arc<Self>,
@@ -275,12 +315,13 @@ impl D3D12RuntimeContext {
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: Some(tracker),
             shader_cache: self.shader_cache.clone(),
+            xbox_vm_mapper: self.xbox_vm_mapper.clone(),
         })
     }
 
     /// Return a new context sharing this context's host, frame sink, event signaler,
-    /// virtual-allocation query, resource allocator, memory pinner, and dirty-page tracker with
-    /// `shader_cache` installed. Call before `enter()`.
+    /// virtual-allocation query, resource allocator, memory pinner, dirty-page tracker, and Xbox
+    /// VM mapper with `shader_cache` installed. Call before `enter()`.
     #[must_use]
     pub fn with_shader_cache(self: Arc<Self>, shader_cache: Arc<ShaderCache>) -> Arc<Self> {
         Arc::new(Self {
@@ -292,6 +333,27 @@ impl D3D12RuntimeContext {
             memory_pinner: self.memory_pinner.clone(),
             dirty_page_tracker: self.dirty_page_tracker.clone(),
             shader_cache: Some(shader_cache),
+            xbox_vm_mapper: self.xbox_vm_mapper.clone(),
+        })
+    }
+
+    /// Return a new context sharing this context's existing callbacks and caches with
+    /// `mapper` installed for Xbox `ID3D12CommandQueue` slot `31` (`+0xF8`). Call before `enter()`.
+    #[must_use]
+    pub fn with_xbox_virtual_memory_mapper(
+        self: Arc<Self>,
+        mapper: Arc<dyn XboxVirtualMemoryMapper>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            host: Arc::clone(&self.host),
+            frame_sink: Arc::clone(&self.frame_sink),
+            event_signaler: self.event_signaler.clone(),
+            virtual_allocation_query: self.virtual_allocation_query.clone(),
+            resource_allocator: self.resource_allocator.clone(),
+            memory_pinner: self.memory_pinner.clone(),
+            dirty_page_tracker: self.dirty_page_tracker.clone(),
+            shader_cache: self.shader_cache.clone(),
+            xbox_vm_mapper: Some(mapper),
         })
     }
 

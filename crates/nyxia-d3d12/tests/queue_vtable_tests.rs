@@ -1384,8 +1384,8 @@ fn xbox_queue_unbound_tail_returns_notimpl_safely() {
     let bogus_this = 0xDEAD_BEEFusize as *mut c_void;
 
     for slot in [
-        21usize, 22, 25, 26, 27, 28, 29, 30, 31, 33, 34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
-        46, 47, 48, 49, 50,
+        21usize, 22, 25, 26, 27, 28, 29, 30, 33, 34, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
+        47, 48, 49, 50,
     ] {
         let f = slot_fn!(raw, slot, TailFn);
         assert_eq!(

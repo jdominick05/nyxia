@@ -8,13 +8,14 @@
 //! `PresentX`. Xbox-origin queues shift `Signal` to slot `16` (`+0x80`), `Wait` to slot `17` (`+0x88`),
 //! `GetTimestampFrequency` to slot `18` (`+0x90`), `GetClockCalibration` to slot `19` (`+0x98`),
 //! and `GetDesc` to slot `20` (`+0xA0`), and bind `SuspendX` at slot `23` (`+0xB8`), `ResumeX` at
-//! slot `24` (`+0xC0`), `PresentX` at slot `32` (`+0x100`), and `ExecuteCommandListsX` at slot
-//! `35` (`+0x118`).
+//! slot `24` (`+0xC0`), `UpdatePageMappingsX` at slot `31` (`+0xF8`), `PresentX` at slot `32`
+//! (`+0x100`), and `ExecuteCommandListsX` at slot `35` (`+0x118`).
 
 mod completion;
 mod diag;
 mod present;
 mod submit;
+mod vm_map;
 mod vtable;
 
 #[cfg(test)]
@@ -43,9 +44,9 @@ use crate::dxgi::{
     AsyncReadbackRing, FrameSink, PresentedFrame, StagingReadback, compute_readback_layout,
     make_ring_flusher,
 };
-use crate::exports::D3D12RuntimeContext;
 #[cfg(test)]
 use crate::exports::GuestMemoryPinner;
+use crate::exports::{D3D12RuntimeContext, XboxVirtualMemoryMapper};
 use crate::heap::DescriptorRegistry;
 use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker};
 use crate::types::{
@@ -61,7 +62,8 @@ pub(crate) use completion::ScratchBufferReaper;
 pub use vtable::{
     ID3D12CommandQueueVtbl, ID3D12CommandQueueXboxDiscoveryVtbl, QueueGetClockCalibrationFn,
     QueueGetDescFn, QueueGetTimestampFrequencyFn, QueueSlot16, QueueSlot17, QueueSlot18,
-    XboxQueueDiscoverySlot, XboxQueueExtensionFn, discovery_vtbl, discovery_vtbl_xbox,
+    XboxQueueDiscoverySlot, XboxQueueExtensionFn, XboxQueueUpdatePageMappingsXFn, discovery_vtbl,
+    discovery_vtbl_xbox,
 };
 
 #[cfg(test)]
@@ -126,6 +128,26 @@ pub const XBOX_QUEUE_RESUME_X_SLOT: u32 = 24;
 /// Discovery-tail array index corresponding to [`XBOX_QUEUE_RESUME_X_SLOT`].
 pub const XBOX_QUEUE_RESUME_X_DISCOVERY_INDEX: usize =
     (XBOX_QUEUE_RESUME_X_SLOT - XBOX_QUEUE_EXT_BASE_SLOT) as usize;
+
+/// Vtable slot index of Xbox `ID3D12CommandQueue` virtual-memory page mapping updates
+/// (byte offset `0xF8`, discovery index `12`).
+pub const XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_SLOT: u32 = 31;
+
+/// Discovery-tail array index corresponding to [`XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_SLOT`].
+pub const XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX: usize =
+    (XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_SLOT - XBOX_QUEUE_EXT_BASE_SLOT) as usize;
+
+/// Page size in bytes for Xbox `ID3D12CommandQueue` slot `31` virtual-memory page mappings (64 KiB).
+pub const XBOX_QUEUE_PAGE_SIZE: u64 = 64 * 1024;
+
+/// Slot `31` range op: skip / advance destination VA cursor without modifying mappings.
+pub const XBOX_PAGE_MAPPING_OP_SKIP: u32 = 0;
+
+/// Slot `31` range op: map contiguous backing pages into the destination GPU virtual range.
+pub const XBOX_PAGE_MAPPING_OP_MAP: u32 = 1;
+
+/// Slot `31` range op: unmap contiguous destination GPU pages while preserving the reservation.
+pub const XBOX_PAGE_MAPPING_OP_UNMAP: u32 = 2;
 
 /// Vtable slot index of Xbox `ID3D12CommandQueue::PresentX` (byte offset `0x100`).
 pub const XBOX_QUEUE_PRESENT_X_SLOT: u32 = 32;
@@ -210,7 +232,63 @@ impl Default for D3D12XBOX_PRESENT_PLANE_PARAMETERS {
     }
 }
 
+/// Win64 ABI range descriptor for Xbox `ID3D12CommandQueue` slot `31` (12 bytes, align 4).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D12XboxPageMappingRange {
+    /// `+0x00`: Operation (`0` = skip, `1` = map, `2` = unmap).
+    pub op: u32,
+    /// `+0x04`: 64 KiB page index relative to `backing_base_va` (used when `op == 1`).
+    pub phys_page_index: u32,
+    /// `+0x08`: Number of contiguous 64 KiB pages for this entry.
+    pub num_pages: u32,
+}
+
+/// Win64 ABI region descriptor for Xbox `ID3D12CommandQueue` slot `31` (24 bytes, align 8).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D12XboxPageMappingRegion {
+    /// `+0x00`: 64 KiB-aligned destination GPU virtual address inside a `MEM_PHYSICAL` reservation.
+    pub va: u64,
+    /// `+0x08`: Number of 12-byte range entries in `p_ranges`.
+    pub num_ranges: u32,
+    /// `+0x0C`: Padding before `p_ranges`.
+    pub _pad: u32,
+    /// `+0x10`: Pointer to an array of `num_ranges` [`D3D12XboxPageMappingRange`] entries.
+    pub p_ranges: *const D3D12XboxPageMappingRange,
+}
+
+impl Default for D3D12XboxPageMappingRegion {
+    fn default() -> Self {
+        Self {
+            va: 0,
+            num_ranges: 0,
+            _pad: 0,
+            p_ranges: std::ptr::null(),
+        }
+    }
+}
+
 const _: () = {
+    assert!(size_of::<D3D12XboxPageMappingRange>() == 12);
+    assert!(align_of::<D3D12XboxPageMappingRange>() == 4);
+    assert!(offset_of!(D3D12XboxPageMappingRange, op) == 0x00);
+    assert!(offset_of!(D3D12XboxPageMappingRange, phys_page_index) == 0x04);
+    assert!(offset_of!(D3D12XboxPageMappingRange, num_pages) == 0x08);
+    assert!(size_of::<D3D12XboxPageMappingRegion>() == 24);
+    assert!(align_of::<D3D12XboxPageMappingRegion>() == 8);
+    assert!(offset_of!(D3D12XboxPageMappingRegion, va) == 0x00);
+    assert!(offset_of!(D3D12XboxPageMappingRegion, num_ranges) == 0x08);
+    assert!(offset_of!(D3D12XboxPageMappingRegion, _pad) == 0x0C);
+    assert!(offset_of!(D3D12XboxPageMappingRegion, p_ranges) == 0x10);
+    assert!(XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_SLOT == 31);
+    assert!(XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX == 12);
+    assert!(
+        offset_of!(ID3D12CommandQueueVtbl, xbox_discovery)
+            + XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX
+                * size_of::<XboxQueueDiscoverySlot>()
+            == 0xF8
+    );
     assert!(size_of::<D3D12XBOX_PRESENT_PLANE_PARAMETERS>() == 0x48);
     assert!(align_of::<D3D12XBOX_PRESENT_PLANE_PARAMETERS>() == 8);
     assert!(offset_of!(D3D12XBOX_PRESENT_PLANE_PARAMETERS, token) == 0x00);
@@ -343,6 +421,8 @@ pub struct CommandQueueState {
     pub device_origin: DeviceOrigin,
     /// Optional per-queue frame sink overriding `D3D12RuntimeContext::current()`.
     frame_sink: Mutex<Option<Arc<FrameSink>>>,
+    /// Optional per-queue Xbox VM mapper overriding `D3D12RuntimeContext::current()`.
+    xbox_vm_mapper: Mutex<Option<Arc<dyn XboxVirtualMemoryMapper>>>,
     /// Lazily initialized synchronous texture readback context.
     sync_readback: Mutex<Option<StagingReadback>>,
     /// Lazily initialized async 2-slot readback ring shared weakly with the sink flusher.
@@ -575,6 +655,28 @@ impl CommandQueueState {
             return per_queue;
         }
         D3D12RuntimeContext::current().map(|ctx| Arc::clone(&ctx.frame_sink))
+    }
+
+    /// Attach or clear a per-queue [`XboxVirtualMemoryMapper`].
+    ///
+    /// When `None`, slot `31` (`+0xF8`) falls back to `D3D12RuntimeContext::current()`.
+    pub fn set_xbox_vm_mapper(&self, mapper: Option<Arc<dyn XboxVirtualMemoryMapper>>) {
+        *self
+            .xbox_vm_mapper
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = mapper;
+    }
+
+    pub(super) fn resolve_xbox_vm_mapper(&self) -> Option<Arc<dyn XboxVirtualMemoryMapper>> {
+        let per_queue = self
+            .xbox_vm_mapper
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if per_queue.is_some() {
+            return per_queue;
+        }
+        D3D12RuntimeContext::current().and_then(|ctx| ctx.xbox_vm_mapper.clone())
     }
 
     /// Validate and present a live [`ID3D12Resource`] directly to the effective [`FrameSink`].
@@ -952,6 +1054,11 @@ impl ID3D12CommandQueue {
         self.state.set_frame_sink(sink);
     }
 
+    /// Delegate to [`CommandQueueState::set_xbox_vm_mapper`].
+    pub fn set_xbox_vm_mapper(&self, mapper: Option<Arc<dyn XboxVirtualMemoryMapper>>) {
+        self.state.set_xbox_vm_mapper(mapper);
+    }
+
     /// Delegate to [`CommandQueueState::presented_frame_count`].
     #[must_use]
     pub fn presented_frame_count(&self) -> u64 {
@@ -1000,6 +1107,7 @@ pub fn new_command_queue_for_origin_with_descriptors(
             desc,
             device_origin: origin,
             frame_sink: Mutex::new(None),
+            xbox_vm_mapper: Mutex::new(None),
             sync_readback: Mutex::new(None),
             ring_readback: Arc::new(Mutex::new(None)),
             readback_flusher: Mutex::new(None),
