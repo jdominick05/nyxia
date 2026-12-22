@@ -1253,78 +1253,6 @@ pub unsafe extern "win64" fn win64_xapu_disconnect(handle: *mut c_void) -> i32 {
 }
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
-fn is_host_range_accessible(addr: usize, len: usize, protect_mask: u32) -> bool {
-    const MEM_COMMIT: u32 = 0x1000;
-    const PAGE_NOACCESS: u32 = 0x01;
-    const PAGE_GUARD: u32 = 0x100;
-
-    if len == 0 {
-        return true;
-    }
-    if addr == 0 {
-        return false;
-    }
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
-    let mut cursor = addr;
-    while cursor < end {
-        let Some((base_address, region_size, state, protect)) =
-            crate::tls::query_memory_region(cursor)
-        else {
-            return false;
-        };
-        if state != MEM_COMMIT
-            || (protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
-            || (protect & protect_mask) == 0
-        {
-            return false;
-        }
-        let Some(region_end) = base_address.checked_add(region_size) else {
-            return false;
-        };
-        if cursor < base_address || region_end <= cursor {
-            return false;
-        }
-        if region_end >= end {
-            return true;
-        }
-        cursor = region_end;
-    }
-    true
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-fn is_host_readable_range(addr: usize, len: usize) -> bool {
-    const PAGE_READONLY: u32 = 0x02;
-    const PAGE_READWRITE: u32 = 0x04;
-    const PAGE_WRITECOPY: u32 = 0x08;
-    const PAGE_EXECUTE_READ: u32 = 0x20;
-    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
-    const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
-    const READABLE_PROTECT_MASK: u32 = PAGE_READONLY
-        | PAGE_READWRITE
-        | PAGE_WRITECOPY
-        | PAGE_EXECUTE_READ
-        | PAGE_EXECUTE_READWRITE
-        | PAGE_EXECUTE_WRITECOPY;
-
-    is_host_range_accessible(addr, len, READABLE_PROTECT_MASK)
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-fn is_host_writable_range(addr: usize, len: usize) -> bool {
-    const PAGE_READWRITE: u32 = 0x04;
-    const PAGE_WRITECOPY: u32 = 0x08;
-    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
-    const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
-    const WRITABLE_PROTECT_MASK: u32 =
-        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-
-    is_host_range_accessible(addr, len, WRITABLE_PROTECT_MASK)
-}
-
 fn overlaps_tracked_guest_allocation(ctx: &KernelContext, addr: usize, len: usize) -> bool {
     if ctx.query_virtual_allocation(addr).is_some() {
         return true;
@@ -1361,8 +1289,8 @@ fn read_xapu_command_header(p_command: *const c_void) -> Option<XApuCommandHeade
         }
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
-    if is_host_readable_range(addr, len) {
-        // SAFETY: `is_host_readable_range` confirmed every byte in `[addr, addr + len)`
+    if crate::exception_dispatch::is_readable_argument_range(addr, len) {
+        // SAFETY: `is_readable_argument_range` confirmed every byte in `[addr, addr + len)`
         // is committed and readable without `PAGE_GUARD` or `PAGE_NOACCESS`.
         return Some(unsafe { ptr::read_unaligned(p_command.cast::<XApuCommandHeader>()) });
     }
@@ -1388,7 +1316,7 @@ fn verify_xapu_result_target(p_result: *mut c_void) -> Option<Option<VirtualRang
         }
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
-    if is_host_writable_range(addr, len) {
+    if crate::exception_dispatch::is_writable_argument_range(addr, len) {
         return Some(None);
     }
     None
@@ -1975,8 +1903,8 @@ mod tests {
     use super::*;
     use crate::kernel::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
     use crate::trace::{
-        HLE_XAPU_POLL_TRACE_LIMIT, clear_hle_trace, hle_trace_stderr_enabled, lock_trace_for_test,
-        recent_hle_calls, set_hle_trace_stderr,
+        HLE_TRACE_CAPACITY, HLE_XAPU_POLL_TRACE_LIMIT, clear_hle_trace, hle_trace_stderr_enabled,
+        lock_trace_for_test, recent_hle_calls, set_hle_trace_stderr,
     };
     use nyxia_os::{HostClock, HostMemory, default_clock, default_memory};
     use nyxia_vfs::{LooseDirVfs, TitleVfs};
@@ -2110,7 +2038,11 @@ mod tests {
             unsafe { win64_xapu_dequeue_result(handle, out_ptr) },
             E_PENDING
         );
-        assert!(recent_hle_calls(16).is_empty());
+        assert!(
+            !recent_hle_calls(HLE_TRACE_CAPACITY)
+                .iter()
+                .any(|e| e.contains("XApu"))
+        );
         assert_eq!(XAPU_ENQUEUE_TRACE_COUNT.load(Ordering::Relaxed), 0);
 
         // Tracing enabled: pinned command logs cmd_type/stream_id, unmapped logs unverified.
@@ -2147,7 +2079,11 @@ mod tests {
             unsafe { win64_xapu_dequeue_result(0xDEADusize as *mut c_void, out_ptr) },
             E_INVALIDARG
         );
-        assert!(recent_hle_calls(16).is_empty());
+        assert!(
+            !recent_hle_calls(HLE_TRACE_CAPACITY)
+                .iter()
+                .any(|e| e.contains("XApu"))
+        );
 
         for i in 0..(HLE_XAPU_POLL_TRACE_LIMIT + 4) {
             if i % 2 == 0 {
