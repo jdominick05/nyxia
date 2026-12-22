@@ -1755,13 +1755,64 @@ fn shared_staging_reaper_uses_one_fence_reaps_on_flush_and_drains_on_device_drop
     }
     assert_eq!(tracker.staging_reaper().pending_staging_count(), 0);
 
-    // Dropping DeviceState destroys the single shared fence cleanly.
+    // Dropping DeviceState while backings still survive waits/reaps without destroying the
+    // shared fence; dropping the final Arc destroys the single shared fence via Drop.
     drop(tracker);
     drop(dev);
     {
         let st = track.lock().unwrap();
         assert_eq!(st.created_fences.len(), 1);
+        assert!(st.destroyed_fences.is_empty());
+    }
+    drop(backings);
+    {
+        let st = track.lock().unwrap();
+        assert_eq!(st.created_fences.len(), 1);
         assert_eq!(st.destroyed_fences, st.created_fences);
+    }
+
+    // When DeviceState is the sole owner at drop time, it destroys the shared fence immediately.
+    let (sole_concrete, sole_track) = FenceTrackHost::new();
+    let sole_host: Arc<dyn HostGpu> = sole_concrete;
+    let sole_dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&sole_host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    let sole_tex = sole_host
+        .create_texture(&TextureDesc::texture_2d(
+            32,
+            32,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+    let sole_backing = XboxTextureGuestBacking::new_with_reaper(
+        guest.as_ptr() as usize,
+        layout.clone(),
+        Arc::clone(&query),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        sole_tex,
+        GpuResourceState::ShaderResource,
+        Arc::clone(sole_dev.state.upload_tracker.staging_reaper()),
+    );
+    assert!(sole_backing.upload_initial_or_mark_pending(&sole_host, true, true) > 0);
+    drop(sole_backing);
+    drop(sole_dev);
+    {
+        let sst = sole_track.lock().unwrap();
+        assert_eq!(sst.created_fences.len(), 1);
+        assert_eq!(sst.destroyed_fences, sst.created_fences);
+        assert_eq!(sst.destroyed_buffers.len(), 1);
     }
 
     // Fail-closed: if DeviceState::drop's wait_fence fails, pending staging buffer and fence stay alive.
@@ -2161,6 +2212,79 @@ fn subresource_has_nonzero_fast_path_matches_swizzle_across_modes_tail_and_prefi
 }
 
 #[test]
+fn non_tile_aligned_subresource_ignores_nonzero_padding_and_stays_pending() {
+    use crate::resource::gfx10_swizzle::{
+        DetileParams2d, Gfx10SwizzleMode, subresource_has_nonzero_2d, swizzle_subresource_2d,
+    };
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    // 33x17 RGBA8 SW_4KB_S pads to 64x32 inside a 4 KiB tile.
+    let rd = make_tex_desc(
+        33,
+        17,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+    );
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let sub = layout.subresources[0];
+    assert_eq!(sub.padded_width, 64);
+    assert_eq!(sub.padded_height, 32);
+    let mut guest = vec![0u8; layout.total_size];
+
+    // Write nonzero byte strictly inside padding region (x=40, y=20), leaving all 33x17 active
+    // texels at zero.
+    let pad_params = DetileParams2d {
+        mode: Gfx10SwizzleMode::Sw4KBS,
+        elem_bytes: 4,
+        width_el: sub.padded_width,
+        height_el: sub.padded_height,
+        padded_width_el: sub.padded_width,
+        base_offset: sub.offset,
+        tail_coord_x: 0,
+        tail_coord_y: 0,
+    };
+    let mut padded_linear = vec![0u8; (sub.padded_width * sub.padded_height * 4) as usize];
+    padded_linear[((20 * sub.padded_width + 40) * 4) as usize] = 0xAA;
+    swizzle_subresource_2d(pad_params, &padded_linear, &mut guest);
+
+    let (res, _) = make_placed_xbox_tex(
+        Arc::clone(&host),
+        &tracker,
+        &guest,
+        rd,
+        Format::R8G8B8A8Unorm,
+        GpuResourceState::ShaderResource,
+    );
+    let backing = Arc::clone(res.state.inner.xbox_texture_backing.as_ref().unwrap());
+    let active_params = DetileParams2d {
+        width_el: 33,
+        height_el: 17,
+        ..pad_params
+    };
+    assert!(!subresource_has_nonzero_2d(active_params, &guest));
+    assert!(!backing.subresource_has_nonzero(&guest, 0));
+    assert_eq!(backing.upload_initial_or_mark_pending(&host, true, true), 0);
+    assert!(backing.has_pending_unpopulated());
+    tracker.flush_all_mapped().unwrap();
+    assert!(backing.has_pending_unpopulated());
+    assert!(state.lock().unwrap().captured_copies.is_empty());
+
+    // Once real active texel data arrives at (0, 0), flush uploads it and clears pending.
+    guest[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    assert!(backing.subresource_has_nonzero(&guest, 0));
+    tracker.flush_all_mapped().unwrap();
+    assert!(!backing.has_pending_unpopulated());
+    let st = state.lock().unwrap();
+    assert_eq!(st.captured_copies.len(), 1);
+    assert_eq!(&st.captured_copies[0].1[0..4], &[0x11, 0x22, 0x33, 0x44]);
+}
+
+#[test]
 fn upload_tracker_prunes_completed_static_tiled_placed_textures() {
     use crate::types::{
         D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
@@ -2189,12 +2313,12 @@ fn upload_tracker_prunes_completed_static_tiled_placed_textures() {
     let tiled_size = compute_xbox_texture_layout(&rd_tiled).unwrap().total_size;
     let lin_size = compute_xbox_texture_layout(&rd_lin).unwrap().total_size;
 
-    let guest_done = vec![0x77u8; tiled_size];
+    let mut guest_done = vec![0x77u8; tiled_size];
     let mut guest_pending = vec![0u8; tiled_size];
     let guest_lin = vec![0x11u8; lin_size];
     let guest_mapped = vec![0x22u8; tiled_size];
 
-    let (res_done, _) = make_placed_xbox_tex(
+    let (res_done, tex_done) = make_placed_xbox_tex(
         Arc::clone(&host),
         &tracker,
         &guest_done,
@@ -2202,7 +2326,7 @@ fn upload_tracker_prunes_completed_static_tiled_placed_textures() {
         Format::R8G8B8A8Unorm,
         GpuResourceState::ShaderResource,
     );
-    let (res_pending, _) = make_placed_xbox_tex(
+    let (res_pending, tex_pending) = make_placed_xbox_tex(
         Arc::clone(&host),
         &tracker,
         &guest_pending,
@@ -2210,7 +2334,7 @@ fn upload_tracker_prunes_completed_static_tiled_placed_textures() {
         Format::R8G8B8A8Unorm,
         GpuResourceState::ShaderResource,
     );
-    let (_res_lin, _) = make_placed_xbox_tex(
+    let (res_lin, _) = make_placed_xbox_tex(
         Arc::clone(&host),
         &tracker,
         &guest_lin,
@@ -2247,6 +2371,16 @@ fn upload_tracker_prunes_completed_static_tiled_placed_textures() {
             .upload_initial_or_mark_pending(&host, true, true),
         0
     );
+    assert!(
+        res_lin
+            .state
+            .inner
+            .xbox_texture_backing
+            .as_ref()
+            .unwrap()
+            .upload_initial_or_mark_pending(&host, true, true)
+            > 0
+    );
     let mut mapped_ptr: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe {
@@ -2259,13 +2393,27 @@ fn upload_tracker_prunes_completed_static_tiled_placed_textures() {
         },
         S_OK
     );
+    assert!(
+        res_mapped
+            .state
+            .inner
+            .xbox_texture_backing
+            .as_ref()
+            .unwrap()
+            .upload_initial_or_mark_pending(&host, true, true)
+            > 0
+    );
 
     assert_eq!(tracker.tracked_upload_count(), 4);
+    state.lock().unwrap().captured_copies.clear();
+    // Mutate completed static tiled guest bytes while unmapped: flush must skip it (0 copies)
+    // while keeping its Weak handle so a later Map() automatically resumes flushing.
+    guest_done[0..4].copy_from_slice(&[0xEE, 0xEE, 0xEE, 0xEE]);
     tracker.flush_all_mapped().unwrap();
-    // Completed static tiled texture is pruned; pending tiled, linear, and mapped tiled stay.
-    assert_eq!(tracker.tracked_upload_count(), 3);
+    assert!(state.lock().unwrap().captured_copies.is_empty());
+    assert_eq!(tracker.tracked_upload_count(), 4);
 
-    // Populate pending texture: first flush uploads it, second flush prunes it.
+    // Populate pending texture: first flush uploads it, second flush skips it (0 more copies).
     guest_pending[0..4].copy_from_slice(&[1, 2, 3, 4]);
     tracker.flush_all_mapped().unwrap();
     assert!(
@@ -2277,9 +2425,38 @@ fn upload_tracker_prunes_completed_static_tiled_placed_textures() {
             .unwrap()
             .has_pending_unpopulated()
     );
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 1);
+        assert_eq!(st.captured_copies[0].0.texture.texture, tex_pending);
+    }
+    guest_pending[0..4].copy_from_slice(&[5, 6, 7, 8]);
     tracker.flush_all_mapped().unwrap();
-    assert_eq!(tracker.tracked_upload_count(), 2);
+    assert_eq!(state.lock().unwrap().captured_copies.len(), 1);
     assert_eq!(tracker.tracked_inline_count(), 0);
+
+    // Later Map() on the previously static completed tiled texture resumes flushing automatically.
+    let mut late_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*res_done.vtbl).map)(res_done.as_void_ptr(), 0, std::ptr::null(), &mut late_ptr)
+        },
+        S_OK
+    );
+    assert_eq!(late_ptr as usize, guest_done.as_ptr() as usize);
+    state.lock().unwrap().captured_copies.clear();
+    tracker.flush_all_mapped().unwrap();
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 1);
+        assert_eq!(st.captured_copies[0].0.texture.texture, tex_done);
+        assert_eq!(&st.captured_copies[0].1[0..4], &[0xEE, 0xEE, 0xEE, 0xEE]);
+    }
+
+    // Dropping a placed texture prunes its dead Weak entry on the next flush.
+    drop(res_pending);
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(tracker.tracked_upload_count(), 3);
 }
 
 #[test]

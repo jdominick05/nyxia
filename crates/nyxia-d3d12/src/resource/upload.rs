@@ -710,7 +710,10 @@ impl UploadTracker {
                         }
                         if is_static_unmapped_tiled(backing) {
                             if !backing.has_pending_unpopulated() {
-                                return false;
+                                // Keep the Weak handle so a later Map() (which sets ever_mapped
+                                // without re-registering) resumes flushing automatically, while
+                                // skipping the per-submit flush snapshot while static.
+                                return true;
                             }
                             if !force_full {
                                 pending_tiled.push(PendingTiledEntry::Placed(res));

@@ -585,6 +585,35 @@ impl XboxTextureStagingReaper {
         true
     }
 
+    /// Wait for all currently submitted staging buffers to complete and destroy them without
+    /// closing the reaper or destroying the shared fence (used when other `Arc` holders survive
+    /// `DeviceState::drop`). Fails closed (leaving in-flight buffers and fence alive) on wait
+    /// failure.
+    pub(crate) fn reap_and_wait_all(&self, host: &dyn HostGpu) -> bool {
+        let (fence, target, already_done) = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.is_drained {
+                return true;
+            }
+            if st.wait_failed {
+                return false;
+            }
+            let Some(fence) = st.fence else {
+                return st.last_submitted_value == 0;
+            };
+            let target = st.last_submitted_value;
+            let already_done = st.completed_value >= target;
+            (fence, target, already_done)
+        };
+        if target > 0 && !already_done && host.wait_fence(fence, target, None).is_err() {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.wait_failed = true;
+            return false;
+        }
+        self.reap_up_to(host, target);
+        true
+    }
+
     /// Wait for all submitted staging buffers to complete, destroy them, and destroy the single
     /// shared fence. Fails closed (leaving in-flight buffers and fence alive) if waiting fails.
     pub(crate) fn drain_and_destroy(&self, host: &dyn HostGpu) -> bool {
@@ -635,6 +664,29 @@ impl XboxTextureStagingReaper {
             host.destroy_fence(f);
         }
         true
+    }
+}
+
+impl Drop for XboxTextureStagingReaper {
+    fn drop(&mut self) {
+        let (host, has_fence, target, skip) = {
+            let st = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
+            (
+                st.host.as_ref().and_then(Weak::upgrade),
+                st.fence.is_some(),
+                st.last_submitted_value,
+                st.is_drained || st.wait_failed,
+            )
+        };
+        if skip {
+            return;
+        }
+        let Some(host) = host else {
+            return;
+        };
+        if has_fence || target == 0 {
+            let _ = self.drain_and_destroy(host.as_ref());
+        }
     }
 }
 
@@ -812,17 +864,15 @@ impl XboxTextureGuestBacking {
             return false;
         };
         if let Some(mode) = self.layout.swizzle_mode {
-            if !self.layout.is_3d && !sub.in_mip_tail {
-                let end = sub.offset.saturating_add(sub.size).min(guest_bytes.len());
-                let avail = end.saturating_sub(sub.offset);
-                let bpe = self.layout.block_bytes as usize;
-                let aligned_avail = if bpe > 0 {
-                    avail - (avail % bpe)
-                } else {
-                    avail
-                };
-                return aligned_avail > 0
-                    && has_any_nonzero_byte(&guest_bytes[sub.offset..sub.offset + aligned_avail]);
+            let width_el = sub.row_bytes / self.layout.block_bytes;
+            if !self.layout.is_3d
+                && !sub.in_mip_tail
+                && width_el == sub.padded_width
+                && sub.rows == sub.padded_height
+                && let Some(end) = sub.offset.checked_add(sub.size)
+                && end <= guest_bytes.len()
+            {
+                return has_any_nonzero_byte(&guest_bytes[sub.offset..end]);
             }
             if self.layout.is_3d {
                 subresource_has_nonzero_3d(

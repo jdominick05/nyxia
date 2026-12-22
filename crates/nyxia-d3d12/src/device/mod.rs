@@ -394,9 +394,14 @@ impl Drop for DeviceState {
                 inline_views.clear();
             }
         }
-        self.upload_tracker
-            .staging_reaper()
-            .drain_and_destroy(&*self.host);
+        let reaper = self.upload_tracker.staging_reaper();
+        if Arc::strong_count(&self.upload_tracker) == 1 && Arc::strong_count(reaper) == 1 {
+            reaper.drain_and_destroy(&*self.host);
+        } else {
+            // Surviving placed resources or queues still hold an Arc to the reaper; wait and reap
+            // completed staging buffers now and defer fence destruction to Drop on the last Arc.
+            reaper.reap_and_wait_all(&*self.host);
+        }
     }
 }
 
