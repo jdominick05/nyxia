@@ -1,12 +1,14 @@
 use std::ffi::c_void;
 
-use gantry_host_api::descriptor::CompareOp;
 use gantry_host_api::pipeline::{
     BlendFactor, BlendOp, BlendState, ColorWriteMask, CullMode, DepthState, FillMode, FrontFace,
     PrimitiveTopology, RasterState, StencilFaceState, StencilOp, StencilState,
 };
 
-use super::{D3D12_GPU_VIRTUAL_ADDRESS, D3D12_SHADER_BYTECODE, DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use super::{
+    D3D12_GPU_VIRTUAL_ADDRESS, D3D12_SHADER_BYTECODE, DXGI_FORMAT, DXGI_SAMPLE_DESC,
+    d3d12_compare_op,
+};
 
 /// `D3D12_COMPUTE_PIPELINE_STATE_DESC`.
 #[repr(C)]
@@ -498,20 +500,6 @@ pub fn d3d12_raster_to_gantry(desc: &D3D12_RASTERIZER_DESC) -> RasterState {
         },
         depth_clip: desc.depth_clip_enable != 0,
         ..RasterState::default()
-    }
-}
-
-/// Convert D3D12 comparison function (`1..=8`) to Gantry [`CompareOp`].
-pub const fn d3d12_compare_op(v: u32) -> CompareOp {
-    match v {
-        1 => CompareOp::Never,
-        2 => CompareOp::Less,
-        3 => CompareOp::Equal,
-        4 => CompareOp::LessEqual,
-        5 => CompareOp::Greater,
-        6 => CompareOp::NotEqual,
-        7 => CompareOp::GreaterEqual,
-        _ => CompareOp::Always,
     }
 }
 

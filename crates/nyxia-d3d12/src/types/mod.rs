@@ -133,9 +133,8 @@ pub use pipeline::{
     D3D12_RENDER_TARGET_BLEND_DESC, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_UNION,
     D3D12_TEXTURE_COPY_TYPE, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
     D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_VERTEX_BUFFER_VIEW, d3d_topology_to_gantry,
-    d3d12_blend_factor, d3d12_blend_op, d3d12_compare_op, d3d12_depth_to_gantry,
-    d3d12_raster_to_gantry, d3d12_rt_blend_to_gantry, d3d12_stencil_op,
-    d3d12_topology_type_to_gantry,
+    d3d12_blend_factor, d3d12_blend_op, d3d12_depth_to_gantry, d3d12_raster_to_gantry,
+    d3d12_rt_blend_to_gantry, d3d12_stencil_op, d3d12_topology_type_to_gantry,
 };
 pub use pipeline_stream::{
     D3D12_CACHED_PIPELINE_STATE, D3D12_DEPTH_STENCIL_DESC1, D3D12_PIPELINE_STATE_STREAM_DESC,
@@ -252,8 +251,8 @@ pub use sampler::{
     D3D12_SAMPLER_BORDER_COLOR, D3D12_SAMPLER_DESC, D3D12_SAMPLER_DESC_X, D3D12_SAMPLER_DESC2,
     D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES, D3D12_SAMPLER_FLAG_NONE,
     D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR, D3D12_SAMPLER_FLAGS, d3d12_address_mode,
-    d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry, d3d12_sampler_x_to_gantry,
-    default_sampler_desc,
+    d3d12_compare_op, d3d12_sampler_desc2_to_gantry, d3d12_sampler_to_gantry,
+    d3d12_sampler_x_to_gantry, default_sampler_desc,
 };
 pub use views::{
     D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_CLEAR_FLAG_DEPTH,

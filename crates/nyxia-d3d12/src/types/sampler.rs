@@ -3,7 +3,19 @@ use gantry_host_api::descriptor::{
     SamplerReduction,
 };
 
-use super::d3d12_compare_op;
+/// Convert D3D12 comparison function (`1..=8`) to Gantry [`CompareOp`].
+pub const fn d3d12_compare_op(v: u32) -> CompareOp {
+    match v {
+        1 => CompareOp::Never,
+        2 => CompareOp::Less,
+        3 => CompareOp::Equal,
+        4 => CompareOp::LessEqual,
+        5 => CompareOp::Greater,
+        6 => CompareOp::NotEqual,
+        7 => CompareOp::GreaterEqual,
+        _ => CompareOp::Always,
+    }
+}
 
 /// `D3D12_SAMPLER_DESC`.
 #[repr(C)]
