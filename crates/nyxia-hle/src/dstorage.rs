@@ -2,9 +2,10 @@
 //!
 //! Implemented strictly from public Microsoft DirectStorage documentation.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nyxia_vfs::{TitleVfs, VfsFileHandle};
 
@@ -888,10 +889,379 @@ struct QueuedRequestXbox {
     enqueue_error: Option<DStorageRequestResult>,
 }
 
+/// Number of 4-bit Xbox DirectStorage `BcpackMode` slots (`0..=15`, with `0` = none).
+pub const DSTORAGE_BCPACK_MODE_COUNT: usize = 16;
+
+/// Maximum number of distinct BCPack destination pages tracked before saturating.
+pub const DSTORAGE_BCPACK_DISTINCT_DST_CAP: usize = 65_536;
+
+/// High-bit tag distinguishing physical-page BCPack destination keys from virtual pages.
+const BCPACK_DST_KEY_PHYS_BIT: u64 = 1u64 << 63;
+
+/// Process-wide snapshot of DirectStorage completion-mechanism and BCPack telemetry.
+///
+/// Exposes aggregate counts only; raw guest addresses and physical page numbers (PFNs)
+/// are never returned or formatted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DStorageTelemetrySnapshot {
+    /// Total `EnqueueStatus` operations accepted into queues.
+    pub status_enqueued: u64,
+    /// Total status array completions recorded with a success `HRESULT` (`>= 0`).
+    pub status_completed_ok: u64,
+    /// Total status array completions recorded with a failure `HRESULT` (`< 0`) or invalid slot.
+    pub status_completed_err: u64,
+    /// Total `EnqueueSetEvent` operations accepted into queues.
+    pub event_enqueued: u64,
+    /// Total queued event notifications successfully signaled during `Submit`.
+    pub event_signaled: u64,
+    /// Total queued event notifications that failed during `Submit`
+    /// (missing `KernelContext` or invalid/closed event handle).
+    pub event_failed: u64,
+    /// Total `EnqueueSignal` operations accepted into queues.
+    pub signal_enqueued: u64,
+    /// Total queued `ID3D12Fence::Signal` invocations that returned a success `HRESULT` (`>= 0`).
+    pub signal_signaled: u64,
+    /// Total queued `ID3D12Fence::Signal` invocations that failed
+    /// (null vtable/slot, uncallable slot, or `HRESULT < 0`).
+    pub signal_failed: u64,
+    /// Number of Xbox requests enqueued per 4-bit `BcpackMode` (`1..=15`; index `0` is unused).
+    pub bcpack_requests: [u64; DSTORAGE_BCPACK_MODE_COUNT],
+    /// Total destination bytes (`destination_size`) requested per 4-bit `BcpackMode`.
+    pub bcpack_dst_bytes: [u64; DSTORAGE_BCPACK_MODE_COUNT],
+    /// Number of physical-page-destination Xbox requests per 4-bit `BcpackMode`.
+    pub bcpack_dst_phys_requests: [u64; DSTORAGE_BCPACK_MODE_COUNT],
+    /// Count of distinct BCPack destination virtual pages / first PFNs observed across all
+    /// non-zero BCPack modes (bounded by [`DSTORAGE_BCPACK_DISTINCT_DST_CAP`]).
+    pub bcpack_distinct_dst_count: u64,
+    /// `true` once distinct BCPack destination tracking exceeded
+    /// [`DSTORAGE_BCPACK_DISTINCT_DST_CAP`] and stopped recording new keys.
+    pub distinct_dst_saturated: bool,
+}
+
+static TELEMETRY_STATUS_ENQUEUED: AtomicU64 = AtomicU64::new(0);
+static TELEMETRY_STATUS_COMPLETED_OK: AtomicU64 = AtomicU64::new(0);
+static TELEMETRY_STATUS_COMPLETED_ERR: AtomicU64 = AtomicU64::new(0);
+static TELEMETRY_EVENT_ENQUEUED: AtomicU64 = AtomicU64::new(0);
+static TELEMETRY_EVENT_SIGNALED: AtomicU64 = AtomicU64::new(0);
+static TELEMETRY_EVENT_FAILED: AtomicU64 = AtomicU64::new(0);
+static TELEMETRY_SIGNAL_ENQUEUED: AtomicU64 = AtomicU64::new(0);
+static TELEMETRY_SIGNAL_SIGNALED: AtomicU64 = AtomicU64::new(0);
+static TELEMETRY_SIGNAL_FAILED: AtomicU64 = AtomicU64::new(0);
+static TELEMETRY_BCPACK_REQUESTS: [AtomicU64; DSTORAGE_BCPACK_MODE_COUNT] =
+    [const { AtomicU64::new(0) }; DSTORAGE_BCPACK_MODE_COUNT];
+static TELEMETRY_BCPACK_DST_BYTES: [AtomicU64; DSTORAGE_BCPACK_MODE_COUNT] =
+    [const { AtomicU64::new(0) }; DSTORAGE_BCPACK_MODE_COUNT];
+static TELEMETRY_BCPACK_DST_PHYS_REQUESTS: [AtomicU64; DSTORAGE_BCPACK_MODE_COUNT] =
+    [const { AtomicU64::new(0) }; DSTORAGE_BCPACK_MODE_COUNT];
+static TELEMETRY_BCPACK_DST_SATURATED: AtomicBool = AtomicBool::new(false);
+static TELEMETRY_BCPACK_DISTINCT_DST: OnceLock<Mutex<DistinctDstTracker>> = OnceLock::new();
+
+struct DistinctDstTracker {
+    seen: HashSet<u64>,
+    cap: usize,
+    saturated: bool,
+}
+
+impl DistinctDstTracker {
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            seen: HashSet::new(),
+            cap,
+            saturated: false,
+        }
+    }
+
+    /// Record a destination key; returns `true` when the tracker is saturated.
+    fn record(&mut self, key: u64) -> bool {
+        if self.saturated {
+            return true;
+        }
+        if self.seen.contains(&key) {
+            return false;
+        }
+        if self.seen.len() >= self.cap {
+            self.saturated = true;
+            return true;
+        }
+        self.seen.insert(key);
+        false
+    }
+
+    fn count_and_saturated(&self) -> (u64, bool) {
+        (self.seen.len() as u64, self.saturated)
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.seen.clear();
+        self.saturated = false;
+    }
+}
+
+fn record_bcpack_distinct_dst(key: u64) {
+    if TELEMETRY_BCPACK_DST_SATURATED.load(Ordering::Relaxed) {
+        return;
+    }
+    let tracker = TELEMETRY_BCPACK_DISTINCT_DST.get_or_init(|| {
+        Mutex::new(DistinctDstTracker::with_cap(
+            DSTORAGE_BCPACK_DISTINCT_DST_CAP,
+        ))
+    });
+    let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.record(key) {
+        TELEMETRY_BCPACK_DST_SATURATED.store(true, Ordering::Relaxed);
+    }
+}
+
+fn capture_bcpack_dst_key(req: &DStorageRequestXbox) -> Option<u64> {
+    if req.options.destination_is_physical_pages() {
+        // SAFETY: `destination.pages` is active when `destination_is_physical_pages()` is set.
+        let pages = unsafe { req.destination.pages };
+        if pages.destination_page_array.is_null() || req.destination_size == 0 {
+            return None;
+        }
+        let arr_addr = pages.destination_page_array as usize;
+        let entry_bytes = std::mem::size_of::<usize>();
+        let _pin = if let Some(ctx) = KernelContext::current() {
+            if let Some(pin) = ctx.pin_virtual_range(arr_addr, entry_bytes) {
+                Some(pin)
+            } else if range_touches_tracked_virtual_allocation(&ctx, arr_addr, entry_bytes) {
+                // Tracked guest memory that is uncommitted or inaccessible: fail closed.
+                return None;
+            } else {
+                // Untracked host/test slice (same trust model as `queue_enqueue_request_xbox`).
+                None
+            }
+        } else {
+            None
+        };
+        // SAFETY: `destination_page_array` is non-null, `destination_size > 0`, and either
+        // pinned in tracked guest memory or an untracked host slice.
+        let first_pfn = unsafe { std::ptr::read_unaligned(pages.destination_page_array) as u64 };
+        Some(BCPACK_DST_KEY_PHYS_BIT | (first_pfn & !BCPACK_DST_KEY_PHYS_BIT))
+    } else {
+        // SAFETY: `destination.destination` is active when `!destination_is_physical_pages()`.
+        let dst_ptr = unsafe { req.destination.destination };
+        if dst_ptr.is_null() {
+            return None;
+        }
+        let page = (dst_ptr as u64) >> 12;
+        Some(page & !BCPACK_DST_KEY_PHYS_BIT)
+    }
+}
+
+fn record_bcpack_enqueue(req: &DStorageRequestXbox) {
+    let mode = req.options.bcpack_mode() as usize;
+    if mode == 0 || mode >= DSTORAGE_BCPACK_MODE_COUNT {
+        return;
+    }
+    TELEMETRY_BCPACK_REQUESTS[mode].fetch_add(1, Ordering::Relaxed);
+    TELEMETRY_BCPACK_DST_BYTES[mode].fetch_add(u64::from(req.destination_size), Ordering::Relaxed);
+    if req.options.destination_is_physical_pages() {
+        TELEMETRY_BCPACK_DST_PHYS_REQUESTS[mode].fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(key) = capture_bcpack_dst_key(req) {
+        record_bcpack_distinct_dst(key);
+    }
+}
+
+/// Capture a process-wide snapshot of DirectStorage completion and BCPack telemetry counters.
+#[must_use]
+pub fn dstorage_telemetry_snapshot() -> DStorageTelemetrySnapshot {
+    let mut bcpack_requests = [0u64; DSTORAGE_BCPACK_MODE_COUNT];
+    let mut bcpack_dst_bytes = [0u64; DSTORAGE_BCPACK_MODE_COUNT];
+    let mut bcpack_dst_phys_requests = [0u64; DSTORAGE_BCPACK_MODE_COUNT];
+    for mode in 0..DSTORAGE_BCPACK_MODE_COUNT {
+        bcpack_requests[mode] = TELEMETRY_BCPACK_REQUESTS[mode].load(Ordering::Relaxed);
+        bcpack_dst_bytes[mode] = TELEMETRY_BCPACK_DST_BYTES[mode].load(Ordering::Relaxed);
+        bcpack_dst_phys_requests[mode] =
+            TELEMETRY_BCPACK_DST_PHYS_REQUESTS[mode].load(Ordering::Relaxed);
+    }
+    let (bcpack_distinct_dst_count, distinct_dst_saturated) =
+        if let Some(tracker) = TELEMETRY_BCPACK_DISTINCT_DST.get() {
+            let guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+            guard.count_and_saturated()
+        } else {
+            (0, false)
+        };
+    DStorageTelemetrySnapshot {
+        status_enqueued: TELEMETRY_STATUS_ENQUEUED.load(Ordering::Relaxed),
+        status_completed_ok: TELEMETRY_STATUS_COMPLETED_OK.load(Ordering::Relaxed),
+        status_completed_err: TELEMETRY_STATUS_COMPLETED_ERR.load(Ordering::Relaxed),
+        event_enqueued: TELEMETRY_EVENT_ENQUEUED.load(Ordering::Relaxed),
+        event_signaled: TELEMETRY_EVENT_SIGNALED.load(Ordering::Relaxed),
+        event_failed: TELEMETRY_EVENT_FAILED.load(Ordering::Relaxed),
+        signal_enqueued: TELEMETRY_SIGNAL_ENQUEUED.load(Ordering::Relaxed),
+        signal_signaled: TELEMETRY_SIGNAL_SIGNALED.load(Ordering::Relaxed),
+        signal_failed: TELEMETRY_SIGNAL_FAILED.load(Ordering::Relaxed),
+        bcpack_requests,
+        bcpack_dst_bytes,
+        bcpack_dst_phys_requests,
+        bcpack_distinct_dst_count,
+        distinct_dst_saturated,
+    }
+}
+
+/// Format a sanitized, single-line diagnostic summary of a [`DStorageTelemetrySnapshot`].
+///
+/// Only aggregate counters are included; no addresses, PFNs, or paths are ever emitted.
+#[must_use]
+pub fn format_dstorage_telemetry_summary(snap: &DStorageTelemetrySnapshot) -> String {
+    use std::fmt::Write;
+
+    let mut total_bcpack_reqs = 0u64;
+    let mut total_bcpack_bytes = 0u64;
+    let mut total_bcpack_phys = 0u64;
+    for mode in 1..DSTORAGE_BCPACK_MODE_COUNT {
+        total_bcpack_reqs = total_bcpack_reqs.saturating_add(snap.bcpack_requests[mode]);
+        total_bcpack_bytes = total_bcpack_bytes.saturating_add(snap.bcpack_dst_bytes[mode]);
+        total_bcpack_phys = total_bcpack_phys.saturating_add(snap.bcpack_dst_phys_requests[mode]);
+    }
+
+    let mut out = format!(
+        "dstorage: status(enq={}, ok={}, err={}) event(enq={}, ok={}, fail={}) signal(enq={}, ok={}, fail={}) bcpack(reqs={total_bcpack_reqs}, bytes={total_bcpack_bytes}, phys={total_bcpack_phys}, distinct_dst={}, saturated={}, modes=[",
+        snap.status_enqueued,
+        snap.status_completed_ok,
+        snap.status_completed_err,
+        snap.event_enqueued,
+        snap.event_signaled,
+        snap.event_failed,
+        snap.signal_enqueued,
+        snap.signal_signaled,
+        snap.signal_failed,
+        snap.bcpack_distinct_dst_count,
+        snap.distinct_dst_saturated,
+    );
+    let mut first = true;
+    for mode in 1..DSTORAGE_BCPACK_MODE_COUNT {
+        let reqs = snap.bcpack_requests[mode];
+        if reqs == 0 {
+            continue;
+        }
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        let _ = write!(
+            out,
+            "m{mode}:{reqs}/{}B/phys={}",
+            snap.bcpack_dst_bytes[mode], snap.bcpack_dst_phys_requests[mode]
+        );
+    }
+    out.push_str("])");
+    out
+}
+
+/// Public Win64 COM vtable slot index for `IUnknown::AddRef` (`+0x08`).
+const COM_SLOT_ADD_REF: usize = 1;
+/// Public Win64 COM vtable slot index for `IUnknown::Release` (`+0x10`).
+const COM_SLOT_RELEASE: usize = 2;
+/// Public Win64 COM vtable slot index for `ID3D12Fence::Signal` (`+0x50`).
+const ID3D12_FENCE_SLOT_SIGNAL: usize = 10;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(COM_SLOT_ADD_REF * std::mem::size_of::<usize>() == 0x08);
+    assert!(COM_SLOT_RELEASE * std::mem::size_of::<usize>() == 0x10);
+    assert!(ID3D12_FENCE_SLOT_SIGNAL * std::mem::size_of::<usize>() == 0x50);
+};
+
+/// Read a COM vtable slot address safely without forming references over null slots.
+unsafe fn read_vtbl_slot(obj_addr: usize, slot_index: usize) -> usize {
+    if obj_addr == 0 {
+        return 0;
+    }
+    // SAFETY: caller guarantees `obj_addr` points to a live COM interface with a vtable pointer.
+    let vtbl_addr = unsafe { std::ptr::read_unaligned(obj_addr as *const usize) };
+    if vtbl_addr == 0 {
+        return 0;
+    }
+    let Some(byte_offset) = slot_index.checked_mul(std::mem::size_of::<usize>()) else {
+        return 0;
+    };
+    let Some(slot_addr) = vtbl_addr.checked_add(byte_offset) else {
+        return 0;
+    };
+    // SAFETY: `slot_index` is within the public COM interface vtable layout.
+    unsafe { std::ptr::read_unaligned(slot_addr as *const usize) }
+}
+
+/// Invoke `IUnknown::AddRef` (slot 1 / `+0x08`) on a COM object if its vtable and slot are valid.
+///
+/// Returns `true` when `AddRef` was invoked and must be balanced by [`invoke_com_release`].
+unsafe fn invoke_com_add_ref(obj_addr: usize) -> bool {
+    // SAFETY: caller guarantees `obj_addr` points to a live COM interface when non-zero.
+    let fn_addr = unsafe { read_vtbl_slot(obj_addr, COM_SLOT_ADD_REF) };
+    if !crate::error::may_invoke_guest_callback(fn_addr) {
+        return false;
+    }
+    type AddRefFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32);
+    // SAFETY: slot 1 (`+0x08`) matches `IUnknown::AddRef(this) -> u32`.
+    let f: AddRefFn = unsafe { std::mem::transmute(fn_addr) };
+    let _exec = crate::seh::lookup_module_base_for_pc(fn_addr)
+        .map(|_| crate::tls_bridge::GuestTlsExecScope::enter());
+    let _ = unsafe { f(obj_addr as *mut c_void) };
+    true
+}
+
+/// Invoke `IUnknown::Release` (slot 2 / `+0x10`) on a COM object if its vtable and slot are valid.
+unsafe fn invoke_com_release(obj_addr: usize) {
+    // SAFETY: caller guarantees `obj_addr` points to a live COM interface when non-zero.
+    let fn_addr = unsafe { read_vtbl_slot(obj_addr, COM_SLOT_RELEASE) };
+    if !crate::error::may_invoke_guest_callback(fn_addr) {
+        return;
+    }
+    type ReleaseFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32);
+    // SAFETY: slot 2 (`+0x10`) matches `IUnknown::Release(this) -> u32`.
+    let f: ReleaseFn = unsafe { std::mem::transmute(fn_addr) };
+    let _exec = crate::seh::lookup_module_base_for_pc(fn_addr)
+        .map(|_| crate::tls_bridge::GuestTlsExecScope::enter());
+    let _ = unsafe { f(obj_addr as *mut c_void) };
+}
+
+/// Invoke `ID3D12Fence::Signal` (slot 10 / `+0x50`) on a COM fence if its vtable and slot are valid.
+///
+/// Returns `Some(hr)` when invoked, or `None` if the vtable/slot is null or uncallable.
+unsafe fn invoke_fence_signal(fence_addr: usize, value: u64) -> Option<i32> {
+    // SAFETY: caller guarantees `fence_addr` points to a live COM interface when non-zero.
+    let fn_addr = unsafe { read_vtbl_slot(fence_addr, ID3D12_FENCE_SLOT_SIGNAL) };
+    if !crate::error::may_invoke_guest_callback(fn_addr) {
+        return None;
+    }
+    type SignalFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u64) -> i32);
+    // SAFETY: slot 10 (`+0x50`) matches `ID3D12Fence::Signal(this, value) -> HRESULT`.
+    let f: SignalFn = unsafe { std::mem::transmute(fn_addr) };
+    let _exec = crate::seh::lookup_module_base_for_pc(fn_addr)
+        .map(|_| crate::tls_bridge::GuestTlsExecScope::enter());
+    Some(unsafe { f(fence_addr as *mut c_void, value) })
+}
+
+fn release_queued_ops(ops: Vec<QueuedOp>) {
+    for op in ops {
+        if let QueuedOp::Signal {
+            fence,
+            ref_held: true,
+            ..
+        } = op
+        {
+            // SAFETY: `fence` had `IUnknown::AddRef` invoked on enqueue and has not been released.
+            unsafe { invoke_com_release(fence) };
+        }
+    }
+}
+
 enum QueuedOp {
     Request(DStorageRequest),
     RequestXbox(QueuedRequestXbox),
-    Status { array: usize, index: u32 },
+    Status {
+        array: usize,
+        index: u32,
+    },
+    Signal {
+        fence: usize,
+        value: u64,
+        ref_held: bool,
+    },
     SetEvent(usize),
 }
 
@@ -918,6 +1288,16 @@ struct DStorageQueueObject {
     closed: AtomicBool,
     pending: Mutex<Vec<QueuedOp>>,
     error_state: Mutex<QueueErrorState>,
+}
+
+impl Drop for DStorageQueueObject {
+    fn drop(&mut self) {
+        let drained = {
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        release_queued_ops(drained);
+    }
 }
 
 unsafe fn read_utf16_z(ptr: *const u16) -> Option<String> {
@@ -1661,6 +2041,11 @@ unsafe extern "win64" fn queue_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
     let prev = obj.refcount.fetch_sub(1, Ordering::AcqRel);
     if prev == 1 {
+        let drained = {
+            let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        release_queued_ops(drained);
         unsafe {
             drop(Box::from_raw(this as *mut DStorageQueueObject));
         }
@@ -1855,17 +2240,25 @@ unsafe extern "win64" fn queue_enqueue_request_xbox(
             req.cancellation_tag
         ));
     }
-    obj.pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(QueuedOp::RequestXbox(QueuedRequestXbox {
-            req,
-            dst_pages,
-            dst_page_offset,
-            src_pages,
-            src_page_offset,
-            enqueue_error,
-        }));
+    let accepted = {
+        let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if obj.closed.load(Ordering::Acquire) {
+            false
+        } else {
+            guard.push(QueuedOp::RequestXbox(QueuedRequestXbox {
+                req,
+                dst_pages,
+                dst_page_offset,
+                src_pages,
+                src_page_offset,
+                enqueue_error,
+            }));
+            true
+        }
+    };
+    if accepted && opts.bcpack_mode() != 0 {
+        record_bcpack_enqueue(&req);
+    }
 }
 }
 
@@ -1888,13 +2281,21 @@ unsafe extern "win64" fn queue_enqueue_status(
             this as usize, status_array as usize
         ));
     }
-    obj.pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(QueuedOp::Status {
-            array: status_array as usize,
-            index,
-        });
+    let accepted = {
+        let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if obj.closed.load(Ordering::Acquire) {
+            false
+        } else {
+            guard.push(QueuedOp::Status {
+                array: status_array as usize,
+                index,
+            });
+            true
+        }
+    };
+    if accepted {
+        TELEMETRY_STATUS_ENQUEUED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 }
 
@@ -1905,6 +2306,36 @@ unsafe extern "win64" fn queue_enqueue_signal(this: *mut c_void, fence: *mut c_v
             "IDStorageQueue::EnqueueSignal(this={:#x}, fence={:#x}, value={value})",
             this as usize, fence as usize
         ));
+    }
+    if this.is_null() || fence.is_null() {
+        return;
+    }
+    let obj = unsafe { &*(this as *const DStorageQueueObject) };
+    if obj.closed.load(Ordering::Acquire) {
+        return;
+    }
+    let fence_addr = fence as usize;
+    // SAFETY: `fence` is a non-null COM `ID3D12Fence*` supplied by the caller.
+    let ref_held = unsafe { invoke_com_add_ref(fence_addr) };
+    let accepted = {
+        let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if obj.closed.load(Ordering::Acquire) {
+            false
+        } else {
+            guard.push(QueuedOp::Signal {
+                fence: fence_addr,
+                value,
+                ref_held,
+            });
+            true
+        }
+    };
+    if accepted {
+        TELEMETRY_SIGNAL_ENQUEUED.fetch_add(1, Ordering::Relaxed);
+    } else if ref_held {
+        // Queue closed concurrently between the pre-check and acquiring `pending`.
+        // SAFETY: balances the `IUnknown::AddRef` invoked above.
+        unsafe { invoke_com_release(fence_addr) };
     }
 }
 }
@@ -1924,10 +2355,18 @@ unsafe extern "win64" fn queue_enqueue_set_event(this: *mut c_void, handle: *mut
             this as usize, handle as usize
         ));
     }
-    obj.pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(QueuedOp::SetEvent(handle as usize));
+    let accepted = {
+        let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if obj.closed.load(Ordering::Acquire) {
+            false
+        } else {
+            guard.push(QueuedOp::SetEvent(handle as usize));
+            true
+        }
+    };
+    if accepted {
+        TELEMETRY_EVENT_ENQUEUED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 }
 
@@ -2502,13 +2941,45 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                     if let Some(slot) = guard.get_mut(index as usize) {
                         slot.complete = true;
                         slot.hresult = batch_hr;
+                        if batch_hr >= 0 {
+                            TELEMETRY_STATUS_COMPLETED_OK.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            TELEMETRY_STATUS_COMPLETED_ERR.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        TELEMETRY_STATUS_COMPLETED_ERR.fetch_add(1, Ordering::Relaxed);
                     }
+                } else {
+                    TELEMETRY_STATUS_COMPLETED_ERR.fetch_add(1, Ordering::Relaxed);
                 }
                 batch_hr = S_OK;
             }
+            QueuedOp::Signal {
+                fence,
+                value,
+                ref_held,
+            } => {
+                // SAFETY: `fence` is held alive by the `AddRef` acquired on enqueue (when valid).
+                match unsafe { invoke_fence_signal(fence, value) } {
+                    Some(hr) if hr >= 0 => {
+                        TELEMETRY_SIGNAL_SIGNALED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {
+                        TELEMETRY_SIGNAL_FAILED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if ref_held {
+                    // SAFETY: balances the `IUnknown::AddRef` invoked in `queue_enqueue_signal`.
+                    unsafe { invoke_com_release(fence) };
+                }
+            }
             QueuedOp::SetEvent(handle) => {
-                if let Some(ctx) = KernelContext::current() {
-                    let _ = ctx.set_event(handle as u64);
+                let ok =
+                    KernelContext::current().is_some_and(|ctx| ctx.set_event(handle as u64).is_ok());
+                if ok {
+                    TELEMETRY_EVENT_SIGNALED.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    TELEMETRY_EVENT_FAILED.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -2532,7 +3003,7 @@ unsafe extern "win64" fn queue_cancel_requests_with_tag(this: *mut c_void, mask:
     guard.retain(|op| match op {
         QueuedOp::Request(req) => (req.cancellation_tag & mask) != value,
         QueuedOp::RequestXbox(req) => (req.req.cancellation_tag & mask) != value,
-        _ => true,
+        QueuedOp::Status { .. } | QueuedOp::Signal { .. } | QueuedOp::SetEvent(_) => true,
     });
 }
 }
@@ -2546,11 +3017,12 @@ unsafe extern "win64" fn queue_close(this: *mut c_void) {
         crate::trace::record_hle_call(format!("IDStorageQueue::Close(this={:#x})", this as usize));
     }
     let obj = unsafe { &*(this as *const DStorageQueueObject) };
-    obj.closed.store(true, Ordering::Release);
-    obj.pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    let drained = {
+        let mut guard = obj.pending.lock().unwrap_or_else(|e| e.into_inner());
+        obj.closed.store(true, Ordering::Release);
+        std::mem::take(&mut *guard)
+    };
+    release_queued_ops(drained);
 }
 }
 
@@ -3166,8 +3638,16 @@ mod tests {
 
     #[test]
     fn status_get_hresult_traces_failures_only_and_respects_cap() {
+        struct TraceRestore(bool);
+        impl Drop for TraceRestore {
+            fn drop(&mut self) {
+                crate::trace::clear_hle_trace();
+                crate::trace::set_hle_trace_stderr(self.0);
+            }
+        }
+
         let _lock = crate::trace::lock_trace_for_test();
-        let prev = crate::trace::hle_trace_stderr_enabled();
+        let _restore = TraceRestore(crate::trace::hle_trace_stderr_enabled());
         crate::trace::clear_hle_trace();
 
         let arr = Box::new(DStorageStatusArrayObject {
@@ -3185,27 +3665,36 @@ mod tests {
             ]),
         });
         let raw = Box::into_raw(arr) as *mut c_void;
+        let expected_this = format!("this={:#x}", raw as usize);
+        let matching_entries = || -> Vec<String> {
+            crate::trace::recent_hle_calls(crate::trace::HLE_TRACE_CAPACITY)
+                .into_iter()
+                .filter(|entry| {
+                    entry.contains("IDStorageStatusArray::GetHResult")
+                        && entry.contains(&expected_this)
+                })
+                .collect()
+        };
 
         // Tracing disabled: failing GetHResult stays silent and consumes no budget.
         crate::trace::set_hle_trace_stderr(false);
         // SAFETY: `raw` is a live `DStorageStatusArrayObject`.
         assert_eq!(unsafe { status_get_hresult(raw, 1) }, E_NOTIMPL);
-        assert!(crate::trace::recent_hle_calls(16).is_empty());
+        assert!(matching_entries().is_empty());
 
         // Tracing enabled: S_OK is silent; failing entries log (this, index, hr).
         crate::trace::set_hle_trace_stderr(true);
         // SAFETY: `raw` is a live `DStorageStatusArrayObject`.
         assert_eq!(unsafe { status_get_hresult(raw, 0) }, S_OK);
-        assert!(crate::trace::recent_hle_calls(16).is_empty());
+        assert!(matching_entries().is_empty());
 
         // SAFETY: `raw` is a live `DStorageStatusArrayObject`.
         assert_eq!(unsafe { status_get_hresult(raw, 1) }, E_NOTIMPL);
         // Out-of-range index returns E_INVALIDARG (< 0) and is traced.
         assert_eq!(unsafe { status_get_hresult(raw, 9) }, E_INVALIDARG);
 
-        let entries = crate::trace::recent_hle_calls(16);
+        let entries = matching_entries();
         assert_eq!(entries.len(), 2);
-        let expected_this = format!("this={:#x}", raw as usize);
         assert!(
             entries[0].contains(&expected_this)
                 && entries[0].contains("index=1")
@@ -3227,7 +3716,7 @@ mod tests {
             // SAFETY: `raw` is a live `DStorageStatusArrayObject`.
             assert_eq!(unsafe { status_get_hresult(raw, 1) }, E_NOTIMPL);
         }
-        let capped = crate::trace::recent_hle_calls(crate::trace::HLE_TRACE_CAPACITY);
+        let capped = matching_entries();
         assert_eq!(
             capped.len(),
             crate::trace::HLE_DSTORAGE_STATUS_ERROR_TRACE_LIMIT
@@ -3235,7 +3724,850 @@ mod tests {
 
         // SAFETY: `raw` was created via `Box::into_raw` with refcount 1.
         assert_eq!(unsafe { status_release(raw) }, 0);
-        crate::trace::clear_hle_trace();
-        crate::trace::set_hle_trace_stderr(prev);
+    }
+
+    fn lock_and_reset_telemetry_for_test() -> std::sync::MutexGuard<'static, ()> {
+        // Hold the shared trace test lock so queue HLE traces emitted by these tests never
+        // interleave with tests asserting exact global HLE trace ring contents, and so global
+        // DirectStorage telemetry deltas are serialized cleanly across parallel tests.
+        let guard = crate::trace::lock_trace_for_test();
+        TELEMETRY_STATUS_ENQUEUED.store(0, Ordering::Relaxed);
+        TELEMETRY_STATUS_COMPLETED_OK.store(0, Ordering::Relaxed);
+        TELEMETRY_STATUS_COMPLETED_ERR.store(0, Ordering::Relaxed);
+        TELEMETRY_EVENT_ENQUEUED.store(0, Ordering::Relaxed);
+        TELEMETRY_EVENT_SIGNALED.store(0, Ordering::Relaxed);
+        TELEMETRY_EVENT_FAILED.store(0, Ordering::Relaxed);
+        TELEMETRY_SIGNAL_ENQUEUED.store(0, Ordering::Relaxed);
+        TELEMETRY_SIGNAL_SIGNALED.store(0, Ordering::Relaxed);
+        TELEMETRY_SIGNAL_FAILED.store(0, Ordering::Relaxed);
+        for mode in 0..DSTORAGE_BCPACK_MODE_COUNT {
+            TELEMETRY_BCPACK_REQUESTS[mode].store(0, Ordering::Relaxed);
+            TELEMETRY_BCPACK_DST_BYTES[mode].store(0, Ordering::Relaxed);
+            TELEMETRY_BCPACK_DST_PHYS_REQUESTS[mode].store(0, Ordering::Relaxed);
+        }
+        TELEMETRY_BCPACK_DST_SATURATED.store(false, Ordering::Relaxed);
+        if let Some(tracker) = TELEMETRY_BCPACK_DISTINCT_DST.get() {
+            tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        guard
+    }
+
+    /// Mock Win64 COM `ID3D12Fence` vtable covering slots `0..=10` (`Signal` at `+0x50`).
+    #[repr(C)]
+    struct MockFenceVtbl {
+        query_interface: nyxia_guest_fn_ptr!(
+            unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32
+        ),
+        add_ref: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+        release: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32),
+        reserved_slots: [usize; 7],
+        signal: Option<nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u64) -> i32)>,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(std::mem::size_of::<MockFenceVtbl>() == 11 * 8);
+        assert!(std::mem::offset_of!(MockFenceVtbl, add_ref) == 0x08);
+        assert!(std::mem::offset_of!(MockFenceVtbl, release) == 0x10);
+        assert!(std::mem::offset_of!(MockFenceVtbl, signal) == 0x50);
+    };
+
+    type SignalObserver = Box<dyn Fn(u64) + Send + Sync>;
+
+    struct MockFenceLog {
+        add_ref_calls: AtomicU32,
+        release_calls: AtomicU32,
+        dropped: AtomicBool,
+        signals: Mutex<Vec<u64>>,
+    }
+
+    impl MockFenceLog {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                add_ref_calls: AtomicU32::new(0),
+                release_calls: AtomicU32::new(0),
+                dropped: AtomicBool::new(false),
+                signals: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn signals(&self) -> Vec<u64> {
+            self.signals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    #[repr(C)]
+    struct MockFenceObject {
+        lp_vtbl: *const MockFenceVtbl,
+        refcount: AtomicU32,
+        signal_hr: i32,
+        log: Arc<MockFenceLog>,
+        observer: Option<SignalObserver>,
+    }
+
+    nyxia_guest_fn! {
+    unsafe extern "win64" fn mock_fence_qi(
+        _this: *mut c_void,
+        _riid: *const u8,
+        ppv: *mut *mut c_void,
+    ) -> i32 {
+        if !ppv.is_null() {
+            // SAFETY: caller passed writable `ppv`.
+            unsafe { *ppv = std::ptr::null_mut() };
+        }
+        E_NOINTERFACE
+    }
+    }
+
+    nyxia_guest_fn! {
+    unsafe extern "win64" fn mock_fence_add_ref(this: *mut c_void) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        // SAFETY: `this` is a live `MockFenceObject`.
+        let obj = unsafe { &*(this as *const MockFenceObject) };
+        obj.log.add_ref_calls.fetch_add(1, Ordering::AcqRel);
+        obj.refcount.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    }
+
+    nyxia_guest_fn! {
+    unsafe extern "win64" fn mock_fence_release(this: *mut c_void) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        // SAFETY: `this` is a live `MockFenceObject`.
+        let obj = unsafe { &*(this as *const MockFenceObject) };
+        obj.log.release_calls.fetch_add(1, Ordering::AcqRel);
+        let prev = obj.refcount.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            obj.log.dropped.store(true, Ordering::Release);
+            // SAFETY: `this` was allocated with `Box::into_raw` and refcount reached 0.
+            unsafe { drop(Box::from_raw(this as *mut MockFenceObject)) };
+            0
+        } else {
+            prev - 1
+        }
+    }
+    }
+
+    nyxia_guest_fn! {
+    unsafe extern "win64" fn mock_fence_signal(this: *mut c_void, value: u64) -> i32 {
+        if this.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: `this` is a live `MockFenceObject`.
+        let obj = unsafe { &*(this as *const MockFenceObject) };
+        obj.log
+            .signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(value);
+        if let Some(ref obs) = obj.observer {
+            obs(value);
+        }
+        obj.signal_hr
+    }
+    }
+
+    static MOCK_FENCE_VTBL: MockFenceVtbl = MockFenceVtbl {
+        query_interface: mock_fence_qi,
+        add_ref: mock_fence_add_ref,
+        release: mock_fence_release,
+        reserved_slots: [0; 7],
+        signal: Some(mock_fence_signal),
+    };
+
+    static MOCK_FENCE_NULL_SIGNAL_VTBL: MockFenceVtbl = MockFenceVtbl {
+        query_interface: mock_fence_qi,
+        add_ref: mock_fence_add_ref,
+        release: mock_fence_release,
+        reserved_slots: [0; 7],
+        signal: None,
+    };
+
+    fn make_mock_fence(
+        vtbl: *const MockFenceVtbl,
+        signal_hr: i32,
+        observer: Option<SignalObserver>,
+    ) -> (*mut c_void, Arc<MockFenceLog>) {
+        let log = MockFenceLog::new();
+        let fence = Box::new(MockFenceObject {
+            lp_vtbl: vtbl,
+            refcount: AtomicU32::new(1),
+            signal_hr,
+            log: Arc::clone(&log),
+            observer,
+        });
+        (Box::into_raw(fence) as *mut c_void, log)
+    }
+
+    fn make_test_queue(flavor: QueueFlavor) -> *mut c_void {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `&mut ptr` is writable.
+        unsafe {
+            create_queue_impl(flavor, DStorageQueueDesc::default(), 0, &mut ptr);
+        }
+        ptr
+    }
+
+    fn make_test_status_array(capacity: usize) -> *mut c_void {
+        let arr = Box::new(DStorageStatusArrayObject {
+            lp_vtbl: dstorage_status_array_vtbl(),
+            refcount: AtomicU32::new(1),
+            entries: Mutex::new(vec![
+                StatusEntry {
+                    complete: false,
+                    hresult: S_OK,
+                };
+                capacity
+            ]),
+        });
+        Box::into_raw(arr) as *mut c_void
+    }
+
+    fn make_test_kernel_and_file(
+        tag: &str,
+        contents: &[u8],
+    ) -> (Arc<KernelContext>, std::path::PathBuf, *mut c_void) {
+        let temp_dir =
+            std::env::temp_dir().join(format!("nyxia-hle-dstorage-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::write(temp_dir.join("data.bin"), contents).unwrap();
+        let vfs: Arc<dyn TitleVfs> = Arc::new(nyxia_vfs::LooseDirVfs::open(&temp_dir).unwrap());
+        let handle = vfs.open("data.bin").unwrap();
+        let file_obj = Box::new(DStorageFileObject {
+            lp_vtbl: dstorage_file_vtbl(),
+            refcount: AtomicU32::new(1),
+            vfs: Arc::clone(&vfs),
+            handle,
+            file_size: contents.len() as u64,
+            closed: AtomicBool::new(false),
+        });
+        let mem: Arc<dyn nyxia_os::HostMemory> = Arc::from(nyxia_os::default_memory());
+        let clock: Arc<dyn nyxia_os::HostClock> = Arc::from(nyxia_os::default_clock());
+        let ctx = KernelContext::new(vfs, mem, clock);
+        (ctx, temp_dir, Box::into_raw(file_obj) as *mut c_void)
+    }
+
+    #[test]
+    fn enqueue_signal_executes_in_order_on_windows_and_xbox_queues() {
+        let _tlock = lock_and_reset_telemetry_for_test();
+        let file_bytes = b"DSTORAGE_SIGNAL!";
+        let mem_bytes = b"SECOND_TRANSFER!";
+        let (ctx, temp_dir, file_ptr) = make_test_kernel_and_file("order", file_bytes);
+        let _kguard = KernelContext::enter(&ctx);
+
+        for flavor in [QueueFlavor::Windows, QueueFlavor::Xbox] {
+            let queue_ptr = make_test_queue(flavor);
+            let status_ptr = make_test_status_array(2);
+            let event_h = ctx.create_event(true, false);
+
+            let mut dst1 = [0u8; 16];
+            let mut dst2 = [0u8; 16];
+            let dst1_addr = dst1.as_ptr() as usize;
+            let dst2_addr = dst2.as_ptr() as usize;
+            let status_addr = status_ptr as usize;
+            let ctx_obs = Arc::clone(&ctx);
+            let order_log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let order_obs = Arc::clone(&order_log);
+
+            let (fence_ptr, fence_log) = make_mock_fence(
+                &MOCK_FENCE_VTBL,
+                S_OK,
+                Some(Box::new(move |val| {
+                    // SAFETY: `dst1_addr` and `dst2_addr` point to live 16-byte buffers on this stack.
+                    let b1 = unsafe { std::slice::from_raw_parts(dst1_addr as *const u8, 16) };
+                    let b2 = unsafe { std::slice::from_raw_parts(dst2_addr as *const u8, 16) };
+                    // SAFETY: `status_addr` is a live `DStorageStatusArrayObject`.
+                    let st0 = unsafe { status_is_complete(status_addr as *mut c_void, 0) };
+                    let st1 = unsafe { status_is_complete(status_addr as *mut c_void, 1) };
+                    let ev_signaled = ctx_obs.wait_for_single_object(event_h, 0) == 0;
+                    let mut log = order_obs.lock().unwrap_or_else(|e| e.into_inner());
+                    match val {
+                        10 => {
+                            assert_eq!(
+                                b1, file_bytes,
+                                "first read must complete before signal(10)"
+                            );
+                            assert_eq!(
+                                b2, &[0u8; 16],
+                                "second read must not run before signal(10)"
+                            );
+                            assert!(st0, "status[0] must complete before signal(10)");
+                            assert!(!st1, "status[1] must not complete before signal(10)");
+                            assert!(!ev_signaled, "event must not be signaled before signal(10)");
+                            log.push("sig10_ok");
+                        }
+                        20 => {
+                            assert_eq!(
+                                b2, mem_bytes,
+                                "second read must complete before signal(20)"
+                            );
+                            assert!(ev_signaled, "event must be signaled before signal(20)");
+                            assert!(!st1, "status[1] must not complete before signal(20)");
+                            log.push("sig20_ok");
+                        }
+                        other => panic!("unexpected fence signal value {other}"),
+                    }
+                })),
+            );
+
+            // SAFETY: all pointers are live test objects.
+            unsafe {
+                match flavor {
+                    QueueFlavor::Windows => {
+                        let req1 = DStorageRequest {
+                            options: DStorageRequestOptions::new(
+                                DSTORAGE_REQUEST_SOURCE_FILE,
+                                DSTORAGE_REQUEST_DESTINATION_MEMORY,
+                                0,
+                            ),
+                            source: DStorageSource {
+                                file: DStorageSourceFile {
+                                    source: file_ptr,
+                                    offset: 0,
+                                    size: file_bytes.len() as u32,
+                                },
+                            },
+                            destination: DStorageDestination {
+                                memory: DStorageDestinationMemory {
+                                    buffer: dst1.as_mut_ptr() as *mut c_void,
+                                    size: dst1.len() as u32,
+                                },
+                            },
+                            uncompressed_size: file_bytes.len() as u32,
+                            cancellation_tag: 1,
+                            name: std::ptr::null(),
+                        };
+                        let req2 = DStorageRequest {
+                            options: DStorageRequestOptions::new(
+                                DSTORAGE_REQUEST_SOURCE_MEMORY,
+                                DSTORAGE_REQUEST_DESTINATION_MEMORY,
+                                0,
+                            ),
+                            source: DStorageSource {
+                                memory: DStorageSourceMemory {
+                                    source: mem_bytes.as_ptr() as *const c_void,
+                                    size: mem_bytes.len() as u32,
+                                },
+                            },
+                            destination: DStorageDestination {
+                                memory: DStorageDestinationMemory {
+                                    buffer: dst2.as_mut_ptr() as *mut c_void,
+                                    size: dst2.len() as u32,
+                                },
+                            },
+                            uncompressed_size: mem_bytes.len() as u32,
+                            cancellation_tag: 2,
+                            name: std::ptr::null(),
+                        };
+                        let vtbl = &*(*(queue_ptr as *const *const IDStorageQueueVtbl));
+                        (vtbl.enqueue_request)(queue_ptr, &req1);
+                        (vtbl.enqueue_status)(queue_ptr, status_ptr, 0);
+                        (vtbl.enqueue_signal)(queue_ptr, fence_ptr, 10);
+                        (vtbl.enqueue_set_event)(queue_ptr, event_h as usize as *mut c_void);
+                        (vtbl.enqueue_request)(queue_ptr, &req2);
+                        (vtbl.enqueue_signal)(queue_ptr, fence_ptr, 20);
+                        (vtbl.enqueue_status)(queue_ptr, status_ptr, 1);
+                    }
+                    QueueFlavor::Xbox | QueueFlavor::Xbox1 => {
+                        let req1 = DStorageRequestXbox {
+                            options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, false),
+                            destination: DStorageRequestDestinationXbox {
+                                destination: dst1.as_mut_ptr() as *mut c_void,
+                            },
+                            destination_size: dst1.len() as u32,
+                            source: DStorageRequestSourceXbox {
+                                file: DStorageRequestSourceFileXbox {
+                                    file: file_ptr,
+                                    file_offset: 0,
+                                },
+                            },
+                            source_size: file_bytes.len() as u32,
+                            intermediate_size: 0,
+                            cancellation_tag: 1,
+                            name: std::ptr::null(),
+                        };
+                        let req2 = DStorageRequestXbox {
+                            options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+                            destination: DStorageRequestDestinationXbox {
+                                destination: dst2.as_mut_ptr() as *mut c_void,
+                            },
+                            destination_size: dst2.len() as u32,
+                            source: DStorageRequestSourceXbox {
+                                source: mem_bytes.as_ptr() as *const c_void,
+                            },
+                            source_size: mem_bytes.len() as u32,
+                            intermediate_size: 0,
+                            cancellation_tag: 2,
+                            name: std::ptr::null(),
+                        };
+                        let vtbl = &*(*(queue_ptr as *const *const IDStorageQueueX2Vtbl));
+                        (vtbl.enqueue_request)(queue_ptr, &req1);
+                        (vtbl.enqueue_status)(queue_ptr, status_ptr, 0);
+                        (vtbl.enqueue_signal)(queue_ptr, fence_ptr, 10);
+                        (vtbl.enqueue_set_event)(queue_ptr, event_h as usize as *mut c_void);
+                        (vtbl.enqueue_request)(queue_ptr, &req2);
+                        (vtbl.enqueue_signal)(queue_ptr, fence_ptr, 20);
+                        (vtbl.enqueue_status)(queue_ptr, status_ptr, 1);
+                    }
+                }
+
+                // Both enqueued signals incremented AddRef and have not fired yet.
+                assert_eq!(fence_log.add_ref_calls.load(Ordering::Acquire), 2);
+                assert_eq!(fence_log.release_calls.load(Ordering::Acquire), 0);
+                assert!(fence_log.signals().is_empty());
+
+                match flavor {
+                    QueueFlavor::Windows => {
+                        let vtbl = &*(*(queue_ptr as *const *const IDStorageQueueVtbl));
+                        (vtbl.submit)(queue_ptr);
+                    }
+                    QueueFlavor::Xbox | QueueFlavor::Xbox1 => {
+                        let vtbl = &*(*(queue_ptr as *const *const IDStorageQueueX2Vtbl));
+                        (vtbl.submit)(queue_ptr);
+                    }
+                }
+
+                assert!(status_is_complete(status_ptr, 0));
+                assert!(status_is_complete(status_ptr, 1));
+                assert_eq!(status_get_hresult(status_ptr, 0), S_OK);
+                assert_eq!(status_get_hresult(status_ptr, 1), S_OK);
+                assert_eq!(fence_log.signals(), vec![10, 20]);
+                assert_eq!(
+                    *order_log.lock().unwrap_or_else(|e| e.into_inner()),
+                    vec!["sig10_ok", "sig20_ok"]
+                );
+                assert_eq!(fence_log.add_ref_calls.load(Ordering::Acquire), 2);
+                assert_eq!(fence_log.release_calls.load(Ordering::Acquire), 2);
+                assert!(!fence_log.dropped.load(Ordering::Acquire));
+
+                // Release queue, status array, and caller's own fence ref.
+                assert_eq!(queue_release(queue_ptr), 0);
+                assert_eq!(status_release(status_ptr), 0);
+                assert_eq!(mock_fence_release(fence_ptr), 0);
+                assert!(fence_log.dropped.load(Ordering::Acquire));
+            }
+            let _ = ctx.close_handle(event_h);
+        }
+
+        // SAFETY: `file_ptr` has refcount 1.
+        assert_eq!(unsafe { file_release(file_ptr) }, 0);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn enqueue_signal_balances_refs_across_close_drop_early_release_and_cancel() {
+        let _tlock = lock_and_reset_telemetry_for_test();
+
+        // 1. Close drains pending signals and releases COM refs without signaling.
+        {
+            let queue_ptr = make_test_queue(QueueFlavor::Xbox);
+            let (fence_ptr, log) = make_mock_fence(&MOCK_FENCE_VTBL, S_OK, None);
+            // SAFETY: live test objects.
+            unsafe {
+                queue_enqueue_signal(queue_ptr, fence_ptr, 100);
+                queue_enqueue_signal(queue_ptr, fence_ptr, 200);
+                assert_eq!(log.add_ref_calls.load(Ordering::Acquire), 2);
+                assert_eq!(log.release_calls.load(Ordering::Acquire), 0);
+
+                queue_close(queue_ptr);
+                assert!(log.signals().is_empty());
+                assert_eq!(log.release_calls.load(Ordering::Acquire), 2);
+                assert!(!log.dropped.load(Ordering::Acquire));
+
+                assert_eq!(queue_release(queue_ptr), 0);
+                assert_eq!(log.release_calls.load(Ordering::Acquire), 2);
+                assert_eq!(mock_fence_release(fence_ptr), 0);
+                assert!(log.dropped.load(Ordering::Acquire));
+            }
+        }
+
+        // 2. Final Release/drop of an unsubmitted, unclosed queue releases held fence refs.
+        {
+            let queue_ptr = make_test_queue(QueueFlavor::Windows);
+            let (fence_ptr, log) = make_mock_fence(&MOCK_FENCE_VTBL, S_OK, None);
+            // SAFETY: live test objects.
+            unsafe {
+                queue_enqueue_signal(queue_ptr, fence_ptr, 300);
+                assert_eq!(log.add_ref_calls.load(Ordering::Acquire), 1);
+                assert_eq!(log.release_calls.load(Ordering::Acquire), 0);
+
+                assert_eq!(queue_release(queue_ptr), 0);
+                assert!(log.signals().is_empty());
+                assert_eq!(log.release_calls.load(Ordering::Acquire), 1);
+                assert!(!log.dropped.load(Ordering::Acquire));
+
+                assert_eq!(mock_fence_release(fence_ptr), 0);
+                assert!(log.dropped.load(Ordering::Acquire));
+            }
+        }
+
+        // 3. Caller releases its own fence ref before Submit: queue's ref keeps fence alive
+        //    through Signal and frees it cleanly on the post-Signal Release.
+        {
+            let queue_ptr = make_test_queue(QueueFlavor::Xbox);
+            let (fence_ptr, log) = make_mock_fence(&MOCK_FENCE_VTBL, S_OK, None);
+            // SAFETY: live test objects.
+            unsafe {
+                queue_enqueue_signal(queue_ptr, fence_ptr, 42);
+                assert_eq!(log.add_ref_calls.load(Ordering::Acquire), 1);
+                // Caller drops its own reference: refcount 2 -> 1 (still alive).
+                assert_eq!(mock_fence_release(fence_ptr), 1);
+                assert!(!log.dropped.load(Ordering::Acquire));
+
+                queue_submit(queue_ptr);
+                assert_eq!(log.signals(), vec![42]);
+                assert_eq!(log.release_calls.load(Ordering::Acquire), 2);
+                assert!(log.dropped.load(Ordering::Acquire));
+
+                assert_eq!(queue_release(queue_ptr), 0);
+            }
+        }
+
+        // 4. CancelRequestsWithTag cancels matching requests while retaining Signal ops.
+        {
+            let queue_ptr = make_test_queue(QueueFlavor::Xbox);
+            let (fence_ptr, log) = make_mock_fence(&MOCK_FENCE_VTBL, S_OK, None);
+            let src = [0xAAu8; 8];
+            let mut dst = [0u8; 8];
+            let req = DStorageRequestXbox {
+                options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+                destination: DStorageRequestDestinationXbox {
+                    destination: dst.as_mut_ptr() as *mut c_void,
+                },
+                destination_size: 8,
+                source: DStorageRequestSourceXbox {
+                    source: src.as_ptr() as *const c_void,
+                },
+                source_size: 8,
+                intermediate_size: 0,
+                cancellation_tag: 0xABCD,
+                name: std::ptr::null(),
+            };
+            // SAFETY: live test objects.
+            unsafe {
+                queue_enqueue_request_xbox(queue_ptr, &req);
+                queue_enqueue_signal(queue_ptr, fence_ptr, 77);
+                queue_cancel_requests_with_tag(queue_ptr, 0xFFFF, 0xABCD);
+                queue_submit(queue_ptr);
+
+                assert_eq!(dst, [0u8; 8], "cancelled request must not execute");
+                assert_eq!(
+                    log.signals(),
+                    vec![77],
+                    "Signal must survive CancelRequestsWithTag"
+                );
+                assert_eq!(log.add_ref_calls.load(Ordering::Acquire), 1);
+                assert_eq!(log.release_calls.load(Ordering::Acquire), 1);
+                assert_eq!(queue_release(queue_ptr), 0);
+                assert_eq!(mock_fence_release(fence_ptr), 0);
+                assert!(log.dropped.load(Ordering::Acquire));
+            }
+        }
+    }
+
+    #[test]
+    fn enqueue_signal_guards_null_closed_and_failure_paths() {
+        let _tlock = lock_and_reset_telemetry_for_test();
+        let queue_ptr = make_test_queue(QueueFlavor::Xbox);
+        let (valid_fence, valid_log) = make_mock_fence(&MOCK_FENCE_VTBL, S_OK, None);
+
+        // Null `this` and null `fence` are ignored without touching refcounts or telemetry.
+        // SAFETY: intentionally exercising null pointer guards.
+        unsafe {
+            queue_enqueue_signal(std::ptr::null_mut(), valid_fence, 1);
+            queue_enqueue_signal(queue_ptr, std::ptr::null_mut(), 2);
+        }
+        assert_eq!(valid_log.add_ref_calls.load(Ordering::Acquire), 0);
+        let snap = dstorage_telemetry_snapshot();
+        assert_eq!(snap.signal_enqueued, 0);
+
+        // Null vtable pointer: enqueued, Submit records `signal_failed`, no crash.
+        let mut null_vtbl_obj: *const MockFenceVtbl = std::ptr::null();
+        let null_vtbl_ptr = (&mut null_vtbl_obj as *mut *const MockFenceVtbl) as *mut c_void;
+        // Null Signal slot (slot 10 = None) with valid AddRef/Release.
+        let (null_slot_fence, null_slot_log) =
+            make_mock_fence(&MOCK_FENCE_NULL_SIGNAL_VTBL, S_OK, None);
+        // Failing HRESULT from Signal slot 10.
+        let (fail_hr_fence, fail_hr_log) = make_mock_fence(&MOCK_FENCE_VTBL, E_FAIL, None);
+
+        // SAFETY: all test fence objects are live for the duration of the calls.
+        unsafe {
+            queue_enqueue_signal(queue_ptr, null_vtbl_ptr, 10);
+            queue_enqueue_signal(queue_ptr, null_slot_fence, 20);
+            queue_enqueue_signal(queue_ptr, fail_hr_fence, 30);
+            queue_submit(queue_ptr);
+        }
+
+        assert_eq!(null_slot_log.add_ref_calls.load(Ordering::Acquire), 1);
+        assert_eq!(null_slot_log.release_calls.load(Ordering::Acquire), 1);
+        assert_eq!(fail_hr_log.add_ref_calls.load(Ordering::Acquire), 1);
+        assert_eq!(fail_hr_log.release_calls.load(Ordering::Acquire), 1);
+        assert_eq!(fail_hr_log.signals(), vec![30]);
+
+        let snap = dstorage_telemetry_snapshot();
+        assert_eq!(snap.signal_enqueued, 3);
+        assert_eq!(snap.signal_signaled, 0);
+        assert_eq!(snap.signal_failed, 3);
+
+        // Closed queue ignores EnqueueSignal without AddRef or incrementing telemetry.
+        // SAFETY: live test objects.
+        unsafe {
+            queue_close(queue_ptr);
+            queue_enqueue_signal(queue_ptr, valid_fence, 99);
+            assert_eq!(valid_log.add_ref_calls.load(Ordering::Acquire), 0);
+            assert_eq!(dstorage_telemetry_snapshot().signal_enqueued, 3);
+
+            assert_eq!(queue_release(queue_ptr), 0);
+            assert_eq!(mock_fence_release(valid_fence), 0);
+            assert_eq!(mock_fence_release(null_slot_fence), 0);
+            assert_eq!(mock_fence_release(fail_hr_fence), 0);
+        }
+    }
+
+    #[test]
+    fn telemetry_snapshot_tracks_status_event_signal_and_bcpack_modes() {
+        let _tlock = lock_and_reset_telemetry_for_test();
+        let queue_ptr = make_test_queue(QueueFlavor::Xbox);
+        let status_ptr = make_test_status_array(2);
+        let (ok_fence, _) = make_mock_fence(&MOCK_FENCE_VTBL, S_OK, None);
+        let (fail_fence, _) = make_mock_fence(&MOCK_FENCE_VTBL, E_FAIL, None);
+
+        // 1. Event without KernelContext fails cleanly and increments `event_failed`.
+        // SAFETY: live test queue.
+        unsafe {
+            queue_enqueue_set_event(queue_ptr, 0x1000usize as *mut c_void);
+            queue_submit(queue_ptr);
+        }
+        let snap1 = dstorage_telemetry_snapshot();
+        assert_eq!(snap1.event_enqueued, 1);
+        assert_eq!(snap1.event_signaled, 0);
+        assert_eq!(snap1.event_failed, 1);
+
+        // 2. With active KernelContext: valid event succeeds, bogus event fails;
+        //    status ok, status err (from BCPack E_NOTIMPL), status out-of-range err;
+        //    signal ok + signal fail; BCPack modes 1, 3, 8, 15 (virtual + physical + null).
+        let (ctx, temp_dir, file_ptr) = make_test_kernel_and_file("telemetry", b"01234567");
+        let _kguard = KernelContext::enter(&ctx);
+        let valid_ev = ctx.create_event(true, false);
+
+        // Allocate 3 contiguous 4 KiB pages on the heap so we have 2 guaranteed distinct pages.
+        let mut virt_buf = vec![0u8; 3 * 4096];
+        let base_addr = virt_buf.as_mut_ptr() as usize;
+        let page0_off = (4096 - (base_addr % 4096)) % 4096;
+        let page0_ptr = unsafe { virt_buf.as_mut_ptr().add(page0_off) };
+        let page0_same_ptr = unsafe { page0_ptr.add(64) };
+        let page1_ptr = unsafe { page0_ptr.add(4096) };
+        let page0_num = (page0_ptr as usize) >> 12;
+
+        // Distinct physical PFNs, including one numerically equal to `page0_num` to prove
+        // the physical-bit tag keeps physical and virtual namespaces distinct!
+        let pfn_a = [0x0020_0010usize];
+        let pfn_b = [page0_num];
+        let src_ok = [0x55u8; 16];
+        let mut dst_ok = [0u8; 16];
+
+        let ok_req = DStorageRequestXbox {
+            options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+            destination: DStorageRequestDestinationXbox {
+                destination: dst_ok.as_mut_ptr() as *mut c_void,
+            },
+            destination_size: 16,
+            source: DStorageRequestSourceXbox {
+                source: src_ok.as_ptr() as *const c_void,
+            },
+            source_size: 16,
+            intermediate_size: 0,
+            cancellation_tag: 0,
+            name: std::ptr::null(),
+        };
+        let bcpack_m1_p0_a = DStorageRequestXbox {
+            options: DStorageRequestOptionsXbox::new(1, false, 1, 0, false, false),
+            destination: DStorageRequestDestinationXbox {
+                destination: page0_ptr as *mut c_void,
+            },
+            destination_size: 1024,
+            source: DStorageRequestSourceXbox {
+                source: src_ok.as_ptr() as *const c_void,
+            },
+            source_size: 16,
+            intermediate_size: 0,
+            cancellation_tag: 0,
+            name: std::ptr::null(),
+        };
+        let bcpack_m1_p0_b = DStorageRequestXbox {
+            destination: DStorageRequestDestinationXbox {
+                destination: page0_same_ptr as *mut c_void,
+            },
+            destination_size: 2048,
+            ..bcpack_m1_p0_a
+        };
+        let bcpack_m1_p1 = DStorageRequestXbox {
+            destination: DStorageRequestDestinationXbox {
+                destination: page1_ptr as *mut c_void,
+            },
+            destination_size: 4096,
+            ..bcpack_m1_p0_a
+        };
+        let bcpack_m3_phys_a1 = DStorageRequestXbox {
+            options: DStorageRequestOptionsXbox::new(1, false, 3, 0, true, false),
+            destination: DStorageRequestDestinationXbox {
+                pages: DStorageRequestDestinationPagesXbox {
+                    destination_page_array: pfn_a.as_ptr(),
+                    destination_page_offset: 0,
+                },
+            },
+            destination_size: 8192,
+            ..bcpack_m1_p0_a
+        };
+        let bcpack_m3_phys_a2 = DStorageRequestXbox {
+            destination_size: 4096,
+            ..bcpack_m3_phys_a1
+        };
+        let bcpack_m8_phys_b = DStorageRequestXbox {
+            options: DStorageRequestOptionsXbox::new(1, false, 8, 0, true, false),
+            destination: DStorageRequestDestinationXbox {
+                pages: DStorageRequestDestinationPagesXbox {
+                    destination_page_array: pfn_b.as_ptr(),
+                    destination_page_offset: 0,
+                },
+            },
+            destination_size: 512,
+            ..bcpack_m1_p0_a
+        };
+        // Mode 15 (max 4-bit value) with null page array: tests bounds safety & null guard.
+        let bcpack_m15_null_phys = DStorageRequestXbox {
+            options: DStorageRequestOptionsXbox::new(1, false, 15, 0, true, false),
+            destination: DStorageRequestDestinationXbox {
+                pages: DStorageRequestDestinationPagesXbox {
+                    destination_page_array: std::ptr::null(),
+                    destination_page_offset: 0,
+                },
+            },
+            destination_size: 256,
+            ..bcpack_m1_p0_a
+        };
+
+        // SAFETY: live test objects.
+        unsafe {
+            // Batch 1: OK request -> status[0] (ok), valid event (ok), ok fence (ok).
+            queue_enqueue_request_xbox(queue_ptr, &ok_req);
+            queue_enqueue_status(queue_ptr, status_ptr, 0);
+            queue_enqueue_set_event(queue_ptr, valid_ev as usize as *mut c_void);
+            queue_enqueue_signal(queue_ptr, ok_fence, 1);
+
+            // Batch 2: BCPack requests (fail E_NOTIMPL) -> status[1] (err), status[99] (oob err),
+            // invalid event (fail), fail fence (fail).
+            queue_enqueue_request_xbox(queue_ptr, &bcpack_m1_p0_a);
+            queue_enqueue_request_xbox(queue_ptr, &bcpack_m1_p0_b);
+            queue_enqueue_request_xbox(queue_ptr, &bcpack_m1_p1);
+            queue_enqueue_request_xbox(queue_ptr, &bcpack_m3_phys_a1);
+            queue_enqueue_request_xbox(queue_ptr, &bcpack_m3_phys_a2);
+            queue_enqueue_request_xbox(queue_ptr, &bcpack_m8_phys_b);
+            queue_enqueue_request_xbox(queue_ptr, &bcpack_m15_null_phys);
+            queue_enqueue_status(queue_ptr, status_ptr, 1);
+            queue_enqueue_status(queue_ptr, status_ptr, 99);
+            queue_enqueue_set_event(queue_ptr, 0xDEADusize as *mut c_void);
+            queue_enqueue_signal(queue_ptr, fail_fence, 2);
+
+            queue_submit(queue_ptr);
+
+            // Closed queue ignores BCPack enqueue cleanly without mutating telemetry.
+            queue_close(queue_ptr);
+            queue_enqueue_request_xbox(queue_ptr, &bcpack_m1_p0_a);
+        }
+
+        let snap = dstorage_telemetry_snapshot();
+        assert_eq!(snap.status_enqueued, 3);
+        assert_eq!(snap.status_completed_ok, 1);
+        assert_eq!(snap.status_completed_err, 2);
+
+        assert_eq!(snap.event_enqueued, 3);
+        assert_eq!(snap.event_signaled, 1);
+        assert_eq!(snap.event_failed, 2);
+
+        assert_eq!(snap.signal_enqueued, 2);
+        assert_eq!(snap.signal_signaled, 1);
+        assert_eq!(snap.signal_failed, 1);
+
+        // Mode 0 (non-BCPack) stays 0; modes 1, 3, 8, 15 record exact counts/bytes/phys.
+        assert_eq!(snap.bcpack_requests[0], 0);
+        assert_eq!(snap.bcpack_requests[1], 3);
+        assert_eq!(snap.bcpack_dst_bytes[1], 1024 + 2048 + 4096);
+        assert_eq!(snap.bcpack_dst_phys_requests[1], 0);
+
+        assert_eq!(snap.bcpack_requests[3], 2);
+        assert_eq!(snap.bcpack_dst_bytes[3], 8192 + 4096);
+        assert_eq!(snap.bcpack_dst_phys_requests[3], 2);
+
+        assert_eq!(snap.bcpack_requests[8], 1);
+        assert_eq!(snap.bcpack_dst_bytes[8], 512);
+        assert_eq!(snap.bcpack_dst_phys_requests[8], 1);
+
+        assert_eq!(snap.bcpack_requests[15], 1);
+        assert_eq!(snap.bcpack_dst_bytes[15], 256);
+        assert_eq!(snap.bcpack_dst_phys_requests[15], 1);
+
+        // Distinct destinations: virt(page0), virt(page1), phys(pfn_a), phys(pfn_b) = 4.
+        // (`bcpack_m1_p0_b` shares page0; `bcpack_m3_phys_a2` shares pfn_a; `bcpack_m15_null_phys` is null.)
+        assert_eq!(snap.bcpack_distinct_dst_count, 4);
+        assert!(!snap.distinct_dst_saturated);
+
+        let summary = format_dstorage_telemetry_summary(&snap);
+        assert!(summary.contains("status(enq=3, ok=1, err=2)"), "{summary}");
+        assert!(summary.contains("event(enq=3, ok=1, fail=2)"), "{summary}");
+        assert!(summary.contains("signal(enq=2, ok=1, fail=1)"), "{summary}");
+        assert!(
+            summary.contains("distinct_dst=4, saturated=false"),
+            "{summary}"
+        );
+        assert!(summary.contains("m1:3/7168B/phys=0"), "{summary}");
+        assert!(summary.contains("m3:2/12288B/phys=2"), "{summary}");
+        assert!(summary.contains("m8:1/512B/phys=1"), "{summary}");
+        assert!(summary.contains("m15:1/256B/phys=1"), "{summary}");
+        // Privacy check: raw virtual addresses and PFNs must never appear in the summary.
+        assert!(!summary.contains(&format!("{:x}", page0_ptr as usize)));
+        assert!(!summary.contains(&format!("{:x}", pfn_a[0])));
+        assert!(!summary.contains(&format!("{}", pfn_a[0])));
+
+        // Cleanup.
+        let _ = ctx.close_handle(valid_ev);
+        // SAFETY: live test objects with refcount 1.
+        unsafe {
+            assert_eq!(queue_release(queue_ptr), 0);
+            assert_eq!(status_release(status_ptr), 0);
+            assert_eq!(mock_fence_release(ok_fence), 0);
+            assert_eq!(mock_fence_release(fail_fence), 0);
+            assert_eq!(file_release(file_ptr), 0);
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn distinct_dst_tracker_respects_cap_and_saturation() {
+        let mut tracker = DistinctDstTracker::with_cap(3);
+        assert!(!tracker.record(10));
+        assert!(!tracker.record(20));
+        assert!(!tracker.record(30));
+        assert_eq!(tracker.count_and_saturated(), (3, false));
+
+        // Repeated keys at cap must not falsely mark saturated.
+        assert!(!tracker.record(10));
+        assert!(!tracker.record(30));
+        assert_eq!(tracker.count_and_saturated(), (3, false));
+
+        // First distinct key beyond cap saturates and is not inserted.
+        assert!(tracker.record(40));
+        assert_eq!(tracker.count_and_saturated(), (3, true));
+
+        // Subsequent keys stay saturated without growing the set.
+        assert!(tracker.record(50));
+        assert_eq!(tracker.count_and_saturated(), (3, true));
     }
 }
