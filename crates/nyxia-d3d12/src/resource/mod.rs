@@ -32,7 +32,8 @@ pub use dual_depth_uav::{
 #[allow(unused_imports)]
 pub(crate) use upload::is_writable_page_protection;
 pub use upload::{
-    ActiveHostImportRegistry, DIRTY_PAGE_WATCH_MIN_BYTES, GUEST_VA_SYNC_COLD_MIN_BYTES,
+    ActiveHostImportRegistry, DIRTY_PAGE_WATCH_MIN_BYTES,
+    DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD, GUEST_VA_SYNC_COLD_MIN_BYTES,
     GUEST_VA_SYNC_COLD_STREAK_THRESHOLD, HostImportRangeGuard, LINEAR_COLD_STREAK_THRESHOLD,
     MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT, MAX_COLD_LINEAR_SCANS_PER_SUBMIT,
     MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT, MAX_PENDING_TILED_SCANS_PER_SUBMIT, UploadTracker,
@@ -54,11 +55,12 @@ pub(crate) use vtable::{
     new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
     new_resource_with_xbox_texture_backing,
 };
-pub(crate) use xbox_texture::{XboxTextureGuestBacking, compute_xbox_texture_layout};
 #[allow(unused_imports)]
 pub(crate) use xbox_texture::{
-    XboxTextureLayout, XboxTextureStagingReaper, XboxTextureSubresourceLayout,
+    MAX_POOLED_STAGING_BUFFERS, MAX_POOLED_STAGING_BYTES, XboxTextureLayout,
+    XboxTextureStagingReaper, XboxTextureSubresourceLayout,
 };
+pub(crate) use xbox_texture::{XboxTextureGuestBacking, compute_xbox_texture_layout};
 
 /// Underlying Gantry resource handle.
 #[derive(Clone, Copy, Debug)]

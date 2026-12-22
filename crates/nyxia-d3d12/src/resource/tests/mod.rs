@@ -54,6 +54,9 @@ struct RecordingState {
     wait_fence_calls: Vec<(FenceId, u64)>,
     override_fence_value: Option<u64>,
     fail_wait_fence: bool,
+    fail_next_create_buffer: bool,
+    fail_next_map: bool,
+    fail_next_submit: bool,
 }
 
 struct RecordingHost {
@@ -91,6 +94,13 @@ impl HostGpu for RecordingHost {
         self.inner.features()
     }
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.fail_next_create_buffer {
+                st.fail_next_create_buffer = false;
+                return Err(GpuError::OutOfMemory);
+            }
+        }
         let id = self.inner.create_buffer(desc)?;
         self.state.lock().unwrap().created_buffers.push(id);
         Ok(id)
@@ -109,6 +119,10 @@ impl HostGpu for RecordingHost {
         let mut st = self.state.lock().unwrap();
         st.map_calls.push((buffer, offset, size));
         st.events.push("host_map");
+        if st.fail_next_map {
+            st.fail_next_map = false;
+            return Err(GpuError::DeviceLost);
+        }
         if st.fail_buffers.contains(&buffer) {
             return Err(GpuError::DeviceLost);
         }
@@ -330,7 +344,13 @@ impl HostGpu for RecordingHost {
         self.inner.fence_value(fence)
     }
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
-        self.state.lock().unwrap().submit_count += 1;
+        let mut st = self.state.lock().unwrap();
+        st.submit_count += 1;
+        if st.fail_next_submit {
+            st.fail_next_submit = false;
+            return Err(GpuError::DeviceLost);
+        }
+        drop(st);
         self.inner.submit(desc)
     }
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
