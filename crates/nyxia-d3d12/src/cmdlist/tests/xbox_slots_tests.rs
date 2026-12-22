@@ -504,19 +504,16 @@ fn xbox_slot_70_om_set_depth_bounds_validates_forwards_persists_replays_and_clea
         ]
     );
 
-    // Invalid inputs (NaN, out-of-range, infinities, inverted) and null/unregistered `this`
+    // Non-NaN out-of-range inputs (including infinities) and null/unregistered `this`
     // are ignored cleanly without mutating state, calling host, or latching `last_error`.
     let before_invalid = host.captured_depth_bounds.lock().unwrap().len();
     unsafe {
         slot70(std::ptr::null_mut(), 0.0, 1.0);
         slot70(0xDEAD_BEEFusize as *mut c_void, 0.0, 1.0);
-        slot70(cl_ptr, f32::NAN, 1.0);
-        slot70(cl_ptr, 0.0, f32::NAN);
         slot70(cl_ptr, -0.01, 0.5);
         slot70(cl_ptr, 0.0, 1.01);
         slot70(cl_ptr, f32::NEG_INFINITY, 1.0);
         slot70(cl_ptr, 0.0, f32::INFINITY);
-        slot70(cl_ptr, 0.8, 0.2);
     }
     assert_eq!(
         host.captured_depth_bounds.lock().unwrap().len(),
@@ -637,6 +634,129 @@ fn xbox_slot_70_om_set_depth_bounds_validates_forwards_persists_replays_and_clea
             .expect("graphics after clear");
         assert!(!host.ops_for(gfx_after_clear).contains(&"set_depth_bounds"));
     }
+}
+
+#[test]
+fn xbox_slot_70_om_set_depth_bounds_converts_nan_to_zero_and_clears_inverted_ranges() {
+    let host = Arc::new(ReplayTestHost::new().with_dynamic_om_features());
+    let dyn_host: Arc<dyn HostGpu> = host.clone();
+
+    let cl = new_xbox_command_list(
+        Arc::clone(&dyn_host),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(RwLock::new(HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox direct cmdlist");
+    let cl_ptr = cl.as_void_ptr();
+    let vtbl_words = unsafe { *(cl_ptr as *const *const usize) };
+    let slot70: OmSetDepthBoundsFn = unsafe { std::mem::transmute(*vtbl_words.add(70)) };
+    let gfx_cmd = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .active_segment()
+        .unwrap()
+        .id;
+
+    // 1. D3D12 NaN-to-0 conversion replaces any prior restrictive range, forwards, and replays.
+    unsafe {
+        slot70(cl_ptr, 0.4, 0.6);
+        slot70(cl_ptr, f32::NAN, 1.0);
+        slot70(cl_ptr, f32::NAN, f32::NAN);
+        slot70(cl_ptr, 0.0, f32::NAN);
+    }
+    assert_eq!(
+        *host.captured_depth_bounds.lock().unwrap(),
+        vec![
+            (gfx_cmd, 0.4, 0.6),
+            (gfx_cmd, 0.0, 1.0),
+            (gfx_cmd, 0.0, 0.0),
+            (gfx_cmd, 0.0, 0.0),
+        ]
+    );
+    assert_eq!(
+        cl.state.recording.lock().unwrap().depth_bounds,
+        Some((0.0, 0.0))
+    );
+
+    // NaN paired with an out-of-range finite bound (`(NaN, 1.5)` -> `(0.0, 1.5)`) is ignored
+    // without mutating persisted state or calling the host.
+    let count_before_oob = host.captured_depth_bounds.lock().unwrap().len();
+    unsafe {
+        slot70(cl_ptr, f32::NAN, 1.5);
+    }
+    assert_eq!(
+        host.captured_depth_bounds.lock().unwrap().len(),
+        count_before_oob
+    );
+    assert_eq!(
+        cl.state.recording.lock().unwrap().depth_bounds,
+        Some((0.0, 0.0))
+    );
+
+    // Converted NaN range `(0.0, 0.0)` persists and replays across Compute -> Graphics switches.
+    let gfx_cmd2 = {
+        let mut rec = cl.state.recording.lock().unwrap();
+        let _ = rec.ensure_segment_kind(&*dyn_host, CommandListKind::Compute);
+        rec.ensure_segment_kind(&*dyn_host, CommandListKind::Graphics)
+            .expect("graphics segment 2")
+    };
+    assert_eq!(
+        host.captured_depth_bounds.lock().unwrap().last().copied(),
+        Some((gfx_cmd2, 0.0, 0.0))
+    );
+
+    // 2. Inverted post-conversion ranges (`(0.8, 0.2)` and `(0.5, NaN)` -> `(0.5, 0.0)`) clear
+    // stale persisted bounds rather than retaining them, without calling host or latching errors.
+    unsafe {
+        slot70(cl_ptr, 0.2, 0.8);
+    }
+    let count_before_inverted = host.captured_depth_bounds.lock().unwrap().len();
+    unsafe {
+        slot70(cl_ptr, 0.8, 0.2);
+    }
+    assert_eq!(
+        host.captured_depth_bounds.lock().unwrap().len(),
+        count_before_inverted
+    );
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        assert_eq!(rec.depth_bounds, None);
+        assert!(rec.last_error.is_none());
+        let _ = rec.ensure_segment_kind(&*dyn_host, CommandListKind::Compute);
+        let gfx_cmd3 = rec
+            .ensure_segment_kind(&*dyn_host, CommandListKind::Graphics)
+            .expect("graphics segment 3");
+        assert!(!host.ops_for(gfx_cmd3).contains(&"set_depth_bounds"));
+    }
+
+    // `(min > 0, NaN)` converts to inverted `(min, 0.0)` and likewise clears stale bounds.
+    unsafe {
+        slot70(cl_ptr, 0.3, 0.7);
+    }
+    let count_before_min_nan = host.captured_depth_bounds.lock().unwrap().len();
+    unsafe {
+        slot70(cl_ptr, 0.5, f32::NAN);
+    }
+    assert_eq!(
+        host.captured_depth_bounds.lock().unwrap().len(),
+        count_before_min_nan
+    );
+    {
+        let mut rec = cl.state.recording.lock().unwrap();
+        assert_eq!(rec.depth_bounds, None);
+        assert!(rec.last_error.is_none());
+        let _ = rec.ensure_segment_kind(&*dyn_host, CommandListKind::Compute);
+        let gfx_cmd4 = rec
+            .ensure_segment_kind(&*dyn_host, CommandListKind::Graphics)
+            .expect("graphics segment 4");
+        assert!(!host.ops_for(gfx_cmd4).contains(&"set_depth_bounds"));
+    }
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
 }
 
 #[test]

@@ -501,12 +501,15 @@ pub(super) struct Recording {
     pub(super) stencil_ref: Option<u32>,
     pub(super) blend_factor: Option<[f32; 4]>,
     /// Persisted dynamic depth-bounds range `[min_depth, max_depth]` set via Xbox slot 70
-    /// (`OMSetDepthBounds`). Replayed on graphics-segment creation and render-pass open when
-    /// `host.features().depth_bounds` is enabled, and cleared on `Reset`/`ClearState`.
+    /// (`OMSetDepthBounds`). Always holds a Gantry-valid range (`0.0 <= min <= max <= 1.0`, after
+    /// D3D12 `NaN -> 0.0` conversion); inverted post-conversion ranges clear this field to `None`
+    /// so stale bounds are never replayed. Replayed on graphics-segment creation and render-pass
+    /// open when `host.features().depth_bounds` is enabled, and cleared on `Reset`/`ClearState`.
     ///
     /// Residual limitation: graphics PSO streams whose `DEPTH_STENCIL1` sets
     /// `depth_bounds_test_enable != 0` are still rejected as `unsupported_depth_bounds` in
-    /// `device::pipelines`, so end-to-end depth-bounds clipping awaits that follow-up PSO work.
+    /// `device::pipelines`, so end-to-end depth-bounds clipping (including fail-all blanking for
+    /// inverted ranges) awaits that follow-up PSO work.
     pub(super) depth_bounds: Option<(f32, f32)>,
     pub(super) vertex_buffers: Vec<(u32, Vec<VertexBufferView>)>,
     pub(super) guest_vertex_buffers: BTreeMap<u32, (VertexBufferView, D3D12_VERTEX_BUFFER_VIEW)>,

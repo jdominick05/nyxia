@@ -1066,17 +1066,27 @@ nyxia_guest_fn! {
 /// Xbox-origin `ID3D12GraphicsCommandList1::OMSetDepthBounds` handler (slot 70, offset `0x230`).
 ///
 /// Exact Win64 ABI `(this, min_depth: f32, max_depth: f32)` where `min_depth`/`max_depth` arrive
-/// in `xmm1`/`xmm2`. Validates `[min_depth, max_depth]` via Gantry's [`check_depth_bounds_range`]
-/// (rejecting NaN, out-of-range, and inverted bounds silently without latching a recording error).
-/// Persists valid bounds on `Recording::depth_bounds`, forwards immediately to
-/// `HostGpu::set_depth_bounds` when on an active graphics segment and
-/// `host.features().depth_bounds` is enabled, and replays across graphics-segment switches and
-/// render-pass opens (`Recording::replay_dynamic_om_state`), clearing on `Reset`/`ClearState`.
+/// in `xmm1`/`xmm2`. Input mapping follows public D3D12 semantics above Gantry's narrower
+/// [`check_depth_bounds_range`] contract:
+/// - `NaN` values silently convert to `0.0` for both `min_depth` and `max_depth` before range
+///   validation (so `(NaN, 1.0)` becomes `(0.0, 1.0)` and `(NaN, NaN)` becomes `(0.0, 0.0)`).
+/// - Non-`NaN` out-of-range bounds (`< 0.0`, `> 1.0`, or `±inf`) are ignored cleanly without
+///   mutating `Recording::depth_bounds`, calling `HostGpu`, or latching `rec.last_error`.
+/// - Valid ranges (`0.0 <= min_depth <= max_depth <= 1.0`) persist on `Recording::depth_bounds`,
+///   forward immediately to `HostGpu::set_depth_bounds` when on an active graphics segment and
+///   `host.features().depth_bounds` is enabled, and replay across graphics-segment switches and
+///   render-pass opens (`Recording::replay_dynamic_om_state`), clearing on `Reset`/`ClearState`.
+/// - Inverted post-conversion ranges (`min_depth > max_depth`, including `(min > 0.0, NaN)` ->
+///   `(min, 0.0)`) cannot be forwarded through Gantry (`check_depth_bounds_range` refuses
+///   `min > max`); as an interim policy, they clear `Recording::depth_bounds = None` (preventing
+///   stale previously-persisted bounds from being retained or replayed) without calling `HostGpu`
+///   or latching `rec.last_error`.
 ///
 /// Residual limitation: pipelines whose `DEPTH_STENCIL1` stream subobject sets
 /// `depth_bounds_test_enable != 0` are still rejected as `unsupported_depth_bounds` in
 /// `device::pipelines`, and Gantry's `set_depth_bounds` takes effect only when the bound pipeline
-/// enables the depth-bounds test; end-to-end depth-bounds clipping is tracked as a follow-up.
+/// enables the depth-bounds test; end-to-end depth-bounds clipping (including fail-all draw
+/// blanking for inverted ranges) awaits that follow-up PSO work.
 pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_70(
     this: *mut c_void,
     min_depth: f32,
@@ -1085,7 +1095,11 @@ pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_70(
     if !is_active_cmdlist(this) {
         return;
     }
-    if check_depth_bounds_range(min_depth, max_depth).is_err() {
+    // Public D3D12 `OMSetDepthBounds` converts `NaN` bounds to `0.0` for both parameters.
+    let min_depth = if min_depth.is_nan() { 0.0 } else { min_depth };
+    let max_depth = if max_depth.is_nan() { 0.0 } else { max_depth };
+    // Ignore finite/infinite out-of-range bounds cleanly without mutating state or latching errors.
+    if !(0.0..=1.0).contains(&min_depth) || !(0.0..=1.0).contains(&max_depth) {
         return;
     }
     // SAFETY: `is_active_cmdlist(this)` confirmed a live registered command list pointer.
@@ -1098,6 +1112,13 @@ pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_70(
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if rec.closed {
+        return;
+    }
+    // After NaN->0 conversion and `[0.0, 1.0]` check, `check_depth_bounds_range` fails strictly
+    // for inverted ranges (`min_depth > max_depth`). Clear any stale persisted bounds rather than
+    // retaining the previous range across segments/passes.
+    if check_depth_bounds_range(min_depth, max_depth).is_err() {
+        rec.depth_bounds = None;
         return;
     }
     rec.depth_bounds = Some((min_depth, max_depth));
