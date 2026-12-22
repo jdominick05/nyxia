@@ -1,14 +1,17 @@
-//! Clean-room `XGameSave` provider (`IXGameSaveProvider`) backed by an in-memory
-//! per-process store keyed by `(SCID, XUID)`.
+//! Clean-room `XGameSave` provider (`IXGameSaveProvider`) keyed by `(SCID, XUID)`.
 //!
-//! Saves live strictly in memory for the lifetime of the current process; they do
-//! not persist across process restarts and are intentionally decoupled from
-//! host-backed `p:\` persistent local storage.
+//! Saves run strictly in memory by default (`None` persistence root). When a host
+//! root is configured via [`enter_gamesave_root`], containers are lazily loaded and
+//! atomically persisted using hashed ASCII filenames and a versioned binary format
+//! that never embeds raw guest names in host paths.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CString, c_void};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::mem::size_of;
-use std::sync::atomic::AtomicU32;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -332,7 +335,7 @@ struct SaveKey {
     xuid: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ContainerEntry {
     display_name: String,
     blobs: BTreeMap<String, Vec<u8>>,
@@ -394,6 +397,8 @@ impl UpdateState {
 
 struct GameSaveTables {
     next_id: usize,
+    storage_root: Option<PathBuf>,
+    loaded_partitions: HashSet<SaveKey>,
     partitions: HashMap<SaveKey, StorePartition>,
     providers: HashMap<usize, SaveKey>,
     containers: HashMap<usize, ContainerState>,
@@ -404,6 +409,8 @@ impl GameSaveTables {
     fn new() -> Self {
         Self {
             next_id: 0x4753_0001,
+            storage_root: None,
+            loaded_partitions: HashSet::new(),
             partitions: HashMap::new(),
             providers: HashMap::new(),
             containers: HashMap::new(),
@@ -416,10 +423,657 @@ impl GameSaveTables {
         self.next_id = self.next_id.wrapping_add(1).max(0x4753_0001);
         id
     }
+
+    fn set_storage_root(&mut self, root: Option<PathBuf>) -> Option<PathBuf> {
+        let prev = self.storage_root.clone();
+        if self.storage_root != root {
+            self.storage_root = root;
+            self.partitions.clear();
+            self.loaded_partitions.clear();
+        }
+        prev
+    }
+
+    /// Lazily load all valid persisted containers for `key` from the active root, if any.
+    ///
+    /// Called before every partition read, quota query, commit, or delete while holding
+    /// the `GAMESAVE` mutex so cached state always reflects disk contents.
+    fn ensure_partition_loaded(&mut self, key: &SaveKey) {
+        if self.loaded_partitions.contains(key) {
+            return;
+        }
+        self.loaded_partitions.insert(key.clone());
+        let Some(root) = self.storage_root.as_deref() else {
+            return;
+        };
+        let loaded = load_partition_from_disk(root, key);
+        self.partitions.entry(key.clone()).or_insert(loaded);
+    }
 }
 
 static GAMESAVE: LazyLock<Mutex<GameSaveTables>> =
     LazyLock::new(|| Mutex::new(GameSaveTables::new()));
+
+/// RAII guard that configures the process-global `XGameSave` host persistence root
+/// and restores the previous root when dropped.
+///
+/// Whenever the active root changes, cached in-memory partitions are cleared so data
+/// from one root never leaks into another.
+#[must_use = "dropping GameSaveRootGuard immediately restores the previous XGameSave root"]
+pub struct GameSaveRootGuard {
+    prev_root: Option<PathBuf>,
+}
+
+impl Drop for GameSaveRootGuard {
+    fn drop(&mut self) {
+        let prev = self.prev_root.take();
+        let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.set_storage_root(prev);
+    }
+}
+
+/// Configure the process-global `XGameSave` host persistence root for the lifetime
+/// of the returned [`GameSaveRootGuard`].
+///
+/// Passing `None` keeps `XGameSave` strictly in memory with zero host disk I/O.
+pub fn enter_gamesave_root(root: Option<PathBuf>) -> GameSaveRootGuard {
+    let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_root = guard.set_storage_root(root);
+    GameSaveRootGuard { prev_root }
+}
+
+// -----------------------------------------------------------------------------
+// On-disk persistence (pure `std`, stable SHA-256 keys, atomic container files)
+// -----------------------------------------------------------------------------
+
+const GAMESAVE_FILE_MAGIC: [u8; 8] = *b"NXGSAVE1";
+const GAMESAVE_FILE_VERSION: u32 = 1;
+const GAMESAVE_HEADER_LEN: usize = 24;
+const GAMESAVE_BODY_FIXED_LEN: usize = 32; // scid_len(4)+xuid(8)+cname_len(4)+dname_len(4)+mtime(8)+blob_count(4)
+const GAMESAVE_MAX_CONTAINER_BLOBS: usize = 65_536;
+const GAMESAVE_KEY_HEX_BYTES: usize = 16; // 32 lowercase ASCII hex chars (128-bit)
+const GAMESAVE_MAX_TEMP_ATTEMPTS: usize = 64;
+const GAMESAVE_MAX_BODY_LEN: u64 = (GAMESAVE_BODY_FIXED_LEN as u64)
+    + (MAX_SCID_LEN as u64)
+    + (XGAMESAVE_MAX_CONTAINER_NAME_LEN as u64)
+    + (MAX_DISPLAY_NAME_LEN as u64)
+    + (GAMESAVE_MAX_CONTAINER_BLOBS as u64) * (8 + MAX_BLOB_NAME_LEN as u64)
+    + XGAMESAVE_DEFAULT_QUOTA_BYTES;
+const GAMESAVE_MAX_FILE_LEN: u64 = (GAMESAVE_HEADER_LEN as u64) + GAMESAVE_MAX_BODY_LEN;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+static FAIL_NEXT_PERSIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 9 + 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w[..16].iter_mut().enumerate() {
+            let off = i * 4;
+            *word =
+                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hex_prefix_lower(bytes: &[u8], count: usize) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let n = count.min(bytes.len());
+    let mut out = String::with_capacity(n * 2);
+    for &b in &bytes[..n] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn partition_key_hex(key: &SaveKey) -> String {
+    let mut input = Vec::with_capacity(32 + key.scid.len() + 16);
+    input.extend_from_slice(b"nyxia-xgamesave-partition-v1\0");
+    input.extend_from_slice(&(key.scid.len() as u64).to_le_bytes());
+    input.extend_from_slice(key.scid.as_bytes());
+    input.extend_from_slice(&key.xuid.to_le_bytes());
+    hex_prefix_lower(&sha256(&input), GAMESAVE_KEY_HEX_BYTES)
+}
+
+fn container_key_hex(key: &SaveKey, container_name: &str) -> String {
+    let mut input = Vec::with_capacity(48 + key.scid.len() + container_name.len());
+    input.extend_from_slice(b"nyxia-xgamesave-container-v1\0");
+    input.extend_from_slice(&(key.scid.len() as u64).to_le_bytes());
+    input.extend_from_slice(key.scid.as_bytes());
+    input.extend_from_slice(&key.xuid.to_le_bytes());
+    input.extend_from_slice(&(container_name.len() as u64).to_le_bytes());
+    input.extend_from_slice(container_name.as_bytes());
+    hex_prefix_lower(&sha256(&input), GAMESAVE_KEY_HEX_BYTES)
+}
+
+fn partition_dir_path(root: &Path, key: &SaveKey) -> PathBuf {
+    root.join(format!("p_{}", partition_key_hex(key)))
+}
+
+fn container_file_path(root: &Path, key: &SaveKey, container_name: &str) -> PathBuf {
+    partition_dir_path(root, key).join(format!("c_{}.gs", container_key_hex(key, container_name)))
+}
+
+fn trace_gamesave_persist_diag(op: &str, reason: &str) {
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!("XGameSave persistence {op} (reason={reason})"));
+    }
+}
+
+fn serialize_container_file(
+    key: &SaveKey,
+    container_name: &str,
+    entry: &ContainerEntry,
+) -> Result<Vec<u8>, &'static str> {
+    if key.scid.is_empty()
+        || key.scid.len() > MAX_SCID_LEN
+        || !is_valid_container_name(container_name)
+        || entry.display_name.len() > MAX_DISPLAY_NAME_LEN
+        || entry.blobs.len() > GAMESAVE_MAX_CONTAINER_BLOBS
+    {
+        return Err("invalid_metadata");
+    }
+    let mut total_blob_bytes = 0u64;
+    for (blob_name, blob_data) in &entry.blobs {
+        if blob_name.is_empty() || blob_name.len() > MAX_BLOB_NAME_LEN {
+            return Err("invalid_blob_name");
+        }
+        if blob_data.len() > u32::MAX as usize {
+            return Err("blob_too_large");
+        }
+        total_blob_bytes = total_blob_bytes.saturating_add(blob_data.len() as u64);
+        if total_blob_bytes > XGAMESAVE_DEFAULT_QUOTA_BYTES {
+            return Err("quota_exceeded");
+        }
+    }
+
+    let mut body = Vec::with_capacity(
+        GAMESAVE_BODY_FIXED_LEN
+            + key.scid.len()
+            + container_name.len()
+            + entry.display_name.len()
+            + entry
+                .blobs
+                .iter()
+                .map(|(n, d)| 8 + n.len() + d.len())
+                .sum::<usize>(),
+    );
+    body.extend_from_slice(&(key.scid.len() as u32).to_le_bytes());
+    body.extend_from_slice(&key.xuid.to_le_bytes());
+    body.extend_from_slice(&(container_name.len() as u32).to_le_bytes());
+    body.extend_from_slice(&(entry.display_name.len() as u32).to_le_bytes());
+    body.extend_from_slice(&entry.last_modified_time.to_le_bytes());
+    body.extend_from_slice(&(entry.blobs.len() as u32).to_le_bytes());
+    body.extend_from_slice(key.scid.as_bytes());
+    body.extend_from_slice(container_name.as_bytes());
+    body.extend_from_slice(entry.display_name.as_bytes());
+    for (blob_name, blob_data) in &entry.blobs {
+        body.extend_from_slice(&(blob_name.len() as u32).to_le_bytes());
+        body.extend_from_slice(&(blob_data.len() as u32).to_le_bytes());
+        body.extend_from_slice(blob_name.as_bytes());
+        body.extend_from_slice(blob_data);
+    }
+
+    let crc = crc32_ieee(&body);
+    let mut out = Vec::with_capacity(GAMESAVE_HEADER_LEN + body.len());
+    out.extend_from_slice(&GAMESAVE_FILE_MAGIC);
+    out.extend_from_slice(&GAMESAVE_FILE_VERSION.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+fn read_u32_le(buf: &[u8], pos: &mut usize) -> Result<u32, &'static str> {
+    let end = pos.checked_add(4).ok_or("malformed_payload")?;
+    let slice = buf.get(*pos..end).ok_or("malformed_payload")?;
+    *pos = end;
+    Ok(u32::from_le_bytes(
+        slice.try_into().map_err(|_| "malformed_payload")?,
+    ))
+}
+
+fn read_u64_le(buf: &[u8], pos: &mut usize) -> Result<u64, &'static str> {
+    let end = pos.checked_add(8).ok_or("malformed_payload")?;
+    let slice = buf.get(*pos..end).ok_or("malformed_payload")?;
+    *pos = end;
+    Ok(u64::from_le_bytes(
+        slice.try_into().map_err(|_| "malformed_payload")?,
+    ))
+}
+
+fn read_i64_le(buf: &[u8], pos: &mut usize) -> Result<i64, &'static str> {
+    let end = pos.checked_add(8).ok_or("malformed_payload")?;
+    let slice = buf.get(*pos..end).ok_or("malformed_payload")?;
+    *pos = end;
+    Ok(i64::from_le_bytes(
+        slice.try_into().map_err(|_| "malformed_payload")?,
+    ))
+}
+
+fn read_utf8_field(buf: &[u8], pos: &mut usize, len: usize) -> Result<String, &'static str> {
+    let end = pos.checked_add(len).ok_or("malformed_payload")?;
+    let slice = buf.get(*pos..end).ok_or("malformed_payload")?;
+    *pos = end;
+    let s = std::str::from_utf8(slice).map_err(|_| "invalid_utf8")?;
+    Ok(s.to_owned())
+}
+
+fn parse_container_file(
+    path: &Path,
+    expected_key: &SaveKey,
+) -> Result<(String, ContainerEntry), &'static str> {
+    let mut file = fs::File::open(path).map_err(|_| "io_error")?;
+    let file_len = file.metadata().map_err(|_| "io_error")?.len();
+    if file_len < GAMESAVE_HEADER_LEN as u64 {
+        return Err("truncated_header");
+    }
+    if file_len > GAMESAVE_MAX_FILE_LEN {
+        return Err("file_too_large");
+    }
+
+    let mut header = [0u8; GAMESAVE_HEADER_LEN];
+    file.read_exact(&mut header)
+        .map_err(|_| "truncated_header")?;
+    if header[0..8] != GAMESAVE_FILE_MAGIC {
+        return Err("invalid_magic");
+    }
+    let version = u32::from_le_bytes(header[8..12].try_into().unwrap_or([0; 4]));
+    if version != GAMESAVE_FILE_VERSION {
+        return Err("unsupported_version");
+    }
+    let expected_crc = u32::from_le_bytes(header[12..16].try_into().unwrap_or([0; 4]));
+    let body_len = u64::from_le_bytes(header[16..24].try_into().unwrap_or([0; 8]));
+    if body_len > GAMESAVE_MAX_BODY_LEN || body_len < GAMESAVE_BODY_FIXED_LEN as u64 {
+        return Err("invalid_body_length");
+    }
+    if (GAMESAVE_HEADER_LEN as u64).checked_add(body_len) != Some(file_len) {
+        return Err("length_mismatch");
+    }
+
+    let body_len_usize = usize::try_from(body_len).map_err(|_| "file_too_large")?;
+    let mut body = vec![0u8; body_len_usize];
+    file.read_exact(&mut body).map_err(|_| "truncated_body")?;
+    if crc32_ieee(&body) != expected_crc {
+        return Err("checksum_mismatch");
+    }
+
+    let mut pos = 0usize;
+    let scid_len = read_u32_le(&body, &mut pos)? as usize;
+    let xuid = read_u64_le(&body, &mut pos)?;
+    let container_name_len = read_u32_le(&body, &mut pos)? as usize;
+    let display_name_len = read_u32_le(&body, &mut pos)? as usize;
+    let last_modified_time = read_i64_le(&body, &mut pos)?;
+    let blob_count = read_u32_le(&body, &mut pos)? as usize;
+
+    if scid_len == 0
+        || scid_len > MAX_SCID_LEN
+        || container_name_len == 0
+        || container_name_len > XGAMESAVE_MAX_CONTAINER_NAME_LEN
+        || display_name_len > MAX_DISPLAY_NAME_LEN
+        || blob_count > GAMESAVE_MAX_CONTAINER_BLOBS
+    {
+        return Err("field_bounds_exceeded");
+    }
+
+    let scid = read_utf8_field(&body, &mut pos, scid_len)?;
+    let container_name = read_utf8_field(&body, &mut pos, container_name_len)?;
+    let display_name = read_utf8_field(&body, &mut pos, display_name_len)?;
+
+    if scid != expected_key.scid || xuid != expected_key.xuid {
+        return Err("identity_mismatch");
+    }
+    if !is_valid_container_name(&container_name) {
+        return Err("invalid_container_name");
+    }
+
+    let mut blobs = BTreeMap::new();
+    let mut total_blob_bytes = 0u64;
+    for _ in 0..blob_count {
+        let name_len = read_u32_le(&body, &mut pos)? as usize;
+        let data_len = read_u32_le(&body, &mut pos)? as usize;
+        if name_len == 0 || name_len > MAX_BLOB_NAME_LEN {
+            return Err("invalid_blob_name");
+        }
+        total_blob_bytes = total_blob_bytes
+            .checked_add(data_len as u64)
+            .ok_or("quota_exceeded")?;
+        if total_blob_bytes > XGAMESAVE_DEFAULT_QUOTA_BYTES {
+            return Err("quota_exceeded");
+        }
+        let blob_name = read_utf8_field(&body, &mut pos, name_len)?;
+        let data_end = pos.checked_add(data_len).ok_or("malformed_payload")?;
+        let data_slice = body.get(pos..data_end).ok_or("malformed_payload")?;
+        pos = data_end;
+        if blobs.contains_key(&blob_name) {
+            return Err("duplicate_blob_name");
+        }
+        blobs.insert(blob_name, data_slice.to_vec());
+    }
+    if pos != body.len() {
+        return Err("trailing_bytes");
+    }
+
+    Ok((
+        container_name,
+        ContainerEntry {
+            display_name,
+            blobs,
+            last_modified_time,
+        },
+    ))
+}
+
+fn verify_existing_container_identity(
+    path: &Path,
+    expected_key: &SaveKey,
+    expected_container_name: &str,
+) -> Result<(), &'static str> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("io_error"),
+    };
+    if !meta.is_file() {
+        // Let atomic rename fail cleanly (exercising temp cleanup) for non-file destinations.
+        return Ok(());
+    }
+    let (existing_name, _) = parse_container_file(path, expected_key)?;
+    if existing_name != expected_container_name {
+        return Err("identity_mismatch");
+    }
+    Ok(())
+}
+
+fn load_partition_from_disk(root: &Path, key: &SaveKey) -> StorePartition {
+    let mut partition = StorePartition::default();
+    let dir = partition_dir_path(root, key);
+    let entries = match fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return partition,
+        Err(_) => {
+            trace_gamesave_persist_diag("load_dir", "io_error");
+            return partition;
+        }
+    };
+    let mut used_bytes = 0u64;
+    for item in entries {
+        let Ok(entry) = item else {
+            trace_gamesave_persist_diag("load_entry", "io_error");
+            continue;
+        };
+        let path = entry.path();
+        let is_gs = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext == "gs");
+        if !is_gs {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            trace_gamesave_persist_diag("load_entry", "io_error");
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        match parse_container_file(&path, key) {
+            Ok((container_name, container_entry)) => {
+                let expected_path = container_file_path(root, key, &container_name);
+                if path.file_name() != expected_path.file_name() {
+                    trace_gamesave_persist_diag("skip", "filename_identity_mismatch");
+                    continue;
+                }
+                let entry_size = container_entry.total_size();
+                if used_bytes.saturating_add(entry_size) > XGAMESAVE_DEFAULT_QUOTA_BYTES {
+                    trace_gamesave_persist_diag("skip", "quota_exceeded");
+                    continue;
+                }
+                used_bytes = used_bytes.saturating_add(entry_size);
+                partition.containers.insert(container_name, container_entry);
+            }
+            Err(reason) => {
+                trace_gamesave_persist_diag("skip", reason);
+            }
+        }
+    }
+    partition
+}
+
+fn write_container_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+    #[cfg(test)]
+    if FAIL_NEXT_PERSIST.swap(false, Ordering::SeqCst) {
+        return Err("injected_write_failure");
+    }
+    let Some(parent) = path.parent() else {
+        return Err("invalid_path");
+    };
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err("invalid_path");
+    };
+    fs::create_dir_all(parent).map_err(|_| "create_dir_failed")?;
+
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..GAMESAVE_MAX_TEMP_ATTEMPTS {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(f) => {
+                created = Some((f, tmp_path));
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err("temp_create_failed"),
+        }
+    }
+    let Some((mut tmp_file, tmp_path)) = created else {
+        return Err("temp_create_exhausted");
+    };
+
+    if tmp_file.write_all(bytes).is_err() {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err("temp_write_failed");
+    }
+    if tmp_file.sync_all().is_err() {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err("temp_sync_failed");
+    }
+    let expected_len = bytes.len() as u64;
+    let actual_len = match tmp_file.metadata() {
+        Ok(m) => m.len(),
+        Err(_) => {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err("temp_stat_failed");
+        }
+    };
+    if actual_len != expected_len {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err("temp_size_mismatch");
+    }
+    drop(tmp_file);
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("rename_failed");
+    }
+    Ok(())
+}
+
+fn persist_container_to_disk(
+    root: &Path,
+    key: &SaveKey,
+    container_name: &str,
+    entry: &ContainerEntry,
+) -> Result<(), &'static str> {
+    let dest = container_file_path(root, key, container_name);
+    verify_existing_container_identity(&dest, key, container_name)?;
+    let bytes = serialize_container_file(key, container_name, entry)?;
+    write_container_file_atomic(&dest, &bytes)
+}
+
+fn delete_container_from_disk(
+    root: &Path,
+    key: &SaveKey,
+    container_name: &str,
+) -> Result<(), &'static str> {
+    let dest = container_file_path(root, key, container_name);
+    match fs::remove_file(&dest) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("remove_failed"),
+    }
+}
 
 struct ContainerSnapshot {
     name: CString,
@@ -675,11 +1329,12 @@ fn snapshot_containers(
     if provider.is_null() {
         return Err(E_HANDLE);
     }
-    let guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(key) = guard.providers.get(&(provider as usize)) else {
+    let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(key) = guard.providers.get(&(provider as usize)).cloned() else {
         return Err(E_HANDLE);
     };
-    let Some(partition) = guard.partitions.get(key) else {
+    guard.ensure_partition_loaded(&key);
+    let Some(partition) = guard.partitions.get(&key) else {
         return Ok(Vec::new());
     };
     let mut snapshots = Vec::new();
@@ -717,7 +1372,15 @@ fn snapshot_blobs(
     if container.is_null() {
         return Err(E_HANDLE);
     }
-    let guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(key) = guard
+        .containers
+        .get(&(container as usize))
+        .map(|s| s.key.clone())
+    else {
+        return Err(E_HANDLE);
+    };
+    guard.ensure_partition_loaded(&key);
     let Some(state) = guard.containers.get(&(container as usize)) else {
         return Err(E_HANDLE);
     };
@@ -784,7 +1447,15 @@ unsafe fn resolve_requested_blobs(
         names.push(name);
     }
 
-    let guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(key) = guard
+        .containers
+        .get(&(container as usize))
+        .map(|s| s.key.clone())
+    else {
+        return Err(E_HANDLE);
+    };
+    guard.ensure_partition_loaded(&key);
     let Some(state) = guard.containers.get(&(container as usize)) else {
         return Err(E_HANDLE);
     };
@@ -838,6 +1509,7 @@ fn alloc_provider_for_user(
     }
     let key = SaveKey { scid, xuid };
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.ensure_partition_loaded(&key);
     let id = guard.alloc_id();
     guard.partitions.entry(key.clone()).or_default();
     guard.providers.insert(id, key);
@@ -848,13 +1520,14 @@ fn query_remaining_quota(provider: XGameSaveProviderHandle) -> Result<i64, i32> 
     if provider.is_null() {
         return Err(E_HANDLE);
     }
-    let guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(key) = guard.providers.get(&(provider as usize)) else {
+    let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(key) = guard.providers.get(&(provider as usize)).cloned() else {
         return Err(E_HANDLE);
     };
+    guard.ensure_partition_loaded(&key);
     let remaining = guard
         .partitions
-        .get(key)
+        .get(&key)
         .map_or(XGAMESAVE_DEFAULT_QUOTA_BYTES as i64, |p| {
             p.remaining_quota()
         });
@@ -866,19 +1539,25 @@ fn commit_update(update_context: XGameSaveUpdateHandle) -> i32 {
         return E_HANDLE;
     }
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(update) = guard.updates.get(&(update_context as usize)) else {
-        return E_HANDLE;
+    let (key, container_name) = {
+        let Some(update) = guard.updates.get(&(update_context as usize)) else {
+            return E_HANDLE;
+        };
+        if update.submitted {
+            return E_INVALIDARG;
+        }
+        if update.staged_write_bytes() > XGAMESAVE_MAX_UPDATE_SIZE_BYTES {
+            return E_GS_UPDATE_TOO_BIG;
+        }
+        (update.key.clone(), update.container_name.clone())
     };
-    if update.submitted {
-        return E_INVALIDARG;
-    }
-    if update.staged_write_bytes() > XGAMESAVE_MAX_UPDATE_SIZE_BYTES {
-        return E_GS_UPDATE_TOO_BIG;
-    }
 
-    let key = update.key.clone();
-    let container_name = update.container_name.clone();
-    let (used_bytes, delta_bytes) = {
+    guard.ensure_partition_loaded(&key);
+
+    let proposed = {
+        let Some(update) = guard.updates.get(&(update_context as usize)) else {
+            return E_HANDLE;
+        };
         let partition = guard.partitions.get(&key);
         let used = partition.map_or(0u64, StorePartition::used_bytes);
         let existing_container = partition.and_then(|p| p.containers.get(&container_name));
@@ -893,48 +1572,56 @@ fn commit_update(update_context: XGameSaveUpdateHandle) -> i32 {
             };
             delta += (new_len as i128) - (old_len as i128);
         }
-        (used, delta)
-    };
+        if (used as i128) + delta > (XGAMESAVE_DEFAULT_QUOTA_BYTES as i128) {
+            return E_GS_QUOTA_EXCEEDED;
+        }
 
-    if (used_bytes as i128) + delta_bytes > (XGAMESAVE_DEFAULT_QUOTA_BYTES as i128) {
-        return E_GS_QUOTA_EXCEEDED;
-    }
-
-    // Take ownership of the staged ops and mark submitted before mutating the store.
-    let (display_name, ops) = {
-        let Some(update_mut) = guard.updates.get_mut(&(update_context as usize)) else {
-            return E_HANDLE;
-        };
-        update_mut.submitted = true;
-        (
-            update_mut.display_name.take(),
-            std::mem::take(&mut update_mut.ops),
-        )
-    };
-
-    let partition = guard.partitions.entry(key).or_default();
-    let container = partition
-        .containers
-        .entry(container_name.clone())
-        .or_insert_with(|| ContainerEntry {
-            display_name: container_name.clone(),
-            blobs: BTreeMap::new(),
-            last_modified_time: unix_timestamp_secs(),
-        });
-    if let Some(dn) = display_name {
-        container.display_name = dn;
-    }
-    for (blob_name, op) in ops {
-        match op {
-            PendingBlobOp::Write(data) => {
-                container.blobs.insert(blob_name, data);
-            }
-            PendingBlobOp::Delete => {
-                container.blobs.remove(&blob_name);
+        // Build proposed container state on a clone so disk write failures never
+        // diverge in-memory state or consume the caller's pending update.
+        let mut entry = existing_container
+            .cloned()
+            .unwrap_or_else(|| ContainerEntry {
+                display_name: container_name.clone(),
+                blobs: BTreeMap::new(),
+                last_modified_time: unix_timestamp_secs(),
+            });
+        if let Some(dn) = &update.display_name {
+            entry.display_name = dn.clone();
+        }
+        for (blob_name, op) in &update.ops {
+            match op {
+                PendingBlobOp::Write(data) => {
+                    entry.blobs.insert(blob_name.clone(), data.clone());
+                }
+                PendingBlobOp::Delete => {
+                    entry.blobs.remove(blob_name);
+                }
             }
         }
+        entry.last_modified_time = unix_timestamp_secs();
+        entry
+    };
+
+    if let Some(root) = guard.storage_root.clone()
+        && let Err(reason) = persist_container_to_disk(&root, &key, &container_name, &proposed)
+    {
+        trace_gamesave_persist_diag("write", reason);
+        return E_FAIL;
     }
-    container.last_modified_time = unix_timestamp_secs();
+
+    let Some(update_mut) = guard.updates.get_mut(&(update_context as usize)) else {
+        return E_HANDLE;
+    };
+    update_mut.submitted = true;
+    update_mut.display_name = None;
+    update_mut.ops.clear();
+
+    guard
+        .partitions
+        .entry(key)
+        .or_default()
+        .containers
+        .insert(container_name, proposed);
     S_OK
 }
 
@@ -1206,6 +1893,13 @@ pub unsafe extern "win64" fn win64_xgame_save_delete_container(
     let Some(key) = guard.providers.get(&(provider as usize)).cloned() else {
         return trace_gamesave_err("XGameSaveDeleteContainer", E_HANDLE);
     };
+    guard.ensure_partition_loaded(&key);
+    if let Some(root) = guard.storage_root.clone()
+        && let Err(reason) = delete_container_from_disk(&root, &key, &name)
+    {
+        trace_gamesave_persist_diag("delete", reason);
+        return trace_gamesave_err("XGameSaveDeleteContainer", E_FAIL);
+    }
     if let Some(partition) = guard.partitions.get_mut(&key) {
         partition.containers.remove(&name);
     }
@@ -2413,4 +3107,719 @@ pub(super) fn xgame_save_provider_vtbl() -> &'static IXGameSaveProviderVtbl {
         v
     });
     &VTBL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    static PERSIST_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "nyxia-gamesave-test-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecordedContainer {
+        name: String,
+        display_name: String,
+        blob_count: u32,
+        total_size: u64,
+        last_modified_time: i64,
+    }
+
+    extern "win64" fn collect_containers(
+        info: *const XGameSaveContainerInfo,
+        context: *mut c_void,
+    ) -> bool {
+        // SAFETY: called synchronously by `invoke_container_callbacks` with live pointers.
+        unsafe {
+            let info = &*info;
+            let out = &mut *(context as *mut Vec<RecordedContainer>);
+            let name = CStr::from_ptr(info.name as *const i8)
+                .to_string_lossy()
+                .into_owned();
+            let display_name = CStr::from_ptr(info.display_name as *const i8)
+                .to_string_lossy()
+                .into_owned();
+            out.push(RecordedContainer {
+                name,
+                display_name,
+                blob_count: info.blob_count,
+                total_size: info.total_size,
+                last_modified_time: info.last_modified_time,
+            });
+        }
+        true
+    }
+
+    fn open_provider(xuid: u64, scid: &str) -> (XUserHandle, XGameSaveProviderHandle) {
+        let user = super::super::user::alloc_user(xuid, 1);
+        let scid_c = CString::new(scid).expect("scid cstr");
+        let mut provider: XGameSaveProviderHandle = std::ptr::null_mut();
+        // SAFETY: valid CString and writable out-pointer.
+        let hr = unsafe {
+            win64_xgame_save_initialize_provider(
+                user,
+                scid_c.as_ptr() as *const u8,
+                false,
+                &mut provider,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert!(!provider.is_null());
+        (user, provider)
+    }
+
+    fn close_provider_and_user(user: XUserHandle, provider: XGameSaveProviderHandle) {
+        win64_xgame_save_close_provider(provider);
+        super::super::user::win64_xuser_close_handle(user);
+    }
+
+    fn list_containers(provider: XGameSaveProviderHandle) -> Vec<RecordedContainer> {
+        let mut out = Vec::new();
+        // SAFETY: `out` lives for the entire synchronous enumeration call.
+        let hr = unsafe {
+            win64_xgame_save_enumerate_container_info(
+                provider,
+                (&mut out as *mut Vec<RecordedContainer>).cast(),
+                Some(collect_containers),
+            )
+        };
+        assert_eq!(hr, S_OK);
+        out
+    }
+
+    fn read_blob(
+        provider: XGameSaveProviderHandle,
+        container_name: &str,
+        blob_name: &str,
+    ) -> Result<Vec<u8>, i32> {
+        let cname = CString::new(container_name).unwrap();
+        let mut container: XGameSaveContainerHandle = std::ptr::null_mut();
+        // SAFETY: valid pointers.
+        let hr = unsafe {
+            win64_xgame_save_create_container(provider, cname.as_ptr() as *const u8, &mut container)
+        };
+        if hr != S_OK {
+            return Err(hr);
+        }
+        let bname = CString::new(blob_name).unwrap();
+        let names = [bname.as_ptr() as *const u8];
+        let mut count = 1u32;
+        let mut buf = vec![0u8; size_of::<XGameSaveBlob>() + blob_name.len() + 1 + 4096];
+        // SAFETY: valid pointers and sized buffer.
+        let mut read_hr = unsafe {
+            win64_xgame_save_read_blob_data(
+                container,
+                names.as_ptr(),
+                &mut count,
+                buf.len(),
+                buf.as_mut_ptr().cast(),
+            )
+        };
+        if read_hr == E_GS_PROVIDED_BUFFER_TOO_SMALL {
+            // Re-read with a larger buffer when testing multi-megabyte blobs.
+            let mut async_block = XAsyncBlock::default();
+            // SAFETY: valid pointers.
+            let async_hr = unsafe {
+                win64_xgame_save_read_blob_data_async(
+                    container,
+                    names.as_ptr(),
+                    1,
+                    &mut async_block,
+                )
+            };
+            if async_hr != S_OK {
+                win64_xgame_save_close_container(container);
+                return Err(async_hr);
+            }
+            let mut needed = 0usize;
+            // SAFETY: valid async block.
+            let _ = unsafe {
+                super::super::async_ops::win64_xasync_get_result_size(&mut async_block, &mut needed)
+            };
+            buf.resize(needed.max(size_of::<XGameSaveBlob>()), 0);
+            let mut out_count = 0u32;
+            // SAFETY: valid buffer of exact size `needed`.
+            read_hr = unsafe {
+                win64_xgame_save_read_blob_data_result(
+                    &mut async_block,
+                    buf.len(),
+                    buf.as_mut_ptr().cast(),
+                    &mut out_count,
+                )
+            };
+            count = out_count;
+        }
+        win64_xgame_save_close_container(container);
+        if read_hr != S_OK {
+            return Err(read_hr);
+        }
+        assert_eq!(count, 1);
+        // SAFETY: `pack_blobs_into_buffer` initialized entry 0 inside `buf`.
+        let blob = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<XGameSaveBlob>()) };
+        // SAFETY: `blob.data` points inside `buf` for `blob.info.size` bytes.
+        let data = unsafe { std::slice::from_raw_parts(blob.data, blob.info.size as usize) };
+        Ok(data.to_vec())
+    }
+
+    fn write_container_update(
+        provider: XGameSaveProviderHandle,
+        container_name: &str,
+        display_name: Option<&str>,
+        writes: &[(&str, &[u8])],
+        deletes: &[&str],
+    ) -> i32 {
+        let cname = CString::new(container_name).unwrap();
+        let mut container: XGameSaveContainerHandle = std::ptr::null_mut();
+        // SAFETY: valid pointers.
+        let hr = unsafe {
+            win64_xgame_save_create_container(provider, cname.as_ptr() as *const u8, &mut container)
+        };
+        assert_eq!(hr, S_OK);
+
+        let dn_c = display_name.map(|s| CString::new(s).unwrap());
+        let dn_ptr = dn_c
+            .as_ref()
+            .map_or(std::ptr::null(), |c| c.as_ptr() as *const u8);
+        let mut update: XGameSaveUpdateHandle = std::ptr::null_mut();
+        // SAFETY: valid pointers.
+        assert_eq!(
+            unsafe { win64_xgame_save_create_update(container, dn_ptr, &mut update) },
+            S_OK
+        );
+        for (blob_name, payload) in writes {
+            let bn = CString::new(*blob_name).unwrap();
+            // SAFETY: valid pointers and lengths.
+            assert_eq!(
+                unsafe {
+                    win64_xgame_save_submit_blob_write(
+                        update,
+                        bn.as_ptr() as *const u8,
+                        payload.as_ptr(),
+                        payload.len(),
+                    )
+                },
+                S_OK
+            );
+        }
+        for blob_name in deletes {
+            let bn = CString::new(*blob_name).unwrap();
+            // SAFETY: valid pointers.
+            assert_eq!(
+                unsafe { win64_xgame_save_submit_blob_delete(update, bn.as_ptr() as *const u8) },
+                S_OK
+            );
+        }
+        let submit_hr = win64_xgame_save_submit_update(update);
+        win64_xgame_save_close_update(update);
+        win64_xgame_save_close_container(container);
+        submit_hr
+    }
+
+    fn collect_all_rel_paths(root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let Ok(rel) = p.strip_prefix(root) {
+                    out.push(rel.to_string_lossy().into_owned());
+                }
+                if p.is_dir() {
+                    stack.push(p);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn sha256_and_crc32_match_standard_vectors() {
+        assert_eq!(
+            hex_prefix_lower(&sha256(b""), 32),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_prefix_lower(&sha256(b"abc"), 32),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_prefix_lower(
+                &sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+                32
+            ),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn default_none_root_stays_in_memory_and_isolates_roots() {
+        let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_a = TestDir::new("iso-a");
+        let dir_b = TestDir::new("iso-b");
+        let scid = "00000000-0000-0000-0000-000000000101";
+        let xuid = 0x1111_2222_3333_4444;
+
+        {
+            let _g = enter_gamesave_root(None);
+            let (u, p) = open_provider(xuid, scid);
+            assert_eq!(
+                write_container_update(p, "mem_only", Some("Mem"), &[("b", b"inmem")], &[]),
+                S_OK
+            );
+            assert_eq!(read_blob(p, "mem_only", "b"), Ok(b"inmem".to_vec()));
+            close_provider_and_user(u, p);
+        }
+        assert!(collect_all_rel_paths(dir_a.path()).is_empty());
+
+        {
+            let _g = enter_gamesave_root(Some(dir_a.path().to_path_buf()));
+            let (u, p) = open_provider(xuid, scid);
+            assert!(list_containers(p).is_empty());
+            assert_eq!(
+                write_container_update(p, "root_a", Some("Root A"), &[("b", b"alpha")], &[]),
+                S_OK
+            );
+            close_provider_and_user(u, p);
+        }
+
+        {
+            let _g = enter_gamesave_root(Some(dir_b.path().to_path_buf()));
+            let (u, p) = open_provider(xuid, scid);
+            assert!(list_containers(p).is_empty());
+            assert_eq!(read_blob(p, "root_a", "b"), Err(E_GS_BLOB_NOT_FOUND));
+            close_provider_and_user(u, p);
+        }
+    }
+
+    #[test]
+    fn persistence_round_trip_covers_paths_case_empty_delete_and_quota() {
+        let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestDir::new("round-trip");
+        let scid = "secret-scid-00000000-0000-0000-0001";
+        let xuid = 0x0102_0304_0506_0708;
+
+        let expected_before: Vec<RecordedContainer>;
+        let expected_quota: i64;
+        {
+            let _g = enter_gamesave_root(Some(dir.path().to_path_buf()));
+            let (u, p) = open_provider(xuid, scid);
+
+            // CreateContainer alone must remain handle-only (not persisted yet).
+            let cname = CString::new("uncommitted").unwrap();
+            let mut ch: XGameSaveContainerHandle = std::ptr::null_mut();
+            // SAFETY: valid pointers.
+            assert_eq!(
+                unsafe {
+                    win64_xgame_save_create_container(p, cname.as_ptr() as *const u8, &mut ch)
+                },
+                S_OK
+            );
+            win64_xgame_save_close_container(ch);
+            assert!(list_containers(p).is_empty());
+
+            // Nested /, case-distinct (SaveA vs savea), Windows reserved (CON), and empty update.
+            assert_eq!(
+                write_container_update(
+                    p,
+                    "dir/sub/slot_1",
+                    Some("Nested Slot"),
+                    &[("header", b"HDR1"), ("payload", &[0xaa; 512])],
+                    &[],
+                ),
+                S_OK
+            );
+            assert_eq!(
+                write_container_update(p, "SaveA", Some("Upper"), &[("v", b"UPPER")], &[]),
+                S_OK
+            );
+            assert_eq!(
+                write_container_update(p, "savea", Some("Lower"), &[("v", b"lower")], &[]),
+                S_OK
+            );
+            assert_eq!(
+                write_container_update(p, "CON", Some("Reserved"), &[("k", b"reserved")], &[]),
+                S_OK
+            );
+            assert_eq!(
+                write_container_update(p, "empty_box", Some("Empty Box"), &[], &[]),
+                S_OK
+            );
+            // Delete one blob from nested container and keep the other.
+            assert_eq!(
+                write_container_update(p, "dir/sub/slot_1", None, &[], &["header"]),
+                S_OK
+            );
+            // Create then delete a container.
+            assert_eq!(
+                write_container_update(p, "temp_del", Some("Temp"), &[("x", b"gone")], &[]),
+                S_OK
+            );
+            let del_name = CString::new("temp_del").unwrap();
+            // SAFETY: valid pointers.
+            assert_eq!(
+                unsafe { win64_xgame_save_delete_container(p, del_name.as_ptr() as *const u8) },
+                S_OK
+            );
+            // Deleting a missing container succeeds cleanly.
+            let missing_name = CString::new("does_not_exist").unwrap();
+            // SAFETY: valid pointers.
+            assert_eq!(
+                unsafe { win64_xgame_save_delete_container(p, missing_name.as_ptr() as *const u8) },
+                S_OK
+            );
+
+            expected_before = list_containers(p);
+            let mut rem = 0i64;
+            // SAFETY: valid writable pointer.
+            assert_eq!(
+                unsafe { win64_xgame_save_get_remaining_quota(p, &mut rem) },
+                S_OK
+            );
+            expected_quota = rem;
+            close_provider_and_user(u, p);
+        }
+
+        // Verify no raw guest strings appear anywhere in host paths.
+        let rel_paths = collect_all_rel_paths(dir.path());
+        assert_eq!(rel_paths.len(), 6); // 1 partition dir + 5 container files
+        for rel in &rel_paths {
+            assert!(!rel.contains("secret-scid"));
+            assert!(!rel.contains("SaveA"));
+            assert!(!rel.contains("savea"));
+            assert!(!rel.contains("CON"));
+            assert!(!rel.contains("slot_1"));
+            assert!(!rel.contains("empty_box"));
+        }
+
+        // Simulated restart: re-enter root and verify fresh load from disk.
+        {
+            let _g = enter_gamesave_root(Some(dir.path().to_path_buf()));
+            let (u, p) = open_provider(xuid, scid);
+
+            let after = list_containers(p);
+            assert_eq!(after, expected_before);
+            assert_eq!(after.len(), 5);
+            assert!(after.iter().all(|c| c.name != "uncommitted"));
+            assert!(after.iter().all(|c| c.name != "temp_del"));
+
+            let mut rem_after = 0i64;
+            // SAFETY: valid writable pointer.
+            assert_eq!(
+                unsafe { win64_xgame_save_get_remaining_quota(p, &mut rem_after) },
+                S_OK
+            );
+            assert_eq!(rem_after, expected_quota);
+
+            assert_eq!(
+                read_blob(p, "dir/sub/slot_1", "header"),
+                Err(E_GS_BLOB_NOT_FOUND)
+            );
+            assert_eq!(
+                read_blob(p, "dir/sub/slot_1", "payload"),
+                Ok(vec![0xaa; 512])
+            );
+            assert_eq!(read_blob(p, "SaveA", "v"), Ok(b"UPPER".to_vec()));
+            assert_eq!(read_blob(p, "savea", "v"), Ok(b"lower".to_vec()));
+            assert_eq!(read_blob(p, "CON", "k"), Ok(b"reserved".to_vec()));
+            close_provider_and_user(u, p);
+        }
+    }
+
+    #[test]
+    fn corrupt_and_foreign_files_are_skipped_with_privacy_safe_diag() {
+        let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _trace_lock = crate::trace::lock_trace_for_test();
+        let prev_trace = crate::trace::hle_trace_stderr_enabled();
+        crate::trace::clear_hle_trace();
+        crate::trace::set_hle_trace_stderr(true);
+
+        let dir = TestDir::new("corrupt");
+        let scid = "scid-corrupt-test";
+        let xuid = 0x5555_6666_7777_8888;
+        let key = SaveKey {
+            scid: scid.to_string(),
+            xuid,
+        };
+
+        {
+            let _g = enter_gamesave_root(Some(dir.path().to_path_buf()));
+            let (u, p) = open_provider(xuid, scid);
+            assert_eq!(
+                write_container_update(p, "good", Some("Good"), &[("b", b"ok")], &[]),
+                S_OK
+            );
+            close_provider_and_user(u, p);
+        }
+
+        let pdir = partition_dir_path(dir.path(), &key);
+        // Truncated header.
+        fs::write(pdir.join("c_00000000000000000000000000000001.gs"), b"NXGS").unwrap();
+        // Valid magic, bad checksum.
+        let mut bad_crc = serialize_container_file(
+            &key,
+            "bad_crc",
+            &ContainerEntry {
+                display_name: "Bad".to_string(),
+                blobs: BTreeMap::new(),
+                last_modified_time: 123,
+            },
+        )
+        .unwrap();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0xff;
+        fs::write(container_file_path(dir.path(), &key, "bad_crc"), &bad_crc).unwrap();
+        // Foreign container identity stored inside this partition.
+        let foreign_key = SaveKey {
+            scid: "other-scid".to_string(),
+            xuid: 99,
+        };
+        let foreign_bytes = serialize_container_file(
+            &foreign_key,
+            "foreign",
+            &ContainerEntry {
+                display_name: "Foreign".to_string(),
+                blobs: BTreeMap::new(),
+                last_modified_time: 456,
+            },
+        )
+        .unwrap();
+        fs::write(
+            container_file_path(dir.path(), &key, "foreign"),
+            &foreign_bytes,
+        )
+        .unwrap();
+        // Valid header/identity but filename does not match container_name hash.
+        let renamed_bytes = serialize_container_file(
+            &key,
+            "real_name",
+            &ContainerEntry {
+                display_name: "Renamed".to_string(),
+                blobs: BTreeMap::new(),
+                last_modified_time: 789,
+            },
+        )
+        .unwrap();
+        fs::write(
+            container_file_path(dir.path(), &key, "wrong_name"),
+            &renamed_bytes,
+        )
+        .unwrap();
+
+        {
+            let _g = enter_gamesave_root(Some(dir.path().to_path_buf()));
+            let (u, p) = open_provider(xuid, scid);
+            let containers = list_containers(p);
+            assert_eq!(containers.len(), 1);
+            assert_eq!(containers[0].name, "good");
+            assert_eq!(read_blob(p, "good", "b"), Ok(b"ok".to_vec()));
+            close_provider_and_user(u, p);
+        }
+
+        let recent = crate::trace::recent_hle_calls(64);
+        crate::trace::set_hle_trace_stderr(prev_trace);
+        let skip_lines: Vec<&String> = recent
+            .iter()
+            .filter(|l| l.contains("XGameSave persistence skip"))
+            .collect();
+        assert!(
+            skip_lines.len() >= 4,
+            "expected skip diagnostics, got {recent:?}"
+        );
+        let dir_str = dir.path().to_string_lossy();
+        for line in skip_lines {
+            assert!(!line.contains(dir_str.as_ref()));
+            assert!(!line.contains(scid));
+            assert!(!line.contains("other-scid"));
+            assert!(!line.contains("foreign"));
+        }
+    }
+
+    #[test]
+    fn write_and_delete_failures_keep_memory_and_disk_consistent() {
+        let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestDir::new("failures");
+        let scid = "scid-failure-test";
+        let xuid = 0xaaaa_bbbb_cccc_dddd;
+        let key = SaveKey {
+            scid: scid.to_string(),
+            xuid,
+        };
+
+        let _g = enter_gamesave_root(Some(dir.path().to_path_buf()));
+        let (u, p) = open_provider(xuid, scid);
+
+        // Initial valid v1 write.
+        assert_eq!(
+            write_container_update(p, "slot1", Some("V1"), &[("data", b"v1-bytes")], &[]),
+            S_OK
+        );
+
+        // Case 1: injected atomic write failure preserves v1 in memory, v1 on disk, and leaves update unsubmitted.
+        let cname = CString::new("slot1").unwrap();
+        let mut ch: XGameSaveContainerHandle = std::ptr::null_mut();
+        // SAFETY: valid pointers.
+        assert_eq!(
+            unsafe { win64_xgame_save_create_container(p, cname.as_ptr() as *const u8, &mut ch) },
+            S_OK
+        );
+        let mut upd: XGameSaveUpdateHandle = std::ptr::null_mut();
+        let v2_dn = CString::new("V2").unwrap();
+        // SAFETY: valid pointers.
+        assert_eq!(
+            unsafe { win64_xgame_save_create_update(ch, v2_dn.as_ptr() as *const u8, &mut upd) },
+            S_OK
+        );
+        let bn = CString::new("data").unwrap();
+        // SAFETY: valid pointers.
+        assert_eq!(
+            unsafe {
+                win64_xgame_save_submit_blob_write(
+                    upd,
+                    bn.as_ptr() as *const u8,
+                    b"v2-bytes".as_ptr(),
+                    8,
+                )
+            },
+            S_OK
+        );
+        FAIL_NEXT_PERSIST.store(true, Ordering::SeqCst);
+        assert_eq!(win64_xgame_save_submit_update(upd), E_FAIL);
+        assert_eq!(read_blob(p, "slot1", "data"), Ok(b"v1-bytes".to_vec()));
+        let slot1_path = container_file_path(dir.path(), &key, "slot1");
+        let (_, disk_entry) = parse_container_file(&slot1_path, &key).unwrap();
+        assert_eq!(disk_entry.display_name, "V1");
+        assert_eq!(disk_entry.blobs.get("data").unwrap(), b"v1-bytes");
+
+        // Retry with the same unsubmitted update handle succeeds.
+        assert_eq!(win64_xgame_save_submit_update(upd), S_OK);
+        win64_xgame_save_close_update(upd);
+        win64_xgame_save_close_container(ch);
+        assert_eq!(read_blob(p, "slot1", "data"), Ok(b"v2-bytes".to_vec()));
+
+        // Case 2: directory at destination causes rename failure + temp cleanup.
+        let blocked_path = container_file_path(dir.path(), &key, "blocked");
+        fs::create_dir_all(&blocked_path).unwrap();
+        assert_eq!(
+            write_container_update(p, "blocked", Some("Blocked"), &[("k", b"v")], &[]),
+            E_FAIL
+        );
+        assert!(list_containers(p).iter().all(|c| c.name != "blocked"));
+        let pdir = partition_dir_path(dir.path(), &key);
+        let leftover_tmps: Vec<_> = fs::read_dir(&pdir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        // Case 3: foreign file at destination refuses overwrite and preserves foreign bytes.
+        let foreign_dest = container_file_path(dir.path(), &key, "collision");
+        let foreign_key = SaveKey {
+            scid: "foreign-scid".to_string(),
+            xuid: 1234,
+        };
+        let foreign_bytes = serialize_container_file(
+            &foreign_key,
+            "other",
+            &ContainerEntry {
+                display_name: "Foreign".to_string(),
+                blobs: BTreeMap::new(),
+                last_modified_time: 1,
+            },
+        )
+        .unwrap();
+        fs::write(&foreign_dest, &foreign_bytes).unwrap();
+        assert_eq!(
+            write_container_update(p, "collision", Some("Mine"), &[("k", b"v")], &[]),
+            E_FAIL
+        );
+        assert_eq!(fs::read(&foreign_dest).unwrap(), foreign_bytes);
+        assert!(list_containers(p).iter().all(|c| c.name != "collision"));
+
+        // Case 4: DeleteContainer fails with E_FAIL if removal fails (directory at path),
+        // keeping the in-memory entry intact.
+        fs::remove_file(&slot1_path).unwrap();
+        fs::create_dir_all(&slot1_path).unwrap();
+        assert_eq!(
+            unsafe { win64_xgame_save_delete_container(p, cname.as_ptr() as *const u8) },
+            E_FAIL
+        );
+        assert!(list_containers(p).iter().any(|c| c.name == "slot1"));
+
+        close_provider_and_user(u, p);
+    }
+
+    #[test]
+    fn container_accumulating_above_16mib_persists_and_reloads() {
+        let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestDir::new("large-container");
+        let scid = "scid-large-container";
+        let xuid = 0x9999_0000_1111_2222;
+        let nine_mib = vec![0x5a_u8; 9 * 1024 * 1024];
+
+        {
+            let _g = enter_gamesave_root(Some(dir.path().to_path_buf()));
+            let (u, p) = open_provider(xuid, scid);
+            assert_eq!(
+                write_container_update(p, "big", Some("Big"), &[("part1", &nine_mib)], &[]),
+                S_OK
+            );
+            assert_eq!(
+                write_container_update(p, "big", None, &[("part2", &nine_mib)], &[]),
+                S_OK
+            );
+            close_provider_and_user(u, p);
+        }
+
+        {
+            let _g = enter_gamesave_root(Some(dir.path().to_path_buf()));
+            let (u, p) = open_provider(xuid, scid);
+            let containers = list_containers(p);
+            assert_eq!(containers.len(), 1);
+            assert_eq!(containers[0].blob_count, 2);
+            assert_eq!(containers[0].total_size, (18 * 1024 * 1024) as u64);
+            let mut rem = 0i64;
+            // SAFETY: valid writable pointer.
+            assert_eq!(
+                unsafe { win64_xgame_save_get_remaining_quota(p, &mut rem) },
+                S_OK
+            );
+            assert_eq!(
+                rem,
+                (XGAMESAVE_DEFAULT_QUOTA_BYTES as i64) - (18 * 1024 * 1024) as i64
+            );
+            close_provider_and_user(u, p);
+        }
+    }
 }

@@ -221,6 +221,7 @@ impl NyxiaApp {
             self.pipeline_cache_path.clone(),
             self.shader_cache_path.clone(),
             self.config.shader_cache_enabled,
+            self.save_dir_path.clone(),
             native_target,
             false,
         );
@@ -300,6 +301,7 @@ impl NyxiaApp {
             self.pipeline_cache_path.clone(),
             self.shader_cache_path.clone(),
             self.config.shader_cache_enabled,
+            self.save_dir_path.clone(),
             native_target,
             req.trace_hle,
         );

@@ -26,6 +26,7 @@ mod overlay;
 mod perf_hud;
 mod pipeline_cache;
 mod runtime;
+mod save_storage;
 mod smoke;
 mod theme;
 mod ui;
@@ -180,6 +181,11 @@ struct Cli {
     #[arg(long = "shader-cache", value_name = "PATH")]
     shader_cache: Option<PathBuf>,
 
+    /// Persist writable console drives (`settings:`, `p:`/`pls:`, `t:`) and `XGameSave`
+    /// containers under DIR across --boot-probe, --launch, or GUI sessions.
+    #[arg(long = "save-dir", value_name = "DIR")]
+    save_dir: Option<PathBuf>,
+
     /// Offline DXIL compatibility scanner for a file, directory, or .szvd virtual disk.
     #[arg(long = "scan-dxil", value_name = "PATH")]
     scan_dxil: Option<PathBuf>,
@@ -288,6 +294,7 @@ fn main() -> Result<()> {
             dump_frame_at: &dump_frame_at,
             pipeline_cache: cli.pipeline_cache.as_deref(),
             shader_cache: cli.shader_cache.as_deref(),
+            save_dir: cli.save_dir.as_deref(),
         };
         let stdout = std::io::stdout();
         let mut lock = stdout.lock();
@@ -320,10 +327,15 @@ fn main() -> Result<()> {
             dump_last_frame: cli.dump_last_frame,
             dump_frame_at,
         };
-        return run_gui(cli.pipeline_cache, cli.shader_cache, Some(launch_request));
+        return run_gui(
+            cli.pipeline_cache,
+            cli.shader_cache,
+            cli.save_dir,
+            Some(launch_request),
+        );
     }
 
-    run_gui(cli.pipeline_cache, cli.shader_cache, None)
+    run_gui(cli.pipeline_cache, cli.shader_cache, cli.save_dir, None)
 }
 
 pub(crate) fn write_report_and_flush<W: std::io::Write>(
@@ -525,6 +537,14 @@ fn validate_cli(cli: &Cli) -> Result<()> {
         validate_file_path(path, "--shader-cache")?;
     }
 
+    if cli.save_dir.is_some() && modes > 0 && cli.boot_probe.is_none() && cli.launch.is_none() {
+        bail!("--save-dir requires --boot-probe, --launch, or GUI mode");
+    }
+
+    if let Some(path) = &cli.save_dir {
+        validate_dir_path(path, "--save-dir")?;
+    }
+
     Ok(())
 }
 
@@ -574,6 +594,16 @@ fn validate_file_path(path: &std::path::Path, flag: &str) -> Result<()> {
     }
     if path.is_dir() {
         bail!("{flag} path must name a file, not a directory");
+    }
+    Ok(())
+}
+
+fn validate_dir_path(path: &std::path::Path, flag: &str) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        bail!("{flag} path must not be empty");
+    }
+    if matches!(std::fs::metadata(path), Ok(meta) if !meta.is_dir()) {
+        bail!("{flag} path must name a directory, not a file");
     }
     Ok(())
 }
@@ -1818,6 +1848,56 @@ mod tests {
     }
 
     #[test]
+    fn cli_save_dir_gating_and_validation() {
+        let gui_ok = Cli::parse_from(["nyxia-app", "--save-dir", "my-saves"]);
+        assert!(validate_cli(&gui_ok).is_ok());
+        assert_eq!(gui_ok.save_dir, Some(PathBuf::from("my-saves")));
+
+        let probe_ok = Cli::parse_from([
+            "nyxia-app",
+            "--boot-probe",
+            "title.szvd",
+            "--save-dir",
+            "probe-saves",
+        ]);
+        assert!(validate_cli(&probe_ok).is_ok());
+
+        let launch_ok = Cli::parse_from([
+            "nyxia-app",
+            "--launch",
+            "title.szvd",
+            "--save-dir",
+            "launch-saves",
+        ]);
+        assert!(validate_cli(&launch_ok).is_ok());
+
+        let smoke_err = Cli::parse_from(["nyxia-app", "--smoke", "--save-dir", "bad"]);
+        assert!(validate_cli(&smoke_err).is_err());
+
+        let demo_err = Cli::parse_from(["nyxia-app", "--homebrew-demo", "--save-dir", "bad"]);
+        assert!(validate_cli(&demo_err).is_err());
+
+        assert!(Cli::try_parse_from(["nyxia-app", "--save-dir", ""]).is_err());
+        let mut cli_empty = Cli::parse_from(["nyxia-app"]);
+        cli_empty.save_dir = Some(PathBuf::from(""));
+        assert!(validate_cli(&cli_empty).is_err());
+
+        let tmp_file = std::env::temp_dir().join(format!(
+            "nyxia-cli-save-dir-file-{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_file, b"not a dir").unwrap();
+        let file_err = Cli::parse_from([
+            "nyxia-app",
+            "--save-dir",
+            tmp_file.to_str().expect("utf8 temp path"),
+        ]);
+        let res = validate_cli(&file_err);
+        let _ = std::fs::remove_file(&tmp_file);
+        assert!(res.is_err());
+    }
+
+    #[test]
     fn write_report_and_flush_writes_then_flushes() {
         use std::cell::RefCell;
         use std::io::{self, Write};
@@ -1877,6 +1957,7 @@ mod tests {
 fn run_gui(
     pipeline_cache: Option<PathBuf>,
     shader_cache: Option<PathBuf>,
+    save_dir: Option<PathBuf>,
     launch_request: Option<game_window::LaunchRequest>,
 ) -> Result<()> {
     updater::cleanup_previous_update_artifacts();
@@ -1903,6 +1984,7 @@ fn run_gui(
                 cc,
                 pipeline_cache,
                 shader_cache,
+                save_dir,
                 launch_request,
             )))
         }),

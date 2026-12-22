@@ -190,6 +190,7 @@ pub fn run_homebrew_demo_cli(
                 None,
                 None,
                 None,
+                None,
                 sink_bg,
                 input_bg,
                 logs_bg,
@@ -269,6 +270,7 @@ pub(super) fn run_session_thread(
     trace_hle: bool,
     pipeline_cache_path: Option<PathBuf>,
     shader_cache_path: Option<PathBuf>,
+    save_dir: Option<PathBuf>,
     native_wiring: Option<NativePresentWiring>,
     frame_sink: Arc<FrameSink>,
     input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
@@ -416,6 +418,7 @@ pub(super) fn run_session_thread(
         },
         shader_cache,
         shader_cache_saver,
+        save_dir,
         native_wiring,
         frame_sink,
         input_target,
@@ -453,6 +456,7 @@ pub(super) fn run_session_with_host(
         None,
         None,
         None,
+        None,
         frame_sink,
         input_target,
         logs,
@@ -473,6 +477,7 @@ fn run_session_thread_with_init_and_shader_cache<F>(
     init_host: F,
     shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
     shader_cache_saver: Option<ShaderCacheSaver>,
+    save_dir: Option<PathBuf>,
     native_wiring: Option<NativePresentWiring>,
     frame_sink: Arc<FrameSink>,
     input_target: Arc<Mutex<Option<Arc<VirtualInput>>>>,
@@ -494,6 +499,7 @@ fn run_session_thread_with_init_and_shader_cache<F>(
         init_host,
         shader_cache,
         shader_cache_saver,
+        save_dir,
         native_wiring,
         &frame_sink,
         &input_target,
@@ -540,6 +546,7 @@ fn teardown_after_fault<G>(
     loaded: Arc<nyxia_hle::LoadedImage>,
     d3d_ctx: Arc<D3D12RuntimeContext>,
     kernel: Arc<KernelContext>,
+    gamesave_root_guard: nyxia_hle::GameSaveRootGuard,
 ) {
     if has_live_threads {
         session_host_guard.shutdown_now(false);
@@ -555,6 +562,7 @@ fn teardown_after_fault<G>(
         std::mem::forget(loaded);
         std::mem::forget(d3d_ctx);
         std::mem::forget(kernel);
+        std::mem::forget(gamesave_root_guard);
     } else {
         // Never invoke `DllMain(DLL_PROCESS_DETACH)` or TLS detach callbacks
         // after an unhandled guest fault; unregister `.pdata` and unmap safely.
@@ -569,6 +577,7 @@ fn teardown_after_fault<G>(
         drop(kernel_guard);
         drop(d3d_ctx);
         drop(kernel);
+        drop(gamesave_root_guard);
         session_host_guard.shutdown_now(true);
     }
 }
@@ -580,6 +589,7 @@ fn run_session_inner<F>(
     init_host: F,
     shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
     shader_cache_saver: Option<ShaderCacheSaver>,
+    save_dir: Option<PathBuf>,
     native_wiring: Option<NativePresentWiring>,
     frame_sink: &Arc<FrameSink>,
     input_target: &Mutex<Option<Arc<VirtualInput>>>,
@@ -749,11 +759,24 @@ where
 
     let memory: Arc<dyn HostMemory> = Arc::from(default_memory());
     let clock: Arc<dyn HostClock> = Arc::from(default_clock());
-    let kernel = KernelContext::new(
-        Arc::clone(&vfs) as Arc<dyn TitleVfs>,
-        memory,
-        Arc::clone(&clock),
+    let gamesave_root_guard = nyxia_hle::enter_gamesave_root(
+        save_dir
+            .as_deref()
+            .map(crate::save_storage::gamesave_storage_dir),
     );
+    let kernel = match save_dir.as_deref() {
+        Some(dir) => KernelContext::with_storage_root(
+            Arc::clone(&vfs) as Arc<dyn TitleVfs>,
+            memory,
+            Arc::clone(&clock),
+            crate::save_storage::console_storage_dir(dir),
+        ),
+        None => KernelContext::new(
+            Arc::clone(&vfs) as Arc<dyn TitleVfs>,
+            memory,
+            Arc::clone(&clock),
+        ),
+    };
     for &(module, symbol, addr) in d3d12_export_table() {
         kernel.modules().register_export(module, symbol, addr);
     }
@@ -889,6 +912,7 @@ where
                     loaded,
                     d3d_ctx,
                     kernel,
+                    gamesave_root_guard,
                 );
             } else {
                 // SAFETY: Guest entry returned cleanly on this thread with zero worker faults;
@@ -979,6 +1003,7 @@ where
                 loaded,
                 d3d_ctx,
                 kernel,
+                gamesave_root_guard,
             );
             Err(anyhow!("{fault_msg}"))
         }

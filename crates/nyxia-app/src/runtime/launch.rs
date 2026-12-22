@@ -117,6 +117,7 @@ impl LaunchSession {
             pipeline_cache_override,
             shader_cache_override,
             shader_cache_enabled,
+            None,
             native_window,
             false,
         )
@@ -291,6 +292,7 @@ impl LaunchSession {
         pipeline_cache_override: Option<PathBuf>,
         shader_cache_override: Option<PathBuf>,
         shader_cache_enabled: bool,
+        save_dir_override: Option<PathBuf>,
         native_window: Option<NativeWindowTarget>,
         trace_hle: bool,
     ) -> Self {
@@ -304,6 +306,7 @@ impl LaunchSession {
             pipeline_cache_override,
             shader_cache_override,
             shader_cache_enabled,
+            save_dir_override,
             native_window,
             trace_hle,
         )
@@ -524,9 +527,15 @@ impl LaunchSession {
         pipeline_cache_override: Option<PathBuf>,
         shader_cache_override: Option<PathBuf>,
         shader_cache_enabled: bool,
+        save_dir_override: Option<PathBuf>,
         native_window: Option<NativeWindowTarget>,
         trace_hle: bool,
     ) -> Self {
+        let save_dir = if title_path.is_some() {
+            crate::save_storage::resolve_save_dir(save_dir_override.as_deref(), true)
+        } else {
+            None
+        };
         let config_path = crate::config::resolve_portable_config_path();
         let (cfg, cfg_status) = crate::config::load_config(&config_path);
         if matches!(
@@ -597,6 +606,7 @@ impl LaunchSession {
                     trace_hle,
                     pipeline_cache_path,
                     shader_cache_path,
+                    save_dir,
                     native_wiring,
                     sink_bg,
                     input_bg,
