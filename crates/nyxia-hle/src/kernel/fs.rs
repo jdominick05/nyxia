@@ -114,9 +114,14 @@ fn strip_device_prefix(trimmed: &str) -> Result<&str, u32> {
         .strip_prefix(r"\\?\")
         .or_else(|| trimmed.strip_prefix(r"\\.\"))
     {
-        if rest.len() >= 4
-            && rest[..3].eq_ignore_ascii_case("unc")
-            && matches!(rest.as_bytes()[3], b'\\' | b'/')
+        if rest
+            .as_bytes()
+            .get(..3)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"unc"))
+            && rest
+                .as_bytes()
+                .get(3)
+                .is_some_and(|&b| b == b'\\' || b == b'/')
         {
             return Err(ERROR_INVALID_PARAMETER);
         }
@@ -436,10 +441,10 @@ impl KernelContext {
         }
 
         let readable = (desired_access & (GENERIC_READ | GENERIC_ALL | FILE_READ_DATA)) != 0;
-        let writable = (desired_access
-            & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA))
-            != 0;
-        let os_read = readable || !writable;
+        let writable = (desired_access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA)) != 0;
+        let append_only = !writable && (desired_access & FILE_APPEND_DATA) != 0;
+        let os_write = writable || append_only;
+        let os_read = readable || !os_write;
 
         let existing_meta = fs::symlink_metadata(&host_path).ok();
         if let Some(ref meta) = existing_meta {
@@ -473,18 +478,24 @@ impl KernelContext {
                 .open(&host_path)
             {
                 Ok(f) => (f, ERROR_SUCCESS),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => match OpenOptions::new()
-                    .read(os_read)
-                    .write(true)
-                    .truncate(true)
-                    .open(&host_path)
-                {
-                    Ok(f) => (f, ERROR_ALREADY_EXISTS),
-                    Err(e2) => {
-                        set_last_error(io_err_to_win32(&e2, Some(&host_path)));
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    if !writable {
+                        set_last_error(ERROR_ACCESS_DENIED);
                         return INVALID_HANDLE_VALUE;
                     }
-                },
+                    match OpenOptions::new()
+                        .read(os_read)
+                        .write(true)
+                        .truncate(true)
+                        .open(&host_path)
+                    {
+                        Ok(f) => (f, ERROR_ALREADY_EXISTS),
+                        Err(e2) => {
+                            set_last_error(io_err_to_win32(&e2, Some(&host_path)));
+                            return INVALID_HANDLE_VALUE;
+                        }
+                    }
+                }
                 Err(e) => {
                     set_last_error(io_err_to_win32(&e, Some(&host_path)));
                     return INVALID_HANDLE_VALUE;
@@ -492,7 +503,7 @@ impl KernelContext {
             },
             OPEN_EXISTING => match OpenOptions::new()
                 .read(os_read)
-                .write(writable)
+                .write(os_write)
                 .open(&host_path)
             {
                 Ok(f) => (f, ERROR_SUCCESS),
@@ -510,7 +521,7 @@ impl KernelContext {
                 Ok(f) => (f, ERROR_SUCCESS),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => match OpenOptions::new()
                     .read(os_read)
-                    .write(writable)
+                    .write(os_write)
                     .open(&host_path)
                 {
                     Ok(f) => (f, ERROR_ALREADY_EXISTS),
@@ -556,6 +567,7 @@ impl KernelContext {
             display_path,
             readable,
             writable,
+            append_only,
         )));
         set_last_error(last_err);
         handle.raw()
@@ -798,24 +810,37 @@ impl KernelContext {
                 op_err = Some(FileOpErr::AccessDenied);
                 Err(HleError::InvalidArgument("access denied".into()))
             }
-            FileBacking::Host { writable, .. } => {
-                if !*writable {
+            FileBacking::Host {
+                writable,
+                append_only,
+                ..
+            } => {
+                if !*writable && !*append_only {
                     op_err = Some(FileOpErr::AccessDenied);
                     return Err(HleError::InvalidArgument("access denied".into()));
                 }
                 if buf.is_empty() {
                     return Ok(0u32);
                 }
-                let n = state.host_write_at(*cur, buf).map_err(|e| {
-                    op_err = Some(FileOpErr::InvalidParam(e.to_string()));
-                    HleError::InvalidArgument(e.to_string())
-                })?;
-                let bytes_written = u32::try_from(n).map_err(|_| {
+                let n = if *append_only {
+                    let (start, written) = state.host_append(buf).map_err(|e| {
+                        op_err = Some(FileOpErr::InvalidParam(e.to_string()));
+                        HleError::InvalidArgument(e.to_string())
+                    })?;
+                    *cur = start.saturating_add(written as u64);
+                    written
+                } else {
+                    let written = state.host_write_at(*cur, buf).map_err(|e| {
+                        op_err = Some(FileOpErr::InvalidParam(e.to_string()));
+                        HleError::InvalidArgument(e.to_string())
+                    })?;
+                    *cur = cur.saturating_add(written as u64);
+                    written
+                };
+                u32::try_from(n).map_err(|_| {
                     op_err = Some(FileOpErr::InvalidParam("write size exceeds u32".into()));
                     HleError::InvalidArgument("write size exceeds u32".into())
-                })?;
-                *cur = cur.saturating_add(n as u64);
-                Ok(bytes_written)
+                })
             }
         });
         match &res {
@@ -850,8 +875,12 @@ impl KernelContext {
                 set_last_error(ERROR_ACCESS_DENIED);
                 Err(HleError::InvalidArgument("access denied".into()))
             }
-            FileBacking::Host { writable, .. } => {
-                if !*writable {
+            FileBacking::Host {
+                writable,
+                append_only,
+                ..
+            } => {
+                if !*writable && !*append_only {
                     set_last_error(ERROR_ACCESS_DENIED);
                     return Err(HleError::InvalidArgument("access denied".into()));
                 }
@@ -859,10 +888,20 @@ impl KernelContext {
                     set_last_error(ERROR_SUCCESS);
                     return Ok(0);
                 }
-                let n = state.host_write_at(offset, buf).map_err(|e| {
-                    set_last_error(io_err_to_win32(&e, None));
-                    HleError::InvalidArgument(e.to_string())
-                })?;
+                let n = if *append_only {
+                    state
+                        .host_append(buf)
+                        .map(|(_, written)| written)
+                        .map_err(|e| {
+                            set_last_error(io_err_to_win32(&e, None));
+                            HleError::InvalidArgument(e.to_string())
+                        })?
+                } else {
+                    state.host_write_at(offset, buf).map_err(|e| {
+                        set_last_error(io_err_to_win32(&e, None));
+                        HleError::InvalidArgument(e.to_string())
+                    })?
+                };
                 let bytes_written = u32::try_from(n).map_err(|_| {
                     set_last_error(ERROR_INVALID_PARAMETER);
                     HleError::InvalidArgument("write size exceeds u32".into())
@@ -928,8 +967,12 @@ impl KernelContext {
                 set_last_error(ERROR_ACCESS_DENIED);
                 Err(HleError::InvalidArgument("access denied".into()))
             }
-            FileBacking::Host { writable, .. } => {
-                if !*writable {
+            FileBacking::Host {
+                writable,
+                append_only,
+                ..
+            } => {
+                if !*writable && !*append_only {
                     set_last_error(ERROR_ACCESS_DENIED);
                     return Err(HleError::InvalidArgument("access denied".into()));
                 }

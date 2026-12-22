@@ -64,8 +64,11 @@ pub enum FileBacking {
         file: Mutex<File>,
         /// Whether this handle was opened with read access.
         readable: bool,
-        /// Whether this handle was opened with write access.
+        /// Whether this handle was opened with general write access (not append-only).
         writable: bool,
+        /// Whether this handle was opened for append-only writes (`FILE_APPEND_DATA` without
+        /// general write access).
+        append_only: bool,
     },
 }
 
@@ -104,12 +107,19 @@ impl FileHandleState {
 
     /// Construct a new open host-backed writable console drive file handle state at offset `0`.
     #[must_use]
-    pub fn new_host(file: File, path: String, readable: bool, writable: bool) -> Self {
+    pub fn new_host(
+        file: File,
+        path: String,
+        readable: bool,
+        writable: bool,
+        append_only: bool,
+    ) -> Self {
         Self {
             backing: FileBacking::Host {
                 file: Mutex::new(file),
                 readable,
                 writable,
+                append_only,
             },
             path,
             cursor: Mutex::new(0),
@@ -202,6 +212,21 @@ impl FileHandleState {
         guard.seek(SeekFrom::Start(offset))?;
         guard.write_all(buf)?;
         Ok(buf.len())
+    }
+
+    /// Append all bytes of `buf` at the current end of a host-backed file, returning
+    /// `(start_offset, bytes_written)`.
+    pub(crate) fn host_append(&self, buf: &[u8]) -> std::io::Result<(u64, usize)> {
+        let FileBacking::Host { file, .. } = &self.backing else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "not a host file handle",
+            ));
+        };
+        let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+        let start = guard.seek(SeekFrom::End(0))?;
+        guard.write_all(buf)?;
+        Ok((start, buf.len()))
     }
 
     /// Truncate or extend a host-backed file to `len` bytes.

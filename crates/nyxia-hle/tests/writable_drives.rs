@@ -1072,3 +1072,116 @@ fn writable_drive_traces_are_gated_by_hle_trace_stderr_enabled() {
 
     assert_eq!(win64_close_handle(h), 1);
 }
+
+#[test]
+fn non_ascii_device_prefix_create_always_readonly_and_file_append_data() {
+    const FILE_APPEND_DATA: u32 = 0x0000_0004;
+
+    let vfs = TempDir::new("edge-vfs");
+    let ctx = make_ctx(vfs.path());
+    let _guard = KernelContext::enter(&ctx);
+    let api = FsApi::new();
+
+    // 1. Non-ASCII char right after \\?\ or \\.\ must not panic on UTF-8 slicing.
+    for path in ["\\\\?\\é\\file.bin", "\\\\.\\日本語\\a.txt", "\\\\?\\ué\\x"] {
+        assert_eq!(
+            ctx.create_file(path, GENERIC_READ, OPEN_EXISTING),
+            INVALID_HANDLE_VALUE
+        );
+        let wp = w(path);
+        assert_eq!(
+            unsafe { (api.get_attr_w)(wp.as_ptr()) },
+            INVALID_FILE_ATTRIBUTES
+        );
+    }
+
+    // 2. CREATE_ALWAYS without write access on an existing file must fail closed
+    //    with ERROR_ACCESS_DENIED without truncating its contents.
+    let h_seed = ctx.create_file(
+        r"settings:\keep.bin",
+        GENERIC_READ | GENERIC_WRITE,
+        CREATE_ALWAYS,
+    );
+    assert_ne!(h_seed, INVALID_HANDLE_VALUE);
+    assert_eq!(ctx.write_file(h_seed, b"KEEPME123").unwrap(), 9);
+    ctx.close_handle(h_seed).unwrap();
+
+    assert_eq!(
+        ctx.create_file(r"settings:\keep.bin", GENERIC_READ, CREATE_ALWAYS),
+        INVALID_HANDLE_VALUE
+    );
+    assert_eq!(win64_get_last_error(), ERROR_ACCESS_DENIED);
+
+    let h_check = ctx.create_file(r"settings:\keep.bin", GENERIC_READ, OPEN_EXISTING);
+    assert_ne!(h_check, INVALID_HANDLE_VALUE);
+    assert_eq!(ctx.get_file_size_ex(h_check).unwrap(), 9);
+    ctx.close_handle(h_check).unwrap();
+
+    // 3. FILE_APPEND_DATA without general write access appends at EOF (both sequential
+    //    and OVERLAPPED), allows FlushFileBuffers, and rejects SetEndOfFile / CREATE_ALWAYS
+    //    truncation / TRUNCATE_EXISTING with ERROR_ACCESS_DENIED.
+    assert_eq!(
+        ctx.create_file(r"settings:\keep.bin", FILE_APPEND_DATA, CREATE_ALWAYS),
+        INVALID_HANDLE_VALUE
+    );
+    assert_eq!(win64_get_last_error(), ERROR_ACCESS_DENIED);
+    assert_eq!(
+        ctx.create_file(r"settings:\keep.bin", FILE_APPEND_DATA, TRUNCATE_EXISTING),
+        INVALID_HANDLE_VALUE
+    );
+    assert_eq!(win64_get_last_error(), ERROR_ACCESS_DENIED);
+
+    let h_app = ctx.create_file(
+        r"settings:\keep.bin",
+        GENERIC_READ | FILE_APPEND_DATA,
+        OPEN_EXISTING,
+    );
+    assert_ne!(h_app, INVALID_HANDLE_VALUE);
+    // Even if cursor is at 0, sequential write appends to EOF.
+    let mut written = 0u32;
+    assert_eq!(
+        unsafe {
+            win64_write_file(
+                h_app as isize,
+                b"_SEQ".as_ptr(),
+                4,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        },
+        1
+    );
+    assert_eq!(written, 4);
+    // Even with OVERLAPPED offset 0, append-only write appends to EOF.
+    let mut ov = Overlapped {
+        offset: 0,
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe {
+            win64_write_file(
+                h_app as isize,
+                b"_OV".as_ptr(),
+                3,
+                &mut written,
+                (&raw mut ov).cast(),
+            )
+        },
+        1
+    );
+    assert_eq!(written, 3);
+    assert_eq!(unsafe { (api.flush_file_buffers)(h_app as usize) }, 1);
+    assert_eq!(unsafe { (api.set_end_of_file)(h_app as usize) }, 0);
+    assert_eq!(win64_get_last_error(), ERROR_ACCESS_DENIED);
+
+    // Verify combined file contents.
+    let mut pos = 0i64;
+    assert_eq!(
+        unsafe { win64_set_file_pointer_ex(h_app, 0, &mut pos, FILE_BEGIN) },
+        1
+    );
+    let mut buf = [0u8; 32];
+    let n = ctx.read_file(h_app, &mut buf).unwrap() as usize;
+    assert_eq!(&buf[..n], b"KEEPME123_SEQ_OV");
+    ctx.close_handle(h_app).unwrap();
+}
