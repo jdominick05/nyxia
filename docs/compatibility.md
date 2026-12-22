@@ -1,6 +1,6 @@
 # Nyxia Compatibility Status
 
-Nyxia is in **early active bringup** (**Milestone 6G+**). Clean-room Win64 PE32+ + D3D12 + GFX10.3/DXIL homebrew executables, Microsoft `DirectX-Graphics-Samples` patterns (`D3D12HelloTriangle`, `D3D12HelloConstBuffers`, `D3D12HelloTexture`), and Xbox GDK / `DirectStorage` / `XAudio2` HLE workloads run live on [Gantry](https://github.com/jdominick05/gantry) `VkHost` with zero Vulkan validation errors, while retail Xbox Series X|S titles are **not yet supported**.
+As of **`v0.1.0-alpha.7+`**, Nyxia boots an **unmodified commercial Xbox Series X|S title on real Vulkan 1.3 hardware with full 2D rendering parity**—progressing through the account sign-in prompt, 4K video playback, interactive setup/menu UI, live controller/keyboard input, and initial level/asset streaming. **3D world initialization and rendering** are the active **`v0.1.0-alpha.8`** milestone.
 
 See [docs/roadmap.md](roadmap.md) for the milestone plan and [docs/upscaling.md](upscaling.md) for temporal upscaling and frame pacing details.
 
@@ -12,29 +12,46 @@ See [docs/roadmap.md](roadmap.md) for the milestone plan and [docs/upscaling.md]
 |---|---|
 | **Playable** | Runs from start to finish with playable performance, working input, and no major rendering or stability blockers. |
 | **In-Game** | Enters gameplay beyond menus, but has significant graphical glitches, missing audio/input, crashes, or low performance. |
-| **Menus** | Boots into title screens or menus, but fails or hangs when entering gameplay. |
+| **Menus** | Boots into title screens or menus with interactive input and 2D presentation, but fails or hangs when entering 3D gameplay. |
 | **Boots** | Loads executable and initializes graphics/OS subsystems, rendering initial frames or diagnostics without full interaction. |
 | **Diagnostics Only** | Runs synthetic self-tests or compute/smoke proofs without interactive title presentation. |
 | **Nothing** | Fails to load, crashes during startup, or depends on unimplemented kernel/DXIL/D3D12 features. |
 
 ---
 
-## Initial Compatibility Matrix
+## Title & Workload Compatibility Matrix
 
 | Target / Workload | Category | Status | Verified Environments | Notes |
 |---|---|---|---|---|
-| **Bundled `Nyxia Capability Bench`** (`titles/nyxia-bench.szvd`, `--bench`) | Clean-Room Homebrew | **Playable** | AMD RDNA 3/4 (Windows) · NVIDIA Turing/Ada/Blackwell (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI / Linux) | 10-page living capability showcase (`compute`, `raster3d`, `textures`, `temporal`, `io`, `bvh-rt`, `dxil-sm6`, `fsr4-fg`, `xbox-gdk`, `dxil-sm66`) with pop-out window, GPU-compute FSR 4/FG, 100-frame warmed-up median/P95 timing, XInput/audio feedback, and `0` validation errors. Every future major capability adds a living showcase page + hardware-report verification. |
+| **Unmodified Retail Title (Gen9)** | Commercial Retail | **Menus** | Windows 11 · Vulkan 1.3 | Boots through offline sign-in prompt, 4K video playback, interactive setup/menu UI, live `IGameInput`/keyboard input, and initial level/asset streaming (`v0.1.0-alpha.7+`). 3D world initialization and remaining shaders are tracked in `v0.1.0-alpha.8`. |
+| **Bundled `Nyxia Capability Bench`** (`titles/nyxia-bench.szvd`, `--bench`) | Clean-Room Homebrew | **Playable** | AMD RDNA 3/4 (Windows) · NVIDIA Turing/Ada/Blackwell (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI / Linux) | 10-page living capability showcase (`compute`, `raster3d`, `textures`, `temporal`, `io`, `bvh-rt`, `dxil-sm6`, `fsr4-fg`, `xbox-gdk`, `dxil-sm66`) with pop-out window, GPU-compute FSR 4/FG, 100-frame warmed-up median/P95 timing, XInput/audio feedback, and `0` validation errors. |
 | **Built-in D3D12 Homebrew Demo** (`nyxia-app --homebrew-demo`) | Clean-Room Homebrew | **Playable** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Exercises `nyxia-hle` PE32+ + `nyxia-d3d12` (`ID3D12Device`, `IDXGISwapChain3`, `FrameSink`, `XInput`) with `0` Vulkan validation errors. |
-| **Built-in 3D Temporal GFX10.3 Demo** (`nyxia-app --homebrew-3d-demo`) | Clean-Room Homebrew | **Playable** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Rotating 3D geometry with `GFX10.3 -> SPIR-V 1.6`, depth + motion vectors, and FidelityFX 2.x temporal upscaler seam (`0` Vulkan validation errors). |
+| **Built-in 3D Temporal GFX10.3 Demo** (`nyxia-app --homebrew-3d-demo`) | Clean-Room Homebrew | **Playable** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Rotating 3D geometry with `GFX10.3 -> SPIR-V 1.6`, depth + motion vectors, and temporal upscaling seam (`0` Vulkan validation errors). |
+| **Open-Source D3D12 / GDK Bringup (DXBC SM5, DXIL SM 6.0+/6.6, Xbox GDK)** | Open-Source Bringup | **In-Game** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | `DirectX-Graphics-Samples` patterns (`D3D12HelloTriangle`, `D3D12HelloConstBuffers`, `D3D12HelloTexture`), clean-room DXIL SM 6.0+/6.6 (`ResourceDescriptorHeap[]`) → SPIR-V 1.6, and Xbox GDK / `DirectStorage` / `XAudio2` HLE verified end-to-end with `0` Vulkan validation errors. |
 | **Gantry GPU Smoke Proof** (`nyxia-app --smoke`) | Diagnostics | **Diagnostics Only** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | Mounts `.szvd` via `LayeredVfs`, verifies BLAKE3 integrity, compiles GFX10.3 compute shader, and verifies exact buffer readback. |
-| **Open-Source D3D12 / GDK Bringup (DXBC SM5, DXIL SM 6.0+, Xbox GDK)** | Open-Source Bringup | **In-Game** | AMD RDNA3 (Windows) · Mesa `llvmpipe` (Ubuntu 24.04 CI) | `DirectX-Graphics-Samples` patterns (`D3D12HelloTriangle`, `D3D12HelloConstBuffers`, `D3D12HelloTexture` — DXBC SM5 CBV/SRV/static sampler, `GetCopyableFootprints`, `D3D12_APPEND_ALIGNED_ELEMENT`, `Win32Application`), clean-room DXIL SM 6.0+ → SPIR-V 1.6, and Xbox GDK / `DirectStorage` / `XAudio2` HLE verified end-to-end with `0` Vulkan validation errors. |
-| **Retail Xbox Series X|S Titles** | Retail | **Nothing** | — | Broader console kernel/DLL APIs and full retail shader coverage are tracked under milestones 7–16 in [roadmap.md](roadmap.md). |
+| **Broader Retail Xbox Series X|S Catalog** | Commercial Retail | **Untested / Nothing** | — | Multi-title compatibility is targeted for `v0.1.0-beta.1` after 3D world init (`alpha.8`) and gameplay stability/performance (`alpha.9`). |
+
+---
+
+## Subsystem Implementation Coverage (`v0.1.0-alpha.7+`)
+
+| Subsystem | Implemented Coverage | Known Gaps / Pending |
+|---|---|---|
+| **Win32, CRT & Loader (`nyxia-hle`)** | PE32+ loader, recursive `.szvd` DLL loading, delay-load imports, `.pdata`/VEH unwinding, static/dynamic TLS, API-Set schema, UCRT, extended Win32, `user32` message loop, WinRT, ETW/crypto stubs, threadpool, sandboxed writable console drives (`settings:`, `t:`, `p:`, `pls:`). | Broader undocumented Win32/WinRT surface coverage for additional titles. |
+| **Xbox GDK Providers (`nyxia-hle/src/gdk/`)** | Offline `QueryApiImpl` providers for `XSystem`, `XGame`, `XNetworking` (offline-safe), `XUser` (configurable `Nyxia User` profile), `XUserDevice`, `XAsync`, composite `XTaskQueue`, `XPersistentLocalStorage`, `XGameSave`, `XPackage`, `XStore`, `XDisplay`, and `XSpeechSynthesizer`. | Online/multiplayer services intentionally offline; niche provider slots still return `E_NOTIMPL`. |
+| **Memory & Tiling (`nyxia-hle/src/gamecore/`, `nyxia-os`)** | `XMem` physical-page backing and aliasing (`MEM_PHYSICAL` placeholder replacement, 4 KiB PFN stride for 64 KiB pages), `xg_xs` packed-tail-first reverse-mip tiling/address computer, and `ID3D12CommandQueue::UpdatePageMappingsX` (slot 31). | Full edge-case coverage across all console allocation flags and multi-title memory patterns. |
+| **DirectStorage (`nyxia-hle/src/dstorage.rs`)** | `IDStorageFactory` / `IDStorageFactoryX2` / `IDStorageQueueX` over `TitleVfs`, RFC 1950 zlib decompression, and deferred physical-page array transfers. | **BCPack hardware texture decompression** and hardware **swizzle-on-decompression** requests are not yet implemented (`bcpack_mode != 0` / `swizzle_mode != 0` return unsupported errors). |
+| **Input (`nyxia-hle/src/gamecore/gameinput.rs`, `nyxia-app`)** | Live `IGameInput` device enumeration and reading history, 4-slot Windows XInput polling, and configurable title-neutral keyboard-to-gamepad input mapping. | Force feedback / racing wheel / niche device kinds not yet wired to physical hardware. |
+| **Audio (`nyxia-hle`)** | `XAudio2` over `RingBufferAudio` (+ Windows `winmm`), headless WASAPI + Spatial Audio COM HLE, `IAcpHal`, `XDsp`, and headless `XApu` FIFO command/result completion queue. | `XApu`/`IAcpHal`/`XDsp` operate as headless silent-sink DSP backends (no hardware DSP decode/mixing yet). |
+| **D3D12.X & Presentation (`nyxia-d3d12`)** | Win64 + Xbox-origin COM bridge, Gantry RFC 0021 placed resources, Enhanced Barriers (slot 146), bottom-of-pipe writes/waits, `CopyMemoryToMemoryX` (slot 62), `RECTLIST`/`QUADLIST`, dual depth-stencil UAV plane splitting, non-XOR GFX10/RDNA2 swizzle detiling (`SW_256B`, `SW_4KB`, `SW_64KB`, 2D thin + 3D thick), 16-byte CBV stride, VS `ISGN`/`ISG1` semantic matching, pooled dynamic staging uploads, adaptive hot/cold UMA scanning, and zero-readback `NativeSwapchainPresenter`. | XOR texture swizzle modes, full 3D rendering feature parity, and remaining Xbox-specific command-list/device slots. |
+| **Shaders & Caching (`nyxia-d3d12`)** | Pure-Rust DXBC SM5 → SPIR-V 1.6, clean-room DXIL SM 6.0+/6.6 (`ResourceDescriptorHeap[]`, structured CFG/loops/phi/textures/samplers) → SPIR-V 1.6, `NYXS` GFX10.3 + stripped `NOBC`/`XBCH` v3/`FSSM` → `gfx10-spv` (with inline `SQ_IMG_SAMP` static sampler lowering), `.spvcache` v3 compressed disk cache (30 s checkpoints + negative/budget entries), and `VkPipelineCache` persistence. | Remaining retail 3D shader patterns / unsupported GFX10.3 or DXIL instructions tracked for `v0.1.0-alpha.8`. |
+| **Upscaling & Frame Generation (`nyxia-app`)** | Clean-room temporal upscaler, FSR 4 Lanczos-2 + RCAS, and FSR 3.1.5 `t = 0.5` Frame Gen running on Vulkan 1.3 compute (`GpuUpscalePipelines`) inside `nyxia-bench.szvd`; dynamic FidelityFX SDK 2.x library probing (`ffx_ffi.rs`). | `FidelityFxUpscaler` currently routes to clean-room Rust fallbacks (host-side `ffxDispatch` into live guest titles is not yet wired). |
 
 ---
 
 ## Verified GPU Hardware Matrix (`nyxia-bench.szvd`)
 
-Community and CI hardware reports verifying the evolving `nyxia-bench.szvd` capability suite (earlier 6-page v1 and 9-page v2 reports noted; 10-page v3 reports now active):
+Community and CI hardware reports verifying the evolving `nyxia-bench.szvd` capability suite (earlier 6-page v1 and 9-page v2 reports noted; 10-page v3 reports active):
 
 | GPU Adapter | Arch / PCI ID | OS / Driver | Result | Validation | Uncapped FPS Range | FSR 4 Tier Detected | Report |
 |---|---|---|---|---|---|---|---|
@@ -47,7 +64,7 @@ Community and CI hardware reports verifying the evolving `nyxia-bench.szvd` capa
 | **Mesa `llvmpipe` (LLVM 22.1.8)** | Software | Linux · Mesa `26.2.8` | **6/6 PASS** *(v1)* | `inactive (N/A)` | `36.9 – 80.2 FPS` | Software fallback | [#43](https://github.com/jdominick05/nyxia/issues/43) |
 
 > [!NOTE]
-> **Tracked Linux Mesa RADV Phoenix (`0x1002:0x15BF`) follow-up:** Alongside the passing Linux Mesa `26.2.8` `llvmpipe` 6/6 software fallback report in [#43](https://github.com/jdominick05/nyxia/issues/43) (`Validation: inactive (N/A)`), Linux Mesa RADV Phoenix (`0x1002:0x15BF`) exposed a Gantry >48-bit buffer device address issue. The canonical 48-bit VA fix landed in Gantry `067f3d9` (`jdominick05/gantry#11`) and is pinned here, awaiting Linux RADV re-verification.
+> **Tracked Linux Mesa RADV Phoenix (`0x1002:0x15BF`) follow-up:** Alongside the passing Linux Mesa `26.2.8` `llvmpipe` 6/6 software fallback report in [#43](https://github.com/jdominick05/nyxia/issues/43) (`Validation: inactive (N/A)`), Linux Mesa RADV Phoenix (`0x1002:0x15BF`) exposed a Gantry >48-bit buffer device address issue. The canonical 48-bit VA fix landed in Gantry (`jdominick05/gantry#11`) and is included in the current pinned revision (`569e7fc`), awaiting Linux RADV re-verification.
 >
 > **Cross-generation & cross-vendor determinism:** All 6 v1 pages produced **bit-for-bit identical BLAKE3 hashes** between AMD RDNA 3 ([#31](https://github.com/jdominick05/nyxia/issues/31)) and AMD RDNA 4 ([#38](https://github.com/jdominick05/nyxia/issues/38)), and **all 6 pages matched bit-for-bit** between NVIDIA Turing ([#34](https://github.com/jdominick05/nyxia/issues/34)) and NVIDIA Blackwell ([#37](https://github.com/jdominick05/nyxia/issues/37)). Across AMD and NVIDIA, 4 of 6 v1 pages (`compute`, `raster3d`, `textures`, `io`) match bit-for-bit, with `temporal` and `bvh-rt` differing only by expected FP32 rounding.
 
@@ -63,7 +80,7 @@ Community and CI hardware reports verifying the evolving `nyxia-bench.szvd` capa
 I want to submit a Vulkan 1.3 GPU hardware compatibility report for the open-source Rust project Nyxia (https://github.com/jdominick05/nyxia).
 
 1. Inspect & run the benchmark (source-first):
-   - Clone `https://github.com/jdominick05/nyxia` into a fresh temporary directory and briefly inspect `crates/nyxia-app/src/main.rs` and `crates/nyxia-app/src/bench.rs` to verify it is a benign local Vulkan 1.3 benchmark.
+   - Clone `https://github.com/jdominick05/nyxia` into a fresh temporary directory and briefly inspect `crates/nyxia-app/src/main.rs` and `crates/nyxia-app/src/bench/mod.rs` to verify it is a benign local Vulkan 1.3 benchmark.
    - If Rust (`cargo`) is installed, build and run from source with `VK_LOADER_LAYERS_DISABLE=~implicit~` (so third-party overlays like Steam/RTSS/OBS/Overwolf don't interfere):
      `cargo run --release -p nyxia-app -- --bench --page all --frames 100 --validation --json-report report.json`
    - If Rust is not installed, walk me through verifying the official SLSA Level 3 attested portable archive on https://github.com/jdominick05/nyxia/releases (`SHA256SUMS.txt` + `gh attestation verify <archive> --repo jdominick05/nyxia`) so I can run the `--bench` command myself and hand you `report.json`.

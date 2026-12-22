@@ -1,40 +1,38 @@
 # Nyxia Roadmap
 
-Nyxia follows a phased, clean-room bringup: prove storage, OS isolation, and Vulkan 1.3 shader execution first, then layer the portable `egui` shell, console HLE, and D3D12 graphics bridge on top.
+Nyxia follows a phased, clean-room bringup: prove storage, OS isolation, and Vulkan 1.3 shader execution first, then layer the portable `egui` shell, console HLE, D3D12.X graphics bridge, and live commercial title execution on top.
 
 > [!NOTE]
-> Nyxia has reached **Milestone 6G+ (API-Set/UCRT/Win32/GameCore/Winsock2/WinHTTP/MF/Audio DSP HLE, DXIL SM 6.0+/6.6 `ResourceDescriptorHeap[]`, GPU-Compute Vulkan 1.3 FSR 4/FG, and Recursive Import Audit / `LaunchPlan`)**. Clean-room Win64 PE32+ + D3D12 + GFX10.3/DXIL homebrew executables and the 10-page living `nyxia-bench.szvd` showcase boot live on Gantry `VkHost`; retail console titles remain unsupported while broader console kernel/shader coverage is expanded.
+> Nyxia has shipped **[`v0.1.0-alpha.7`](https://github.com/jdominick05/nyxia/releases/tag/v0.1.0-alpha.7)** (plus follow-up `main` improvements), achieving **commercial Xbox Series X|S title boot with full 2D rendering parity** (offline sign-in prompt, 4K video playback, interactive setup/menu UI, live input, persistent `.spvcache` v3 + `VkPipelineCache`, and full offline GDK provider suite). **3D rendering and world initialization** are the active **`v0.1.0-alpha.8`** milestone.
 
 ---
 
-## Feature & Architecture Milestones
+## Release Milestones
+
+| Release | Status | Key Deliverables |
+|---|---|---|
+| **`v0.1.0-alpha.1` – `alpha.5`** | ✅ Shipped | `.szvd` v1 storage & `nyxia-pack`, cross-platform `nyxia-os`, portable `egui` desktop shell, PE32+ loader & Win32/UCRT/API-Set/Winsock2/WinHTTP/MF/Audio DSP HLE, D3D12 COM & DXGI bridge, DXBC SM5, DXIL SM 6.0+/6.6 (`ResourceDescriptorHeap[]`), `NYXS` GFX10.3 → `gfx10-spv`, 10-page `nyxia-bench.szvd`, GPU-compute upscaling bench passes, delay-load & `.pdata` unwinding, `--audit-imports` & `--dry-run-boot`. |
+| **[`v0.1.0-alpha.6`](https://github.com/jdominick05/nyxia/releases/tag/v0.1.0-alpha.6)** | ✅ Shipped | Runtime foundation & initial visual output: Xbox Enhanced Barriers (slot 146), bottom-of-pipe writes/waits, dual depth-stencil UAV splitting, `xg_xs` alignment, `UmaAutoImporter` slabs, `RECTLIST`/`QUADLIST`, inline `SQ_IMG_SAMP` static sampler lowering, opt-in RenderDoc hook, `NativeSwapchainPresenter` zero-readback Vulkan swapchain, chrome-free pop-out game window, `Shift+Tab` overlay, `F3` perf HUD, startup pipeline progress screen, and brand icons. |
+| **[`v0.1.0-alpha.7`](https://github.com/jdominick05/nyxia/releases/tag/v0.1.0-alpha.7)** *(+ `main`)* | ✅ Shipped | Complete 2D rendering parity & interactive UI on an unmodified retail title: `--launch` CLI, persistent `.spvcache` v3 + `VkPipelineCache` (30 s checkpoints & Settings UI), configurable `Nyxia User` offline profile, live `IGameInput` & configurable keyboard-to-gamepad mapping, `XMem` physical-page backing/aliasing + `ID3D12CommandQueue::UpdatePageMappingsX` (slot 31), `DirectStorage` physical-page transfers, `xg_xs` packed-tail-first tiling, non-XOR GFX10/RDNA2 swizzle detiling (`SW_256B`/`SW_4KB`/`SW_64KB`, 2D thin + 3D thick), 16-byte CBV stride, VS `ISGN`/`ISG1` semantic matching, `CopyMemoryToMemoryX` (slot 62), pooled dynamic staging uploads, `384 MiB` default `.szvd` chunk cache, full offline GDK provider suite (`XUser`, `XAsync`, composite `XTaskQueue`, `XGameSave`, `XPersistentLocalStorage`, `XPackage`, `XStore`, `XDisplay`, `XSpeechSynthesizer`), sandboxed writable console drives, headless `XApu` completion queue, and modular crate submodule refactoring. |
+| **`v0.1.0-alpha.8`** | 🔜 Active / Next | **3D rendering & world initialization:** resolve remaining 3D shader/instruction coverage, BCPack texture decompression & swizzle-on-decompression in `DirectStorage`, XOR texture swizzle modes where needed, depth/stencil and pipeline edge cases, and reach stable in-world 3D frames. |
+| **`v0.1.0-alpha.9`** | 🔜 Planned | **Gameplay stability & performance:** frame pacing and CPU/GPU upload throughput optimization, memory/descriptor lifetime hardening, audio DSP progression beyond silent-sink mode, and host-side FidelityFX SDK 2.x live-title dispatch wiring. |
+| **`v0.1.0-beta.1`** | 🔜 Planned | **Broader title & hardware compatibility:** multi-title bringup across additional commercial titles, expanded Linux RADV/NVIDIA/Intel verification, and broader platform readiness. |
+
+---
+
+## Detailed Bringup Milestones
 
 | Milestone | Status | Key Deliverables |
 |---|---|---|
-| **1. Foundation & Storage** | ✅ Complete | `.szvd` v1 seekable Zstd container & `LayeredVfs` (`nyxia-vfs`), `nyxia-pack` CLI, cross-platform `nyxia-os` traits (Windows + Linux), `nyxia-app --smoke` proving GFX10.3 → SPIR-V 1.6 → Vulkan 1.3 via [Gantry](https://github.com/jdominick05/gantry), CI & privacy gates. |
-| **2. Portable Shell & Library (`egui`)** | ✅ Complete | Portable `egui`/`eframe` desktop UI (`nyxia-config.json` beside executable), `.szvd` library scanner & metadata inspector, live pack/delta/verify GUI, Gantry GPU probe/self-test, theme system, and deterministic headless visual PNG regression suite in CI. |
-| **3. Console Kernel / OS HLE (`nyxia-hle`)** | ✅ Complete (3A–3B) | Clean-room PE32+ (AMD64) loader, dynamic DLL import/export resolution, TLS, guest threading/sync/heap, VFS file I/O, and `XInputGetState` over `nyxia-os` and `TitleVfs`. |
-| **4A. D3D12 Bridge (`nyxia-d3d12`)** | ✅ Complete | Clean-room Win64 `extern "win64"` COM vtable bridge (`ID3D12Device`, `ID3D12CommandQueue`, `ID3D12GraphicsCommandList`, `ID3D12Resource`, `ID3D12Fence`, `ID3D12RootSignature`, `ID3D12PipelineState`), `NYXS` GFX10.3 → SPIR-V 1.6 shader cache, and `VkHost` E2E tests. |
-| **4B. DXGI Presentation & Live Homebrew Viewport** | ✅ Complete | Cross-platform `IDXGIFactory4` / `IDXGISwapChain3` + `FrameSink`, `nyxia-hle` + `nyxia-d3d12` runtime integration, interactive **Launch** emulation viewport with keyboard→`XInput` forwarding & PE32+ import diagnostics, built-in clean-room D3D12 homebrew demo (`--homebrew-demo`), and real Vulkan rendered-frame CI golden gate. |
-| **4C. `DirectX-Graphics-Samples` DXBC CBV/Texture & `Win32Application`** | ✅ Complete | Pure-Rust DXBC SM5 CBV/SRV/static sampler translation, `GetCopyableFootprints`, `D3D12_APPEND_ALIGNED_ELEMENT`, and `Win32Application` message loop in `user32.dll`, plus one-click SHA-256-verified in-place updater and no-blank-console Windows GUI subsystem. |
-| **5A. Clean-Room DXIL SM 6.0+ → SPIR-V 1.6** | ✅ Complete | Pure-Rust LLVM 3.7 bitcode DXIL parser and SPIR-V 1.6 emitter (`dxil-sm6` live in `nyxia-bench.szvd`) supporting `cs_6_0`/`vs_6_0`/`ps_6_0` and `DxilResource`/RootSignature binding. |
-| **5B. FidelityFX SDK 2.x FFI + FSR 3.1.5 Frame Gen + FSR 4 INT8/FP8** | ✅ Complete | Dynamic FidelityFX SDK 2.x FFI seam, motion-compensated `t = 0.5` optical-flow `FrameGenSynthesizer`, and `Fsr4TemporalUpscaler` (`Fp8Rdna4` / `Int8Compute` Lanczos-2 + RCAS), showcased live on Page 8 (`fsr4-fg`) of `nyxia-bench.szvd`. |
-| **5C. Xbox GDK / `XAudio2` / `DirectStorage` HLE** | ✅ Complete | `xgameruntime.dll` (`XGameRuntimeInitialize`, `XTaskQueue`, `XAsync`, `XUser`, `XSystem`), `dstorage.dll` (`DStorageGetFactory`, async file readback from `.szvd`), and `xaudio2_9.dll` (`XAudio2Create`, mastering/source voices over `RingBufferAudio`), showcased live on Page 9 (`xbox-gdk`) of `nyxia-bench.szvd`. |
-| **6A. GPU-Compute Upscaling & 100-Frame Bench Timing** | ✅ Complete | Vulkan 1.3 compute-accelerated `gpu_upscale.rs` for temporal upscaling, FSR 4 Lanczos-2 + RCAS, and FSR 3.1.5 Frame Gen (15×–36× speedup), plus 10-warmup + 100-frame median/P95 timing in `nyxia-bench.szvd`. |
-| **6B–6E. Expanded Win32, API-Set, Winsock2, WinHTTP, MF & Audio DSP HLE** | ✅ Complete | API-Set schema resolution, UCRT/Win32/GameCore exports, `ws2_32.dll`, `winhttp.dll`, Media Foundation stubs, and Audio DSP HLE inside `nyxia-hle`. |
-| **6F. DXIL SM 6.0+/6.6 Structured CFG, Textures, Samplers & Bindless Heap** | ✅ Complete | Structured CFG/loops/phi nodes, texture/sampler/`RWTexture` bindings, and SM 6.6 `ResourceDescriptorHeap[]` bindless compute showcased live on Page 10 (`dxil-sm66`) of `nyxia-bench.szvd`. |
-| **6G. Delay-Load, `.pdata` Unwinding, Recursive Audit & `LaunchPlan`** | ✅ Complete | Delay-load import resolution, `.pdata` exception unwinding, recursive `.szvd` import auditing, and dry-run `LaunchPlan` diagnostics. |
-| **6H. CLI Audit / Dry-Run Boot Wiring & `alpha.4` Release Prep** | 🔜 In Progress | `--audit-imports` and `--dry-run-boot` CLI wiring in `nyxia-app`, 10-page `nyxia-bench.szvd` v3, and documentation sync. |
-| **7. Retail Executable Loading & Initialization** | 🔜 In Progress | Retail executable loading and initialization. |
-| **8. Xbox Kernel & D3D12X Bring-Up** | 🔜 In Progress | Xbox kernel and D3D12X bring-up. |
-| **9. Platform Portability** | 🔜 Planned | Platform portability. |
-| **10. First Retail GPU Submission** | 🔜 Planned | First retail GPU submission. |
-| **11. First Visible Retail Frame** | 🔜 Planned | First visible retail frame. |
-| **12. Main Menu & Interactive Input** | 🔜 Planned | Main menu and interactive input. |
-| **13. In-Game Rendering** | 🔜 Planned | In-game rendering. |
-| **14. Rendering Correctness & Stability** | 🔜 Planned | Rendering correctness and stability. |
-| **15. Performance Optimization** | 🔜 Planned | Performance optimization. |
-| **16. Multi-Title Compatibility** | 🔜 Planned | Multi-title compatibility. |
+| **1–6. Foundation, Shell, HLE, D3D12, DXIL SM 6.6 & `alpha.5` Bench** | ✅ Complete | `.szvd` v1, `nyxia-os`, `egui` shell, PE32+ loader, Win32/UCRT/GDK/DirectStorage/XAudio2, D3D12/DXGI, DXBC SM5, DXIL SM 6.0+/6.6, `NYXS` GFX10.3, 10-page `nyxia-bench.szvd`, `--audit-imports`, `--dry-run-boot`, and `--scan-dxil`. |
+| **7. Retail Executable Loading & Initialization** | ✅ Complete | Unmodified retail PE32+ loading, recursive DLL init, VEH/SEH dispatch, static/dynamic TLS, and offline startup. |
+| **8. Xbox Kernel & D3D12X Bring-Up** | ✅ Complete *(core)* | `XMem` physical-page backing/aliasing, `xg_xs` tiling, `UpdatePageMappingsX`, Enhanced Barriers, `CopyMemoryToMemoryX`, and full offline GDK `QueryApiImpl` provider suite. |
+| **9. First Retail GPU Submission & Visible Frame** | ✅ Complete | `NOBC`/`XBCH` v3/`FSSM` shader pipeline, UMA slab auto-import, GFX10/RDNA2 swizzle detiling, and `NativeSwapchainPresenter` live output. |
+| **10. Main Menu, Video Playback & Interactive Input** | ✅ Complete | Full 2D rendering parity, sign-in prompt, 4K video playback, setup/menu UI, live `IGameInput` + keyboard-to-gamepad input, and warm-boot `.spvcache` v3 / `VkPipelineCache`. |
+| **11. 3D World Initialization & Rendering (`alpha.8`)** | 🔜 In Progress | In-world 3D frames, remaining retail shaders, BCPack texture decompression, and XOR swizzle coverage. |
+| **12. Gameplay Correctness, Audio & Stability (`alpha.9`)** | 🔜 Planned | Sustained gameplay, audio/DSP decoding beyond silent-sink, and host-side FidelityFX SDK 2.x upscaler dispatch. |
+| **13. Performance Optimization (`alpha.9`)** | 🔜 Planned | Reduced upload/staging overhead, shader compilation throughput, and frame-time consistency. |
+| **14. Multi-Title & Cross-Platform Compatibility (`beta.1`)** | 🔜 Planned | Additional commercial titles, Linux RADV re-verification, and broader hardware matrix coverage. |
 
 ---
 
@@ -44,7 +42,7 @@ Nyxia targets **Windows x86-64** as the initial shipping host while enforcing st
 
 | Stage | Platform | Execution & Graphics Path | Status |
 |---|---|---|---|
-| **C.1** | **Windows x86-64** | Native x86-64 · Win32 `HostMemory` / `PageWatch` / `HostClock` / `HostThread` / sync / `RingBufferAudio` / `VirtualInput` · Gantry `VkHost` (Vulkan 1.3) | ✅ Primary bringup target (verified in CI) |
+| **C.1** | **Windows x86-64** | Native x86-64 · Win32 `HostMemory` / physical sections / `PageWatch` / `HostClock` / `HostThread` / sync / `RingBufferAudio` / `VirtualInput` · Gantry `VkHost` (Vulkan 1.3) | ✅ Primary shipping target (verified in CI) |
 | **C.2** | **Windows ARM64EC** *(e.g. Snapdragon X Elite)* | Native ARM64EC Rust HLE + Gantry · Windows Prism guest translation · Vulkan 1.3 | 🔜 Planned |
 | **C.3** | **Linux x86-64 & Steam Deck / SteamOS** | Native x86-64 · `mmap` `HostMemory`, `HostClock`, `HostThread`, sync, `RingBufferAudio`, `VirtualInput` verified (`userfaultfd` `PageWatch` stubbed) · Vulkan 1.3 (`llvmpipe` in CI; RADV Tier-1 target) | ✅ Foundation verified in CI (Ubuntu 24.04 + `llvmpipe`) |
 | **C.4** | **Apple Silicon (macOS & Asahi Linux)** | Rosetta 2 / FEX-Emu · MoltenVK / Honeykrisp initially, optional future `MetalHost` | 🔜 Planned |
@@ -55,8 +53,8 @@ Nyxia targets **Windows x86-64** as the initial shipping host while enforcing st
 ## Related Docs
 
 - [README.md](../README.md) — Project overview, SLSA verification, and `nyxia-pack` quickstart
-- [docs/compatibility.md](compatibility.md) — Current compatibility tiers and tested targets
-- [docs/architecture.md](architecture.md) — Hybrid Path C stack and workspace crate boundaries
-- [docs/upscaling.md](upscaling.md) — Temporal upscaling and FidelityFX 2.x integration
-- [docs/szvd-format.md](szvd-format.md) — `.szvd` v1 container specification
+- [docs/compatibility.md](compatibility.md) — Current compatibility tiers, subsystem gaps, and GPU matrix
+- [docs/architecture.md](architecture.md) — Hybrid Path C stack and modular workspace crate layout
+- [docs/upscaling.md](upscaling.md) — Temporal upscaling and FidelityFX 2.x integration status
+- [docs/szvd-format.md](szvd-format.md) — `.szvd` v1 container specification and chunk cache tuning
 - [docs/faq.md](faq.md) — Player FAQ and legal/clean-room policy
