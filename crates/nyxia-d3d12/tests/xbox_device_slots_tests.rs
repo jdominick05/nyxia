@@ -4956,7 +4956,7 @@ fn small_resource_4k_micro_tile_boundaries_rejections_and_slot_parity() {
                 0x1000,
             );
             assert_case(
-                "128x4 rgba16 mips=0 (full chain 12 tiles)",
+                "128x4 rgba16 mips=0 (full chain 4+2+1=7 tiles)",
                 make_tex(
                     D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                     DXGI_FORMAT_R16G16B16A16_UNORM,
@@ -4969,8 +4969,178 @@ fn small_resource_4k_micro_tile_boundaries_rejections_and_slot_parity() {
                     D3D12_RESOURCE_FLAG_NONE,
                     0x1000,
                 ),
-                0xC000,
+                0x7000,
                 0x1000,
+            );
+            assert_case(
+                "128x4 rgba16 mips=8 (4+2 standalone + 1 tail tile)",
+                make_tex(
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    DXGI_FORMAT_R16G16B16A16_UNORM,
+                    128,
+                    4,
+                    1,
+                    8,
+                    1,
+                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    0x1000,
+                ),
+                0x7000,
+                0x1000,
+            );
+            assert_case(
+                "128x128 bc1 mips=6 (2 standalone + 1 tail tile)",
+                make_tex(
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    DXGI_FORMAT_BC1_UNORM,
+                    128,
+                    128,
+                    1,
+                    6,
+                    1,
+                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    0x1000,
+                ),
+                0x3000,
+                0x1000,
+            );
+            assert_case(
+                "128x64 bc7 mips=6 (2 standalone + 1 tail tile)",
+                make_tex(
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    DXGI_FORMAT_BC7_UNORM,
+                    128,
+                    64,
+                    1,
+                    6,
+                    1,
+                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    0x1000,
+                ),
+                0x3000,
+                0x1000,
+            );
+            assert_case(
+                "32x32 rgba8 mips=6 (1 exact tile + 1 tail tile)",
+                make_tex(
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    32,
+                    32,
+                    1,
+                    6,
+                    1,
+                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    0x1000,
+                ),
+                0x2000,
+                0x1000,
+            );
+            assert_case(
+                "16x16 rgba8 mips=5 (all in 1 tail tile)",
+                make_tex(
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    16,
+                    16,
+                    1,
+                    5,
+                    1,
+                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    0x1000,
+                ),
+                0x1000,
+                0x1000,
+            );
+            assert_case(
+                "16x16x16 3d r8 mips=5 (1 exact tile + 1 tail tile)",
+                make_tex(
+                    D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                    DXGI_FORMAT_R8_UNORM,
+                    16,
+                    16,
+                    16,
+                    5,
+                    1,
+                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    0x1000,
+                ),
+                0x2000,
+                0x1000,
+            );
+            assert_case(
+                "8x8x8 3d r8 mips=4 (all in 1 tail tile)",
+                make_tex(
+                    D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                    DXGI_FORMAT_R8_UNORM,
+                    8,
+                    8,
+                    8,
+                    4,
+                    1,
+                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    0x1000,
+                ),
+                0x1000,
+                0x1000,
+            );
+            assert_case(
+                "255x1 1d rgba32f mips=8 (multi-tile tail)",
+                make_tex(
+                    D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+                    DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    255,
+                    1,
+                    1,
+                    8,
+                    1,
+                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    0x1000,
+                ),
+                0x2000,
+                0x1000,
+            );
+            assert_case(
+                "16x16 rgba8 array=16 mips=5 (16 tiles at cap)",
+                make_tex(
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    16,
+                    16,
+                    16,
+                    5,
+                    1,
+                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    0x1000,
+                ),
+                0x10000,
+                0x1000,
+            );
+            assert_case(
+                "16x16 rgba8 array=17 mips=5 (17 tiles -> 64 KiB)",
+                make_tex(
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    16,
+                    16,
+                    17,
+                    5,
+                    1,
+                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    0x1000,
+                ),
+                0x10000,
+                0x10000,
             );
             assert_case(
                 "128x128 rgba8 mips=2 (16+4=20 tiles -> 64 KiB)",
@@ -5137,13 +5307,25 @@ fn small_resource_4k_micro_tile_boundaries_rejections_and_slot_parity() {
                     D3D12_RESOURCE_FLAG_NONE,
                     0x1000,
                 ), // 0x30000..0x32000 (align 0x1000)
+                make_tex(
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    DXGI_FORMAT_BC1_UNORM,
+                    128,
+                    128,
+                    1,
+                    6,
+                    1,
+                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    0x1000,
+                ), // 0x32000..0x35000 (packed tail, align 0x1000)
             ];
-            let mut info1 = [D3D12_RESOURCE_ALLOCATION_INFO1::default(); 5];
+            let mut info1 = [D3D12_RESOURCE_ALLOCATION_INFO1::default(); 6];
             let x25 = query_slot25(xbox_dev, &batch);
             let x108 = query_slot108(xbox_dev, &batch, Some(&mut info1));
             let w25 = query_slot25(win_dev, &batch);
             let expected_total = D3D12_RESOURCE_ALLOCATION_INFO {
-                size_in_bytes: 0x32000,
+                size_in_bytes: 0x35000,
                 alignment: 0x10000,
             };
             assert_eq!(x25, expected_total);
@@ -5176,6 +5358,11 @@ fn small_resource_4k_micro_tile_boundaries_rejections_and_slot_parity() {
                         offset: 0x30000,
                         alignment: 0x1000,
                         size_in_bytes: 0x2000,
+                    },
+                    D3D12_RESOURCE_ALLOCATION_INFO1 {
+                        offset: 0x32000,
+                        alignment: 0x1000,
+                        size_in_bytes: 0x3000,
                     },
                 ]
             );
