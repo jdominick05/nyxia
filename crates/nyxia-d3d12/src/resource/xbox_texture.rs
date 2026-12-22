@@ -719,6 +719,7 @@ pub(crate) struct XboxTextureGuestBacking {
     pub(crate) tex_id: TextureId,
     pub(crate) map_count: AtomicU32,
     pub(crate) ever_mapped: AtomicBool,
+    clean_submit_streak: AtomicU32,
     has_pending: AtomicBool,
     destroyed: AtomicBool,
     tracked_states: Mutex<Vec<GpuResourceState>>,
@@ -770,6 +771,7 @@ impl XboxTextureGuestBacking {
             tex_id,
             map_count: AtomicU32::new(0),
             ever_mapped: AtomicBool::new(false),
+            clean_submit_streak: AtomicU32::new(0),
             has_pending: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
             tracked_states: Mutex::new(vec![initial_state; count]),
@@ -787,6 +789,29 @@ impl XboxTextureGuestBacking {
     #[inline]
     pub(crate) fn has_pending_unpopulated(&self) -> bool {
         self.has_pending.load(Ordering::Acquire)
+    }
+
+    /// Return the number of consecutive clean dirty-subresource compares since the last upload
+    /// or `Map`/`Unmap`.
+    #[inline]
+    pub(crate) fn clean_submit_streak(&self) -> u32 {
+        self.clean_submit_streak.load(Ordering::Acquire)
+    }
+
+    /// Record a completed clean dirty-subresource compare (saturating at `u32::MAX`).
+    #[inline]
+    pub(crate) fn record_clean_scan(&self) {
+        let _ =
+            self.clean_submit_streak
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |streak| {
+                    streak.checked_add(1)
+                });
+    }
+
+    /// Reset the clean-scan streak so the backing remains on the hot every-submit scan path.
+    #[inline]
+    pub(crate) fn record_dirty_upload(&self) {
+        self.clean_submit_streak.store(0, Ordering::Release);
     }
 
     /// Mark this backing destroyed so weak tracker entries never issue uploads against it.
@@ -1386,6 +1411,9 @@ impl XboxTextureGuestBacking {
             self.has_pending
                 .store(!st.pending_unpopulated.is_empty(), Ordering::Release);
         }
+        if total_guest_bytes > 0 {
+            self.record_dirty_upload();
+        }
 
         Ok(total_guest_bytes)
     }
@@ -1462,7 +1490,7 @@ impl XboxTextureGuestBacking {
             // committed, readable, and bounded by `isize::MAX`.
             let guest_bytes =
                 unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
-            match st.last_flushed.as_ref() {
+            let dirty: Vec<usize> = match st.last_flushed.as_ref() {
                 Some(prev) if prev.len() == snap_len => self
                     .layout
                     .subresources
@@ -1482,11 +1510,13 @@ impl XboxTextureGuestBacking {
                 _ => (0..self.layout.subresources.len())
                     .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
                     .collect(),
+            };
+            if dirty.is_empty() {
+                self.record_clean_scan();
+                return Ok(0);
             }
+            dirty
         };
-        if dirty_subs.is_empty() {
-            return Ok(0);
-        }
         self.upload_subresources(host, &dirty_subs)
     }
 

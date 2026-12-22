@@ -2545,7 +2545,7 @@ fn pending_tiled_scan_caps_at_256_round_robin_and_always_scans_linear() {
         inline_backings.push(backing);
     }
 
-    // Plus a linear Xbox texture that must ALWAYS scan on every submit.
+    // Plus a hot linear Xbox texture that must scan on every submit while hot.
     let mut lin_guest = vec![0u8; lin_layout.total_size];
     let (_lin_res, lin_tex_id) = make_placed_xbox_tex(
         Arc::clone(&host),
@@ -2620,4 +2620,646 @@ fn pending_tiled_scan_caps_at_256_round_robin_and_always_scans_linear() {
     assert!(!small_backings[MAX_PENDING_TILED_SCANS_PER_SUBMIT - 1].has_pending_unpopulated());
     drop(placed_res);
     let _ = &placed_guests;
+}
+
+fn make_inline_linear_xbox_tex(
+    host: &Arc<dyn HostGpu>,
+    tracker: &UploadTracker,
+    guest: &[u8],
+    rd: D3D12_RESOURCE_DESC,
+    layout: XboxTextureLayout,
+) -> Arc<XboxTextureGuestBacking> {
+    let tex_id = host
+        .create_texture(&TextureDesc::texture_2d(
+            rd.width as u32,
+            rd.height,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+    let backing = Arc::new(XboxTextureGuestBacking::new(
+        guest.as_ptr() as usize,
+        layout,
+        readable_query_for(guest.as_ptr() as usize, guest.len()),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        tex_id,
+        GpuResourceState::ShaderResource,
+    ));
+    tracker.register_inline_xbox_texture(host, &backing);
+    backing
+}
+
+#[test]
+fn hot_linear_placed_and_inline_flush_immediately_and_reset_on_mutation() {
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let rd_lin = make_tex_desc(
+        4,
+        2,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+    );
+    let lin_layout = compute_xbox_texture_layout(&rd_lin).unwrap();
+
+    // Saturate the cold queue with more than MAX_COLD_LINEAR_SCANS_PER_SUBMIT static textures.
+    let cold_guests: Vec<Vec<u8>> = (0..(MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 20))
+        .map(|_| vec![0u8; lin_layout.total_size])
+        .collect();
+    let cold_placed: Vec<_> = cold_guests
+        .iter()
+        .map(|g| {
+            make_placed_xbox_tex(
+                Arc::clone(&host),
+                &tracker,
+                g,
+                rd_lin,
+                Format::R8G8B8A8Unorm,
+                GpuResourceState::ShaderResource,
+            )
+            .0
+        })
+        .collect();
+    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+        tracker.flush_all_mapped().unwrap();
+    }
+    for res in &cold_placed {
+        assert_eq!(
+            res.state
+                .inner
+                .xbox_texture_backing
+                .as_ref()
+                .unwrap()
+                .clean_submit_streak(),
+            LINEAR_COLD_STREAK_THRESHOLD
+        );
+    }
+
+    // Newly created placed and inline linear textures start hot (streak == 0).
+    let mut hot_placed_guest = vec![0u8; lin_layout.total_size];
+    let (hot_placed, hot_placed_tex) = make_placed_xbox_tex(
+        Arc::clone(&host),
+        &tracker,
+        &hot_placed_guest,
+        rd_lin,
+        Format::R8G8B8A8Unorm,
+        GpuResourceState::ShaderResource,
+    );
+    let mut hot_inline_guest = vec![0u8; lin_layout.total_size];
+    let hot_inline =
+        make_inline_linear_xbox_tex(&host, &tracker, &hot_inline_guest, rd_lin, lin_layout);
+    let hot_placed_backing = hot_placed
+        .state
+        .inner
+        .xbox_texture_backing
+        .as_ref()
+        .unwrap();
+    assert_eq!(hot_placed_backing.clean_submit_streak(), 0);
+    assert_eq!(hot_inline.clean_submit_streak(), 0);
+
+    // First post-creation guest write flushes immediately on submit 1 for both.
+    hot_placed_guest[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    hot_inline_guest[0..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(hot_placed_backing.clean_submit_streak(), 0);
+    assert_eq!(hot_inline.clean_submit_streak(), 0);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 2);
+        assert_eq!(st.captured_copies[0].0.texture.texture, hot_placed_tex);
+        assert_eq!(st.captured_copies[1].0.texture.texture, hot_inline.tex_id);
+    }
+
+    // Clean submits advance streak up to threshold - 1 while staying hot.
+    for expected in 1..LINEAR_COLD_STREAK_THRESHOLD {
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(hot_placed_backing.clean_submit_streak(), expected);
+        assert_eq!(hot_inline.clean_submit_streak(), expected);
+    }
+
+    // Actively mutating textures reset to 0 on every dirty upload and never demote.
+    for iter in 0..(LINEAR_COLD_STREAK_THRESHOLD * 3) {
+        let byte = (iter + 1) as u8;
+        hot_placed_guest[0] = byte;
+        hot_inline_guest[0] = byte.wrapping_add(0x40);
+        state.lock().unwrap().captured_copies.clear();
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(hot_placed_backing.clean_submit_streak(), 0);
+        assert_eq!(hot_inline.clean_submit_streak(), 0);
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 2);
+        assert_eq!(st.captured_copies[0].0.texture.texture, hot_placed_tex);
+        assert_eq!(st.captured_copies[1].0.texture.texture, hot_inline.tex_id);
+    }
+
+    drop(cold_placed);
+    let _ = &cold_guests;
+}
+
+#[test]
+fn cold_linear_demotes_combined_budget_round_robin_and_repromotes_on_late_write() {
+    use crate::types::{D3D12_TEXTURE_LAYOUT_ROW_MAJOR, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let rd_lin = make_tex_desc(
+        4,
+        2,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    );
+    let lin_layout = compute_xbox_texture_layout(&rd_lin).unwrap();
+
+    // 50 placed + 50 inline = 100 static unmapped linear textures (> 64 combined budget).
+    let mut placed_guests: Vec<Vec<u8>> =
+        (0..50).map(|_| vec![0u8; lin_layout.total_size]).collect();
+    let mut placed_res = Vec::with_capacity(50);
+    let mut placed_ids = Vec::with_capacity(50);
+    for g in &placed_guests {
+        let (res, tex_id) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            g,
+            rd_lin,
+            Format::R8G8B8A8Unorm,
+            GpuResourceState::ShaderResource,
+        );
+        placed_res.push(res);
+        placed_ids.push(tex_id);
+    }
+    let mut inline_guests: Vec<Vec<u8>> =
+        (0..50).map(|_| vec![0u8; lin_layout.total_size]).collect();
+    let inline_backings: Vec<_> = inline_guests
+        .iter()
+        .map(|g| make_inline_linear_xbox_tex(&host, &tracker, g, rd_lin, lin_layout.clone()))
+        .collect();
+
+    // Hot phase: all 100 scan on each of the first LINEAR_COLD_STREAK_THRESHOLD submits.
+    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+        let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+        assert_eq!(skipped, 100);
+    }
+
+    // Late write to placed index 45 (overall 45) -> wait, pick index 80 (inline 30) and
+    // index 99 (inline 49) so both are outside the first cold window 0..64.
+    // Also mutate placed index 0 so we prove wrap + immediate promotion!
+    inline_guests[30][0..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    inline_guests[49][0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+    // Cold submit 1: combined budget scans exactly 64 (0..64: all 50 placed + first 14 inline).
+    // Neither inline[30] nor inline[49] is scanned yet.
+    let skipped_cold_1 = tracker.flush_all_mapped_skipped_clean().unwrap();
+    assert_eq!(skipped_cold_1, MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64);
+    assert!(state.lock().unwrap().captured_copies.is_empty());
+
+    // Cold submit 2: wraps 64..100 + 0..28 (total 64 scanned), catching both mutated inline
+    // textures (62 clean + 2 dirty uploads) and resetting their streaks to 0.
+    let skipped_cold_2 = tracker.flush_all_mapped_skipped_clean().unwrap();
+    assert_eq!(
+        skipped_cold_2,
+        (MAX_COLD_LINEAR_SCANS_PER_SUBMIT - 2) as u64
+    );
+    assert_eq!(inline_backings[30].clean_submit_streak(), 0);
+    assert_eq!(inline_backings[49].clean_submit_streak(), 0);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 2);
+        let uploaded_ids: HashSet<TextureId> = st
+            .captured_copies
+            .iter()
+            .map(|(c, _)| c.texture.texture)
+            .collect();
+        assert!(uploaded_ids.contains(&inline_backings[30].tex_id));
+        assert!(uploaded_ids.contains(&inline_backings[49].tex_id));
+    }
+
+    // Submit 3: re-promoted inline[30] and inline[49] are hot again and flush immediately even
+    // when mutated every submit alongside the remaining 98 cold textures.
+    state.lock().unwrap().captured_copies.clear();
+    inline_guests[30][0] = 0x99;
+    inline_guests[49][0] = 0x88;
+    let skipped_3 = tracker.flush_all_mapped_skipped_clean().unwrap();
+    assert_eq!(skipped_3, MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64);
+    assert_eq!(inline_backings[30].clean_submit_streak(), 0);
+    assert_eq!(inline_backings[49].clean_submit_streak(), 0);
+    assert_eq!(state.lock().unwrap().captured_copies.len(), 2);
+
+    // Late write to a placed cold texture (index 45) is also caught on its round-robin turn.
+    placed_guests[45][0..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+    let mut saw_placed_45 = false;
+    for _ in 0..3 {
+        state.lock().unwrap().captured_copies.clear();
+        let _ = tracker.flush_all_mapped_skipped_clean().unwrap();
+        if state
+            .lock()
+            .unwrap()
+            .captured_copies
+            .iter()
+            .any(|(c, _)| c.texture.texture == placed_ids[45])
+        {
+            saw_placed_45 = true;
+            assert_eq!(
+                placed_res[45]
+                    .state
+                    .inner
+                    .xbox_texture_backing
+                    .as_ref()
+                    .unwrap()
+                    .clean_submit_streak(),
+                0
+            );
+            break;
+        }
+    }
+    assert!(saw_placed_45, "placed cold texture must be detected via RR");
+
+    // Small cold workload (<= MAX_COLD_LINEAR_SCANS_PER_SUBMIT) scans all entries on submit 1.
+    let small_tracker = UploadTracker::default();
+    let mut small_guests: Vec<Vec<u8>> = (0..MAX_COLD_LINEAR_SCANS_PER_SUBMIT)
+        .map(|_| vec![0u8; lin_layout.total_size])
+        .collect();
+    let small_backings: Vec<_> = small_guests
+        .iter()
+        .map(|g| make_inline_linear_xbox_tex(&host, &small_tracker, g, rd_lin, lin_layout.clone()))
+        .collect();
+    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+        assert_eq!(
+            small_tracker.flush_all_mapped_skipped_clean().unwrap(),
+            MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64
+        );
+    }
+    state.lock().unwrap().captured_copies.clear();
+    small_guests[MAX_COLD_LINEAR_SCANS_PER_SUBMIT - 1][0..4].copy_from_slice(&[1, 2, 3, 4]);
+    let small_skipped = small_tracker.flush_all_mapped_skipped_clean().unwrap();
+    assert_eq!(small_skipped, (MAX_COLD_LINEAR_SCANS_PER_SUBMIT - 1) as u64);
+    assert_eq!(
+        small_backings[MAX_COLD_LINEAR_SCANS_PER_SUBMIT - 1].clean_submit_streak(),
+        0
+    );
+    assert_eq!(state.lock().unwrap().captured_copies.len(), 1);
+}
+
+#[test]
+fn map_unmap_excludes_linear_texture_from_cold_bucket_and_resets_streak() {
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let rd_lin = make_tex_desc(
+        4,
+        2,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+    );
+    let lin_layout = compute_xbox_texture_layout(&rd_lin).unwrap();
+
+    // Fill the cold queue past MAX_COLD_LINEAR_SCANS_PER_SUBMIT so any cold texture would miss
+    // submit 1.
+    let cold_guests: Vec<Vec<u8>> = (0..(MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 36))
+        .map(|_| vec![0u8; lin_layout.total_size])
+        .collect();
+    let cold_placed: Vec<_> = cold_guests
+        .iter()
+        .map(|g| {
+            make_placed_xbox_tex(
+                Arc::clone(&host),
+                &tracker,
+                g,
+                rd_lin,
+                Format::R8G8B8A8Unorm,
+                GpuResourceState::ShaderResource,
+            )
+            .0
+        })
+        .collect();
+
+    let mut mapped_guest = vec![0u8; lin_layout.total_size];
+    let (mapped_res, mapped_tex_id) = make_placed_xbox_tex(
+        Arc::clone(&host),
+        &tracker,
+        &mapped_guest,
+        rd_lin,
+        Format::R8G8B8A8Unorm,
+        GpuResourceState::ShaderResource,
+    );
+    let mapped_backing = mapped_res
+        .state
+        .inner
+        .xbox_texture_backing
+        .as_ref()
+        .unwrap();
+
+    // Demote everything including mapped_res first.
+    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+        tracker.flush_all_mapped().unwrap();
+    }
+    assert_eq!(
+        mapped_backing.clean_submit_streak(),
+        LINEAR_COLD_STREAK_THRESHOLD
+    );
+
+    // Map() resets streak to 0 and marks ever_mapped = true; Unmap({0, 0}) keeps streak == 0.
+    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    assert_eq!(mapped_res.state.inner.map(0, &mut ptr), S_OK);
+    assert_eq!(mapped_backing.clean_submit_streak(), 0);
+    assert!(mapped_backing.ever_mapped.load(Ordering::Acquire));
+
+    mapped_backing.record_clean_scan();
+    assert_eq!(mapped_backing.clean_submit_streak(), 1);
+    mapped_res
+        .state
+        .inner
+        .unmap(0, Some(D3D12_RANGE { begin: 0, end: 0 }));
+    assert_eq!(mapped_backing.clean_submit_streak(), 0);
+
+    // Run clean submits past threshold; because ever_mapped == true, mapped_res never enters cold.
+    for _ in 0..(LINEAR_COLD_STREAK_THRESHOLD + 2) {
+        let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+        assert_eq!(skipped, (MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 1) as u64);
+    }
+    assert!(mapped_backing.clean_submit_streak() >= LINEAR_COLD_STREAK_THRESHOLD);
+
+    state.lock().unwrap().captured_copies.clear();
+    mapped_guest[0..4].copy_from_slice(&[0x55, 0xAA, 0x55, 0xAA]);
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(mapped_backing.clean_submit_streak(), 0);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 1);
+        assert_eq!(st.captured_copies[0].0.texture.texture, mapped_tex_id);
+    }
+
+    drop(cold_placed);
+    let _ = &cold_guests;
+}
+
+#[test]
+fn unreadable_and_destroyed_linear_scans_do_not_increment_streak() {
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let rd_lin = make_tex_desc(
+        4,
+        2,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+    );
+    let lin_layout = compute_xbox_texture_layout(&rd_lin).unwrap();
+    let guest = vec![0u8; lin_layout.total_size];
+
+    // Unreadable backing (query always returns None).
+    let unreadable_tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            2,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+    let unreadable = XboxTextureGuestBacking::new(
+        guest.as_ptr() as usize,
+        lin_layout.clone(),
+        Arc::new(|_| None),
+        rd_lin.format,
+        Format::R8G8B8A8Unorm,
+        unreadable_tex,
+        GpuResourceState::ShaderResource,
+    );
+    for _ in 0..(LINEAR_COLD_STREAK_THRESHOLD + 2) {
+        assert_eq!(unreadable.upload_dirty_subresources(&host).unwrap(), 0);
+    }
+    assert_eq!(unreadable.clean_submit_streak(), 0);
+
+    // Destroyed backing.
+    let destroyed_tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            2,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+    let destroyed = XboxTextureGuestBacking::new(
+        guest.as_ptr() as usize,
+        lin_layout,
+        readable_query_for(guest.as_ptr() as usize, guest.len()),
+        rd_lin.format,
+        Format::R8G8B8A8Unorm,
+        destroyed_tex,
+        GpuResourceState::ShaderResource,
+    );
+    destroyed.mark_destroyed();
+    for _ in 0..(LINEAR_COLD_STREAK_THRESHOLD + 2) {
+        assert_eq!(destroyed.upload_dirty_subresources(&host).unwrap(), 0);
+    }
+    assert_eq!(destroyed.clean_submit_streak(), 0);
+}
+
+#[test]
+fn non_scanning_placed_textures_do_not_consume_cold_linear_budget() {
+    use crate::types::{
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let rd_lin = make_tex_desc(
+        4,
+        2,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+    );
+    let lin_layout = compute_xbox_texture_layout(&rd_lin).unwrap();
+
+    // Put GPU-writable and unknown-layout placed textures FIRST in tracker.uploads and
+    // artificially push their streak past LINEAR_COLD_STREAK_THRESHOLD. If the cold predicate
+    // failed to mirror flush eligibility, they would steal slots from the 64-entry cold budget.
+    let dummy_guest = vec![0u8; lin_layout.total_size];
+    let mut non_scanning = Vec::new();
+    for flags in [
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    ] {
+        let mut rd = rd_lin;
+        rd.flags = flags;
+        let (res, _) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            &dummy_guest,
+            rd,
+            Format::R8G8B8A8Unorm,
+            GpuResourceState::ShaderResource,
+        );
+        let b = res.state.inner.xbox_texture_backing.as_ref().unwrap();
+        for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+            b.record_clean_scan();
+        }
+        non_scanning.push(res);
+    }
+    let mut rd_unknown = rd_lin;
+    rd_unknown.layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    let (unknown_res, _) = make_placed_xbox_tex(
+        Arc::clone(&host),
+        &tracker,
+        &dummy_guest,
+        rd_unknown,
+        Format::R8G8B8A8Unorm,
+        GpuResourceState::ShaderResource,
+    );
+    {
+        let b = unknown_res
+            .state
+            .inner
+            .xbox_texture_backing
+            .as_ref()
+            .unwrap();
+        for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+            b.record_clean_scan();
+        }
+    }
+    non_scanning.push(unknown_res);
+
+    // Exactly MAX_COLD_LINEAR_SCANS_PER_SUBMIT real non-writable linear textures.
+    let mut real_guests: Vec<Vec<u8>> = (0..MAX_COLD_LINEAR_SCANS_PER_SUBMIT)
+        .map(|_| vec![0u8; lin_layout.total_size])
+        .collect();
+    let mut real_res = Vec::with_capacity(MAX_COLD_LINEAR_SCANS_PER_SUBMIT);
+    let mut real_ids = Vec::with_capacity(MAX_COLD_LINEAR_SCANS_PER_SUBMIT);
+    for g in &real_guests {
+        let (res, id) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            g,
+            rd_lin,
+            Format::R8G8B8A8Unorm,
+            GpuResourceState::ShaderResource,
+        );
+        real_res.push(res);
+        real_ids.push(id);
+    }
+    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+        assert_eq!(
+            tracker.flush_all_mapped_skipped_clean().unwrap(),
+            MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64
+        );
+    }
+
+    // Mutate the very last real cold texture; it MUST scan and upload immediately on submit 1.
+    real_guests[MAX_COLD_LINEAR_SCANS_PER_SUBMIT - 1][0..4].copy_from_slice(&[7, 8, 9, 10]);
+    state.lock().unwrap().captured_copies.clear();
+    let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+    assert_eq!(skipped, (MAX_COLD_LINEAR_SCANS_PER_SUBMIT - 1) as u64);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 1);
+        assert_eq!(
+            st.captured_copies[0].0.texture.texture,
+            real_ids[MAX_COLD_LINEAR_SCANS_PER_SUBMIT - 1]
+        );
+    }
+    drop(non_scanning);
+    drop(real_res);
+}
+
+#[test]
+fn force_full_flush_bypasses_cold_linear_throttling() {
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let rd_lin = make_tex_desc(
+        4,
+        2,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+    );
+    let lin_layout = compute_xbox_texture_layout(&rd_lin).unwrap();
+
+    let placed_guests: Vec<Vec<u8>> = (0..50).map(|_| vec![0u8; lin_layout.total_size]).collect();
+    let placed_res: Vec<_> = placed_guests
+        .iter()
+        .map(|g| {
+            make_placed_xbox_tex(
+                Arc::clone(&host),
+                &tracker,
+                g,
+                rd_lin,
+                Format::R8G8B8A8Unorm,
+                GpuResourceState::ShaderResource,
+            )
+            .0
+        })
+        .collect();
+    let mut inline_guests: Vec<Vec<u8>> =
+        (0..50).map(|_| vec![0u8; lin_layout.total_size]).collect();
+    let inline_backings: Vec<_> = inline_guests
+        .iter()
+        .map(|g| make_inline_linear_xbox_tex(&host, &tracker, g, rd_lin, lin_layout.clone()))
+        .collect();
+
+    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+        tracker.flush_all_mapped().unwrap();
+    }
+
+    // Mutate the last inline texture (index 99 overall, outside a 64-entry cold window).
+    inline_guests[49][0..4].copy_from_slice(&[0xFE, 0xED, 0xFA, 0xCE]);
+    tracker.set_force_full_flush(true);
+    state.lock().unwrap().captured_copies.clear();
+    tracker.flush_all_mapped().unwrap();
+
+    // All 50 placed textures force-uploaded + inline[49] scanned & uploaded immediately.
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 51);
+        assert!(
+            st.captured_copies
+                .iter()
+                .any(|(c, _)| c.texture.texture == inline_backings[49].tex_id)
+        );
+    }
+    assert_eq!(inline_backings[49].clean_submit_streak(), 0);
+    for res in &placed_res {
+        assert_eq!(
+            res.state
+                .inner
+                .xbox_texture_backing
+                .as_ref()
+                .unwrap()
+                .clean_submit_streak(),
+            0
+        );
+    }
 }
