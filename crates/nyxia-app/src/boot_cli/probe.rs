@@ -254,15 +254,13 @@ fn run_boot_probe_with_facts_and_dump_inner(
 
     let memory: Arc<dyn HostMemory> = Arc::from(default_memory());
     let clock: Arc<dyn HostClock> = Arc::from(default_clock());
-    let mut gamesave_root_guard = Some(nyxia_hle::enter_gamesave_root(
-        save_dir.map(crate::save_storage::gamesave_storage_dir),
-    ));
     let ctx = match save_dir {
-        Some(dir) => KernelContext::with_storage_root(
+        Some(dir) => KernelContext::with_storage_roots(
             Arc::clone(&vfs),
             Arc::clone(&memory),
             clock,
             crate::save_storage::console_storage_dir(dir),
+            Some(crate::save_storage::gamesave_storage_dir(dir)),
         ),
         None => KernelContext::new(Arc::clone(&vfs), Arc::clone(&memory), clock),
     };
@@ -837,9 +835,6 @@ fn run_boot_probe_with_facts_and_dump_inner(
                                 std::mem::forget(_d3d_guard);
                                 drop(_kernel_guard);
                                 std::mem::forget(ctx);
-                                if let Some(guard) = gamesave_root_guard.take() {
-                                    std::mem::forget(guard);
-                                }
                                 dump_guard.finalize();
                             } else {
                                 dump_guard.finalize();
@@ -896,9 +891,6 @@ fn run_boot_probe_with_facts_and_dump_inner(
                             std::mem::forget(_d3d_guard);
                             drop(_kernel_guard);
                             std::mem::forget(ctx);
-                            if let Some(guard) = gamesave_root_guard.take() {
-                                std::mem::forget(guard);
-                            }
                             dump_guard.finalize();
                         } else {
                             dump_guard.finalize();
@@ -941,9 +933,6 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         std::mem::forget(_d3d_guard);
                         drop(_kernel_guard);
                         std::mem::forget(ctx);
-                        if let Some(guard) = gamesave_root_guard.take() {
-                            std::mem::forget(guard);
-                        }
                         dump_guard.finalize();
                         #[cfg(test)]
                         LAST_TIMEOUT_PHASE_MS.store(

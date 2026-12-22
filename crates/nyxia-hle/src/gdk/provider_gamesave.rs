@@ -368,7 +368,19 @@ impl StorePartition {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PartitionKey {
+    root: Option<PathBuf>,
+    key: SaveKey,
+}
+
+struct ProviderState {
+    root: Option<PathBuf>,
+    key: SaveKey,
+}
+
 struct ContainerState {
+    root: Option<PathBuf>,
     key: SaveKey,
     name: String,
 }
@@ -379,6 +391,7 @@ enum PendingBlobOp {
 }
 
 struct UpdateState {
+    root: Option<PathBuf>,
     key: SaveKey,
     container_name: String,
     display_name: Option<String>,
@@ -395,12 +408,18 @@ impl UpdateState {
     }
 }
 
+struct RootGuardEntry {
+    id: u64,
+    root: Option<PathBuf>,
+}
+
 struct GameSaveTables {
     next_id: usize,
-    storage_root: Option<PathBuf>,
-    loaded_partitions: HashSet<SaveKey>,
-    partitions: HashMap<SaveKey, StorePartition>,
-    providers: HashMap<usize, SaveKey>,
+    next_guard_id: u64,
+    root_stack: Vec<RootGuardEntry>,
+    loaded_partitions: HashSet<PartitionKey>,
+    partitions: HashMap<PartitionKey, StorePartition>,
+    providers: HashMap<usize, ProviderState>,
     containers: HashMap<usize, ContainerState>,
     updates: HashMap<usize, UpdateState>,
 }
@@ -409,7 +428,8 @@ impl GameSaveTables {
     fn new() -> Self {
         Self {
             next_id: 0x4753_0001,
-            storage_root: None,
+            next_guard_id: 1,
+            root_stack: Vec::new(),
             loaded_partitions: HashSet::new(),
             partitions: HashMap::new(),
             providers: HashMap::new(),
@@ -424,62 +444,106 @@ impl GameSaveTables {
         id
     }
 
-    fn set_storage_root(&mut self, root: Option<PathBuf>) -> Option<PathBuf> {
-        let prev = self.storage_root.clone();
-        if self.storage_root != root {
-            self.storage_root = root;
-            self.partitions.clear();
-            self.loaded_partitions.clear();
-        }
-        prev
+    fn active_fallback_root(&self) -> Option<PathBuf> {
+        self.root_stack.last().and_then(|entry| entry.root.clone())
     }
 
-    /// Lazily load all valid persisted containers for `key` from the active root, if any.
+    fn push_root_guard(&mut self, root: Option<PathBuf>) -> u64 {
+        let id = self.next_guard_id;
+        self.next_guard_id = self.next_guard_id.wrapping_add(1).max(1);
+        self.root_stack.push(RootGuardEntry { id, root });
+        id
+    }
+
+    fn remove_root_guard(&mut self, id: u64) {
+        if let Some(idx) = self.root_stack.iter().position(|e| e.id == id) {
+            let removed = self.root_stack.remove(idx);
+            if let Some(root) = removed.root.as_deref() {
+                self.gc_root_if_idle(root);
+            }
+        }
+    }
+
+    /// Evict cached partitions for a disk-backed `root` once no active root guard
+    /// and no open provider/container/update handle references it.
+    ///
+    /// Ephemeral in-memory (`None`) partitions are never evicted automatically so
+    /// closing a provider handle does not discard in-memory state mid-session.
+    fn gc_root_if_idle(&mut self, root: &Path) {
+        let held_by_guard = self
+            .root_stack
+            .iter()
+            .any(|e| e.root.as_deref() == Some(root));
+        let held_by_provider = self
+            .providers
+            .values()
+            .any(|s| s.root.as_deref() == Some(root));
+        let held_by_container = self
+            .containers
+            .values()
+            .any(|s| s.root.as_deref() == Some(root));
+        let held_by_update = self
+            .updates
+            .values()
+            .any(|s| s.root.as_deref() == Some(root));
+        if !held_by_guard && !held_by_provider && !held_by_container && !held_by_update {
+            self.partitions
+                .retain(|pk, _| pk.root.as_deref() != Some(root));
+            self.loaded_partitions
+                .retain(|pk| pk.root.as_deref() != Some(root));
+        }
+    }
+
+    /// Lazily load all valid persisted containers for `pk` from its backing root, if any.
     ///
     /// Called before every partition read, quota query, commit, or delete while holding
-    /// the `GAMESAVE` mutex so cached state always reflects disk contents.
-    fn ensure_partition_loaded(&mut self, key: &SaveKey) {
-        if self.loaded_partitions.contains(key) {
+    /// the `GAMESAVE` mutex so cached state always reflects disk contents for that handle's root.
+    fn ensure_partition_loaded(&mut self, pk: &PartitionKey) {
+        if self.loaded_partitions.contains(pk) {
             return;
         }
-        self.loaded_partitions.insert(key.clone());
-        let Some(root) = self.storage_root.as_deref() else {
+        self.loaded_partitions.insert(pk.clone());
+        let Some(root) = pk.root.as_deref() else {
             return;
         };
-        let loaded = load_partition_from_disk(root, key);
-        self.partitions.entry(key.clone()).or_insert(loaded);
+        let loaded = load_partition_from_disk(root, &pk.key);
+        self.partitions.entry(pk.clone()).or_insert(loaded);
     }
 }
 
 static GAMESAVE: LazyLock<Mutex<GameSaveTables>> =
     LazyLock::new(|| Mutex::new(GameSaveTables::new()));
 
-/// RAII guard that configures the process-global `XGameSave` host persistence root
-/// and restores the previous root when dropped.
+/// RAII guard that pushes a fallback `XGameSave` host persistence root onto an
+/// order-independent guard stack and removes its own entry when dropped.
 ///
-/// Whenever the active root changes, cached in-memory partitions are cleared so data
-/// from one root never leaks into another.
-#[must_use = "dropping GameSaveRootGuard immediately restores the previous XGameSave root"]
+/// Sessions running inside a [`crate::KernelContext`] always resolve their
+/// session-scoped [`crate::KernelContext::gamesave_root`] directly and are
+/// unaffected by this fallback stack. Open provider/container/update handles stay
+/// pinned to the root under which they were allocated, and cached partitions for a
+/// disk-backed root are evicted only once no active guard or open handle holds it.
+#[must_use = "dropping GameSaveRootGuard immediately removes its XGameSave fallback root"]
 pub struct GameSaveRootGuard {
-    prev_root: Option<PathBuf>,
+    id: u64,
 }
 
 impl Drop for GameSaveRootGuard {
     fn drop(&mut self) {
-        let prev = self.prev_root.take();
         let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.set_storage_root(prev);
+        guard.remove_root_guard(self.id);
     }
 }
 
-/// Configure the process-global `XGameSave` host persistence root for the lifetime
-/// of the returned [`GameSaveRootGuard`].
+/// Push a fallback `XGameSave` host persistence root for callers running without
+/// a [`crate::KernelContext`] for the lifetime of the returned [`GameSaveRootGuard`].
 ///
-/// Passing `None` keeps `XGameSave` strictly in memory with zero host disk I/O.
+/// Guards may be dropped in any order without clobbering other active roots or
+/// handles allocated under them. Passing `None` keeps fallback callers strictly
+/// in memory with zero host disk I/O.
 pub fn enter_gamesave_root(root: Option<PathBuf>) -> GameSaveRootGuard {
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let prev_root = guard.set_storage_root(root);
-    GameSaveRootGuard { prev_root }
+    let id = guard.push_root_guard(root);
+    GameSaveRootGuard { id }
 }
 
 // -----------------------------------------------------------------------------
@@ -657,16 +721,38 @@ fn hex_prefix_lower(bytes: &[u8], count: usize) -> String {
     out
 }
 
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+const fn build_crc32_ieee_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0u32;
+    while i < 256 {
+        let mut crc = i;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
         }
+        table[i as usize] = crc;
+        i += 1;
     }
-    !crc
+    table
+}
+
+const CRC32_IEEE_TABLE: [u32; 256] = build_crc32_ieee_table();
+
+fn crc32_ieee_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &byte in data {
+        let idx = ((crc ^ u32::from(byte)) & 0xff) as usize;
+        crc = (crc >> 8) ^ CRC32_IEEE_TABLE[idx];
+    }
+    crc
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    !crc32_ieee_update(!0u32, data)
 }
 
 fn partition_key_hex(key: &SaveKey) -> String {
@@ -907,6 +993,92 @@ fn parse_container_file(
     ))
 }
 
+/// Stream-verify a container file's magic, version, length, CRC-32, and identity
+/// header without allocating or cloning blob payloads.
+fn parse_container_header_identity(
+    path: &Path,
+    expected_key: &SaveKey,
+) -> Result<String, &'static str> {
+    let mut file = fs::File::open(path).map_err(|_| "io_error")?;
+    let file_len = file.metadata().map_err(|_| "io_error")?.len();
+    if file_len < GAMESAVE_HEADER_LEN as u64 {
+        return Err("truncated_header");
+    }
+    if file_len > GAMESAVE_MAX_FILE_LEN {
+        return Err("file_too_large");
+    }
+
+    let mut header = [0u8; GAMESAVE_HEADER_LEN];
+    file.read_exact(&mut header)
+        .map_err(|_| "truncated_header")?;
+    if header[0..8] != GAMESAVE_FILE_MAGIC {
+        return Err("invalid_magic");
+    }
+    let version = u32::from_le_bytes(header[8..12].try_into().unwrap_or([0; 4]));
+    if version != GAMESAVE_FILE_VERSION {
+        return Err("unsupported_version");
+    }
+    let expected_crc = u32::from_le_bytes(header[12..16].try_into().unwrap_or([0; 4]));
+    let body_len = u64::from_le_bytes(header[16..24].try_into().unwrap_or([0; 8]));
+    if body_len > GAMESAVE_MAX_BODY_LEN || body_len < GAMESAVE_BODY_FIXED_LEN as u64 {
+        return Err("invalid_body_length");
+    }
+    if (GAMESAVE_HEADER_LEN as u64).checked_add(body_len) != Some(file_len) {
+        return Err("length_mismatch");
+    }
+
+    const MAX_IDENTITY_PREFIX: usize =
+        GAMESAVE_BODY_FIXED_LEN + MAX_SCID_LEN + XGAMESAVE_MAX_CONTAINER_NAME_LEN;
+    let mut prefix = Vec::with_capacity((body_len as usize).min(MAX_IDENTITY_PREFIX));
+    let mut buf = [0u8; 64 * 1024];
+    let mut crc = !0u32;
+    let mut remaining = body_len;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = file.read(&mut buf[..to_read]).map_err(|_| "io_error")?;
+        if n == 0 {
+            return Err("truncated_body");
+        }
+        crc = crc32_ieee_update(crc, &buf[..n]);
+        if prefix.len() < MAX_IDENTITY_PREFIX {
+            let take = n.min(MAX_IDENTITY_PREFIX - prefix.len());
+            prefix.extend_from_slice(&buf[..take]);
+        }
+        remaining -= n as u64;
+    }
+    if (!crc) != expected_crc {
+        return Err("checksum_mismatch");
+    }
+
+    let mut pos = 0usize;
+    let scid_len = read_u32_le(&prefix, &mut pos)? as usize;
+    let xuid = read_u64_le(&prefix, &mut pos)?;
+    let container_name_len = read_u32_le(&prefix, &mut pos)? as usize;
+    let display_name_len = read_u32_le(&prefix, &mut pos)? as usize;
+    let _last_modified_time = read_i64_le(&prefix, &mut pos)?;
+    let blob_count = read_u32_le(&prefix, &mut pos)? as usize;
+
+    if scid_len == 0
+        || scid_len > MAX_SCID_LEN
+        || container_name_len == 0
+        || container_name_len > XGAMESAVE_MAX_CONTAINER_NAME_LEN
+        || display_name_len > MAX_DISPLAY_NAME_LEN
+        || blob_count > GAMESAVE_MAX_CONTAINER_BLOBS
+    {
+        return Err("field_bounds_exceeded");
+    }
+
+    let scid = read_utf8_field(&prefix, &mut pos, scid_len)?;
+    let container_name = read_utf8_field(&prefix, &mut pos, container_name_len)?;
+    if scid != expected_key.scid || xuid != expected_key.xuid {
+        return Err("identity_mismatch");
+    }
+    if !is_valid_container_name(&container_name) {
+        return Err("invalid_container_name");
+    }
+    Ok(container_name)
+}
+
 fn verify_existing_container_identity(
     path: &Path,
     expected_key: &SaveKey,
@@ -921,11 +1093,22 @@ fn verify_existing_container_identity(
         // Let atomic rename fail cleanly (exercising temp cleanup) for non-file destinations.
         return Ok(());
     }
-    let (existing_name, _) = parse_container_file(path, expected_key)?;
-    if existing_name != expected_container_name {
-        return Err("identity_mismatch");
+    match parse_container_header_identity(path, expected_key) {
+        Ok(existing_name) => {
+            if existing_name != expected_container_name {
+                return Err("identity_mismatch");
+            }
+            Ok(())
+        }
+        Err("identity_mismatch") => Err("identity_mismatch"),
+        Err("io_error") => Err("io_error"),
+        Err(corrupt_reason) => {
+            // Unparseable/corrupt files carry no provable foreign identity; allow atomic
+            // replacement so a damaged file cannot permanently block commits.
+            trace_gamesave_persist_diag("replace_corrupt", corrupt_reason);
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 fn load_partition_from_disk(root: &Path, key: &SaveKey) -> StorePartition {
@@ -1330,11 +1513,18 @@ fn snapshot_containers(
         return Err(E_HANDLE);
     }
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(key) = guard.providers.get(&(provider as usize)).cloned() else {
+    let Some(pk) = guard
+        .providers
+        .get(&(provider as usize))
+        .map(|p| PartitionKey {
+            root: p.root.clone(),
+            key: p.key.clone(),
+        })
+    else {
         return Err(E_HANDLE);
     };
-    guard.ensure_partition_loaded(&key);
-    let Some(partition) = guard.partitions.get(&key) else {
+    guard.ensure_partition_loaded(&pk);
+    let Some(partition) = guard.partitions.get(&pk) else {
         return Ok(Vec::new());
     };
     let mut snapshots = Vec::new();
@@ -1373,21 +1563,22 @@ fn snapshot_blobs(
         return Err(E_HANDLE);
     }
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(key) = guard
-        .containers
-        .get(&(container as usize))
-        .map(|s| s.key.clone())
-    else {
+    let Some((pk, container_name)) = guard.containers.get(&(container as usize)).map(|s| {
+        (
+            PartitionKey {
+                root: s.root.clone(),
+                key: s.key.clone(),
+            },
+            s.name.clone(),
+        )
+    }) else {
         return Err(E_HANDLE);
     };
-    guard.ensure_partition_loaded(&key);
-    let Some(state) = guard.containers.get(&(container as usize)) else {
-        return Err(E_HANDLE);
-    };
+    guard.ensure_partition_loaded(&pk);
     let Some(entry) = guard
         .partitions
-        .get(&state.key)
-        .and_then(|p| p.containers.get(&state.name))
+        .get(&pk)
+        .and_then(|p| p.containers.get(&container_name))
     else {
         return Ok(Vec::new());
     };
@@ -1448,21 +1639,22 @@ unsafe fn resolve_requested_blobs(
     }
 
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(key) = guard
-        .containers
-        .get(&(container as usize))
-        .map(|s| s.key.clone())
-    else {
+    let Some((pk, container_name)) = guard.containers.get(&(container as usize)).map(|s| {
+        (
+            PartitionKey {
+                root: s.root.clone(),
+                key: s.key.clone(),
+            },
+            s.name.clone(),
+        )
+    }) else {
         return Err(E_HANDLE);
     };
-    guard.ensure_partition_loaded(&key);
-    let Some(state) = guard.containers.get(&(container as usize)) else {
-        return Err(E_HANDLE);
-    };
+    guard.ensure_partition_loaded(&pk);
     let Some(entry) = guard
         .partitions
-        .get(&state.key)
-        .and_then(|p| p.containers.get(&state.name))
+        .get(&pk)
+        .and_then(|p| p.containers.get(&container_name))
     else {
         return Err(E_GS_BLOB_NOT_FOUND);
     };
@@ -1508,11 +1700,21 @@ fn alloc_provider_for_user(
         return Err(E_INVALIDARG);
     }
     let key = SaveKey { scid, xuid };
+    let session_root = crate::kernel::KernelContext::current()
+        .map(|ctx| ctx.gamesave_root().map(Path::to_path_buf));
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
-    guard.ensure_partition_loaded(&key);
+    let root = match session_root {
+        Some(scoped) => scoped,
+        None => guard.active_fallback_root(),
+    };
+    let pk = PartitionKey {
+        root: root.clone(),
+        key: key.clone(),
+    };
+    guard.ensure_partition_loaded(&pk);
     let id = guard.alloc_id();
-    guard.partitions.entry(key.clone()).or_default();
-    guard.providers.insert(id, key);
+    guard.partitions.entry(pk).or_default();
+    guard.providers.insert(id, ProviderState { root, key });
     Ok(id as XGameSaveProviderHandle)
 }
 
@@ -1521,13 +1723,20 @@ fn query_remaining_quota(provider: XGameSaveProviderHandle) -> Result<i64, i32> 
         return Err(E_HANDLE);
     }
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(key) = guard.providers.get(&(provider as usize)).cloned() else {
+    let Some(pk) = guard
+        .providers
+        .get(&(provider as usize))
+        .map(|p| PartitionKey {
+            root: p.root.clone(),
+            key: p.key.clone(),
+        })
+    else {
         return Err(E_HANDLE);
     };
-    guard.ensure_partition_loaded(&key);
+    guard.ensure_partition_loaded(&pk);
     let remaining = guard
         .partitions
-        .get(&key)
+        .get(&pk)
         .map_or(XGAMESAVE_DEFAULT_QUOTA_BYTES as i64, |p| {
             p.remaining_quota()
         });
@@ -1539,7 +1748,7 @@ fn commit_update(update_context: XGameSaveUpdateHandle) -> i32 {
         return E_HANDLE;
     }
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let (key, container_name) = {
+    let (pk, container_name) = {
         let Some(update) = guard.updates.get(&(update_context as usize)) else {
             return E_HANDLE;
         };
@@ -1549,16 +1758,22 @@ fn commit_update(update_context: XGameSaveUpdateHandle) -> i32 {
         if update.staged_write_bytes() > XGAMESAVE_MAX_UPDATE_SIZE_BYTES {
             return E_GS_UPDATE_TOO_BIG;
         }
-        (update.key.clone(), update.container_name.clone())
+        (
+            PartitionKey {
+                root: update.root.clone(),
+                key: update.key.clone(),
+            },
+            update.container_name.clone(),
+        )
     };
 
-    guard.ensure_partition_loaded(&key);
+    guard.ensure_partition_loaded(&pk);
 
     let proposed = {
         let Some(update) = guard.updates.get(&(update_context as usize)) else {
             return E_HANDLE;
         };
-        let partition = guard.partitions.get(&key);
+        let partition = guard.partitions.get(&pk);
         let used = partition.map_or(0u64, StorePartition::used_bytes);
         let existing_container = partition.and_then(|p| p.containers.get(&container_name));
         let mut delta = 0i128;
@@ -1602,8 +1817,8 @@ fn commit_update(update_context: XGameSaveUpdateHandle) -> i32 {
         entry
     };
 
-    if let Some(root) = guard.storage_root.clone()
-        && let Err(reason) = persist_container_to_disk(&root, &key, &container_name, &proposed)
+    if let Some(root) = pk.root.as_deref()
+        && let Err(reason) = persist_container_to_disk(root, &pk.key, &container_name, &proposed)
     {
         trace_gamesave_persist_diag("write", reason);
         return E_FAIL;
@@ -1618,7 +1833,7 @@ fn commit_update(update_context: XGameSaveUpdateHandle) -> i32 {
 
     guard
         .partitions
-        .entry(key)
+        .entry(pk)
         .or_default()
         .containers
         .insert(container_name, proposed);
@@ -1767,11 +1982,12 @@ pub extern "win64" fn win64_xgame_save_close_provider(provider: XGameSaveProvide
     if provider.is_null() {
         return;
     }
-    GAMESAVE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .providers
-        .remove(&(provider as usize));
+    let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(removed) = guard.providers.remove(&(provider as usize))
+        && let Some(root) = removed.root.as_deref()
+    {
+        guard.gc_root_if_idle(root);
+    }
 }
 }
 
@@ -1890,17 +2106,20 @@ pub unsafe extern "win64" fn win64_xgame_save_delete_container(
         Err(hr) => return trace_gamesave_err("XGameSaveDeleteContainer", hr),
     };
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(key) = guard.providers.get(&(provider as usize)).cloned() else {
+    let Some(pk) = guard.providers.get(&(provider as usize)).map(|p| PartitionKey {
+        root: p.root.clone(),
+        key: p.key.clone(),
+    }) else {
         return trace_gamesave_err("XGameSaveDeleteContainer", E_HANDLE);
     };
-    guard.ensure_partition_loaded(&key);
-    if let Some(root) = guard.storage_root.clone()
-        && let Err(reason) = delete_container_from_disk(&root, &key, &name)
+    guard.ensure_partition_loaded(&pk);
+    if let Some(root) = pk.root.as_deref()
+        && let Err(reason) = delete_container_from_disk(root, &pk.key, &name)
     {
         trace_gamesave_persist_diag("delete", reason);
         return trace_gamesave_err("XGameSaveDeleteContainer", E_FAIL);
     }
-    if let Some(partition) = guard.partitions.get_mut(&key) {
+    if let Some(partition) = guard.partitions.get_mut(&pk) {
         partition.containers.remove(&name);
     }
     S_OK
@@ -2091,12 +2310,18 @@ pub unsafe extern "win64" fn win64_xgame_save_create_container(
         Err(hr) => return trace_gamesave_err("XGameSaveCreateContainer", hr),
     };
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(key) = guard.providers.get(&(provider as usize)).cloned() else {
+    let Some((root, key)) = guard
+        .providers
+        .get(&(provider as usize))
+        .map(|p| (p.root.clone(), p.key.clone()))
+    else {
         return trace_gamesave_err("XGameSaveCreateContainer", E_HANDLE);
     };
     let id = guard.alloc_id();
     let name_len = name.len();
-    guard.containers.insert(id, ContainerState { key, name });
+    guard
+        .containers
+        .insert(id, ContainerState { root, key, name });
     // SAFETY: `container_context` is non-null and writable.
     unsafe {
         *container_context = id as XGameSaveContainerHandle;
@@ -2116,11 +2341,12 @@ pub extern "win64" fn win64_xgame_save_close_container(container: XGameSaveConta
     if container.is_null() {
         return;
     }
-    GAMESAVE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .containers
-        .remove(&(container as usize));
+    let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(removed) = guard.containers.remove(&(container as usize))
+        && let Some(root) = removed.root.as_deref()
+    {
+        guard.gc_root_if_idle(root);
+    }
 }
 }
 
@@ -2371,12 +2597,14 @@ pub unsafe extern "win64" fn win64_xgame_save_create_update(
     let Some(c_state) = guard.containers.get(&(container as usize)) else {
         return trace_gamesave_err("XGameSaveCreateUpdate", E_HANDLE);
     };
+    let root = c_state.root.clone();
     let key = c_state.key.clone();
     let container_name = c_state.name.clone();
     let id = guard.alloc_id();
     guard.updates.insert(
         id,
         UpdateState {
+            root,
             key,
             container_name,
             display_name,
@@ -2400,11 +2628,12 @@ pub extern "win64" fn win64_xgame_save_close_update(update_context: XGameSaveUpd
     if update_context.is_null() {
         return;
     }
-    GAMESAVE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .updates
-        .remove(&(update_context as usize));
+    let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(removed) = guard.updates.remove(&(update_context as usize))
+        && let Some(root) = removed.root.as_deref()
+    {
+        guard.gc_root_if_idle(root);
+    }
 }
 }
 
@@ -3819,6 +4048,174 @@ mod tests {
                 rem,
                 (XGAMESAVE_DEFAULT_QUOTA_BYTES as i64) - (18 * 1024 * 1024) as i64
             );
+            close_provider_and_user(u, p);
+        }
+    }
+
+    #[test]
+    fn overlapping_guards_and_out_of_order_drops_preserve_roots_and_handles() {
+        let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_a = TestDir::new("ooo-a");
+        let dir_b = TestDir::new("ooo-b");
+        let scid = "scid-overlap-test";
+        let xuid = 0x1234_5678_9abc_def0;
+
+        let g_a = enter_gamesave_root(Some(dir_a.path().to_path_buf()));
+        let (u_a, p_a) = open_provider(xuid, scid);
+        assert_eq!(
+            write_container_update(p_a, "slot", Some("A"), &[("v", b"from-a")], &[]),
+            S_OK
+        );
+
+        let g_b = enter_gamesave_root(Some(dir_b.path().to_path_buf()));
+        let (u_b, p_b) = open_provider(xuid, scid);
+        assert_eq!(
+            write_container_update(p_b, "slot", Some("B"), &[("v", b"from-b")], &[]),
+            S_OK
+        );
+
+        // Enter an ephemeral fallback guard and drop g_a out of order while p_a/p_b remain live.
+        let g_none = enter_gamesave_root(None);
+        drop(g_a);
+
+        // Both open handles must stay pinned to the exact roots they were opened under.
+        assert_eq!(read_blob(p_a, "slot", "v"), Ok(b"from-a".to_vec()));
+        assert_eq!(read_blob(p_b, "slot", "v"), Ok(b"from-b".to_vec()));
+
+        // Updates through p_a must still persist to dir_a, never dir_b or memory-only.
+        assert_eq!(
+            write_container_update(p_a, "slot", Some("A2"), &[("v", b"from-a-v2")], &[]),
+            S_OK
+        );
+        drop(g_none);
+        assert_eq!(read_blob(p_b, "slot", "v"), Ok(b"from-b".to_vec()));
+
+        // A new provider allocated while g_b is still top of stack sees dir_b, not dir_a.
+        let (u_b2, p_b2) = open_provider(xuid, scid);
+        assert_eq!(read_blob(p_b2, "slot", "v"), Ok(b"from-b".to_vec()));
+        close_provider_and_user(u_b2, p_b2);
+        close_provider_and_user(u_b, p_b);
+        drop(g_b);
+        close_provider_and_user(u_a, p_a);
+
+        // Fresh reload from dir_a confirms A2 persisted accurately.
+        let _g_reload = enter_gamesave_root(Some(dir_a.path().to_path_buf()));
+        let (u_r, p_r) = open_provider(xuid, scid);
+        assert_eq!(read_blob(p_r, "slot", "v"), Ok(b"from-a-v2".to_vec()));
+        close_provider_and_user(u_r, p_r);
+    }
+
+    #[test]
+    fn concurrent_kernel_contexts_isolate_persistent_and_ephemeral_sessions() {
+        let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_a = TestDir::new("ctx-a");
+        let dir_b = TestDir::new("ctx-b");
+        let scid = "scid-concurrent-ctx";
+        let xuid = 0xfeed_face_cafe_babe;
+
+        let make_ctx = |console_dir: Option<PathBuf>, gamesave_dir: Option<PathBuf>| {
+            let vfs: std::sync::Arc<dyn nyxia_vfs::TitleVfs> =
+                std::sync::Arc::new(nyxia_vfs::LooseDirVfs::open(dir_a.path()).unwrap());
+            let mem: std::sync::Arc<dyn nyxia_os::HostMemory> =
+                std::sync::Arc::from(nyxia_os::default_memory());
+            let clock: std::sync::Arc<dyn nyxia_os::HostClock> =
+                std::sync::Arc::from(nyxia_os::default_clock());
+            match console_dir {
+                Some(cdir) => crate::kernel::KernelContext::with_storage_roots(
+                    vfs,
+                    mem,
+                    clock,
+                    cdir,
+                    gamesave_dir,
+                ),
+                None => crate::kernel::KernelContext::new(vfs, mem, clock),
+            }
+        };
+
+        // Even if a global fallback root is active, KernelContext::new stays strictly ephemeral.
+        let _g_fallback = enter_gamesave_root(Some(dir_b.path().to_path_buf()));
+        let ctx_a = make_ctx(
+            Some(dir_a.path().join("console")),
+            Some(dir_a.path().join("gamesave")),
+        );
+        let ctx_mem = make_ctx(None, None);
+
+        let t1 = std::thread::spawn(move || {
+            let _guard = crate::kernel::KernelContext::enter(&ctx_a);
+            let (u, p) = open_provider(xuid, scid);
+            assert_eq!(
+                write_container_update(p, "slot", Some("CtxA"), &[("v", b"persist-a")], &[]),
+                S_OK
+            );
+            close_provider_and_user(u, p);
+        });
+        let t2 = std::thread::spawn(move || {
+            let _guard = crate::kernel::KernelContext::enter(&ctx_mem);
+            let (u, p) = open_provider(xuid, scid);
+            assert_eq!(
+                write_container_update(p, "slot", Some("Mem"), &[("v", b"ephemeral")], &[]),
+                S_OK
+            );
+            assert_eq!(read_blob(p, "slot", "v"), Ok(b"ephemeral".to_vec()));
+            close_provider_and_user(u, p);
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // Ephemeral session must never write to either persistent directory.
+        assert!(collect_all_rel_paths(dir_b.path()).is_empty());
+        assert_eq!(
+            collect_all_rel_paths(&dir_a.path().join("gamesave")).len(),
+            2
+        );
+
+        // Reload ctx_a fresh and confirm persisted bytes are intact.
+        let ctx_a_reload = make_ctx(
+            Some(dir_a.path().join("console")),
+            Some(dir_a.path().join("gamesave")),
+        );
+        {
+            let _guard = crate::kernel::KernelContext::enter(&ctx_a_reload);
+            let (u, p) = open_provider(xuid, scid);
+            assert_eq!(read_blob(p, "slot", "v"), Ok(b"persist-a".to_vec()));
+            close_provider_and_user(u, p);
+        }
+    }
+
+    #[test]
+    fn corrupt_destination_file_is_replaced_on_commit_while_foreign_is_refused() {
+        let _lock = PERSIST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestDir::new("corrupt-overwrite");
+        let scid = "scid-corrupt-overwrite";
+        let xuid = 0x2468_1357_2468_1357;
+        let key = SaveKey {
+            scid: scid.to_string(),
+            xuid,
+        };
+
+        // Write a corrupt truncated file directly at the container's hashed destination.
+        let dest = container_file_path(dir.path(), &key, "slot_corrupt");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"NXGSAVE1-corrupt-garbage").unwrap();
+
+        {
+            let _g = enter_gamesave_root(Some(dir.path().to_path_buf()));
+            let (u, p) = open_provider(xuid, scid);
+            assert!(list_containers(p).is_empty());
+            assert_eq!(
+                write_container_update(p, "slot_corrupt", Some("Healed"), &[("v", b"good")], &[]),
+                S_OK
+            );
+            close_provider_and_user(u, p);
+        }
+
+        {
+            let _g = enter_gamesave_root(Some(dir.path().to_path_buf()));
+            let (u, p) = open_provider(xuid, scid);
+            let containers = list_containers(p);
+            assert_eq!(containers.len(), 1);
+            assert_eq!(containers[0].display_name, "Healed");
+            assert_eq!(read_blob(p, "slot_corrupt", "v"), Ok(b"good".to_vec()));
             close_provider_and_user(u, p);
         }
     }
