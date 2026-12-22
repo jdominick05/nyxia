@@ -1,5 +1,6 @@
 //! Clean-room Xbox GDK / GameCore runtime HLE (`XGameRuntime`, `XTaskQueue`,
-//! `XAsync`, `XUser`, `XSystem`, `XNetworking`).
+//! `XAsync`, `XUser`, `XSystem`, `XNetworking`, `XPersistentLocalStorage`,
+//! `XGameSave`).
 //!
 //! Implemented strictly from public Microsoft GDK documentation.
 
@@ -7,6 +8,8 @@ mod async_ops;
 mod common;
 mod exports;
 mod provider_async;
+mod provider_gamesave;
+mod provider_storage;
 mod provider_user;
 mod provider_user_device;
 mod providers_system;
@@ -21,12 +24,15 @@ pub use self::async_ops::{
 };
 pub use self::common::{
     DEFAULT_USER_GAMERTAG, DEFAULT_USER_LOCAL_ID, DEFAULT_USER_XUID, E_ABORT, E_FAIL,
-    E_GAMEUSER_FAILED_TO_GET_TOKEN, E_GAMEUSER_USER_NOT_FOUND, E_HANDLE, E_INSUFFICIENT_BUFFER,
-    E_INVALIDARG, E_NOINTERFACE, E_PENDING, E_POINTER, GdkGuid, IID_XGAME_PROVIDER,
-    IID_XNETWORKING_PROVIDER, IID_XSYSTEM_PROVIDER, IID_XUSER_DEVICE, IID_XUSER_GAMERTAG,
-    IID_XUSER_PROVIDER, LocalUserProfile, MAX_USER_GAMERTAG_BYTES, PROVIDER_XASYNC, PROVIDER_XGAME,
-    PROVIDER_XNETWORKING, PROVIDER_XSYSTEM, PROVIDER_XUSER, PROVIDER_XUSER_DEVICE, S_OK,
-    SYNTHETIC_XBOX_TITLE_ID, SYNTHETIC_XUID, XAsyncCompletionRoutine, XAsyncProviderCallback,
+    E_GAMEUSER_FAILED_TO_GET_TOKEN, E_GAMEUSER_USER_NOT_FOUND, E_GS_BLOB_NOT_FOUND,
+    E_GS_INVALID_CONTAINER_NAME, E_GS_PROVIDED_BUFFER_TOO_SMALL, E_GS_QUOTA_EXCEEDED,
+    E_GS_UPDATE_TOO_BIG, E_HANDLE, E_INSUFFICIENT_BUFFER, E_INVALIDARG, E_NOINTERFACE, E_PENDING,
+    E_POINTER, GdkGuid, IID_XGAME_PROVIDER, IID_XGAMESAVE_PROVIDER, IID_XNETWORKING_PROVIDER,
+    IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER, IID_XSYSTEM_PROVIDER, IID_XUSER_DEVICE,
+    IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER, LocalUserProfile, MAX_USER_GAMERTAG_BYTES,
+    PROVIDER_XASYNC, PROVIDER_XGAME, PROVIDER_XGAMESAVE, PROVIDER_XNETWORKING,
+    PROVIDER_XPERSISTENT_LOCAL_STORAGE, PROVIDER_XSYSTEM, PROVIDER_XUSER, PROVIDER_XUSER_DEVICE,
+    S_OK, SYNTHETIC_XBOX_TITLE_ID, SYNTHETIC_XUID, XAsyncCompletionRoutine, XAsyncProviderCallback,
     XAsyncProviderData, XAsyncWorkCallback, XErrorCallback, XGameRuntimeOptions,
     XNETWORKING_CONNECTIVITY_COST_UNKNOWN, XNETWORKING_CONNECTIVITY_LEVEL_NONE,
     XNETWORKING_DEFAULT_UDP_MULTIPLAYER_PORT, XNetworkingConnectivityHint,
@@ -39,6 +45,33 @@ pub use self::common::{
 };
 pub use self::exports::{register_gdk_exports, win64_query_api_impl};
 pub use self::provider_async::IXAsyncProviderVtbl;
+pub use self::provider_gamesave::{
+    IXGameSaveProviderVtbl, XGAMESAVE_DEFAULT_QUOTA_BYTES, XGAMESAVE_MAX_CONTAINER_NAME_LEN,
+    XGAMESAVE_MAX_UPDATE_SIZE_BYTES, XGameSaveBlob, XGameSaveBlobInfo, XGameSaveBlobInfoCallback,
+    XGameSaveContainerHandle, XGameSaveContainerInfo, XGameSaveContainerInfoCallback,
+    XGameSaveProviderHandle, XGameSaveUpdateHandle, win64_xgame_save_close_container,
+    win64_xgame_save_close_provider, win64_xgame_save_close_update,
+    win64_xgame_save_create_container, win64_xgame_save_create_update,
+    win64_xgame_save_delete_container, win64_xgame_save_delete_container_async,
+    win64_xgame_save_delete_container_result, win64_xgame_save_enumerate_blob_info,
+    win64_xgame_save_enumerate_blob_info_by_name, win64_xgame_save_enumerate_container_info,
+    win64_xgame_save_enumerate_container_info_by_name, win64_xgame_save_get_container_info,
+    win64_xgame_save_get_remaining_quota, win64_xgame_save_get_remaining_quota_async,
+    win64_xgame_save_get_remaining_quota_result, win64_xgame_save_initialize_provider,
+    win64_xgame_save_initialize_provider_async, win64_xgame_save_initialize_provider_result,
+    win64_xgame_save_read_blob_data, win64_xgame_save_read_blob_data_async,
+    win64_xgame_save_read_blob_data_result, win64_xgame_save_submit_blob_delete,
+    win64_xgame_save_submit_blob_write, win64_xgame_save_submit_update,
+    win64_xgame_save_submit_update_async, win64_xgame_save_submit_update_result,
+};
+pub use self::provider_storage::{
+    IXPersistentLocalStorageProviderVtbl, PERSISTENT_LOCAL_STORAGE_PATH,
+    PERSISTENT_LOCAL_STORAGE_TOTAL_BYTES, XPersistentLocalStorageSpaceInfo,
+    win64_xpersistent_local_storage_get_path, win64_xpersistent_local_storage_get_path_size,
+    win64_xpersistent_local_storage_get_space_info,
+    win64_xpersistent_local_storage_prompt_user_for_space_async,
+    win64_xpersistent_local_storage_prompt_user_for_space_result,
+};
 pub use self::provider_user::{IXUserGamertagProviderVtbl, IXUserProviderVtbl};
 pub use self::provider_user_device::IXUserDeviceProviderVtbl;
 pub use self::providers_system::{

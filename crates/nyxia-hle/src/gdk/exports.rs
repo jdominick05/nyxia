@@ -5,12 +5,36 @@ use super::async_ops::{
     win64_xasync_cancel, win64_xasync_get_result_size, win64_xasync_get_status, win64_xasync_wait,
 };
 use super::common::{
-    E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_XGAME_PROVIDER, IID_XNETWORKING_PROVIDER,
-    IID_XSYSTEM_PROVIDER, IID_XUSER_DEVICE, IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER,
-    PROVIDER_XASYNC, PROVIDER_XGAME, PROVIDER_XNETWORKING, PROVIDER_XSYSTEM, PROVIDER_XUSER,
-    PROVIDER_XUSER_DEVICE, S_OK, format_mixed_endian_guid,
+    E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_XGAME_PROVIDER, IID_XGAMESAVE_PROVIDER,
+    IID_XNETWORKING_PROVIDER, IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER, IID_XSYSTEM_PROVIDER,
+    IID_XUSER_DEVICE, IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER, PROVIDER_XASYNC, PROVIDER_XGAME,
+    PROVIDER_XGAMESAVE, PROVIDER_XNETWORKING, PROVIDER_XPERSISTENT_LOCAL_STORAGE, PROVIDER_XSYSTEM,
+    PROVIDER_XUSER, PROVIDER_XUSER_DEVICE, S_OK, format_mixed_endian_guid,
 };
 use super::provider_async::{XAsyncProviderObject, xasync_provider_vtbl};
+use super::provider_gamesave::{
+    XGameSaveProviderObject, win64_xgame_save_close_container, win64_xgame_save_close_provider,
+    win64_xgame_save_close_update, win64_xgame_save_create_container,
+    win64_xgame_save_create_update, win64_xgame_save_delete_container,
+    win64_xgame_save_delete_container_async, win64_xgame_save_delete_container_result,
+    win64_xgame_save_enumerate_blob_info, win64_xgame_save_enumerate_blob_info_by_name,
+    win64_xgame_save_enumerate_container_info, win64_xgame_save_enumerate_container_info_by_name,
+    win64_xgame_save_get_container_info, win64_xgame_save_get_remaining_quota,
+    win64_xgame_save_get_remaining_quota_async, win64_xgame_save_get_remaining_quota_result,
+    win64_xgame_save_initialize_provider, win64_xgame_save_initialize_provider_async,
+    win64_xgame_save_initialize_provider_result, win64_xgame_save_read_blob_data,
+    win64_xgame_save_read_blob_data_async, win64_xgame_save_read_blob_data_result,
+    win64_xgame_save_submit_blob_delete, win64_xgame_save_submit_blob_write,
+    win64_xgame_save_submit_update, win64_xgame_save_submit_update_async,
+    win64_xgame_save_submit_update_result, xgame_save_provider_vtbl,
+};
+use super::provider_storage::{
+    XPersistentLocalStorageProviderObject, win64_xpersistent_local_storage_get_path,
+    win64_xpersistent_local_storage_get_path_size, win64_xpersistent_local_storage_get_space_info,
+    win64_xpersistent_local_storage_prompt_user_for_space_async,
+    win64_xpersistent_local_storage_prompt_user_for_space_result,
+    xpersistent_local_storage_provider_vtbl,
+};
 use super::provider_user::{
     XUserGamertagSubObject, XUserProviderObject, xuser_gamertag_provider_vtbl, xuser_provider_vtbl,
 };
@@ -135,6 +159,28 @@ pub unsafe extern "win64" fn win64_query_api_impl(
         (PROVIDER_XASYNC, iid) if iid == PROVIDER_XASYNC || iid == IID_IUNKNOWN => {
             let obj = Box::new(XAsyncProviderObject {
                 lp_vtbl: xasync_provider_vtbl(),
+                refcount: AtomicU32::new(1),
+            });
+            Box::into_raw(obj) as *mut c_void
+        }
+        (PROVIDER_XPERSISTENT_LOCAL_STORAGE, iid)
+            if iid == IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER
+                || iid == PROVIDER_XPERSISTENT_LOCAL_STORAGE
+                || iid == IID_IUNKNOWN =>
+        {
+            let obj = Box::new(XPersistentLocalStorageProviderObject {
+                lp_vtbl: xpersistent_local_storage_provider_vtbl(),
+                refcount: AtomicU32::new(1),
+            });
+            Box::into_raw(obj) as *mut c_void
+        }
+        (PROVIDER_XGAMESAVE, iid)
+            if iid == IID_XGAMESAVE_PROVIDER
+                || iid == PROVIDER_XGAMESAVE
+                || iid == IID_IUNKNOWN =>
+        {
+            let obj = Box::new(XGameSaveProviderObject {
+                lp_vtbl: xgame_save_provider_vtbl(),
                 refcount: AtomicU32::new(1),
             });
             Box::into_raw(obj) as *mut c_void
@@ -369,6 +415,168 @@ pub fn register_gdk_exports(registry: &mut ExportRegistry) {
         gdk,
         "XThreadAssertNotTimeSensitive",
         win64_xthread_assert_not_time_sensitive as *const () as usize,
+    );
+
+    registry.register_fn(
+        gdk,
+        "XPersistentLocalStorageGetPathSize",
+        win64_xpersistent_local_storage_get_path_size as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPersistentLocalStorageGetPath",
+        win64_xpersistent_local_storage_get_path as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPersistentLocalStorageGetSpaceInfo",
+        win64_xpersistent_local_storage_get_space_info as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPersistentLocalStoragePromptUserForSpaceAsync",
+        win64_xpersistent_local_storage_prompt_user_for_space_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPersistentLocalStoragePromptUserForSpaceResult",
+        win64_xpersistent_local_storage_prompt_user_for_space_result as *const () as usize,
+    );
+
+    registry.register_fn(
+        gdk,
+        "XGameSaveInitializeProvider",
+        win64_xgame_save_initialize_provider as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveInitializeProviderAsync",
+        win64_xgame_save_initialize_provider_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveInitializeProviderResult",
+        win64_xgame_save_initialize_provider_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveCloseProvider",
+        win64_xgame_save_close_provider as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveGetRemainingQuota",
+        win64_xgame_save_get_remaining_quota as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveGetRemainingQuotaAsync",
+        win64_xgame_save_get_remaining_quota_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveGetRemainingQuotaResult",
+        win64_xgame_save_get_remaining_quota_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveDeleteContainer",
+        win64_xgame_save_delete_container as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveDeleteContainerAsync",
+        win64_xgame_save_delete_container_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveDeleteContainerResult",
+        win64_xgame_save_delete_container_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveGetContainerInfo",
+        win64_xgame_save_get_container_info as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveEnumerateContainerInfo",
+        win64_xgame_save_enumerate_container_info as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveEnumerateContainerInfoByName",
+        win64_xgame_save_enumerate_container_info_by_name as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveCreateContainer",
+        win64_xgame_save_create_container as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveCloseContainer",
+        win64_xgame_save_close_container as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveEnumerateBlobInfo",
+        win64_xgame_save_enumerate_blob_info as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveEnumerateBlobInfoByName",
+        win64_xgame_save_enumerate_blob_info_by_name as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveReadBlobData",
+        win64_xgame_save_read_blob_data as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveReadBlobDataAsync",
+        win64_xgame_save_read_blob_data_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveReadBlobDataResult",
+        win64_xgame_save_read_blob_data_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveCreateUpdate",
+        win64_xgame_save_create_update as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveCloseUpdate",
+        win64_xgame_save_close_update as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveSubmitBlobWrite",
+        win64_xgame_save_submit_blob_write as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveSubmitBlobDelete",
+        win64_xgame_save_submit_blob_delete as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveSubmitUpdate",
+        win64_xgame_save_submit_update as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveSubmitUpdateAsync",
+        win64_xgame_save_submit_update_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XGameSaveSubmitUpdateResult",
+        win64_xgame_save_submit_update_result as *const () as usize,
     );
 
     crate::xaudio2::register_xaudio2_exports(registry);

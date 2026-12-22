@@ -60,6 +60,17 @@ pub const E_GAMEUSER_USER_NOT_FOUND: i32 = 0x8924_5104u32 as i32;
 /// `E_GAMEUSER_FAILED_TO_GET_TOKEN` (`0x89245111`).
 pub const E_GAMEUSER_FAILED_TO_GET_TOKEN: i32 = 0x8924_5111u32 as i32;
 
+/// `E_GS_INVALID_CONTAINER_NAME` (`0x80830001`).
+pub const E_GS_INVALID_CONTAINER_NAME: i32 = 0x8083_0001u32 as i32;
+/// `E_GS_UPDATE_TOO_BIG` (`0x80830005`).
+pub const E_GS_UPDATE_TOO_BIG: i32 = 0x8083_0005u32 as i32;
+/// `E_GS_QUOTA_EXCEEDED` (`0x80830006`).
+pub const E_GS_QUOTA_EXCEEDED: i32 = 0x8083_0006u32 as i32;
+/// `E_GS_PROVIDED_BUFFER_TOO_SMALL` (`0x80830007`).
+pub const E_GS_PROVIDED_BUFFER_TOO_SMALL: i32 = 0x8083_0007u32 as i32;
+/// `E_GS_BLOB_NOT_FOUND` (`0x80830008`).
+pub const E_GS_BLOB_NOT_FOUND: i32 = 0x8083_0008u32 as i32;
+
 /// Configurable local offline Xbox/GDK user profile served by `XUser` APIs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalUserProfile {
@@ -319,6 +330,26 @@ pub const IID_XUSER_DEVICE: [u8; 16] = [
 /// (`{073B7DCB-1FCF-4030-94BE-E3C9EB623428}`).
 pub const PROVIDER_XASYNC: [u8; 16] = [
     0xCB, 0x7D, 0x3B, 0x07, 0xCF, 0x1F, 0x30, 0x40, 0x94, 0xBE, 0xE3, 0xC9, 0xEB, 0x62, 0x34, 0x28,
+];
+/// Mixed-endian Win32 GUID for the `XPersistentLocalStorage` `QueryApiImpl` provider
+/// (`{F4FAF4D4-2D04-4FCE-B3E0-474A713A3E84}`).
+pub const PROVIDER_XPERSISTENT_LOCAL_STORAGE: [u8; 16] = [
+    0xD4, 0xF4, 0xFA, 0xF4, 0x04, 0x2D, 0xCE, 0x4F, 0xB3, 0xE0, 0x47, 0x4A, 0x71, 0x3A, 0x3E, 0x84,
+];
+/// Mixed-endian Win32 GUID for the `XPersistentLocalStorage` COM interface
+/// (`{41A4E10C-5A7E-41D9-8C37-37BDE62A07D6}`).
+pub const IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER: [u8; 16] = [
+    0x0C, 0xE1, 0xA4, 0x41, 0x7E, 0x5A, 0xD9, 0x41, 0x8C, 0x37, 0x37, 0xBD, 0xE6, 0x2A, 0x07, 0xD6,
+];
+/// Mixed-endian Win32 GUID for the `XGameSave` `QueryApiImpl` provider
+/// (`{704C3F58-E629-4CC2-B197-30511B996FE2}`).
+pub const PROVIDER_XGAMESAVE: [u8; 16] = [
+    0x58, 0x3F, 0x4C, 0x70, 0x29, 0xE6, 0xC2, 0x4C, 0xB1, 0x97, 0x30, 0x51, 0x1B, 0x99, 0x6F, 0xE2,
+];
+/// Mixed-endian Win32 GUID for the `XGameSave` COM interface
+/// (`{1BFFF3AF-F14A-40A3-8E35-9ADA906593F9}`).
+pub const IID_XGAMESAVE_PROVIDER: [u8; 16] = [
+    0xAF, 0xF3, 0xFF, 0x1B, 0x4A, 0xF1, 0xA3, 0x40, 0x8E, 0x35, 0x9A, 0xDA, 0x90, 0x65, 0x93, 0xF9,
 ];
 
 /// Clean-room `XAsyncProviderData` matching the public Win64 GDK ABI layout (32 bytes).
