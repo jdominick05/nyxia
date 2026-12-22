@@ -477,6 +477,7 @@ pub(crate) fn new_guest_va_sync_buffer_inner(
         layout: crate::types::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         flags: 0,
     };
+    let tracked_live_bytes = size;
     let inner = Arc::new(ResourceInner {
         host,
         handle: ResourceHandle::Buffer(buf_id),
@@ -486,6 +487,7 @@ pub(crate) fn new_guest_va_sync_buffer_inner(
         memory_class: MemoryClass::Upload,
         gpu_address,
         reserved: false,
+        tracked_live_bytes,
         shadow: Mutex::new(None),
         imported_map_count: AtomicU32::new(0),
         guest_allocation: None,
@@ -503,6 +505,7 @@ pub(crate) fn new_guest_va_sync_buffer_inner(
         force_full_flush: upload_tracker.force_full_flush_flag(),
         on_drop: None,
     });
+    crate::trace::resource_memory_profile().record_buffer_created(tracked_live_bytes, false);
     upload_tracker.register(&inner);
     inner
 }
@@ -569,6 +572,18 @@ fn new_resource_inner(
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 ) -> ComPtr<ID3D12Resource> {
     let register_upload = aliased_host_import_owner.is_none();
+    let tracked_live_bytes = match handle {
+        ResourceHandle::Buffer(_) => {
+            if owns_host_buffer {
+                desc.width
+            } else {
+                0
+            }
+        }
+        ResourceHandle::Texture { format, .. } => {
+            super::estimate_d3d12_texture_bytes(&desc, format)
+        }
+    };
     let inner = Arc::new(ResourceInner {
         host,
         handle,
@@ -578,6 +593,7 @@ fn new_resource_inner(
         memory_class,
         gpu_address,
         reserved,
+        tracked_live_bytes,
         shadow: Mutex::new(None),
         imported_map_count: AtomicU32::new(0),
         guest_allocation,
@@ -595,6 +611,16 @@ fn new_resource_inner(
         force_full_flush: upload_tracker.force_full_flush_flag(),
         on_drop,
     });
+    match handle {
+        ResourceHandle::Buffer(_) => {
+            crate::trace::resource_memory_profile()
+                .record_buffer_created(tracked_live_bytes, reserved);
+        }
+        ResourceHandle::Texture { .. } => {
+            crate::trace::resource_memory_profile()
+                .record_texture_created(tracked_live_bytes, reserved);
+        }
+    }
     if register_upload {
         upload_tracker.register(&inner);
     }

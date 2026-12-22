@@ -196,7 +196,7 @@ impl ResourceTracker {
     }
 }
 
-fn estimate_texture_bytes(desc: &TextureDesc) -> u64 {
+pub(crate) fn estimate_texture_bytes(desc: &TextureDesc) -> u64 {
     let Some(block_bytes) = desc.format.block_bytes() else {
         return 0;
     };

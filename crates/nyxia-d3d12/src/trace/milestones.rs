@@ -1,8 +1,9 @@
-//! Always-on GPU execution milestone counters and upload-flush statistics.
+//! Always-on GPU execution milestone counters, guest resource memory profile, and upload-flush
+//! profiling statistics.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use super::d3d12_trace_enabled;
+use super::{d3d12_trace_enabled, take_saturating_trace_budget};
 
 /// Thread-safe atomic counters for the 15 GPU execution milestones.
 ///
@@ -330,6 +331,399 @@ pub fn record_cmdlist_reset_error() {
         .fetch_add(1, Ordering::Relaxed);
 }
 
+fn add_live_and_peak(live: &AtomicU64, peak: &AtomicU64, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let post = live
+        .fetch_add(bytes, Ordering::Relaxed)
+        .saturating_add(bytes);
+    peak.fetch_max(post, Ordering::Relaxed);
+}
+
+fn sub_live_saturating(live: &AtomicU64, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let mut cur = live.load(Ordering::Relaxed);
+    loop {
+        if cur == 0 {
+            return;
+        }
+        let next = cur.saturating_sub(bytes);
+        match live.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Process-global always-on relaxed-atomic telemetry for guest-layer `ID3D12Resource` lifecycle
+/// churn, live/peak logical residency estimates, and host-side CPU shadow duplication.
+///
+/// Scope and relationship to [`crate::SessionHostResourceStats`]:
+/// - `ResourceMemoryProfile` tracks guest-layer D3D12 resource objects (`ResourceInner`) created
+///   and destroyed (`created - destroyed == live`), logical byte estimates (excluding aliased
+///   subrange views where `owns_host_buffer == false` so shared slabs are never double-counted),
+///   reserved resource counts, and host-side CPU shadow allocations (`ResourceInner::shadow`
+///   allocated lazily on first `Map` and `GuestVaSync::last_flushed` diff snapshots;
+///   `texture_cpu_shadow_*` is reserved for future `XboxTextureGuestBacking::last_flushed`
+///   accounting).
+/// - [`crate::SessionHostResourceStats`] tracks host-layer `HostGpu` handle/heap residency.
+///   The two layers measure overlapping memory from different angles and **must not be summed**.
+/// - Placed vs committed resource counts are intentionally deferred to a follow-up slice to avoid
+///   threading resource-kind enums through device creation call sites in this slice.
+#[derive(Debug, Default)]
+pub struct ResourceMemoryProfile {
+    /// Cumulative guest buffer resources created.
+    pub buffers_created: AtomicU64,
+    /// Cumulative guest buffer resources destroyed.
+    pub buffers_destroyed: AtomicU64,
+    /// Current live logical buffer bytes (aliased views contribute `0`).
+    pub buffers_live_bytes: AtomicU64,
+    /// Peak observed live logical buffer bytes.
+    pub buffers_peak_bytes: AtomicU64,
+    /// Current live host-side CPU shadow/snapshot bytes allocated for buffers.
+    pub buffer_cpu_shadow_bytes: AtomicU64,
+    /// Peak observed host-side CPU shadow/snapshot bytes allocated for buffers.
+    pub buffer_cpu_shadow_peak_bytes: AtomicU64,
+    /// Cumulative guest texture resources created.
+    pub textures_created: AtomicU64,
+    /// Cumulative guest texture resources destroyed.
+    pub textures_destroyed: AtomicU64,
+    /// Current live estimated mip-chain bytes across guest textures.
+    pub textures_live_bytes: AtomicU64,
+    /// Peak observed live estimated mip-chain bytes across guest textures.
+    pub textures_peak_bytes: AtomicU64,
+    /// Current live host-side CPU shadow/snapshot bytes allocated for textures.
+    pub texture_cpu_shadow_bytes: AtomicU64,
+    /// Peak observed host-side CPU shadow/snapshot bytes allocated for textures.
+    pub texture_cpu_shadow_peak_bytes: AtomicU64,
+    /// Cumulative reserved (`CreateReservedResource*`) guest resources created.
+    pub reserved_created: AtomicU64,
+    /// Cumulative reserved guest resources destroyed.
+    pub reserved_destroyed: AtomicU64,
+}
+
+/// Plain-data snapshot of [`ResourceMemoryProfile`].
+///
+/// Distinct from [`crate::SessionHostResourceStats`]: this snapshot measures guest-layer
+/// lifecycle churn (`created - destroyed == live`) and CPU shadow duplication, whereas
+/// `SessionHostResourceStats` measures host `HostGpu` handle/heap residency. Never sum byte
+/// totals across the two snapshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceMemoryProfileSnapshot {
+    pub buffers_created: u64,
+    pub buffers_destroyed: u64,
+    pub buffers_live_bytes: u64,
+    pub buffers_peak_bytes: u64,
+    pub buffer_cpu_shadow_bytes: u64,
+    pub buffer_cpu_shadow_peak_bytes: u64,
+    pub textures_created: u64,
+    pub textures_destroyed: u64,
+    pub textures_live_bytes: u64,
+    pub textures_peak_bytes: u64,
+    pub texture_cpu_shadow_bytes: u64,
+    pub texture_cpu_shadow_peak_bytes: u64,
+    pub reserved_created: u64,
+    pub reserved_destroyed: u64,
+}
+
+impl ResourceMemoryProfileSnapshot {
+    /// Currently live guest buffer resources (`buffers_created - buffers_destroyed`, saturating).
+    #[must_use]
+    pub const fn live_buffers(self) -> u64 {
+        self.buffers_created.saturating_sub(self.buffers_destroyed)
+    }
+
+    /// Currently live guest texture resources (`textures_created - textures_destroyed`, saturating).
+    #[must_use]
+    pub const fn live_textures(self) -> u64 {
+        self.textures_created
+            .saturating_sub(self.textures_destroyed)
+    }
+
+    /// Currently live reserved guest resources (`reserved_created - reserved_destroyed`, saturating).
+    #[must_use]
+    pub const fn live_reserved(self) -> u64 {
+        self.reserved_created
+            .saturating_sub(self.reserved_destroyed)
+    }
+
+    /// Component-wise delta against `baseline`.
+    ///
+    /// Cumulative and live-gauge fields use saturating subtraction (clamping at `0` if pre-baseline
+    /// resources were dropped). Peak fields report the observed peak when it strictly exceeded
+    /// `baseline`, or `0` otherwise.
+    #[must_use]
+    pub const fn saturating_sub(self, baseline: Self) -> Self {
+        Self {
+            buffers_created: self
+                .buffers_created
+                .saturating_sub(baseline.buffers_created),
+            buffers_destroyed: self
+                .buffers_destroyed
+                .saturating_sub(baseline.buffers_destroyed),
+            buffers_live_bytes: self
+                .buffers_live_bytes
+                .saturating_sub(baseline.buffers_live_bytes),
+            buffers_peak_bytes: if self.buffers_peak_bytes > baseline.buffers_peak_bytes {
+                self.buffers_peak_bytes
+            } else {
+                0
+            },
+            buffer_cpu_shadow_bytes: self
+                .buffer_cpu_shadow_bytes
+                .saturating_sub(baseline.buffer_cpu_shadow_bytes),
+            buffer_cpu_shadow_peak_bytes: if self.buffer_cpu_shadow_peak_bytes
+                > baseline.buffer_cpu_shadow_peak_bytes
+            {
+                self.buffer_cpu_shadow_peak_bytes
+            } else {
+                0
+            },
+            textures_created: self
+                .textures_created
+                .saturating_sub(baseline.textures_created),
+            textures_destroyed: self
+                .textures_destroyed
+                .saturating_sub(baseline.textures_destroyed),
+            textures_live_bytes: self
+                .textures_live_bytes
+                .saturating_sub(baseline.textures_live_bytes),
+            textures_peak_bytes: if self.textures_peak_bytes > baseline.textures_peak_bytes {
+                self.textures_peak_bytes
+            } else {
+                0
+            },
+            texture_cpu_shadow_bytes: self
+                .texture_cpu_shadow_bytes
+                .saturating_sub(baseline.texture_cpu_shadow_bytes),
+            texture_cpu_shadow_peak_bytes: if self.texture_cpu_shadow_peak_bytes
+                > baseline.texture_cpu_shadow_peak_bytes
+            {
+                self.texture_cpu_shadow_peak_bytes
+            } else {
+                0
+            },
+            reserved_created: self
+                .reserved_created
+                .saturating_sub(baseline.reserved_created),
+            reserved_destroyed: self
+                .reserved_destroyed
+                .saturating_sub(baseline.reserved_destroyed),
+        }
+    }
+}
+
+impl ResourceMemoryProfile {
+    /// Construct a zero-initialized guest resource memory profile counter set.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buffers_created: AtomicU64::new(0),
+            buffers_destroyed: AtomicU64::new(0),
+            buffers_live_bytes: AtomicU64::new(0),
+            buffers_peak_bytes: AtomicU64::new(0),
+            buffer_cpu_shadow_bytes: AtomicU64::new(0),
+            buffer_cpu_shadow_peak_bytes: AtomicU64::new(0),
+            textures_created: AtomicU64::new(0),
+            textures_destroyed: AtomicU64::new(0),
+            textures_live_bytes: AtomicU64::new(0),
+            textures_peak_bytes: AtomicU64::new(0),
+            texture_cpu_shadow_bytes: AtomicU64::new(0),
+            texture_cpu_shadow_peak_bytes: AtomicU64::new(0),
+            reserved_created: AtomicU64::new(0),
+            reserved_destroyed: AtomicU64::new(0),
+        }
+    }
+
+    /// Capture a plain-data snapshot of all resource memory profile counters.
+    #[must_use]
+    pub fn snapshot(&self) -> ResourceMemoryProfileSnapshot {
+        ResourceMemoryProfileSnapshot {
+            buffers_created: self.buffers_created.load(Ordering::Relaxed),
+            buffers_destroyed: self.buffers_destroyed.load(Ordering::Relaxed),
+            buffers_live_bytes: self.buffers_live_bytes.load(Ordering::Relaxed),
+            buffers_peak_bytes: self.buffers_peak_bytes.load(Ordering::Relaxed),
+            buffer_cpu_shadow_bytes: self.buffer_cpu_shadow_bytes.load(Ordering::Relaxed),
+            buffer_cpu_shadow_peak_bytes: self.buffer_cpu_shadow_peak_bytes.load(Ordering::Relaxed),
+            textures_created: self.textures_created.load(Ordering::Relaxed),
+            textures_destroyed: self.textures_destroyed.load(Ordering::Relaxed),
+            textures_live_bytes: self.textures_live_bytes.load(Ordering::Relaxed),
+            textures_peak_bytes: self.textures_peak_bytes.load(Ordering::Relaxed),
+            texture_cpu_shadow_bytes: self.texture_cpu_shadow_bytes.load(Ordering::Relaxed),
+            texture_cpu_shadow_peak_bytes: self
+                .texture_cpu_shadow_peak_bytes
+                .load(Ordering::Relaxed),
+            reserved_created: self.reserved_created.load(Ordering::Relaxed),
+            reserved_destroyed: self.reserved_destroyed.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Reset all resource memory profile counters to zero.
+    pub fn reset(&self) {
+        self.buffers_created.store(0, Ordering::Relaxed);
+        self.buffers_destroyed.store(0, Ordering::Relaxed);
+        self.buffers_live_bytes.store(0, Ordering::Relaxed);
+        self.buffers_peak_bytes.store(0, Ordering::Relaxed);
+        self.buffer_cpu_shadow_bytes.store(0, Ordering::Relaxed);
+        self.buffer_cpu_shadow_peak_bytes
+            .store(0, Ordering::Relaxed);
+        self.textures_created.store(0, Ordering::Relaxed);
+        self.textures_destroyed.store(0, Ordering::Relaxed);
+        self.textures_live_bytes.store(0, Ordering::Relaxed);
+        self.textures_peak_bytes.store(0, Ordering::Relaxed);
+        self.texture_cpu_shadow_bytes.store(0, Ordering::Relaxed);
+        self.texture_cpu_shadow_peak_bytes
+            .store(0, Ordering::Relaxed);
+        self.reserved_created.store(0, Ordering::Relaxed);
+        self.reserved_destroyed.store(0, Ordering::Relaxed);
+    }
+
+    /// Record creation of one guest buffer resource (`bytes == 0` for aliased subrange views).
+    pub fn record_buffer_created(&self, bytes: u64, reserved: bool) {
+        self.buffers_created.fetch_add(1, Ordering::Relaxed);
+        if reserved {
+            self.reserved_created.fetch_add(1, Ordering::Relaxed);
+        }
+        add_live_and_peak(&self.buffers_live_bytes, &self.buffers_peak_bytes, bytes);
+    }
+
+    /// Record destruction of one guest buffer resource using saturating byte subtraction.
+    pub fn record_buffer_destroyed(&self, bytes: u64, reserved: bool) {
+        self.buffers_destroyed.fetch_add(1, Ordering::Relaxed);
+        if reserved {
+            self.reserved_destroyed.fetch_add(1, Ordering::Relaxed);
+        }
+        sub_live_saturating(&self.buffers_live_bytes, bytes);
+    }
+
+    /// Record creation of one guest texture resource.
+    pub fn record_texture_created(&self, bytes: u64, reserved: bool) {
+        self.textures_created.fetch_add(1, Ordering::Relaxed);
+        if reserved {
+            self.reserved_created.fetch_add(1, Ordering::Relaxed);
+        }
+        add_live_and_peak(&self.textures_live_bytes, &self.textures_peak_bytes, bytes);
+    }
+
+    /// Record destruction of one guest texture resource using saturating byte subtraction.
+    pub fn record_texture_destroyed(&self, bytes: u64, reserved: bool) {
+        self.textures_destroyed.fetch_add(1, Ordering::Relaxed);
+        if reserved {
+            self.reserved_destroyed.fetch_add(1, Ordering::Relaxed);
+        }
+        sub_live_saturating(&self.textures_live_bytes, bytes);
+    }
+
+    /// Record allocation of `bytes` of host-side CPU shadow/snapshot backing for a buffer.
+    pub fn record_buffer_cpu_shadow_alloc(&self, bytes: u64) {
+        add_live_and_peak(
+            &self.buffer_cpu_shadow_bytes,
+            &self.buffer_cpu_shadow_peak_bytes,
+            bytes,
+        );
+    }
+
+    /// Record release of `bytes` of host-side CPU shadow/snapshot backing for a buffer.
+    pub fn record_buffer_cpu_shadow_free(&self, bytes: u64) {
+        sub_live_saturating(&self.buffer_cpu_shadow_bytes, bytes);
+    }
+
+    /// Record allocation of `bytes` of host-side CPU shadow/snapshot backing for a texture.
+    pub fn record_texture_cpu_shadow_alloc(&self, bytes: u64) {
+        add_live_and_peak(
+            &self.texture_cpu_shadow_bytes,
+            &self.texture_cpu_shadow_peak_bytes,
+            bytes,
+        );
+    }
+
+    /// Record release of `bytes` of host-side CPU shadow/snapshot backing for a texture.
+    pub fn record_texture_cpu_shadow_free(&self, bytes: u64) {
+        sub_live_saturating(&self.texture_cpu_shadow_bytes, bytes);
+    }
+}
+
+static RESOURCE_MEMORY_PROFILE: ResourceMemoryProfile = ResourceMemoryProfile::new();
+
+/// Access the process-global [`ResourceMemoryProfile`] counters.
+#[must_use]
+pub fn resource_memory_profile() -> &'static ResourceMemoryProfile {
+    &RESOURCE_MEMORY_PROFILE
+}
+
+/// Snapshot the process-global [`ResourceMemoryProfile`] counters.
+#[must_use]
+pub fn resource_memory_profile_snapshot() -> ResourceMemoryProfileSnapshot {
+    RESOURCE_MEMORY_PROFILE.snapshot()
+}
+
+/// Reset the process-global [`ResourceMemoryProfile`] counters to zero.
+pub fn reset_resource_memory_profile() {
+    RESOURCE_MEMORY_PROFILE.reset();
+}
+
+/// Format a concise, pointer-free, privacy-safe summary of guest resource lifecycle churn,
+/// live/peak byte estimates, and CPU shadow duplication.
+#[must_use]
+pub fn format_resource_memory_profile_summary(snap: &ResourceMemoryProfileSnapshot) -> String {
+    format!(
+        "buffers(created={}, destroyed={}, live={}, live_bytes={}, peak_bytes={}, cpu_shadow_bytes={}, cpu_shadow_peak_bytes={}) textures(created={}, destroyed={}, live={}, live_bytes={}, peak_bytes={}, cpu_shadow_bytes={}, cpu_shadow_peak_bytes={}) reserved(created={}, destroyed={}, live={})",
+        snap.buffers_created,
+        snap.buffers_destroyed,
+        snap.live_buffers(),
+        snap.buffers_live_bytes,
+        snap.buffers_peak_bytes,
+        snap.buffer_cpu_shadow_bytes,
+        snap.buffer_cpu_shadow_peak_bytes,
+        snap.textures_created,
+        snap.textures_destroyed,
+        snap.live_textures(),
+        snap.textures_live_bytes,
+        snap.textures_peak_bytes,
+        snap.texture_cpu_shadow_bytes,
+        snap.texture_cpu_shadow_peak_bytes,
+        snap.reserved_created,
+        snap.reserved_destroyed,
+        snap.live_reserved(),
+    )
+}
+
+/// Number of latency histogram buckets in [`UploadFlushStats`] and [`UploadFlushSnapshot`].
+pub const UPLOAD_FLUSH_LATENCY_BUCKET_COUNT: usize = 6;
+
+/// Human-readable interval labels matching [`UploadFlushStats::latency_buckets`] indices `0..6`.
+pub const UPLOAD_FLUSH_LATENCY_BUCKET_LABELS: [&str; UPLOAD_FLUSH_LATENCY_BUCKET_COUNT] = [
+    "<100us",
+    "100us..1ms",
+    "1ms..10ms",
+    "10ms..100ms",
+    "100ms..500ms",
+    ">=500ms",
+];
+
+/// Map a flush wall-clock duration in microseconds to its latency histogram bucket index (`0..6`).
+///
+/// - `0`: `< 100 us`
+/// - `1`: `100 us .. 1_000 us`
+/// - `2`: `1 ms .. 10 ms`
+/// - `3`: `10 ms .. 100 ms`
+/// - `4`: `100 ms .. 500 ms`
+/// - `5`: `>= 500 ms`
+#[must_use]
+pub const fn upload_flush_latency_bucket(elapsed_us: u64) -> usize {
+    match elapsed_us {
+        0..100 => 0,
+        100..1_000 => 1,
+        1_000..10_000 => 2,
+        10_000..100_000 => 3,
+        100_000..500_000 => 4,
+        _ => 5,
+    }
+}
+
 /// Process-global always-on relaxed-atomic telemetry for mapped `Upload` buffer flushes.
 #[derive(Debug, Default)]
 pub struct UploadFlushStats {
@@ -347,8 +741,13 @@ pub struct UploadFlushStats {
     pub shadow_bytes: AtomicU64,
     /// Bytes flushed from `GuestVaSync` UMA upload resources.
     pub guest_va_sync_bytes: AtomicU64,
-    /// Cumulative wall microseconds spent flushing upload buffers.
+    /// Cumulative wall microseconds spent flushing upload buffers
+    /// (`submit_flush_us + unmap_flush_us`).
     pub upload_flush_us: AtomicU64,
+    /// Cumulative wall microseconds spent in `ExecuteCommandLists` submit-batch upload flushes.
+    pub submit_flush_us: AtomicU64,
+    /// Cumulative wall microseconds spent in `ID3D12Resource::Unmap` upload flushes.
+    pub unmap_flush_us: AtomicU64,
     /// Peak bytes flushed in a single `ExecuteCommandLists` submission.
     pub max_submission_flush_bytes: AtomicU64,
     /// Peak buffers flushed in a single `ExecuteCommandLists` submission.
@@ -357,6 +756,21 @@ pub struct UploadFlushStats {
     pub max_submission_flush_us: AtomicU64,
     /// Upload buffers skipped because zero dirty bytes were pending.
     pub upload_flush_skipped_clean: AtomicU64,
+    /// Flush call counts bucketed by [`upload_flush_latency_bucket`].
+    pub latency_buckets: [AtomicU64; UPLOAD_FLUSH_LATENCY_BUCKET_COUNT],
+    /// Longest single flush duration observed (microseconds); CAS gate for the companion
+    /// `worst_flush_*` / `worst_single_buffer_bytes` fields.
+    ///
+    /// Under simultaneous writers reaching new records at the same instant, companion fields are
+    /// stored with relaxed atomics after winning the CAS on `worst_flush_us`, so a concurrent
+    /// snapshot may briefly observe approximate companion values.
+    pub worst_flush_us: AtomicU64,
+    /// Total bytes flushed during the worst-duration flush event.
+    pub worst_flush_bytes: AtomicU64,
+    /// Number of buffers flushed during the worst-duration flush event.
+    pub worst_flush_buffers: AtomicU64,
+    /// Largest single buffer flushed during the worst-duration flush event.
+    pub worst_single_buffer_bytes: AtomicU64,
 }
 
 /// Plain-data snapshot of [`UploadFlushStats`].
@@ -370,19 +784,31 @@ pub struct UploadFlushSnapshot {
     pub shadow_bytes: u64,
     pub guest_va_sync_bytes: u64,
     pub upload_flush_us: u64,
+    pub submit_flush_us: u64,
+    pub unmap_flush_us: u64,
     pub max_submission_flush_bytes: u64,
     pub max_submission_flush_buffers: u64,
     pub max_submission_flush_us: u64,
     pub upload_flush_skipped_clean: u64,
+    pub latency_buckets: [u64; UPLOAD_FLUSH_LATENCY_BUCKET_COUNT],
+    pub worst_flush_us: u64,
+    pub worst_flush_bytes: u64,
+    pub worst_flush_buffers: u64,
+    pub worst_single_buffer_bytes: u64,
 }
 
 impl UploadFlushSnapshot {
     /// Component-wise delta against `baseline`.
     ///
-    /// Cumulative counters use saturating subtraction. Peak (`max_submission_*`) fields report
-    /// the observed peak when it strictly exceeded `baseline`, or `0` otherwise.
+    /// Cumulative counters and latency histogram buckets use saturating subtraction. Independent
+    /// peak (`max_submission_*`) fields report the observed peak when it strictly exceeded
+    /// `baseline`, or `0` otherwise. The correlated worst-offender tuple (`worst_flush_us`,
+    /// `worst_flush_bytes`, `worst_flush_buffers`, `worst_single_buffer_bytes`) is preserved
+    /// intact whenever `self.worst_flush_us > baseline.worst_flush_us`, or zeroed together
+    /// otherwise.
     #[must_use]
     pub const fn saturating_sub(self, baseline: Self) -> Self {
+        let new_worst = self.worst_flush_us > baseline.worst_flush_us;
         Self {
             upload_flush_calls: self
                 .upload_flush_calls
@@ -406,6 +832,10 @@ impl UploadFlushSnapshot {
             upload_flush_us: self
                 .upload_flush_us
                 .saturating_sub(baseline.upload_flush_us),
+            submit_flush_us: self
+                .submit_flush_us
+                .saturating_sub(baseline.submit_flush_us),
+            unmap_flush_us: self.unmap_flush_us.saturating_sub(baseline.unmap_flush_us),
             max_submission_flush_bytes: if self.max_submission_flush_bytes
                 > baseline.max_submission_flush_bytes
             {
@@ -430,6 +860,26 @@ impl UploadFlushSnapshot {
             upload_flush_skipped_clean: self
                 .upload_flush_skipped_clean
                 .saturating_sub(baseline.upload_flush_skipped_clean),
+            latency_buckets: [
+                self.latency_buckets[0].saturating_sub(baseline.latency_buckets[0]),
+                self.latency_buckets[1].saturating_sub(baseline.latency_buckets[1]),
+                self.latency_buckets[2].saturating_sub(baseline.latency_buckets[2]),
+                self.latency_buckets[3].saturating_sub(baseline.latency_buckets[3]),
+                self.latency_buckets[4].saturating_sub(baseline.latency_buckets[4]),
+                self.latency_buckets[5].saturating_sub(baseline.latency_buckets[5]),
+            ],
+            worst_flush_us: if new_worst { self.worst_flush_us } else { 0 },
+            worst_flush_bytes: if new_worst { self.worst_flush_bytes } else { 0 },
+            worst_flush_buffers: if new_worst {
+                self.worst_flush_buffers
+            } else {
+                0
+            },
+            worst_single_buffer_bytes: if new_worst {
+                self.worst_single_buffer_bytes
+            } else {
+                0
+            },
         }
     }
 }
@@ -447,10 +897,24 @@ impl UploadFlushStats {
             shadow_bytes: AtomicU64::new(0),
             guest_va_sync_bytes: AtomicU64::new(0),
             upload_flush_us: AtomicU64::new(0),
+            submit_flush_us: AtomicU64::new(0),
+            unmap_flush_us: AtomicU64::new(0),
             max_submission_flush_bytes: AtomicU64::new(0),
             max_submission_flush_buffers: AtomicU64::new(0),
             max_submission_flush_us: AtomicU64::new(0),
             upload_flush_skipped_clean: AtomicU64::new(0),
+            latency_buckets: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            worst_flush_us: AtomicU64::new(0),
+            worst_flush_bytes: AtomicU64::new(0),
+            worst_flush_buffers: AtomicU64::new(0),
+            worst_single_buffer_bytes: AtomicU64::new(0),
         }
     }
 
@@ -466,10 +930,24 @@ impl UploadFlushStats {
             shadow_bytes: self.shadow_bytes.load(Ordering::Relaxed),
             guest_va_sync_bytes: self.guest_va_sync_bytes.load(Ordering::Relaxed),
             upload_flush_us: self.upload_flush_us.load(Ordering::Relaxed),
+            submit_flush_us: self.submit_flush_us.load(Ordering::Relaxed),
+            unmap_flush_us: self.unmap_flush_us.load(Ordering::Relaxed),
             max_submission_flush_bytes: self.max_submission_flush_bytes.load(Ordering::Relaxed),
             max_submission_flush_buffers: self.max_submission_flush_buffers.load(Ordering::Relaxed),
             max_submission_flush_us: self.max_submission_flush_us.load(Ordering::Relaxed),
             upload_flush_skipped_clean: self.upload_flush_skipped_clean.load(Ordering::Relaxed),
+            latency_buckets: [
+                self.latency_buckets[0].load(Ordering::Relaxed),
+                self.latency_buckets[1].load(Ordering::Relaxed),
+                self.latency_buckets[2].load(Ordering::Relaxed),
+                self.latency_buckets[3].load(Ordering::Relaxed),
+                self.latency_buckets[4].load(Ordering::Relaxed),
+                self.latency_buckets[5].load(Ordering::Relaxed),
+            ],
+            worst_flush_us: self.worst_flush_us.load(Ordering::Relaxed),
+            worst_flush_bytes: self.worst_flush_bytes.load(Ordering::Relaxed),
+            worst_flush_buffers: self.worst_flush_buffers.load(Ordering::Relaxed),
+            worst_single_buffer_bytes: self.worst_single_buffer_bytes.load(Ordering::Relaxed),
         }
     }
 
@@ -483,11 +961,50 @@ impl UploadFlushStats {
         self.shadow_bytes.store(0, Ordering::Relaxed);
         self.guest_va_sync_bytes.store(0, Ordering::Relaxed);
         self.upload_flush_us.store(0, Ordering::Relaxed);
+        self.submit_flush_us.store(0, Ordering::Relaxed);
+        self.unmap_flush_us.store(0, Ordering::Relaxed);
         self.max_submission_flush_bytes.store(0, Ordering::Relaxed);
         self.max_submission_flush_buffers
             .store(0, Ordering::Relaxed);
         self.max_submission_flush_us.store(0, Ordering::Relaxed);
         self.upload_flush_skipped_clean.store(0, Ordering::Relaxed);
+        for bucket in &self.latency_buckets {
+            bucket.store(0, Ordering::Relaxed);
+        }
+        self.worst_flush_us.store(0, Ordering::Relaxed);
+        self.worst_flush_bytes.store(0, Ordering::Relaxed);
+        self.worst_flush_buffers.store(0, Ordering::Relaxed);
+        self.worst_single_buffer_bytes.store(0, Ordering::Relaxed);
+    }
+
+    fn update_worst_offender(
+        &self,
+        elapsed_us: u64,
+        total_bytes: u64,
+        buffers: u64,
+        largest_single_buffer_bytes: u64,
+    ) {
+        let mut current = self.worst_flush_us.load(Ordering::Relaxed);
+        loop {
+            if elapsed_us <= current {
+                return;
+            }
+            match self.worst_flush_us.compare_exchange_weak(
+                current,
+                elapsed_us,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.worst_flush_bytes.store(total_bytes, Ordering::Relaxed);
+                    self.worst_flush_buffers.store(buffers, Ordering::Relaxed);
+                    self.worst_single_buffer_bytes
+                        .store(largest_single_buffer_bytes, Ordering::Relaxed);
+                    return;
+                }
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Record one `ExecuteCommandLists` upload flush batch.
@@ -498,6 +1015,7 @@ impl UploadFlushStats {
         guest_va_sync_bytes: u64,
         elapsed_us: u64,
         skipped_clean: u64,
+        largest_single_buffer_bytes: u64,
     ) {
         let total_bytes = shadow_bytes.saturating_add(guest_va_sync_bytes);
         self.upload_flush_calls.fetch_add(1, Ordering::Relaxed);
@@ -511,6 +1029,8 @@ impl UploadFlushStats {
             .fetch_add(guest_va_sync_bytes, Ordering::Relaxed);
         self.upload_flush_us
             .fetch_add(elapsed_us, Ordering::Relaxed);
+        self.submit_flush_us
+            .fetch_add(elapsed_us, Ordering::Relaxed);
         self.max_submission_flush_bytes
             .fetch_max(total_bytes, Ordering::Relaxed);
         self.max_submission_flush_buffers
@@ -521,6 +1041,14 @@ impl UploadFlushStats {
             self.upload_flush_skipped_clean
                 .fetch_add(skipped_clean, Ordering::Relaxed);
         }
+        self.latency_buckets[upload_flush_latency_bucket(elapsed_us)]
+            .fetch_add(1, Ordering::Relaxed);
+        self.update_worst_offender(
+            elapsed_us,
+            total_bytes,
+            buffers,
+            largest_single_buffer_bytes,
+        );
     }
 
     /// Record one `ID3D12Resource::Unmap` upload flush operation.
@@ -531,6 +1059,7 @@ impl UploadFlushStats {
         guest_va_sync_bytes: u64,
         elapsed_us: u64,
         skipped_clean: u64,
+        largest_single_buffer_bytes: u64,
     ) {
         let total_bytes = shadow_bytes.saturating_add(guest_va_sync_bytes);
         self.upload_flush_calls.fetch_add(1, Ordering::Relaxed);
@@ -544,10 +1073,19 @@ impl UploadFlushStats {
             .fetch_add(guest_va_sync_bytes, Ordering::Relaxed);
         self.upload_flush_us
             .fetch_add(elapsed_us, Ordering::Relaxed);
+        self.unmap_flush_us.fetch_add(elapsed_us, Ordering::Relaxed);
         if skipped_clean > 0 {
             self.upload_flush_skipped_clean
                 .fetch_add(skipped_clean, Ordering::Relaxed);
         }
+        self.latency_buckets[upload_flush_latency_bucket(elapsed_us)]
+            .fetch_add(1, Ordering::Relaxed);
+        self.update_worst_offender(
+            elapsed_us,
+            total_bytes,
+            buffers,
+            largest_single_buffer_bytes,
+        );
     }
 }
 
@@ -568,6 +1106,36 @@ pub fn snapshot_upload_flush_stats() -> UploadFlushSnapshot {
 /// Reset the process-global [`UploadFlushStats`] counters to zero.
 pub fn reset_upload_flush_stats() {
     UPLOAD_FLUSH_STATS.reset();
+}
+
+/// Format a concise, pointer-free, privacy-safe summary of upload-flush split totals, latency
+/// histogram buckets, and correlated worst-offender batch metrics.
+#[must_use]
+pub fn format_upload_flush_summary(snap: &UploadFlushSnapshot) -> String {
+    format!(
+        "calls(total={}, submit={}, unmap={}) us(total={}, submit={}, unmap={}) buffers={} bytes(total={}, shadow={}, guest_va_sync={}) skipped_clean={} buckets(<100us={}, 100us..1ms={}, 1ms..10ms={}, 10ms..100ms={}, 100ms..500ms={}, >=500ms={}) worst(us={}, bytes={}, buffers={}, largest_buf_bytes={})",
+        snap.upload_flush_calls,
+        snap.submit_flush_calls,
+        snap.unmap_flush_calls,
+        snap.upload_flush_us,
+        snap.submit_flush_us,
+        snap.unmap_flush_us,
+        snap.upload_flush_buffers,
+        snap.upload_flush_bytes,
+        snap.shadow_bytes,
+        snap.guest_va_sync_bytes,
+        snap.upload_flush_skipped_clean,
+        snap.latency_buckets[0],
+        snap.latency_buckets[1],
+        snap.latency_buckets[2],
+        snap.latency_buckets[3],
+        snap.latency_buckets[4],
+        snap.latency_buckets[5],
+        snap.worst_flush_us,
+        snap.worst_flush_bytes,
+        snap.worst_flush_buffers,
+        snap.worst_single_buffer_bytes,
+    )
 }
 
 /// Format a pointer-free, privacy-safe upload flush diagnostic line.
@@ -614,5 +1182,75 @@ pub fn trace_upload_flush(
             skipped_clean,
             elapsed_us,
         )
+    );
+}
+
+/// Duration threshold in microseconds (`50 ms`) above which a submit upload flush emits a
+/// dedicated slow-flush diagnostic line under [`SLOW_UPLOAD_FLUSH_TRACE_CAP`].
+pub const SLOW_UPLOAD_FLUSH_THRESHOLD_US: u64 = 50_000;
+
+/// Maximum number of slow upload-flush diagnostic lines emitted per process, independent of the
+/// routine 64-line [`trace_upload_flush`] cap.
+pub const SLOW_UPLOAD_FLUSH_TRACE_CAP: u32 = 8;
+
+/// Format a pointer-free, privacy-safe slow upload-flush diagnostic line.
+#[must_use]
+pub fn format_slow_upload_flush_trace(
+    buffers: u64,
+    bytes: u64,
+    largest_buf_bytes: u64,
+    elapsed_us: u64,
+) -> String {
+    format!(
+        "[nyxia-d3d12] upload_flush_slow(buffers={buffers}, bytes={bytes}, largest_buf_bytes={largest_buf_bytes}, elapsed_us={elapsed_us})"
+    )
+}
+
+/// Emit one bounded slow upload-flush diagnostic line via `emit` when
+/// `elapsed_us >= SLOW_UPLOAD_FLUSH_THRESHOLD_US` and `budget` has slots remaining below `cap`.
+///
+/// Returns `true` when a line was emitted.
+pub(crate) fn emit_slow_upload_flush_with(
+    budget: &AtomicU32,
+    cap: u32,
+    buffers: u64,
+    bytes: u64,
+    largest_buf_bytes: u64,
+    elapsed_us: u64,
+    mut emit: impl FnMut(String),
+) -> bool {
+    if elapsed_us < SLOW_UPLOAD_FLUSH_THRESHOLD_US {
+        return false;
+    }
+    if !take_saturating_trace_budget(budget, cap) {
+        return false;
+    }
+    emit(format_slow_upload_flush_trace(
+        buffers,
+        bytes,
+        largest_buf_bytes,
+        elapsed_us,
+    ));
+    true
+}
+
+/// Emit one capped, pointer-free slow upload-flush diagnostic line when `NYXIA_TRACE_D3D12` is
+/// set and a submit flush exceeds `50 ms` (`elapsed_us >= SLOW_UPLOAD_FLUSH_THRESHOLD_US`).
+///
+/// Uses its own [`SLOW_UPLOAD_FLUSH_TRACE_CAP`]-line saturating atomic budget independent of the
+/// routine 64-line [`trace_upload_flush`] cap so slow flushes remain visible after startup traffic.
+pub fn trace_slow_upload_flush(buffers: u64, bytes: u64, largest_buf_bytes: u64, elapsed_us: u64) {
+    if elapsed_us < SLOW_UPLOAD_FLUSH_THRESHOLD_US || !d3d12_trace_enabled() {
+        return;
+    }
+    static SLOW_EMITTED: AtomicU32 = AtomicU32::new(0);
+    let _ = emit_slow_upload_flush_with(
+        &SLOW_EMITTED,
+        SLOW_UPLOAD_FLUSH_TRACE_CAP,
+        buffers,
+        bytes,
+        largest_buf_bytes,
+        elapsed_us,
+        |line| eprintln!("{line}"),
     );
 }

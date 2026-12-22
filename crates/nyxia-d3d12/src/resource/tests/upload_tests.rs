@@ -1040,3 +1040,364 @@ fn guest_va_sync_large_demotes_cold_while_small_stays_hot_and_force_full_bypasse
         );
     }
 }
+
+#[test]
+fn resource_memory_profile_tracks_buffers_textures_reserved_aliased_and_lazy_shadow() {
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+
+    let before = resource_memory_profile_snapshot();
+
+    // 1. Regular upload buffer: tracked_live_bytes == size, shadow stays lazy (0 until Map).
+    let buf_size = 8192u64;
+    let (buf_res, _buf_id) = make_upload_buffer(Arc::clone(&host), &tracker, buf_size);
+    assert_eq!(buf_res.state.inner.tracked_live_bytes, buf_size);
+    assert!(buf_res.state.inner.shadow.lock().unwrap().is_none());
+    let after_buf_create = resource_memory_profile_snapshot();
+    assert!(
+        after_buf_create
+            .buffers_created
+            .saturating_sub(before.buffers_created)
+            >= 1
+    );
+    assert!(after_buf_create.buffers_peak_bytes >= buf_size);
+
+    // First Map() allocates shadow backing once; nested second Map() does not double-count.
+    let mut ptr1: *mut c_void = std::ptr::null_mut();
+    let mut ptr2: *mut c_void = std::ptr::null_mut();
+    assert_eq!(buf_res.state.inner.map(0, &mut ptr1), S_OK);
+    assert_eq!(buf_res.state.inner.map(0, &mut ptr2), S_OK);
+    assert_eq!(ptr1, ptr2);
+    let after_map = resource_memory_profile_snapshot();
+    assert!(after_map.buffer_cpu_shadow_peak_bytes >= buf_size);
+    assert_eq!(
+        buf_res
+            .state
+            .inner
+            .shadow
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .backing
+            .len(),
+        buf_size as usize
+    );
+
+    // 2. Aliased host-import view (owns_host_buffer == false): tracked_live_bytes == 0.
+    let slab_id = host
+        .create_buffer(
+            &BufferDesc::new(
+                4096,
+                BufferUsage {
+                    copy_source: true,
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .unwrap();
+    let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(1u32);
+    let mut backing = vec![0u8; 4096];
+    let aliased_desc = D3D12_RESOURCE_DESC::buffer(1024, 0);
+    let aliased_res = new_resource_with_aliased_host_import(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(slab_id),
+        0,
+        aliased_desc,
+        D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_DEFAULT),
+        0,
+        MemoryClass::Upload,
+        backing.as_mut_ptr() as u64,
+        &tracker,
+        backing.as_mut_ptr() as usize,
+        owner,
+    );
+    assert_eq!(aliased_res.state.inner.tracked_live_bytes, 0);
+    assert!(!aliased_res.state.inner.owns_host_buffer);
+
+    // 3. Reserved buffer + 2D BC7 mip-chain texture: reuses estimate_texture_bytes.
+    let reserved_buf_id = host
+        .create_buffer(&BufferDesc::new(
+            4096,
+            BufferUsage {
+                copy_dest: true,
+                ..BufferUsage::NONE
+            },
+        ))
+        .unwrap();
+    let reserved_res = new_reserved_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(reserved_buf_id),
+        D3D12_RESOURCE_DESC::buffer(4096, 0),
+        D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_DEFAULT),
+        0,
+        MemoryClass::Device,
+        0,
+        &tracker,
+    );
+    assert_eq!(reserved_res.state.inner.tracked_live_bytes, 4096);
+    assert!(reserved_res.state.inner.reserved);
+
+    let tex_desc_gantry = TextureDesc::texture_2d(
+        128,
+        128,
+        Format::Bc7Unorm,
+        TextureUsage {
+            sampled: true,
+            ..TextureUsage::NONE
+        },
+    )
+    .with_mips(2);
+    let expected_tex_bytes = crate::session_host::estimate_texture_bytes(&tex_desc_gantry);
+    assert_eq!(expected_tex_bytes, 32 * 32 * 16 + 16 * 16 * 16);
+    let tex_id = host.create_texture(&tex_desc_gantry).unwrap();
+    let tex_rd = make_tex_desc(
+        128,
+        128,
+        1,
+        2,
+        crate::types::DXGI_FORMAT_BC7_UNORM,
+        crate::types::D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    );
+    let tex_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id: tex_id,
+            format: Format::Bc7Unorm,
+        },
+        tex_rd,
+        D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_DEFAULT),
+        0,
+        MemoryClass::Device,
+        0,
+        &tracker,
+    );
+    assert_eq!(tex_res.state.inner.tracked_live_bytes, expected_tex_bytes);
+    let after_tex_create = resource_memory_profile_snapshot();
+    assert!(
+        after_tex_create
+            .textures_created
+            .saturating_sub(before.textures_created)
+            >= 1
+    );
+    assert!(after_tex_create.textures_peak_bytes >= expected_tex_bytes);
+    assert!(
+        after_tex_create
+            .reserved_created
+            .saturating_sub(before.reserved_created)
+            >= 1
+    );
+
+    // 4. Standalone GuestVaSync ResourceInner (new_guest_va_sync_buffer_inner) + shadow snapshot.
+    let gvs_size = 4096usize;
+    let gvs_mem = vec![0x7Au8; gvs_size];
+    let gvs_readable = Arc::new(AtomicBool::new(true));
+    let gvs_query = make_guest_va_sync_query(gvs_mem.as_ptr() as usize, gvs_size, gvs_readable);
+    let gvs_sync = GuestVaSync::with_initial(
+        gvs_mem.as_ptr() as usize,
+        gvs_size,
+        gvs_query,
+        gvs_mem.clone(),
+    );
+    let gvs_buf_id = host
+        .create_buffer(
+            &BufferDesc::new(
+                gvs_size as u64,
+                BufferUsage {
+                    copy_source: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .unwrap();
+    let gvs_inner = new_guest_va_sync_buffer_inner(
+        Arc::clone(&host),
+        gvs_buf_id,
+        gvs_size as u64,
+        gvs_mem.as_ptr() as u64,
+        &tracker,
+        gvs_sync,
+    );
+    assert_eq!(gvs_inner.tracked_live_bytes, gvs_size as u64);
+
+    // 5. Lazy GuestVaSync::new -> flush populates last_flushed once; force_full re-flush does not
+    //    double-count, and estimate_d3d12_texture_bytes handles mip_levels==0, 3D, MSAA, width==0.
+    let lazy_size = 8192usize;
+    let lazy_mem = vec![0x3Cu8; lazy_size];
+    let lazy_readable = Arc::new(AtomicBool::new(true));
+    let lazy_query = make_guest_va_sync_query(lazy_mem.as_ptr() as usize, lazy_size, lazy_readable);
+    let lazy_sync = GuestVaSync::new(lazy_mem.as_ptr() as usize, lazy_size, lazy_query);
+    let (lazy_res, _) = make_guest_va_sync_buffer(
+        Arc::clone(&host),
+        &tracker,
+        lazy_mem.as_ptr() as u64,
+        lazy_size,
+        lazy_sync,
+    );
+    assert!(
+        lazy_res
+            .state
+            .inner
+            .guest_va_sync
+            .as_ref()
+            .unwrap()
+            .last_flushed
+            .lock()
+            .unwrap()
+            .is_none()
+    );
+    let lazy_first = lazy_res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(lazy_first.guest_va_sync_bytes, lazy_size as u64);
+    assert_eq!(lazy_first.largest_single_buffer_bytes(), lazy_size as u64);
+    tracker.set_force_full_flush(true);
+    let lazy_second = lazy_res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(lazy_second.guest_va_sync_bytes, lazy_size as u64);
+    tracker.set_force_full_flush(false);
+    assert_eq!(
+        lazy_res
+            .state
+            .inner
+            .guest_va_sync
+            .as_ref()
+            .unwrap()
+            .last_flushed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .len(),
+        lazy_size
+    );
+
+    assert_eq!(
+        estimate_d3d12_texture_bytes(
+            &make_tex_desc(
+                0,
+                4,
+                1,
+                1,
+                crate::types::DXGI_FORMAT_R8G8B8A8_UNORM,
+                crate::types::D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ),
+            Format::R8G8B8A8Unorm,
+        ),
+        0
+    );
+    // 4x4 RGBA8 full mip chain (mip_levels==0 -> 4x4 + 2x2 + 1x1 = 21 texels * 4 = 84 bytes).
+    assert_eq!(
+        estimate_d3d12_texture_bytes(
+            &make_tex_desc(
+                4,
+                4,
+                1,
+                0,
+                crate::types::DXGI_FORMAT_R8G8B8A8_UNORM,
+                crate::types::D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ),
+            Format::R8G8B8A8Unorm,
+        ),
+        84
+    );
+    // 4x4x2 3D RGBA8 (1 mip) = 32 * 4 = 128 bytes.
+    let mut rd_3d = make_tex_desc(
+        4,
+        4,
+        2,
+        1,
+        crate::types::DXGI_FORMAT_R8G8B8A8_UNORM,
+        crate::types::D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    );
+    rd_3d.dimension = crate::types::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    assert_eq!(
+        estimate_d3d12_texture_bytes(&rd_3d, Format::R8G8B8A8Unorm),
+        128
+    );
+
+    // Drop all resources and verify destroyed counters advance cleanly.
+    drop(lazy_res);
+    drop(gvs_inner);
+    drop(tex_res);
+    drop(reserved_res);
+    drop(aliased_res);
+    drop(buf_res);
+    host.destroy_buffer(slab_id);
+
+    let after_drop = resource_memory_profile_snapshot();
+    assert!(
+        after_drop
+            .buffers_destroyed
+            .saturating_sub(before.buffers_destroyed)
+            >= 5
+    );
+    assert!(
+        after_drop
+            .textures_destroyed
+            .saturating_sub(before.textures_destroyed)
+            >= 1
+    );
+    assert!(
+        after_drop
+            .reserved_destroyed
+            .saturating_sub(before.reserved_destroyed)
+            >= 1
+    );
+    // Keep guest backing alive until after drop.
+    assert_eq!(backing.len(), 4096);
+    assert_eq!(gvs_mem.len(), gvs_size);
+    assert_eq!(lazy_mem.len(), lazy_size);
+}
+
+#[test]
+fn upload_flush_outcome_largest_single_buffer_and_submit_batch_stats() {
+    assert_eq!(
+        UploadFlushOutcome::default().largest_single_buffer_bytes(),
+        0
+    );
+    assert_eq!(
+        UploadFlushOutcome::skipped_clean().largest_single_buffer_bytes(),
+        0
+    );
+    assert_eq!(
+        UploadFlushOutcome {
+            buffers: 1,
+            shadow_bytes: 2048,
+            guest_va_sync_bytes: 0,
+            skipped_clean: 0,
+        }
+        .largest_single_buffer_bytes(),
+        2048
+    );
+    assert_eq!(
+        UploadFlushOutcome {
+            buffers: 1,
+            shadow_bytes: 0,
+            guest_va_sync_bytes: 16_384,
+            skipped_clean: 0,
+        }
+        .largest_single_buffer_bytes(),
+        16_384
+    );
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+
+    let (small_res, _) = make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, 512);
+    let (large_res, _) = make_upload_buffer(Arc::clone(&host) as Arc<dyn HostGpu>, &tracker, 4096);
+    let mut p1: *mut c_void = std::ptr::null_mut();
+    let mut p2: *mut c_void = std::ptr::null_mut();
+    assert_eq!(small_res.state.inner.map(0, &mut p1), S_OK);
+    assert_eq!(large_res.state.inner.map(0, &mut p2), S_OK);
+
+    let before = crate::trace::snapshot_upload_flush_stats();
+    tracker.flush_all_mapped().unwrap();
+    let delta = crate::trace::snapshot_upload_flush_stats().saturating_sub(before);
+    assert!(delta.submit_flush_calls >= 1);
+    assert!(delta.upload_flush_buffers >= 2);
+    assert!(delta.shadow_bytes >= 512 + 4096);
+    assert!(delta.latency_buckets.iter().sum::<u64>() >= 1);
+}

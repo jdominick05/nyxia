@@ -1084,9 +1084,9 @@ fn upload_flush_stats_accumulate_peak_delta_and_format() {
     let stats = UploadFlushStats::new();
     assert_eq!(stats.snapshot(), UploadFlushSnapshot::default());
 
-    stats.record_submit_batch(2, 4096, 1024, 15, 1);
-    stats.record_submit_batch(1, 0, 8192, 9, 3);
-    stats.record_unmap_flush(1, 256, 0, 4, 2);
+    stats.record_submit_batch(2, 4096, 1024, 15, 1, 4096);
+    stats.record_submit_batch(1, 0, 8192, 9, 3, 8192);
+    stats.record_unmap_flush(1, 256, 0, 4, 2, 256);
 
     let snap = stats.snapshot();
     assert_eq!(snap.upload_flush_calls, 3);
@@ -1097,10 +1097,17 @@ fn upload_flush_stats_accumulate_peak_delta_and_format() {
     assert_eq!(snap.shadow_bytes, 4352);
     assert_eq!(snap.guest_va_sync_bytes, 9216);
     assert_eq!(snap.upload_flush_us, 28);
+    assert_eq!(snap.submit_flush_us, 24);
+    assert_eq!(snap.unmap_flush_us, 4);
     assert_eq!(snap.max_submission_flush_bytes, 8192);
     assert_eq!(snap.max_submission_flush_buffers, 2);
     assert_eq!(snap.max_submission_flush_us, 15);
     assert_eq!(snap.upload_flush_skipped_clean, 6);
+    assert_eq!(snap.latency_buckets, [3, 0, 0, 0, 0, 0]);
+    assert_eq!(snap.worst_flush_us, 15);
+    assert_eq!(snap.worst_flush_bytes, 5120);
+    assert_eq!(snap.worst_flush_buffers, 2);
+    assert_eq!(snap.worst_single_buffer_bytes, 4096);
 
     let base = UploadFlushSnapshot {
         upload_flush_calls: 1,
@@ -1111,10 +1118,17 @@ fn upload_flush_stats_accumulate_peak_delta_and_format() {
         shadow_bytes: 4096,
         guest_va_sync_bytes: 1024,
         upload_flush_us: 15,
+        submit_flush_us: 15,
+        unmap_flush_us: 0,
         max_submission_flush_bytes: 5120,
         max_submission_flush_buffers: 2,
         max_submission_flush_us: 15,
         upload_flush_skipped_clean: 1,
+        latency_buckets: [1, 0, 0, 0, 0, 0],
+        worst_flush_us: 15,
+        worst_flush_bytes: 5120,
+        worst_flush_buffers: 2,
+        worst_single_buffer_bytes: 4096,
     };
     let delta = snap.saturating_sub(base);
     assert_eq!(delta.upload_flush_calls, 2);
@@ -1125,10 +1139,17 @@ fn upload_flush_stats_accumulate_peak_delta_and_format() {
     assert_eq!(delta.shadow_bytes, 256);
     assert_eq!(delta.guest_va_sync_bytes, 8192);
     assert_eq!(delta.upload_flush_us, 13);
+    assert_eq!(delta.submit_flush_us, 9);
+    assert_eq!(delta.unmap_flush_us, 4);
     assert_eq!(delta.max_submission_flush_bytes, 8192);
     assert_eq!(delta.max_submission_flush_buffers, 0);
     assert_eq!(delta.max_submission_flush_us, 0);
     assert_eq!(delta.upload_flush_skipped_clean, 5);
+    assert_eq!(delta.latency_buckets, [2, 0, 0, 0, 0, 0]);
+    assert_eq!(delta.worst_flush_us, 0);
+    assert_eq!(delta.worst_flush_bytes, 0);
+    assert_eq!(delta.worst_flush_buffers, 0);
+    assert_eq!(delta.worst_single_buffer_bytes, 0);
 
     let line = format_upload_flush_trace("submit", 2, 8192, 4096, 4096, 1, 7);
     assert_eq!(
@@ -2959,4 +2980,250 @@ fn xbox_desc_mirror_trace_formatters_match_contract() {
         format_xbox_desc_mirror_trace(3, "sampler", 1, 0, "heap_scan"),
         "[nyxia-d3d12] xbox_desc_mirror heap_id=3 kind=sampler mirrored=1 cleared=0 source=heap_scan"
     );
+}
+
+#[test]
+fn resource_memory_profile_lifecycle_peaks_no_underflow_and_summary() {
+    let profile = ResourceMemoryProfile::new();
+    assert_eq!(profile.snapshot(), ResourceMemoryProfileSnapshot::default());
+
+    // Create buffers (regular, aliased 0-byte, reserved), textures, and CPU shadows.
+    profile.record_buffer_created(4096, false);
+    profile.record_buffer_created(0, false); // aliased view: 0 bytes
+    profile.record_buffer_created(8192, true); // reserved buffer
+    profile.record_buffer_cpu_shadow_alloc(4096);
+    profile.record_buffer_cpu_shadow_alloc(2048);
+
+    profile.record_texture_created(65_536, false);
+    profile.record_texture_created(16_384, true);
+    profile.record_texture_cpu_shadow_alloc(32_768);
+
+    let mid = profile.snapshot();
+    assert_eq!(mid.buffers_created, 3);
+    assert_eq!(mid.buffers_destroyed, 0);
+    assert_eq!(mid.live_buffers(), 3);
+    assert_eq!(mid.buffers_live_bytes, 12_288);
+    assert_eq!(mid.buffers_peak_bytes, 12_288);
+    assert_eq!(mid.buffer_cpu_shadow_bytes, 6144);
+    assert_eq!(mid.buffer_cpu_shadow_peak_bytes, 6144);
+    assert_eq!(mid.textures_created, 2);
+    assert_eq!(mid.textures_destroyed, 0);
+    assert_eq!(mid.live_textures(), 2);
+    assert_eq!(mid.textures_live_bytes, 81_920);
+    assert_eq!(mid.textures_peak_bytes, 81_920);
+    assert_eq!(mid.texture_cpu_shadow_bytes, 32_768);
+    assert_eq!(mid.texture_cpu_shadow_peak_bytes, 32_768);
+    assert_eq!(mid.reserved_created, 2);
+    assert_eq!(mid.reserved_destroyed, 0);
+    assert_eq!(mid.live_reserved(), 2);
+
+    // Destroy subset: live drops while peaks stay at the observed high-water mark.
+    profile.record_buffer_cpu_shadow_free(4096);
+    profile.record_buffer_destroyed(4096, false);
+    profile.record_buffer_destroyed(0, false);
+    profile.record_texture_cpu_shadow_free(32_768);
+    profile.record_texture_destroyed(65_536, false);
+
+    let after = profile.snapshot();
+    assert_eq!(after.buffers_created, 3);
+    assert_eq!(after.buffers_destroyed, 2);
+    assert_eq!(after.live_buffers(), 1);
+    assert_eq!(after.buffers_live_bytes, 8192);
+    assert_eq!(after.buffers_peak_bytes, 12_288);
+    assert_eq!(after.buffer_cpu_shadow_bytes, 2048);
+    assert_eq!(after.buffer_cpu_shadow_peak_bytes, 6144);
+    assert_eq!(after.textures_created, 2);
+    assert_eq!(after.textures_destroyed, 1);
+    assert_eq!(after.live_textures(), 1);
+    assert_eq!(after.textures_live_bytes, 16_384);
+    assert_eq!(after.textures_peak_bytes, 81_920);
+    assert_eq!(after.texture_cpu_shadow_bytes, 0);
+    assert_eq!(after.texture_cpu_shadow_peak_bytes, 32_768);
+    assert_eq!(after.reserved_created, 2);
+    assert_eq!(after.reserved_destroyed, 0);
+    assert_eq!(after.live_reserved(), 2);
+
+    // Saturating no-underflow safety: freeing/destroying more than live clamps to 0 (no wrap).
+    profile.record_buffer_destroyed(1_000_000, true);
+    profile.record_buffer_cpu_shadow_free(1_000_000);
+    profile.record_texture_destroyed(1_000_000, true);
+    profile.record_texture_cpu_shadow_free(1_000_000);
+
+    let clamped = profile.snapshot();
+    assert_eq!(clamped.buffers_live_bytes, 0);
+    assert_eq!(clamped.buffer_cpu_shadow_bytes, 0);
+    assert_eq!(clamped.textures_live_bytes, 0);
+    assert_eq!(clamped.texture_cpu_shadow_bytes, 0);
+    assert_eq!(clamped.live_buffers(), 0);
+    assert_eq!(clamped.live_textures(), 0);
+    assert_eq!(clamped.live_reserved(), 0);
+    assert_eq!(clamped.buffers_peak_bytes, 12_288);
+    assert_eq!(clamped.textures_peak_bytes, 81_920);
+
+    // One more underflow subtraction from zero remains zero.
+    profile.record_buffer_destroyed(512, false);
+    profile.record_buffer_cpu_shadow_free(512);
+    assert_eq!(profile.snapshot().buffers_live_bytes, 0);
+    assert_eq!(profile.snapshot().buffer_cpu_shadow_bytes, 0);
+    assert_eq!(profile.snapshot().live_buffers(), 0);
+
+    // Delta helper & summary formatting (pointer-free and privacy-safe).
+    let delta = after.saturating_sub(mid);
+    assert_eq!(delta.buffers_created, 0);
+    assert_eq!(delta.buffers_destroyed, 2);
+    assert_eq!(delta.buffers_live_bytes, 0);
+    assert_eq!(delta.buffers_peak_bytes, 0);
+    assert_eq!(delta.textures_destroyed, 1);
+
+    let summary = format_resource_memory_profile_summary(&after);
+    assert_eq!(
+        summary,
+        "buffers(created=3, destroyed=2, live=1, live_bytes=8192, peak_bytes=12288, cpu_shadow_bytes=2048, cpu_shadow_peak_bytes=6144) textures(created=2, destroyed=1, live=1, live_bytes=16384, peak_bytes=81920, cpu_shadow_bytes=0, cpu_shadow_peak_bytes=32768) reserved(created=2, destroyed=0, live=2)"
+    );
+    assert!(!summary.contains("0x"));
+    assert!(!summary.contains('\\'));
+    assert!(!summary.contains('/'));
+
+    profile.reset();
+    assert_eq!(profile.snapshot(), ResourceMemoryProfileSnapshot::default());
+}
+
+#[test]
+fn upload_flush_latency_buckets_and_correlated_worst_offender() {
+    let boundary_cases = [
+        (0u64, 0usize),
+        (99, 0),
+        (100, 1),
+        (999, 1),
+        (1_000, 2),
+        (9_999, 2),
+        (10_000, 3),
+        (99_999, 3),
+        (100_000, 4),
+        (499_999, 4),
+        (500_000, 5),
+        (u64::MAX, 5),
+    ];
+    for (elapsed_us, expected_bucket) in boundary_cases {
+        assert_eq!(
+            upload_flush_latency_bucket(elapsed_us),
+            expected_bucket,
+            "elapsed_us={elapsed_us}"
+        );
+    }
+
+    let stats = UploadFlushStats::new();
+    // Initial record in bucket 3 (10ms..100ms).
+    stats.record_submit_batch(5, 4096, 12_288, 25_000, 1, 8192);
+    // Shorter flush with MUCH larger byte/buffer counts MUST NOT overwrite worst companion fields.
+    stats.record_submit_batch(99, 1_000_000, 2_000_000, 12_000, 0, 500_000);
+    // Equal-duration flush MUST NOT overwrite worst companion fields either.
+    stats.record_unmap_flush(1, 999_999, 0, 25_000, 0, 999_999);
+
+    let snap_mid = stats.snapshot();
+    assert_eq!(snap_mid.worst_flush_us, 25_000);
+    assert_eq!(snap_mid.worst_flush_bytes, 16_384);
+    assert_eq!(snap_mid.worst_flush_buffers, 5);
+    assert_eq!(snap_mid.worst_single_buffer_bytes, 8192);
+    assert_eq!(snap_mid.submit_flush_us, 37_000);
+    assert_eq!(snap_mid.unmap_flush_us, 25_000);
+    assert_eq!(snap_mid.upload_flush_us, 62_000);
+    assert_eq!(snap_mid.latency_buckets, [0, 0, 0, 3, 0, 0]);
+
+    // Strictly slower flush (with smaller bytes!) MUST replace ALL FOUR correlated fields.
+    stats.record_submit_batch(2, 1024, 2048, 120_000, 0, 2048);
+    // Hit remaining buckets (0, 1, 2, 5) via unmap and submit splits.
+    stats.record_unmap_flush(1, 64, 0, 50, 0, 64);
+    stats.record_unmap_flush(1, 128, 0, 500, 0, 128);
+    stats.record_submit_batch(3, 512, 512, 5_000, 0, 512);
+    stats.record_submit_batch(7, 4096, 8192, 600_000, 2, 6144);
+
+    let snap = stats.snapshot();
+    assert_eq!(snap.upload_flush_calls, 8);
+    assert_eq!(snap.submit_flush_calls, 5);
+    assert_eq!(snap.unmap_flush_calls, 3);
+    assert_eq!(
+        snap.submit_flush_us,
+        25_000 + 12_000 + 120_000 + 5_000 + 600_000
+    );
+    assert_eq!(snap.unmap_flush_us, 25_000 + 50 + 500);
+    assert_eq!(
+        snap.upload_flush_us,
+        snap.submit_flush_us + snap.unmap_flush_us
+    );
+    assert_eq!(snap.latency_buckets, [1, 1, 1, 3, 1, 1]);
+    assert_eq!(
+        snap.latency_buckets.iter().sum::<u64>(),
+        snap.upload_flush_calls
+    );
+    assert_eq!(snap.worst_flush_us, 600_000);
+    assert_eq!(snap.worst_flush_bytes, 12_288);
+    assert_eq!(snap.worst_flush_buffers, 7);
+    assert_eq!(snap.worst_single_buffer_bytes, 6144);
+
+    // Delta preserves the new correlated worst-offender tuple when worst_flush_us advanced.
+    let delta = snap.saturating_sub(snap_mid);
+    assert_eq!(delta.worst_flush_us, 600_000);
+    assert_eq!(delta.worst_flush_bytes, 12_288);
+    assert_eq!(delta.worst_flush_buffers, 7);
+    assert_eq!(delta.worst_single_buffer_bytes, 6144);
+    assert_eq!(delta.latency_buckets, [1, 1, 1, 0, 1, 1]);
+
+    // Summary formatter is deterministic and pointer-free.
+    let summary = format_upload_flush_summary(&snap);
+    assert!(summary.contains("calls(total=8, submit=5, unmap=3)"));
+    assert!(summary.contains(
+        "buckets(<100us=1, 100us..1ms=1, 1ms..10ms=1, 10ms..100ms=3, 100ms..500ms=1, >=500ms=1)"
+    ));
+    assert!(summary.contains("worst(us=600000, bytes=12288, buffers=7, largest_buf_bytes=6144)"));
+    assert!(!summary.contains("0x"));
+    assert!(!summary.contains('\\'));
+    assert!(!summary.contains('/'));
+}
+
+#[test]
+fn slow_upload_flush_trace_has_dedicated_cap_and_threshold() {
+    let budget = AtomicU32::new(0);
+    let mut emitted = Vec::new();
+
+    // Below 50 ms threshold: never emitted and does not consume budget.
+    assert!(!emit_slow_upload_flush_with(
+        &budget,
+        SLOW_UPLOAD_FLUSH_TRACE_CAP,
+        4,
+        16_384,
+        8192,
+        SLOW_UPLOAD_FLUSH_THRESHOLD_US - 1,
+        |line| emitted.push(line),
+    ));
+    assert_eq!(budget.load(Ordering::Relaxed), 0);
+    assert!(emitted.is_empty());
+
+    // Exactly at and above 50 ms: emits up to SLOW_UPLOAD_FLUSH_TRACE_CAP (8) lines, then caps.
+    for i in 0..(SLOW_UPLOAD_FLUSH_TRACE_CAP + 4) {
+        let ok = emit_slow_upload_flush_with(
+            &budget,
+            SLOW_UPLOAD_FLUSH_TRACE_CAP,
+            u64::from(i) + 1,
+            65_536,
+            32_768,
+            SLOW_UPLOAD_FLUSH_THRESHOLD_US + u64::from(i),
+            |line| emitted.push(line),
+        );
+        assert_eq!(ok, i < SLOW_UPLOAD_FLUSH_TRACE_CAP);
+    }
+    assert_eq!(emitted.len(), SLOW_UPLOAD_FLUSH_TRACE_CAP as usize);
+    assert_eq!(budget.load(Ordering::Relaxed), SLOW_UPLOAD_FLUSH_TRACE_CAP);
+    assert_eq!(
+        emitted[0],
+        "[nyxia-d3d12] upload_flush_slow(buffers=1, bytes=65536, largest_buf_bytes=32768, elapsed_us=50000)"
+    );
+    for line in &emitted {
+        assert!(!line.contains("0x"));
+        assert!(!line.contains('\\'));
+        assert!(!line.contains('/'));
+    }
+
+    // Disabled-path smoke call is a safe no-op.
+    trace_slow_upload_flush(2, 1024, 512, SLOW_UPLOAD_FLUSH_THRESHOLD_US);
 }

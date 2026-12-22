@@ -239,6 +239,16 @@ impl UploadFlushOutcome {
             skipped_clean: 1,
         }
     }
+
+    /// Bytes flushed for this single resource (zero when clean or skipped).
+    #[must_use]
+    pub(crate) const fn largest_single_buffer_bytes(self) -> u64 {
+        if self.buffers == 0 {
+            0
+        } else {
+            self.shadow_bytes.saturating_add(self.guest_va_sync_bytes)
+        }
+    }
 }
 
 /// Device-wide registry tracking live host-imported virtual address ranges `[base, end)`.
@@ -581,6 +591,10 @@ impl GuestVaSync {
         initial: Vec<u8>,
     ) -> Self {
         let last_flushed = (initial.len() == size).then_some(initial);
+        if let Some(buf) = last_flushed.as_ref() {
+            crate::trace::resource_memory_profile()
+                .record_buffer_cpu_shadow_alloc(buf.len() as u64);
+        }
         Self {
             addr,
             size,
@@ -602,6 +616,10 @@ impl GuestVaSync {
         pin: Box<dyn GuestMemoryPin>,
     ) -> Self {
         let last_flushed = (initial.len() == size).then_some(initial);
+        if let Some(buf) = last_flushed.as_ref() {
+            crate::trace::resource_memory_profile()
+                .record_buffer_cpu_shadow_alloc(buf.len() as u64);
+        }
         Self {
             addr,
             size,
@@ -632,6 +650,19 @@ impl GuestVaSync {
     #[inline]
     pub(crate) fn record_dirty_upload(&self) {
         self.clean_submit_streak.store(0, Ordering::Release);
+    }
+}
+
+impl Drop for GuestVaSync {
+    fn drop(&mut self) {
+        if let Some(buf) = self
+            .last_flushed
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            crate::trace::resource_memory_profile().record_buffer_cpu_shadow_free(buf.len() as u64);
+        }
     }
 }
 
@@ -883,6 +914,7 @@ impl UploadTracker {
         let mut shadow_bytes = 0u64;
         let mut guest_va_sync_bytes = 0u64;
         let mut skipped_clean = 0u64;
+        let mut largest_single_buffer_bytes = 0u64;
         let mut first_err: Option<GpuError> = None;
         let flush_inline = |backing: &XboxTextureGuestBacking,
                             host: &Arc<dyn HostGpu>|
@@ -915,6 +947,8 @@ impl UploadTracker {
                 guest_va_sync_bytes =
                     guest_va_sync_bytes.saturating_add(outcome.guest_va_sync_bytes);
                 skipped_clean = skipped_clean.saturating_add(outcome.skipped_clean);
+                largest_single_buffer_bytes =
+                    largest_single_buffer_bytes.max(outcome.largest_single_buffer_bytes());
             }
             Err(err) => {
                 if first_err.is_none() {
@@ -991,6 +1025,7 @@ impl UploadTracker {
                 guest_va_sync_bytes,
                 elapsed_us,
                 skipped_clean,
+                largest_single_buffer_bytes,
             );
             crate::trace::trace_upload_flush(
                 "submit",
@@ -999,6 +1034,12 @@ impl UploadTracker {
                 shadow_bytes,
                 guest_va_sync_bytes,
                 skipped_clean,
+                elapsed_us,
+            );
+            crate::trace::trace_slow_upload_flush(
+                buffers,
+                total_bytes,
+                largest_single_buffer_bytes,
                 elapsed_us,
             );
         }
