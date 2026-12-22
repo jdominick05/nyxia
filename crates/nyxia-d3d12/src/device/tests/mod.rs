@@ -14454,3 +14454,617 @@ fn small_resource_4k_packs_sub_tile_mip_tails() {
         Some((0x40000, 0x10000))
     );
 }
+
+fn test_build_dxbc_sig_v1(entries: &[(&str, u32, u32, u32, u32, u8)]) -> Vec<u8> {
+    let count = entries.len();
+    let header_size = 8 + count * 32;
+    let mut names = Vec::new();
+    let mut offs = Vec::new();
+    for &(name, ..) in entries {
+        offs.push((header_size + names.len()) as u32);
+        names.extend_from_slice(name.as_bytes());
+        names.push(0);
+    }
+    let mut out = Vec::with_capacity(header_size + names.len());
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    for (i, &(_, sem_idx, sys_val, comp_type, reg, mask)) in entries.iter().enumerate() {
+        out.extend_from_slice(&0u32.to_le_bytes()); // stream
+        out.extend_from_slice(&offs[i].to_le_bytes());
+        out.extend_from_slice(&sem_idx.to_le_bytes());
+        out.extend_from_slice(&sys_val.to_le_bytes());
+        out.extend_from_slice(&comp_type.to_le_bytes());
+        out.extend_from_slice(&reg.to_le_bytes());
+        out.extend_from_slice(&[mask, mask, 0, 0]);
+        out.extend_from_slice(&0u32.to_le_bytes()); // min_precision
+    }
+    out.extend_from_slice(&names);
+    out
+}
+
+fn test_build_dxbc_container(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let header = 32 + chunks.len() * 4;
+    let mut body = Vec::new();
+    let mut offsets = Vec::new();
+    for &(tag, data) in chunks {
+        offsets.push((header + body.len()) as u32);
+        body.extend_from_slice(tag);
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(data);
+    }
+    let total = (header + body.len()) as u32;
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend_from_slice(b"DXBC");
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&total.to_le_bytes());
+    out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for off in offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    out.extend_from_slice(&body);
+    out
+}
+
+fn test_build_shex(stage: u32, body: &[u32]) -> Vec<u8> {
+    let len = (2 + body.len()) as u32;
+    let mut words = Vec::with_capacity(len as usize);
+    words.push((stage << 16) | (5 << 4));
+    words.push(len);
+    words.extend_from_slice(body);
+    words.into_iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn test_sm_inst(op: u32, flags: u32, operands: &[u32]) -> Vec<u32> {
+    let len = 1 + operands.len() as u32;
+    let mut out = Vec::with_capacity(len as usize);
+    out.push(op | flags | (len << 24));
+    out.extend_from_slice(operands);
+    out
+}
+
+#[test]
+fn input_layout_matches_swapped_isg1_semantics_and_preserves_offsets() {
+    use super::pipelines::collect_vs_input_semantics;
+    use super::pipelines::resolve_vertex_input_layout;
+    use crate::types::{
+        D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_ELEMENT_DESC, DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    use gantry_host_api::pipeline::{VertexElement, VertexFormat};
+
+    let isg1 = test_build_dxbc_sig_v1(&[
+        ("POSITION", 0, 0, 3, 0, 0x7),
+        ("TEXCOORD", 0, 0, 3, 1, 0x3),
+        ("COLOR", 0, 0, 3, 2, 0xF),
+        ("SV_VertexID", 0, 6, 1, 3, 0x1),
+    ]);
+    let vs_dxbc = test_build_dxbc_container(&[(b"ISG1", &isg1)]);
+    assert_eq!(
+        collect_vs_input_semantics(&vs_dxbc),
+        vec![
+            ("POSITION".to_string(), 0, 0),
+            ("TEXCOORD".to_string(), 0, 1),
+            ("COLOR".to_string(), 0, 2),
+        ]
+    );
+
+    let elems = [
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"POSITION".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32B32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"COLOR".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: D3D12_APPEND_ALIGNED_ELEMENT,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"TEXCOORD".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: D3D12_APPEND_ALIGNED_ELEMENT,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+    ];
+    let built = unsafe { resolve_vertex_input_layout(&elems, &vs_dxbc) }.expect("resolved");
+    assert_eq!(
+        built.vertices,
+        vec![
+            VertexElement::new(0, 0, 0, VertexFormat::Float32x3),
+            VertexElement::new(2, 0, 12, VertexFormat::Float32x4),
+            VertexElement::new(1, 0, 28, VertexFormat::Float32x2),
+        ]
+    );
+    assert!(built.per_instance_slots.is_empty());
+}
+
+#[test]
+fn input_layout_case_insensitive_and_semantic_index_matching() {
+    use super::pipelines::resolve_vertex_input_layout;
+    use crate::types::{
+        D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_ELEMENT_DESC, DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R32G32B32_FLOAT,
+    };
+    use gantry_host_api::pipeline::{VertexElement, VertexFormat};
+
+    let isg1 = test_build_dxbc_sig_v1(&[
+        ("POSITION", 0, 0, 3, 0, 0x7),
+        ("TEXCOORD", 1, 0, 3, 4, 0x3),
+        ("TEXCOORD", 0, 0, 3, 2, 0x3),
+    ]);
+    let vs_dxbc = test_build_dxbc_container(&[(b"ISG1", &isg1)]);
+
+    let elems = [
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"position".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32B32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"texcoord".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: D3D12_APPEND_ALIGNED_ELEMENT,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"TeXcOoRd".as_ptr().cast(),
+            semantic_index: 1,
+            format: DXGI_FORMAT_R32G32_FLOAT,
+            input_slot: 1,
+            aligned_byte_offset: 0,
+            input_slot_class: 1,
+            instance_data_step_rate: 1,
+        },
+    ];
+    let built = unsafe { resolve_vertex_input_layout(&elems, &vs_dxbc) }.expect("resolved");
+    assert_eq!(
+        built.vertices,
+        vec![
+            VertexElement::new(0, 0, 0, VertexFormat::Float32x3),
+            VertexElement::new(2, 0, 12, VertexFormat::Float32x2),
+            VertexElement::new(4, 1, 0, VertexFormat::Float32x2),
+        ]
+    );
+    assert_eq!(built.per_instance_slots, vec![1]);
+}
+
+#[test]
+fn input_layout_superset_omits_unused_element_and_advances_append_offset() {
+    use super::pipelines::resolve_vertex_input_layout;
+    use crate::types::{
+        D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_ELEMENT_DESC, DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    use gantry_host_api::pipeline::{VertexElement, VertexFormat};
+
+    let isg1 = test_build_dxbc_sig_v1(&[
+        ("POSITION", 0, 0, 3, 0, 0x7),
+        ("TEXCOORD", 0, 0, 3, 1, 0x3),
+        ("SV_InstanceID", 0, 0, 1, 2, 0x1),
+        ("SV_PrimitiveID", 0, 0, 1, 3, 0x1),
+    ]);
+    let vs_dxbc = test_build_dxbc_container(&[(b"ISG1", &isg1)]);
+
+    let elems = [
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"POSITION".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32B32_FLOAT, // 12 bytes -> offset 0
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"NORMAL".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32B32A32_FLOAT, // 16 bytes -> offset 12 (unused by VS)
+            input_slot: 0,
+            aligned_byte_offset: D3D12_APPEND_ALIGNED_ELEMENT,
+            input_slot_class: 1,
+            instance_data_step_rate: 1,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"TEXCOORD".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32_FLOAT, // 8 bytes -> offset 28
+            input_slot: 0,
+            aligned_byte_offset: D3D12_APPEND_ALIGNED_ELEMENT,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+    ];
+    let built = unsafe { resolve_vertex_input_layout(&elems, &vs_dxbc) }.expect("resolved");
+    assert_eq!(
+        built.vertices,
+        vec![
+            VertexElement::new(0, 0, 0, VertexFormat::Float32x3),
+            VertexElement::new(1, 0, 28, VertexFormat::Float32x2),
+        ]
+    );
+    assert_eq!(built.per_instance_slots, vec![0]);
+
+    // An unused middle element with an unsupported format must still fail validation.
+    let mut bad_unused = elems;
+    bad_unused[1].format = u32::MAX;
+    assert_eq!(
+        unsafe { resolve_vertex_input_layout(&bad_unused, &vs_dxbc) },
+        Err("unsupported_vertex_format")
+    );
+}
+
+#[test]
+fn input_layout_rejects_bad_semantic_duplicate_missing_and_offset_overflow() {
+    use super::pipelines::{
+        MAX_INPUT_SEMANTIC_NAME_LEN, read_input_semantic_name, resolve_vertex_input_layout,
+    };
+    use crate::types::{
+        D3D12_INPUT_ELEMENT_DESC, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+
+    assert_eq!(
+        unsafe { read_input_semantic_name(std::ptr::null()) },
+        Err("invalid_input_semantic")
+    );
+    let overlong = vec![b'A'; MAX_INPUT_SEMANTIC_NAME_LEN + 1];
+    assert_eq!(
+        unsafe { read_input_semantic_name(overlong.as_ptr()) },
+        Err("invalid_input_semantic")
+    );
+    let exact_max = [vec![b'B'; MAX_INPUT_SEMANTIC_NAME_LEN], vec![0]].concat();
+    assert_eq!(
+        unsafe { read_input_semantic_name(exact_max.as_ptr()) }
+            .expect("max len")
+            .len(),
+        MAX_INPUT_SEMANTIC_NAME_LEN
+    );
+    let non_utf8 = [0xFFu8, 0xFE, 0];
+    assert_eq!(
+        unsafe { read_input_semantic_name(non_utf8.as_ptr()) },
+        Err("invalid_input_semantic")
+    );
+
+    let isg1 = test_build_dxbc_sig_v1(&[("POSITION", 0, 0, 3, 0, 0x7), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    let vs_dxbc = test_build_dxbc_container(&[(b"ISG1", &isg1)]);
+
+    // Null semantic_name when ISG1 matching is active.
+    let null_sem = [D3D12_INPUT_ELEMENT_DESC {
+        semantic_name: std::ptr::null(),
+        semantic_index: 0,
+        format: DXGI_FORMAT_R32G32B32_FLOAT,
+        input_slot: 0,
+        aligned_byte_offset: 0,
+        input_slot_class: 0,
+        instance_data_step_rate: 0,
+    }];
+    assert_eq!(
+        unsafe { resolve_vertex_input_layout(&null_sem, &vs_dxbc) },
+        Err("invalid_input_semantic")
+    );
+
+    // Duplicate matched semantic -> duplicate_vertex_location.
+    let dup_sem = [
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"POSITION".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32B32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"position".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: 12,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+    ];
+    assert_eq!(
+        unsafe { resolve_vertex_input_layout(&dup_sem, &vs_dxbc) },
+        Err("duplicate_vertex_location")
+    );
+
+    // Missing VS non-SV input -> missing_vertex_input.
+    let missing_color = [D3D12_INPUT_ELEMENT_DESC {
+        semantic_name: c"POSITION".as_ptr().cast(),
+        semantic_index: 0,
+        format: DXGI_FORMAT_R32G32B32_FLOAT,
+        input_slot: 0,
+        aligned_byte_offset: 0,
+        input_slot_class: 0,
+        instance_data_step_rate: 0,
+    }];
+    assert_eq!(
+        unsafe { resolve_vertex_input_layout(&missing_color, &vs_dxbc) },
+        Err("missing_vertex_input")
+    );
+
+    // Offset overflow -> invalid_vertex_offset.
+    let overflow = [D3D12_INPUT_ELEMENT_DESC {
+        semantic_name: c"POSITION".as_ptr().cast(),
+        semantic_index: 0,
+        format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+        input_slot: 0,
+        aligned_byte_offset: u32::MAX - 4,
+        input_slot_class: 0,
+        instance_data_step_rate: 0,
+    }];
+    assert_eq!(
+        unsafe { resolve_vertex_input_layout(&overflow, &vs_dxbc) },
+        Err("invalid_vertex_offset")
+    );
+}
+
+#[test]
+fn input_layout_raw_spirv_and_sv_only_fallback_use_positional_locations() {
+    use super::pipelines::resolve_vertex_input_layout;
+    use crate::types::{
+        D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_ELEMENT_DESC, DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R32G32B32_FLOAT,
+    };
+    use gantry_host_api::pipeline::{VertexElement, VertexFormat};
+
+    let spirv_words: [u32; 5] = [crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0];
+    let spirv_bytes: Vec<u8> = spirv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let sv_only_isg1 = test_build_dxbc_sig_v1(&[("SV_VertexID", 0, 6, 1, 0, 0x1)]);
+    let sv_only_dxbc = test_build_dxbc_container(&[(b"ISG1", &sv_only_isg1)]);
+
+    let elems = [
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: std::ptr::null(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32B32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"TEXCOORD".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: D3D12_APPEND_ALIGNED_ELEMENT,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+    ];
+    let expected = vec![
+        VertexElement::new(0, 0, 0, VertexFormat::Float32x3),
+        VertexElement::new(1, 0, 12, VertexFormat::Float32x2),
+    ];
+    for vs in [spirv_bytes.as_slice(), sv_only_dxbc.as_slice()] {
+        let built = unsafe { resolve_vertex_input_layout(&elems, vs) }.expect("fallback");
+        assert_eq!(built.vertices, expected);
+    }
+}
+
+#[test]
+fn create_graphics_pso_wires_isg1_vertex_locations_and_rejects_null_semantic() {
+    use crate::com::IID_ID3D12PIPELINE_STATE;
+    use crate::pipeline::PipelineKind;
+    use crate::types::{
+        D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_SHADER_BYTECODE, DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    use gantry_host_api::pipeline::{VertexElement, VertexFormat};
+
+    let op_v = |idx: u32| -> [u32; 2] { [2 | (0xF << 4) | (1 << 12) | (1 << 20), idx] };
+    let op_o = |idx: u32| -> [u32; 2] { [2 | (0xF << 4) | (2 << 12) | (1 << 20), idx] };
+    let op_v_swiz =
+        |idx: u32| -> [u32; 2] { [2 | (1 << 2) | (0xE4 << 4) | (1 << 12) | (1 << 20), idx] };
+    let mut vs_body = Vec::new();
+    vs_body.extend(test_sm_inst(0x5F, 0, &op_v(0)));
+    vs_body.extend(test_sm_inst(0x5F, 0, &op_v(1)));
+    vs_body.extend(test_sm_inst(0x5F, 0, &op_v(2)));
+    vs_body.extend(test_sm_inst(0x67, 0, &[op_o(0)[0], op_o(0)[1], 1]));
+    vs_body.extend(test_sm_inst(
+        0x36,
+        0,
+        &[op_o(0)[0], op_o(0)[1], op_v_swiz(0)[0], op_v_swiz(0)[1]],
+    ));
+    vs_body.extend(test_sm_inst(0x3E, 0, &[]));
+    let vs_isg1 = test_build_dxbc_sig_v1(&[
+        ("POSITION", 0, 0, 3, 0, 0xF),
+        ("TEXCOORD", 0, 0, 3, 1, 0xF),
+        ("COLOR", 0, 0, 3, 2, 0xF),
+    ]);
+    let vs_osg1 = test_build_dxbc_sig_v1(&[("SV_Position", 0, 1, 3, 0, 0xF)]);
+    let vs_dxbc = test_build_dxbc_container(&[
+        (b"ISG1", &vs_isg1),
+        (b"OSG1", &vs_osg1),
+        (b"SHEX", &test_build_shex(1, &vs_body)),
+    ]);
+
+    let mut ps_body = Vec::new();
+    ps_body.extend(test_sm_inst(0x65, 0, &op_o(0)));
+    ps_body.extend(test_sm_inst(
+        0x36,
+        0,
+        &[
+            op_o(0)[0],
+            op_o(0)[1],
+            2 | (1 << 2) | (0xE4 << 4) | (4 << 12),
+            1.0f32.to_bits(),
+            1.0f32.to_bits(),
+            1.0f32.to_bits(),
+            1.0f32.to_bits(),
+        ],
+    ));
+    ps_body.extend(test_sm_inst(0x3E, 0, &[]));
+    let ps_osg1 = test_build_dxbc_sig_v1(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let ps_dxbc = test_build_dxbc_container(&[
+        (b"ISG1", &test_build_dxbc_sig_v1(&[])),
+        (b"OSG1", &ps_osg1),
+        (b"SHEX", &test_build_shex(0, &ps_body)),
+    ]);
+
+    let _milestone_guard = GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let dyn_host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let dev = create_device(Arc::clone(&dyn_host));
+    let rs_id = dyn_host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let rs = new_root_signature(Arc::clone(&dyn_host), rs_id, Vec::new(), Vec::new());
+
+    let elems = [
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"POSITION".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32B32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"COLOR".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: D3D12_APPEND_ALIGNED_ELEMENT,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"TEXCOORD".as_ptr().cast(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: D3D12_APPEND_ALIGNED_ELEMENT,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+    ];
+    let mut desc: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
+    desc.root_signature = rs.as_ptr() as *mut c_void;
+    desc.vs = D3D12_SHADER_BYTECODE {
+        shader_bytecode: vs_dxbc.as_ptr() as *const c_void,
+        byte_length: vs_dxbc.len(),
+    };
+    desc.ps = D3D12_SHADER_BYTECODE {
+        shader_bytecode: ps_dxbc.as_ptr() as *const c_void,
+        byte_length: ps_dxbc.len(),
+    };
+    desc.input_layout = D3D12_INPUT_LAYOUT_DESC {
+        input_element_descs: elems.as_ptr(),
+        num_elements: elems.len() as u32,
+    };
+    desc.num_render_targets = 1;
+    desc.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.primitive_topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.sample_desc = DXGI_SAMPLE_DESC {
+        count: 1,
+        quality: 0,
+    };
+
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        dev_create_graphics_pipeline_state(
+            dev.as_ptr() as *mut c_void,
+            &desc,
+            &IID_ID3D12PIPELINE_STATE,
+            &mut out,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!out.is_null());
+    let pso = unsafe { ComPtr::from_raw_owned(out as *mut ID3D12PipelineState) };
+    let PipelineKind::Graphics(tmpl) = &pso.state.kind else {
+        panic!("expected graphics pipeline");
+    };
+    assert_eq!(
+        tmpl.vertices,
+        vec![
+            VertexElement::new(0, 0, 0, VertexFormat::Float32x3),
+            VertexElement::new(2, 0, 12, VertexFormat::Float32x4),
+            VertexElement::new(1, 0, 28, VertexFormat::Float32x2),
+        ]
+    );
+    drop(pso);
+
+    // Null semantic_name with active ISG1 returns E_INVALIDARG.
+    let mut bad_elems = elems;
+    bad_elems[0].semantic_name = std::ptr::null();
+    let mut bad_desc = desc;
+    bad_desc.input_layout = D3D12_INPUT_LAYOUT_DESC {
+        input_element_descs: bad_elems.as_ptr(),
+        num_elements: bad_elems.len() as u32,
+    };
+    let mut bad_out: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            dev_create_graphics_pipeline_state(
+                dev.as_ptr() as *mut c_void,
+                &bad_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut bad_out,
+            )
+        },
+        E_INVALIDARG
+    );
+    assert!(bad_out.is_null());
+
+    // Raw SPIR-V preserves positional fallback indices through CreateGraphicsPipelineState.
+    let spirv_words: [u32; 5] = [crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0];
+    let spirv_bytes: Vec<u8> = spirv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut spv_desc = desc;
+    spv_desc.vs = D3D12_SHADER_BYTECODE {
+        shader_bytecode: spirv_bytes.as_ptr() as *const c_void,
+        byte_length: spirv_bytes.len(),
+    };
+    spv_desc.ps = D3D12_SHADER_BYTECODE {
+        shader_bytecode: spirv_bytes.as_ptr() as *const c_void,
+        byte_length: spirv_bytes.len(),
+    };
+    let mut spv_out: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            dev_create_graphics_pipeline_state(
+                dev.as_ptr() as *mut c_void,
+                &spv_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut spv_out,
+            )
+        },
+        S_OK
+    );
+    let spv_pso = unsafe { ComPtr::from_raw_owned(spv_out as *mut ID3D12PipelineState) };
+    let PipelineKind::Graphics(spv_tmpl) = &spv_pso.state.kind else {
+        panic!("expected graphics pipeline");
+    };
+    assert_eq!(
+        spv_tmpl.vertices,
+        vec![
+            VertexElement::new(0, 0, 0, VertexFormat::Float32x3),
+            VertexElement::new(1, 0, 12, VertexFormat::Float32x4),
+            VertexElement::new(2, 0, 28, VertexFormat::Float32x2),
+        ]
+    );
+}
