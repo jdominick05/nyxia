@@ -605,6 +605,207 @@ pub(crate) struct PendingGuestUmaCopy {
     /// Caller-supplied flags word.
     pub(crate) flags: u32,
 }
+
+/// Owned aligned zero-initialized Rust heap buffer backing a slot-148 inline upload chunk when
+/// no guest `GuestResourceAllocator` allocation is active.
+pub(super) struct AlignedHeapBlock {
+    ptr: std::ptr::NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+
+// SAFETY: `AlignedHeapBlock` uniquely owns its heap allocation from `std::alloc::alloc_zeroed`,
+// and raw pointers derived from it are synchronized via `Recording` and GPU retirement before
+// `Drop` calls `std::alloc::dealloc`.
+unsafe impl Send for AlignedHeapBlock {}
+unsafe impl Sync for AlignedHeapBlock {}
+
+impl AlignedHeapBlock {
+    pub(super) fn new_zeroed(size: usize, align: usize) -> Option<Self> {
+        if size == 0 || !align.is_power_of_two() {
+            return None;
+        }
+        let layout = std::alloc::Layout::from_size_align(size, align).ok()?;
+        // SAFETY: `size > 0` and `layout` was validated by `Layout::from_size_align`.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = std::ptr::NonNull::new(raw)?;
+        Some(Self { ptr, layout })
+    }
+
+    #[inline]
+    pub(super) fn base_addr(&self) -> usize {
+        self.ptr.as_ptr() as usize
+    }
+}
+
+impl Drop for AlignedHeapBlock {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated via `std::alloc::alloc_zeroed(self.layout)`.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+/// CPU-writable backing memory owned by one Xbox slot-148 inline command-buffer upload chunk.
+///
+/// Implements [`crate::exports::GuestMemoryPin`] so `GuestVaSync` fallback blocks retain the CPU
+/// backing strictly until after `ResourceInner::drop` destroys the host buffer and any concurrent
+/// `UploadTracker::flush_all_mapped` upgrade finishes.
+pub(super) enum InlineUploadCpuBacking {
+    /// Guest virtual allocation acquired from [`crate::exports::GuestResourceAllocator`].
+    Guest {
+        allocator: Arc<dyn crate::exports::GuestResourceAllocator>,
+        raw_addr: usize,
+        attributes: u64,
+    },
+    /// Process-heap aligned zero-initialized allocation fallback (retained strictly for `Drop`).
+    Heap(#[allow(dead_code)] AlignedHeapBlock),
+}
+
+impl Drop for InlineUploadCpuBacking {
+    fn drop(&mut self) {
+        if let InlineUploadCpuBacking::Guest {
+            allocator,
+            raw_addr,
+            attributes,
+        } = self
+        {
+            allocator.free(*raw_addr, *attributes);
+        }
+    }
+}
+
+impl crate::exports::GuestMemoryPin for InlineUploadCpuBacking {}
+
+/// Host-GPU synchronization backing for an Xbox slot-148 inline command-buffer upload chunk.
+pub(super) enum InlineUploadBacking {
+    /// Zero-copy GPU-visible buffer created via `HostGpu::import_host_buffer`.
+    Imported {
+        import_range: Option<crate::resource::HostImportRangeGuard>,
+        cpu_backing: InlineUploadCpuBacking,
+    },
+    /// `MemoryClass::Upload` host buffer synchronized on `Close` and `ExecuteCommandLists` via
+    /// `UploadTracker` (`GuestVaSync`), which owns both `buf_id` destruction and `cpu_backing`.
+    GuestVaSync { resource_inner: Arc<ResourceInner> },
+    /// Standalone `MemoryClass::Upload` fallback used when no `UploadTracker` is wired (e.g.
+    /// unit tests creating a command list directly via `new_xbox_command_list`).
+    HostUploadFallback { cpu_backing: InlineUploadCpuBacking },
+}
+
+/// Per-command-list bump-allocated upload chunk created by Xbox slot 148.
+///
+/// Retained across `ClearState`, `Close`, and `ExecuteCommandLists` (including resubmission) and
+/// retired only on `Reset` or `Drop` after GPU completion is confirmed.
+pub(super) struct InlineUploadBlock {
+    pub(super) buf_id: BufferId,
+    pub(super) usable_base: usize,
+    pub(super) usable_size: u64,
+    pub(super) cursor: u64,
+    pub(super) backing: InlineUploadBacking,
+}
+
+impl InlineUploadBlock {
+    /// Bump-allocate `size` bytes aligned to `effective_align` inside this block while preserving
+    /// at least `min_tail` remaining bytes from the returned pointer to the end of the block.
+    ///
+    /// Zero-initializes `[ptr .. ptr + size)` before returning.
+    pub(super) fn try_bump_alloc(
+        &mut self,
+        size: u64,
+        effective_align: u64,
+        min_tail: u64,
+    ) -> Option<*mut u8> {
+        let base = self.usable_base as u64;
+        if !base.is_multiple_of(effective_align) {
+            return None;
+        }
+        let aligned_off = super::copy::align_up_u64(self.cursor, effective_align)?;
+        let end_off = aligned_off.checked_add(size)?;
+        let tail_end = aligned_off.checked_add(size.max(min_tail))?;
+        if end_off > self.usable_size || tail_end > self.usable_size {
+            return None;
+        }
+        let aligned_addr = base.checked_add(aligned_off)?;
+        let addr_usize = usize::try_from(aligned_addr).ok()?;
+        let size_usize = usize::try_from(size).ok()?;
+        self.cursor = end_off;
+        let ptr = addr_usize as *mut u8;
+        // SAFETY: `[addr_usize .. addr_usize + size_usize)` lies strictly within our owned,
+        // committed, CPU-writable `[usable_base .. usable_base + usable_size)` chunk.
+        unsafe { ptr.write_bytes(0, size_usize) };
+        Some(ptr)
+    }
+
+    /// Flush CPU writes into the host `Upload` buffer on `Close()` for non-imported fallbacks.
+    pub(super) fn flush_on_close(&self, host: &dyn HostGpu) -> GpuResult<()> {
+        match &self.backing {
+            InlineUploadBacking::Imported { .. } => Ok(()),
+            InlineUploadBacking::GuestVaSync { resource_inner } => {
+                resource_inner.flush_upload_if_mapped()
+            }
+            InlineUploadBacking::HostUploadFallback { .. } => {
+                let len = self.cursor.min(self.usable_size);
+                if len == 0 {
+                    return Ok(());
+                }
+                let upload_len = super::copy::align_up_u64(len, 4)
+                    .unwrap_or(len)
+                    .min(self.usable_size);
+                let upload_usize = usize::try_from(upload_len).map_err(|_| GpuError::OutOfRange)?;
+                // SAFETY: `[self.usable_base .. self.usable_base + upload_usize)` lies inside
+                // `cpu_backing`, which is owned by `self`, committed, and initialized.
+                let data = unsafe {
+                    std::slice::from_raw_parts(self.usable_base as *const u8, upload_usize)
+                };
+                let mut mapped = host.map_buffer(self.buf_id, 0, upload_len)?;
+                let write_res = mapped.write(0, data);
+                host.unmap_buffer(mapped);
+                write_res
+            }
+        }
+    }
+
+    /// Destroy the host buffer and release all CPU/import resources after GPU quiescence (or when
+    /// the command list was never submitted).
+    pub(super) fn destroy_after_quiesce(self, host: &dyn HostGpu) {
+        match self.backing {
+            InlineUploadBacking::Imported {
+                import_range,
+                cpu_backing,
+            } => {
+                host.destroy_buffer(self.buf_id);
+                drop(import_range);
+                drop(cpu_backing);
+            }
+            InlineUploadBacking::GuestVaSync { resource_inner } => {
+                drop(resource_inner);
+            }
+            InlineUploadBacking::HostUploadFallback { cpu_backing } => {
+                host.destroy_buffer(self.buf_id);
+                drop(cpu_backing);
+            }
+        }
+    }
+
+    /// Fail closed when GPU completion cannot be confirmed (e.g. device loss): skip destroying
+    /// potentially in-flight host buffers and keep any imported/synced CPU backing pinned.
+    pub(super) fn leak_on_quiesce_failure(self) {
+        match self.backing {
+            InlineUploadBacking::Imported {
+                import_range,
+                cpu_backing,
+            } => {
+                std::mem::forget(import_range);
+                std::mem::forget(cpu_backing);
+            }
+            InlineUploadBacking::GuestVaSync { resource_inner } => {
+                std::mem::forget(resource_inner);
+            }
+            InlineUploadBacking::HostUploadFallback { cpu_backing } => {
+                drop(cpu_backing);
+            }
+        }
+    }
+}
+
 pub(super) struct Recording {
     pub(super) list_type: D3D12_COMMAND_LIST_TYPE,
     pub(super) segments: Vec<Segment>,
@@ -614,8 +815,13 @@ pub(super) struct Recording {
     /// Kept alive until `Reset` or `Drop`, then retired non-blockingly on the submitting queue's
     /// monotonic timeline fence (or destroyed immediately if never submitted).
     pub(super) scratch_buffers: Vec<BufferId>,
+    /// Bump-allocated inline command-buffer upload chunks created by Xbox slot 148.
+    ///
+    /// Kept alive across `ClearState`, `Close`, and `ExecuteCommandLists` and released only on
+    /// `Reset` or `Drop` after GPU completion is confirmed.
+    pub(super) inline_upload_blocks: Vec<InlineUploadBlock>,
     /// Per-queue `(reaper, latest_ticket)` pairs for submissions that executed this recording
-    /// while `scratch_buffers` was non-empty.
+    /// while `scratch_buffers` or `inline_upload_blocks` was non-empty.
     pub(super) scratch_retire_tickets: Vec<(Arc<crate::queue::ScratchBufferReaper>, u64)>,
     /// Deferred `B8G8R8A8_UNORM` -> `DXGI_FORMAT_B4G4R4A4_UNORM` texture-to-buffer repacks.
     ///

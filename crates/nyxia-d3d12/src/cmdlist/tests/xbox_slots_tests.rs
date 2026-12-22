@@ -1,10 +1,15 @@
 use super::*;
 use crate::cmdlist::xbox_slots::{
-    xbox_cmdlist_ext_slot_70, xbox_cmdlist_ext_slot_75, xbox_cmdlist_ext_slot_85,
-    xbox_cmdlist_ext_slot_86, xbox_cmdlist_ext_slot_101, xbox_cmdlist_ext_slot_126,
-    xbox_cmdlist_ext_slot_142,
+    DEFAULT_INLINE_UPLOAD_CHUNK_BYTES, MAX_INLINE_UPLOAD_ALIGNMENT, MAX_INLINE_UPLOAD_ALLOC_BYTES,
+    xbox_cmdlist_ext_slot_70, xbox_cmdlist_ext_slot_75, xbox_cmdlist_ext_slot_80,
+    xbox_cmdlist_ext_slot_85, xbox_cmdlist_ext_slot_86, xbox_cmdlist_ext_slot_101,
+    xbox_cmdlist_ext_slot_126, xbox_cmdlist_ext_slot_142, xbox_cmdlist_ext_slot_148,
 };
+use crate::exports::{GuestAllocationOutcome, GuestResourceAllocator};
+use crate::pipeline::{UnavailablePsoInfo, new_compute_pipeline, new_unavailable_pipeline};
 use crate::resource::{UploadTracker, new_resource};
+use crate::root_sig::new_root_signature;
+use crate::trace::PsoTraceStage;
 use crate::types::{
     D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -12,9 +17,15 @@ use crate::types::{
     D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_UNORM,
     DXGI_SAMPLE_DESC,
 };
+use gantry_host_api::pipeline::{
+    ComputePipelineDesc, RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage,
+};
 use gantry_host_api::resource::{TextureDesc, TextureUsage, TextureViewDesc, TextureViewDimension};
 
 type OmSetDepthBoundsFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, f32, f32));
+type DispatchXFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32));
+type InlineUploadAllocFn =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u64, u64) -> *mut u8);
 type CopyTextureRegionXFn = nyxia_guest_fn_ptr!(
     unsafe extern "win64" fn(
         *mut c_void,
@@ -846,4 +857,468 @@ fn xbox_state_hint_slots_75_101_126_142_execute_safely_and_increment_counters() 
         );
     }
     assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
+}
+
+#[test]
+fn xbox_slot_80_dispatch_x_routes_dispatch_honors_unavailable_pso_and_ignores_flags() {
+    let host = Arc::new(ReplayTestHost::new());
+    let dyn_host: Arc<dyn HostGpu> = host.clone();
+
+    let cl = new_xbox_command_list(
+        Arc::clone(&dyn_host),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(RwLock::new(HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox direct cmdlist");
+    let cl_ptr = cl.as_void_ptr();
+
+    // Verify Xbox vtable slot 80 (offset 0x280) routes to `xbox_cmdlist_ext_slot_80`.
+    let vtbl_words = unsafe { *(cl_ptr as *const *const usize) };
+    let slot80_raw = unsafe { *vtbl_words.add(80) };
+    assert_eq!(slot80_raw, xbox_cmdlist_ext_slot_80 as *const () as usize);
+    let slot80: DispatchXFn = unsafe { std::mem::transmute(slot80_raw) };
+
+    let slot80_discovery_before = snapshot_xbox_cmdlist_ext_slot_stats()
+        .into_iter()
+        .find(|s| s.slot == 80)
+        .map_or(0, |s| s.calls);
+
+    // Null and unregistered `this` are safe no-ops.
+    unsafe {
+        slot80(std::ptr::null_mut(), 1, 1, 1, 0);
+        slot80(0xDEAD_BEEFusize as *mut c_void, 2, 3, 4, 0xFFFF_FFFF);
+    }
+
+    // Real compute pipeline + root CBV: DispatchX switches to compute, flushes roots, and dispatches.
+    let rs_params = [RootParameter::Cbv {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    let rs_id = dyn_host
+        .create_root_signature(&RootSignatureDesc::new(&rs_params))
+        .expect("root sig");
+    let rs_com = new_root_signature(
+        Arc::clone(&dyn_host),
+        rs_id,
+        vec![RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        Vec::new(),
+    );
+    let cs_id = dyn_host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .expect("compute pso");
+    let pso_com = new_compute_pipeline(Arc::clone(&dyn_host), cs_id);
+
+    let slot148: InlineUploadAllocFn = unsafe { std::mem::transmute(*vtbl_words.add(148)) };
+    let cbv_ptr = unsafe { slot148(cl_ptr, 64, 256) };
+    assert!(!cbv_ptr.is_null());
+    assert_eq!(cbv_ptr as usize % 256, 0);
+
+    unsafe {
+        super::roots::cmd_set_compute_root_signature(cl_ptr, rs_com.as_void_ptr());
+        cmd_set_pipeline_state(cl_ptr, pso_com.as_void_ptr());
+        super::roots::cmd_set_compute_root_constant_buffer_view(cl_ptr, 0, cbv_ptr as u64);
+        slot80(cl_ptr, 4, 2, 1, 0xCAFE_BABE);
+    }
+
+    let compute_cmd = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .active_segment()
+        .expect("compute segment")
+        .id;
+    let ops = host.ops_for(compute_cmd);
+    assert!(ops.contains(&"set_root_descriptor"));
+    assert_eq!(ops.iter().filter(|&&op| op == "dispatch").count(), 1);
+    let root_descs = host.root_descriptor_calls.lock().unwrap().clone();
+    assert_eq!(root_descs.len(), 1);
+    assert_eq!(root_descs[0].parameter, 0);
+    assert_eq!(root_descs[0].address % 4, 0);
+
+    // Unavailable compute PSO skips cleanly without recording another host dispatch or latching error.
+    let unavail = new_unavailable_pipeline(
+        Arc::clone(&dyn_host),
+        UnavailablePsoInfo {
+            ordinal: Some(7),
+            stage: PsoTraceStage::Compute,
+            reason: "synthetic_unavailable",
+        },
+    );
+    unsafe {
+        cmd_set_pipeline_state(cl_ptr, unavail.as_void_ptr());
+        slot80(cl_ptr, 8, 4, 2, 0x1234_5678);
+    }
+    assert_eq!(
+        host.ops_for(compute_cmd)
+            .iter()
+            .filter(|&&op| op == "dispatch")
+            .count(),
+        1
+    );
+    assert!(cl.state.last_recorded_error_op().is_none());
+
+    // Close succeeds and subsequent DispatchX on closed list is rejected without dispatching.
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
+    unsafe {
+        slot80(cl_ptr, 1, 1, 1, 0);
+    }
+    assert_eq!(
+        host.ops_for(compute_cmd)
+            .iter()
+            .filter(|&&op| op == "dispatch")
+            .count(),
+        1
+    );
+
+    // Closed resubmission materialization replays Dispatch from DispatchX.
+    let replayed = cl
+        .state
+        .materialize_replay_segments()
+        .expect("materialize replay segments");
+    assert_eq!(replayed.len(), 1);
+    assert!(host.ops_for(replayed[0]).contains(&"dispatch"));
+    for id in replayed {
+        dyn_host.destroy_command_list(id);
+    }
+
+    // Slot 80 is no longer counted in discovery stats.
+    let slot80_discovery_after = snapshot_xbox_cmdlist_ext_slot_stats()
+        .into_iter()
+        .find(|s| s.slot == 80)
+        .map_or(0, |s| s.calls);
+    assert_eq!(slot80_discovery_after, slot80_discovery_before);
+}
+
+#[test]
+fn xbox_slot_148_inline_upload_validates_aligns_grows_zeros_and_cleans_up() {
+    let host = Arc::new(ReplayTestHost::new());
+    let dyn_host: Arc<dyn HostGpu> = host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+
+    let cl = new_xbox_command_list(
+        Arc::clone(&dyn_host),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox direct cmdlist");
+    let cl_ptr = cl.as_void_ptr();
+
+    // Verify Xbox vtable slot 148 (offset 0x4a0) routes to `xbox_cmdlist_ext_slot_148`.
+    let vtbl_words = unsafe { *(cl_ptr as *const *const usize) };
+    let slot148_raw = unsafe { *vtbl_words.add(148) };
+    assert_eq!(slot148_raw, xbox_cmdlist_ext_slot_148 as *const () as usize);
+    let slot148: InlineUploadAllocFn = unsafe { std::mem::transmute(slot148_raw) };
+
+    let slot148_discovery_before = snapshot_xbox_cmdlist_ext_slot_stats()
+        .into_iter()
+        .find(|s| s.slot == 148)
+        .map_or(0, |s| s.calls);
+
+    // Invalid inputs return null and create zero host buffers.
+    unsafe {
+        assert!(slot148(std::ptr::null_mut(), 64, 16).is_null());
+        assert!(slot148(0xDEAD_BEEFusize as *mut c_void, 64, 16).is_null());
+        assert!(slot148(cl_ptr, 0, 16).is_null());
+        assert!(slot148(cl_ptr, MAX_INLINE_UPLOAD_ALLOC_BYTES + 1, 16).is_null());
+        assert!(slot148(cl_ptr, u64::MAX, 16).is_null());
+        assert!(slot148(cl_ptr, 64, 3).is_null());
+        assert!(slot148(cl_ptr, 64, 5).is_null());
+        assert!(slot148(cl_ptr, 64, 24).is_null());
+        assert!(slot148(cl_ptr, 64, MAX_INLINE_UPLOAD_ALIGNMENT * 2).is_null());
+        assert!(slot148(cl_ptr, 64, u64::MAX).is_null());
+    }
+    assert_eq!(host.created_buffers.load(Ordering::Relaxed), 0);
+
+    // Alignment matrix: 0 (->16), 1 (->4), 2 (->4), 4, 16, 256, 4096, 65536.
+    let cases: [(u64, u64, usize); 8] = [
+        (32, 0, 16),
+        (13, 1, 4),
+        (17, 2, 4),
+        (20, 4, 4),
+        (48, 16, 16),
+        (128, 256, 256),
+        (512, 4096, 4096),
+        (1024, 65536, 65536),
+    ];
+    let mut allocs: Vec<(*mut u8, usize, u8)> = Vec::new();
+    for (idx, &(sz, req_align, min_align)) in cases.iter().enumerate() {
+        let ptr = unsafe { slot148(cl_ptr, sz, req_align) };
+        assert!(
+            !ptr.is_null(),
+            "slot 148 alloc failed for size={sz}, align={req_align}"
+        );
+        assert_eq!(
+            (ptr as usize) % min_align,
+            0,
+            "pointer {:p} not aligned to {min_align} (req={req_align})",
+            ptr
+        );
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr, sz as usize) };
+        assert!(
+            slice.iter().all(|&b| b == 0),
+            "slice must be zero-initialized on return"
+        );
+        let tag = 0xA0u8.wrapping_add(idx as u8);
+        slice.fill(tag);
+        assert!(
+            buffer_addrs.resolve_covering(ptr as u64, 256).is_some(),
+            "returned pointer must resolve with >= 256 B covering span in BufferAddressRegistry"
+        );
+        allocs.push((ptr, sz as usize, tag));
+    }
+
+    // Dedicated oversized block (> 256 KiB default chunk) grows cleanly without disturbing prior slices.
+    let big_size = DEFAULT_INLINE_UPLOAD_CHUNK_BYTES + 4096;
+    let big_ptr = unsafe { slot148(cl_ptr, big_size, 256) };
+    assert!(!big_ptr.is_null());
+    assert_eq!((big_ptr as usize) % 256, 0);
+    assert!(
+        buffer_addrs
+            .resolve_covering(big_ptr as u64, big_size)
+            .is_some()
+    );
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .inline_upload_blocks
+            .len()
+            >= 2
+    );
+    for &(ptr, sz, tag) in &allocs {
+        let slice = unsafe { std::slice::from_raw_parts(ptr, sz) };
+        assert!(slice.iter().all(|&b| b == tag));
+    }
+
+    // ClearState preserves inline upload blocks so already-recorded commands stay valid.
+    unsafe { cmd_clear_state(cl_ptr, std::ptr::null_mut()) };
+    assert!(
+        !cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .inline_upload_blocks
+            .is_empty(),
+        "ClearState must keep inline_upload_blocks alive"
+    );
+    assert!(buffer_addrs.resolve(allocs[0].0 as u64).is_some());
+
+    // Close flushes HostUploadFallback contents into the host Upload buffer and rejects new allocs.
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
+    assert!(unsafe { slot148(cl_ptr, 64, 16) }.is_null());
+
+    // Read back the first slice directly from the MockHost Upload buffer after Close().
+    let (buf_id, offset, _) = buffer_addrs
+        .resolve(allocs[0].0 as u64)
+        .expect("resolved after Close");
+    let mut mapped = dyn_host
+        .map_buffer(buf_id, offset, allocs[0].1 as u64)
+        .expect("map host buffer");
+    let mut readback = vec![0u8; allocs[0].1];
+    mapped.read(0, &mut readback).expect("read back");
+    dyn_host.unmap_buffer(mapped);
+    assert!(
+        readback.iter().all(|&b| b == allocs[0].2),
+        "Close() must flush standalone HostUploadFallback bytes into the host Upload buffer"
+    );
+
+    // Reset removes BufferAddressRegistry entries and destroys all host buffers cleanly.
+    let created_before_reset = host.created_buffers.load(Ordering::Relaxed);
+    assert!(created_before_reset >= 2);
+    assert_eq!(
+        unsafe { cmd_reset_inner(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    assert!(
+        cl.state
+            .recording
+            .lock()
+            .unwrap()
+            .inline_upload_blocks
+            .is_empty()
+    );
+    assert!(buffer_addrs.resolve(allocs[0].0 as u64).is_none());
+    assert!(buffer_addrs.resolve(big_ptr as u64).is_none());
+    assert_eq!(
+        host.destroyed_buffers.load(Ordering::Relaxed),
+        created_before_reset
+    );
+
+    // Slot 148 is no longer counted in discovery stats.
+    let slot148_discovery_after = snapshot_xbox_cmdlist_ext_slot_stats()
+        .into_iter()
+        .find(|s| s.slot == 148)
+        .map_or(0, |s| s.calls);
+    assert_eq!(slot148_discovery_after, slot148_discovery_before);
+}
+
+#[test]
+fn xbox_slot_148_guest_allocator_misaligned_dirty_imported_and_fail_closed_lifecycle() {
+    struct DirtyMisalignedGuestAllocator {
+        mode: AtomicUsize, // 0 = Allocated(dirty +16B misaligned), 1 = Failed, 2 = Skipped
+        live: Mutex<HashMap<usize, (Vec<u8>, u64)>>,
+        alloc_calls: AtomicUsize,
+        free_calls: AtomicUsize,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl GuestResourceAllocator for DirtyMisalignedGuestAllocator {
+        fn allocate(&self, size: usize, attributes: u64) -> GuestAllocationOutcome {
+            self.alloc_calls.fetch_add(1, Ordering::Relaxed);
+            match self.mode.load(Ordering::Acquire) {
+                1 => GuestAllocationOutcome::Failed,
+                2 => GuestAllocationOutcome::Skipped,
+                _ => {
+                    // Fill with non-zero 0xA5 and offset by +16 to prove slot 148 realigns AND zeros.
+                    let mut buf = vec![0xA5u8; size + 32];
+                    let raw_addr = (buf.as_mut_ptr() as usize) + 16;
+                    self.live
+                        .lock()
+                        .unwrap()
+                        .insert(raw_addr, (buf, attributes));
+                    GuestAllocationOutcome::Allocated(raw_addr)
+                }
+            }
+        }
+
+        fn free(&self, address: usize, attributes: u64) {
+            self.free_calls.fetch_add(1, Ordering::Relaxed);
+            self.events.lock().unwrap().push("guest_free");
+            let removed = self
+                .live
+                .lock()
+                .unwrap()
+                .remove(&address)
+                .expect("free must match exact allocated raw_addr");
+            assert_eq!(
+                removed.1, attributes,
+                "free must pass exact matching attributes"
+            );
+        }
+    }
+
+    // 1. Imported zero-copy path: guest allocator returns dirty misaligned backing, slot 148 aligns
+    //    for import_align=4096, zeros slice, imports zero-copy, and Reset destroys buffer BEFORE free.
+    let host = Arc::new(ReplayTestHost::new());
+    *host.import_align.lock().unwrap() = Some(4096);
+    let dyn_host: Arc<dyn HostGpu> = host.clone();
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let uma = Arc::new(UmaAutoImporter::new(
+        Arc::clone(&dyn_host),
+        Arc::clone(&buffer_addrs),
+        None,
+        None,
+        true,
+    ));
+    let allocator = Arc::new(DirtyMisalignedGuestAllocator {
+        mode: AtomicUsize::new(0),
+        live: Mutex::new(HashMap::new()),
+        alloc_calls: AtomicUsize::new(0),
+        free_calls: AtomicUsize::new(0),
+        events: Arc::new(Mutex::new(Vec::new())),
+    });
+    let cl = new_xbox_command_list_with_uma_and_allocator(
+        Arc::clone(&dyn_host),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        Some(Arc::clone(&uma)),
+        Some(allocator.clone()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cmdlist");
+    let cl_ptr = cl.as_void_ptr();
+    let vtbl_words = unsafe { *(cl_ptr as *const *const usize) };
+    let slot148: InlineUploadAllocFn = unsafe { std::mem::transmute(*vtbl_words.add(148)) };
+
+    let ptr = unsafe { slot148(cl_ptr, 128, 256) };
+    assert!(!ptr.is_null());
+    assert_eq!((ptr as usize) % 4096, 0);
+    assert_eq!(host.import_attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(allocator.alloc_calls.load(Ordering::Relaxed), 1);
+    let slice = unsafe { std::slice::from_raw_parts(ptr, 128) };
+    assert!(
+        slice.iter().all(|&b| b == 0),
+        "dirty guest allocation must be zeroed across [ptr..ptr+size)"
+    );
+
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
+    assert_eq!(
+        unsafe { cmd_reset_inner(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    assert_eq!(host.destroyed_buffers.load(Ordering::Relaxed), 1);
+    assert_eq!(allocator.free_calls.load(Ordering::Relaxed), 1);
+    assert!(allocator.live.lock().unwrap().is_empty());
+    assert!(buffer_addrs.resolve(ptr as u64).is_none());
+
+    // 2. GuestAllocationOutcome::Failed fails closed (returns null, no fallback).
+    allocator.mode.store(1, Ordering::Release);
+    assert!(unsafe { slot148(cl_ptr, 64, 16) }.is_null());
+
+    // 3. GuestAllocationOutcome::Skipped falls back cleanly to AlignedHeapBlock + import_host_buffer.
+    allocator.mode.store(2, Ordering::Release);
+    let heap_ptr = unsafe { slot148(cl_ptr, 64, 256) };
+    assert!(!heap_ptr.is_null());
+    assert_eq!((heap_ptr as usize) % 256, 0);
+    assert_eq!(host.import_attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        unsafe { cmd_reset_inner(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    assert_eq!(host.destroyed_buffers.load(Ordering::Relaxed), 2);
+
+    // 4. Fail-closed on wait_idle() failure after raw submission: Reset returns E_FAIL without
+    //    destroying/freeing, and Drop skips destroy_buffer and skips guest allocator free.
+    allocator.mode.store(0, Ordering::Release);
+    let ptr2 = unsafe { slot148(cl_ptr, 64, 16) };
+    assert!(!ptr2.is_null());
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
+    cl.state.mark_submitted();
+    host.fail_wait_idle.store(true, Ordering::Release);
+    assert_eq!(
+        unsafe { cmd_reset_inner(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        E_FAIL
+    );
+    assert_eq!(
+        host.destroyed_buffers.load(Ordering::Relaxed),
+        2,
+        "failed Reset must not destroy in-flight buffer"
+    );
+    assert_eq!(
+        allocator.free_calls.load(Ordering::Relaxed),
+        1,
+        "failed Reset must not free in-flight guest allocation"
+    );
+    drop(cl);
+    assert_eq!(
+        host.destroyed_buffers.load(Ordering::Relaxed),
+        2,
+        "failed Drop quiesce must skip destroy_buffer (fail-closed)"
+    );
+    assert_eq!(
+        allocator.free_calls.load(Ordering::Relaxed),
+        1,
+        "failed Drop quiesce must leak guest allocation (fail-closed)"
+    );
+    assert!(buffer_addrs.resolve(ptr2 as u64).is_none());
 }
