@@ -126,6 +126,38 @@ pub(crate) fn validate_physical_runs(
     Ok(range_base)
 }
 
+/// Compute uncovered `(gap_offset, gap_len)` subranges within `[offset, offset + len)`
+/// given non-overlapping `runs` (handled regardless of input run order).
+#[cfg(any(unix, test))]
+pub(crate) fn uncovered_physical_gaps(
+    offset: usize,
+    len: usize,
+    runs: &[PhysicalMapping],
+) -> OsResult<Vec<(usize, usize)>> {
+    let range_end = offset
+        .checked_add(len)
+        .ok_or(OsError::InvalidArgument("mapping range overflow"))?;
+    let mut covered: Vec<(usize, usize)> = runs
+        .iter()
+        .map(|r| (r.va_offset, r.va_offset.saturating_add(r.len)))
+        .collect();
+    covered.sort_unstable_by_key(|&(start, _)| start);
+
+    let mut gaps = Vec::new();
+    let mut cursor = offset;
+    for (start, end) in covered {
+        let clamped_start = start.min(range_end);
+        if clamped_start > cursor {
+            gaps.push((cursor, clamped_start - cursor));
+        }
+        cursor = cursor.max(end.min(range_end));
+    }
+    if cursor < range_end {
+        gaps.push((cursor, range_end - cursor));
+    }
+    Ok(gaps)
+}
+
 /// Validate `(offset, size)` subrange inside `region` against page granularity.
 pub(crate) fn validate_subrange(
     region: &VirtualRegion,
@@ -280,4 +312,62 @@ pub trait HostMemory: Send + Sync {
 
     /// Release the entire virtual reservation.
     fn free(&self, region: VirtualRegion) -> OsResult<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::physical::PhysicalSection;
+
+    use super::{ALLOCATION_GRANULARITY, PhysicalMapping, uncovered_physical_gaps};
+
+    #[test]
+    fn uncovered_physical_gaps_handles_empty_full_and_scattered_runs() {
+        let g = ALLOCATION_GRANULARITY;
+        let sec = Arc::new(PhysicalSection::allocate(4 * g).unwrap());
+
+        // Empty runs: entire range is one uncovered gap.
+        assert_eq!(
+            uncovered_physical_gaps(g, 4 * g, &[]).unwrap(),
+            vec![(g, 4 * g)]
+        );
+
+        // Contiguous runs covering the full target range produce zero gaps.
+        let full = [
+            PhysicalMapping {
+                va_offset: g,
+                len: 2 * g,
+                section: Arc::clone(&sec),
+                section_offset: 0,
+            },
+            PhysicalMapping {
+                va_offset: 3 * g,
+                len: 2 * g,
+                section: Arc::clone(&sec),
+                section_offset: (2 * g) as u64,
+            },
+        ];
+        assert!(uncovered_physical_gaps(g, 4 * g, &full).unwrap().is_empty());
+
+        // Unsorted runs with leading, middle, and trailing gaps.
+        let scattered = [
+            PhysicalMapping {
+                va_offset: 3 * g,
+                len: g,
+                section: Arc::clone(&sec),
+                section_offset: g as u64,
+            },
+            PhysicalMapping {
+                va_offset: g,
+                len: g,
+                section: Arc::clone(&sec),
+                section_offset: 0,
+            },
+        ];
+        assert_eq!(
+            uncovered_physical_gaps(0, 5 * g, &scattered).unwrap(),
+            vec![(0, g), (2 * g, g), (4 * g, g)]
+        );
+    }
 }
