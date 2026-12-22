@@ -547,6 +547,7 @@ fn boot_probe_entry_timeout_reports_bounded_status_thread_summary_and_recent_cal
         dump_frame_at: &[],
         pipeline_cache: None,
         shader_cache: None,
+        save_dir: None,
     };
     LAST_TIMEOUT_PHASE_MS.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
     let started = std::time::Instant::now();
@@ -1088,6 +1089,7 @@ fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps
         dump_frame_at: &[],
         pipeline_cache: None,
         shader_cache: None,
+        save_dir: None,
     };
     let mut captured = Vec::<u8>::new();
     let err = run_boot_probe_cli_inner(
@@ -1247,6 +1249,7 @@ fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps
         dump_frame_at: &[],
         pipeline_cache: Some(&tmp.join("probe_cache_path_must_not_leak.bin")),
         shader_cache: Some(&tmp.join("probe_shader_cache_path_must_not_leak.spvcache")),
+        save_dir: Some(&tmp.join("probe_save_dir_path_must_not_leak")),
     };
     let mut captured_both = Vec::<u8>::new();
     let err_both = run_boot_probe_cli_inner(

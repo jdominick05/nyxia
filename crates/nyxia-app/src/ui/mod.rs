@@ -199,6 +199,7 @@ pub struct NyxiaApp {
     applied_theme: Option<ThemeId>,
     pipeline_cache_path: Option<PathBuf>,
     shader_cache_path: Option<PathBuf>,
+    save_dir_path: Option<PathBuf>,
     pending_launch: Option<LaunchRequest>,
     shader_cache_snapshot: crate::pipeline_cache::DiskCacheSnapshot,
     shader_cache_feedback: Option<String>,

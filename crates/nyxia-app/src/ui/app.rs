@@ -27,6 +27,7 @@ impl NyxiaApp {
         cc: &eframe::CreationContext<'_>,
         pipeline_cache_path: Option<PathBuf>,
         shader_cache_path: Option<PathBuf>,
+        save_dir_path: Option<PathBuf>,
         launch_request: Option<LaunchRequest>,
     ) -> Self {
         let config_path = resolve_portable_config_path();
@@ -120,6 +121,7 @@ impl NyxiaApp {
             deterministic: false,
             pipeline_cache_path,
             shader_cache_path,
+            save_dir_path,
             pending_launch: launch_request,
             shader_cache_snapshot,
             shader_cache_feedback: None,
@@ -239,6 +241,7 @@ impl NyxiaApp {
             applied_theme: None,
             pipeline_cache_path: None,
             shader_cache_path: None,
+            save_dir_path: None,
             pending_launch: None,
             shader_cache_snapshot: crate::pipeline_cache::DiskCacheSnapshot::default(),
             shader_cache_feedback: None,

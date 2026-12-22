@@ -293,6 +293,7 @@ pub(crate) trait KernelShutdownListener: Send + Sync {
 pub struct KernelContext {
     vfs: Arc<dyn TitleVfs>,
     storage: StorageRoot,
+    gamesave_root: Option<PathBuf>,
     memory: Arc<dyn HostMemory>,
     clock: Arc<dyn HostClock>,
     threads: Arc<dyn HostThread>,
@@ -702,7 +703,7 @@ impl KernelContext {
         memory: Arc<dyn HostMemory>,
         clock: Arc<dyn HostClock>,
     ) -> Arc<Self> {
-        Self::new_inner(vfs, memory, clock, StorageRoot::ephemeral())
+        Self::new_inner(vfs, memory, clock, StorageRoot::ephemeral(), None)
     }
 
     /// Create a new [`KernelContext`] over `vfs`, `memory`, and `clock` backed by a caller-supplied
@@ -715,7 +716,43 @@ impl KernelContext {
         clock: Arc<dyn HostClock>,
         storage_root: PathBuf,
     ) -> Arc<Self> {
-        Self::new_inner(vfs, memory, clock, StorageRoot::persistent(storage_root))
+        Self::new_inner(
+            vfs,
+            memory,
+            clock,
+            StorageRoot::persistent(storage_root),
+            None,
+        )
+    }
+
+    /// Create a new [`KernelContext`] over `vfs`, `memory`, and `clock` backed by a caller-supplied
+    /// persistent `storage_root` directory for writable console virtual drives and an optional
+    /// session-scoped `gamesave_root` for `XGameSave` disk persistence.
+    ///
+    /// Neither directory is removed when the context is dropped. Scoping `gamesave_root` directly
+    /// on the [`KernelContext`] isolates concurrent sessions from each other without relying on a
+    /// process-global root guard.
+    #[must_use]
+    pub fn with_storage_roots(
+        vfs: Arc<dyn TitleVfs>,
+        memory: Arc<dyn HostMemory>,
+        clock: Arc<dyn HostClock>,
+        storage_root: PathBuf,
+        gamesave_root: Option<PathBuf>,
+    ) -> Arc<Self> {
+        Self::new_inner(
+            vfs,
+            memory,
+            clock,
+            StorageRoot::persistent(storage_root),
+            gamesave_root,
+        )
+    }
+
+    /// Return the session-scoped `XGameSave` host persistence root for this context, if any.
+    #[must_use]
+    pub fn gamesave_root(&self) -> Option<&std::path::Path> {
+        self.gamesave_root.as_deref()
     }
 
     fn new_inner(
@@ -723,6 +760,7 @@ impl KernelContext {
         memory: Arc<dyn HostMemory>,
         clock: Arc<dyn HostClock>,
         storage: StorageRoot,
+        gamesave_root: Option<PathBuf>,
     ) -> Arc<Self> {
         let threads: Arc<dyn HostThread> = Arc::from(default_thread());
         let audio = Arc::new(
@@ -732,6 +770,7 @@ impl KernelContext {
         Arc::new(Self {
             vfs,
             storage,
+            gamesave_root,
             memory,
             clock,
             threads,
