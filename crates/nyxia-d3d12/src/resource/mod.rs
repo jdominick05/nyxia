@@ -1,7 +1,7 @@
 //! `ID3D12Resource` COM object and sound `Map`/`Unmap` shadow-buffer staging.
 
 mod dual_depth_uav;
-mod gfx10_swizzle;
+pub(crate) mod gfx10_swizzle;
 mod upload;
 mod vtable;
 mod xbox_texture;
