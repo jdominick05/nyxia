@@ -2820,12 +2820,18 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         GraphicsPipelineId, HostGpu, RootSignatureId, SwapchainId, TextureId, TextureViewId,
     };
     use nyxia_d3d12::cmdlist::ID3D12XboxGraphicsCommandListVtbl;
-    use nyxia_d3d12::com::{GUID, IID_ID3D12GRAPHICS_COMMAND_LIST, S_OK};
+    use nyxia_d3d12::com::{GUID, IID_ID3D12COMMAND_QUEUE, IID_ID3D12GRAPHICS_COMMAND_LIST, S_OK};
     use nyxia_d3d12::device::ID3D12Device;
+    use nyxia_d3d12::queue::{
+        D3D12XboxPageMappingRange, D3D12XboxPageMappingRegion, ID3D12CommandQueue,
+        XBOX_PAGE_MAPPING_OP_MAP, XBOX_PAGE_MAPPING_OP_UNMAP,
+        XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX,
+    };
     use nyxia_d3d12::resource::{ID3D12Resource, ResourceHandle};
     use nyxia_d3d12::types::{
-        D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_RESOURCE_DESC,
-        D3D12_RESOURCE_FLAG_NONE, D3D12_VERTEX_BUFFER_VIEW,
+        D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_VERTEX_BUFFER_VIEW,
     };
     use nyxia_d3d12::win64_d3d12_xbox_create_device;
     use nyxia_d3d12::xbox_device::XBOX_DEVICE_EXT_BASE_SLOT;
@@ -3127,7 +3133,7 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         }
     }
 
-    const PAGES: usize = 4; // 2 initial backing pages + 2 replacement backing pages
+    const PAGES: usize = 5; // 2 initial + 2 replacement backing pages + 1 static MEM_PHYSICAL page
     let total = PAGES * ALLOCATION_GRANULARITY;
     let dir = TempDir::new("phys-no-perm-pin").unwrap();
     let vfs: Arc<dyn TitleVfs> = Arc::new(LooseDirVfs::open(dir.path()).unwrap());
@@ -3163,6 +3169,8 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
     assert_eq!(num_pages, PAGES as u64);
 
     let backing_va = kernel.virtual_alloc_physical(0, total, MEM_PHYSICAL as u64);
+    let static_phys_va =
+        kernel.virtual_alloc_physical(0, ALLOCATION_GRANULARITY, MEM_PHYSICAL as u64);
     let gpu_va = kernel.virtual_alloc_physical(0, 2 * ALLOCATION_GRANULARITY, MEM_PHYSICAL as u64);
     let regular_va = kernel.virtual_alloc(
         0,
@@ -3170,7 +3178,13 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         MEM_RESERVE | MEM_COMMIT,
         PAGE_READWRITE,
     );
-    assert!(backing_va != 0 && gpu_va != 0 && regular_va != 0);
+    assert!(backing_va != 0 && static_phys_va != 0 && gpu_va != 0 && regular_va != 0);
+    assert!(
+        kernel
+            .query_virtual_allocation(static_phys_va)
+            .unwrap()
+            .is_physical
+    );
     assert!(kernel.query_virtual_allocation(gpu_va).unwrap().is_physical);
     assert!(
         !kernel
@@ -3183,7 +3197,12 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         unsafe { map_phys(backing_va as *mut c_void, PAGES, pfns.as_ptr()) } as usize,
         backing_va
     );
-    // Seed initial pages (0, 1) and replacement pages (2, 3) in the backing pool.
+    // Map static MEM_PHYSICAL reservation with page 4 (never targeted by UpdatePageMappingsX).
+    assert_eq!(
+        unsafe { map_phys(static_phys_va as *mut c_void, 1, pfns[4..5].as_ptr()) } as usize,
+        static_phys_va
+    );
+    // Seed initial pages (0, 1), replacement pages (2, 3), and static page (4).
     unsafe {
         std::slice::from_raw_parts_mut(backing_va as *mut u8, 64).fill(0xA1);
         std::slice::from_raw_parts_mut((backing_va + ALLOCATION_GRANULARITY) as *mut u8, 64)
@@ -3192,9 +3211,11 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
             .fill(0xC3);
         std::slice::from_raw_parts_mut((backing_va + 3 * ALLOCATION_GRANULARITY) as *mut u8, 64)
             .fill(0xD4);
+        std::slice::from_raw_parts_mut(static_phys_va as *mut u8, 64).fill(0xE5);
     }
 
-    // Map backing pages 0..2 into `gpu_va`.
+    // Initially map backing pages 0..2 into `gpu_va` via kernel before D3D12 UpdatePageMappingsX
+    // has ever run on `gpu_va` (simulating a pre-remap UmaAutoImporter hit).
     assert!(
         kernel.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
             dest_va: gpu_va as u64,
@@ -3238,19 +3259,45 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
             .ext
     };
 
-    // 1. Placed buffer on page 0 of MEM_PHYSICAL + UMA auto-import on page 1 of MEM_PHYSICAL.
-    let buf_desc = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
-    let mut phys_res_ptr: *mut c_void = std::ptr::null_mut();
+    // Create an Xbox command queue so we exercise real slot-31 `UpdatePageMappingsX`.
+    let q_desc = D3D12_COMMAND_QUEUE_DESC {
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        priority: 0,
+        flags: 0,
+        node_mask: 0,
+    };
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_command_queue)(
+                dev_ptr,
+                &q_desc,
+                &IID_ID3D12COMMAND_QUEUE,
+                &mut queue_ptr,
+            )
+        },
+        S_OK
+    );
+    let queue = unsafe { &*(queue_ptr as *const ID3D12CommandQueue) };
+    let slot31 = unsafe {
+        (*queue.vtbl).xbox_discovery.slots[XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX]
+            .update_page_mappings_x
+    };
+
+    // 1. Static MEM_PHYSICAL placed UAV buffer (never targeted by UpdatePageMappingsX) gets
+    //    zero-copy `buffer-imported` (`import_host_buffer`) for its exact 4 KiB footprint!
+    let uav_desc = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let mut static_res_ptr: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe {
             create_placed_x(
                 dev_ptr,
-                gpu_va,
-                &buf_desc as *const _ as usize,
+                static_phys_va,
+                &uav_desc as *const _ as usize,
                 D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
                 0,
                 &nyxia_d3d12::com::IID_ID3D12RESOURCE as *const _ as usize,
-                &mut phys_res_ptr as *mut _ as usize,
+                &mut static_res_ptr as *mut _ as usize,
                 0,
                 0,
                 0,
@@ -3259,12 +3306,13 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         },
         S_OK
     );
-    let phys_res = unsafe { &*(phys_res_ptr as *const ID3D12Resource) };
-    let ResourceHandle::Buffer(placed_buf_id) = phys_res.state.inner.handle else {
-        panic!("expected buffer");
-    };
+    assert_eq!(
+        spy_host.imports.lock().unwrap().as_slice(),
+        &[(static_phys_va, 4096)]
+    );
 
-    // Trigger UMA auto-import on page 1 of MEM_PHYSICAL via Xbox `IASetVertexBuffers`.
+    // 2. Pre-remap UmaAutoImporter hit on page 1 of `gpu_va`: imports ONLY a tight 4 KiB slab
+    //    (NOT the full 128 KiB reservation!).
     let mut cl_ptr: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe {
@@ -3289,16 +3337,113 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         let xvt = &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl);
         (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &vb_view);
     }
+    let (pre_remap_uma_buf, _, _) = dev
+        .state
+        .buffer_addrs
+        .resolve((gpu_va + ALLOCATION_GRANULARITY) as u64)
+        .expect("pre-remap UMA auto-import registered tight MEM_PHYSICAL slab");
+    assert_eq!(
+        spy_host.imports.lock().unwrap().as_slice(),
+        &[
+            (static_phys_va, 4096),
+            (gpu_va + ALLOCATION_GRANULARITY, 4096),
+        ]
+    );
+
+    // 3. `UpdatePageMappingsX` unmapping `gpu_va` (pages 0..2) MUST evict the overlapping
+    //    UmaAutoImporter slab, remove its stale BufferId from `BufferAddressRegistry`, mark
+    //    `gpu_va` sparse, and succeed with `S_OK` (zero `overlapping_pin`)!
+    let unmap_range = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_UNMAP,
+        phys_page_index: 0,
+        num_pages: 2,
+    }];
+    let unmap_region = [D3D12XboxPageMappingRegion {
+        va: gpu_va as u64,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: unmap_range.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe { slot31(queue_ptr, 1, unmap_region.as_ptr(), 0, 0, 0) },
+        S_OK,
+        "UpdatePageMappingsX unmap over pre-imported MEM_PHYSICAL UMA slab must evict and succeed"
+    );
+    assert_eq!(
+        dev.state
+            .buffer_addrs
+            .resolve((gpu_va + ALLOCATION_GRANULARITY) as u64),
+        None,
+        "evicted UMA slab BufferId must be removed from BufferAddressRegistry"
+    );
+
+    // 4. Remap `gpu_va` to initial backing pages 0..2 via `UpdatePageMappingsX`.
+    let map_init_range = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_MAP,
+        phys_page_index: 0,
+        num_pages: 2,
+    }];
+    let map_init_region = [D3D12XboxPageMappingRegion {
+        va: gpu_va as u64,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: map_init_range.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe {
+            slot31(
+                queue_ptr,
+                1,
+                map_init_region.as_ptr(),
+                backing_va as u64,
+                PAGES as u32,
+                0,
+            )
+        },
+        S_OK
+    );
+
+    // 5. Subsequent `CreatePlacedResourceX` (page 0) AND `UmaAutoImporter` (page 1) inside the
+    //    now sparse-remapped `gpu_va` reservation MUST use transient-pinned `GuestVaSync` with
+    //    ZERO new `import_host_buffer` calls!
+    let buf_desc = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
+    let mut phys_res_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            create_placed_x(
+                dev_ptr,
+                gpu_va,
+                &buf_desc as *const _ as usize,
+                D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                0,
+                &nyxia_d3d12::com::IID_ID3D12RESOURCE as *const _ as usize,
+                &mut phys_res_ptr as *mut _ as usize,
+                0,
+                0,
+                0,
+                0,
+            )
+        },
+        S_OK
+    );
+    let phys_res = unsafe { &*(phys_res_ptr as *const ID3D12Resource) };
+    let ResourceHandle::Buffer(placed_buf_id) = phys_res.state.inner.handle else {
+        panic!("expected buffer");
+    };
+    unsafe {
+        let xvt = &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &vb_view);
+    }
     let (uma_buf_id, uma_off, uma_rem) = dev
         .state
         .buffer_addrs
         .resolve((gpu_va + ALLOCATION_GRANULARITY) as u64)
-        .expect("UMA auto-import over MEM_PHYSICAL registered fallback buffer");
+        .expect("post-remap UMA auto-import over sparse MEM_PHYSICAL registered fallback buffer");
+    assert_ne!(uma_buf_id, pre_remap_uma_buf);
     assert_eq!(uma_off, 0);
     assert!(uma_rem >= 256);
-
-    // Neither physical path may call `import_host_buffer`.
-    assert!(spy_host.imports.lock().unwrap().is_empty());
+    // Zero new `import_host_buffer` calls for either sparse path!
+    assert_eq!(spy_host.imports.lock().unwrap().len(), 2);
 
     let read_buf = |buf_id: BufferId, len: usize| -> Vec<u8> {
         let mut out = vec![0u8; len];
@@ -3310,45 +3455,53 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
     assert_eq!(read_buf(placed_buf_id, 64), vec![0xA1u8; 64]);
     assert_eq!(read_buf(uma_buf_id, 64), vec![0xB2u8; 64]);
 
-    // 2. Unmapping BOTH pages via `apply_xbox_page_mappings` MUST succeed (zero overlapping_pin).
-    assert!(
-        kernel.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Unmap {
-            dest_va: gpu_va as u64,
-            byte_len: (2 * ALLOCATION_GRANULARITY) as u64,
-        }]),
-        "Unmap over MEM_PHYSICAL placed buffer + UMA fallback must succeed with zero overlapping_pin"
+    // 6. Repeated `UpdatePageMappingsX` unmap -> flush -> remap -> flush -> unmap cycles succeed
+    //    with zero `overlapping_pin`.
+    assert_eq!(
+        unsafe { slot31(queue_ptr, 1, unmap_region.as_ptr(), 0, 0, 0) },
+        S_OK,
+        "Unmap over sparse MEM_PHYSICAL placed buffer + UMA fallback must succeed"
     );
-
-    // Flushing while unmapped skips cleanly without panicking or corrupting host buffers.
     dev.state.upload_tracker.flush_all_mapped().unwrap();
     assert_eq!(read_buf(placed_buf_id, 64), vec![0xA1u8; 64]);
     assert_eq!(read_buf(uma_buf_id, 64), vec![0xB2u8; 64]);
 
-    // 3. Remapping BOTH pages to replacement backing pages 2..4 MUST succeed (zero overlapping_pin).
-    assert!(
-        kernel.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
-            dest_va: gpu_va as u64,
-            backing_va: (backing_va + 2 * ALLOCATION_GRANULARITY) as u64,
-            byte_len: (2 * ALLOCATION_GRANULARITY) as u64,
-        }]),
-        "Map over MEM_PHYSICAL placed buffer + UMA fallback must succeed with zero overlapping_pin"
+    let map_repl_range = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_MAP,
+        phys_page_index: 2,
+        num_pages: 2,
+    }];
+    let map_repl_region = [D3D12XboxPageMappingRegion {
+        va: gpu_va as u64,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: map_repl_range.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe {
+            slot31(
+                queue_ptr,
+                1,
+                map_repl_region.as_ptr(),
+                backing_va as u64,
+                PAGES as u32,
+                0,
+            )
+        },
+        S_OK,
+        "Remap over sparse MEM_PHYSICAL placed buffer + UMA fallback must succeed"
     );
-
-    // Flush syncs the newly-mapped physical pages into both host buffers...
     dev.state.upload_tracker.flush_all_mapped().unwrap();
     assert_eq!(read_buf(placed_buf_id, 64), vec![0xC3u8; 64]);
     assert_eq!(read_buf(uma_buf_id, 64), vec![0xD4u8; 64]);
 
-    // ...and immediately releases its transient pins so a subsequent Unmap succeeds!
-    assert!(
-        kernel.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Unmap {
-            dest_va: gpu_va as u64,
-            byte_len: (2 * ALLOCATION_GRANULARITY) as u64,
-        }]),
+    assert_eq!(
+        unsafe { slot31(queue_ptr, 1, unmap_region.as_ptr(), 0, 0, 0) },
+        S_OK,
         "Unmap immediately after GuestVaSync flush must succeed (transient pin released)"
     );
 
-    // 4. Ordinary non-physical VirtualAlloc STILL uses zero-copy `import_host_buffer` + permanent pin.
+    // 7. Ordinary non-physical VirtualAlloc STILL uses zero-copy `import_host_buffer` + permanent pin.
     let mut reg_res_ptr: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe {
@@ -3370,11 +3523,21 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
     );
     assert_eq!(
         spy_host.imports.lock().unwrap().as_slice(),
-        &[(regular_va, ALLOCATION_GRANULARITY as u64)]
+        &[
+            (static_phys_va, 4096),
+            (gpu_va + ALLOCATION_GRANULARITY, 4096),
+            (regular_va, ALLOCATION_GRANULARITY as u64),
+        ]
     );
 
     unsafe {
         let cl_rel = (*(*(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl)))
+            .unknown
+            .release;
+        let q_rel = (*(*queue_ptr.cast::<ID3D12CommandQueue>()).vtbl)
+            .unknown
+            .release;
+        let static_rel = (*(*static_res_ptr.cast::<ID3D12Resource>()).vtbl)
             .unknown
             .release;
         let res_rel = (*(*phys_res_ptr.cast::<ID3D12Resource>()).vtbl)
@@ -3385,12 +3548,15 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
             .release;
         let dev_rel = (*(*dev_ptr.cast::<ID3D12Device>()).vtbl).unknown.release;
         cl_rel(cl_ptr);
+        q_rel(queue_ptr);
+        static_rel(static_res_ptr);
         res_rel(phys_res_ptr);
         reg_rel(reg_res_ptr);
         dev_rel(dev_ptr);
     }
     assert!(kernel.virtual_free(regular_va, 0, MEM_RELEASE));
     assert!(kernel.virtual_free(gpu_va, 0, MEM_RELEASE));
+    assert!(kernel.virtual_free(static_phys_va, 0, MEM_RELEASE));
     assert!(kernel.virtual_free(backing_va, 0, MEM_RELEASE));
     assert_eq!(unsafe { free_phys(PAGES, pfns.as_ptr()) }, 1);
 }

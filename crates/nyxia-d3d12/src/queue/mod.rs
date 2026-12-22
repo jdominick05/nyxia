@@ -35,18 +35,21 @@ use gantry_host_api::{CommandListId, GpuError, HostGpu, TextureId};
 
 #[cfg(test)]
 use crate::cmdlist::PendingBottomOfPipeWrite;
+use crate::cmdlist::UmaAutoImporter;
 use crate::com::{
     ComImpl, ComObject, ComPtr, DXGI_ERROR_DEVICE_REMOVED, E_FAIL, E_INVALIDARG, GUID, HRESULT,
     IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT, IID_ID3D12PAGEABLE, S_OK,
 };
-use crate::device::DeviceOrigin;
+use crate::device::{DeviceOrigin, SparseRemappedReservations};
 use crate::dxgi::{
     AsyncReadbackRing, FrameSink, PresentedFrame, StagingReadback, compute_readback_layout,
     make_ring_flusher,
 };
 #[cfg(test)]
 use crate::exports::GuestMemoryPinner;
-use crate::exports::{D3D12RuntimeContext, XboxVirtualMemoryMapper};
+use crate::exports::{
+    D3D12RuntimeContext, VirtualAllocationQueryCallback, XboxVirtualMemoryMapper,
+};
 use crate::heap::DescriptorRegistry;
 use crate::resource::{ID3D12Resource, ResourceHandle, UploadTracker};
 use crate::types::{
@@ -423,6 +426,16 @@ pub struct CommandQueueState {
     frame_sink: Mutex<Option<Arc<FrameSink>>>,
     /// Optional per-queue Xbox VM mapper overriding `D3D12RuntimeContext::current()`.
     xbox_vm_mapper: Mutex<Option<Arc<dyn XboxVirtualMemoryMapper>>>,
+    /// Optional shared Xbox UMA auto-importer used by `UpdatePageMappingsX` to evict
+    /// overlapping host-imported slabs before remapping physical pages.
+    uma_importer: Option<Arc<UmaAutoImporter>>,
+    /// Optional shared sparse-remapped `MEM_PHYSICAL` reservation set updated by
+    /// `UpdatePageMappingsX` before remapping physical pages.
+    sparse_reservations: Option<SparseRemappedReservations>,
+    /// Optional guest virtual-allocation query used by `UpdatePageMappingsX` to resolve
+    /// destination `allocation_base`s (falls back to `uma_importer` and
+    /// `D3D12RuntimeContext::current()`).
+    virtual_allocation_query: Option<VirtualAllocationQueryCallback>,
     /// Lazily initialized synchronous texture readback context.
     sync_readback: Mutex<Option<StagingReadback>>,
     /// Lazily initialized async 2-slot readback ring shared weakly with the sink flusher.
@@ -677,6 +690,34 @@ impl CommandQueueState {
             return per_queue;
         }
         D3D12RuntimeContext::current().and_then(|ctx| ctx.xbox_vm_mapper.clone())
+    }
+
+    pub(super) fn resolve_virtual_allocation_query(
+        &self,
+    ) -> Option<VirtualAllocationQueryCallback> {
+        if let Some(query) = self.virtual_allocation_query.as_ref() {
+            return Some(Arc::clone(query));
+        }
+        if let Some(query) = self
+            .uma_importer
+            .as_ref()
+            .and_then(|uma| uma.virtual_allocation_query())
+        {
+            return Some(Arc::clone(query));
+        }
+        D3D12RuntimeContext::current().and_then(|ctx| ctx.virtual_allocation_query.clone())
+    }
+
+    pub(super) fn resolve_sparse_reservations(&self) -> Option<&SparseRemappedReservations> {
+        self.sparse_reservations.as_ref().or_else(|| {
+            self.uma_importer
+                .as_ref()
+                .map(|uma| uma.sparse_reservations())
+        })
+    }
+
+    pub(super) fn uma_importer(&self) -> Option<&Arc<UmaAutoImporter>> {
+        self.uma_importer.as_ref()
     }
 
     /// Validate and present a live [`ID3D12Resource`] directly to the effective [`FrameSink`].
@@ -1085,14 +1126,18 @@ impl ID3D12CommandQueue {
     }
 }
 
-/// Create a new `ID3D12CommandQueue` COM object with the vtable layout for `origin` and a
-/// shared device [`DescriptorRegistry`].
-pub fn new_command_queue_for_origin_with_descriptors(
+/// Create a new `ID3D12CommandQueue` COM object wired to a device's descriptor registry,
+/// optional UMA auto-importer, sparse-remapped reservation tracker, and virtual-allocation query.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_command_queue_for_device(
     host: Arc<dyn HostGpu>,
     upload_tracker: Arc<UploadTracker>,
     descriptors: Arc<DescriptorRegistry>,
     desc: D3D12_COMMAND_QUEUE_DESC,
     origin: DeviceOrigin,
+    uma_importer: Option<Arc<UmaAutoImporter>>,
+    sparse_reservations: Option<SparseRemappedReservations>,
+    virtual_allocation_query: Option<VirtualAllocationQueryCallback>,
 ) -> ComPtr<ID3D12CommandQueue> {
     let vtbl = match origin {
         DeviceOrigin::Windows => &QUEUE_VTBL,
@@ -1108,6 +1153,9 @@ pub fn new_command_queue_for_origin_with_descriptors(
             device_origin: origin,
             frame_sink: Mutex::new(None),
             xbox_vm_mapper: Mutex::new(None),
+            uma_importer,
+            sparse_reservations,
+            virtual_allocation_query,
             sync_readback: Mutex::new(None),
             ring_readback: Arc::new(Mutex::new(None)),
             readback_flusher: Mutex::new(None),
@@ -1125,6 +1173,27 @@ pub fn new_command_queue_for_origin_with_descriptors(
     ptr.state.com_this.store(this as usize, Ordering::Release);
     register_queue(this);
     ptr
+}
+
+/// Create a new `ID3D12CommandQueue` COM object with the vtable layout for `origin` and a
+/// shared device [`DescriptorRegistry`].
+pub fn new_command_queue_for_origin_with_descriptors(
+    host: Arc<dyn HostGpu>,
+    upload_tracker: Arc<UploadTracker>,
+    descriptors: Arc<DescriptorRegistry>,
+    desc: D3D12_COMMAND_QUEUE_DESC,
+    origin: DeviceOrigin,
+) -> ComPtr<ID3D12CommandQueue> {
+    new_command_queue_for_device(
+        host,
+        upload_tracker,
+        descriptors,
+        desc,
+        origin,
+        None,
+        None,
+        None,
+    )
 }
 
 /// Create a new `ID3D12CommandQueue` COM object with the vtable layout for `origin`.

@@ -68,7 +68,7 @@ use crate::types::{
 };
 use gantry_host_api::resource::Format;
 use gantry_host_api::{HostGpu, TextureId, TextureViewId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -289,6 +289,197 @@ pub(crate) struct InlineTextureKey {
     unordered_access: bool,
 }
 
+/// Shared device-wide set of `MEM_PHYSICAL` reservation bases (`allocation_base`) that have been
+/// targeted by `ID3D12CommandQueue::UpdatePageMappingsX`.
+///
+/// Once a `MEM_PHYSICAL` reservation is recorded here, `UmaAutoImporter`, `CreatePlacedResourceX`,
+/// and committed buffer imports treat it as dynamically remapped and fall back to transient-pinned
+/// `GuestVaSync` rather than permanently pinning host imports.
+///
+/// Lock order: acquire `SparseRemappedReservations` (read or write) BEFORE
+/// `UmaAutoImporter::imported_regions`, and never hold a write lock across guest queries or host
+/// GPU calls.
+pub(crate) type SparseRemappedReservations = Arc<RwLock<HashSet<usize>>>;
+
+/// Return `true` if any tracked guest virtual allocation overlapping `[addr .. addr + size)` is
+/// backed by a `MEM_PHYSICAL` reservation whose `allocation_base` is present in `sparse_set`.
+pub(crate) fn range_touches_sparse_remapped_set(
+    query: &crate::exports::VirtualAllocationQueryCallback,
+    sparse_set: &HashSet<usize>,
+    addr: u64,
+    size: u64,
+) -> bool {
+    if sparse_set.is_empty() || addr == 0 || size == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(size) else {
+        return false;
+    };
+    let mut cursor = addr;
+    while cursor < end {
+        let Ok(cursor_usize) = usize::try_from(cursor) else {
+            return false;
+        };
+        let Some(info) = query(cursor_usize) else {
+            return false;
+        };
+        if info.is_physical
+            && info.allocation_base != 0
+            && sparse_set.contains(&info.allocation_base)
+        {
+            return true;
+        }
+        let region_base = info.region_base as u64;
+        let next = match region_base.checked_add(info.region_size as u64) {
+            Some(region_end)
+                if info.region_size != 0 && cursor >= region_base && region_end > cursor =>
+            {
+                region_end
+            }
+            _ => {
+                let alloc_base = info.allocation_base as u64;
+                match alloc_base.checked_add(info.allocation_size as u64) {
+                    Some(alloc_end)
+                        if info.allocation_size != 0
+                            && cursor >= alloc_base
+                            && alloc_end > cursor =>
+                    {
+                        alloc_end
+                    }
+                    _ => return false,
+                }
+            }
+        };
+        cursor = next;
+    }
+    false
+}
+
+/// Return `true` if any tracked guest virtual allocation overlapping `[addr .. addr + size)` is
+/// backed by a `MEM_PHYSICAL` reservation currently recorded in `sparse`.
+pub(crate) fn range_touches_sparse_remapped(
+    query: &crate::exports::VirtualAllocationQueryCallback,
+    sparse: &SparseRemappedReservations,
+    addr: u64,
+    size: u64,
+) -> bool {
+    let guard = sparse.read().unwrap_or_else(|p| p.into_inner());
+    range_touches_sparse_remapped_set(query, &guard, addr, size)
+}
+
+/// Return `true` if any tracked guest virtual allocation overlapping `[addr .. addr + size)` is a
+/// `MEM_PHYSICAL` reservation whose `allocation_base` differs from `allowed_physical_base`.
+///
+/// Used to prevent alignment rounding tails from bleeding across a `MEM_PHYSICAL` reservation
+/// boundary (or from a non-physical buffer into an adjacent `MEM_PHYSICAL` reservation when
+/// `allowed_physical_base` is `None`).
+pub(crate) fn range_touches_other_physical_allocation(
+    query: &crate::exports::VirtualAllocationQueryCallback,
+    addr: u64,
+    size: u64,
+    allowed_physical_base: Option<usize>,
+) -> bool {
+    if addr == 0 || size == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(size) else {
+        return false;
+    };
+    let mut cursor = addr;
+    while cursor < end {
+        let Ok(cursor_usize) = usize::try_from(cursor) else {
+            return false;
+        };
+        let Some(info) = query(cursor_usize) else {
+            return false;
+        };
+        if info.is_physical && Some(info.allocation_base) != allowed_physical_base {
+            return true;
+        }
+        let region_base = info.region_base as u64;
+        let next = match region_base.checked_add(info.region_size as u64) {
+            Some(region_end)
+                if info.region_size != 0 && cursor >= region_base && region_end > cursor =>
+            {
+                region_end
+            }
+            _ => {
+                let alloc_base = info.allocation_base as u64;
+                match alloc_base.checked_add(info.allocation_size as u64) {
+                    Some(alloc_end)
+                        if info.allocation_size != 0
+                            && cursor >= alloc_base
+                            && alloc_end > cursor =>
+                    {
+                        alloc_end
+                    }
+                    _ => return false,
+                }
+            }
+        };
+        cursor = next;
+    }
+    false
+}
+
+/// Collect every `MEM_PHYSICAL` reservation `allocation_base` overlapping `[addr .. addr + size)`.
+pub(crate) fn collect_physical_allocation_bases_for_range(
+    query: &crate::exports::VirtualAllocationQueryCallback,
+    addr: u64,
+    size: u64,
+    out: &mut Vec<usize>,
+) {
+    if addr == 0 || size == 0 {
+        return;
+    }
+    let Some(end) = addr.checked_add(size) else {
+        return;
+    };
+    let mut cursor = addr;
+    while cursor < end {
+        let Ok(cursor_usize) = usize::try_from(cursor) else {
+            break;
+        };
+        let Some(info) = query(cursor_usize) else {
+            break;
+        };
+        if info.is_physical && info.allocation_base != 0 {
+            out.push(info.allocation_base);
+            let alloc_base = info.allocation_base as u64;
+            if let Some(alloc_end) = alloc_base.checked_add(info.allocation_size as u64)
+                && info.allocation_size != 0
+                && cursor >= alloc_base
+                && alloc_end > cursor
+            {
+                cursor = alloc_end;
+                continue;
+            }
+        }
+        let region_base = info.region_base as u64;
+        let next = match region_base.checked_add(info.region_size as u64) {
+            Some(region_end)
+                if info.region_size != 0 && cursor >= region_base && region_end > cursor =>
+            {
+                region_end
+            }
+            _ => {
+                let alloc_base = info.allocation_base as u64;
+                match alloc_base.checked_add(info.allocation_size as u64) {
+                    Some(alloc_end)
+                        if info.allocation_size != 0
+                            && cursor >= alloc_base
+                            && alloc_end > cursor =>
+                    {
+                        alloc_end
+                    }
+                    _ => break,
+                }
+            }
+        };
+        cursor = next;
+    }
+}
+
 /// Inner state of `ID3D12Device`.
 pub struct DeviceState {
     /// Backing Gantry `HostGpu`.
@@ -334,6 +525,9 @@ pub struct DeviceState {
     /// Shared Xbox UMA guest-VA auto-importer retaining pins until after `wait_idle()` and
     /// `destroy_buffer()` across both this device and any live Xbox command lists.
     pub(crate) uma_importer: Arc<UmaAutoImporter>,
+    /// Shared set of `MEM_PHYSICAL` reservation bases targeted by `UpdatePageMappingsX`,
+    /// synchronized with `uma_importer` and every queue created from this device.
+    pub(crate) sparse_reservations: SparseRemappedReservations,
     /// Device-wide active imported host-buffer range tracker enforcing non-overlap across
     /// committed, placed, and auto-imported host buffers.
     pub(crate) active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
@@ -504,6 +698,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
     };
     let buffer_addrs = Arc::new(BufferAddressRegistry::default());
     let active_host_imports = Arc::new(crate::resource::ActiveHostImportRegistry::default());
+    let sparse_reservations: SparseRemappedReservations = Arc::new(RwLock::new(HashSet::new()));
     let upload_tracker = Arc::new(UploadTracker::with_host_and_dirty_page_tracker(
         &host,
         dirty_page_tracker,
@@ -517,7 +712,8 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             device_origin == DeviceOrigin::Xbox,
         )
         .with_active_host_imports(Arc::clone(&active_host_imports))
-        .with_upload_tracker(Arc::clone(&upload_tracker)),
+        .with_upload_tracker(Arc::clone(&upload_tracker))
+        .with_sparse_reservations(Arc::clone(&sparse_reservations)),
     );
     let descriptors = Arc::new(DescriptorRegistry::new());
     if device_origin == DeviceOrigin::Xbox {
@@ -546,6 +742,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             frame_pipeline_token: AtomicU64::new(0),
             xbox_virtual_mappings: Mutex::new(Vec::new()),
             uma_importer,
+            sparse_reservations,
             active_host_imports,
             inline_sampler_root_sigs: Mutex::new(HashMap::new()),
             com_this: AtomicUsize::new(0),

@@ -6,12 +6,12 @@ use std::mem::{align_of, size_of};
 use std::sync::atomic::AtomicU32;
 
 use crate::com::{E_FAIL, E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
-use crate::device::DeviceOrigin;
+use crate::device::{DeviceOrigin, collect_physical_allocation_bases_for_range};
 use crate::exports::XboxPageMappingOp;
 
 use super::diag::{claim_queue_trace_slot, emit_queue_diag_line};
 use super::{
-    D3D12XboxPageMappingRange, D3D12XboxPageMappingRegion, ID3D12CommandQueue,
+    CommandQueueState, D3D12XboxPageMappingRange, D3D12XboxPageMappingRegion, ID3D12CommandQueue,
     XBOX_PAGE_MAPPING_OP_MAP, XBOX_PAGE_MAPPING_OP_SKIP, XBOX_PAGE_MAPPING_OP_UNMAP,
     XBOX_QUEUE_PAGE_SIZE, XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_SLOT, is_active_queue,
 };
@@ -208,6 +208,52 @@ pub(super) unsafe fn validate_and_coalesce_page_mappings(
     Ok(ops)
 }
 
+fn prepare_page_mapping_ops(queue: &CommandQueueState, ops: &[XboxPageMappingOp]) {
+    if ops.is_empty() {
+        return;
+    }
+    let mut dest_ranges: Vec<(u64, u64)> = Vec::with_capacity(ops.len());
+    for op in ops {
+        let (dest_va, byte_len) = match *op {
+            XboxPageMappingOp::Map {
+                dest_va, byte_len, ..
+            }
+            | XboxPageMappingOp::Unmap { dest_va, byte_len } => (dest_va, byte_len),
+        };
+        if byte_len > 0
+            && let Some(end) = dest_va.checked_add(byte_len)
+        {
+            dest_ranges.push((dest_va, end));
+        }
+    }
+    if dest_ranges.is_empty() {
+        return;
+    }
+    // 1. Resolve targeted `MEM_PHYSICAL` reservation bases outside the write lock, then record
+    //    them in `sparse_reservations` before evicting slabs (lock order: `sparse_reservations`
+    //    before `UmaAutoImporter::imported_regions`, never held simultaneously here).
+    if let Some(sparse) = queue.resolve_sparse_reservations()
+        && let Some(query) = queue.resolve_virtual_allocation_query()
+    {
+        let mut bases: Vec<usize> = Vec::new();
+        for &(start, end) in &dest_ranges {
+            collect_physical_allocation_bases_for_range(&query, start, end - start, &mut bases);
+        }
+        if !bases.is_empty() {
+            let mut guard = sparse.write().unwrap_or_else(|p| p.into_inner());
+            for base in bases {
+                guard.insert(base);
+            }
+        }
+    }
+    // 2. Evict any cached `MEM_PHYSICAL` `UmaAutoImporter` slabs overlapping the destination
+    //    pages so their host buffers are quiesced/destroyed, removed from `BufferAddressRegistry`,
+    //    and unpinned BEFORE `mapper.apply_page_mappings(&ops)` checks `has_overlapping_pin`.
+    if let Some(uma) = queue.uma_importer() {
+        let _ = uma.evict_overlapping_slabs(&dest_ranges);
+    }
+}
+
 nyxia_guest_fn! {
 /// Xbox `ID3D12CommandQueue` slot `31` (`+0xF8`, discovery index `12`) handler for
 /// virtual-memory GPU page mapping updates.
@@ -259,6 +305,7 @@ pub(super) unsafe extern "win64" fn xbox_queue_update_page_mappings_x(
         trace_update_page_mappings_x(num_regions, ops.len(), backing_page_count, flags, E_NOTIMPL);
         return E_NOTIMPL;
     };
+    prepare_page_mapping_ops(&obj.state, &ops);
     let hr = if mapper.apply_page_mappings(&ops) {
         S_OK
     } else {

@@ -6,7 +6,7 @@ use crate::com::{
     IID_ID3D12_XBOX_GRAPHICS_COMMAND_LIST, IID_ID3D12GRAPHICS_COMMAND_LIST, S_FALSE, S_OK,
 };
 use crate::heap::UavTextureSubresource;
-use crate::queue::new_command_queue_for_origin_with_descriptors;
+use crate::queue::new_command_queue_for_device;
 use crate::resource::{
     DualDepthUavState, GuestVaSync, ResourceHandle, XboxTextureGuestBacking,
     compute_xbox_texture_layout, is_committed_readable_guest_range, new_resource,
@@ -79,7 +79,8 @@ use super::resources::{
 };
 use super::{
     DeviceOrigin, ID3D12Device, TextureVaEntry, XboxVirtualMemoryMapping, is_active_device,
-    return_com_interface,
+    range_touches_other_physical_allocation, range_touches_sparse_remapped,
+    range_touches_sparse_remapped_set, return_com_interface,
 };
 
 nyxia_guest_fn! {
@@ -313,12 +314,15 @@ unsafe fn xbox_create_command_queue_x_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    let queue = new_command_queue_for_origin_with_descriptors(
+    let queue = new_command_queue_for_device(
         Arc::clone(&dev.state.host),
         Arc::clone(&dev.state.upload_tracker),
         Arc::clone(&dev.state.descriptors),
         desc,
         dev.state.device_origin,
+        Some(Arc::clone(&dev.state.uma_importer)),
+        Some(Arc::clone(&dev.state.sparse_reservations)),
+        dev.state.virtual_allocation_query.clone(),
     );
     return_com_interface(queue, riid_ptr, ppv_queue)
 }
@@ -2210,6 +2214,13 @@ unsafe fn xbox_create_placed_resource_x_inner(
                 };
                 let req_touches_physical =
                     range_touches_physical_allocation(&query, resource_location, rd.width);
+                let req_touches_sparse = req_touches_physical
+                    && range_touches_sparse_remapped(
+                        &query,
+                        &dev.state.sparse_reservations,
+                        resource_location,
+                        rd.width,
+                    );
                 if !req_touches_physical
                     && let Some((slab_buf_id, slab_offset)) = dev
                         .state
@@ -2235,7 +2246,11 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         Arc::clone(&dev.state.uma_importer) as Arc<dyn std::any::Any + Send + Sync>,
                     )
                 } else {
-                    let candidate_import_size = (!req_touches_physical)
+                    // For static (non-sparse-remapped) `MEM_PHYSICAL` placed buffers, skip
+                    // `UmaAutoImporter` slab aliasing (so no `ID3D12Resource` aliases an evictable
+                    // UMA slab) and allow direct exact-range `buffer-imported`, while keeping
+                    // sparse-remapped reservations on transient-pinned `buffer-upload-sync`.
+                    let candidate_import_size = (!req_touches_sparse)
                         .then(|| {
                             compute_placed_buffer_import_size(
                                 resource_location,
@@ -2247,15 +2262,51 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     let import_touches_physical = candidate_import_size.is_some_and(|size| {
                         range_touches_physical_allocation(&query, resource_location, size)
                     });
+                    let tail_bleeds_other_physical = candidate_import_size.is_some_and(|size| {
+                        if size <= rd.width {
+                            return false;
+                        }
+                        let Some(tail_start) = resource_location.checked_add(rd.width) else {
+                            return true;
+                        };
+                        let tail_len = size - rd.width;
+                        let last_req_phys_base = usize::try_from(tail_start - 1)
+                            .ok()
+                            .and_then(|addr| query(addr))
+                            .filter(|info| info.is_physical)
+                            .map(|info| info.allocation_base);
+                        range_touches_other_physical_allocation(
+                            &query,
+                            tail_start,
+                            tail_len,
+                            last_req_phys_base,
+                        )
+                    });
                     let import_size = candidate_import_size.filter(|&size| {
-                        !import_touches_physical
+                        !tail_bleeds_other_physical
                             && is_committed_readable_guest_range(&query, resource_location, size)
                     });
                     let imported_tuple = if let Some(import_size) = import_size {
-                        if let Some(range_guard) = dev
+                        // Hold `sparse_reservations.read()` across the sparse check, pin, and
+                        // `import_host_buffer` so a concurrent `UpdatePageMappingsX` cannot mark
+                        // this reservation sparse between the check and the pin.
+                        let sparse_guard = dev
                             .state
-                            .active_host_imports
-                            .try_reserve(resource_location as usize, import_size as usize)
+                            .sparse_reservations
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let import_touches_sparse = import_touches_physical
+                            && range_touches_sparse_remapped_set(
+                                &query,
+                                &sparse_guard,
+                                resource_location,
+                                import_size,
+                            );
+                        if !import_touches_sparse
+                            && let Some(range_guard) = dev
+                                .state
+                                .active_host_imports
+                                .try_reserve(resource_location as usize, import_size as usize)
                         {
                             // Tail pages past `rd.width` up to the rounded `import_size` stay pinned
                             // for the lifetime of the imported buffer.
@@ -2856,6 +2907,7 @@ unsafe fn xbox_create_committed_resource3_inner(
             allocator,
             &dev.state.active_host_imports,
             dev.state.virtual_allocation_query.as_ref(),
+            &dev.state.sparse_reservations,
             &buf_desc,
             footprint,
             attributes,

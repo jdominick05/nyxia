@@ -10,7 +10,7 @@ use crate::command_signature::{
 use crate::device_registry;
 use crate::fence::new_fence_with_flags;
 use crate::query_heap::{new_query_heap, validate_query_heap_desc};
-use crate::queue::new_command_queue_for_origin_with_descriptors;
+use crate::queue::new_command_queue_for_device;
 use crate::resource::gfx10_swizzle::{
     Gfx10SwizzleMode, elem_bytes_log2, max_num_mips_in_tail, mip_tail_dim,
 };
@@ -61,12 +61,15 @@ pub(super) unsafe extern "win64" fn dev_create_command_queue(
         return E_INVALIDARG;
     }
     // SAFETY: Checked non-null.
-    let q = new_command_queue_for_origin_with_descriptors(
+    let q = new_command_queue_for_device(
         Arc::clone(&dev.state.host),
         Arc::clone(&dev.state.upload_tracker),
         Arc::clone(&dev.state.descriptors),
         unsafe { *desc },
         dev.state.device_origin,
+        Some(Arc::clone(&dev.state.uma_importer)),
+        Some(Arc::clone(&dev.state.sparse_reservations)),
+        dev.state.virtual_allocation_query.clone(),
     );
     return_com_interface(q, riid, pp_command_queue)
 }
