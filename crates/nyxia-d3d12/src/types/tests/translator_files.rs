@@ -40,9 +40,14 @@ fn strip_comments_and_strings(src: &str) -> String {
             out.push(' ');
             continue;
         }
-        // Raw string literal: r"..." or r#"..."# (including br"..." / cr"...").
-        if b == b'r' && (i == 0 || !is_ident_char(bytes[i - 1])) {
-            let mut j = i + 1;
+        // Raw string literal: r"..." / r#"..."#, br"..." / br#"..."#, cr"..." / cr#"..."#.
+        let at_word_start = out
+            .as_bytes()
+            .last()
+            .is_none_or(|prev| !is_ident_char(*prev));
+        let next = bytes.get(i + 1).copied().unwrap_or(0);
+        if at_word_start && (b == b'r' || ((b == b'b' || b == b'c') && next == b'r')) {
+            let mut j = if b == b'r' { i + 1 } else { i + 2 };
             let mut hashes = 0usize;
             while j < bytes.len() && bytes[j] == b'#' {
                 hashes += 1;
@@ -285,6 +290,49 @@ fn extract_path_symbols(code: &str, prefix: &str, context: &str) -> Vec<String> 
     symbols
 }
 
+/// Extract symbols referenced from the crate's `types` module via `crate::types::...`
+/// or `super(::super)*::types::...`.
+fn extract_types_module_symbols(code: &str, context: &str) -> Vec<String> {
+    let mut symbols = extract_path_symbols(code, "crate::types::", context);
+    let bytes = code.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = code[search_from..].find("super::") {
+        let pos = search_from + rel;
+        let preceded_by_ident = pos > 0 && is_ident_char(bytes[pos - 1]);
+        search_from = pos + "super::".len();
+        if preceded_by_ident {
+            continue;
+        }
+        let mut cursor = search_from;
+        while code[cursor..].starts_with("super::") {
+            cursor += "super::".len();
+        }
+        if !code[cursor..].starts_with("types::") {
+            continue;
+        }
+        cursor += "types::".len();
+        search_from = cursor;
+        let trimmed = code[cursor..].trim_start();
+        if trimmed.starts_with('{') {
+            symbols.extend(parse_import_tail(trimmed, context));
+        } else if trimmed.starts_with('*') {
+            panic!(
+                "wildcard import `super::...::types::*` in {context} cannot be statically audited"
+            );
+        } else {
+            let ident: String = trimmed
+                .bytes()
+                .take_while(|&b| is_ident_char(b))
+                .map(char::from)
+                .collect();
+            if !ident.is_empty() && ident != "self" {
+                symbols.push(ident);
+            }
+        }
+    }
+    symbols
+}
+
 fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) {
     if path.is_file() {
         if path.extension().and_then(|e| e.to_str()) == Some("rs") {
@@ -358,7 +406,7 @@ fn translator_files_covers_exact_types_closure() {
             let src = fs::read_to_string(&file).expect("read translator source");
             let code = strip_comments_and_strings(&src);
             let ctx = file.display().to_string();
-            for sym in extract_path_symbols(&code, "crate::types::", &ctx) {
+            for sym in extract_types_module_symbols(&code, &ctx) {
                 let target = resolve_type_symbol(&sym, &reexports, &manifest, &ctx);
                 if closure.insert(target.clone()) {
                     queue.push_back(target);
@@ -395,5 +443,30 @@ fn translator_files_covers_exact_types_closure() {
     assert_eq!(
         types_entries, closure,
         "TRANSLATOR_FILES src/types/ entries must match the transitive closure of types files used by translator modules"
+    );
+}
+
+#[test]
+fn scanner_handles_super_types_and_raw_byte_strings() {
+    let sample = r##"
+        // crate::types::D3D12_RESOURCE_DESC
+        /* /* nested */ crate::types::D3D12_RESOURCE_DESC */
+        const RAW_BYTES: &[u8] = br"\";
+        const RAW_C: &core::ffi::CStr = cr#"\"#;
+        const IN_STR: &str = "crate::types::D3D12_RESOURCE_DESC";
+        use super::types::D3D12_RASTERIZER_DESC;
+        use super::super::types::{D3D12_SAMPLER_DESC, D3D12_ROOT_CONSTANTS};
+        use crate::types::d3d12_sampler_to_gantry;
+    "##;
+    let code = strip_comments_and_strings(sample);
+    let syms = extract_types_module_symbols(&code, "synthetic");
+    assert_eq!(
+        syms,
+        vec![
+            "d3d12_sampler_to_gantry",
+            "D3D12_RASTERIZER_DESC",
+            "D3D12_SAMPLER_DESC",
+            "D3D12_ROOT_CONSTANTS",
+        ]
     );
 }
