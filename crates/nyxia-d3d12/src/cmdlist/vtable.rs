@@ -22,6 +22,7 @@ use super::draws::{
     cmd_om_set_render_targets, cmd_om_set_stencil_ref, cmd_rs_set_scissor_rects,
     cmd_rs_set_viewports, cmd_set_pipeline_state,
 };
+use super::indirect::cmd_execute_indirect;
 use super::queries::{cmd_begin_query, cmd_end_query, cmd_resolve_query_data};
 use super::roots::{
     cmd_set_compute_root_32bit_constant, cmd_set_compute_root_32bit_constants,
@@ -703,7 +704,7 @@ pub(super) static CMDLIST_VTBL: ID3D12GraphicsCommandListVtbl = ID3D12GraphicsCo
     set_marker: stub_set_marker,
     begin_event: stub_begin_event,
     end_event: stub_end_event,
-    execute_indirect: stub_execute_indirect,
+    execute_indirect: cmd_execute_indirect,
     xbox_discovery: xbox_discovery_slots(),
 };
 
@@ -770,7 +771,7 @@ pub(super) static XBOX_CMDLIST_VTBL: ID3D12XboxGraphicsCommandListVtbl =
         resolve_query_data: cmd_resolve_query_data,
         set_predication: stub_set_predication,
         xbox_slot_60_discovery: xbox_ext_slot_00,
-        execute_indirect: stub_execute_indirect,
+        execute_indirect: cmd_execute_indirect,
         xbox_discovery: xbox_cmdlist_tail_slots(),
     };
 nyxia_guest_fn! {
@@ -895,19 +896,4 @@ unsafe extern "win64" fn stub_begin_event(
 
 nyxia_guest_fn! {
 unsafe extern "win64" fn stub_end_event(_this: *mut c_void) {}
-}
-
-nyxia_guest_fn! {
-unsafe extern "win64" fn stub_execute_indirect(
-    _this: *mut c_void,
-    _command_signature: *mut c_void,
-    max_command_count: u32,
-    _argument_buffer: *mut c_void,
-    _argument_buffer_offset: u64,
-    count_buffer: *mut c_void,
-    _count_buffer_offset: u64,
-) {
-    crate::trace::record_execute_indirect_call();
-    crate::trace::trace_cmdlist_execute_indirect(max_command_count, !count_buffer.is_null());
-}
 }
