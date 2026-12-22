@@ -1,13 +1,48 @@
 //! Bounded, thread-safe, single-flight decompressed `.szvd` chunk cache.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::error::{VfsError, VfsResult};
 
-/// Default per-reader byte budget for decompressed `.szvd` chunks (64 MiB).
-pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Default per-reader byte budget for decompressed `.szvd` chunks (384 MiB).
+pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 384 * 1024 * 1024;
+
+/// Upper bound accepted from `NYXIA_VFS_CHUNK_CACHE_MB` (4096 MiB).
+pub const MAX_ENV_CHUNK_CACHE_MB: usize = 4096;
+
+const CHUNK_CACHE_MB_ENV: &str = "NYXIA_VFS_CHUNK_CACHE_MB";
+const BYTES_PER_MIB: u64 = 1024 * 1024;
+
+/// Parse an optional `NYXIA_VFS_CHUNK_CACHE_MB` value into a cache byte budget.
+///
+/// Leading and trailing whitespace is trimmed. `0` returns `Some(0)` (caching
+/// disabled). Values above [`MAX_ENV_CHUNK_CACHE_MB`] are clamped before
+/// converting to bytes so huge `u64` inputs cannot overflow. `None`, empty,
+/// non-UTF-8, negative, malformed, or `u64`-overflowing inputs return `None`.
+#[must_use]
+pub fn parse_chunk_cache_bytes_env(value: Option<&OsStr>) -> Option<usize> {
+    let text = value?.to_str()?.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mb = text.parse::<u64>().ok()?;
+    let clamped_mb = mb.min(MAX_ENV_CHUNK_CACHE_MB as u64);
+    let bytes = clamped_mb.checked_mul(BYTES_PER_MIB)?;
+    usize::try_from(bytes).ok()
+}
+
+/// Return the default per-reader `.szvd` chunk cache budget in bytes.
+///
+/// Reads `NYXIA_VFS_CHUNK_CACHE_MB` on each call and falls back to
+/// [`DEFAULT_CHUNK_CACHE_BYTES`] when unset, empty, or malformed.
+#[must_use]
+pub fn default_chunk_cache_bytes() -> usize {
+    parse_chunk_cache_bytes_env(std::env::var_os(CHUNK_CACHE_MB_ENV).as_deref())
+        .unwrap_or(DEFAULT_CHUNK_CACHE_BYTES)
+}
 
 /// Snapshot of [`SzvdReader`](crate::SzvdReader) decompressed chunk cache statistics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -693,5 +728,95 @@ mod tests {
             .get_or_load(99, true, || Ok(Arc::<[u8]>::from([0x33u8; 4])))
             .unwrap();
         assert_eq!(&*ok, &[0x33u8; 4]);
+    }
+
+    #[test]
+    fn default_chunk_cache_bytes_is_384_mib() {
+        assert_eq!(DEFAULT_CHUNK_CACHE_BYTES, 384 * 1024 * 1024);
+        assert_eq!(MAX_ENV_CHUNK_CACHE_MB, 4096);
+    }
+
+    #[test]
+    fn parse_chunk_cache_bytes_env_handles_valid_zero_clamped_and_invalid() {
+        let max_bytes = usize::try_from((MAX_ENV_CHUNK_CACHE_MB as u64) * BYTES_PER_MIB).ok();
+
+        // Missing, empty, and whitespace-only inputs fall back to default.
+        assert_eq!(parse_chunk_cache_bytes_env(None), None);
+        assert_eq!(parse_chunk_cache_bytes_env(Some(OsStr::new(""))), None);
+        assert_eq!(
+            parse_chunk_cache_bytes_env(Some(OsStr::new("   \t\n "))),
+            None
+        );
+
+        // Zero disables caching explicitly.
+        assert_eq!(parse_chunk_cache_bytes_env(Some(OsStr::new("0"))), Some(0));
+        assert_eq!(
+            parse_chunk_cache_bytes_env(Some(OsStr::new("  0\n"))),
+            Some(0)
+        );
+
+        // Valid values (with optional surrounding whitespace).
+        assert_eq!(
+            parse_chunk_cache_bytes_env(Some(OsStr::new("1"))),
+            Some(1024 * 1024)
+        );
+        assert_eq!(
+            parse_chunk_cache_bytes_env(Some(OsStr::new(" 256 "))),
+            Some(256 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_chunk_cache_bytes_env(Some(OsStr::new("384"))),
+            Some(DEFAULT_CHUNK_CACHE_BYTES)
+        );
+
+        // Exact max and values above max clamp before multiplying.
+        assert_eq!(
+            parse_chunk_cache_bytes_env(Some(OsStr::new("4096"))),
+            max_bytes
+        );
+        assert_eq!(
+            parse_chunk_cache_bytes_env(Some(OsStr::new("4097"))),
+            max_bytes
+        );
+        assert_eq!(
+            parse_chunk_cache_bytes_env(Some(OsStr::new("999999"))),
+            max_bytes
+        );
+        let u64_max_str = u64::MAX.to_string();
+        assert_eq!(
+            parse_chunk_cache_bytes_env(Some(OsStr::new(&u64_max_str))),
+            max_bytes
+        );
+
+        // Overflow beyond u64, negative, signed, fractional, and malformed values return None.
+        assert_eq!(
+            parse_chunk_cache_bytes_env(Some(OsStr::new("999999999999999999999999999999"))),
+            None
+        );
+        assert_eq!(parse_chunk_cache_bytes_env(Some(OsStr::new("-1"))), None);
+        assert_eq!(parse_chunk_cache_bytes_env(Some(OsStr::new("-64"))), None);
+        assert_eq!(parse_chunk_cache_bytes_env(Some(OsStr::new("+64"))), None);
+        assert_eq!(parse_chunk_cache_bytes_env(Some(OsStr::new("12.5"))), None);
+        assert_eq!(parse_chunk_cache_bytes_env(Some(OsStr::new("64MB"))), None);
+        assert_eq!(parse_chunk_cache_bytes_env(Some(OsStr::new("abc"))), None);
+        assert_eq!(parse_chunk_cache_bytes_env(Some(OsStr::new("1 2"))), None);
+    }
+
+    #[test]
+    fn parse_chunk_cache_bytes_env_rejects_non_utf8() {
+        #[cfg(windows)]
+        let invalid = {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0xD800])
+        };
+        #[cfg(unix)]
+        let invalid = {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![0xFF, 0xFE])
+        };
+        #[cfg(any(windows, unix))]
+        assert_eq!(parse_chunk_cache_bytes_env(Some(invalid.as_os_str())), None);
     }
 }

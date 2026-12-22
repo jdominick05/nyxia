@@ -7,7 +7,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::chunk_cache::{ChunkCache, ChunkCacheStats, DEFAULT_CHUNK_CACHE_BYTES};
+use crate::chunk_cache::{ChunkCache, ChunkCacheStats, default_chunk_cache_bytes};
 use crate::crc32c::crc32c;
 use crate::error::{VfsError, VfsResult};
 use crate::path::{CaseIndex, ancestors, normalize_path, split_parent};
@@ -355,9 +355,15 @@ impl std::fmt::Debug for SzvdReader {
 }
 
 impl SzvdReader {
-    /// Open a standalone or base `.szvd` v1 container with the default chunk cache budget.
+    /// Open a standalone or base `.szvd` v1 container with the default per-reader
+    /// chunk cache budget (`NYXIA_VFS_CHUNK_CACHE_MB` in MiB, or
+    /// [`DEFAULT_CHUNK_CACHE_BYTES`](crate::DEFAULT_CHUNK_CACHE_BYTES) when unset
+    /// or malformed).
+    ///
+    /// The budget applies per reader instance, so simultaneous base and delta
+    /// readers each maintain their own cap.
     pub fn open(path: impl AsRef<Path>) -> VfsResult<Self> {
-        Self::open_internal(path.as_ref(), None, DEFAULT_CHUNK_CACHE_BYTES)
+        Self::open_internal(path.as_ref(), None, default_chunk_cache_bytes())
     }
 
     /// Open a standalone or base `.szvd` v1 container with an explicit chunk cache byte budget.
@@ -371,9 +377,15 @@ impl SzvdReader {
         Self::open_internal(path.as_ref(), None, max_cache_bytes)
     }
 
-    /// Open a delta `.szvd` v1 container backed by `base` for `ParentRef` chunks.
+    /// Open a delta `.szvd` v1 container backed by `base` for `ParentRef` chunks,
+    /// using the default per-reader chunk cache budget (`NYXIA_VFS_CHUNK_CACHE_MB`
+    /// in MiB, or [`DEFAULT_CHUNK_CACHE_BYTES`](crate::DEFAULT_CHUNK_CACHE_BYTES)
+    /// when unset or malformed).
+    ///
+    /// The budget applies per reader instance, so the delta reader and its `base`
+    /// reader each maintain their own cap.
     pub fn open_delta(path: impl AsRef<Path>, base: Arc<SzvdReader>) -> VfsResult<Self> {
-        Self::open_internal(path.as_ref(), Some(base), DEFAULT_CHUNK_CACHE_BYTES)
+        Self::open_internal(path.as_ref(), Some(base), default_chunk_cache_bytes())
     }
 
     /// Open a delta `.szvd` v1 container backed by `base` with an explicit chunk cache byte budget.
