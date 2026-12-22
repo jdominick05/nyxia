@@ -1192,7 +1192,7 @@ nyxia_guest_fn! {
 /// Uses the 2-argument Win64 register ABI. Returns `E_INVALIDARG` if `handle`
 /// is null or unknown, `E_POINTER` if `p_command` is null, and honest
 /// `E_NOTIMPL` since XAPU command execution is not modeled. When `stderr`
-/// tracing is enabled and within [`XAPU_ENQUEUE_TRACE_LIMIT`], safely reads
+/// tracing is enabled and within `XAPU_ENQUEUE_TRACE_LIMIT`, safely reads
 /// the leading `u32` `cmd_id` only if [`KernelContext::pin_virtual_range`]
 /// pins `[p_command, p_command + 4)`; otherwise logs `cmd_id=unverified`
 /// without dereferencing `p_command`.
