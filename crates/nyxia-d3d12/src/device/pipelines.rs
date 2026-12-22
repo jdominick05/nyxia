@@ -625,12 +625,6 @@ pub(super) fn build_vertex_input_layout(
         }
     }
 
-    if let Some(map) = &vs_input_map {
-        if map.values().any(|reg| !used_locations.contains(reg)) {
-            return Err("missing_vertex_input");
-        }
-    }
-
     Ok(BuiltInputLayout {
         vertices,
         per_instance_slots,

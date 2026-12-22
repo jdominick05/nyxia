@@ -14713,13 +14713,14 @@ fn input_layout_superset_omits_unused_element_and_advances_append_offset() {
 }
 
 #[test]
-fn input_layout_rejects_bad_semantic_duplicate_missing_and_offset_overflow() {
+fn input_layout_rejects_bad_semantic_duplicate_and_offset_overflow_and_allows_partial_isg1() {
     use super::pipelines::{
         MAX_INPUT_SEMANTIC_NAME_LEN, read_input_semantic_name, resolve_vertex_input_layout,
     };
     use crate::types::{
         D3D12_INPUT_ELEMENT_DESC, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
     };
+    use gantry_host_api::pipeline::{VertexElement, VertexFormat};
 
     assert_eq!(
         unsafe { read_input_semantic_name(std::ptr::null()) },
@@ -14787,19 +14788,21 @@ fn input_layout_rejects_bad_semantic_duplicate_missing_and_offset_overflow() {
         Err("duplicate_vertex_location")
     );
 
-    // Missing VS non-SV input -> missing_vertex_input.
-    let missing_color = [D3D12_INPUT_ELEMENT_DESC {
-        semantic_name: c"POSITION".as_ptr().cast(),
+    // Partial layout omitting an unused/unread ISG1 input succeeds with only matched attributes.
+    let partial_layout = [D3D12_INPUT_ELEMENT_DESC {
+        semantic_name: c"COLOR".as_ptr().cast(),
         semantic_index: 0,
-        format: DXGI_FORMAT_R32G32B32_FLOAT,
+        format: DXGI_FORMAT_R32G32B32A32_FLOAT,
         input_slot: 0,
         aligned_byte_offset: 0,
         input_slot_class: 0,
         instance_data_step_rate: 0,
     }];
+    let partial = unsafe { resolve_vertex_input_layout(&partial_layout, &vs_dxbc) }
+        .expect("partial layout omitting unused ISG1 entry should succeed");
     assert_eq!(
-        unsafe { resolve_vertex_input_layout(&missing_color, &vs_dxbc) },
-        Err("missing_vertex_input")
+        partial.vertices,
+        vec![VertexElement::new(1, 0, 0, VertexFormat::Float32x4)]
     );
 
     // Offset overflow -> invalid_vertex_offset.
