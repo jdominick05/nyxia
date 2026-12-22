@@ -31,6 +31,7 @@ use super::draws::{
     TopoLowerOutcome, build_quadlist_u32_indices, expand_quadlist_indices,
     expand_rectlist_vertex_data, upload_temp_buffer,
 };
+use super::queries::PendingQueryResolve;
 use super::readback::PendingB4g4r4a4Readback;
 
 /// Owned replay record for one `HostGpu` command-list recording call.
@@ -405,6 +406,18 @@ pub(crate) enum PendingBottomOfPipeWrite {
     /// Atomic 64-bit `Release` store (`Write64BitValueBottomOfPipeX`, slot 72).
     U64 { address: u64, value: u64 },
 }
+/// Deferred guest-UMA memory-to-memory copy recorded via Xbox slot 62 (`CopyMemoryToMemoryX`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingGuestUmaCopy {
+    /// Destination guest virtual address.
+    pub(crate) dst_va: u64,
+    /// Source guest virtual address.
+    pub(crate) src_va: u64,
+    /// Byte length to copy (always `> 0`).
+    pub(crate) size: u64,
+    /// Caller-supplied flags word.
+    pub(crate) flags: u32,
+}
 pub(super) struct Recording {
     pub(super) list_type: D3D12_COMMAND_LIST_TYPE,
     pub(super) segments: Vec<Segment>,
@@ -436,6 +449,16 @@ pub(super) struct Recording {
     /// Snapshotted on submit (so resubmission re-triggers them) and cleared on `Reset`,
     /// `ClearState`, and `Drop`.
     pub(super) pending_bop_writes: Vec<PendingBottomOfPipeWrite>,
+    /// Deferred guest-UMA memory copies recorded via Xbox slot 62 (`CopyMemoryToMemoryX`).
+    ///
+    /// Snapshotted on submit (so resubmission replays them) and cleared on `Reset`,
+    /// `ClearState`, and `Drop`.
+    pub(super) pending_uma_copies: Vec<PendingGuestUmaCopy>,
+    /// Deferred query resolutions recorded via `ResolveQueryData`.
+    ///
+    /// Snapshotted on submit (so resubmission re-materializes them) and cleared on `Reset`,
+    /// `ClearState`, and `Drop`.
+    pub(super) pending_query_resolves: Vec<PendingQueryResolve>,
     /// Shader-visible descriptor table ranges bound on Xbox-origin command lists.
     ///
     /// Cleared on `Reset` and `ClearState`; mirrored immediately in `record_root_table` and

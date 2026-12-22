@@ -8,8 +8,19 @@ use std::time::{Duration, Instant};
 
 use gantry_host_api::{BufferId, FenceId, GpuError, GpuResult, HostGpu};
 
-use crate::cmdlist::PendingBottomOfPipeWrite;
-use crate::exports::GuestMemoryPinner;
+use crate::cmdlist::{PendingBottomOfPipeWrite, PendingGuestUmaCopy, PendingQueryResolve};
+use crate::exports::{GuestMemoryPinner, VirtualAllocationQueryCallback};
+use crate::query_heap::{
+    D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION,
+    D3D12_QUERY_TYPE_PIPELINE_STATISTICS, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,
+    D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3,
+    D3D12_QUERY_TYPE_TIMESTAMP,
+};
+use crate::resource::{is_committed_readable_guest_range, is_committed_writable_guest_range};
+use crate::trace::trace_xbox_copymem_skipped;
+
+use super::QUEUE_TIMESTAMP_FREQUENCY_HZ;
+use super::submit::virtual_clock_tick_nanos;
 
 /// Bounded poll interval for `wait_fence` on the completion worker and queue drop so shutdown
 /// retries transient slowness without hanging indefinitely on a stuck fence.
@@ -24,6 +35,229 @@ pub(super) const COMPLETION_DROP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) struct QueuedBopWrite {
     pub(super) write: PendingBottomOfPipeWrite,
     pub(super) pinner: Option<Arc<dyn GuestMemoryPinner>>,
+}
+
+pub(super) struct QueuedGuestUmaCopy {
+    pub(super) copy: PendingGuestUmaCopy,
+    pub(super) query: Option<VirtualAllocationQueryCallback>,
+    pub(super) pinner: Option<Arc<dyn GuestMemoryPinner>>,
+}
+
+pub(super) struct QueuedQueryResolve {
+    pub(super) resolve: PendingQueryResolve,
+    pub(super) query: Option<VirtualAllocationQueryCallback>,
+    pub(super) pinner: Option<Arc<dyn GuestMemoryPinner>>,
+}
+
+/// Chunk size (64 KiB) used when materializing resolved query entries into destination buffers.
+const QUERY_RESOLVE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Default visible sample count written for `D3D12_QUERY_TYPE_OCCLUSION` queries.
+const OCCLUSION_VISIBLE_SAMPLES: u64 = 1_000_000;
+
+/// Monotonic timestamp generator scaled to [`QUEUE_TIMESTAMP_FREQUENCY_HZ`].
+///
+/// Reserves `count` strictly increasing ticks (`>= 1`) starting at the returned base tick so
+/// consecutive `TIMESTAMP` resolves always advance even within a single coarse OS timer tick.
+pub(super) fn reserve_monotonic_timestamp_ticks(count: u32) -> u64 {
+    static LAST_TICK: AtomicU64 = AtomicU64::new(0);
+    let nanos = u128::from(virtual_clock_tick_nanos());
+    let scaled = nanos
+        .saturating_mul(u128::from(QUEUE_TIMESTAMP_FREQUENCY_HZ))
+        .checked_div(1_000_000_000u128)
+        .unwrap_or(0)
+        .min(u128::from(u64::MAX)) as u64;
+    let span = u64::from(count.saturating_sub(1));
+    let mut prev = LAST_TICK.load(Ordering::Relaxed);
+    loop {
+        let base = scaled.max(prev.saturating_add(1));
+        let new_last = base.saturating_add(span);
+        match LAST_TICK.compare_exchange_weak(prev, new_last, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return base,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// Execute deferred guest-UMA memory copies (`CopyMemoryToMemoryX`, slot 62) in submission order.
+///
+/// Fails closed without dereferencing any address unless both `[src .. src + size)` (committed
+/// readable) and `[dst .. dst + size)` (committed writable) pass `virtual_allocation_query`
+/// verification and hold live pins from `GuestMemoryPinner` (re-verified after pinning). Uses
+/// overlap-safe `std::ptr::copy`.
+pub(super) fn execute_guest_uma_copies(copies: &[QueuedGuestUmaCopy]) {
+    for item in copies {
+        let c = item.copy;
+        if c.size == 0 {
+            continue;
+        }
+        let Some(query) = item.query.as_ref() else {
+            trace_xbox_copymem_skipped("no_query", c.size);
+            continue;
+        };
+        let Some(pinner) = item.pinner.as_ref() else {
+            trace_xbox_copymem_skipped("no_pinner", c.size);
+            continue;
+        };
+        if c.src_va == 0 || c.dst_va == 0 || c.size > (isize::MAX as u64) {
+            trace_xbox_copymem_skipped("invalid_va", c.size);
+            continue;
+        }
+        let (Some(src_end), Some(dst_end)) =
+            (c.src_va.checked_add(c.size), c.dst_va.checked_add(c.size))
+        else {
+            trace_xbox_copymem_skipped("overflow", c.size);
+            continue;
+        };
+        let (Ok(src_usize), Ok(dst_usize), Ok(size_usize), Ok(_), Ok(_)) = (
+            usize::try_from(c.src_va),
+            usize::try_from(c.dst_va),
+            usize::try_from(c.size),
+            usize::try_from(src_end),
+            usize::try_from(dst_end),
+        ) else {
+            trace_xbox_copymem_skipped("invalid_va", c.size);
+            continue;
+        };
+        if !is_committed_readable_guest_range(query, c.src_va, c.size) {
+            trace_xbox_copymem_skipped("src_unreadable", c.size);
+            continue;
+        }
+        if !is_committed_writable_guest_range(query, c.dst_va, c.size) {
+            trace_xbox_copymem_skipped("dst_unwritable", c.size);
+            continue;
+        }
+        let Some(_src_pin) = pinner.pin_readable(src_usize, size_usize) else {
+            trace_xbox_copymem_skipped("src_pin_failed", c.size);
+            continue;
+        };
+        let Some(_dst_pin) = pinner.pin_writable(dst_usize, size_usize) else {
+            trace_xbox_copymem_skipped("dst_pin_failed", c.size);
+            continue;
+        };
+        if !is_committed_readable_guest_range(query, c.src_va, c.size)
+            || !is_committed_writable_guest_range(query, c.dst_va, c.size)
+        {
+            trace_xbox_copymem_skipped("recheck_failed", c.size);
+            continue;
+        }
+        // SAFETY: Both `[src_usize .. src_usize + size_usize)` (readable) and
+        // `[dst_usize .. dst_usize + size_usize)` (writable) are verified committed by
+        // `virtual_allocation_query` and held under live pins `_src_pin` and `_dst_pin` for the
+        // duration of this call; `size_usize <= isize::MAX`; `std::ptr::copy` is overlap-safe.
+        unsafe {
+            std::ptr::copy(src_usize as *const u8, dst_usize as *mut u8, size_usize);
+        }
+    }
+}
+
+fn mirror_query_bytes_to_guest_va(item: &QueuedQueryResolve, rel_offset: u64, bytes: &[u8]) {
+    let r = &item.resolve;
+    if !r.is_xbox || r.dst_res.gpu_address == 0 || bytes.is_empty() {
+        return;
+    }
+    let (Some(query), Some(pinner)) = (item.query.as_ref(), item.pinner.as_ref()) else {
+        return;
+    };
+    let Some(dst_va) = r
+        .dst_res
+        .gpu_address
+        .checked_add(r.dst_offset)
+        .and_then(|v| v.checked_add(rel_offset))
+    else {
+        return;
+    };
+    let size = bytes.len() as u64;
+    if size > (isize::MAX as u64) {
+        return;
+    }
+    let (Ok(dst_usize), Some(dst_end)) = (usize::try_from(dst_va), dst_va.checked_add(size)) else {
+        return;
+    };
+    if usize::try_from(dst_end).is_err() {
+        return;
+    }
+    if !is_committed_writable_guest_range(query, dst_va, size) {
+        return;
+    }
+    let Some(_pin) = pinner.pin_writable(dst_usize, bytes.len()) else {
+        return;
+    };
+    if !is_committed_writable_guest_range(query, dst_va, size) {
+        return;
+    }
+    // SAFETY: `dst_usize` is non-null, verified committed and writable via
+    // `virtual_allocation_query` both before and after acquiring `_pin`, and `_pin` stays live
+    // across `copy_nonoverlapping`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_usize as *mut u8, bytes.len());
+    }
+}
+
+/// Materialize deferred `ResolveQueryData` results into their destination buffers (host buffer,
+/// active shadow backing, and verified Xbox guest-VA backing when present).
+pub(super) fn execute_query_resolves(resolves: &[QueuedQueryResolve]) {
+    let mut chunk = Vec::new();
+    for item in resolves {
+        let r = &item.resolve;
+        let entry_size = r.entry_size as usize;
+        if r.num_queries == 0 || entry_size == 0 {
+            continue;
+        }
+        let entries_per_chunk = (QUERY_RESOLVE_CHUNK_BYTES / entry_size).max(1);
+        let base_tick = if r.query_type == D3D12_QUERY_TYPE_TIMESTAMP {
+            reserve_monotonic_timestamp_ticks(r.num_queries)
+        } else {
+            0
+        };
+        let mut resolved = 0u32;
+        while resolved < r.num_queries {
+            let batch = (r.num_queries - resolved).min(entries_per_chunk as u32);
+            let batch_bytes = batch as usize * entry_size;
+            chunk.clear();
+            chunk.resize(batch_bytes, 0u8);
+            match r.query_type {
+                D3D12_QUERY_TYPE_OCCLUSION => {
+                    for i in 0..batch as usize {
+                        let off = i * 8;
+                        chunk[off..off + 8]
+                            .copy_from_slice(&OCCLUSION_VISIBLE_SAMPLES.to_le_bytes());
+                    }
+                }
+                D3D12_QUERY_TYPE_BINARY_OCCLUSION => {
+                    for i in 0..batch as usize {
+                        let off = i * 8;
+                        chunk[off..off + 8].copy_from_slice(&1u64.to_le_bytes());
+                    }
+                }
+                D3D12_QUERY_TYPE_TIMESTAMP => {
+                    for i in 0..batch {
+                        let off = i as usize * 8;
+                        let tick = base_tick.saturating_add(u64::from(resolved + i));
+                        chunk[off..off + 8].copy_from_slice(&tick.to_le_bytes());
+                    }
+                }
+                D3D12_QUERY_TYPE_PIPELINE_STATISTICS
+                | D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0..=D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3
+                | D3D12_QUERY_TYPE_PIPELINE_STATISTICS1 => {
+                    // Already zeroed by `chunk.resize(batch_bytes, 0u8)`.
+                }
+                _ => break,
+            }
+            let rel_offset = u64::from(resolved).saturating_mul(r.entry_size);
+            let Some(host_off) = r.host_offset.checked_add(rel_offset) else {
+                break;
+            };
+            if r.dst_res
+                .write_readback_bytes(r.dst_buf_id, host_off, &chunk)
+                .is_err()
+            {
+                break;
+            }
+            mirror_query_bytes_to_guest_va(item, rel_offset, &chunk);
+            resolved += batch;
+        }
+    }
 }
 
 pub(super) struct CompletionWorkItem {

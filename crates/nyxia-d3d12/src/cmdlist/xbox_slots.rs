@@ -1,7 +1,9 @@
 //! Xbox-origin extended command-list discovery slots and tracing helpers.
 
-use crate::com::{E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
-use crate::trace::d3d12_trace_enabled;
+use crate::com::{E_FAIL, E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
+use crate::trace::{d3d12_trace_enabled, trace_xbox_copymem};
+use gantry_host_api::command::{Barrier, BufferCopy, BufferRange};
+use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -9,10 +11,12 @@ use super::barriers::{
     xbox_cmdlist_ext_slot_71, xbox_cmdlist_ext_slot_72, xbox_cmdlist_ext_slot_73,
     xbox_cmdlist_ext_slot_74, xbox_cmdlist_ext_slot_146,
 };
+use super::recording::PendingGuestUmaCopy;
+use super::recording::ReplayOp;
 use super::vtable::{
     XBOX_CMDLIST_EXT_BASE_SLOT, XBOX_CMDLIST_EXT_SLOT_COUNT, XBOX_CMDLIST_PRE_HEAPS_BASE_SLOT,
     XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT, XBOX_CMDLIST_TAIL_BASE_SLOT, XBOX_CMDLIST_TAIL_SLOT_COUNT,
-    XboxGraphicsCommandListExtensionFn,
+    XboxCmdlistTailVtbl, XboxGraphicsCommandListExtensionFn,
 };
 use super::{ID3D12GraphicsCommandList, cmd_reset_inner, is_active_cmdlist};
 
@@ -881,27 +885,172 @@ pub(super) const fn xbox_discovery_slots()
         xbox_ext_slot_195,
     ]
 }
+nyxia_guest_fn! {
+/// Xbox-origin `ID3D12GraphicsCommandList::CopyMemoryToMemoryX` handler (slot 62, offset `0x1f0`).
+///
+/// Copies `size` bytes from `src_gpu_va` to `dst_gpu_va`.
+/// - Validates live `this` via [`is_active_cmdlist`] and rejects closed lists.
+/// - Treats `size == 0` as a validated no-op returning `S_OK`.
+/// - When both ranges resolve inside live host buffers in `BufferAddressRegistry`, records a host
+///   `copy_buffer` operation (plus `ReplayOp::CopyBuffer`) in command-list order, bouncing through
+///   a timeline-retired scratch buffer if both ranges overlap inside the same `BufferId`.
+/// - Otherwise records a deferred guest-UMA memory copy in `Recording` (preserved across
+///   resubmissions, cleared on `Reset`/`ClearState`/`Drop`), which executes on submission only
+///   after verifying and pinning `[src..src+size)` (committed readable) and `[dst..dst+size)`
+///   (committed writable) using overlap-safe `std::ptr::copy`.
+pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
+    this: *mut c_void,
+    dst_gpu_va: u64,
+    src_gpu_va: u64,
+    size: u64,
+    flags: u32,
+) -> HRESULT {
+    if !is_active_cmdlist(this) {
+        let mode = if this.is_null() {
+            "null_this"
+        } else {
+            "unregistered_this"
+        };
+        trace_xbox_copymem(mode, size, flags, E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    // SAFETY: `is_active_cmdlist(this)` confirmed a live registered command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        trace_xbox_copymem("unregistered_this", size, flags, E_INVALIDARG);
+        return E_INVALIDARG;
+    };
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if rec.closed {
+        trace_xbox_copymem("closed_cmdlist", size, flags, E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    if size == 0 {
+        trace_xbox_copymem("noop", 0, flags, S_OK);
+        return S_OK;
+    }
+    if src_gpu_va.checked_add(size).is_none() || dst_gpu_va.checked_add(size).is_none() {
+        trace_xbox_copymem("overflow", size, flags, E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    let host_src = obj.state.buffer_addrs.resolve_covering(src_gpu_va, size);
+    let host_dst = obj.state.buffer_addrs.resolve_covering(dst_gpu_va, size);
+    if let (Some((src_buf, src_off, _)), Some((dst_buf, dst_off, _))) = (host_src, host_dst) {
+        if src_buf == dst_buf && src_off == dst_off {
+            trace_xbox_copymem("host_same_noop", size, flags, S_OK);
+            return S_OK;
+        }
+        rec.end_pass_if_active(&*obj.state.host);
+        let Some(cmd) = rec.active_segment().map(|s| s.id) else {
+            trace_xbox_copymem("no_segment", size, flags, E_FAIL);
+            return E_FAIL;
+        };
+        let same_buf_overlap = src_buf == dst_buf
+            && src_off < dst_off.saturating_add(size)
+            && dst_off < src_off.saturating_add(size);
+        if same_buf_overlap {
+            let usage = BufferUsage {
+                copy_source: true,
+                copy_dest: true,
+                ..BufferUsage::default()
+            };
+            let scratch_desc = BufferDesc::new(size, usage).in_memory(MemoryClass::Device);
+            let scratch = match obj.state.host.create_buffer(&scratch_desc) {
+                Ok(id) => id,
+                Err(e) => {
+                    rec.record_err(Err(e));
+                    trace_xbox_copymem("host_bounce_alloc_err", size, flags, E_FAIL);
+                    return E_FAIL;
+                }
+            };
+            rec.scratch_buffers.push(scratch);
+            let copy_in = BufferCopy::new(BufferRange::new(src_buf, src_off, size), scratch, 0);
+            let r_in = obj.state.host.copy_buffer(cmd, &copy_in);
+            let ok_in = r_in.is_ok();
+            rec.record_op(r_in, ReplayOp::CopyBuffer(copy_in));
+            if !ok_in {
+                trace_xbox_copymem("host_bounce_err", size, flags, E_FAIL);
+                return E_FAIL;
+            }
+            let barrier = vec![Barrier::buffer(
+                scratch,
+                ResourceState::CopyDest,
+                ResourceState::CopySource,
+            )];
+            let r_bar = obj.state.host.barriers(cmd, &barrier);
+            let ok_bar = r_bar.is_ok();
+            rec.record_op(r_bar, ReplayOp::Barriers(barrier));
+            if !ok_bar {
+                trace_xbox_copymem("host_bounce_err", size, flags, E_FAIL);
+                return E_FAIL;
+            }
+            let copy_out = BufferCopy::new(BufferRange::new(scratch, 0, size), dst_buf, dst_off);
+            let r_out = obj.state.host.copy_buffer(cmd, &copy_out);
+            let hr = if r_out.is_ok() { S_OK } else { E_FAIL };
+            rec.record_op(r_out, ReplayOp::CopyBuffer(copy_out));
+            trace_xbox_copymem("host_bounce_copy", size, flags, hr);
+            return hr;
+        }
+        let copy = BufferCopy::new(BufferRange::new(src_buf, src_off, size), dst_buf, dst_off);
+        let r = obj.state.host.copy_buffer(cmd, &copy);
+        let hr = if r.is_ok() { S_OK } else { E_FAIL };
+        rec.record_op(r, ReplayOp::CopyBuffer(copy));
+        trace_xbox_copymem("host_copy", size, flags, hr);
+        return hr;
+    }
+
+    if src_gpu_va == 0
+        || dst_gpu_va == 0
+        || size > (isize::MAX as u64)
+        || usize::try_from(size).is_err()
+        || usize::try_from(src_gpu_va).is_err()
+        || usize::try_from(dst_gpu_va).is_err()
+        || usize::try_from(src_gpu_va + size).is_err()
+        || usize::try_from(dst_gpu_va + size).is_err()
+    {
+        trace_xbox_copymem("invalid_va", size, flags, E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+    rec.pending_uma_copies.push(PendingGuestUmaCopy {
+        dst_va: dst_gpu_va,
+        src_va: src_gpu_va,
+        size,
+        flags,
+    });
+    trace_xbox_copymem("deferred_uma", size, flags, S_OK);
+    S_OK
+}
+}
+
 /// Build the Xbox-origin command-list tail for slots `62..=255`.
 ///
-/// Copies indices `2..` of [`xbox_discovery_slots`] verbatim and overrides Xbox-specific slots
-/// `71` (`Write32BitValueBottomOfPipeX`), `72` (`Write64BitValueBottomOfPipeX`), `73`
-/// (`Wait32BitValueX`), `74` (`Wait64BitValueX`), and `146` (Enhanced Barriers `Barrier`).
-pub(super) const fn xbox_cmdlist_tail_slots()
--> [XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_TAIL_SLOT_COUNT] {
+/// Places the typed 5-argument [`xbox_cmdlist_ext_slot_62`] (`CopyMemoryToMemoryX`) at slot `62`
+/// (`0x1f0`), copies indices `3..` of [`xbox_discovery_slots`] verbatim for slots `63..=255`, and
+/// overrides Xbox-specific slots `71` (`Write32BitValueBottomOfPipeX`), `72`
+/// (`Write64BitValueBottomOfPipeX`), `73` (`Wait32BitValueX`), `74` (`Wait64BitValueX`), and `146`
+/// (Enhanced Barriers `Barrier`).
+pub(super) const fn xbox_cmdlist_tail_slots() -> XboxCmdlistTailVtbl {
+    const TAIL_ARRAY_LEN: usize = XBOX_CMDLIST_TAIL_SLOT_COUNT - 1;
     let full = xbox_discovery_slots();
-    let mut tail =
-        [xbox_ext_slot_02 as XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_TAIL_SLOT_COUNT];
+    let mut slots = [xbox_ext_slot_03 as XboxGraphicsCommandListExtensionFn; TAIL_ARRAY_LEN];
     let mut i = 0;
-    while i < XBOX_CMDLIST_TAIL_SLOT_COUNT {
-        tail[i] = full[i + 2];
+    while i < TAIL_ARRAY_LEN {
+        slots[i] = full[i + 3];
         i += 1;
     }
-    tail[71 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize] = xbox_cmdlist_ext_slot_71;
-    tail[72 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize] = xbox_cmdlist_ext_slot_72;
-    tail[73 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize] = xbox_cmdlist_ext_slot_73;
-    tail[74 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize] = xbox_cmdlist_ext_slot_74;
-    tail[146 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize] = xbox_cmdlist_ext_slot_146;
-    tail
+    let tail_slots_base = XBOX_CMDLIST_TAIL_BASE_SLOT as usize + 1;
+    slots[71 - tail_slots_base] = xbox_cmdlist_ext_slot_71;
+    slots[72 - tail_slots_base] = xbox_cmdlist_ext_slot_72;
+    slots[73 - tail_slots_base] = xbox_cmdlist_ext_slot_73;
+    slots[74 - tail_slots_base] = xbox_cmdlist_ext_slot_74;
+    slots[146 - tail_slots_base] = xbox_cmdlist_ext_slot_146;
+    XboxCmdlistTailVtbl {
+        copy_memory_to_memory_x: xbox_cmdlist_ext_slot_62,
+        slots,
+    }
 }
 
 /// Format one bounded graphics-command-list discovery slot trace line.

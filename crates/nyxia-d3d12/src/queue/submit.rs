@@ -16,7 +16,8 @@ use crate::fence::ID3D12Fence;
 use crate::types::D3D12_COMMAND_QUEUE_DESC;
 
 use super::completion::{
-    CompletionWorkItem, QueueCompletionWorker, QueueTimeline, QueuedBopWrite, ScratchBufferReaper,
+    CompletionWorkItem, QueueCompletionWorker, QueueTimeline, QueuedBopWrite, QueuedGuestUmaCopy,
+    QueuedQueryResolve, ScratchBufferReaper, execute_guest_uma_copies, execute_query_resolves,
 };
 use super::diag::{
     QueueDiagOperation, QueueDiagStage, report_queue_diag_failure, trace_execute_command_lists_x,
@@ -214,6 +215,36 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             .iter()
             .flat_map(|cl| cl.state.snapshot_pending_b4g4r4a4_readbacks())
             .collect();
+        let pending_uma_copies: Vec<QueuedGuestUmaCopy> = validated_lists
+            .iter()
+            .flat_map(|cl| {
+                let query = cl.state.virtual_allocation_query();
+                let pinner = cl.state.memory_pinner();
+                cl.state
+                    .snapshot_pending_uma_copies()
+                    .into_iter()
+                    .map(move |copy| QueuedGuestUmaCopy {
+                        copy,
+                        query: query.clone(),
+                        pinner: pinner.clone(),
+                    })
+            })
+            .collect();
+        let pending_query_resolves: Vec<QueuedQueryResolve> = validated_lists
+            .iter()
+            .flat_map(|cl| {
+                let query = cl.state.virtual_allocation_query();
+                let pinner = cl.state.memory_pinner();
+                cl.state
+                    .snapshot_pending_query_resolves()
+                    .into_iter()
+                    .map(move |resolve| QueuedQueryResolve {
+                        resolve,
+                        query: query.clone(),
+                        pinner: pinner.clone(),
+                    })
+            })
+            .collect();
         let pending_bop_writes: Vec<QueuedBopWrite> = validated_lists
             .iter()
             .flat_map(|cl| {
@@ -350,6 +381,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                                 .unwrap_or_else(|p| p.into_inner()) = Some(weak);
                         }
                     }
+                    if !pending_uma_copies.is_empty() {
+                        execute_guest_uma_copies(&pending_uma_copies);
+                    }
+                    if !pending_query_resolves.is_empty() {
+                        execute_query_resolves(&pending_query_resolves);
+                    }
                     let has_shared_readbacks = !pending_rbs.is_empty();
                     if has_shared_readbacks {
                         crate::cmdlist::enqueue_b4g4r4a4_readbacks_shared(
@@ -429,6 +466,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 // Reap any previously retired scratch buffers whose submission ticket has
                 // already completed, even when this submission carries no scratch buffers itself.
                 obj.state.maybe_reap_scratch();
+                if !pending_uma_copies.is_empty() {
+                    execute_guest_uma_copies(&pending_uma_copies);
+                }
+                if !pending_query_resolves.is_empty() {
+                    execute_query_resolves(&pending_query_resolves);
+                }
                 // `HostGpu::submit` is asynchronous: this records a host-accepted submission,
                 // not yet confirmed retired on the GPU via a timeline fence wait (`wait_fence`
                 // lives in `fence.rs` and `dxgi.rs` `StagingReadback`).
@@ -716,7 +759,7 @@ fn is_aligned_u64_out(ptr: *mut u64) -> bool {
     !ptr.is_null() && (ptr as usize) % align_of::<u64>() == 0
 }
 
-fn virtual_clock_tick_nanos() -> u64 {
+pub(super) fn virtual_clock_tick_nanos() -> u64 {
     static ANCHOR: OnceLock<Instant> = OnceLock::new();
     let start = ANCHOR.get_or_init(Instant::now);
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)

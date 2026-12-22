@@ -29,6 +29,55 @@ use crate::types::{
 /// (not a Windows SDK limit).
 pub const MAX_QUERY_HEAP_COUNT: u32 = 1_048_576;
 
+/// Public Windows SDK `D3D12_QUERY_TYPE` constants (`um/d3d12.h`).
+pub const D3D12_QUERY_TYPE_OCCLUSION: u32 = 0;
+/// Binary occlusion query (`u64`: `0` or `1`).
+pub const D3D12_QUERY_TYPE_BINARY_OCCLUSION: u32 = 1;
+/// Timestamp query (`u64` ticks scaled to queue timestamp frequency).
+pub const D3D12_QUERY_TYPE_TIMESTAMP: u32 = 2;
+/// Pipeline statistics query (`D3D12_QUERY_DATA_PIPELINE_STATISTICS`, 11 × `u64` = 88 bytes).
+pub const D3D12_QUERY_TYPE_PIPELINE_STATISTICS: u32 = 3;
+/// Stream-output statistics query for stream 0 (`D3D12_QUERY_DATA_SO_STATISTICS`, 16 bytes).
+pub const D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0: u32 = 4;
+/// Stream-output statistics query for stream 1 (`D3D12_QUERY_DATA_SO_STATISTICS`, 16 bytes).
+pub const D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1: u32 = 5;
+/// Stream-output statistics query for stream 2 (`D3D12_QUERY_DATA_SO_STATISTICS`, 16 bytes).
+pub const D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2: u32 = 6;
+/// Stream-output statistics query for stream 3 (`D3D12_QUERY_DATA_SO_STATISTICS`, 16 bytes).
+pub const D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3: u32 = 7;
+/// Pipeline statistics v1 query (`D3D12_QUERY_DATA_PIPELINE_STATISTICS1`, 12 × `u64` = 96 bytes).
+pub const D3D12_QUERY_TYPE_PIPELINE_STATISTICS1: u32 = 10;
+
+/// Return the exact public Windows SDK byte size of one resolved entry when `query_type` is
+/// compatible with `heap_type`, or `None` otherwise.
+#[must_use]
+pub const fn query_entry_size_for_heap(
+    query_type: u32,
+    heap_type: D3D12_QUERY_HEAP_TYPE,
+) -> Option<u64> {
+    match (query_type, heap_type) {
+        (
+            D3D12_QUERY_TYPE_OCCLUSION | D3D12_QUERY_TYPE_BINARY_OCCLUSION,
+            D3D12_QUERY_HEAP_TYPE_OCCLUSION,
+        ) => Some(8),
+        (
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            D3D12_QUERY_HEAP_TYPE_TIMESTAMP | D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
+        ) => Some(8),
+        (D3D12_QUERY_TYPE_PIPELINE_STATISTICS, D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS) => {
+            Some(88)
+        }
+        (
+            D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0..=D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3,
+            D3D12_QUERY_HEAP_TYPE_SO_STATISTICS,
+        ) => Some(16),
+        (D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1) => {
+            Some(96)
+        }
+        _ => None,
+    }
+}
+
 /// Returns `true` when `ty` is a valid public `D3D12_QUERY_HEAP_TYPE` discriminant.
 ///
 /// Note that value `6` is unassigned in Windows SDK 10.0.26100.0 `um/d3d12.h`.
@@ -159,6 +208,29 @@ pub fn is_live_query_heap(this: *const c_void) -> bool {
         .read()
         .unwrap_or_else(|p| p.into_inner())
         .contains(&key)
+}
+
+/// Return the descriptor of a live registered `ID3D12QueryHeap`, or `None` if `this` is null
+/// or unregistered.
+///
+/// Holds the `ACTIVE_QUERY_HEAPS` read lock while reading `desc` so a concurrent drop (which
+/// takes the write lock in `unregister_live_query_heap`) cannot free `this` mid-read.
+#[must_use]
+pub fn query_heap_desc(this: *const c_void) -> Option<D3D12_QUERY_HEAP_DESC> {
+    let key = this as usize;
+    if key == 0 {
+        return None;
+    }
+    let guard = active_query_heaps()
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
+    if !guard.contains(&key) {
+        return None;
+    }
+    // SAFETY: `key` is present in `ACTIVE_QUERY_HEAPS` while the read lock is held, preventing
+    // `QueryHeapState::drop` from unregistering or freeing the object during this read.
+    let obj = unsafe { ID3D12QueryHeap::from_raw(this as *mut c_void) }?;
+    Some(obj.state.desc)
 }
 
 static QUERY_HEAP_VTBL: ID3D12QueryHeapVtbl = ID3D12QueryHeapVtbl {

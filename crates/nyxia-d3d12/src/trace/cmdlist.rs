@@ -1182,3 +1182,91 @@ pub fn trace_xbox_desc_mirror(
         format_xbox_desc_mirror_trace(heap_id, kind, mirrored, cleared, source)
     );
 }
+
+/// Process-wide cap on `CopyMemoryToMemoryX` record trace lines.
+pub(crate) const MAX_XBOX_COPYMEM_TRACE_LINES: u32 = 32;
+
+/// Process-wide cap on `CopyMemoryToMemoryX` execution-skip trace lines.
+pub(crate) const MAX_XBOX_COPYMEM_SKIP_TRACE_LINES: u32 = 16;
+
+/// Process-wide cap on `BeginQuery`/`EndQuery`/`ResolveQueryData` trace lines.
+pub(crate) const MAX_CMDLIST_QUERY_TRACE_LINES: u32 = 32;
+
+/// Format one bounded, address-free `CopyMemoryToMemoryX` (slot 62) trace line.
+#[must_use]
+pub fn format_xbox_copymem_trace(
+    mode: &'static str,
+    size: u64,
+    flags: u32,
+    hr: crate::com::HRESULT,
+) -> String {
+    format!(
+        "[nyxia-d3d12] ID3D12GraphicsCommandListX.CopyMemoryToMemoryX mode={mode} size={size} flags={flags:#010x} -> hr={}",
+        super::format_hr(hr)
+    )
+}
+
+/// Emit one bounded, address-free `CopyMemoryToMemoryX` trace line (capped at 32 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_copymem(mode: &'static str, size: u64, flags: u32, hr: crate::com::HRESULT) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, MAX_XBOX_COPYMEM_TRACE_LINES) {
+        return;
+    }
+    eprintln!("{}", format_xbox_copymem_trace(mode, size, flags, hr));
+}
+
+/// Format one bounded, address-free `CopyMemoryToMemoryX` execution-skip trace line.
+#[must_use]
+pub fn format_xbox_copymem_skipped_trace(reason: &'static str, size: u64) -> String {
+    format!("[nyxia-d3d12] xbox_copymem_skipped reason={reason} size={size}")
+}
+
+/// Emit one bounded, address-free `CopyMemoryToMemoryX` execution-skip trace line
+/// (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_xbox_copymem_skipped(reason: &'static str, size: u64) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, MAX_XBOX_COPYMEM_SKIP_TRACE_LINES) {
+        return;
+    }
+    eprintln!("{}", format_xbox_copymem_skipped_trace(reason, size));
+}
+
+/// Format one bounded, address-free command-list query trace line.
+#[must_use]
+pub fn format_cmdlist_query_trace(
+    op: &'static str,
+    query_type: u32,
+    count: u32,
+    status: &'static str,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_query op={op} query_type={query_type} count={count} status={status}"
+    )
+}
+
+/// Emit one bounded, address-free command-list query trace line (capped at 32 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_query(op: &'static str, query_type: u32, count: u32, status: &'static str) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, MAX_CMDLIST_QUERY_TRACE_LINES) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_query_trace(op, query_type, count, status)
+    );
+}

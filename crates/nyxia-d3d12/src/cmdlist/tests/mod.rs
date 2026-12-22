@@ -820,6 +820,8 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         pending_xbox_texture_transitions: Vec::new(),
         pending_texture_state_transitions: Vec::new(),
         pending_bop_writes: Vec::new(),
+        pending_uma_copies: Vec::new(),
+        pending_query_resolves: Vec::new(),
         bound_table_ranges: Vec::new(),
         closed: false,
         submitted_since_reset: false,
@@ -7254,4 +7256,489 @@ fn windows_cmdlist_does_not_lower_xbox_rectlist_or_quadlist() {
         *host.events.lock().unwrap(),
         vec!["draw vc=3 ic=1 fv=0 fi=0", "draw vc=4 ic=1 fv=0 fi=0"]
     );
+}
+
+fn make_test_device_and_query_heap(
+    host: Arc<dyn HostGpu>,
+    ty: crate::types::D3D12_QUERY_HEAP_TYPE,
+    count: u32,
+) -> (
+    ComPtr<crate::device::ID3D12Device>,
+    ComPtr<crate::query_heap::ID3D12QueryHeap>,
+) {
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        crate::device::d3d12_create_device(&host, 0, &crate::com::IID_ID3D12DEVICE, &mut dev_ptr)
+    };
+    assert_eq!(hr, S_OK);
+    let dev = unsafe { ComPtr::from_raw_owned(dev_ptr as *mut crate::device::ID3D12Device) };
+    let desc = crate::types::D3D12_QUERY_HEAP_DESC {
+        ty,
+        count,
+        node_mask: 0,
+    };
+    let qh = crate::query_heap::new_query_heap(dev.clone(), desc);
+    (dev, qh)
+}
+
+#[test]
+fn xbox_copymem_slot_62_validates_and_records_host_and_uma_copies() {
+    use super::xbox_slots::xbox_cmdlist_ext_slot_62;
+    use crate::com::E_INVALIDARG;
+    use crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT;
+
+    let raw_host = Arc::new(ReplayTestHost::new());
+    let host: Arc<dyn HostGpu> = raw_host.clone();
+    let addrs = Arc::new(BufferAddressRegistry::default());
+    let cl = new_xbox_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::clone(&addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cmdlist");
+    let cl_ptr = cl.as_void_ptr();
+
+    // Verify vtable slot 62 (offset 0x1f0) points directly at `xbox_cmdlist_ext_slot_62`.
+    let vtbl_words = unsafe { *(cl_ptr as *const *const usize) };
+    assert_eq!(
+        unsafe { *vtbl_words.add(62) },
+        xbox_cmdlist_ext_slot_62 as *const () as usize
+    );
+
+    // Null / unregistered `this` rejected.
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_62(std::ptr::null_mut(), 0x1000, 0x2000, 16, 0) },
+        E_INVALIDARG
+    );
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_62(0xDEAD_BEEFusize as *mut c_void, 0x1000, 0x2000, 16, 0) },
+        E_INVALIDARG
+    );
+
+    // Zero-size copy is a validated no-op returning S_OK without touching memory.
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_62(cl_ptr, 0, 0, 0, 0x42) },
+        S_OK
+    );
+    assert!(cl.state.snapshot_pending_uma_copies().is_empty());
+    assert!(raw_host.captured_buffer_copies.lock().unwrap().is_empty());
+
+    // Overflow and null-VA non-zero copies return E_INVALIDARG.
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_62(cl_ptr, u64::MAX - 8, 0x2000, 16, 0) },
+        E_INVALIDARG
+    );
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_62(cl_ptr, 0x1000, u64::MAX - 4, 16, 0) },
+        E_INVALIDARG
+    );
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_62(cl_ptr, 0, 0x2000, 16, 0) },
+        E_INVALIDARG
+    );
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_62(cl_ptr, 0x1000, 0, 16, 0) },
+        E_INVALIDARG
+    );
+
+    // Host-buffer copy path records `copy_buffer` + `ReplayOp::CopyBuffer`.
+    let desc = BufferDesc::new(
+        64,
+        BufferUsage {
+            copy_source: true,
+            copy_dest: true,
+            ..BufferUsage::default()
+        },
+    )
+    .in_memory(MemoryClass::Upload);
+    let src_id = host.create_buffer(&desc).unwrap();
+    let dst_id = host.create_buffer(&desc).unwrap();
+    let src_va = 0x5000_0000u64;
+    let dst_va = 0x5000_1000u64;
+    addrs.insert(src_va, 64, src_id);
+    addrs.insert(dst_va, 64, dst_id);
+
+    // Same-buffer same-offset is a no-op returning S_OK.
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_62(cl_ptr, src_va, src_va, 16, 0) },
+        S_OK
+    );
+    assert!(raw_host.captured_buffer_copies.lock().unwrap().is_empty());
+
+    // Distinct host buffers: records single `copy_buffer` and replays on resubmission.
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_62(cl_ptr, dst_va + 8, src_va + 4, 32, 0x7) },
+        S_OK
+    );
+    {
+        let copies = raw_host.captured_buffer_copies.lock().unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].src.buffer, src_id);
+        assert_eq!(copies[0].src.offset, 4);
+        assert_eq!(copies[0].dst().buffer, dst_id);
+        assert_eq!(copies[0].dst_offset, 8);
+        assert_eq!(copies[0].src.size, 32);
+    }
+
+    // Same-buffer overlapping copy bounces through a scratch buffer.
+    raw_host.captured_buffer_copies.lock().unwrap().clear();
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_62(cl_ptr, src_va + 8, src_va, 32, 0) },
+        S_OK
+    );
+    {
+        let copies = raw_host.captured_buffer_copies.lock().unwrap();
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0].src.buffer, src_id);
+        assert_eq!(copies[0].src.offset, 0);
+        assert_eq!(copies[1].dst().buffer, src_id);
+        assert_eq!(copies[1].dst_offset, 8);
+        assert_eq!(copies[0].dst().buffer, copies[1].src.buffer);
+        assert!(cl.state.has_scratch_buffers());
+    }
+
+    // Unregistered non-zero guest VAs record a deferred UMA copy.
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_62(cl_ptr, 0x6000_0000, 0x6000_1000, 64, 0x11) },
+        S_OK
+    );
+    assert_eq!(cl.state.snapshot_pending_uma_copies().len(), 1);
+
+    // Close + replay re-emits the recorded host copy operations.
+    assert_eq!(unsafe { ((*cl.vtbl).close)(cl_ptr) }, S_OK);
+    // Closed list rejects slot 62 with E_INVALIDARG.
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_62(cl_ptr, dst_va, src_va, 16, 0) },
+        E_INVALIDARG
+    );
+    raw_host.captured_buffer_copies.lock().unwrap().clear();
+    let replay_ids = cl.state.materialize_replay_segments().expect("replay");
+    assert_eq!(replay_ids.len(), 1);
+    let replay_ops = raw_host
+        .ops
+        .lock()
+        .unwrap()
+        .get(&replay_ids[0])
+        .cloned()
+        .unwrap_or_default();
+    for id in replay_ids {
+        host.destroy_command_list(id);
+    }
+    assert_eq!(
+        replay_ops,
+        vec!["copy_buffer", "copy_buffer", "barriers", "copy_buffer"]
+    );
+    {
+        let copies = raw_host.captured_buffer_copies.lock().unwrap();
+        assert_eq!(copies.len(), 3);
+        assert_eq!(copies[0].src.buffer, src_id);
+        assert_eq!(copies[0].dst().buffer, dst_id);
+        assert_eq!(copies[0].src.size, 32);
+    }
+
+    // Reset clears pending UMA copies.
+    assert_eq!(
+        unsafe { ((*cl.vtbl).reset)(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    assert!(cl.state.snapshot_pending_uma_copies().is_empty());
+
+    // ClearState also clears pending UMA copies.
+    assert_eq!(
+        unsafe { xbox_cmdlist_ext_slot_62(cl_ptr, 0x6000_0000, 0x6000_1000, 64, 0) },
+        S_OK
+    );
+    assert_eq!(cl.state.snapshot_pending_uma_copies().len(), 1);
+    unsafe { ((*cl.vtbl).clear_state)(cl_ptr, std::ptr::null_mut()) };
+    assert!(cl.state.snapshot_pending_uma_copies().is_empty());
+
+    // Privacy-safe trace formatters never include addresses.
+    let rec_line = crate::trace::format_xbox_copymem_trace("host_copy", 64, 0x3, S_OK);
+    assert!(rec_line.contains("mode=host_copy size=64 flags=0x00000003"));
+    let skip_line = crate::trace::format_xbox_copymem_skipped_trace("src_unreadable", 32);
+    assert_eq!(
+        skip_line,
+        "[nyxia-d3d12] xbox_copymem_skipped reason=src_unreadable size=32"
+    );
+
+    host.destroy_buffer(src_id);
+    host.destroy_buffer(dst_id);
+}
+
+#[test]
+fn cmdlist_queries_validate_bounds_types_and_record_pending_resolves() {
+    use crate::query_heap::{
+        D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION,
+        D3D12_QUERY_TYPE_PIPELINE_STATISTICS, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,
+        D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3,
+        D3D12_QUERY_TYPE_TIMESTAMP, query_entry_size_for_heap, query_heap_desc,
+    };
+    use crate::types::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_QUERY_HEAP_TYPE_OCCLUSION,
+        D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1,
+        D3D12_QUERY_HEAP_TYPE_SO_STATISTICS, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+    };
+
+    assert_eq!(
+        query_entry_size_for_heap(D3D12_QUERY_TYPE_OCCLUSION, D3D12_QUERY_HEAP_TYPE_OCCLUSION),
+        Some(8)
+    );
+    assert_eq!(
+        query_entry_size_for_heap(
+            D3D12_QUERY_TYPE_BINARY_OCCLUSION,
+            D3D12_QUERY_HEAP_TYPE_OCCLUSION
+        ),
+        Some(8)
+    );
+    assert_eq!(
+        query_entry_size_for_heap(D3D12_QUERY_TYPE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_TIMESTAMP),
+        Some(8)
+    );
+    assert_eq!(
+        query_entry_size_for_heap(
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+            D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS
+        ),
+        Some(88)
+    );
+    assert_eq!(
+        query_entry_size_for_heap(
+            D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0,
+            D3D12_QUERY_HEAP_TYPE_SO_STATISTICS
+        ),
+        Some(16)
+    );
+    assert_eq!(
+        query_entry_size_for_heap(
+            D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3,
+            D3D12_QUERY_HEAP_TYPE_SO_STATISTICS
+        ),
+        Some(16)
+    );
+    assert_eq!(
+        query_entry_size_for_heap(
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,
+            D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1
+        ),
+        Some(96)
+    );
+    assert_eq!(
+        query_entry_size_for_heap(D3D12_QUERY_TYPE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_OCCLUSION),
+        None
+    );
+
+    let host: Arc<dyn HostGpu> = Arc::new(gantry_host_api::mock::MockHost::new());
+    let (_dev, ts_heap) =
+        make_test_device_and_query_heap(Arc::clone(&host), D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 8);
+    let (_dev2, occ_heap) =
+        make_test_device_and_query_heap(Arc::clone(&host), D3D12_QUERY_HEAP_TYPE_OCCLUSION, 4);
+    let (_dev3, ps_heap) = make_test_device_and_query_heap(
+        Arc::clone(&host),
+        D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
+        2,
+    );
+    let (_dev4, so_heap) =
+        make_test_device_and_query_heap(Arc::clone(&host), D3D12_QUERY_HEAP_TYPE_SO_STATISTICS, 2);
+
+    assert_eq!(query_heap_desc(ts_heap.as_void_ptr()).unwrap().count, 8);
+    assert!(query_heap_desc(std::ptr::null()).is_none());
+
+    let tracker = crate::resource::UploadTracker::default();
+    let buf_id = host
+        .create_buffer(
+            &BufferDesc::new(
+                256,
+                BufferUsage {
+                    copy_source: true,
+                    copy_dest: true,
+                    ..BufferUsage::default()
+                },
+            )
+            .in_memory(MemoryClass::Readback),
+        )
+        .unwrap();
+    let dst_res = crate::resource::new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(buf_id),
+        D3D12_RESOURCE_DESC::buffer(256, 0),
+        crate::types::D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_READBACK),
+        crate::types::D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Readback,
+        0,
+        &tracker,
+    );
+
+    let cl = new_command_list(
+        Arc::clone(&host),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("desktop cmdlist");
+    let cl_ptr = cl.as_void_ptr();
+
+    // Invalid handles, incompatible query types, overflow offset (`u64::MAX - 8`), unaligned
+    // offset, and out-of-bounds ranges must all be rejected without queueing resolves.
+    unsafe {
+        ((*cl.vtbl).begin_query)(cl_ptr, std::ptr::null_mut(), D3D12_QUERY_TYPE_OCCLUSION, 0);
+        ((*cl.vtbl).end_query)(cl_ptr, ts_heap.as_void_ptr(), D3D12_QUERY_TYPE_TIMESTAMP, 8);
+        // Overflow offset
+        ((*cl.vtbl).resolve_query_data)(
+            cl_ptr,
+            ts_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            0,
+            1,
+            dst_res.as_void_ptr(),
+            u64::MAX - 8,
+        );
+        // Unaligned offset
+        ((*cl.vtbl).resolve_query_data)(
+            cl_ptr,
+            ts_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            0,
+            1,
+            dst_res.as_void_ptr(),
+            4,
+        );
+        // Out-of-bounds query count
+        ((*cl.vtbl).resolve_query_data)(
+            cl_ptr,
+            ts_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            6,
+            4,
+            dst_res.as_void_ptr(),
+            0,
+        );
+        // Range u32 wrap
+        ((*cl.vtbl).resolve_query_data)(
+            cl_ptr,
+            ts_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            u32::MAX,
+            2,
+            dst_res.as_void_ptr(),
+            0,
+        );
+        // Incompatible type vs heap
+        ((*cl.vtbl).resolve_query_data)(
+            cl_ptr,
+            occ_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            0,
+            1,
+            dst_res.as_void_ptr(),
+            0,
+        );
+        // Destination buffer too small for 3 * 88 = 264 bytes (> 256)
+        ((*cl.vtbl).resolve_query_data)(
+            cl_ptr,
+            ps_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+            0,
+            2,
+            dst_res.as_void_ptr(),
+            128,
+        );
+        // Null destination
+        ((*cl.vtbl).resolve_query_data)(
+            cl_ptr,
+            ts_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            0,
+            1,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    assert!(cl.state.snapshot_pending_query_resolves().is_empty());
+
+    // Valid resolves enqueue in order.
+    unsafe {
+        ((*cl.vtbl).begin_query)(
+            cl_ptr,
+            occ_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_OCCLUSION,
+            0,
+        );
+        ((*cl.vtbl).end_query)(
+            cl_ptr,
+            occ_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_OCCLUSION,
+            0,
+        );
+        ((*cl.vtbl).resolve_query_data)(
+            cl_ptr,
+            occ_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_OCCLUSION,
+            0,
+            1,
+            dst_res.as_void_ptr(),
+            0,
+        );
+        ((*cl.vtbl).end_query)(cl_ptr, ts_heap.as_void_ptr(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        ((*cl.vtbl).resolve_query_data)(
+            cl_ptr,
+            ts_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            0,
+            2,
+            dst_res.as_void_ptr(),
+            8,
+        );
+        ((*cl.vtbl).resolve_query_data)(
+            cl_ptr,
+            so_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0,
+            0,
+            1,
+            dst_res.as_void_ptr(),
+            32,
+        );
+    }
+    assert_eq!(cl.state.snapshot_pending_query_resolves().len(), 3);
+
+    // Closed list rejects ResolveQueryData.
+    assert_eq!(unsafe { ((*cl.vtbl).close)(cl_ptr) }, S_OK);
+    unsafe {
+        ((*cl.vtbl).resolve_query_data)(
+            cl_ptr,
+            ts_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            0,
+            1,
+            dst_res.as_void_ptr(),
+            0,
+        );
+    }
+    assert_eq!(cl.state.snapshot_pending_query_resolves().len(), 3);
+
+    // Reset clears pending query resolves.
+    assert_eq!(
+        unsafe { ((*cl.vtbl).reset)(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    assert!(cl.state.snapshot_pending_query_resolves().is_empty());
+
+    // ClearState also clears pending query resolves.
+    unsafe {
+        ((*cl.vtbl).resolve_query_data)(
+            cl_ptr,
+            ps_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+            0,
+            1,
+            dst_res.as_void_ptr(),
+            0,
+        );
+    }
+    assert_eq!(cl.state.snapshot_pending_query_resolves().len(), 1);
+    unsafe { ((*cl.vtbl).clear_state)(cl_ptr, std::ptr::null_mut()) };
+    assert!(cl.state.snapshot_pending_query_resolves().is_empty());
 }
