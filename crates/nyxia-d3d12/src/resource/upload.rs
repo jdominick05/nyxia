@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
@@ -21,17 +21,37 @@ use crate::types::{D3D12_RANGE, is_linear_texture_layout};
 /// Minimum shadow-buffer size (16 KiB) eligible for OS dirty-page write watching.
 pub const DIRTY_PAGE_WATCH_MIN_BYTES: usize = 16 * 1024;
 
-/// Maximum number of unmapped tiled textures with pending unpopulated subresources scanned per
-/// [`UploadTracker::flush_all_mapped`] submission when total pending exceeds this budget.
+/// Maximum number of hot unmapped tiled textures with pending unpopulated subresources scanned
+/// per [`UploadTracker::flush_all_mapped`] submission when total pending exceeds this budget.
 pub const MAX_PENDING_TILED_SCANS_PER_SUBMIT: usize = 256;
 
-/// Consecutive clean dirty-subresource compares required before an unmapped linear Xbox UMA
-/// texture demotes from the hot every-submit scan path into the bounded cold round-robin queue.
+/// Maximum number of cold unmapped tiled textures with pending unpopulated subresources scanned
+/// per [`UploadTracker::flush_all_mapped`] submission once their clean streak reaches
+/// [`LINEAR_COLD_STREAK_THRESHOLD`].
+pub const MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT: usize = 16;
+
+/// Consecutive clean dirty-subresource compares required before an unmapped non-writable Xbox
+/// UMA texture (linear or tiled) or pending tiled texture demotes from the hot every-submit
+/// scan path into a bounded cold round-robin queue.
 pub const LINEAR_COLD_STREAK_THRESHOLD: u32 = 4;
 
-/// Maximum number of cold unmapped linear Xbox UMA textures scanned per
-/// [`UploadTracker::flush_all_mapped`] submission across placed and inline textures combined.
-pub const MAX_COLD_LINEAR_SCANS_PER_SUBMIT: usize = 64;
+/// Maximum number of cold unmapped non-writable Xbox UMA textures (linear and tiled, including
+/// `ever_mapped`) scanned per [`UploadTracker::flush_all_mapped`] submission across placed and
+/// inline textures combined.
+pub const MAX_COLD_LINEAR_SCANS_PER_SUBMIT: usize = 16;
+
+/// Minimum `GuestVaSync` buffer size (64 KiB) eligible for cold round-robin demotion.
+///
+/// Smaller UMA upload buffers stay hot on every submit for low-latency constant/dynamic updates.
+pub const GUEST_VA_SYNC_COLD_MIN_BYTES: usize = 64 * 1024;
+
+/// Consecutive clean compares required before an unmapped large `GuestVaSync` buffer demotes
+/// from the hot every-submit scan path into the bounded cold round-robin queue.
+pub const GUEST_VA_SYNC_COLD_STREAK_THRESHOLD: u32 = 8;
+
+/// Maximum number of cold unmapped large `GuestVaSync` buffers scanned per
+/// [`UploadTracker::flush_all_mapped`] submission.
+pub const MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT: usize = 16;
 
 /// Parse the `NYXIA_UPLOAD_FORCE_FULL_FLUSH` kill-switch value (`"1"` enables full-range flushes).
 #[must_use]
@@ -523,6 +543,7 @@ pub(crate) struct GuestVaSync {
     pub(super) size: usize,
     pub(super) query: VirtualAllocationQueryCallback,
     pub(super) last_flushed: Mutex<Option<Vec<u8>>>,
+    clean_submit_streak: AtomicU32,
     /// Optional lifetime pin keeping `[addr .. addr + size)` committed and readable until after
     /// `ResourceInner::drop` destroys the host buffer (or leaked on `wait_idle()` failure).
     _pin: Option<Box<dyn GuestMemoryPin>>,
@@ -536,6 +557,7 @@ impl GuestVaSync {
             size,
             query,
             last_flushed: Mutex::new(None),
+            clean_submit_streak: AtomicU32::new(0),
             _pin: None,
         }
     }
@@ -556,6 +578,7 @@ impl GuestVaSync {
             size,
             query,
             last_flushed: Mutex::new(last_flushed),
+            clean_submit_streak: AtomicU32::new(0),
             _pin: None,
         }
     }
@@ -576,8 +599,31 @@ impl GuestVaSync {
             size,
             query,
             last_flushed: Mutex::new(last_flushed),
+            clean_submit_streak: AtomicU32::new(0),
             _pin: Some(pin),
         }
+    }
+
+    /// Return the number of consecutive clean compares since the last upload or `Map`/`Unmap`.
+    #[inline]
+    pub(crate) fn clean_submit_streak(&self) -> u32 {
+        self.clean_submit_streak.load(Ordering::Acquire)
+    }
+
+    /// Record a completed clean compare (saturating at `u32::MAX`).
+    #[inline]
+    pub(crate) fn record_clean_scan(&self) {
+        let _ =
+            self.clean_submit_streak
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |streak| {
+                    streak.checked_add(1)
+                });
+    }
+
+    /// Reset the clean-scan streak so the buffer returns to the hot every-submit scan path.
+    #[inline]
+    pub(crate) fn record_dirty_upload(&self) {
+        self.clean_submit_streak.store(0, Ordering::Release);
     }
 }
 
@@ -587,7 +633,9 @@ pub struct UploadTracker {
     inline_xbox_textures: Mutex<Vec<(Weak<XboxTextureGuestBacking>, Weak<dyn HostGpu>)>>,
     staging_reaper: Arc<XboxTextureStagingReaper>,
     pending_tiled_cursor: AtomicUsize,
+    cold_pending_tiled_cursor: AtomicUsize,
     cold_linear_cursor: AtomicUsize,
+    cold_guest_va_sync_cursor: AtomicUsize,
     dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
     force_full_flush: Arc<AtomicBool>,
 }
@@ -607,7 +655,9 @@ impl UploadTracker {
             inline_xbox_textures: Mutex::new(Vec::new()),
             staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(None)),
             pending_tiled_cursor: AtomicUsize::new(0),
+            cold_pending_tiled_cursor: AtomicUsize::new(0),
             cold_linear_cursor: AtomicUsize::new(0),
+            cold_guest_va_sync_cursor: AtomicUsize::new(0),
             dirty_page_tracker,
             force_full_flush: Arc::new(AtomicBool::new(upload_force_full_flush())),
         }
@@ -626,7 +676,9 @@ impl UploadTracker {
                 host,
             )))),
             pending_tiled_cursor: AtomicUsize::new(0),
+            cold_pending_tiled_cursor: AtomicUsize::new(0),
             cold_linear_cursor: AtomicUsize::new(0),
+            cold_guest_va_sync_cursor: AtomicUsize::new(0),
             dirty_page_tracker,
             force_full_flush: Arc::new(AtomicBool::new(upload_force_full_flush())),
         }
@@ -718,15 +770,24 @@ impl UploadTracker {
                 && !b.ever_mapped.load(Ordering::Acquire)
                 && b.map_count.load(Ordering::Acquire) == 0
         };
-        let is_cold_unmapped_linear_backing = |b: &XboxTextureGuestBacking| {
-            !b.layout.is_tiled()
-                && !b.ever_mapped.load(Ordering::Acquire)
-                && b.map_count.load(Ordering::Acquire) == 0
+        let is_cold_unmapped_xbox_backing = |b: &XboxTextureGuestBacking| {
+            b.map_count.load(Ordering::Acquire) == 0
                 && b.clean_submit_streak() >= LINEAR_COLD_STREAK_THRESHOLD
         };
+        let is_cold_guest_va_sync = |res: &ResourceInner| {
+            res.memory_class == MemoryClass::Upload
+                && !res.is_imported()
+                && res.imported_map_count.load(Ordering::Acquire) == 0
+                && res.guest_va_sync.as_ref().is_some_and(|sync| {
+                    sync.size >= GUEST_VA_SYNC_COLD_MIN_BYTES
+                        && sync.clean_submit_streak() >= GUEST_VA_SYNC_COLD_STREAK_THRESHOLD
+                })
+        };
 
-        let mut pending_tiled: Vec<DeferredXboxEntry> = Vec::new();
-        let mut cold_linear: Vec<DeferredXboxEntry> = Vec::new();
+        let mut pending_tiled_hot: Vec<DeferredXboxEntry> = Vec::new();
+        let mut pending_tiled_cold: Vec<DeferredXboxEntry> = Vec::new();
+        let mut cold_xbox_textures: Vec<DeferredXboxEntry> = Vec::new();
+        let mut cold_guest_va_sync: Vec<Arc<ResourceInner>> = Vec::new();
         let snapshot: Vec<Arc<ResourceInner>> = {
             let mut guard = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
             let mut alive = Vec::with_capacity(guard.len());
@@ -744,17 +805,26 @@ impl UploadTracker {
                                 return true;
                             }
                             if !force_full {
-                                pending_tiled.push(DeferredXboxEntry::Placed(res));
+                                if backing.clean_submit_streak() >= LINEAR_COLD_STREAK_THRESHOLD {
+                                    pending_tiled_cold.push(DeferredXboxEntry::Placed(res));
+                                } else {
+                                    pending_tiled_hot.push(DeferredXboxEntry::Placed(res));
+                                }
                                 return true;
                             }
                         } else if !force_full
                             && res.is_non_writable_xbox_texture()
-                            && is_linear_texture_layout(res.desc.layout)
-                            && is_cold_unmapped_linear_backing(backing)
+                            && (backing.ever_mapped.load(Ordering::Acquire)
+                                || (!backing.layout.is_tiled()
+                                    && is_linear_texture_layout(res.desc.layout)))
+                            && is_cold_unmapped_xbox_backing(backing)
                         {
-                            cold_linear.push(DeferredXboxEntry::Placed(res));
+                            cold_xbox_textures.push(DeferredXboxEntry::Placed(res));
                             return true;
                         }
+                    } else if !force_full && is_cold_guest_va_sync(&res) {
+                        cold_guest_va_sync.push(res);
+                        return true;
                     }
                     alive.push(res);
                     true
@@ -777,12 +847,19 @@ impl UploadTracker {
                     } else if is_static_unmapped_tiled(&backing) {
                         if !backing.has_pending_unpopulated() {
                             false
+                        } else if !force_full {
+                            if backing.clean_submit_streak() >= LINEAR_COLD_STREAK_THRESHOLD {
+                                pending_tiled_cold.push(DeferredXboxEntry::Inline(backing, host));
+                            } else {
+                                pending_tiled_hot.push(DeferredXboxEntry::Inline(backing, host));
+                            }
+                            true
                         } else {
-                            pending_tiled.push(DeferredXboxEntry::Inline(backing, host));
+                            alive.push((backing, host));
                             true
                         }
-                    } else if !force_full && is_cold_unmapped_linear_backing(&backing) {
-                        cold_linear.push(DeferredXboxEntry::Inline(backing, host));
+                    } else if !force_full && is_cold_unmapped_xbox_backing(&backing) {
+                        cold_xbox_textures.push(DeferredXboxEntry::Inline(backing, host));
                         true
                     } else {
                         alive.push((backing, host));
@@ -867,15 +944,36 @@ impl UploadTracker {
                 }
             };
         drain_bounded(
-            &pending_tiled,
+            &pending_tiled_hot,
             &self.pending_tiled_cursor,
             MAX_PENDING_TILED_SCANS_PER_SUBMIT,
         );
         drain_bounded(
-            &cold_linear,
+            &pending_tiled_cold,
+            &self.cold_pending_tiled_cursor,
+            MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT,
+        );
+        drain_bounded(
+            &cold_xbox_textures,
             &self.cold_linear_cursor,
             MAX_COLD_LINEAR_SCANS_PER_SUBMIT,
         );
+        if !cold_guest_va_sync.is_empty() {
+            let total = cold_guest_va_sync.len();
+            let (start, count) = if total <= MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT {
+                (0, total)
+            } else {
+                let raw = self
+                    .cold_guest_va_sync_cursor
+                    .fetch_add(MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT, Ordering::Relaxed);
+                (raw % total, MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT)
+            };
+            for offset in 0..count {
+                record_outcome(
+                    cold_guest_va_sync[(start + offset) % total].flush_upload_detailed(),
+                );
+            }
+        }
         if buffers > 0 || skipped_clean > 0 {
             let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             let total_bytes = shadow_bytes.saturating_add(guest_va_sync_bytes);

@@ -32,10 +32,11 @@ pub use dual_depth_uav::{
 #[allow(unused_imports)]
 pub(crate) use upload::is_writable_page_protection;
 pub use upload::{
-    ActiveHostImportRegistry, DIRTY_PAGE_WATCH_MIN_BYTES, HostImportRangeGuard,
-    LINEAR_COLD_STREAK_THRESHOLD, MAX_COLD_LINEAR_SCANS_PER_SUBMIT,
-    MAX_PENDING_TILED_SCANS_PER_SUBMIT, UploadTracker, parse_force_full_flush_env,
-    upload_force_full_flush,
+    ActiveHostImportRegistry, DIRTY_PAGE_WATCH_MIN_BYTES, GUEST_VA_SYNC_COLD_MIN_BYTES,
+    GUEST_VA_SYNC_COLD_STREAK_THRESHOLD, HostImportRangeGuard, LINEAR_COLD_STREAK_THRESHOLD,
+    MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT, MAX_COLD_LINEAR_SCANS_PER_SUBMIT,
+    MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT, MAX_PENDING_TILED_SCANS_PER_SUBMIT, UploadTracker,
+    parse_force_full_flush_env, upload_force_full_flush,
 };
 pub(crate) use upload::{
     GuestAllocation, GuestVaSync, UploadFlushOutcome, coalesce_dirty_pages,
@@ -339,6 +340,7 @@ impl ResourceInner {
                 && prev.len() == sync.size
             {
                 if src == prev.as_slice() {
+                    sync.record_clean_scan();
                     return Ok(UploadFlushOutcome::skipped_clean());
                 }
                 const CHUNK: usize = 4096;
@@ -358,8 +360,10 @@ impl ResourceInner {
                     offset = end;
                 }
                 if spans.is_empty() {
+                    sync.record_clean_scan();
                     return Ok(UploadFlushOutcome::skipped_clean());
                 }
+                sync.record_dirty_upload();
                 let mut total_written = 0u64;
                 let mut staging = Vec::new();
                 for span in spans {
@@ -381,6 +385,7 @@ impl ResourceInner {
             let staging = src.to_vec();
             let bytes = self.flush_slice(buf_id, 0, &staging)?;
             *guard = Some(staging);
+            sync.record_dirty_upload();
             return Ok(UploadFlushOutcome {
                 buffers: 1,
                 shadow_bytes: 0,
@@ -532,6 +537,7 @@ impl ResourceInner {
                 return E_FAIL;
             }
             self.imported_map_count.fetch_add(1, Ordering::AcqRel);
+            sync.record_dirty_upload();
             if !pp_data.is_null() {
                 // SAFETY: `is_committed_readable_guest_range` verified that
                 // `[sync.addr .. sync.addr + sync.size)` is committed and CPU-readable.
@@ -678,12 +684,13 @@ impl ResourceInner {
                     });
             return;
         }
-        if self.guest_va_sync.is_some() {
+        if let Some(sync) = self.guest_va_sync.as_ref() {
             let _ =
                 self.imported_map_count
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                         count.checked_sub(1)
                     });
+            sync.record_dirty_upload();
             let started = Instant::now();
             if let Ok(outcome) = self.flush_upload_detailed()
                 && (outcome.buffers > 0 || outcome.skipped_clean > 0)
@@ -708,6 +715,8 @@ impl ResourceInner {
                     elapsed_us,
                 );
             }
+            // Keep `Unmap()` leaving the streak at 0 even when the immediate flush saw no delta.
+            sync.record_dirty_upload();
             return;
         }
         let started = Instant::now();

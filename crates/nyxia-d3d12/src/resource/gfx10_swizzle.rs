@@ -9,6 +9,8 @@
 //! (texels for uncompressed formats, or 4x4 compressed blocks for BCn formats)
 //! with `elem_bytes` in `{1, 2, 4, 8, 16}`.
 
+use std::ops::Range;
+
 use crate::types::{
     D3D12_TEXTURE_LAYOUT, D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_D, D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
     D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_D, D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_S,
@@ -1328,6 +1330,40 @@ pub(crate) fn swizzle_subresource_2d(
     }
 }
 
+/// Compute a conservative contiguous byte range inside `0..src_len` that covers every byte
+/// [`subresource_has_nonzero_2d`] may read.
+///
+/// Returns `Some(0..0)` when no readable bytes can be accessed (empty dims, invalid mode/element
+/// size, or `base_offset >= src_len`), and `None` on arithmetic overflow so callers fall back to
+/// the exact per-element scan.
+pub(crate) fn covering_byte_range_2d(
+    params: DetileParams2d,
+    src_len: usize,
+) -> Option<Range<usize>> {
+    if params.width_el == 0 || params.height_el == 0 || src_len == 0 {
+        return Some(0..0);
+    }
+    let Some(elem_log2) = elem_bytes_log2(params.elem_bytes) else {
+        return Some(0..0);
+    };
+    let Some((bw, bh, _)) = params.mode.block_dims(elem_log2, false) else {
+        return Some(0..0);
+    };
+    if params.base_offset >= src_len {
+        return Some(0..0);
+    }
+    let block_size = params.mode.block_size();
+    let bw_shift = bw.trailing_zeros();
+    let bh_shift = bh.trailing_zeros();
+    let blocks_per_row = (params.padded_width_el / bw) as usize;
+    let max_yb = ((params.height_el - 1) as usize) >> bh_shift;
+    let max_xb = ((params.width_el - 1) as usize) >> bw_shift;
+    let max_blk_idx = max_yb.checked_mul(blocks_per_row)?.checked_add(max_xb)?;
+    let span = max_blk_idx.checked_add(1)?.checked_mul(block_size)?;
+    let end = params.base_offset.checked_add(span)?.min(src_len);
+    Some(params.base_offset..end)
+}
+
 /// Return `true` if any readable element belonging to this 2D subresource contains a non-zero byte.
 pub(crate) fn subresource_has_nonzero_2d(params: DetileParams2d, src: &[u8]) -> bool {
     let Some(elem_log2) = elem_bytes_log2(params.elem_bytes) else {
@@ -1535,6 +1571,45 @@ pub(crate) fn swizzle_subresource_3d(
             }
         }
     }
+}
+
+/// Compute a conservative contiguous byte range inside `0..src_len` that covers every byte
+/// [`subresource_has_nonzero_3d`] may read across all depth slices.
+///
+/// Returns `Some(0..0)` when no readable bytes can be accessed (empty dims, invalid mode/element
+/// size, or `macro_block_offset >= src_len`), and `None` on arithmetic overflow so callers fall
+/// back to the exact per-element scan.
+pub(crate) fn covering_byte_range_3d(
+    params: DetileParams3d,
+    src_len: usize,
+) -> Option<Range<usize>> {
+    if params.width_el == 0 || params.height_el == 0 || params.depth == 0 || src_len == 0 {
+        return Some(0..0);
+    }
+    let Some(elem_log2) = elem_bytes_log2(params.elem_bytes) else {
+        return Some(0..0);
+    };
+    let Some((bw, bh, bd)) = params.mode.block_dims(elem_log2, true) else {
+        return Some(0..0);
+    };
+    if params.macro_block_offset >= src_len {
+        return Some(0..0);
+    }
+    let block_size = params.mode.block_size();
+    let bw_shift = bw.trailing_zeros();
+    let bh_shift = bh.trailing_zeros();
+    let bd_shift = bd.trailing_zeros();
+    let blocks_per_row = (params.padded_width_el / bw) as usize;
+    let max_slice_id = ((params.depth - 1) as usize) >> bd_shift;
+    let max_yb = ((params.height_el - 1) as usize) >> bh_shift;
+    let max_xb = ((params.width_el - 1) as usize) >> bw_shift;
+    let last_slice_base = max_slice_id
+        .checked_mul(params.slice_stride)?
+        .checked_add(params.macro_block_offset)?;
+    let max_blk_idx = max_yb.checked_mul(blocks_per_row)?.checked_add(max_xb)?;
+    let span = max_blk_idx.checked_add(1)?.checked_mul(block_size)?;
+    let end = last_slice_base.checked_add(span)?.min(src_len);
+    Some(params.macro_block_offset..end)
 }
 
 /// Return `true` if any readable element belonging to this 3D subresource contains a non-zero byte.
