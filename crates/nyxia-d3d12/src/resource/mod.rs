@@ -1,6 +1,7 @@
 //! `ID3D12Resource` COM object and sound `Map`/`Unmap` shadow-buffer staging.
 
 mod dual_depth_uav;
+mod gfx10_swizzle;
 mod upload;
 mod vtable;
 mod xbox_texture;
@@ -36,8 +37,8 @@ pub use upload::{
 };
 pub(crate) use upload::{
     GuestAllocation, GuestVaSync, UploadFlushOutcome, coalesce_dirty_pages,
-    is_committed_readable_guest_range, is_committed_writable_guest_range,
-    is_readable_page_protection, normalize_written_range,
+    committed_readable_prefix_len, is_committed_readable_guest_range,
+    is_committed_writable_guest_range, is_readable_page_protection, normalize_written_range,
 };
 use upload::{ShadowBacking, ShadowBuffer, merge_spans, union_range};
 pub use vtable::{
@@ -50,9 +51,7 @@ pub(crate) use vtable::{
     new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
     new_resource_with_xbox_texture_backing,
 };
-pub(crate) use xbox_texture::{
-    XboxTextureGuestBacking, compute_xbox_texture_layout, has_any_nonzero_byte,
-};
+pub(crate) use xbox_texture::{XboxTextureGuestBacking, compute_xbox_texture_layout};
 #[allow(unused_imports)]
 pub(crate) use xbox_texture::{XboxTextureLayout, XboxTextureSubresourceLayout};
 
@@ -240,74 +239,45 @@ impl ResourceInner {
         if backing.is_destroyed() {
             return Ok(UploadFlushOutcome::default());
         }
-        let auto_flush_eligible = (self.desc.flags & GPU_WRITABLE_FLAGS) == 0
-            && (is_linear_texture_layout(self.desc.layout)
-                || backing.ever_mapped.load(Ordering::Acquire));
-        if backing.map_count.load(Ordering::Acquire) == 0 && !auto_flush_eligible {
-            return Ok(UploadFlushOutcome::default());
-        }
-        let total_size = backing.layout.total_size;
-        if total_size == 0
-            || !is_committed_readable_guest_range(
-                &backing.query,
-                backing.base_addr as u64,
-                total_size as u64,
-            )
-        {
+        let is_non_writable = (self.desc.flags & GPU_WRITABLE_FLAGS) == 0;
+        let is_actively_mapped = backing.map_count.load(Ordering::Acquire) > 0;
+        let is_ever_mapped = backing.ever_mapped.load(Ordering::Acquire);
+        let is_tiled = backing.layout.is_tiled();
+        if !is_actively_mapped && !is_non_writable {
             return Ok(UploadFlushOutcome::default());
         }
         let force_full = self.force_full_flush.load(Ordering::Relaxed);
-        let dirty_subresources: Vec<usize> = {
-            // SAFETY: `is_committed_readable_guest_range` verified that
-            // `[backing.base_addr .. backing.base_addr + total_size)` is committed, readable,
-            // and bounded by `isize::MAX`.
-            let src =
-                unsafe { std::slice::from_raw_parts(backing.base_addr as *const u8, total_size) };
-            if force_full {
-                (0..backing.layout.subresources.len()).collect()
-            } else {
-                let st = backing
-                    .upload_state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                if let Some(prev) = st.last_flushed.as_ref()
-                    && prev.len() == total_size
-                {
-                    backing
-                        .layout
-                        .subresources
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, sub)| {
-                            let end = sub.offset + sub.size;
-                            (src[sub.offset..end] != prev[sub.offset..end]).then_some(i)
-                        })
-                        .collect()
-                } else {
-                    backing
-                        .layout
-                        .subresources
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, sub)| {
-                            let end = sub.offset + sub.size;
-                            has_any_nonzero_byte(&src[sub.offset..end]).then_some(i)
-                        })
-                        .collect()
-                }
+        let uploaded_bytes = if force_full {
+            let eligible = is_actively_mapped
+                || is_ever_mapped
+                || is_linear_texture_layout(self.desc.layout)
+                || (is_tiled && backing.has_pending_unpopulated());
+            if !eligible {
+                return Ok(UploadFlushOutcome::default());
             }
+            let all_subs: Vec<usize> = (0..backing.layout.subresources.len()).collect();
+            backing.upload_subresources(&self.host, &all_subs)?
+        } else if is_tiled {
+            if is_actively_mapped || is_ever_mapped {
+                backing.upload_dirty_subresources(&self.host)?
+            } else if backing.has_pending_unpopulated() {
+                backing.upload_pending_subresources(&self.host)?
+            } else {
+                return Ok(UploadFlushOutcome::default());
+            }
+        } else if is_actively_mapped || is_linear_texture_layout(self.desc.layout) || is_ever_mapped
+        {
+            backing.upload_dirty_subresources(&self.host)?
+        } else {
+            return Ok(UploadFlushOutcome::default());
         };
-        if dirty_subresources.is_empty() {
-            return Ok(UploadFlushOutcome::skipped_clean());
-        }
-        let uploaded_bytes = backing.upload_subresources(&self.host, &dirty_subresources)?;
         if self.current_texture_state() == GpuResourceState::Undefined
             && backing.tracked_state(0) == Some(GpuResourceState::Common)
         {
             self.set_tracked_texture_state(GpuResourceState::Common);
         }
         if uploaded_bytes == 0 {
-            return Ok(UploadFlushOutcome::default());
+            return Ok(UploadFlushOutcome::skipped_clean());
         }
         let (w, h) = backing.trace_dims();
         crate::trace::trace_xbox_uma_tex_flush(
@@ -643,6 +613,8 @@ impl ResourceInner {
                 let total_subs = backing.layout.subresources.len();
                 let targets: Vec<usize> = if subresource == 0 {
                     if let Some(r) = written_range {
+                        let tail_block_bytes =
+                            backing.layout.swizzle_mode.map_or(0, |m| m.block_size());
                         let mut matched: Vec<usize> = backing
                             .layout
                             .subresources
@@ -650,7 +622,12 @@ impl ResourceInner {
                             .enumerate()
                             .filter_map(|(i, sub)| {
                                 let sub_start = sub.offset;
-                                let sub_end = sub.offset.saturating_add(sub.size);
+                                let span = if sub.in_mip_tail && tail_block_bytes > 0 {
+                                    tail_block_bytes
+                                } else {
+                                    sub.size
+                                };
+                                let sub_end = sub.offset.saturating_add(span);
                                 (sub_start < r.end && sub_end > r.begin).then_some(i)
                             })
                             .collect();

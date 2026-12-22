@@ -451,6 +451,50 @@ pub(crate) fn is_committed_readable_guest_range(
     is_committed_guest_range_with(query, addr, size, is_readable_page_protection)
 }
 
+/// Return the byte length of the contiguous committed, CPU-readable prefix starting at `addr`,
+/// clamped to at most `max_size` bytes.
+///
+/// Enforces the same safety invariants as [`is_committed_readable_guest_range`] (non-zero address,
+/// overflow checks, `isize::MAX` bound, non-progressing region guard, and readable page
+/// protections) while letting tiled textures safely read populated data when a guest allocation
+/// stops short of trailing tile alignment padding.
+pub(crate) fn committed_readable_prefix_len(
+    query: &VirtualAllocationQueryCallback,
+    addr: u64,
+    max_size: u64,
+) -> usize {
+    if addr == 0 || max_size == 0 {
+        return 0;
+    }
+    let Some(end) = addr.checked_add(max_size) else {
+        return 0;
+    };
+    let mut cursor = addr;
+    while cursor < end {
+        let Ok(cursor_usize) = usize::try_from(cursor) else {
+            break;
+        };
+        let Some(info) = query(cursor_usize) else {
+            break;
+        };
+        if !info.committed || !is_readable_page_protection(info.protection) || info.region_size == 0
+        {
+            break;
+        }
+        let region_base = info.region_base as u64;
+        let Some(region_end) = region_base.checked_add(info.region_size as u64) else {
+            break;
+        };
+        if cursor < region_base || region_end <= cursor {
+            break;
+        }
+        cursor = region_end;
+    }
+    let len = cursor.min(end).saturating_sub(addr);
+    let max_isize = isize::MAX as u64;
+    len.min(max_isize) as usize
+}
+
 /// Verify that `[addr .. addr + size)` is completely covered by committed, CPU-writable guest
 /// virtual regions reported by `query`.
 pub(crate) fn is_committed_writable_guest_range(
@@ -616,6 +660,12 @@ impl UploadTracker {
                 if let (Some(backing), Some(host)) = (weak_backing.upgrade(), weak_host.upgrade()) {
                     if backing.is_destroyed() {
                         false
+                    } else if backing.layout.is_tiled()
+                        && !backing.has_pending_unpopulated()
+                        && !backing.ever_mapped.load(Ordering::Acquire)
+                        && backing.map_count.load(Ordering::Acquire) == 0
+                    {
+                        false
                     } else {
                         alive.push((backing, host));
                         true
@@ -648,7 +698,7 @@ impl UploadTracker {
             }
         }
         for (backing, host) in inline_snapshot {
-            match backing.upload_dirty_subresources(&host) {
+            match backing.upload_pending_subresources(&host) {
                 Ok(uploaded_bytes) => {
                     if uploaded_bytes > 0 {
                         buffers = buffers.saturating_add(1);

@@ -44,3 +44,7 @@ Adapted from Gantry (`tools/privacy_scan.py` and `tools/visual_check.py`, MIT Li
 ## Data & Test Assets
 
 No title files, firmware, shader dumps, or GPU captures exist in this repository. All test inputs are synthetic byte patterns, and the smoke compute shader in `nyxia-app` is hand-assembled from public AMD RDNA2 ISA documentation.
+
+## Hardware Addressing Specifications Referenced
+
+- AMD GFX10/RDNA2 non-XOR texture swizzle patterns and reverse-mip / packed mip-tail layout formulas in `crates/nyxia-d3d12/src/resource/gfx10_swizzle.rs` are clean-room Rust reimplementations derived from the public MIT-licensed AMD PAL `addrlib` specification (no third-party source files are copied or vendored).

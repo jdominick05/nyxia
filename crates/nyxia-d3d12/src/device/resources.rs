@@ -10,8 +10,7 @@ use crate::exports::{
 use crate::heap::{ID3D12Heap, new_memory_heap};
 use crate::resource::{
     GuestAllocation, ResourceHandle, XboxTextureGuestBacking, XboxTextureLayout,
-    compute_xbox_texture_layout, has_any_nonzero_byte, is_committed_readable_guest_range,
-    new_reserved_resource, new_resource,
+    compute_xbox_texture_layout, new_reserved_resource, new_resource,
     new_resource_with_guest_allocation_and_xbox_texture_backing,
 };
 use crate::trace::{
@@ -2214,8 +2213,12 @@ pub(super) fn resolve_or_create_xbox_texture(
         depth_or_array: key.depth_or_array,
         mip_levels: key.mip_levels,
     };
+    let is_non_writable = !tex_desc.usage.render_target
+        && !tex_desc.usage.depth_stencil
+        && !tex_desc.usage.unordered_access;
+    let is_linear_layout = is_linear_texture_layout(gantry_rd.layout);
     let backing = backing_spec.map(|(base_addr, layout, query)| {
-        let b = Arc::new(XboxTextureGuestBacking::new(
+        Arc::new(XboxTextureGuestBacking::new(
             base_addr,
             layout,
             query,
@@ -2223,38 +2226,21 @@ pub(super) fn resolve_or_create_xbox_texture(
             format,
             tex_id,
             tex_desc.initial_state,
-        ));
-        if !tex_desc.usage.render_target
-            && !tex_desc.usage.depth_stencil
-            && !tex_desc.usage.unordered_access
-            && is_linear_texture_layout(gantry_rd.layout)
-        {
-            state
-                .upload_tracker
-                .register_inline_xbox_texture(&state.host, &b);
-        }
-        b
+        ))
     });
     cache.insert(key, (entry, backing.clone()));
     // Release the inline cache mutex before submitting any GPU upload.
     drop(cache);
-    let uploaded = if let Some(ref b) = backing
-        && is_committed_readable_guest_range(
-            &b.query,
-            b.base_addr as u64,
-            b.layout.total_size as u64,
-        ) {
-        // SAFETY: `is_committed_readable_guest_range` verified that
-        // `[b.base_addr .. b.base_addr + b.layout.total_size)` is committed, readable, and
-        // bounded by `isize::MAX`.
-        let guest_bytes =
-            unsafe { std::slice::from_raw_parts(b.base_addr as *const u8, b.layout.total_size) };
-        if has_any_nonzero_byte(guest_bytes) {
-            let all_subs: Vec<usize> = (0..b.layout.subresources.len()).collect();
-            b.upload_subresources(&state.host, &all_subs).unwrap_or(0)
-        } else {
-            0
+    let uploaded = if let Some(ref b) = backing {
+        let up = b.upload_initial_or_mark_pending(&state.host, true, is_non_writable);
+        if is_non_writable
+            && (is_linear_layout || (b.layout.is_tiled() && b.has_pending_unpopulated()))
+        {
+            state
+                .upload_tracker
+                .register_inline_xbox_texture(&state.host, b);
         }
+        up
     } else {
         0
     };

@@ -9,8 +9,8 @@ use crate::heap::UavTextureSubresource;
 use crate::queue::new_command_queue_for_origin_with_descriptors;
 use crate::resource::{
     DualDepthUavState, GuestVaSync, ResourceHandle, XboxTextureGuestBacking,
-    compute_xbox_texture_layout, has_any_nonzero_byte, is_committed_readable_guest_range,
-    new_resource, new_resource_with_aliased_host_import, new_resource_with_drop_hook,
+    compute_xbox_texture_layout, is_committed_readable_guest_range, new_resource,
+    new_resource_with_aliased_host_import, new_resource_with_drop_hook,
     new_resource_with_dual_depth_uav, new_resource_with_external_host_import,
     new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
     new_resource_with_xbox_texture_backing,
@@ -2517,27 +2517,16 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
                         | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
                     == 0;
-                if allow_initial_upload
-                    && is_committed_readable_guest_range(
-                        &backing.query,
-                        backing.base_addr as u64,
-                        backing.layout.total_size as u64,
-                    )
-                {
-                    // SAFETY: `is_committed_readable_guest_range` verified that
-                    // `[backing.base_addr .. backing.base_addr + backing.layout.total_size)` is
-                    // committed, CPU-readable, and bounded by `isize::MAX`.
-                    let guest_bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            backing.base_addr as *const u8,
-                            backing.layout.total_size,
-                        )
-                    };
-                    if has_any_nonzero_byte(guest_bytes) {
-                        let all_subs: Vec<usize> = (0..backing.layout.subresources.len()).collect();
-                        let _ = backing.upload_subresources(&dev.state.host, &all_subs);
-                    }
-                }
+                let track_pending_if_zero = (rd.flags
+                    & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+                    == 0;
+                let _ = backing.upload_initial_or_mark_pending(
+                    &dev.state.host,
+                    allow_initial_upload,
+                    track_pending_if_zero,
+                );
                 let initial_sub0_state = backing.tracked_state(0).unwrap_or(tex_desc.initial_state);
                 let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
                     texture_addrs.remove(resource_location, tex_id);
