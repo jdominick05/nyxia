@@ -293,6 +293,7 @@ fn kernel_multi_run_query_protect_pin_and_placeholder_lifecycle() {
             region_size: alloc_size,
             committed: false,
             protection: PAGE_NOACCESS,
+            is_physical: false,
         })
     );
     assert!(kernel.query_virtual_allocation(base + alloc_size).is_none());
@@ -379,6 +380,7 @@ fn kernel_multi_run_query_protect_pin_and_placeholder_lifecycle() {
             region_size: 6 * page,
             committed: true,
             protection: PAGE_READONLY,
+            is_physical: false,
         })
     );
 
@@ -490,6 +492,7 @@ fn kernel_multi_run_query_protect_pin_and_placeholder_lifecycle() {
             region_size: alloc_size,
             committed: false,
             protection: PAGE_NOACCESS,
+            is_physical: false,
         })
     );
     assert!(kernel.virtual_free(ph, 0, MEM_RELEASE));
@@ -537,4 +540,92 @@ fn multi_million_page_reservation_queries_are_logarithmic() {
         elapsed < Duration::from_secs(2),
         "{queries} run_at queries over {page_count} pages took {elapsed:?}"
     );
+}
+
+#[test]
+fn query_virtual_allocation_distinguishes_mem_physical_from_ordinary_allocs() {
+    let temp = TempDir::new("kernel-vm-is-physical");
+    let vfs = Arc::new(LooseDirVfs::open(&temp.0).unwrap());
+    let kernel = KernelContext::new(vfs, default_memory().into(), default_clock().into());
+    let alloc_size = ALLOCATION_GRANULARITY * 2;
+
+    // Ordinary VirtualAlloc reports `is_physical == false`.
+    let regular = kernel.virtual_alloc(0, alloc_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert_ne!(regular, 0);
+    let reg_info = kernel
+        .query_virtual_allocation(regular)
+        .expect("regular allocation tracked");
+    assert!(!reg_info.is_physical);
+    assert!(reg_info.committed);
+    assert!(kernel.virtual_free(regular, 0, MEM_RELEASE));
+
+    // Direct `virtual_alloc_physical` (`MEM_PHYSICAL`) reports `is_physical == true`.
+    let phys = kernel.virtual_alloc_physical(0, alloc_size, MEM_PHYSICAL as u64);
+    assert_ne!(phys, 0);
+    let phys_info = kernel
+        .query_virtual_allocation(phys)
+        .expect("physical allocation tracked");
+    assert!(phys_info.is_physical);
+    assert!(!phys_info.committed);
+    assert!(kernel.virtual_free(phys, 0, MEM_RELEASE));
+
+    // Placeholder split: physical replacement reports `is_physical == true`, committed ordinary
+    // replacement reports `is_physical == false`, and reverting to placeholder resets to `false`.
+    let ph = kernel.virtual_alloc_placeholder(0, alloc_size, 0);
+    assert_ne!(ph, 0);
+    assert!(
+        !kernel
+            .query_virtual_allocation(ph)
+            .expect("placeholder tracked")
+            .is_physical
+    );
+    assert!(kernel.virtual_free(
+        ph,
+        ALLOCATION_GRANULARITY,
+        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+    ));
+    let ph_upper = ph + ALLOCATION_GRANULARITY;
+    assert_eq!(
+        kernel.virtual_replace_placeholder(
+            ph,
+            ALLOCATION_GRANULARITY,
+            MEM_RESERVE | MEM_PHYSICAL,
+            PAGE_NOACCESS,
+            MEM_PHYSICAL as u64,
+        ),
+        ph
+    );
+    assert_eq!(
+        kernel.virtual_replace_placeholder(
+            ph_upper,
+            ALLOCATION_GRANULARITY,
+            MEM_COMMIT,
+            PAGE_READWRITE,
+            0,
+        ),
+        ph_upper
+    );
+    assert!(
+        kernel
+            .query_virtual_allocation(ph)
+            .expect("physical placeholder replacement")
+            .is_physical
+    );
+    assert!(
+        !kernel
+            .query_virtual_allocation(ph_upper)
+            .expect("non-physical placeholder replacement")
+            .is_physical
+    );
+
+    assert!(kernel.virtual_free(ph, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+    assert!(
+        !kernel
+            .query_virtual_allocation(ph)
+            .expect("reverted placeholder")
+            .is_physical
+    );
+    assert!(kernel.virtual_free(ph_upper, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
+    assert!(kernel.virtual_free(ph, alloc_size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
+    assert!(kernel.virtual_free(ph, 0, MEM_RELEASE));
 }

@@ -8010,6 +8010,7 @@ fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
                 region_size: REGION_SIZE,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
         } else if addr == UNCOMMITTED_VA as usize {
             Some(GuestVirtualAllocation {
@@ -8019,6 +8020,7 @@ fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
                 region_size: PAGE_ALIGN,
                 committed: false,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
         } else if addr == GUARDED_VA as usize {
             Some(GuestVirtualAllocation {
@@ -8028,6 +8030,7 @@ fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
                 region_size: PAGE_ALIGN,
                 committed: true,
                 protection: PAGE_READWRITE | PAGE_GUARD,
+                is_physical: false,
             })
         } else if addr == NOACCESS_VA as usize {
             Some(GuestVirtualAllocation {
@@ -8037,6 +8040,7 @@ fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
                 region_size: PAGE_ALIGN,
                 committed: true,
                 protection: PAGE_NOACCESS,
+                is_physical: false,
             })
         } else if addr == UNALIGNED_REGION_VA as usize {
             Some(GuestVirtualAllocation {
@@ -8046,6 +8050,7 @@ fn xbox_uma_auto_import_on_view_va_miss_and_cleanup() {
                 region_size: PAGE_ALIGN,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
         } else {
             None
@@ -8343,6 +8348,7 @@ fn xbox_uma_auto_import_bounded_subrange_and_miss_reasons() {
                 region_size: ARENA_SIZE as usize,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
         } else {
             None

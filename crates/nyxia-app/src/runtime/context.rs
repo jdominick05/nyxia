@@ -37,6 +37,7 @@ pub(crate) fn kernel_virtual_allocation_query(
                 region_size: info.region_size,
                 committed: info.committed,
                 protection: info.protection,
+                is_physical: info.is_physical,
             })
     })
 }

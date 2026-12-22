@@ -2559,6 +2559,7 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
                 region_size: PAGE,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
         } else if va == uncommitted_va {
             Some(GuestVirtualAllocation {
@@ -2568,6 +2569,7 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
                 region_size: PAGE,
                 committed: false,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
         } else if va == unreadable_va {
             Some(GuestVirtualAllocation {
@@ -2577,6 +2579,7 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
                 region_size: PAGE,
                 committed: true,
                 protection: PAGE_NOACCESS,
+                is_physical: false,
             })
         } else {
             None
@@ -2927,6 +2930,7 @@ fn windows_cmdlist_does_not_auto_import_uma_and_wait_idle_failure_leaks_pin() {
                 region_size: PAGE,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
     });
 
@@ -3053,6 +3057,7 @@ fn xbox_cmdlist_uma_straddling_capped_window_and_span_enforcement() {
                 region_size: REGION_SIZE,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
     });
 
@@ -4052,6 +4057,7 @@ fn uma_auto_importer_clamps_windows_and_isolates_slab_ownership() {
             region_size: REGION_SIZE,
             committed: true,
             protection: PAGE_READWRITE,
+            is_physical: false,
         })
     });
     let host_impl = Arc::new(ReplayTestHost::new());
@@ -4714,6 +4720,7 @@ fn uma_auto_import_halves_failed_slab_and_clamps_to_host_max_buffer_bytes() {
                 region_size: REGION_SIZE,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
     });
 
@@ -4964,6 +4971,7 @@ fn uma_contiguous_committed_readable_span_coalesces_adjacent_runs() {
                     region_size: size as usize,
                     committed,
                     protection,
+                    is_physical: false,
                 },
             )
     });
@@ -5035,6 +5043,7 @@ fn uma_auto_importer_coalesces_multi_run_arena_for_buffer_and_slab() {
             region_size: RUN_SIZE,
             committed: true,
             protection: PAGE_READWRITE,
+            is_physical: false,
         })
     });
 
@@ -5425,6 +5434,7 @@ fn uma_import_overlap_fallback_creates_coherent_guest_va_sync_buffer_and_drops_s
                 region_size: ARENA_SIZE,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
     });
 
@@ -5652,6 +5662,7 @@ fn uma_no_import_align_fallback_cmdlist_ib_vb_root_cbv_and_sync() {
                 region_size: ARENA_SIZE,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
         } else if va == unreadable_va {
             Some(GuestVirtualAllocation {
@@ -5661,6 +5672,7 @@ fn uma_no_import_align_fallback_cmdlist_ib_vb_root_cbv_and_sync() {
                 region_size: PAGE,
                 committed: true,
                 protection: PAGE_NOACCESS,
+                is_physical: false,
             })
         } else {
             None
@@ -5930,6 +5942,7 @@ fn uma_import_unsupported_falls_back_immediately_without_bisection() {
                 region_size: ARENA_SIZE,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
     });
 
@@ -6124,6 +6137,7 @@ fn uma_fallback_caps_split_and_isolated_by_kind() {
                 region_size: ARENA_SIZE,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
     });
 
@@ -6861,6 +6875,7 @@ fn xbox_rectlist_instanced_expands_multi_slot_skips_per_instance_and_restores_vb
                 region_size: *s as usize,
                 committed: true,
                 protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
             })
     });
     let (host, buffer_addrs, cl, _pso) = make_topo_test_env(
@@ -7033,6 +7048,7 @@ fn xbox_rectlist_indexed_u16_and_u32_expands_with_base_vertex_and_restores_vb() 
                     region_size: *s as usize,
                     committed: true,
                     protection: 0x04,
+                    is_physical: false,
                 })
         });
         let (host, buffer_addrs, cl, _pso) = make_topo_test_env(
@@ -7177,6 +7193,7 @@ fn xbox_quadlist_indexed_u16_and_u32_expands_indices_and_restores_ib() {
                     region_size: ib_len,
                     committed: true,
                     protection: 0x04,
+                    is_physical: false,
                 },
             )
         });
@@ -7776,4 +7793,241 @@ fn cmdlist_queries_validate_bounds_types_and_record_pending_resolves() {
     assert_eq!(cl.state.snapshot_pending_query_resolves().len(), 1);
     unsafe { ((*cl.vtbl).clear_state)(cl_ptr, std::ptr::null_mut()) };
     assert!(cl.state.snapshot_pending_query_resolves().is_empty());
+}
+
+#[test]
+fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
+    use crate::resource::UploadTracker;
+
+    const ALIGN: usize = 64 * 1024;
+    const PAGE_READWRITE: u32 = 0x04;
+    const TOTAL_SIZE: usize = 2 * ALIGN; // [0..ALIGN) non-physical, [ALIGN..2*ALIGN) MEM_PHYSICAL
+
+    struct LivePin(Arc<AtomicUsize>);
+    impl Drop for LivePin {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    impl GuestMemoryPin for LivePin {}
+
+    struct LivePinner {
+        allow: Arc<AtomicBool>,
+        acquires: Arc<AtomicUsize>,
+        live: Arc<AtomicUsize>,
+    }
+    impl GuestMemoryPinner for LivePinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            if !self.allow.load(Ordering::Acquire) {
+                return None;
+            }
+            self.acquires.fetch_add(1, Ordering::AcqRel);
+            self.live.fetch_add(1, Ordering::AcqRel);
+            Some(Box::new(LivePin(Arc::clone(&self.live))))
+        }
+    }
+
+    let mut backing = vec![0u8; TOTAL_SIZE + ALIGN];
+    let base_va = (backing.as_ptr() as usize + (ALIGN - 1)) & !(ALIGN - 1);
+    let base_off = base_va - backing.as_ptr() as usize;
+    let phys_va = base_va + ALIGN;
+    let phys_off = base_off + ALIGN;
+    backing[base_off..base_off + 16].fill(0x21);
+    backing[phys_off + 64..phys_off + 72].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let phys_committed = Arc::new(AtomicBool::new(true));
+    let phys_committed_q = Arc::clone(&phys_committed);
+    let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+        if (base_va..phys_va).contains(&addr) {
+            Some(GuestVirtualAllocation {
+                allocation_base: base_va,
+                allocation_size: ALIGN,
+                region_base: base_va,
+                region_size: ALIGN,
+                committed: true,
+                protection: PAGE_READWRITE,
+                is_physical: false,
+            })
+        } else if (phys_va..phys_va + ALIGN).contains(&addr) {
+            Some(GuestVirtualAllocation {
+                allocation_base: phys_va,
+                allocation_size: ALIGN,
+                region_base: phys_va,
+                region_size: ALIGN,
+                committed: phys_committed_q.load(Ordering::Acquire),
+                protection: PAGE_READWRITE,
+                is_physical: true,
+            })
+        } else {
+            None
+        }
+    });
+
+    let make_host = |import_align: Option<u64>| {
+        let host = ReplayTestHost::new();
+        *host.import_align.lock().unwrap() = import_align;
+        Arc::new(host)
+    };
+
+    // 1. Without UploadTracker, physical range returns distinct `"physical_range"` token with
+    //    zero `import_host_buffer` calls and zero pins.
+    let no_tracker_host = make_host(Some(ALIGN as u64));
+    let no_tracker_acquires = Arc::new(AtomicUsize::new(0));
+    let no_tracker_live = Arc::new(AtomicUsize::new(0));
+    let no_tracker_uma = UmaAutoImporter::new(
+        no_tracker_host.clone(),
+        Arc::new(BufferAddressRegistry::default()),
+        Some(Arc::clone(&query)),
+        Some(Arc::new(LivePinner {
+            allow: Arc::new(AtomicBool::new(true)),
+            acquires: Arc::clone(&no_tracker_acquires),
+            live: Arc::clone(&no_tracker_live),
+        })),
+        true,
+    );
+    assert_eq!(
+        no_tracker_uma.resolve_or_auto_import_buffer((phys_va + 64) as u64, 128),
+        Err("physical_range")
+    );
+    assert_eq!(no_tracker_host.import_attempts.load(Ordering::Relaxed), 0);
+    assert_eq!(no_tracker_acquires.load(Ordering::Acquire), 0);
+    assert_eq!(no_tracker_live.load(Ordering::Acquire), 0);
+
+    // 2. With UploadTracker, physical range uses GuestVaSync with transient pinning:
+    //    zero `import_host_buffer`, zero permanent pins, syncs when mapped, skips when unmapped.
+    let host = make_host(Some(ALIGN as u64));
+    let tracker = Arc::new(UploadTracker::default());
+    let allow_pin = Arc::new(AtomicBool::new(true));
+    let acquires = Arc::new(AtomicUsize::new(0));
+    let live = Arc::new(AtomicUsize::new(0));
+    let pinner = Arc::new(LivePinner {
+        allow: Arc::clone(&allow_pin),
+        acquires: Arc::clone(&acquires),
+        live: Arc::clone(&live),
+    });
+    let uma = UmaAutoImporter::new(
+        host.clone(),
+        Arc::new(BufferAddressRegistry::default()),
+        Some(Arc::clone(&query)),
+        Some(pinner.clone()),
+        true,
+    )
+    .with_upload_tracker(Arc::clone(&tracker));
+
+    // `resolve_or_import_slab` refuses physical ranges cleanly without importing or pinning.
+    assert_eq!(uma.resolve_or_import_slab((phys_va + 64) as u64, 128), None);
+    assert_eq!(host.import_attempts.load(Ordering::Relaxed), 0);
+    assert_eq!(acquires.load(Ordering::Acquire), 0);
+    assert_eq!(live.load(Ordering::Acquire), 0);
+
+    let (phys_buf, phys_buf_off, phys_rem) = uma
+        .resolve_or_auto_import_buffer((phys_va + 64) as u64, 128)
+        .expect("physical range falls back to transient-pinned GuestVaSync");
+    assert_eq!(host.import_attempts.load(Ordering::Relaxed), 0);
+    assert_eq!(host.created_buffers.load(Ordering::Relaxed), 1);
+    assert_eq!(phys_buf_off, 64);
+    assert!(phys_rem >= 128);
+    // Transient initial-snapshot pin acquired once and immediately released (0 live pins).
+    assert_eq!(acquires.load(Ordering::Acquire), 1);
+    assert_eq!(live.load(Ordering::Acquire), 0);
+
+    let read_host = |h: &ReplayTestHost, buf: BufferId, off: u64, len: usize| {
+        let mut out = vec![0u8; len];
+        let mut mapped = h.map_buffer(buf, off, len as u64).unwrap();
+        mapped.read(0, &mut out).unwrap();
+        h.unmap_buffer(mapped);
+        out
+    };
+    assert_eq!(read_host(&host, phys_buf, 64, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // Mutate guest RAM -> flush acquires transient pin, syncs bytes, releases pin immediately.
+    backing[phys_off + 64..phys_off + 72].copy_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(acquires.load(Ordering::Acquire), 2);
+    assert_eq!(live.load(Ordering::Acquire), 0);
+    assert_eq!(read_host(&host, phys_buf, 64, 8), [9, 8, 7, 6, 5, 4, 3, 2]);
+
+    // Unmap physical range -> flush skips cleanly without faulting or holding pins.
+    phys_committed.store(false, Ordering::Release);
+    backing[phys_off + 64..phys_off + 72].copy_from_slice(&[0xEE; 8]);
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(live.load(Ordering::Acquire), 0);
+    assert_eq!(read_host(&host, phys_buf, 64, 8), [9, 8, 7, 6, 5, 4, 3, 2]);
+
+    // Remap physical range -> flush resumes syncing and releases transient pin immediately.
+    phys_committed.store(true, Ordering::Release);
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(acquires.load(Ordering::Acquire), 3);
+    assert_eq!(live.load(Ordering::Acquire), 0);
+    assert_eq!(read_host(&host, phys_buf, 64, 8), [0xEE; 8]);
+
+    // 3. Direct clamped-slab call touching physical memory returns `"physical_range"` with zero
+    //    imports or pins (guarding `[clamped_start .. clamped_end)` even when guest_va is non-physical).
+    {
+        let mut st = uma.imported_regions.lock().unwrap();
+        assert_eq!(
+            uma.try_import_clamped_slab_locked(
+                &mut st.slabs,
+                base_va,
+                64,
+                base_va as u64,
+                (phys_va + ALIGN) as u64,
+                ALIGN as u64,
+            ),
+            Err("physical_range")
+        );
+        assert_eq!(host.import_attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(live.load(Ordering::Acquire), 0);
+    }
+
+    // 4. Ordinary non-physical range adjacent to MEM_PHYSICAL STILL gets zero-copy import +
+    //    permanent pin unchanged (without coalescing into the adjacent physical arena).
+    let (reg_buf, reg_off, reg_rem) = uma
+        .resolve_or_auto_import_buffer(base_va as u64, 64)
+        .expect("adjacent non-physical range retains zero-copy import");
+    assert_eq!(host.import_attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(reg_off, 0);
+    assert_eq!(reg_rem, ALIGN as u64);
+    assert_eq!(live.load(Ordering::Acquire), 1);
+    let _ = reg_buf;
+
+    // 5. Request straddling non-physical into physical refuses import and adds ZERO permanent pins.
+    let (_straddle_buf, _, straddle_rem) = uma
+        .resolve_or_auto_import_buffer((phys_va - 16) as u64, 64)
+        .expect("straddling request falls back to transient-pinned GuestVaSync");
+    assert_eq!(host.import_attempts.load(Ordering::Relaxed), 1);
+    assert!(straddle_rem >= 64);
+    assert_eq!(live.load(Ordering::Acquire), 1);
+
+    drop(uma);
+    assert_eq!(live.load(Ordering::Acquire), 0);
+
+    // 6. `no_import_align` path (`import_alignment == None`) over MEM_PHYSICAL also uses
+    //    transient pinning (zero permanent pins).
+    let no_align_host = make_host(None);
+    let no_align_tracker = Arc::new(UploadTracker::default());
+    let no_align_live = Arc::new(AtomicUsize::new(0));
+    let no_align_acquires = Arc::new(AtomicUsize::new(0));
+    let no_align_uma = UmaAutoImporter::new(
+        no_align_host,
+        Arc::new(BufferAddressRegistry::default()),
+        Some(query),
+        Some(Arc::new(LivePinner {
+            allow: Arc::new(AtomicBool::new(true)),
+            acquires: Arc::clone(&no_align_acquires),
+            live: Arc::clone(&no_align_live),
+        })),
+        true,
+    )
+    .with_upload_tracker(Arc::clone(&no_align_tracker));
+    let _ = no_align_uma
+        .resolve_or_auto_import_buffer((phys_va + 64) as u64, 128)
+        .expect("no_import_align physical fallback succeeds");
+    assert_eq!(no_align_acquires.load(Ordering::Acquire), 1);
+    assert_eq!(no_align_live.load(Ordering::Acquire), 0);
+    no_align_tracker.flush_all_mapped().unwrap();
+    assert_eq!(no_align_acquires.load(Ordering::Acquire), 2);
+    assert_eq!(no_align_live.load(Ordering::Acquire), 0);
+    drop(no_align_uma);
 }

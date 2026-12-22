@@ -13,8 +13,8 @@ use gantry_host_api::{GpuError, GpuResult, HostGpu};
 use super::ResourceInner;
 use super::xbox_texture::{XboxTextureGuestBacking, XboxTextureStagingReaper};
 use crate::exports::{
-    DirtyPageTracker, GuestMemoryPin, GuestResourceAllocator, VirtualAllocationQueryCallback,
-    WatchedBufferMemory,
+    DirtyPageTracker, GuestMemoryPin, GuestMemoryPinner, GuestResourceAllocator,
+    VirtualAllocationQueryCallback, WatchedBufferMemory,
 };
 use crate::types::{D3D12_RANGE, is_linear_texture_layout};
 
@@ -555,6 +555,60 @@ pub(crate) fn is_committed_writable_guest_range(
     is_committed_guest_range_with(query, addr, size, is_writable_page_protection)
 }
 
+/// Return `true` if any tracked guest virtual allocation overlapping `[addr .. addr + size)` is
+/// backed by a `MEM_PHYSICAL` reservation (`info.is_physical == true`).
+///
+/// Walks the tracked allocation runs covering `[addr .. addr + size)` without requiring every
+/// intermediate page to be committed or readable, so a range crossing from an ordinary allocation
+/// into a (committed or uncommitted) `MEM_PHYSICAL` reservation still returns `true`.
+pub(crate) fn range_touches_physical_allocation(
+    query: &VirtualAllocationQueryCallback,
+    addr: u64,
+    size: u64,
+) -> bool {
+    if addr == 0 || size == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(size) else {
+        return false;
+    };
+    let mut cursor = addr;
+    while cursor < end {
+        let Ok(cursor_usize) = usize::try_from(cursor) else {
+            return false;
+        };
+        let Some(info) = query(cursor_usize) else {
+            return false;
+        };
+        if info.is_physical {
+            return true;
+        }
+        let region_base = info.region_base as u64;
+        let next = match region_base.checked_add(info.region_size as u64) {
+            Some(region_end)
+                if info.region_size != 0 && cursor >= region_base && region_end > cursor =>
+            {
+                region_end
+            }
+            _ => {
+                let alloc_base = info.allocation_base as u64;
+                match alloc_base.checked_add(info.allocation_size as u64) {
+                    Some(alloc_end)
+                        if info.allocation_size != 0
+                            && cursor >= alloc_base
+                            && alloc_end > cursor =>
+                    {
+                        alloc_end
+                    }
+                    _ => return false,
+                }
+            }
+        };
+        cursor = next;
+    }
+    false
+}
+
 /// Non-owning guest UMA virtual-memory range synchronized into a host `Upload` buffer on submit.
 pub(crate) struct GuestVaSync {
     pub(super) addr: usize,
@@ -565,11 +619,26 @@ pub(crate) struct GuestVaSync {
     /// Optional lifetime pin keeping `[addr .. addr + size)` committed and readable until after
     /// `ResourceInner::drop` destroys the host buffer (or leaked on `wait_idle()` failure).
     _pin: Option<Box<dyn GuestMemoryPin>>,
+    /// Optional pinner used for short-lived per-flush pins when `_pin` is `None` (e.g.
+    /// `MEM_PHYSICAL` ranges that must remain remappable via `UpdatePageMappingsX`).
+    pub(super) transient_pinner: Option<Arc<dyn GuestMemoryPinner>>,
 }
 
 impl GuestVaSync {
     /// Create a new guest-VA sync source covering `[addr .. addr + size)`.
+    #[cfg(test)]
     pub(crate) fn new(addr: usize, size: usize, query: VirtualAllocationQueryCallback) -> Self {
+        Self::with_transient_pinner(addr, size, query, None)
+    }
+
+    /// Create a new guest-VA sync source covering `[addr .. addr + size)` with an optional
+    /// transient per-flush pinner and no permanent pin.
+    pub(crate) fn with_transient_pinner(
+        addr: usize,
+        size: usize,
+        query: VirtualAllocationQueryCallback,
+        transient_pinner: Option<Arc<dyn GuestMemoryPinner>>,
+    ) -> Self {
         Self {
             addr,
             size,
@@ -577,6 +646,7 @@ impl GuestVaSync {
             last_flushed: Mutex::new(None),
             clean_submit_streak: AtomicU32::new(0),
             _pin: None,
+            transient_pinner,
         }
     }
 
@@ -584,11 +654,26 @@ impl GuestVaSync {
     /// host buffer at creation time.
     ///
     /// Falls back to an unseeded snapshot (`None`) when `initial.len() != size`.
+    #[cfg(test)]
     pub(crate) fn with_initial(
         addr: usize,
         size: usize,
         query: VirtualAllocationQueryCallback,
         initial: Vec<u8>,
+    ) -> Self {
+        Self::with_initial_and_transient_pinner(addr, size, query, initial, None)
+    }
+
+    /// Create a new guest-VA sync source pre-seeded with `initial` bytes and an optional transient
+    /// per-flush pinner (holding no permanent lifetime pin).
+    ///
+    /// Falls back to an unseeded snapshot (`None`) when `initial.len() != size`.
+    pub(crate) fn with_initial_and_transient_pinner(
+        addr: usize,
+        size: usize,
+        query: VirtualAllocationQueryCallback,
+        initial: Vec<u8>,
+        transient_pinner: Option<Arc<dyn GuestMemoryPinner>>,
     ) -> Self {
         let last_flushed = (initial.len() == size).then_some(initial);
         if let Some(buf) = last_flushed.as_ref() {
@@ -602,6 +687,7 @@ impl GuestVaSync {
             last_flushed: Mutex::new(last_flushed),
             clean_submit_streak: AtomicU32::new(0),
             _pin: None,
+            transient_pinner,
         }
     }
 
@@ -627,7 +713,14 @@ impl GuestVaSync {
             last_flushed: Mutex::new(last_flushed),
             clean_submit_streak: AtomicU32::new(0),
             _pin: Some(pin),
+            transient_pinner: None,
         }
+    }
+
+    /// Return `true` when this sync source owns a permanent lifetime pin.
+    #[inline]
+    pub(crate) fn has_lifetime_pin(&self) -> bool {
+        self._pin.is_some()
     }
 
     /// Return the number of consecutive clean compares since the last upload or `Map`/`Unmap`.

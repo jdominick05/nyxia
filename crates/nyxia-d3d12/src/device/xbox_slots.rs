@@ -13,7 +13,7 @@ use crate::resource::{
     new_resource_with_aliased_host_import, new_resource_with_drop_hook,
     new_resource_with_dual_depth_uav, new_resource_with_external_host_import,
     new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
-    new_resource_with_xbox_texture_backing,
+    new_resource_with_xbox_texture_backing, range_touches_physical_allocation,
 };
 use crate::trace::{
     CreateResourceFailureDiag, DepthUavViewDiag, ResourceHeapDiag, ResourceInitialSpecDiag,
@@ -2208,10 +2208,13 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     memory: MemoryClass::Upload,
                     ..buf_desc
                 };
-                if let Some((slab_buf_id, slab_offset)) = dev
-                    .state
-                    .uma_importer
-                    .resolve_or_import_slab(resource_location, rd.width)
+                let req_touches_physical =
+                    range_touches_physical_allocation(&query, resource_location, rd.width);
+                if !req_touches_physical
+                    && let Some((slab_buf_id, slab_offset)) = dev
+                        .state
+                        .uma_importer
+                        .resolve_or_import_slab(resource_location, rd.width)
                 {
                     // Do not insert `(resource_location, rd.width, slab_buf_id)` into
                     // `buffer_addrs`: `UmaAutoImporter` already registered the covering
@@ -2232,13 +2235,21 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         Arc::clone(&dev.state.uma_importer) as Arc<dyn std::any::Any + Send + Sync>,
                     )
                 } else {
-                    let import_size = compute_placed_buffer_import_size(
-                        resource_location,
-                        rd.width,
-                        dev.state.host.host_memory_import_alignment(),
-                    )
-                    .filter(|&size| {
-                        is_committed_readable_guest_range(&query, resource_location, size)
+                    let candidate_import_size = (!req_touches_physical)
+                        .then(|| {
+                            compute_placed_buffer_import_size(
+                                resource_location,
+                                rd.width,
+                                dev.state.host.host_memory_import_alignment(),
+                            )
+                        })
+                        .flatten();
+                    let import_touches_physical = candidate_import_size.is_some_and(|size| {
+                        range_touches_physical_allocation(&query, resource_location, size)
+                    });
+                    let import_size = candidate_import_size.filter(|&size| {
+                        !import_touches_physical
+                            && is_committed_readable_guest_range(&query, resource_location, size)
                     });
                     let imported_tuple = if let Some(import_size) = import_size {
                         if let Some(range_guard) = dev
@@ -2317,8 +2328,63 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                 );
                             }
                         };
+                        let use_transient_pinner = req_touches_physical || import_touches_physical;
+                        let initial_bytes: Option<Vec<u8>> = if is_committed_readable_guest_range(
+                            &query,
+                            resource_location,
+                            rd.width,
+                        ) {
+                            if use_transient_pinner
+                                && let Some(pinner) = dev.state.memory_pinner.as_ref()
+                            {
+                                // Hold a short-lived transient pin across the initial snapshot
+                                // read and drop it BEFORE mapping/uploading to the host buffer.
+                                if let Some(transient_pin) = pinner
+                                    .pin_readable(resource_location as usize, rd.width as usize)
+                                {
+                                    let bytes = if is_committed_readable_guest_range(
+                                        &query,
+                                        resource_location,
+                                        rd.width,
+                                    ) {
+                                        // SAFETY: `transient_pin` keeps
+                                        // `[resource_location .. resource_location + rd.width)`
+                                        // committed and CPU-readable, and
+                                        // `is_committed_readable_guest_range` verified the span.
+                                        let src = unsafe {
+                                            std::slice::from_raw_parts(
+                                                resource_location as usize as *const u8,
+                                                rd.width as usize,
+                                            )
+                                        };
+                                        Some(src.to_vec())
+                                    } else {
+                                        None
+                                    };
+                                    drop(transient_pin);
+                                    bytes
+                                } else {
+                                    None
+                                }
+                            } else {
+                                // SAFETY: `is_committed_readable_guest_range` verified that
+                                // `[resource_location .. resource_location + rd.width)` is
+                                // committed, CPU-readable, and fits in `usize`.
+                                let src = unsafe {
+                                    std::slice::from_raw_parts(
+                                        resource_location as usize as *const u8,
+                                        rd.width as usize,
+                                    )
+                                };
+                                // Snapshot once so `last_flushed` matches the exact bytes uploaded
+                                // to host even if the guest mutates `resource_location` concurrently.
+                                Some(src.to_vec())
+                            }
+                        } else {
+                            None
+                        };
                         let mut initial_snapshot = None;
-                        if is_committed_readable_guest_range(&query, resource_location, rd.width) {
+                        if let Some(initial) = initial_bytes {
                             let mut mapped = match dev.state.host.map_buffer(buf_id, 0, rd.width) {
                                 Ok(m) => m,
                                 Err(error) => {
@@ -2332,18 +2398,6 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                     );
                                 }
                             };
-                            // SAFETY: `is_committed_readable_guest_range` verified that
-                            // `[resource_location .. resource_location + rd.width)` is committed,
-                            // CPU-readable, and fits in `usize`.
-                            let src = unsafe {
-                                std::slice::from_raw_parts(
-                                    resource_location as usize as *const u8,
-                                    rd.width as usize,
-                                )
-                            };
-                            // Snapshot once so `last_flushed` matches the exact bytes uploaded to host
-                            // even if the guest mutates `resource_location` concurrently.
-                            let initial = src.to_vec();
                             let write_res = mapped.write(0, &initial);
                             dev.state.host.unmap_buffer(mapped);
                             if let Err(error) = write_res {
@@ -2362,17 +2416,22 @@ unsafe fn xbox_create_placed_resource_x_inner(
                             .buffer_addrs
                             .insert(resource_location, rd.width, buf_id);
                         trace.backing = "buffer-upload-sync";
+                        let transient_pinner = use_transient_pinner
+                            .then(|| dev.state.memory_pinner.clone())
+                            .flatten();
                         let guest_va_sync = match initial_snapshot {
-                            Some(initial) => GuestVaSync::with_initial(
+                            Some(initial) => GuestVaSync::with_initial_and_transient_pinner(
                                 resource_location as usize,
                                 rd.width as usize,
                                 query,
                                 initial,
+                                transient_pinner,
                             ),
-                            None => GuestVaSync::new(
+                            None => GuestVaSync::with_transient_pinner(
                                 resource_location as usize,
                                 rd.width as usize,
                                 query,
+                                transient_pinner,
                             ),
                         };
                         new_resource_with_guest_va_sync(
@@ -2796,6 +2855,7 @@ unsafe fn xbox_create_committed_resource3_inner(
             &dev.state.host,
             allocator,
             &dev.state.active_host_imports,
+            dev.state.virtual_allocation_query.as_ref(),
             &buf_desc,
             footprint,
             attributes,

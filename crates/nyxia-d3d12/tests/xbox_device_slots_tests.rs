@@ -3251,6 +3251,7 @@ mod uma_placed_sync_tests {
                     region_size: size,
                     committed: committed.load(Ordering::Acquire),
                     protection,
+                    is_physical: false,
                 })
             } else {
                 None
@@ -3533,6 +3534,7 @@ mod uma_placed_sync_tests {
                     region_size: 4096,
                     committed: true,
                     protection: PAGE_READWRITE,
+                    is_physical: false,
                 })
             } else if addr >= base + 4096 && addr < base + 8192 {
                 Some(GuestVirtualAllocation {
@@ -3542,6 +3544,7 @@ mod uma_placed_sync_tests {
                     region_size: 4096,
                     committed: false,
                     protection: PAGE_READWRITE,
+                    is_physical: false,
                 })
             } else {
                 None
@@ -4349,6 +4352,174 @@ mod uma_placed_sync_tests {
         assert_eq!(unsafe { release_com(srv_heap) }, 0);
         assert_eq!(unsafe { release_com(rtv_heap) }, 0);
         assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+    }
+
+    #[test]
+    fn create_placed_resource_x_physical_range_skips_import_and_uses_transient_pin() {
+        let guest = AlignedGuestBuf::new(16_384); // 4 pages of 4 KiB
+        let phys_addr = guest.addr();
+        let reg_addr = guest.addr() + 8192;
+        guest.write_bytes(0, &[0x3Au8; 128]);
+        guest.write_bytes(8192, &[0x7Bu8; 128]);
+
+        let phys_committed = Arc::new(AtomicBool::new(true));
+        let phys_committed_q = Arc::clone(&phys_committed);
+        // Layout:
+        // [phys_addr .. phys_addr + 8192): MEM_PHYSICAL (is_physical: true)
+        // [reg_addr  .. reg_addr  + 8192): ordinary VirtualAlloc (is_physical: false)
+        let query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+            if addr >= phys_addr && addr < phys_addr + 8192 {
+                Some(GuestVirtualAllocation {
+                    allocation_base: phys_addr,
+                    allocation_size: 8192,
+                    region_base: phys_addr,
+                    region_size: 8192,
+                    committed: phys_committed_q.load(Ordering::Acquire),
+                    protection: PAGE_READWRITE,
+                    is_physical: true,
+                })
+            } else if addr >= reg_addr && addr < reg_addr + 8192 {
+                Some(GuestVirtualAllocation {
+                    allocation_base: reg_addr,
+                    allocation_size: 8192,
+                    region_base: reg_addr,
+                    region_size: 8192,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                    is_physical: false,
+                })
+            } else {
+                None
+            }
+        });
+
+        let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
+        let pin_events = Arc::new(Mutex::new(Vec::new()));
+        let pinner = TestMemoryPinner::new(true, Arc::clone(&pin_events));
+        let dev_ptr = create_xbox_dev(
+            Arc::clone(&host),
+            Some(query),
+            Some(Arc::clone(&pinner) as Arc<dyn GuestMemoryPinner>),
+        );
+
+        let live_pins = |events: &Arc<Mutex<Vec<String>>>| -> isize {
+            let ev = events.lock().unwrap();
+            let acq = ev.iter().filter(|e| e.starts_with("pin:")).count() as isize;
+            let drp = ev.iter().filter(|e| e.starts_with("pin_drop:")).count() as isize;
+            acq - drp
+        };
+
+        // 1. Placed buffer over MEM_PHYSICAL: never calls `import_host_buffer`, holds 0 permanent
+        //    pins, copies initial bytes under transient pin, syncs mutations, skips when unmapped.
+        let rd_phys = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let phys_res_ptr = unsafe { call_slot133(dev_ptr, phys_addr as u64, &rd_phys) };
+        assert!(host.import_calls.lock().unwrap().is_empty());
+        assert_eq!(host.create_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            host.create_calls.lock().unwrap()[0].memory,
+            MemoryClass::Upload
+        );
+        // Transient pin acquired for initial snapshot and immediately released (0 live pins).
+        assert_eq!(live_pins(&pin_events), 0);
+        assert_eq!(
+            pin_events.lock().unwrap().as_slice(),
+            &[format!("pin:{phys_addr:#x}"), "pin_drop:4096".to_string()]
+        );
+
+        let phys_res = unsafe { &*(phys_res_ptr as *const ID3D12Resource) };
+        let ResourceHandle::Buffer(phys_buf_id) = phys_res.state.inner.handle else {
+            panic!("expected buffer");
+        };
+        assert_eq!(&host.buffer_bytes(phys_buf_id)[..128], &[0x3Au8; 128]);
+
+        // Mutate guest RAM -> flush acquires transient pin, syncs bytes, releases pin immediately.
+        guest.write_bytes(0, &[0x9Cu8; 128]);
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        dev.state.upload_tracker.flush_all_mapped().unwrap();
+        assert_eq!(live_pins(&pin_events), 0);
+        assert_eq!(&host.buffer_bytes(phys_buf_id)[..128], &[0x9Cu8; 128]);
+
+        // Unmap physical range (via query or pinner rejection) -> flush skips cleanly.
+        phys_committed.store(false, Ordering::Release);
+        guest.write_bytes(0, &[0xDDu8; 128]);
+        dev.state.upload_tracker.flush_all_mapped().unwrap();
+        assert_eq!(live_pins(&pin_events), 0);
+        assert_eq!(&host.buffer_bytes(phys_buf_id)[..128], &[0x9Cu8; 128]);
+
+        phys_committed.store(true, Ordering::Release);
+        pinner.allow.store(false, Ordering::Release);
+        dev.state.upload_tracker.flush_all_mapped().unwrap();
+        assert_eq!(live_pins(&pin_events), 0);
+        assert_eq!(&host.buffer_bytes(phys_buf_id)[..128], &[0x9Cu8; 128]);
+
+        // Remap -> flush resumes syncing and immediately releases transient pin.
+        pinner.allow.store(true, Ordering::Release);
+        dev.state.upload_tracker.flush_all_mapped().unwrap();
+        assert_eq!(live_pins(&pin_events), 0);
+        assert_eq!(&host.buffer_bytes(phys_buf_id)[..128], &[0xDDu8; 128]);
+
+        // 2. Ordinary non-physical placed buffer on the same device still uses zero-copy
+        //    `import_host_buffer` + permanent pin unchanged.
+        let rd_reg = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
+        let reg_res_ptr = unsafe { call_slot133(dev_ptr, reg_addr as u64, &rd_reg) };
+        assert_eq!(host.import_calls.lock().unwrap().len(), 1);
+        assert_eq!(host.import_calls.lock().unwrap()[0].1, reg_addr);
+        assert_eq!(live_pins(&pin_events), 1);
+
+        assert_eq!(unsafe { release_com(phys_res_ptr) }, 0);
+        assert_eq!(unsafe { release_com(reg_res_ptr) }, 0);
+        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
+        assert_eq!(live_pins(&pin_events), 0);
+
+        // 3. Rounding-up tail guard: a non-physical buffer whose rounded `import_size` extends
+        //    into an adjacent `MEM_PHYSICAL` allocation must NOT call `import_host_buffer` or
+        //    hold a permanent pin.
+        let tail_guest = AlignedGuestBuf::new(16_384);
+        let tail_non_phys = tail_guest.addr();
+        let tail_phys = tail_guest.addr() + 4096;
+        tail_guest.write_bytes(0, &[0x44u8; 256]);
+        let tail_query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+            if addr >= tail_non_phys && addr < tail_phys {
+                Some(GuestVirtualAllocation {
+                    allocation_base: tail_non_phys,
+                    allocation_size: 4096,
+                    region_base: tail_non_phys,
+                    region_size: 4096,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                    is_physical: false,
+                })
+            } else if addr >= tail_phys && addr < tail_non_phys + 16_384 {
+                Some(GuestVirtualAllocation {
+                    allocation_base: tail_phys,
+                    allocation_size: 12_288,
+                    region_base: tail_phys,
+                    region_size: 12_288,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                    is_physical: true,
+                })
+            } else {
+                None
+            }
+        });
+        // Alignment 8192 forces `import_size` for a 256-byte buffer at `tail_non_phys` to round
+        // up to 8192, straddling into `tail_phys` (`is_physical: true`).
+        let tail_host = Arc::new(UmaRecordingHost::new(Some(8192)));
+        let tail_events = Arc::new(Mutex::new(Vec::new()));
+        let tail_pinner = TestMemoryPinner::new(true, Arc::clone(&tail_events));
+        let tail_dev = create_xbox_dev(
+            Arc::clone(&tail_host),
+            Some(tail_query),
+            Some(tail_pinner as Arc<dyn GuestMemoryPinner>),
+        );
+        let rd_small = D3D12_RESOURCE_DESC::buffer(256, D3D12_RESOURCE_FLAG_NONE);
+        let tail_res = unsafe { call_slot133(tail_dev, tail_non_phys as u64, &rd_small) };
+        assert!(tail_host.import_calls.lock().unwrap().is_empty());
+        assert_eq!(tail_host.create_calls.lock().unwrap().len(), 1);
+        assert_eq!(live_pins(&tail_events), 0);
+        assert_eq!(unsafe { release_com(tail_res) }, 0);
+        assert_eq!(unsafe { release_com(tail_dev) }, 0);
     }
 }
 

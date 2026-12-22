@@ -2,6 +2,7 @@
 
 use crate::resource::{
     ResourceInner, is_committed_readable_guest_range, is_readable_page_protection,
+    range_touches_physical_allocation,
 };
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{BufferId, GpuError, HostGpu};
@@ -238,7 +239,9 @@ pub(crate) fn contiguous_committed_readable_span(
         if next_start != span_end || next_end <= span_end {
             break;
         }
-        if span_end >= req_end && next_end.saturating_sub(span_start) > limit {
+        if span_end >= req_end
+            && (next.is_physical != info.is_physical || next_end.saturating_sub(span_start) > limit)
+        {
             break;
         }
         span_end = next_end;
@@ -261,6 +264,7 @@ pub(crate) fn contiguous_committed_readable_span(
             || !is_readable_page_protection(prev.protection)
             || prev.region_base == 0
             || prev.region_size == 0
+            || prev.is_physical != info.is_physical
         {
             break;
         }
@@ -437,8 +441,8 @@ pub struct UmaAutoImporter {
     pub(super) upload_tracker: Option<Arc<crate::resource::UploadTracker>>,
     /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss, paired
     /// with their base/size, lifetime pins, and non-overlap range reservations, plus bounded
-    /// `GuestVaSync` fallback buffers for `import_overlap`, `no_import_align`, and
-    /// `import_unsupported` spans. Also serializes concurrent auto-imports.
+    /// `GuestVaSync` fallback buffers for `import_overlap`, `no_import_align`,
+    /// `import_unsupported`, and `physical_range` spans. Also serializes concurrent auto-imports.
     pub(super) imported_regions: Mutex<UmaImporterState>,
 }
 
@@ -484,8 +488,8 @@ impl UmaAutoImporter {
     }
 
     /// Share the device-level [`crate::resource::UploadTracker`] so `import_overlap`,
-    /// `no_import_align`, and `import_unsupported` spans can fall back to bounded, coherent
-    /// `GuestVaSync` upload buffers.
+    /// `no_import_align`, `import_unsupported`, and `physical_range` spans can fall back to
+    /// bounded, coherent `GuestVaSync` upload buffers.
     pub(crate) fn with_upload_tracker(
         mut self,
         upload_tracker: Arc<crate::resource::UploadTracker>,
@@ -522,7 +526,7 @@ impl UmaAutoImporter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_import_clamped_slab_locked(
+    pub(super) fn try_import_clamped_slab_locked(
         &self,
         imported: &mut Vec<ImportedUmaSlab>,
         guest_va_usize: usize,
@@ -588,6 +592,14 @@ impl UmaAutoImporter {
             let clamped_start = clamped_start_usize as u64;
             let clamped_end = clamped_end_usize as u64;
             let clamped_size = clamped_size_usize as u64;
+            // Never permanently pin or call `import_host_buffer` on any clamped slab that touches
+            // a `MEM_PHYSICAL` reservation (pages must stay remappable via `UpdatePageMappingsX`).
+            if let Some(query) = self.virtual_allocation_query.as_ref()
+                && range_touches_physical_allocation(query, clamped_start, clamped_size)
+            {
+                drop(range_guard);
+                return Err("physical_range");
+            }
             let Some(pin) = pinner.pin_readable(clamped_start_usize, clamped_size_usize) else {
                 drop(range_guard);
                 return Err("pin_failed");
@@ -726,6 +738,7 @@ impl UmaAutoImporter {
         if new_total > total_cap {
             return Err(reason);
         }
+        let touches_physical = range_touches_physical_allocation(query, fb_start, fb_size);
         // Pin readable BEFORE reading guest RAM or constructing `GuestVaSync`.
         let Some(pin) = pinner.pin_readable(fb_start_usize, fb_size_usize) else {
             return Err("pin_failed");
@@ -734,6 +747,19 @@ impl UmaAutoImporter {
             drop(pin);
             return Err("unreadable");
         }
+        // SAFETY: `pin` keeps `[fb_start_usize .. fb_start_usize + fb_size_usize)` committed and
+        // CPU-readable, and `is_committed_readable_guest_range` verified the entire span.
+        let initial =
+            unsafe { std::slice::from_raw_parts(fb_start_usize as *const u8, fb_size_usize) }
+                .to_vec();
+        let retained_pin = if touches_physical {
+            // Release the transient pin immediately after snapshotting guest RAM (before host
+            // buffer creation, mapping, or upload) so `MEM_PHYSICAL` ranges stay remappable.
+            drop(pin);
+            None
+        } else {
+            Some(pin)
+        };
         let desc_usage = BufferUsage {
             copy_source: true,
             copy_dest: true,
@@ -746,33 +772,37 @@ impl UmaAutoImporter {
         };
         let desc = BufferDesc::new(fb_size, desc_usage).in_memory(MemoryClass::Upload);
         let Ok(buf_id) = self.host.create_buffer(&desc) else {
-            drop(pin);
+            drop(retained_pin);
             return Err("import_failed");
         };
         let Ok(mut mapped) = self.host.map_buffer(buf_id, 0, fb_size) else {
             self.host.destroy_buffer(buf_id);
-            drop(pin);
+            drop(retained_pin);
             return Err("import_failed");
         };
-        // SAFETY: `pin` keeps `[fb_start_usize .. fb_start_usize + fb_size_usize)` committed and
-        // CPU-readable, and `is_committed_readable_guest_range` verified the entire span.
-        let initial =
-            unsafe { std::slice::from_raw_parts(fb_start_usize as *const u8, fb_size_usize) }
-                .to_vec();
         let write_res = mapped.write(0, &initial);
         self.host.unmap_buffer(mapped);
         if write_res.is_err() {
             self.host.destroy_buffer(buf_id);
-            drop(pin);
+            drop(retained_pin);
             return Err("import_failed");
         }
-        let guest_va_sync = crate::resource::GuestVaSync::with_initial_and_pin(
-            fb_start_usize,
-            fb_size_usize,
-            Arc::clone(query),
-            initial,
-            pin,
-        );
+        let guest_va_sync = match retained_pin {
+            Some(pin) => crate::resource::GuestVaSync::with_initial_and_pin(
+                fb_start_usize,
+                fb_size_usize,
+                Arc::clone(query),
+                initial,
+                pin,
+            ),
+            None => crate::resource::GuestVaSync::with_initial_and_transient_pinner(
+                fb_start_usize,
+                fb_size_usize,
+                Arc::clone(query),
+                initial,
+                Some(Arc::clone(pinner)),
+            ),
+        };
         let resource_inner = crate::resource::new_guest_va_sync_buffer_inner(
             Arc::clone(&self.host),
             buf_id,
@@ -797,6 +827,87 @@ impl UmaAutoImporter {
         self.buffer_addrs.insert(fb_start, fb_size, buf_id);
         crate::trace::trace_uma_overlap_fallback(fb_size);
         Ok((fb_start, fb_size, buf_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_guest_va_sync_fallback<T: Copy>(
+        &self,
+        guest_va: u64,
+        min_span: u64,
+        require_full_span: bool,
+        span_base: u64,
+        span_size: u64,
+        existing: Option<(T, u64)>,
+        query: &crate::exports::VirtualAllocationQueryCallback,
+        reason: &'static str,
+        resolve_covering: impl Fn(&BufferAddressRegistry, &dyn HostGpu, u64, u64) -> Option<(T, u64)>,
+        resolve_any: impl Fn(&BufferAddressRegistry, &dyn HostGpu, u64) -> Option<(T, u64)>,
+    ) -> Result<(T, u64), &'static str> {
+        let fallback_existing = |err: &'static str| {
+            if require_full_span {
+                if existing.is_some() {
+                    Err("span_exceeds_buffer")
+                } else {
+                    Err(err)
+                }
+            } else if let Some(ex) = existing {
+                Ok(ex)
+            } else {
+                Err(err)
+            }
+        };
+        if self.upload_tracker.is_none() {
+            return fallback_existing(reason);
+        }
+        let span_end = span_base.saturating_add(span_size);
+        let span_rem = span_end.saturating_sub(guest_va);
+        if require_full_span && span_rem < min_span {
+            return Err("span_exceeds_buffer");
+        }
+        if let Some((_, existing_rem)) = existing
+            && span_rem <= existing_rem
+        {
+            return if require_full_span {
+                Err("span_exceeds_buffer")
+            } else {
+                Ok(existing.expect("checked Some"))
+            };
+        }
+        let clamp_min_len = if require_full_span {
+            min_span
+        } else {
+            min_span.min(span_rem).max(1)
+        };
+        let mut state = self
+            .imported_regions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(res) =
+            resolve_covering(&self.buffer_addrs, &*self.host, guest_va, clamp_min_len)
+        {
+            return Ok(res);
+        }
+        if self
+            .try_create_guest_va_sync_fallback_locked(
+                &mut state,
+                guest_va,
+                clamp_min_len,
+                query,
+                reason,
+            )
+            .is_err()
+        {
+            return fallback_existing(reason);
+        }
+        drop(state);
+        if require_full_span {
+            resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
+                .ok_or("span_exceeds_buffer")
+        } else {
+            resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
+                .or_else(|| resolve_any(&self.buffer_addrs, &*self.host, guest_va))
+                .ok_or("import_failed")
+        }
     }
 
     pub(super) fn ensure_imported<T: Copy>(
@@ -850,58 +961,18 @@ impl UmaAutoImporter {
             .host_memory_import_alignment()
             .filter(|&a| a != 0 && a.is_power_of_two())
         else {
-            if self.upload_tracker.is_none() {
-                return fallback_existing("no_import_align");
-            }
-            let span_end = span_base.saturating_add(span_size);
-            let span_rem = span_end.saturating_sub(guest_va);
-            if require_full_span && span_rem < min_span {
-                return Err("span_exceeds_buffer");
-            }
-            if let Some((_, existing_rem)) = existing
-                && span_rem <= existing_rem
-            {
-                return if require_full_span {
-                    Err("span_exceeds_buffer")
-                } else {
-                    Ok(existing.expect("checked Some"))
-                };
-            }
-            let clamp_min_len = if require_full_span {
-                min_span
-            } else {
-                min_span.min(span_rem).max(1)
-            };
-            let mut state = self
-                .imported_regions
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(res) =
-                resolve_covering(&self.buffer_addrs, &*self.host, guest_va, clamp_min_len)
-            {
-                return Ok(res);
-            }
-            if self
-                .try_create_guest_va_sync_fallback_locked(
-                    &mut state,
-                    guest_va,
-                    clamp_min_len,
-                    query,
-                    "no_import_align",
-                )
-                .is_err()
-            {
-                return fallback_existing("no_import_align");
-            }
-            drop(state);
-            return if require_full_span {
-                resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
-                    .ok_or("span_exceeds_buffer")
-            } else {
-                resolve_covering(&self.buffer_addrs, &*self.host, guest_va, min_span)
-                    .or_else(|| resolve_any(&self.buffer_addrs, &*self.host, guest_va))
-                    .ok_or("import_failed")
-            };
+            return self.ensure_guest_va_sync_fallback(
+                guest_va,
+                min_span,
+                require_full_span,
+                span_base,
+                span_size,
+                existing,
+                query,
+                "no_import_align",
+                resolve_covering,
+                resolve_any,
+            );
         };
         let Some((win_start, win_size)) = compute_uma_auto_import_window_with_cap(
             guest_va,
@@ -911,6 +982,20 @@ impl UmaAutoImporter {
             align,
             self.max_window,
         ) else {
+            if range_touches_physical_allocation(query, guest_va, min_span) {
+                return self.ensure_guest_va_sync_fallback(
+                    guest_va,
+                    min_span,
+                    require_full_span,
+                    span_base,
+                    span_size,
+                    existing,
+                    query,
+                    "physical_range",
+                    resolve_covering,
+                    resolve_any,
+                );
+            }
             return fallback_existing("unaligned");
         };
         let Some(win_end) = win_start.checked_add(win_size) else {
@@ -955,16 +1040,18 @@ impl UmaAutoImporter {
             win_end,
             align,
         ) {
-            if !matches!(err, "import_overlap" | "import_unsupported")
-                || self
-                    .try_create_guest_va_sync_fallback_locked(
-                        &mut state,
-                        guest_va,
-                        clamp_min_len,
-                        query,
-                        err,
-                    )
-                    .is_err()
+            if !matches!(
+                err,
+                "import_overlap" | "import_unsupported" | "physical_range"
+            ) || self
+                .try_create_guest_va_sync_fallback_locked(
+                    &mut state,
+                    guest_va,
+                    clamp_min_len,
+                    query,
+                    err,
+                )
+                .is_err()
             {
                 return fallback_existing(err);
             }

@@ -582,6 +582,8 @@ pub struct VirtualAllocationInfo {
     pub committed: bool,
     /// Win32 page protection bits of the page containing the queried address.
     pub protection: u32,
+    /// Whether the containing reservation was allocated with `MEM_PHYSICAL`.
+    pub is_physical: bool,
 }
 
 impl KernelContext {
@@ -1537,6 +1539,7 @@ impl KernelContext {
             region_size,
             committed: state.committed,
             protection: state.protection,
+            is_physical: alloc.is_physical,
         })
     }
 
