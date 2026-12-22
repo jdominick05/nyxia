@@ -427,4 +427,496 @@ mod tests {
         }
         mem.free(region2).unwrap();
     }
+
+    #[test]
+    fn physical_concurrent_reader_survives_partial_unmap_and_remap() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::thread;
+
+        let mem = default_memory();
+        let g = ALLOCATION_GRANULARITY;
+        let pages = 8usize;
+        let total = pages * g;
+        let sec = Arc::new(PhysicalSection::allocate(total).unwrap());
+        let region = mem.reserve_physical_at(None, total, g).unwrap();
+
+        let full_run = PhysicalMapping {
+            va_offset: 0,
+            len: total,
+            section: Arc::clone(&sec),
+            section_offset: 0,
+        };
+        mem.map_physical_runs(&region, 0, total, &[full_run])
+            .unwrap();
+
+        const SENTINEL_0: u64 = 0xCAFE_BABE_1111_0000;
+        const SENTINEL_4: u64 = 0xCAFE_BABE_2222_0004;
+        const SENTINEL_7: u64 = 0xCAFE_BABE_3333_0007;
+        let addr0 = region.base();
+        let addr4 = region.base() + 4 * g;
+        let addr7 = region.base() + 7 * g;
+
+        // SAFETY: pages 0, 4, and 7 are mapped RW on 64 KiB-aligned addresses (`u64`-aligned).
+        unsafe {
+            std::ptr::write_volatile(addr0 as *mut u64, SENTINEL_0);
+            std::ptr::write_volatile(addr4 as *mut u64, SENTINEL_4);
+            std::ptr::write_volatile(addr7 as *mut u64, SENTINEL_7);
+        }
+
+        let started = Arc::new(Barrier::new(3));
+        let stop = Arc::new(AtomicBool::new(false));
+        let total_reads = Arc::new(AtomicU64::new(0));
+
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let started = Arc::clone(&started);
+            let stop = Arc::clone(&stop);
+            let total_reads = Arc::clone(&total_reads);
+            readers.push(thread::spawn(move || {
+                started.wait();
+                let mut local_reads = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    // SAFETY: pages 0, 4, and 7 are never unmapped or modified while readers run.
+                    let (v0, v4, v7) = unsafe {
+                        (
+                            std::ptr::read_volatile(addr0 as *const u64),
+                            std::ptr::read_volatile(addr4 as *const u64),
+                            std::ptr::read_volatile(addr7 as *const u64),
+                        )
+                    };
+                    assert_eq!(v0, SENTINEL_0);
+                    assert_eq!(v4, SENTINEL_4);
+                    assert_eq!(v7, SENTINEL_7);
+                    local_reads += 1;
+                    if (local_reads & 0x3FF) == 0 {
+                        total_reads.fetch_add(1024, Ordering::Relaxed);
+                    }
+                }
+                total_reads.fetch_add(local_reads & 0x3FF, Ordering::Relaxed);
+            }));
+        }
+
+        started.wait();
+        for iter in 0..250usize {
+            // Unmap interior ranges directly adjacent to untouched sibling pages 0, 4, and 7.
+            mem.unmap_physical(&region, g, 3 * g).unwrap();
+            mem.unmap_physical(&region, 5 * g, 2 * g).unwrap();
+
+            // Remap interior ranges using alternating backing offsets and coalesced vs split runs.
+            if iter % 2 == 0 {
+                let run_a = PhysicalMapping {
+                    va_offset: g,
+                    len: 3 * g,
+                    section: Arc::clone(&sec),
+                    section_offset: g as u64,
+                };
+                let run_b = PhysicalMapping {
+                    va_offset: 5 * g,
+                    len: 2 * g,
+                    section: Arc::clone(&sec),
+                    section_offset: (5 * g) as u64,
+                };
+                mem.map_physical_runs(&region, g, 3 * g, &[run_a]).unwrap();
+                mem.map_physical_runs(&region, 5 * g, 2 * g, &[run_b])
+                    .unwrap();
+            } else {
+                let split_a = [
+                    PhysicalMapping {
+                        va_offset: g,
+                        len: g,
+                        section: Arc::clone(&sec),
+                        section_offset: (2 * g) as u64,
+                    },
+                    PhysicalMapping {
+                        va_offset: 3 * g,
+                        len: g,
+                        section: Arc::clone(&sec),
+                        section_offset: g as u64,
+                    },
+                ];
+                mem.map_physical_runs(&region, g, 3 * g, &split_a).unwrap();
+                let split_b = [PhysicalMapping {
+                    va_offset: 6 * g,
+                    len: g,
+                    section: Arc::clone(&sec),
+                    section_offset: (5 * g) as u64,
+                }];
+                mem.map_physical_runs(&region, 5 * g, 2 * g, &split_b)
+                    .unwrap();
+            }
+
+            // Exercise single-page unmap/remap immediately next to untouched pages 0, 4, and 7.
+            for &slot in &[1usize, 3, 6] {
+                mem.unmap_physical(&region, slot * g, g).unwrap();
+                let single = PhysicalMapping {
+                    va_offset: slot * g,
+                    len: g,
+                    section: Arc::clone(&sec),
+                    section_offset: (slot * g) as u64,
+                };
+                mem.map_physical_runs(&region, slot * g, g, &[single])
+                    .unwrap();
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for handle in readers {
+            handle.join().expect("reader thread should never fault");
+        }
+        assert!(total_reads.load(Ordering::Relaxed) > 0);
+
+        // SAFETY: pages 0, 4, and 7 remain mapped with their original sentinels.
+        unsafe {
+            assert_eq!(std::ptr::read_volatile(addr0 as *const u64), SENTINEL_0);
+            assert_eq!(std::ptr::read_volatile(addr4 as *const u64), SENTINEL_4);
+            assert_eq!(std::ptr::read_volatile(addr7 as *const u64), SENTINEL_7);
+        }
+
+        mem.free(region).unwrap();
+    }
+
+    #[test]
+    fn physical_identical_remap_preserves_live_concurrent_reader() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::thread;
+
+        let mem = default_memory();
+        let g = ALLOCATION_GRANULARITY;
+        let sec = Arc::new(PhysicalSection::allocate(3 * g).unwrap());
+        let region = mem.reserve_physical_at(None, 2 * g, g).unwrap();
+
+        let initial = PhysicalMapping {
+            va_offset: 0,
+            len: 2 * g,
+            section: Arc::clone(&sec),
+            section_offset: 0,
+        };
+        mem.map_physical_runs(&region, 0, 2 * g, &[initial])
+            .unwrap();
+
+        const SENTINEL_0: u64 = 0x1122_3344_5566_7788;
+        let addr0 = region.base();
+        // SAFETY: page 0 is mapped RW at a 64 KiB-aligned address.
+        unsafe {
+            std::ptr::write_volatile(addr0 as *mut u64, SENTINEL_0);
+        }
+        sec.write_at(g, &[0xAA]).unwrap();
+        sec.write_at(2 * g, &[0xBB]).unwrap();
+
+        let started = Arc::new(Barrier::new(3));
+        let stop = Arc::new(AtomicBool::new(false));
+        let total_reads = Arc::new(AtomicU64::new(0));
+
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let started = Arc::clone(&started);
+            let stop = Arc::clone(&stop);
+            let total_reads = Arc::clone(&total_reads);
+            readers.push(thread::spawn(move || {
+                started.wait();
+                let mut local_reads = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    // SAFETY: page 0's mapping `(sec, 0)` stays identical across every remap.
+                    let v0 = unsafe { std::ptr::read_volatile(addr0 as *const u64) };
+                    assert_eq!(v0, SENTINEL_0);
+                    local_reads += 1;
+                    if (local_reads & 0x3FF) == 0 {
+                        total_reads.fetch_add(1024, Ordering::Relaxed);
+                    }
+                }
+                total_reads.fetch_add(local_reads & 0x3FF, Ordering::Relaxed);
+            }));
+        }
+
+        started.wait();
+        for iter in 0..250usize {
+            match iter % 3 {
+                0 => {
+                    // Keep page 0 identical while switching page 1 to `sec[2*64K]`.
+                    let runs = [
+                        PhysicalMapping {
+                            va_offset: 0,
+                            len: g,
+                            section: Arc::clone(&sec),
+                            section_offset: 0,
+                        },
+                        PhysicalMapping {
+                            va_offset: g,
+                            len: g,
+                            section: Arc::clone(&sec),
+                            section_offset: (2 * g) as u64,
+                        },
+                    ];
+                    mem.map_physical_runs(&region, 0, 2 * g, &runs).unwrap();
+                }
+                1 => {
+                    // Keep page 0 identical while leaving page 1 as an uncovered gap.
+                    let runs = [PhysicalMapping {
+                        va_offset: 0,
+                        len: g,
+                        section: Arc::clone(&sec),
+                        section_offset: 0,
+                    }];
+                    mem.map_physical_runs(&region, 0, 2 * g, &runs).unwrap();
+                }
+                _ => {
+                    // Re-issue a coalesced 2-page run where page 0 still maps `(sec, 0)`.
+                    let coalesced = [PhysicalMapping {
+                        va_offset: 0,
+                        len: 2 * g,
+                        section: Arc::clone(&sec),
+                        section_offset: 0,
+                    }];
+                    mem.map_physical_runs(&region, 0, 2 * g, &coalesced)
+                        .unwrap();
+                }
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for handle in readers {
+            handle
+                .join()
+                .expect("reader thread should never fault on identical remap");
+        }
+        assert!(total_reads.load(Ordering::Relaxed) > 0);
+
+        // Final iteration is `249 % 3 == 0`: page 0 still holds `SENTINEL_0`, page 1 maps `sec[2*64K]`.
+        // SAFETY: both pages are mapped RW after the final iteration.
+        unsafe {
+            assert_eq!(std::ptr::read_volatile(addr0 as *const u64), SENTINEL_0);
+            assert_eq!(*region.as_ptr().add(g), 0xBB);
+        }
+
+        mem.free(region).unwrap();
+    }
+
+    #[test]
+    fn physical_cross_view_protect_commit_and_decommit() {
+        use crate::memory::MemoryProtection;
+
+        let mem = default_memory();
+        let g = ALLOCATION_GRANULARITY;
+        let page = mem.page_size();
+        let total = 3 * g;
+        let sec = Arc::new(PhysicalSection::allocate(total).unwrap());
+        let region = mem.reserve_physical_at(None, total, g).unwrap();
+
+        // Map a 3 x 64 KiB contiguous physical run (backed by 3 separate 64 KiB views on Windows).
+        let run = PhysicalMapping {
+            va_offset: 0,
+            len: total,
+            section: Arc::clone(&sec),
+            section_offset: 0,
+        };
+        mem.map_physical_runs(&region, 0, total, &[run]).unwrap();
+
+        // SAFETY: all 3 mapped views are RW.
+        unsafe {
+            *region.as_mut_ptr() = 0x11;
+            *region.as_mut_ptr().add(page) = 0x22;
+            *region.as_mut_ptr().add(g) = 0x33;
+            *region.as_mut_ptr().add(2 * g) = 0x44;
+            if page < g {
+                *region.as_mut_ptr().add(g + page) = 0x55;
+                *region.as_mut_ptr().add(2 * g + page) = 0x66;
+            }
+        }
+
+        // Cross-view `protect` spanning all 3 views (`[page, page + 2 * 64K)`).
+        mem.protect(&region, page, 2 * g, MemoryProtection::ReadOnly)
+            .unwrap();
+        // SAFETY: every offset remains readable after ReadOnly protection.
+        unsafe {
+            assert_eq!(*region.as_ptr(), 0x11);
+            assert_eq!(*region.as_ptr().add(page), 0x22);
+            assert_eq!(*region.as_ptr().add(g), 0x33);
+            assert_eq!(*region.as_ptr().add(2 * g), 0x44);
+            if page < g {
+                assert_eq!(*region.as_ptr().add(g + page), 0x55);
+                assert_eq!(*region.as_ptr().add(2 * g + page), 0x66);
+            }
+        }
+
+        // Cross-view `protect` back to ReadWrite and verify writes succeed across all 3 views.
+        mem.protect(&region, page, 2 * g, MemoryProtection::ReadWrite)
+            .unwrap();
+        // SAFETY: `[page, page + 2 * 64K)` is RW again.
+        unsafe {
+            *region.as_mut_ptr().add(page) = 0xA2;
+            *region.as_mut_ptr().add(g) = 0xA3;
+            *region.as_mut_ptr().add(2 * g) = 0xA4;
+            assert_eq!(*region.as_ptr(), 0x11);
+            assert_eq!(*region.as_ptr().add(page), 0xA2);
+            assert_eq!(*region.as_ptr().add(g), 0xA3);
+            assert_eq!(*region.as_ptr().add(2 * g), 0xA4);
+            if page < g {
+                assert_eq!(*region.as_ptr().add(2 * g + page), 0x66);
+            }
+        }
+
+        if page < g {
+            // Sub-64 KiB `decommit` straddling the boundary between view 0 and view 1.
+            mem.decommit(&region, g - page, 2 * page).unwrap();
+            // Untouched neighbor pages in views 0, 1, and 2 must remain intact.
+            // SAFETY: offsets `0`, `g + page`, and `2 * g` lie outside `[g - page, g + page)`.
+            unsafe {
+                assert_eq!(*region.as_ptr(), 0x11);
+                assert_eq!(*region.as_ptr().add(g + page), 0x55);
+                assert_eq!(*region.as_ptr().add(2 * g), 0xA4);
+            }
+            // Cross-boundary `commit` restores RW access across both views cleanly.
+            mem.commit(&region, g - page, 2 * page, MemoryProtection::ReadWrite)
+                .unwrap();
+            // SAFETY: `[g - page, g + page)` is RW again.
+            unsafe {
+                *region.as_mut_ptr().add(g - page) = 0xB1;
+                *region.as_mut_ptr().add(g) = 0xB2;
+                assert_eq!(*region.as_ptr().add(g - page), 0xB1);
+                assert_eq!(*region.as_ptr().add(g), 0xB2);
+            }
+        }
+        mem.free(region).unwrap();
+
+        // Exercise cross-boundary `commit`, `protect`, and sub-64 KiB `decommit` on private blocks
+        // inside a placeholder reservation.
+        let priv_region = mem.reserve_physical_at(None, total, g).unwrap();
+        mem.commit(&priv_region, page, 2 * g, MemoryProtection::ReadWrite)
+            .unwrap();
+        // SAFETY: `[page, page + 2 * g)` is committed RW across 3 private 64 KiB blocks.
+        unsafe {
+            *priv_region.as_mut_ptr().add(page) = 0xC1;
+            *priv_region.as_mut_ptr().add(g) = 0xC2;
+            *priv_region.as_mut_ptr().add(2 * g) = 0xC3;
+            if page < g {
+                *priv_region.as_mut_ptr().add(g + page) = 0xC4;
+            }
+        }
+        mem.protect(&priv_region, page, 2 * g, MemoryProtection::ReadOnly)
+            .unwrap();
+        // SAFETY: `[page, page + 2 * g)` is readable.
+        unsafe {
+            assert_eq!(*priv_region.as_ptr().add(page), 0xC1);
+            assert_eq!(*priv_region.as_ptr().add(g), 0xC2);
+            assert_eq!(*priv_region.as_ptr().add(2 * g), 0xC3);
+        }
+        mem.protect(&priv_region, page, 2 * g, MemoryProtection::ReadWrite)
+            .unwrap();
+        if page < g {
+            mem.decommit(&priv_region, g - page, 2 * page).unwrap();
+            // SAFETY: offsets `page`, `g + page`, and `2 * g` lie outside `[g - page, g + page)`.
+            unsafe {
+                assert_eq!(*priv_region.as_ptr().add(page), 0xC1);
+                assert_eq!(*priv_region.as_ptr().add(g + page), 0xC4);
+                assert_eq!(*priv_region.as_ptr().add(2 * g), 0xC3);
+            }
+            mem.commit(
+                &priv_region,
+                g - page,
+                2 * page,
+                MemoryProtection::ReadWrite,
+            )
+            .unwrap();
+            // SAFETY: `[g - page, g + page)` is RW again.
+            unsafe {
+                *priv_region.as_mut_ptr().add(g - page) = 0xD1;
+                *priv_region.as_mut_ptr().add(g) = 0xD2;
+                assert_eq!(*priv_region.as_ptr().add(g - page), 0xD1);
+                assert_eq!(*priv_region.as_ptr().add(g), 0xD2);
+            }
+        }
+        mem.free(priv_region).unwrap();
+    }
+
+    #[test]
+    fn physical_private_block_partial_replacement_preserves_neighbor() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::thread;
+
+        use crate::memory::MemoryProtection;
+
+        let mem = default_memory();
+        let g = ALLOCATION_GRANULARITY;
+        let region = mem.reserve_physical_at(None, 2 * g, g).unwrap();
+
+        // Commit a 2 x 64 KiB private range in a single call.
+        mem.commit(&region, 0, 2 * g, MemoryProtection::ReadWrite)
+            .unwrap();
+
+        const SENTINEL_PRIV: u64 = 0xDEAD_BEEF_CAFE_0123;
+        const SENTINEL_PHYS: u64 = 0x0123_4567_89AB_CDEF;
+        let addr0 = region.base();
+        let addr1 = region.base() + g;
+
+        // SAFETY: both 64 KiB pages are privately committed RW.
+        unsafe {
+            std::ptr::write_volatile(addr0 as *mut u64, SENTINEL_PRIV);
+            std::ptr::write_volatile(addr1 as *mut u64, 0x9999_9999_9999_9999);
+        }
+
+        let sec = Arc::new(PhysicalSection::allocate(g).unwrap());
+        sec.write_at(0, &SENTINEL_PHYS.to_le_bytes()).unwrap();
+
+        let started = Arc::new(Barrier::new(2));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicU64::new(0));
+        let reader = {
+            let started = Arc::clone(&started);
+            let stop = Arc::clone(&stop);
+            let reads = Arc::clone(&reads);
+            thread::spawn(move || {
+                started.wait();
+                let mut local = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    // SAFETY: page 0's private block must remain live and untouched while page 1
+                    // is replaced with a physical section view.
+                    let v = unsafe { std::ptr::read_volatile(addr0 as *const u64) };
+                    assert_eq!(v, SENTINEL_PRIV);
+                    local += 1;
+                    if (local & 0x3FF) == 0 {
+                        reads.fetch_add(1024, Ordering::Relaxed);
+                    }
+                }
+                reads.fetch_add(local & 0x3FF, Ordering::Relaxed);
+            })
+        };
+
+        started.wait();
+        let run_p1 = PhysicalMapping {
+            va_offset: g,
+            len: g,
+            section: Arc::clone(&sec),
+            section_offset: 0,
+        };
+        for _ in 0..32 {
+            mem.map_physical_runs(&region, g, g, std::slice::from_ref(&run_p1))
+                .unwrap();
+            mem.unmap_physical(&region, g, g).unwrap();
+        }
+        mem.map_physical_runs(&region, g, g, &[run_p1]).unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        reader
+            .join()
+            .expect("private page 0 reader should never fault");
+        assert!(reads.load(Ordering::Relaxed) > 0);
+
+        // Verify page 0 kept its private data and page 1 aliases `sec` cleanly.
+        // SAFETY: page 0 is private RW and page 1 is mapped RW to `sec[0..64K)`.
+        unsafe {
+            assert_eq!(std::ptr::read_volatile(addr0 as *const u64), SENTINEL_PRIV);
+            assert_eq!(std::ptr::read_volatile(addr1 as *const u64), SENTINEL_PHYS);
+            let updated: u64 = 0xFEDC_BA98_7654_3210;
+            std::ptr::write_volatile(addr1 as *mut u64, updated);
+            let mut host_bytes = [0u8; 8];
+            sec.read_at(0, &mut host_bytes).unwrap();
+            assert_eq!(u64::from_le_bytes(host_bytes), updated);
+            assert_eq!(std::ptr::read_volatile(addr0 as *const u64), SENTINEL_PRIV);
+        }
+
+        mem.free(region).unwrap();
+    }
 }

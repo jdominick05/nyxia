@@ -210,9 +210,17 @@ struct PlaceholderReservation {
     /// Disjoint free placeholder pieces covering every unmapped subrange (`start -> len`).
     free_placeholders: BTreeMap<usize, usize>,
     /// Disjoint active section views mapped into this reservation (`start -> view`).
+    ///
+    /// Invariant: every entry is aligned to [`ALLOCATION_GRANULARITY`] and has
+    /// `view.len == ALLOCATION_GRANULARITY` (64 KiB) so unmapping or remapping any
+    /// 64 KiB sub-range never tears down an untouched sibling view.
     mapped_views: BTreeMap<usize, MappedPlaceholderView>,
     /// Disjoint private committed blocks created when `VirtualAlloc(MEM_COMMIT)` is called
     /// on a `MEM_PHYSICAL` placeholder reservation (`start -> len`).
+    ///
+    /// Invariant: every entry is aligned to [`ALLOCATION_GRANULARITY`] and has
+    /// `len == ALLOCATION_GRANULARITY` (64 KiB) so releasing or replacing any 64 KiB
+    /// sub-range never leaves partially overlapping private blocks.
     private_blocks: BTreeMap<usize, usize>,
 }
 
@@ -291,8 +299,10 @@ impl PlaceholderReservation {
     }
 
     /// Replace any free placeholder subranges overlapping `[gran_start, gran_end)` with
-    /// private committed memory so 4 KiB `MEM_COMMIT` / `VirtualProtect` calls work inside
-    /// a `MEM_PHYSICAL` reservation (matching Xbox GDK `MEM_64K_PAGES | MEM_RESERVE` usage).
+    /// independent 64 KiB ([`ALLOCATION_GRANULARITY`]) private committed blocks so 4 KiB
+    /// `MEM_COMMIT` / `VirtualProtect` calls work inside a `MEM_PHYSICAL` reservation
+    /// (matching Xbox GDK `MEM_64K_PAGES | MEM_RESERVE` usage) and any 64 KiB slot can later
+    /// be released or replaced independently without disturbing sibling blocks.
     fn ensure_private_commit(
         &mut self,
         api: &Win32PhysicalApi,
@@ -318,25 +328,36 @@ impl PlaceholderReservation {
             }
         }
         for (start, len) in overlapping_free {
-            self.carve_placeholder(start, len)?;
-            // SAFETY: `[start, start + len)` is an exact standalone free placeholder.
-            let ptr = unsafe {
-                (api.virtual_alloc2)(
-                    current_process_handle(),
-                    start as *const c_void,
-                    len,
-                    MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
-                    PAGE_NOACCESS,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            if ptr.is_null() {
-                let err = std::io::Error::last_os_error();
-                let _ = self.insert_and_coalesce_free(start, len);
-                return Err(OsError::Io(err));
+            debug_assert!(
+                start.is_multiple_of(ALLOCATION_GRANULARITY)
+                    && len.is_multiple_of(ALLOCATION_GRANULARITY)
+            );
+            let gap_end = start
+                .checked_add(len)
+                .ok_or(OsError::InvalidArgument("private commit range overflow"))?;
+            for chunk_start in (start..gap_end).step_by(ALLOCATION_GRANULARITY) {
+                self.carve_placeholder(chunk_start, ALLOCATION_GRANULARITY)?;
+                // SAFETY: `[chunk_start, chunk_start + ALLOCATION_GRANULARITY)` is an exact
+                // standalone 64 KiB free placeholder.
+                let ptr = unsafe {
+                    (api.virtual_alloc2)(
+                        current_process_handle(),
+                        chunk_start as *const c_void,
+                        ALLOCATION_GRANULARITY,
+                        MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                        PAGE_NOACCESS,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if ptr.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    let _ = self.insert_and_coalesce_free(chunk_start, ALLOCATION_GRANULARITY);
+                    return Err(OsError::Io(err));
+                }
+                self.private_blocks
+                    .insert(chunk_start, ALLOCATION_GRANULARITY);
             }
-            self.private_blocks.insert(start, len);
         }
         Ok(())
     }
@@ -672,6 +693,54 @@ fn to_win32_prot(prot: MemoryProtection) -> PAGE_PROTECTION_FLAGS {
     }
 }
 
+/// Apply `VirtualProtect` across `[addr, addr + size)` inside a `PlaceholderReservation`,
+/// chunked at [`ALLOCATION_GRANULARITY`] (64 KiB) boundaries so no single Win32 call crosses
+/// adjacent 64 KiB `MapViewOfFile3` views or private placeholder blocks (which would fail
+/// with `ERROR_INVALID_ADDRESS`).
+///
+/// If a later chunk fails, all earlier chunks are restored to their recorded `old_prot` in
+/// reverse order before returning the error. Callers must hold `WindowsMemory::placeholders`
+/// across this call so concurrent view unmap/remap cannot race with it.
+fn protect_placeholder_range(
+    addr: usize,
+    size: usize,
+    prot: PAGE_PROTECTION_FLAGS,
+) -> OsResult<()> {
+    let end = addr
+        .checked_add(size)
+        .ok_or(OsError::InvalidArgument("protect range overflow"))?;
+    let mut applied: Vec<(usize, usize, PAGE_PROTECTION_FLAGS)> = Vec::new();
+    let mut cur = addr;
+    while cur < end {
+        let max_in_gran = ALLOCATION_GRANULARITY - (cur & (ALLOCATION_GRANULARITY - 1));
+        let chunk_len = (end - cur).min(max_in_gran);
+        let mut old: PAGE_PROTECTION_FLAGS = 0;
+        // SAFETY: Caller holds `self.placeholders` and validated `[addr, end)` against the
+        // live placeholder reservation; each chunk lies within one 64 KiB allocation slot.
+        let ok = unsafe { VirtualProtect(cur as *const c_void, chunk_len, prot, &mut old) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            for (prev_addr, prev_len, prev_prot) in applied.into_iter().rev() {
+                let mut ignored: PAGE_PROTECTION_FLAGS = 0;
+                // SAFETY: `[prev_addr, prev_addr + prev_len)` just succeeded in
+                // `VirtualProtect` under the same `self.placeholders` lock.
+                unsafe {
+                    VirtualProtect(
+                        prev_addr as *const c_void,
+                        prev_len,
+                        prev_prot,
+                        &mut ignored,
+                    );
+                }
+            }
+            return Err(OsError::Io(err));
+        }
+        applied.push((cur, chunk_len, old));
+        cur += chunk_len;
+    }
+    Ok(())
+}
+
 /// Windows `VirtualAlloc` / `VirtualProtect` / `VirtualFree` [`HostMemory`] backend.
 pub struct WindowsMemory {
     page_size: usize,
@@ -792,35 +861,22 @@ impl HostMemory for WindowsMemory {
         prot: MemoryProtection,
     ) -> OsResult<()> {
         let addr = validate_subrange(region, offset, size, self.page_size)?;
-        let is_placeholder = self
-            .placeholders
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&region.base());
-        if is_placeholder {
-            let api = load_physical_api()?;
-            let gran_start = addr & !(ALLOCATION_GRANULARITY - 1);
-            let gran_end = addr
-                .checked_add(size)
-                .and_then(|e| e.checked_add(ALLOCATION_GRANULARITY - 1))
-                .map(|e| e & !(ALLOCATION_GRANULARITY - 1))
-                .ok_or(OsError::InvalidArgument("commit range overflow"))?;
-            {
-                let mut guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
-                let res = guard
-                    .get_mut(&region.base())
-                    .ok_or(OsError::InvalidAddress)?;
+        {
+            let mut guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(res) = guard.get_mut(&region.base()) {
+                if res.size != region.size() {
+                    return Err(OsError::InvalidAddress);
+                }
+                let api = load_physical_api()?;
+                let gran_start = addr & !(ALLOCATION_GRANULARITY - 1);
+                let gran_end = addr
+                    .checked_add(size)
+                    .and_then(|e| e.checked_add(ALLOCATION_GRANULARITY - 1))
+                    .map(|e| e & !(ALLOCATION_GRANULARITY - 1))
+                    .ok_or(OsError::InvalidArgument("commit range overflow"))?;
                 res.ensure_private_commit(api, gran_start, gran_end)?;
+                return protect_placeholder_range(addr, size, to_win32_prot(prot));
             }
-            let mut old: PAGE_PROTECTION_FLAGS = 0;
-            // SAFETY: `[addr, addr + size)` is now backed by committed private blocks or mapped views.
-            let ok = unsafe {
-                VirtualProtect(addr as *const c_void, size, to_win32_prot(prot), &mut old)
-            };
-            if ok == 0 {
-                return Err(OsError::Io(std::io::Error::last_os_error()));
-            }
-            return Ok(());
         }
         // SAFETY: `addr..addr+size` is strictly within the reserved `VirtualRegion`.
         let ptr =
@@ -833,61 +889,48 @@ impl HostMemory for WindowsMemory {
 
     fn decommit(&self, region: &VirtualRegion, offset: usize, size: usize) -> OsResult<()> {
         let addr = validate_subrange(region, offset, size, self.page_size)?;
-        let is_placeholder = self
-            .placeholders
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&region.base());
-        if is_placeholder {
-            let has_mapped_view = self
-                .placeholders
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&region.base())
-                .is_some_and(|res| res.overlaps_mapped_view(addr, size));
-            if has_mapped_view
-                && addr.is_multiple_of(ALLOCATION_GRANULARITY)
-                && size.is_multiple_of(ALLOCATION_GRANULARITY)
-            {
-                return self.unmap_physical(region, offset, size);
-            }
-            if !has_mapped_view
-                && addr.is_multiple_of(ALLOCATION_GRANULARITY)
-                && size.is_multiple_of(ALLOCATION_GRANULARITY)
-            {
-                let remaining = {
-                    let mut guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(res) = guard.get_mut(&region.base()) {
-                        let target_end = addr.saturating_add(size);
-                        res.release_contained_private_blocks(addr, target_end)?;
-                        res.overlapping_private_subranges(addr, target_end)
-                    } else {
-                        Vec::new()
-                    }
-                };
-                for (sub_addr, sub_len) in remaining {
-                    let mut old: PAGE_PROTECTION_FLAGS = 0;
-                    // SAFETY: `[sub_addr, sub_addr + sub_len)` lies strictly inside a live
-                    // partially-overlapping private block (never a just-released free placeholder).
-                    let ok = unsafe {
-                        VirtualProtect(sub_addr as *const c_void, sub_len, PAGE_NOACCESS, &mut old)
-                    };
-                    if ok == 0 {
-                        return Err(OsError::Io(std::io::Error::last_os_error()));
-                    }
+        let mut dropped: Vec<Arc<PhysicalSection>> = Vec::new();
+        let placeholder_result = {
+            let mut guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(res) = guard.get_mut(&region.base()) {
+                if res.size != region.size() {
+                    return Err(OsError::InvalidAddress);
                 }
-                return Ok(());
+                let gran_aligned = addr.is_multiple_of(ALLOCATION_GRANULARITY)
+                    && size.is_multiple_of(ALLOCATION_GRANULARITY);
+                if gran_aligned && res.overlaps_mapped_view(addr, size) {
+                    let api = load_physical_api()?;
+                    match res.unmap_range(api, addr, size) {
+                        Ok(mut unmapped) => {
+                            dropped.append(&mut unmapped);
+                            Some(Ok(()))
+                        }
+                        Err(err) => Some(Err(err)),
+                    }
+                } else if gran_aligned {
+                    let target_end = addr.saturating_add(size);
+                    let res_op = res
+                        .release_contained_private_blocks(addr, target_end)
+                        .and_then(|()| {
+                            let remaining = res.overlapping_private_subranges(addr, target_end);
+                            for (sub_addr, sub_len) in remaining {
+                                protect_placeholder_range(sub_addr, sub_len, PAGE_NOACCESS)?;
+                            }
+                            Ok(())
+                        });
+                    Some(res_op)
+                } else {
+                    // Sub-64 KiB decommit downgrades protection to `PAGE_NOACCESS` chunked at
+                    // 64 KiB view/block boundaries without unmapping neighboring pages.
+                    Some(protect_placeholder_range(addr, size, PAGE_NOACCESS))
+                }
+            } else {
+                None
             }
-            let mut old: PAGE_PROTECTION_FLAGS = 0;
-            // SAFETY: `[addr, addr + size)` lies inside committed private blocks or mapped views
-            // of this placeholder; sub-64 KiB decommit downgrades protection to `PAGE_NOACCESS`
-            // without unmapping neighboring pages (matching Unix behavior).
-            let ok =
-                unsafe { VirtualProtect(addr as *const c_void, size, PAGE_NOACCESS, &mut old) };
-            if ok == 0 {
-                return Err(OsError::Io(std::io::Error::last_os_error()));
-            }
-            return Ok(());
+        };
+        drop(dropped);
+        if let Some(result) = placeholder_result {
+            return result;
         }
         // SAFETY: `addr..addr+size` is strictly within `region`.
         let ok = unsafe { VirtualFree(addr as *mut c_void, size, MEM_DECOMMIT) };
@@ -905,6 +948,15 @@ impl HostMemory for WindowsMemory {
         prot: MemoryProtection,
     ) -> OsResult<()> {
         let addr = validate_subrange(region, offset, size, self.page_size)?;
+        {
+            let guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(res) = guard.get(&region.base()) {
+                if res.size != region.size() {
+                    return Err(OsError::InvalidAddress);
+                }
+                return protect_placeholder_range(addr, size, to_win32_prot(prot));
+            }
+        }
         let mut old: PAGE_PROTECTION_FLAGS = 0;
         // SAFETY: `addr..addr+size` is strictly within `region`.
         let ok =
@@ -1012,34 +1064,83 @@ impl HostMemory for WindowsMemory {
         runs: &[PhysicalMapping],
     ) -> OsResult<()> {
         let range_base = validate_physical_runs(region, offset, len, runs)?;
+        let range_end = range_base
+            .checked_add(len)
+            .ok_or(OsError::InvalidArgument("mapping range overflow"))?;
+
+        // Expand each validated run into exact 64 KiB target slots so every mapped view
+        // maintains `len == ALLOCATION_GRANULARITY`. Using a `BTreeMap` handles arbitrary
+        // run ordering cleanly while providing O(log N) per-slot lookup.
+        let mut desired: BTreeMap<usize, (&Arc<PhysicalSection>, u64)> = BTreeMap::new();
+        for run in runs {
+            let run_va = region
+                .base()
+                .checked_add(run.va_offset)
+                .ok_or(OsError::InvalidAddress)?;
+            for page_delta in (0..run.len).step_by(ALLOCATION_GRANULARITY) {
+                let page_va = run_va
+                    .checked_add(page_delta)
+                    .ok_or(OsError::InvalidAddress)?;
+                let sec_off = run
+                    .section_offset
+                    .checked_add(page_delta as u64)
+                    .ok_or(OsError::InvalidArgument("section offset overflow"))?;
+                desired.insert(page_va, (&run.section, sec_off));
+            }
+        }
 
         let api = load_physical_api()?;
-        let dropped = {
+        let mut dropped: Vec<Arc<PhysicalSection>> = Vec::new();
+        let result = {
             let mut guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
-            let res = guard
-                .get_mut(&region.base())
-                .ok_or(OsError::InvalidAddress)?;
+            let Some(res) = guard.get_mut(&region.base()) else {
+                return Err(OsError::InvalidAddress);
+            };
             if res.size != region.size() {
                 return Err(OsError::InvalidAddress);
             }
-            let dropped = res.unmap_range(api, range_base, len)?;
-            for run in runs {
-                let run_va = region
-                    .base()
-                    .checked_add(run.va_offset)
-                    .ok_or(OsError::InvalidAddress)?;
-                res.carve_and_map_view(
-                    api,
-                    run_va,
-                    run.len,
-                    Arc::clone(&run.section),
-                    run.section_offset,
-                )?;
+            let mut op_res: OsResult<()> = Ok(());
+            for page_va in (range_base..range_end).step_by(ALLOCATION_GRANULARITY) {
+                if let Some(&(desired_section, desired_sec_off)) = desired.get(&page_va) {
+                    if let Some(existing) = res.mapped_views.get(&page_va)
+                        && existing.len == ALLOCATION_GRANULARITY
+                        && Arc::ptr_eq(&existing.section, desired_section)
+                        && existing.section_offset == desired_sec_off
+                    {
+                        // Identical 64 KiB view already live: skip to avoid any transient unmap.
+                        continue;
+                    }
+                    match res.unmap_range(api, page_va, ALLOCATION_GRANULARITY) {
+                        Ok(mut slot_dropped) => dropped.append(&mut slot_dropped),
+                        Err(err) => {
+                            op_res = Err(err);
+                            break;
+                        }
+                    }
+                    if let Err(err) = res.carve_and_map_view(
+                        api,
+                        page_va,
+                        ALLOCATION_GRANULARITY,
+                        Arc::clone(desired_section),
+                        desired_sec_off,
+                    ) {
+                        op_res = Err(err);
+                        break;
+                    }
+                } else {
+                    match res.unmap_range(api, page_va, ALLOCATION_GRANULARITY) {
+                        Ok(mut slot_dropped) => dropped.append(&mut slot_dropped),
+                        Err(err) => {
+                            op_res = Err(err);
+                            break;
+                        }
+                    }
+                }
             }
-            dropped
+            op_res
         };
         drop(dropped);
-        Ok(())
+        result
     }
 
     fn unmap_physical(&self, region: &VirtualRegion, offset: usize, len: usize) -> OsResult<()> {
@@ -1258,5 +1359,135 @@ impl HostClock for WindowsClock {
 
     fn sleep(&self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::error::OsError;
+    use crate::memory::{ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping};
+    use crate::physical::PhysicalSection;
+
+    use super::WindowsMemory;
+
+    #[test]
+    fn placeholder_views_and_private_blocks_stay_64k_granular() {
+        let g = ALLOCATION_GRANULARITY;
+        let mem = WindowsMemory::new();
+        let total = 7 * g;
+        let sec = Arc::new(PhysicalSection::allocate(4 * g).unwrap());
+        let region = mem.reserve_physical_at(None, total, g).unwrap();
+        let base = region.base();
+
+        // Map a 4 x 64 KiB contiguous physical run at pages 0..4.
+        let run = PhysicalMapping {
+            va_offset: 0,
+            len: 4 * g,
+            section: Arc::clone(&sec),
+            section_offset: 0,
+        };
+        mem.map_physical_runs(&region, 0, 4 * g, &[run]).unwrap();
+
+        // Commit a 3 x 64 KiB private range at pages 4..7 in a single call.
+        mem.commit(&region, 4 * g, 3 * g, MemoryProtection::ReadWrite)
+            .unwrap();
+
+        {
+            let guard = mem.placeholders.lock().unwrap();
+            let res = guard.get(&base).expect("tracked placeholder reservation");
+            assert_eq!(res.mapped_views.len(), 4);
+            for i in 0..4 {
+                let va = base + i * g;
+                let view = res.mapped_views.get(&va).expect("per-64K mapped view");
+                assert!(va.is_multiple_of(g));
+                assert_eq!(view.len, g);
+                assert!(Arc::ptr_eq(&view.section, &sec));
+                assert_eq!(view.section_offset, (i * g) as u64);
+            }
+            assert_eq!(res.private_blocks.len(), 3);
+            for i in 0..3 {
+                let va = base + (4 + i) * g;
+                let &block_len = res.private_blocks.get(&va).expect("per-64K private block");
+                assert!(va.is_multiple_of(g));
+                assert_eq!(block_len, g);
+            }
+            assert!(res.free_placeholders.is_empty());
+        }
+
+        // Write sentinels to untouched physical pages (0, 2, 3) and private pages (4, 6).
+        // SAFETY: all 7 pages are mapped/committed RW.
+        unsafe {
+            *region.as_mut_ptr() = 0x10;
+            *region.as_mut_ptr().add(2 * g) = 0x12;
+            *region.as_mut_ptr().add(3 * g) = 0x13;
+            *region.as_mut_ptr().add(4 * g) = 0x24;
+            *region.as_mut_ptr().add(6 * g) = 0x26;
+        }
+
+        // Unmap interior physical page 1; sibling views 0, 2, 3 must remain untouched 64 KiB entries.
+        mem.unmap_physical(&region, g, g).unwrap();
+        {
+            let guard = mem.placeholders.lock().unwrap();
+            let res = guard.get(&base).unwrap();
+            let view_keys: Vec<usize> = res.mapped_views.keys().copied().collect();
+            assert_eq!(view_keys, vec![base, base + 2 * g, base + 3 * g]);
+            assert!(res.mapped_views.values().all(|v| v.len == g));
+            let free: Vec<(usize, usize)> = res
+                .free_placeholders
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            assert_eq!(free, vec![(base + g, g)]);
+            assert_eq!(res.private_blocks.len(), 3);
+            assert!(res.private_blocks.values().all(|&l| l == g));
+        }
+
+        // Replace interior private page 5 with a physical view; private pages 4 and 6 survive.
+        let replace_p5 = PhysicalMapping {
+            va_offset: 5 * g,
+            len: g,
+            section: Arc::clone(&sec),
+            section_offset: 0,
+        };
+        mem.map_physical_runs(&region, 5 * g, g, &[replace_p5])
+            .unwrap();
+        {
+            let guard = mem.placeholders.lock().unwrap();
+            let res = guard.get(&base).unwrap();
+            let pb_keys: Vec<usize> = res.private_blocks.keys().copied().collect();
+            assert_eq!(pb_keys, vec![base + 4 * g, base + 6 * g]);
+            assert!(res.private_blocks.values().all(|&l| l == g));
+            let view_keys: Vec<usize> = res.mapped_views.keys().copied().collect();
+            assert_eq!(
+                view_keys,
+                vec![base, base + 2 * g, base + 3 * g, base + 5 * g]
+            );
+            assert!(res.mapped_views.values().all(|v| v.len == g));
+        }
+        // SAFETY: pages 0, 2, 3, 4, 5, 6 are live RW; page 5 aliases `sec[0..64K)` (same as page 0).
+        unsafe {
+            assert_eq!(*region.as_ptr(), 0x10);
+            assert_eq!(*region.as_ptr().add(2 * g), 0x12);
+            assert_eq!(*region.as_ptr().add(3 * g), 0x13);
+            assert_eq!(*region.as_ptr().add(4 * g), 0x24);
+            assert_eq!(*region.as_ptr().add(5 * g), 0x10);
+            assert_eq!(*region.as_ptr().add(6 * g), 0x26);
+        }
+
+        // Verify `protect_placeholder_range` rolls back earlier chunks when a later chunk fails
+        // on a free placeholder: page 0 is RW mapped while page 1 is an unmapped free placeholder.
+        let err = mem.protect(&region, 0, 2 * g, MemoryProtection::ReadOnly);
+        assert!(matches!(err, Err(OsError::Io(_))));
+        // If rollback restored page 0 to `PAGE_READWRITE`, writing to page 0 succeeds without fault.
+        // SAFETY: page 0 is mapped RW after rollback.
+        unsafe {
+            *region.as_mut_ptr() = 0x5A;
+            assert_eq!(*region.as_ptr(), 0x5A);
+        }
+
+        mem.free(region).unwrap();
+        assert!(mem.placeholders.lock().unwrap().is_empty());
     }
 }

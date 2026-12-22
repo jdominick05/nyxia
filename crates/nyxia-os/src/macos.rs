@@ -54,7 +54,7 @@ use crate::clock::HostClock;
 use crate::error::{OsError, OsResult};
 use crate::memory::{
     ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping, VirtualRegion,
-    validate_physical_runs, validate_reserve_args, validate_subrange,
+    uncovered_physical_gaps, validate_physical_runs, validate_reserve_args, validate_subrange,
 };
 use crate::watch::{PageWatch, WatchCallback, WatchHandle};
 
@@ -502,9 +502,11 @@ impl HostMemory for DarwinMemory {
     ) -> OsResult<()> {
         let _ = validate_physical_runs(region, offset, len, runs)?;
 
-        // First clear the entire target subrange back to anonymous PROT_NONE so any
-        // gaps between runs remain unmapped.
-        self.unmap_physical(region, offset, len)?;
+        // Unmap only uncovered gaps within `[offset, offset + len)` so covered pages are
+        // replaced atomically in-place by `MAP_FIXED` without a transient `PROT_NONE` window.
+        for (gap_offset, gap_len) in uncovered_physical_gaps(offset, len, runs)? {
+            self.unmap_physical(region, gap_offset, gap_len)?;
+        }
 
         for run in runs {
             let run_va = region
