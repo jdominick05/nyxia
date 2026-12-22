@@ -112,6 +112,7 @@ impl XStoreGameLicense {
         buf
     }
 
+    #[cfg(test)]
     fn from_le_bytes(buf: &[u8]) -> Option<Self> {
         if buf.len() != size_of::<Self>() {
             return None;
@@ -1307,12 +1308,17 @@ pub unsafe extern "win64" fn win64_xstore_query_game_license_result(
             if *result != S_OK {
                 return *result;
             }
-            let Some(parsed) = XStoreGameLicense::from_le_bytes(payload) else {
+            if payload.len() != size_of::<XStoreGameLicense>() {
                 return E_FAIL;
-            };
-            // SAFETY: `license` is non-null and writable.
+            }
+            // SAFETY: `license` is non-null and writable for `size_of::<XStoreGameLicense>()`
+            // bytes, and copying the LE payload directly guarantees zeroed padding bytes.
             unsafe {
-                std::ptr::write_unaligned(license, parsed);
+                std::ptr::copy_nonoverlapping(
+                    payload.as_ptr(),
+                    license as *mut u8,
+                    size_of::<XStoreGameLicense>(),
+                );
             }
             S_OK
         }
