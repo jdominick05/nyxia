@@ -14230,3 +14230,227 @@ fn small_resource_4k_windows_ignores_larger_host_alignment_and_checks_12bpp_fall
         Some((0x10000, 0x10000))
     );
 }
+
+#[test]
+fn small_resource_4k_packs_sub_tile_mip_tails() {
+    let host = MockHost::new();
+    let make_tex = |dim: crate::types::D3D12_RESOURCE_DIMENSION,
+                    fmt: DXGI_FORMAT,
+                    w: u64,
+                    h: u32,
+                    depth_or_array: u16,
+                    mip_levels: u16| {
+        let mut rd = D3D12_RESOURCE_DESC::texture_2d(fmt, w, h, D3D12_RESOURCE_FLAG_NONE);
+        rd.dimension = dim;
+        rd.depth_or_array_size = depth_or_array;
+        rd.mip_levels = mip_levels;
+        rd.alignment = 0x1000;
+        rd
+    };
+
+    let cases = [
+        (
+            "128x4 rgba16 single mip preserved",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                crate::types::DXGI_FORMAT_R16G16B16A16_UNORM,
+                128,
+                4,
+                1,
+                1,
+            ),
+            (0x4000, 0x1000),
+        ),
+        (
+            "128x128 bc1 6 mips",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                crate::types::DXGI_FORMAT_BC1_UNORM,
+                128,
+                128,
+                1,
+                6,
+            ),
+            (0x3000, 0x1000),
+        ),
+        (
+            "128x64 bc7 6 mips",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                crate::types::DXGI_FORMAT_BC7_UNORM,
+                128,
+                64,
+                1,
+                6,
+            ),
+            (0x3000, 0x1000),
+        ),
+        (
+            "32x32 rgba8 6 mips (exact tile + tail)",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                32,
+                32,
+                1,
+                6,
+            ),
+            (0x2000, 0x1000),
+        ),
+        (
+            "16x16 rgba8 5 mips (all in tail)",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                16,
+                16,
+                1,
+                5,
+            ),
+            (0x1000, 0x1000),
+        ),
+        (
+            "128x4 rgba16 8 mips (standalone + tail)",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                crate::types::DXGI_FORMAT_R16G16B16A16_UNORM,
+                128,
+                4,
+                1,
+                8,
+            ),
+            (0x7000, 0x1000),
+        ),
+        (
+            "128x4 rgba16 mips=0 full chain",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                crate::types::DXGI_FORMAT_R16G16B16A16_UNORM,
+                128,
+                4,
+                1,
+                0,
+            ),
+            (0x7000, 0x1000),
+        ),
+        (
+            "64x1 rgba8 single mip (exceeds tile x axis, must not enter tail)",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                64,
+                1,
+                1,
+                1,
+            ),
+            (0x2000, 0x1000),
+        ),
+        (
+            "16x16x16 3d r8 5 mips (exact tile + tail)",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                crate::types::DXGI_FORMAT_R8_UNORM,
+                16,
+                16,
+                16,
+                5,
+            ),
+            (0x2000, 0x1000),
+        ),
+        (
+            "8x8x8 3d r8 4 mips (all in tail)",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+                crate::types::DXGI_FORMAT_R8_UNORM,
+                8,
+                8,
+                8,
+                4,
+            ),
+            (0x1000, 0x1000),
+        ),
+        (
+            "255x1 1d rgba32f 8 mips (multi-tile tail)",
+            make_tex(
+                crate::types::D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+                crate::types::DXGI_FORMAT_R32G32B32A32_FLOAT,
+                255,
+                1,
+                1,
+                8,
+            ),
+            (0x2000, 0x1000),
+        ),
+        (
+            "16x16 array=16 rgba8 5 mips (at 16-tile cap)",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                16,
+                16,
+                16,
+                5,
+            ),
+            (0x10000, 0x1000),
+        ),
+        (
+            "16x16 array=17 rgba8 5 mips (exceeds 16-tile cap)",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                16,
+                16,
+                17,
+                5,
+            ),
+            (0x10000, 0x10000),
+        ),
+    ];
+
+    for (label, rd, expected) in cases {
+        assert_eq!(
+            resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &rd),
+            Some(expected),
+            "{label} (xbox)"
+        );
+        assert_eq!(
+            resource_alloc_info_for_desc(&host, DeviceOrigin::Windows, &rd),
+            Some(expected),
+            "{label} (windows)"
+        );
+    }
+
+    // Standalone mips summing to exactly 16 tiles (12 + 4) fit at 4 KiB alignment, while adding
+    // a strictly sub-tile mip 2 hits `max_tail_bytes == 0` and falls back to 64 KiB alignment.
+    let mut exact_16_plus_tail = make_tex(
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        96,
+        128,
+        1,
+        2,
+    );
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &exact_16_plus_tail),
+        Some((0x10000, 0x1000))
+    );
+    exact_16_plus_tail.mip_levels = 3;
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &exact_16_plus_tail),
+        Some((0x10000, 0x10000))
+    );
+
+    // Crafted extreme mip_levels on a 1x1 texture must terminate via the tail byte cap.
+    let extreme_mips = make_tex(
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        1,
+        1,
+        1,
+        u16::MAX,
+    );
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &extreme_mips),
+        Some((0x40000, 0x10000))
+    );
+}

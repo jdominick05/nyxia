@@ -665,8 +665,11 @@ fn small_resource_tile_shape(
 /// Compute the D3D12 4 KiB micro-tile-padded size for an eligible small texture, or `None` when
 /// the descriptor is ineligible or exceeds the 16-tile (64 KiB) small-resource cap.
 ///
-/// Uses conservative per-mip micro-tile rounding so multi-mip chains never underestimate; returns
-/// `None` to fall back cleanly to default (64 KiB) or MSAA placement rules.
+/// Mips that exceed a tile axis or fill one exact micro-tile occupy standalone tiles. Once a mip
+/// fits strictly inside one micro-tile (all axes `<=` tile dimensions and at least one axis
+/// strictly `<` tile dimension), that mip and all coarser mips pack into a shared tail of
+/// `tail_bytes.div_ceil(4096).max(1)` micro-tiles. Returns `None` to fall back cleanly to default
+/// (64 KiB) or MSAA placement rules.
 fn small_resource_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
     if rd.alignment != D3D12_SMALL_ALIGNMENT
         || rd.width == 0
@@ -701,9 +704,8 @@ fn small_resource_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
         u64::from(rd.depth_or_array_size).max(1)
     };
     let mip_count = expanded_mip_count(rd);
-    let mut tiles_per_slice = 0u64;
-    for mip in 0..mip_count {
-        let (w, h, d) = if mip >= 64 {
+    let mip_dims = |mip: u64| -> (u64, u64, u64) {
+        if mip >= 64 {
             (1, 1, 1)
         } else {
             (
@@ -711,9 +713,41 @@ fn small_resource_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
                 (base_h >> mip).max(1),
                 if is_3d { (base_d >> mip).max(1) } else { 1 },
             )
-        };
+        }
+    };
+    let mut tiles_per_slice = 0u64;
+    for mip in 0..mip_count {
+        let (w, h, d) = mip_dims(mip);
         let blocks_w = w.div_ceil(block_dim);
         let blocks_h = h.div_ceil(block_dim);
+        if blocks_w <= tile_w
+            && blocks_h <= tile_h
+            && d <= tile_d
+            && (blocks_w < tile_w || blocks_h < tile_h || d < tile_d)
+        {
+            let max_tail_bytes = (D3D12_SMALL_RESOURCE_MAX_TILES - tiles_per_slice)
+                .checked_mul(D3D12_SMALL_ALIGNMENT)?;
+            let mut tail_bytes = 0u64;
+            for tail_mip in mip..mip_count {
+                let (tw, th, td) = mip_dims(tail_mip);
+                let tbw = tw.div_ceil(block_dim);
+                let tbh = th.div_ceil(block_dim);
+                let mip_bytes = tbw
+                    .checked_mul(tbh)?
+                    .checked_mul(td)?
+                    .checked_mul(block_bytes)?;
+                tail_bytes = tail_bytes.checked_add(mip_bytes)?;
+                if tail_bytes > max_tail_bytes {
+                    return None;
+                }
+            }
+            let tail_tiles = tail_bytes.div_ceil(D3D12_SMALL_ALIGNMENT).max(1);
+            tiles_per_slice = tiles_per_slice.checked_add(tail_tiles)?;
+            if tiles_per_slice > D3D12_SMALL_RESOURCE_MAX_TILES {
+                return None;
+            }
+            break;
+        }
         let tiles_w = blocks_w.div_ceil(tile_w);
         let tiles_h = blocks_h.div_ceil(tile_h);
         let tiles_d = d.div_ceil(tile_d);
