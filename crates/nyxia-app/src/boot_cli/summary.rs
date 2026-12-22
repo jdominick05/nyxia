@@ -317,6 +317,9 @@ pub(crate) fn milestones_summary_from_snapshot(
         render_target_clears: snapshot.render_target_clears,
         cmdlist_close_errors: snapshot.cmdlist_close_errors,
         cmdlist_reset_errors: snapshot.cmdlist_reset_errors,
+        unavailable_psos_created: snapshot.unavailable_psos_created,
+        unavailable_pso_draws_skipped: snapshot.unavailable_pso_draws_skipped,
+        unavailable_pso_dispatches_skipped: snapshot.unavailable_pso_dispatches_skipped,
     }
 }
 

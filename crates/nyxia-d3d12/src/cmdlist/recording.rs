@@ -1,7 +1,7 @@
 //! Command-list recording state, segments, replay log, and lazy root flushing.
 
 use crate::heap::{CpuDescriptorSlot, HeapEntry};
-use crate::pipeline::GraphicsPipelineTemplate;
+use crate::pipeline::{GraphicsPipelineTemplate, UnavailablePsoInfo};
 use crate::resource::{ResourceInner, XboxTextureGuestBacking, is_committed_readable_guest_range};
 use crate::root_sig::RootParamMeta;
 use crate::trace::{d3d12_trace_enabled, opaque_texture_id};
@@ -492,6 +492,8 @@ pub(super) struct Recording {
     pub(super) graphics_root: PhaseRootState,
     pub(super) compute_pso: Option<ComputePipelineId>,
     pub(super) graphics_pso: Option<Arc<GraphicsPipelineTemplate>>,
+    pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
+    pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,
     pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,
     pub(super) topology: Option<PrimitiveTopology>,
     pub(super) raw_topology: D3D_PRIMITIVE_TOPOLOGY,

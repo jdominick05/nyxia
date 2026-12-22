@@ -47,7 +47,10 @@ use nyxia_d3d12::shader::{
     NYXS_MAGIC, NyxsInput, NyxsInputKind, NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage,
     SPIRV_MAGIC,
 };
-use nyxia_d3d12::trace::{format_xbox_create_compute_pipeline_state_x_trace, guid_to_bytes};
+use nyxia_d3d12::trace::{
+    PsoTraceStage, format_xbox_create_compute_pipeline_state_x_trace, guid_to_bytes,
+    snapshot_gpu_execution_milestones,
+};
 use nyxia_d3d12::types::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_FEATURE_D3D12_OPTIONS7,
     D3D12_FEATURE_DATA_D3D12_OPTIONS7, D3D12_SHADER_BYTECODE,
@@ -1631,8 +1634,10 @@ fn xbox_slot62_shader_compile_and_host_failure_mapping() {
         let rs_ptr = create_root_signature(dev_ptr, nyxs_root_params());
         let f62 = slot62_fn(dev_ptr);
 
-        // Malformed, wrong-stage, and DXBC/DXIL compile failures all map to E_FAIL with no
-        // host create/destroy; sentinel riid is never dereferenced.
+        // On Xbox-origin devices, malformed, wrong-stage, and DXBC/DXIL compile failures
+        // return S_OK with an observable `PipelineKind::Unavailable` COM object (no host
+        // pipeline create/destroy, no successful compute PSO milestone increment).
+        let before = snapshot_gpu_execution_milestones();
         let malformed = [0xDEu8, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03];
         let wrong_nyxs = build_nyxs_wrong_stage();
         let wrong_dxbc = build_dxbc_sm5_pixel();
@@ -1652,12 +1657,22 @@ fn xbox_slot62_shader_compile_and_host_failure_mapping() {
                     &desc,
                     0,
                     std::ptr::null(),
-                    0x1usize as *const GUID,
+                    &IID_ID3D12PIPELINE_STATE,
                     &mut out,
                 )
             };
-            assert_eq!(hr, E_FAIL, "case {label}");
-            assert!(out.is_null(), "out null for {label}");
+            assert_eq!(hr, S_OK, "case {label}");
+            assert!(!out.is_null(), "unavailable PSO non-null for {label}");
+            assert_eq!((out as usize) % 16, 0, "16B alignment for {label}");
+            let obj = unsafe { &*(out as *const ID3D12PipelineState) };
+            match obj.state.kind {
+                PipelineKind::Unavailable(info) => {
+                    assert_eq!(info.stage, PsoTraceStage::Compute, "case {label}");
+                    assert!(!info.reason.is_empty(), "case {label}");
+                }
+                _ => panic!("expected PipelineKind::Unavailable for {label}"),
+            }
+            assert_eq!(unsafe { com_release(out) }, 0, "release {label}");
         }
         assert_eq!(host.created_count(), 0);
         assert!(host.created_ids().is_empty());
@@ -1665,13 +1680,19 @@ fn xbox_slot62_shader_compile_and_host_failure_mapping() {
 
         let desc = compute_desc(rs_ptr, &nyxs);
         let errors = [
-            GpuError::OutOfMemory,
-            GpuError::Unsupported("synthetic unsupported"),
-            GpuError::InvalidArgument("synthetic invalid"),
-            GpuError::OutOfRange,
-            GpuError::DeviceLost,
+            (GpuError::OutOfMemory, "out_of_memory"),
+            (
+                GpuError::Unsupported("synthetic unsupported"),
+                "synthetic unsupported",
+            ),
+            (
+                GpuError::InvalidArgument("synthetic invalid"),
+                "synthetic invalid",
+            ),
+            (GpuError::OutOfRange, "out_of_range"),
+            (GpuError::DeviceLost, "device_lost"),
         ];
-        for (index, error) in errors.into_iter().enumerate() {
+        for (index, (error, expected_reason)) in errors.into_iter().enumerate() {
             host.set_fail_create(Some(error));
             let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
             let hr = unsafe {
@@ -1681,18 +1702,46 @@ fn xbox_slot62_shader_compile_and_host_failure_mapping() {
                     &desc,
                     0,
                     std::ptr::null(),
-                    0x1usize as *const GUID,
+                    &IID_ID3D12PIPELINE_STATE,
                     &mut out,
                 )
             };
-            assert_eq!(hr, E_FAIL, "host error {error:?} must map to E_FAIL");
-            assert!(out.is_null(), "host error {error:?} must leave output null");
+            assert_eq!(
+                hr, S_OK,
+                "Xbox host error {error:?} must return S_OK unavailable PSO"
+            );
+            assert!(
+                !out.is_null(),
+                "Xbox host error {error:?} must yield non-null unavailable PSO"
+            );
+            let obj = unsafe { &*(out as *const ID3D12PipelineState) };
+            match obj.state.kind {
+                PipelineKind::Unavailable(info) => {
+                    assert_eq!(info.stage, PsoTraceStage::Compute);
+                    assert_eq!(info.reason, expected_reason);
+                }
+                _ => panic!("expected PipelineKind::Unavailable for {error:?}"),
+            }
+            assert_eq!(unsafe { com_release(out) }, 0);
             // create_compute_pipeline was attempted but returned no id; nothing to destroy.
             assert_eq!(host.created_count(), index + 1);
             assert!(host.created_ids().is_empty());
             assert!(host.destroyed().is_empty());
         }
+
+        // Unsupported IID on an Xbox unavailable fallback still fails strictly with E_NOINTERFACE.
+        host.set_fail_create(Some(GpuError::OutOfMemory));
+        let bogus = bogus_guid();
+        let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        let hr =
+            unsafe { call_slot62_raw(f62, dev_ptr, &desc, 0, std::ptr::null(), &bogus, &mut out) };
+        assert_eq!(hr, E_NOINTERFACE);
+        assert!(out.is_null());
+        assert!(host.destroyed().is_empty());
         host.set_fail_create(None);
+
+        let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert!(delta.unavailable_psos_created >= 10);
         assert_eq!(unsafe { com_release(rs_ptr) }, 0);
     });
 }
@@ -1877,7 +1926,7 @@ fn xbox_slot62_extension_argument_protocol_and_no_dereference() {
 // 5. Slot 11 regression and existing boundaries
 // ---------------------------------------------------------------------------
 
-fn exercise_slot11(dev_ptr: *mut c_void, host: &Arc<PipelineTestHost>) {
+fn exercise_slot11(dev_ptr: *mut c_void, host: &Arc<PipelineTestHost>, is_xbox: bool) {
     let nyxs = build_nyxs_compute();
     let rs_ptr = create_root_signature(dev_ptr, nyxs_root_params());
     let desc = compute_desc(rs_ptr, &nyxs);
@@ -1946,26 +1995,45 @@ fn exercise_slot11(dev_ptr: *mut c_void, host: &Arc<PipelineTestHost>) {
     );
     assert!(out.is_null());
 
-    // Malformed shader -> E_FAIL, no host create.
+    // Malformed shader -> E_FAIL on Windows, S_OK Unavailable on Xbox; no host create.
     let bad_shader = [0xDEu8, 0xAD, 0xBE, 0xEF];
     let bad_desc = compute_desc(rs_ptr, &bad_shader);
     let creates = host.created_count();
     let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
-    assert_eq!(
-        unsafe { f11(dev_ptr, &bad_desc, &IID_ID3D12PIPELINE_STATE, &mut out) },
-        E_FAIL
-    );
-    assert!(out.is_null());
+    let bad_hr = unsafe { f11(dev_ptr, &bad_desc, &IID_ID3D12PIPELINE_STATE, &mut out) };
+    if is_xbox {
+        assert_eq!(bad_hr, S_OK);
+        assert!(!out.is_null());
+        let obj = unsafe { &*(out as *const ID3D12PipelineState) };
+        assert!(matches!(
+            obj.state.kind,
+            PipelineKind::Unavailable(info) if info.stage == PsoTraceStage::Compute
+        ));
+        assert_eq!(unsafe { com_release(out) }, 0);
+    } else {
+        assert_eq!(bad_hr, E_FAIL);
+        assert!(out.is_null());
+    }
     assert_eq!(host.created_count(), creates);
 
-    // Host failure maps to E_FAIL with no id retained or destroy call.
+    // Host failure -> E_FAIL on Windows, S_OK Unavailable on Xbox; no id retained or destroy call.
     host.set_fail_create(Some(GpuError::OutOfMemory));
     let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
-    assert_eq!(
-        unsafe { f11(dev_ptr, &desc, &IID_ID3D12PIPELINE_STATE, &mut out) },
-        E_FAIL
-    );
-    assert!(out.is_null());
+    let host_err_hr = unsafe { f11(dev_ptr, &desc, &IID_ID3D12PIPELINE_STATE, &mut out) };
+    if is_xbox {
+        assert_eq!(host_err_hr, S_OK);
+        assert!(!out.is_null());
+        let obj = unsafe { &*(out as *const ID3D12PipelineState) };
+        assert!(matches!(
+            obj.state.kind,
+            PipelineKind::Unavailable(info)
+                if info.stage == PsoTraceStage::Compute && info.reason == "out_of_memory"
+        ));
+        assert_eq!(unsafe { com_release(out) }, 0);
+    } else {
+        assert_eq!(host_err_hr, E_FAIL);
+        assert!(out.is_null());
+    }
     assert_eq!(host.created_count(), creates + 1);
     assert_eq!(host.created_ids().len(), 1);
     assert_eq!(host.destroyed().len(), 1);
@@ -2007,13 +2075,13 @@ fn exercise_slot11(dev_ptr: *mut c_void, host: &Arc<PipelineTestHost>) {
 fn slot11_regression_and_slot62_boundary_preservation() {
     let xbox_host = Arc::new(PipelineTestHost::new());
     with_xbox_pipeline_device(&xbox_host, |dev_ptr, _| {
-        exercise_slot11(dev_ptr, &xbox_host);
+        exercise_slot11(dev_ptr, &xbox_host, true);
     });
     assert_eq!(xbox_host.created_ids(), xbox_host.destroyed());
 
     let windows_host = Arc::new(PipelineTestHost::new());
     with_windows_pipeline_device(&windows_host, |dev_ptr, _| {
-        exercise_slot11(dev_ptr, &windows_host);
+        exercise_slot11(dev_ptr, &windows_host, false);
     });
     assert_eq!(windows_host.created_ids(), windows_host.destroyed());
 

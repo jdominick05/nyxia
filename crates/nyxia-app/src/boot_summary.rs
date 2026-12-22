@@ -167,6 +167,15 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// Number of command-list `Reset` / `ResetX` calls that returned `E_INVALIDARG` or `E_FAIL`.
     #[serde(default)]
     pub(crate) cmdlist_reset_errors: u64,
+    /// Number of Xbox-origin `PipelineKind::Unavailable` fallback PSOs created.
+    #[serde(default)]
+    pub(crate) unavailable_psos_created: u64,
+    /// Number of draw calls (including indirect draws) cleanly skipped under an unavailable PSO.
+    #[serde(default)]
+    pub(crate) unavailable_pso_draws_skipped: u64,
+    /// Number of compute dispatches (including indirect dispatches) cleanly skipped under an unavailable PSO.
+    #[serde(default)]
+    pub(crate) unavailable_pso_dispatches_skipped: u64,
 }
 
 /// Live, peak, and cumulative lifecycle counters for a single host resource kind.
@@ -1537,6 +1546,9 @@ mod tests {
                     "render_target_clears",
                     "successful_compute_psos",
                     "successful_graphics_psos",
+                    "unavailable_pso_dispatches_skipped",
+                    "unavailable_pso_draws_skipped",
+                    "unavailable_psos_created",
                 ]
             );
             assert_eq!(
@@ -1721,6 +1733,9 @@ mod tests {
             render_target_clears: 13,
             cmdlist_close_errors: 14,
             cmdlist_reset_errors: 15,
+            unavailable_psos_created: 16,
+            unavailable_pso_draws_skipped: 17,
+            unavailable_pso_dispatches_skipped: 18,
         };
         let rich_json = render_boot_summary_json(&rich).unwrap();
         let rich_decoded: BootProbeSummary = serde_json::from_str(&rich_json).unwrap();

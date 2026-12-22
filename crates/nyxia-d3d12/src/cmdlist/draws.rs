@@ -4,7 +4,8 @@ use crate::heap::CpuDescriptorSlot;
 use crate::pipeline::{ID3D12PipelineState, PipelineKind};
 use crate::resource::DirtyState;
 use crate::trace::{
-    trace_cmdlist_set_pso_null, trace_cmdlist_topo_fallback, trace_va_translate_miss_with_span,
+    PsoTraceStage, trace_cmdlist_set_pso_null, trace_cmdlist_topo_fallback,
+    trace_va_translate_miss_with_span,
 };
 use crate::types::{
     D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_XBOX_QUADLIST,
@@ -328,6 +329,11 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "closed");
         return;
     }
+    if let Some(info) = rec.unavailable_graphics_pso {
+        crate::trace::record_unavailable_pso_draw_skipped();
+        crate::trace::trace_unavailable_pso_skipped("draw", info.ordinal, info.stage, info.reason);
+        return;
+    }
     if rec.graphics_pso.is_none() {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "no_graphics_pipeline");
@@ -448,6 +454,16 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
     if rec.closed {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", "closed");
+        return;
+    }
+    if let Some(info) = rec.unavailable_graphics_pso {
+        crate::trace::record_unavailable_pso_draw_skipped();
+        crate::trace::trace_unavailable_pso_skipped(
+            "draw_indexed",
+            info.ordinal,
+            info.stage,
+            info.reason,
+        );
         return;
     }
     if rec.graphics_pso.is_none() {
@@ -577,6 +593,16 @@ pub(super) unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u
     if rec.closed {
         crate::trace::record_compute_dispatch_rejected();
         crate::trace::trace_cmdlist_dispatch_rejected("closed");
+        return;
+    }
+    if let Some(info) = rec.unavailable_compute_pso {
+        crate::trace::record_unavailable_pso_dispatch_skipped();
+        crate::trace::trace_unavailable_pso_skipped(
+            "dispatch",
+            info.ordinal,
+            info.stage,
+            info.reason,
+        );
         return;
     }
     if rec.compute_pso.is_none() {
@@ -805,6 +831,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
     match &pso.state.kind {
         PipelineKind::Compute(id) => {
             let id = *id;
+            rec.unavailable_compute_pso = None;
             if rec.compute_pso != Some(id) {
                 rec.compute_pso = Some(id);
                 rec.compute_root.dirty = true;
@@ -815,6 +842,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             }
         }
         PipelineKind::Graphics(tmpl) => {
+            rec.unavailable_graphics_pso = None;
             let changed = !rec
                 .graphics_pso
                 .as_ref()
@@ -828,6 +856,17 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 rec.ensure_graphics_variant(&*obj.state.host, cmd);
             }
         }
+        PipelineKind::Unavailable(info) => match info.stage {
+            PsoTraceStage::Compute => {
+                rec.unavailable_compute_pso = Some(*info);
+                rec.compute_pso = None;
+            }
+            PsoTraceStage::Vertex | PsoTraceStage::Pixel => {
+                rec.unavailable_graphics_pso = Some(*info);
+                rec.graphics_pso = None;
+                rec.bound_graphics_variant = None;
+            }
+        },
     }
 }
 }

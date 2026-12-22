@@ -1009,6 +1009,11 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
     m.render_target_clears.fetch_add(13, Ordering::Relaxed);
     m.cmdlist_close_errors.fetch_add(14, Ordering::Relaxed);
     m.cmdlist_reset_errors.fetch_add(15, Ordering::Relaxed);
+    m.unavailable_psos_created.fetch_add(16, Ordering::Relaxed);
+    m.unavailable_pso_draws_skipped
+        .fetch_add(17, Ordering::Relaxed);
+    m.unavailable_pso_dispatches_skipped
+        .fetch_add(18, Ordering::Relaxed);
 
     let base = m.snapshot();
     assert_eq!(base.total_successful_psos(), 3);
@@ -1027,6 +1032,9 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
     assert_eq!(base.render_target_clears, 13);
     assert_eq!(base.cmdlist_close_errors, 14);
     assert_eq!(base.cmdlist_reset_errors, 15);
+    assert_eq!(base.unavailable_psos_created, 16);
+    assert_eq!(base.unavailable_pso_draws_skipped, 17);
+    assert_eq!(base.unavailable_pso_dispatches_skipped, 18);
 
     m.successful_compute_psos.fetch_add(10, Ordering::Relaxed);
     m.successful_graphics_psos.fetch_add(20, Ordering::Relaxed);
@@ -1045,6 +1053,11 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
     m.render_target_clears.fetch_add(130, Ordering::Relaxed);
     m.cmdlist_close_errors.fetch_add(140, Ordering::Relaxed);
     m.cmdlist_reset_errors.fetch_add(150, Ordering::Relaxed);
+    m.unavailable_psos_created.fetch_add(160, Ordering::Relaxed);
+    m.unavailable_pso_draws_skipped
+        .fetch_add(170, Ordering::Relaxed);
+    m.unavailable_pso_dispatches_skipped
+        .fetch_add(180, Ordering::Relaxed);
 
     let delta = m.snapshot().saturating_sub(base);
     assert_eq!(
@@ -1065,6 +1078,9 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
             render_target_clears: 130,
             cmdlist_close_errors: 140,
             cmdlist_reset_errors: 150,
+            unavailable_psos_created: 160,
+            unavailable_pso_draws_skipped: 170,
+            unavailable_pso_dispatches_skipped: 180,
         }
     );
     assert_eq!(delta.total_successful_psos(), 30);
@@ -1077,6 +1093,72 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
 
     m.reset();
     assert_eq!(m.snapshot(), GpuExecutionMilestonesSnapshot::default());
+}
+
+#[test]
+fn unavailable_pso_skipped_trace_formats_cleanly_and_caps_at_32() {
+    assert_eq!(
+        format_unavailable_pso_skipped_trace(
+            "draw",
+            Some(42),
+            PsoTraceStage::Pixel,
+            "gfx10_spv_error"
+        ),
+        "[nyxia-d3d12] unavailable_pso_skipped op=draw ordinal=42 stage=pixel reason=gfx10_spv_error"
+    );
+    assert_eq!(
+        format_unavailable_pso_skipped_trace(
+            "draw_indexed",
+            None,
+            PsoTraceStage::Vertex,
+            "compiled_spirv_exceeds_budget"
+        ),
+        "[nyxia-d3d12] unavailable_pso_skipped op=draw_indexed ordinal=none stage=vertex reason=compiled_spirv_exceeds_budget"
+    );
+    assert_eq!(
+        format_unavailable_pso_skipped_trace(
+            "dispatch",
+            Some(7),
+            PsoTraceStage::Compute,
+            "out_of_memory"
+        ),
+        "[nyxia-d3d12] unavailable_pso_skipped op=dispatch ordinal=7 stage=compute reason=out_of_memory"
+    );
+    assert_eq!(
+        format_unavailable_pso_skipped_trace(
+            "indirect_draw",
+            None,
+            PsoTraceStage::Pixel,
+            "unsupported"
+        ),
+        "[nyxia-d3d12] unavailable_pso_skipped op=indirect_draw ordinal=none stage=pixel reason=unsupported"
+    );
+    assert_eq!(
+        format_unavailable_pso_skipped_trace(
+            "indirect_dispatch",
+            Some(9),
+            PsoTraceStage::Compute,
+            "device_lost"
+        ),
+        "[nyxia-d3d12] unavailable_pso_skipped op=indirect_dispatch ordinal=9 stage=compute reason=device_lost"
+    );
+
+    let budget = AtomicU32::new(0);
+    let mut emitted = Vec::new();
+    for i in 1..=(u64::from(UNAVAILABLE_PSO_SKIPPED_TRACE_CAP) + 10) {
+        let _ = emit_unavailable_pso_skipped_with(
+            &budget,
+            UNAVAILABLE_PSO_SKIPPED_TRACE_CAP,
+            "draw",
+            Some(i),
+            PsoTraceStage::Pixel,
+            "gfx10_spv_error",
+            |line| emitted.push(line),
+        );
+    }
+    assert_eq!(emitted.len(), UNAVAILABLE_PSO_SKIPPED_TRACE_CAP as usize);
+    assert_eq!(emitted.len(), 32);
+    assert!(emitted.iter().all(|line| !line.contains("0x")));
 }
 
 #[test]

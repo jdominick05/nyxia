@@ -838,6 +838,8 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         graphics_root: PhaseRootState::default(),
         compute_pso: None,
         graphics_pso: None,
+        unavailable_compute_pso: None,
+        unavailable_graphics_pso: None,
         bound_graphics_variant: None,
         topology: None,
         raw_topology: 0,

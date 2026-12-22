@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::pipeline::{
@@ -17,7 +18,9 @@ use crate::com::{
     ComImpl, ComObject, ComPtr, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT,
     IID_ID3D12PAGEABLE, IID_ID3D12PIPELINE_STATE, IUnknownVtbl, S_OK, unknown_vtbl,
 };
-use crate::trace::{record_vertex_subgroup_fallback, trace_pso_vertex_subgroup_fallback};
+use crate::trace::{
+    PsoTraceStage, record_vertex_subgroup_fallback, trace_pso_vertex_subgroup_fallback,
+};
 
 /// `ID3D12PipelineState` Win64 COM vtable.
 #[repr(C)]
@@ -247,6 +250,19 @@ impl GraphicsPipelineTemplate {
     }
 }
 
+/// Diagnostic metadata stored on an Xbox-origin [`ID3D12PipelineState`] fallback
+/// created when shader translation, SPIR-V word-budget enforcement, or host
+/// pipeline creation fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnavailablePsoInfo {
+    /// Shader stage that failed (also selects compute vs. graphics phase at bind time).
+    pub stage: PsoTraceStage,
+    /// Optional 1-based PSO creation ordinal allocated only when `NYXIA_TRACE_D3D12` is enabled.
+    pub ordinal: Option<u64>,
+    /// Privacy-safe static failure reason token from the existing classifiers.
+    pub reason: &'static str,
+}
+
 /// Pipeline kind stored in [`PipelineState`].
 #[derive(Clone)]
 pub enum PipelineKind {
@@ -254,10 +270,19 @@ pub enum PipelineKind {
     Compute(ComputePipelineId),
     /// Graphics pipeline (supports per-topology variants via `IASetPrimitiveTopology`).
     Graphics(Arc<GraphicsPipelineTemplate>),
+    /// Observable Xbox-origin fallback when shader translation, SPIR-V word
+    /// budget, or host pipeline creation failed.
+    Unavailable(UnavailablePsoInfo),
 }
 
 /// Inner state of `ID3D12PipelineState`.
+#[repr(C, align(16))]
 pub struct PipelineState {
+    /// 16-byte-aligned zeroed 32-byte inline header pad mapped to COM object offsets
+    /// `+0x10..+0x30` so Xbox inline `SetPipelineState` fast paths
+    /// (`vmovaps xmm0, [rdx + 0x10]` / `[rdx + 0x20]`) always read valid, aligned
+    /// zeroed memory.
+    inline_header_pad: [AtomicU64; 4],
     /// Host GPU handle.
     pub host: Arc<dyn HostGpu>,
     /// Pipeline handle/template.
@@ -274,6 +299,7 @@ impl Drop for PipelineState {
                     self.host.destroy_graphics_pipeline(id);
                 }
             }
+            PipelineKind::Unavailable(_) => {}
         }
     }
 }
@@ -289,6 +315,15 @@ impl ComImpl for PipelineState {
 
 /// `ID3D12PipelineState` COM object type.
 pub type ID3D12PipelineState = ComObject<ID3D12PipelineStateVtbl, PipelineState>;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::offset_of!(ID3D12PipelineState, state) == 0x10);
+    assert!(std::mem::offset_of!(PipelineState, inline_header_pad) == 0);
+    assert!(std::mem::size_of::<[AtomicU64; 4]>() == 32);
+    assert!(std::mem::align_of::<PipelineState>() >= 16);
+    assert!(std::mem::align_of::<ID3D12PipelineState>() >= 16);
+};
 
 static PSO_VTBL: ID3D12PipelineStateVtbl = ID3D12PipelineStateVtbl {
     unknown: unknown_vtbl::<ID3D12PipelineStateVtbl, PipelineState>(),
@@ -308,6 +343,7 @@ pub fn new_compute_pipeline(
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
+            inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             kind: PipelineKind::Compute(id),
         },
@@ -322,8 +358,24 @@ pub fn new_graphics_pipeline(
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
+            inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             kind: PipelineKind::Graphics(Arc::new(template)),
+        },
+    )
+}
+
+/// Wrap an [`UnavailablePsoInfo`] Xbox fallback in an `ID3D12PipelineState` COM object.
+pub fn new_unavailable_pipeline(
+    host: Arc<dyn HostGpu>,
+    info: UnavailablePsoInfo,
+) -> ComPtr<ID3D12PipelineState> {
+    ComObject::new(
+        &PSO_VTBL,
+        PipelineState {
+            inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            host,
+            kind: PipelineKind::Unavailable(info),
         },
     )
 }
@@ -1161,5 +1213,77 @@ mod tests {
             PSO_VERTEX_SUBGROUP_FALLBACK_TRACE_CAP as usize
         );
         assert!(emitted.iter().all(|l| !l.contains("0x")));
+    }
+
+    #[test]
+    fn pipeline_state_com_layout_alignment_and_zeroed_inline_header_pad() {
+        assert_eq!(std::mem::offset_of!(ID3D12PipelineState, state), 0x10);
+        assert_eq!(std::mem::offset_of!(PipelineState, inline_header_pad), 0);
+        assert!(std::mem::align_of::<PipelineState>() >= 16);
+        assert!(std::mem::align_of::<ID3D12PipelineState>() >= 16);
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let words = [0x0723_0203u32];
+        let cs_id = host
+            .create_compute_pipeline(&ComputePipelineDesc::new(
+                rs_id,
+                ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&words), "main"),
+            ))
+            .expect("cs");
+        let cs_pso = new_compute_pipeline(Arc::clone(&host), cs_id);
+        let gfx_pso = new_graphics_pipeline(
+            Arc::clone(&host),
+            GraphicsPipelineTemplate {
+                root_signature: rs_id,
+                augmented_root_signature: None,
+                vs_words: Arc::new(words.to_vec()),
+                ps_words: Arc::new(words.to_vec()),
+                vertices: Vec::new(),
+                per_instance_slots: Vec::new(),
+                render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+                depth_format: None,
+                depth: DepthState::default(),
+                raster: RasterState::default(),
+                sample_count: 1,
+                base_topology: PrimitiveTopology::TriangleList,
+                vertex_subgroup_size: Mutex::new(None),
+                fragment_subgroup_size: None,
+                variants: Mutex::new(HashMap::new()),
+            },
+        );
+        let unavail_pso = new_unavailable_pipeline(
+            Arc::clone(&host),
+            UnavailablePsoInfo {
+                stage: PsoTraceStage::Pixel,
+                ordinal: Some(12),
+                reason: "gfx10_spv_error",
+            },
+        );
+
+        for (label, ptr) in [
+            ("compute", cs_pso.as_void_ptr()),
+            ("graphics", gfx_pso.as_void_ptr()),
+            ("unavailable", unavail_pso.as_void_ptr()),
+        ] {
+            assert_eq!(
+                (ptr as usize) % 16,
+                0,
+                "{label} COM object must be 16-byte aligned for vmovaps [rdx+0x10]/[rdx+0x20]"
+            );
+            // SAFETY: Live `ID3D12PipelineState` with `state.inline_header_pad` at `+0x10..+0x30`.
+            let pad_bytes = unsafe { std::slice::from_raw_parts((ptr as *const u8).add(0x10), 32) };
+            assert_eq!(
+                pad_bytes, &[0u8; 32],
+                "{label} inline header pad at +0x10..+0x30 must be zeroed"
+            );
+        }
+
+        // Dropping `PipelineKind::Unavailable` is a clean no-op (no host destroy panic/call).
+        drop(unavail_pso);
+        drop(gfx_pso);
+        drop(cs_pso);
     }
 }
