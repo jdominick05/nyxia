@@ -10,6 +10,10 @@ pub mod abi;
 
 pub use self::exports::register_kernel_exports;
 pub use self::fs::translate_guest_path;
+pub(crate) use self::fs::{
+    GuestPathRoute, StorageRoot, io_err_to_win32, is_symlink_or_reparse, missing_path_win32_error,
+    parse_guest_path_route,
+};
 pub(crate) use self::memory::PhysicalMapTargetOutcome;
 pub use self::memory::{PhysicalPageMappingOp, VirtualAllocationInfo, VirtualRangePin};
 pub(crate) use self::threads::WorkerContextGuard;
@@ -22,6 +26,7 @@ use self::sync::{CondVarState, SrwLockState};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CStr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -44,20 +49,30 @@ use crate::tls::{TLS_OUT_OF_INDEXES, TlsManager};
 pub const ERROR_SUCCESS: u32 = 0;
 /// Win32 `ERROR_FILE_NOT_FOUND`.
 pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+/// Win32 `ERROR_PATH_NOT_FOUND`.
+pub const ERROR_PATH_NOT_FOUND: u32 = 3;
 /// Win32 `ERROR_ACCESS_DENIED`.
 pub const ERROR_ACCESS_DENIED: u32 = 5;
 /// Win32 `ERROR_INVALID_HANDLE`.
 pub const ERROR_INVALID_HANDLE: u32 = 6;
 /// Win32 `ERROR_NOT_ENOUGH_MEMORY`.
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+/// Win32 `ERROR_NOT_SAME_DEVICE`.
+pub const ERROR_NOT_SAME_DEVICE: u32 = 17;
+/// Win32 `ERROR_FILE_EXISTS`.
+pub const ERROR_FILE_EXISTS: u32 = 80;
 /// Win32 `ERROR_INVALID_PARAMETER`.
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 /// Win32 `ERROR_HANDLE_EOF`.
 pub const ERROR_HANDLE_EOF: u32 = 38;
 /// Win32 `ERROR_NEGATIVE_SEEK`.
 pub const ERROR_NEGATIVE_SEEK: u32 = 131;
+/// Win32 `ERROR_DIR_NOT_EMPTY`.
+pub const ERROR_DIR_NOT_EMPTY: u32 = 145;
 /// Win32 `ERROR_ALREADY_EXISTS`.
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
+/// Win32 `ERROR_DIRECTORY`.
+pub const ERROR_DIRECTORY: u32 = 267;
 /// Win32 `ERROR_INVALID_ADDRESS`.
 pub const ERROR_INVALID_ADDRESS: u32 = 487;
 /// Win32 `ERROR_MOD_NOT_FOUND`.
@@ -73,6 +88,8 @@ pub const ERROR_TIMEOUT: u32 = 1460;
 pub const STATUS_END_OF_FILE: usize = 0xC000_0011;
 /// NTSTATUS `STATUS_INVALID_HANDLE` (`0xC0000008`).
 pub const STATUS_INVALID_HANDLE: usize = 0xC000_0008;
+/// NTSTATUS `STATUS_ACCESS_DENIED` (`0xC0000022`).
+pub const STATUS_ACCESS_DENIED: usize = 0xC000_0022;
 
 /// Win32 `OVERLAPPED` structure for asynchronous/positioned file I/O.
 #[repr(C)]
@@ -275,6 +292,7 @@ pub(crate) trait KernelShutdownListener: Send + Sync {
 /// Core runtime state shared across guest threads and Win64 HLE thunks.
 pub struct KernelContext {
     vfs: Arc<dyn TitleVfs>,
+    storage: StorageRoot,
     memory: Arc<dyn HostMemory>,
     clock: Arc<dyn HostClock>,
     threads: Arc<dyn HostThread>,
@@ -675,12 +693,36 @@ impl std::fmt::Debug for KernelContext {
 }
 
 impl KernelContext {
-    /// Create a new [`KernelContext`] over `vfs`, `memory`, and `clock`.
+    /// Create a new [`KernelContext`] over `vfs`, `memory`, and `clock` with an isolated
+    /// ephemeral storage root directory for writable console virtual drives (`settings:`,
+    /// `t:`, `p:`, `pls:`). The ephemeral directory is removed when the context is dropped.
     #[must_use]
     pub fn new(
         vfs: Arc<dyn TitleVfs>,
         memory: Arc<dyn HostMemory>,
         clock: Arc<dyn HostClock>,
+    ) -> Arc<Self> {
+        Self::new_inner(vfs, memory, clock, StorageRoot::ephemeral())
+    }
+
+    /// Create a new [`KernelContext`] over `vfs`, `memory`, and `clock` backed by a caller-supplied
+    /// persistent `storage_root` directory for writable console virtual drives (`settings:`, `t:`,
+    /// `p:`, `pls:`). The directory is **not** removed when the context is dropped.
+    #[must_use]
+    pub fn with_storage_root(
+        vfs: Arc<dyn TitleVfs>,
+        memory: Arc<dyn HostMemory>,
+        clock: Arc<dyn HostClock>,
+        storage_root: PathBuf,
+    ) -> Arc<Self> {
+        Self::new_inner(vfs, memory, clock, StorageRoot::persistent(storage_root))
+    }
+
+    fn new_inner(
+        vfs: Arc<dyn TitleVfs>,
+        memory: Arc<dyn HostMemory>,
+        clock: Arc<dyn HostClock>,
+        storage: StorageRoot,
     ) -> Arc<Self> {
         let threads: Arc<dyn HostThread> = Arc::from(default_thread());
         let audio = Arc::new(
@@ -689,6 +731,7 @@ impl KernelContext {
         let modules = ModuleManager::new(Self::default_exports(), LoadOptions::default());
         Arc::new(Self {
             vfs,
+            storage,
             memory,
             clock,
             threads,
@@ -726,6 +769,12 @@ impl KernelContext {
             worker_fault_recovery: AtomicBool::new(false),
             shutdown_listeners: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Return the configured sandbox storage root path for writable console drives, if available.
+    #[must_use]
+    pub fn storage_root(&self) -> Option<&Path> {
+        self.storage.root()
     }
 
     /// Access the virtual headless `user32.dll` window & message loop manager.

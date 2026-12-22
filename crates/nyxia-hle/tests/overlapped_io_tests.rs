@@ -117,7 +117,7 @@ fn overlapped_read_at_offset_preserves_cursor_and_signals_event() {
     let ctx = make_ctx(tmp.path());
     let _guard = KernelContext::enter(&ctx);
 
-    let h_file = ctx.create_file("T:\\sample.bin", GENERIC_READ, OPEN_EXISTING);
+    let h_file = ctx.create_file("G:\\sample.bin", GENERIC_READ, OPEN_EXISTING);
 
     // Advance sequential cursor by 4 bytes.
     let mut seq_buf = [0u8; 4];
@@ -206,7 +206,7 @@ fn overlapped_read_at_eof_sets_error_handle_eof_and_signals_event() {
     let ctx = make_ctx(tmp.path());
     let _guard = KernelContext::enter(&ctx);
 
-    let h_file = ctx.create_file("T:\\short.bin", GENERIC_READ, OPEN_EXISTING);
+    let h_file = ctx.create_file("G:\\short.bin", GENERIC_READ, OPEN_EXISTING);
     let h_event = win64_create_event_a(0, 1, 0, std::ptr::null());
     assert_ne!(h_event, 0);
 
@@ -252,7 +252,7 @@ fn file_io_trace_is_zero_overhead_when_disabled_and_records_when_enabled() {
 
     let ctx = make_ctx(tmp.path());
     let _guard = KernelContext::enter(&ctx);
-    let h_file = ctx.create_file("T:\\trace.bin", GENERIC_READ, OPEN_EXISTING);
+    let h_file = ctx.create_file("G:\\trace.bin", GENERIC_READ, OPEN_EXISTING);
 
     let get_info_addr = {
         let mut reg = ExportRegistry::new();
