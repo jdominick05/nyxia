@@ -264,8 +264,10 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             .map(|cl| cl.state.has_scratch_buffers())
             .collect();
         let any_scratch = has_scratch_flags.iter().copied().any(|b| b);
-        let needs_timeline =
-            any_scratch || !pending_bop_writes.is_empty() || !pending_rbs.is_empty();
+        let needs_worker = !pending_bop_writes.is_empty()
+            || !pending_uma_copies.is_empty()
+            || !pending_query_resolves.is_empty();
+        let needs_timeline = any_scratch || needs_worker || !pending_rbs.is_empty();
 
         if needs_timeline {
             // Hold `timeline` across lazy-init, ticket allocation, submit, and FIFO enqueue so
@@ -326,7 +328,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 );
                 return;
             }
-            if !pending_bop_writes.is_empty() && tl.worker.is_none() {
+            if needs_worker && tl.worker.is_none() {
                 match QueueCompletionWorker::new(&tl.reaper) {
                     Ok(w) => tl.worker = Some(w),
                     Err(error) => {
@@ -381,12 +383,6 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                                 .unwrap_or_else(|p| p.into_inner()) = Some(weak);
                         }
                     }
-                    if !pending_uma_copies.is_empty() {
-                        execute_guest_uma_copies(&pending_uma_copies);
-                    }
-                    if !pending_query_resolves.is_empty() {
-                        execute_query_resolves(&pending_query_resolves);
-                    }
                     let has_shared_readbacks = !pending_rbs.is_empty();
                     if has_shared_readbacks {
                         crate::cmdlist::enqueue_b4g4r4a4_readbacks_shared(
@@ -396,11 +392,13 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                             pending_rbs,
                         );
                     }
-                    if (!pending_bop_writes.is_empty() || has_shared_readbacks)
+                    if (needs_worker || has_shared_readbacks)
                         && let Some(worker) = tl.worker.as_ref()
                     {
                         worker.enqueue(CompletionWorkItem {
                             fence_value: ticket,
+                            uma_copies: pending_uma_copies,
+                            query_resolves: pending_query_resolves,
                             bop_writes: pending_bop_writes,
                             has_shared_readbacks,
                         });
@@ -466,12 +464,6 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 // Reap any previously retired scratch buffers whose submission ticket has
                 // already completed, even when this submission carries no scratch buffers itself.
                 obj.state.maybe_reap_scratch();
-                if !pending_uma_copies.is_empty() {
-                    execute_guest_uma_copies(&pending_uma_copies);
-                }
-                if !pending_query_resolves.is_empty() {
-                    execute_query_resolves(&pending_query_resolves);
-                }
                 // `HostGpu::submit` is asynchronous: this records a host-accepted submission,
                 // not yet confirmed retired on the GPU via a timeline fence wait (`wait_fence`
                 // lives in `fence.rs` and `dxgi.rs` `StagingReadback`).
@@ -497,6 +489,42 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         }
     } else {
         destroy_pending_replays(pending_replays);
+        let pending_uma_copies: Vec<QueuedGuestUmaCopy> = validated_lists
+            .iter()
+            .flat_map(|cl| {
+                let query = cl.state.virtual_allocation_query();
+                let pinner = cl.state.memory_pinner();
+                cl.state
+                    .snapshot_pending_uma_copies()
+                    .into_iter()
+                    .map(move |copy| QueuedGuestUmaCopy {
+                        copy,
+                        query: query.clone(),
+                        pinner: pinner.clone(),
+                    })
+            })
+            .collect();
+        let pending_query_resolves: Vec<QueuedQueryResolve> = validated_lists
+            .iter()
+            .flat_map(|cl| {
+                let query = cl.state.virtual_allocation_query();
+                let pinner = cl.state.memory_pinner();
+                cl.state
+                    .snapshot_pending_query_resolves()
+                    .into_iter()
+                    .map(move |resolve| QueuedQueryResolve {
+                        resolve,
+                        query: query.clone(),
+                        pinner: pinner.clone(),
+                    })
+            })
+            .collect();
+        if !pending_uma_copies.is_empty() {
+            execute_guest_uma_copies(&pending_uma_copies);
+        }
+        if !pending_query_resolves.is_empty() {
+            execute_query_resolves(&pending_query_resolves);
+        }
     }
 }
 }

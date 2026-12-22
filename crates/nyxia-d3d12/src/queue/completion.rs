@@ -151,13 +151,17 @@ pub(super) fn execute_guest_uma_copies(copies: &[QueuedGuestUmaCopy]) {
     }
 }
 
-fn mirror_query_bytes_to_guest_va(item: &QueuedQueryResolve, rel_offset: u64, bytes: &[u8]) {
+fn mirror_query_bytes_to_guest_va(
+    item: &QueuedQueryResolve,
+    rel_offset: u64,
+    bytes: &[u8],
+) -> bool {
     let r = &item.resolve;
     if !r.is_xbox || r.dst_res.gpu_address == 0 || bytes.is_empty() {
-        return;
+        return false;
     }
     let (Some(query), Some(pinner)) = (item.query.as_ref(), item.pinner.as_ref()) else {
-        return;
+        return false;
     };
     let Some(dst_va) = r
         .dst_res
@@ -165,26 +169,26 @@ fn mirror_query_bytes_to_guest_va(item: &QueuedQueryResolve, rel_offset: u64, by
         .checked_add(r.dst_offset)
         .and_then(|v| v.checked_add(rel_offset))
     else {
-        return;
+        return false;
     };
     let size = bytes.len() as u64;
     if size > (isize::MAX as u64) {
-        return;
+        return false;
     }
     let (Ok(dst_usize), Some(dst_end)) = (usize::try_from(dst_va), dst_va.checked_add(size)) else {
-        return;
+        return false;
     };
     if usize::try_from(dst_end).is_err() {
-        return;
+        return false;
     }
     if !is_committed_writable_guest_range(query, dst_va, size) {
-        return;
+        return false;
     }
     let Some(_pin) = pinner.pin_writable(dst_usize, bytes.len()) else {
-        return;
+        return false;
     };
     if !is_committed_writable_guest_range(query, dst_va, size) {
-        return;
+        return false;
     }
     // SAFETY: `dst_usize` is non-null, verified committed and writable via
     // `virtual_allocation_query` both before and after acquiring `_pin`, and `_pin` stays live
@@ -192,6 +196,7 @@ fn mirror_query_bytes_to_guest_va(item: &QueuedQueryResolve, rel_offset: u64, by
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_usize as *mut u8, bytes.len());
     }
+    true
 }
 
 /// Materialize deferred `ResolveQueryData` results into their destination buffers (host buffer,
@@ -248,13 +253,14 @@ pub(super) fn execute_query_resolves(resolves: &[QueuedQueryResolve]) {
             let Some(host_off) = r.host_offset.checked_add(rel_offset) else {
                 break;
             };
-            if r.dst_res
+            let host_ok = r
+                .dst_res
                 .write_readback_bytes(r.dst_buf_id, host_off, &chunk)
-                .is_err()
-            {
+                .is_ok();
+            let mirrored = mirror_query_bytes_to_guest_va(item, rel_offset, &chunk);
+            if !host_ok && !mirrored {
                 break;
             }
-            mirror_query_bytes_to_guest_va(item, rel_offset, &chunk);
             resolved += batch;
         }
     }
@@ -262,6 +268,8 @@ pub(super) fn execute_query_resolves(resolves: &[QueuedQueryResolve]) {
 
 pub(super) struct CompletionWorkItem {
     pub(super) fence_value: u64,
+    pub(super) uma_copies: Vec<QueuedGuestUmaCopy>,
+    pub(super) query_resolves: Vec<QueuedQueryResolve>,
     pub(super) bop_writes: Vec<QueuedBopWrite>,
     pub(super) has_shared_readbacks: bool,
 }
@@ -673,6 +681,12 @@ impl QueueCompletionWorker {
                         );
                     }
                     worker_reaper.reap_up_to(item.fence_value);
+                    if !item.uma_copies.is_empty() {
+                        execute_guest_uma_copies(&item.uma_copies);
+                    }
+                    if !item.query_resolves.is_empty() {
+                        execute_query_resolves(&item.query_resolves);
+                    }
                     if !item.bop_writes.is_empty() {
                         execute_bop_writes(&item.bop_writes);
                     }

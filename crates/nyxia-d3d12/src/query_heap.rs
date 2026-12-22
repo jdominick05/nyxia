@@ -45,7 +45,8 @@ pub const D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1: u32 = 5;
 pub const D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2: u32 = 6;
 /// Stream-output statistics query for stream 3 (`D3D12_QUERY_DATA_SO_STATISTICS`, 16 bytes).
 pub const D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3: u32 = 7;
-/// Pipeline statistics v1 query (`D3D12_QUERY_DATA_PIPELINE_STATISTICS1`, 12 × `u64` = 96 bytes).
+/// Pipeline statistics v1 query (`D3D12_QUERY_DATA_PIPELINE_STATISTICS1`, 14 × `u64` = 112 bytes:
+/// 11 base fields + `ASInvocations`, `MSInvocations`, `MSPrimitives`).
 pub const D3D12_QUERY_TYPE_PIPELINE_STATISTICS1: u32 = 10;
 
 /// Return the exact public Windows SDK byte size of one resolved entry when `query_type` is
@@ -72,7 +73,7 @@ pub const fn query_entry_size_for_heap(
             D3D12_QUERY_HEAP_TYPE_SO_STATISTICS,
         ) => Some(16),
         (D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1) => {
-            Some(96)
+            Some(112)
         }
         _ => None,
     }

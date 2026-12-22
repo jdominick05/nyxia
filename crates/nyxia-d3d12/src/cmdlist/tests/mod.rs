@@ -7523,7 +7523,7 @@ fn cmdlist_queries_validate_bounds_types_and_record_pending_resolves() {
             D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,
             D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1
         ),
-        Some(96)
+        Some(112)
     );
     assert_eq!(
         query_entry_size_for_heap(D3D12_QUERY_TYPE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_OCCLUSION),
