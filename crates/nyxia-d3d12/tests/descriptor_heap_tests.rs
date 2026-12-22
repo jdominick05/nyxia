@@ -2597,7 +2597,8 @@ fn view_handlers_validate_heap_type_bounds_and_host_failure() {
         dsv_entry.slots.read().unwrap()[1],
         CpuDescriptorSlot::Dsv { .. }
     ));
-    // Overwrite RTV slot: old view is destroyed exactly once outside the lock.
+    // Overwrite RTV slot: old view is deferred (not destroyed while open command lists may still
+    // reference it) and queued in the device reaper until device drop.
     unsafe {
         ((*dev.vtbl).create_render_target_view)(dev.as_void_ptr(), rt_tex, &rtv_desc, rtv_start);
     }
@@ -2606,10 +2607,11 @@ fn view_handlers_validate_heap_type_bounds_and_host_failure() {
             .iter()
             .filter(|&&v| v == old_rtv_view)
             .count(),
-        1
+        0
     );
+    assert_eq!(dev.state.deferred_view_reaper.pending_count(), 1);
 
-    // Host write failure for texture SRV destroys the newly-created view (no leak).
+    // Host write failure for texture SRV destroys the unexposed newly-created view immediately.
     let buf = create_buffer_resource(&dev, 1024, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         format: DXGI_FORMAT_UNKNOWN,
@@ -2639,7 +2641,7 @@ fn view_handlers_validate_heap_type_bounds_and_host_failure() {
     host.set_fail_write(None);
     let created_views = host.view_create_calls().len();
     assert_eq!(created_views, viewed_before + 1);
-    assert_eq!(host.view_destroy_calls().len(), 2);
+    assert_eq!(host.view_destroy_calls().len(), 1);
     // Buffer SRV/UAV write paths still work.
     let before_srv = host.write_calls().len();
     unsafe {
@@ -2673,6 +2675,18 @@ fn view_handlers_validate_heap_type_bounds_and_host_failure() {
     assert_eq!(unsafe { com_release(sampler_heap) }, 0);
     assert_eq!(unsafe { com_release(rtv_heap) }, 0);
     assert_eq!(unsafe { com_release(dsv_heap) }, 0);
+    drop(dev);
+    assert_eq!(
+        host.view_destroy_calls()
+            .iter()
+            .filter(|&&v| v == old_rtv_view)
+            .count(),
+        1
+    );
+    assert_eq!(
+        host.view_destroy_calls().len(),
+        host.view_create_calls().len()
+    );
 }
 
 fn cpv_wrong(handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -3099,7 +3113,7 @@ fn copy_rtv_dsv_creates_distinct_views_and_cleans_up_failures() {
     assert!(matches!(dst_slots[1], CpuDescriptorSlot::Empty));
     assert_eq!(host.view_destroy_calls().len(), 1);
 
-    // Successful copy creates distinct owned views and destroys overwritten old views once.
+    // Successful copy creates distinct owned views and defers overwritten old views until drop.
     host.set_fail_view_at(None);
     let destroys_before = host.view_destroy_calls().len();
     unsafe {
@@ -3127,16 +3141,10 @@ fn copy_rtv_dsv_creates_distinct_views_and_cleans_up_failures() {
     assert_ne!(new_dst1, src_view0);
     assert_ne!(new_dst1, src_view1);
     let destroys = host.view_destroy_calls();
-    assert_eq!(
-        destroys[destroys_before..]
-            .iter()
-            .filter(|&&v| v == dst_view)
-            .count(),
-        1
-    );
+    assert_eq!(destroys.len(), destroys_before);
     assert_eq!(destroys.iter().filter(|&&v| v == new_dst0).count(), 0);
 
-    // Empty source clears destination and destroys the old view once.
+    // Empty source clears destination and defers the overwritten old view until device drop.
     unsafe {
         ((*dev.vtbl).copy_descriptors_simple)(
             dev.as_void_ptr(),
@@ -3155,7 +3163,7 @@ fn copy_rtv_dsv_creates_distinct_views_and_cleans_up_failures() {
             .iter()
             .filter(|&&v| v == new_dst1)
             .count(),
-        1
+        0
     );
 
     // DSV copy path.
@@ -3209,16 +3217,20 @@ fn copy_rtv_dsv_creates_distinct_views_and_cleans_up_failures() {
         CpuDescriptorSlot::Dsv { .. }
     ));
 
-    // Releasing both heaps destroys every live view exactly once.
+    // Releasing heaps defers their live views; dropping the device quiesces and destroys every
+    // view exactly once.
     assert_eq!(unsafe { com_release(src) }, 0);
     assert_eq!(unsafe { com_release(dst) }, 0);
     assert_eq!(unsafe { com_release(dsv_src) }, 0);
     assert_eq!(unsafe { com_release(dsv_dst) }, 0);
     assert_eq!(unsafe { com_release(rt_tex) }, 0);
     assert_eq!(unsafe { com_release(ds_tex) }, 0);
+    drop(dev);
     let destroys = host.view_destroy_calls();
     let attempts = host.view_create_calls().len();
     assert_eq!(destroys.len(), attempts - 1);
+    assert_eq!(destroys.iter().filter(|&&v| v == dst_view).count(), 1);
+    assert_eq!(destroys.iter().filter(|&&v| v == new_dst1).count(), 1);
     let mut unique = destroys.clone();
     unique.sort();
     unique.dedup();
@@ -6281,8 +6293,9 @@ mod windows_placed_tests {
                 .iter()
                 .filter(|&&view| view == old_rtv_view)
                 .count(),
-            1
+            0
         );
+        assert_eq!(dev.state.deferred_view_reaper.pending_count(), 1);
         assert_pattern(&rtv_pages, 2 * DESCRIPTOR_HANDLE_INCREMENT);
 
         // DSV view at last placed slot.
@@ -6369,7 +6382,15 @@ mod windows_placed_tests {
         for handle in [cbv_cpu, sampler_cpu, rtv_cpu, dsv_cpu, staging_cpu] {
             assert!(dev.state.descriptors.resolve_cpu_handle(handle).is_none());
         }
+        drop(dev);
         let mut destroyed_views = host.view_destroy_calls();
+        assert_eq!(
+            destroyed_views
+                .iter()
+                .filter(|&&view| view == old_rtv_view)
+                .count(),
+            1
+        );
         destroyed_views.sort();
         let mut unique_views = destroyed_views.clone();
         unique_views.dedup();
@@ -6696,13 +6717,7 @@ mod windows_placed_tests {
         };
         assert_ne!(rd_slot0, old_rd_views[0]);
         assert_ne!(rd_slot0, rs_views[1]);
-        assert_eq!(
-            host.view_destroy_calls()[destroys_before..]
-                .iter()
-                .filter(|&&view| view == old_rd_views[0])
-                .count(),
-            1
-        );
+        assert_eq!(host.view_destroy_calls().len(), destroys_before);
         let multi_dst_starts = [rd_cpu, cpu_at(rd_cpu, 1)];
         let multi_src_starts = [rs_cpu, cpu_at(rs_cpu, 1)];
         unsafe {
@@ -6731,21 +6746,7 @@ mod windows_placed_tests {
         assert_ne!(rd_new0, rd_new1);
         assert_ne!(rd_new0, rs_views[0]);
         assert_ne!(rd_new0, rs_views[1]);
-        let destroys = host.view_destroy_calls();
-        assert_eq!(
-            destroys[destroys_before..]
-                .iter()
-                .filter(|&&view| view == old_rd_views[1])
-                .count(),
-            1
-        );
-        assert_eq!(
-            destroys[destroys_before..]
-                .iter()
-                .filter(|&&view| view == rd_slot0)
-                .count(),
-            1
-        );
+        assert_eq!(host.view_destroy_calls().len(), destroys_before);
 
         // DSV copy paths on placed heaps: simple and multi-range.
         let ds_tex = create_texture_resource(
@@ -6832,28 +6833,7 @@ mod windows_placed_tests {
         assert_ne!(dd_new1, old_dd_views[1]);
         assert_ne!(dd_new0, dd_new1);
         assert_ne!(dd_new0, ds_views[0]);
-        let destroys = host.view_destroy_calls();
-        assert_eq!(
-            destroys[destroys_before..]
-                .iter()
-                .filter(|&&view| view == old_dd_views[0])
-                .count(),
-            1
-        );
-        assert_eq!(
-            destroys[destroys_before..]
-                .iter()
-                .filter(|&&view| view == old_dd_views[1])
-                .count(),
-            1
-        );
-        assert_eq!(
-            destroys[destroys_before..]
-                .iter()
-                .filter(|&&view| view == dd_slot0)
-                .count(),
-            1
-        );
+        assert_eq!(host.view_destroy_calls().len(), destroys_before);
 
         for pages_len in [
             (&s_pages, 4 * DESCRIPTOR_HANDLE_INCREMENT),
@@ -6875,7 +6855,21 @@ mod windows_placed_tests {
             assert_eq!(unsafe { com_release(heap) }, 0);
         }
         assert_eq!(host.destroyed_heaps().len(), 4);
+        drop(dev);
         let mut destroyed_views = host.view_destroy_calls();
+        for expected in [
+            old_rd_views[0],
+            old_rd_views[1],
+            rd_slot0,
+            old_dd_views[0],
+            old_dd_views[1],
+            dd_slot0,
+        ] {
+            assert_eq!(
+                destroyed_views.iter().filter(|&&v| v == expected).count(),
+                1
+            );
+        }
         destroyed_views.sort();
         let mut unique = destroyed_views.clone();
         unique.dedup();
@@ -7209,6 +7203,7 @@ mod windows_placed_tests {
             assert_eq!(unsafe { com_release(ptr) }, 0);
         }
         assert_eq!(host.destroyed_heaps().len(), 3);
+        drop(dev);
         let mut destroyed_views = host.view_destroy_calls();
         destroyed_views.sort();
         let mut unique = destroyed_views.clone();

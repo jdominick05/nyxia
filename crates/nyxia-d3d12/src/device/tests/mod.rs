@@ -2387,6 +2387,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             dual_depth_uav_textures: Arc::new(RwLock::new(HashMap::new())),
             xbox_inline_textures: Mutex::new(HashMap::new()),
             xbox_inline_texture_views: Mutex::new(Vec::new()),
+            deferred_view_reaper: Arc::new(DeferredTextureViewReaper::new()),
             event_signaler: None,
             virtual_allocation_query: query,
             resource_allocator: None,
