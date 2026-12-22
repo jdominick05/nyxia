@@ -10,7 +10,8 @@ use nyxia_vfs::{TitleVfs, VfsFileHandle};
 
 use crate::exports::ExportRegistry;
 use crate::gamecore::{
-    PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, read_physical_pages, write_physical_pages,
+    PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, read_physical_pages, validate_physical_pages,
+    write_physical_pages,
 };
 use crate::gdk::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_OK};
 use crate::kernel::{KernelContext, translate_guest_path};
@@ -2028,12 +2029,85 @@ fn read_file_into_xbox(
     }
 }
 
-fn execute_request_xbox(queued: &QueuedRequestXbox) -> DStorageRequestResult {
+fn range_touches_tracked_virtual_allocation(
+    ctx: &KernelContext,
+    addr: usize,
+    byte_span: usize,
+) -> bool {
+    const PROBE_STEP: usize = 4096;
+    let Some(end) = addr.checked_add(byte_span) else {
+        return true;
+    };
+    let mut probe = addr;
+    while probe < end {
+        if ctx.query_virtual_allocation(probe).is_some() {
+            return true;
+        }
+        let Some(next) = (probe & !(PROBE_STEP - 1)).checked_add(PROBE_STEP) else {
+            break;
+        };
+        probe = next;
+    }
+    ctx.query_virtual_allocation(end - 1).is_some()
+}
+
+/// Re-read a live physical-page array at `Submit()` time when the enqueue-time snapshot
+/// contains any PFN touched by `[page_offset .. page_offset + io_len)` that is not currently
+/// live/valid (for example, `0x0` entries populated after `EnqueueRequest()`).
+///
+/// Valid enqueue-time snapshots are never re-read so short-lived stack arrays overwritten or
+/// dropped after `EnqueueRequest()` keep working.
+fn refresh_physical_pages_at_submit(
+    page_array: *const usize,
+    page_offset: usize,
+    byte_len: usize,
+    io_len: usize,
+    pages_slot: &mut Option<Vec<u64>>,
+) {
+    if page_array.is_null() || byte_len == 0 || io_len == 0 {
+        return;
+    }
+    let Some(existing) = pages_slot.as_deref() else {
+        return;
+    };
+    if validate_physical_pages(existing, page_offset, io_len).is_ok() {
+        return;
+    }
+    let Ok(page_offset_u16) = u16::try_from(page_offset) else {
+        return;
+    };
+    let Some(span) = page_offset.checked_add(byte_len) else {
+        return;
+    };
+    let num_pages = span.div_ceil(XMEM_PAGE_SIZE_DEFAULT);
+    let Some(byte_span) = num_pages.checked_mul(std::mem::size_of::<usize>()) else {
+        return;
+    };
+    let addr = page_array as usize;
+    let _pin = if let Some(ctx) = KernelContext::current() {
+        if let Some(pin) = ctx.pin_virtual_range(addr, byte_span) {
+            Some(pin)
+        } else if range_touches_tracked_virtual_allocation(&ctx, addr, byte_span) {
+            // Tracked guest memory that is uncommitted, protected, placeholder, or only
+            // partially tracked: fail closed instead of dereferencing it.
+            return;
+        } else {
+            // Untracked host/test allocation (same trust model as `queue_enqueue_request_xbox`).
+            None
+        }
+    } else {
+        None
+    };
+    if let Ok(refreshed) = snapshot_page_array(page_array, page_offset_u16, byte_len) {
+        *pages_slot = Some(refreshed);
+    }
+}
+
+fn execute_request_xbox(queued: &mut QueuedRequestXbox) -> DStorageRequestResult {
     if let Some(err) = queued.enqueue_error {
         return err;
     }
-    let req = &queued.req;
-    let opts = req.options;
+    let opts = queued.req.options;
     if opts.bcpack_mode() != 0 {
         return DStorageRequestResult::err(
             E_NOTIMPL,
@@ -2048,8 +2122,8 @@ fn execute_request_xbox(queued: &QueuedRequestXbox) -> DStorageRequestResult {
             u64::from(opts.swizzle_mode()),
         );
     }
-    let dst_len = req.destination_size as usize;
-    let src_len = req.source_size as usize;
+    let dst_len = queued.req.destination_size as usize;
+    let src_len = queued.req.source_size as usize;
     if dst_len > MAX_DSTORAGE_REQUEST_BYTES {
         return DStorageRequestResult::err(E_INVALIDARG, "size_too_large", dst_len as u64);
     }
@@ -2069,6 +2143,35 @@ fn execute_request_xbox(queued: &QueuedRequestXbox) -> DStorageRequestResult {
 
     let dst_is_phys = opts.destination_is_physical_pages();
     let src_is_phys = opts.source_is_physical_pages();
+    let dst_io_len = if opts.zlib_decompress() {
+        dst_len
+    } else {
+        src_len
+    };
+    if dst_is_phys {
+        // SAFETY: `destination.pages` is active when `dst_is_phys` is true.
+        let dst_array = unsafe { queued.req.destination.pages.destination_page_array };
+        refresh_physical_pages_at_submit(
+            dst_array,
+            queued.dst_page_offset,
+            dst_len,
+            dst_io_len,
+            &mut queued.dst_pages,
+        );
+    }
+    if src_is_phys {
+        // SAFETY: `source.pages` is active when `src_is_phys` is true.
+        let src_array = unsafe { queued.req.source.pages.source_page_array };
+        refresh_physical_pages_at_submit(
+            src_array,
+            queued.src_page_offset,
+            src_len,
+            src_len,
+            &mut queued.src_pages,
+        );
+    }
+
+    let req = &queued.req;
 
     if !dst_is_phys {
         // SAFETY: `destination.destination` is active when `!dst_is_phys`.
@@ -2297,8 +2400,8 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                     record_request_failure(obj, hr, req.cancellation_tag);
                 }
             }
-            QueuedOp::RequestXbox(req) => {
-                let res = execute_request_xbox(&req);
+            QueuedOp::RequestXbox(mut req) => {
+                let res = execute_request_xbox(&mut req);
                 if res.hr == S_OK {
                     ok_count += 1;
                 } else {
@@ -2799,7 +2902,7 @@ mod tests {
         let mut dst = [0u8; 64];
 
         // BCPack unsupported (takes precedence over swizzle for separate trace budget).
-        let bcpack = dummy_mem_req(
+        let mut bcpack = dummy_mem_req(
             DStorageRequestOptionsXbox::new(1, false, 3, 2, false, false),
             dst.as_mut_ptr() as *mut c_void,
             dst.len() as u32,
@@ -2807,12 +2910,12 @@ mod tests {
             src.len() as u32,
         );
         assert_eq!(
-            execute_request_xbox(&bcpack),
+            execute_request_xbox(&mut bcpack),
             DStorageRequestResult::err(E_NOTIMPL, "bcpack_unsupported", 3)
         );
 
         // Swizzle unsupported.
-        let swizzle = dummy_mem_req(
+        let mut swizzle = dummy_mem_req(
             DStorageRequestOptionsXbox::new(1, false, 0, 7, false, false),
             dst.as_mut_ptr() as *mut c_void,
             dst.len() as u32,
@@ -2820,7 +2923,7 @@ mod tests {
             src.len() as u32,
         );
         assert_eq!(
-            execute_request_xbox(&swizzle),
+            execute_request_xbox(&mut swizzle),
             DStorageRequestResult::err(E_NOTIMPL, "swizzle_unsupported", 7)
         );
 
@@ -2868,7 +2971,7 @@ mod tests {
         );
 
         // Size & pointer checks.
-        let too_large = dummy_mem_req(
+        let mut too_large = dummy_mem_req(
             DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
             dst.as_mut_ptr() as *mut c_void,
             (MAX_DSTORAGE_REQUEST_BYTES + 1) as u32,
@@ -2876,7 +2979,7 @@ mod tests {
             16,
         );
         assert_eq!(
-            execute_request_xbox(&too_large),
+            execute_request_xbox(&mut too_large),
             DStorageRequestResult::err(
                 E_INVALIDARG,
                 "size_too_large",
@@ -2884,7 +2987,7 @@ mod tests {
             )
         );
 
-        let zero_dst = dummy_mem_req(
+        let mut zero_dst = dummy_mem_req(
             DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
             dst.as_mut_ptr() as *mut c_void,
             0,
@@ -2892,11 +2995,11 @@ mod tests {
             12,
         );
         assert_eq!(
-            execute_request_xbox(&zero_dst),
+            execute_request_xbox(&mut zero_dst),
             DStorageRequestResult::err(E_INVALIDARG, "zero_dst_nonzero_src", 12)
         );
 
-        let src_gt_dst = dummy_mem_req(
+        let mut src_gt_dst = dummy_mem_req(
             DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
             dst.as_mut_ptr() as *mut c_void,
             8,
@@ -2904,11 +3007,11 @@ mod tests {
             16,
         );
         assert_eq!(
-            execute_request_xbox(&src_gt_dst),
+            execute_request_xbox(&mut src_gt_dst),
             DStorageRequestResult::err(E_INVALIDARG, "src_gt_dst", 16)
         );
 
-        let null_dst = dummy_mem_req(
+        let mut null_dst = dummy_mem_req(
             DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
             std::ptr::null_mut(),
             16,
@@ -2916,11 +3019,11 @@ mod tests {
             16,
         );
         assert_eq!(
-            execute_request_xbox(&null_dst),
+            execute_request_xbox(&mut null_dst),
             DStorageRequestResult::err(E_POINTER, "null_dst_ptr", 0)
         );
 
-        let null_src = dummy_mem_req(
+        let mut null_src = dummy_mem_req(
             DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
             dst.as_mut_ptr() as *mut c_void,
             16,
@@ -2928,12 +3031,12 @@ mod tests {
             16,
         );
         assert_eq!(
-            execute_request_xbox(&null_src),
+            execute_request_xbox(&mut null_src),
             DStorageRequestResult::err(E_POINTER, "null_src_ptr", 16)
         );
 
         // Corrupt zlib stream.
-        let bad_zlib = dummy_mem_req(
+        let mut bad_zlib = dummy_mem_req(
             DStorageRequestOptionsXbox::new(1, true, 0, 0, false, false),
             dst.as_mut_ptr() as *mut c_void,
             dst.len() as u32,
@@ -2941,12 +3044,12 @@ mod tests {
             16,
         );
         assert_eq!(
-            execute_request_xbox(&bad_zlib),
+            execute_request_xbox(&mut bad_zlib),
             DStorageRequestResult::err(E_FAIL, "zlib_decompress_failed", 16)
         );
 
         // Physical destination invalid PFN (reports exact bad PFN) and out-of-bounds.
-        let bad_dst_pfn = QueuedRequestXbox {
+        let mut bad_dst_pfn = QueuedRequestXbox {
             req: DStorageRequestXbox {
                 options: DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
                 destination: DStorageRequestDestinationXbox {
@@ -2971,16 +3074,16 @@ mod tests {
             enqueue_error: None,
         };
         assert_eq!(
-            execute_request_xbox(&bad_dst_pfn),
+            execute_request_xbox(&mut bad_dst_pfn),
             DStorageRequestResult::err(E_INVALIDARG, "dst_invalid_pfn", 0xBAD0_0010)
         );
 
-        let dst_oob = QueuedRequestXbox {
+        let mut dst_oob = QueuedRequestXbox {
             dst_pages: Some(Vec::new()),
             ..bad_dst_pfn
         };
         assert_eq!(
-            execute_request_xbox(&dst_oob),
+            execute_request_xbox(&mut dst_oob),
             DStorageRequestResult::err(E_INVALIDARG, "dst_out_of_bounds", 0)
         );
 
@@ -3001,7 +3104,7 @@ mod tests {
             file_size: 16,
             closed: AtomicBool::new(true),
         };
-        let closed_req = QueuedRequestXbox {
+        let mut closed_req = QueuedRequestXbox {
             req: DStorageRequestXbox {
                 options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, false),
                 destination: DStorageRequestDestinationXbox {
@@ -3026,11 +3129,11 @@ mod tests {
             enqueue_error: None,
         };
         assert_eq!(
-            execute_request_xbox(&closed_req),
+            execute_request_xbox(&mut closed_req),
             DStorageRequestResult::err(E_INVALIDARG, "src_file_closed", 0)
         );
         file_obj.closed.store(false, Ordering::Release);
-        let eof_req = QueuedRequestXbox {
+        let mut eof_req = QueuedRequestXbox {
             req: DStorageRequestXbox {
                 source: DStorageRequestSourceXbox {
                     file: DStorageRequestSourceFileXbox {
@@ -3043,7 +3146,7 @@ mod tests {
             ..closed_req
         };
         assert_eq!(
-            execute_request_xbox(&eof_req),
+            execute_request_xbox(&mut eof_req),
             DStorageRequestResult::err(E_HANDLE_EOF, "src_eof", 16)
         );
         let _ = std::fs::remove_dir_all(&temp_dir);

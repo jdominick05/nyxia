@@ -2156,3 +2156,342 @@ fn dstorage_xbox_request_failed_trace_and_separate_bcpack_budget() {
         (f_vtbl.release)(factory_ptr);
     }
 }
+
+#[test]
+fn dstorage_xbox_deferred_page_array_reread_at_submit() {
+    use nyxia_hle::register_gamecore_exports;
+
+    const PHYS_PAGE: usize = 64 * 1024;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const MEM_PHYSICAL: u32 = 0x0040_0000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READWRITE: u32 = 0x04;
+
+    let _lock = TRACE_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let temp = TempDir::new("xs-deferred-pfn");
+    let (ctx, _guard) = enter_temp_kernel(&temp);
+
+    let mut exports = nyxia_hle::ExportRegistry::new();
+    register_gamecore_exports(&mut exports);
+    let resolve = |name: &str| {
+        exports
+            .resolve(
+                "xmem.dll",
+                &nyxia_hle::pe::ImportSymbol::Name {
+                    name: name.to_string(),
+                    hint: 0,
+                },
+            )
+            .unwrap_or_else(|| panic!("missing xmem!{name}"))
+    };
+    let xmem_valloc: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemVirtualAlloc")) };
+    let xmem_alloc_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
+    let xmem_free_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *const u64) -> i32) =
+        unsafe { std::mem::transmute(resolve("XMemFreePhysicalPages")) };
+    let xmem_map_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve("XMemMapPhysicalPages")) };
+
+    let mut page_count = 4u64;
+    let mut pfns = [0u64; 4];
+    let va_alias = unsafe {
+        assert_eq!(xmem_alloc_phys(0, &mut page_count, pfns.as_mut_ptr()), 1);
+        xmem_valloc(
+            std::ptr::null_mut(),
+            4 * PHYS_PAGE,
+            MEM_RESERVE | MEM_PHYSICAL,
+            0,
+            PAGE_NOACCESS,
+        )
+    };
+    assert!(!va_alias.is_null());
+    unsafe {
+        assert_eq!(xmem_map_phys(va_alias, 4, pfns.as_ptr()), va_alias);
+    }
+
+    let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+    let mut status_ptr: *mut c_void = std::ptr::null_mut();
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    let desc_x = DStorageQueueDescXbox::default();
+    unsafe {
+        assert_eq!(
+            win64_xcrdapi_dstorage_get_factory(std::ptr::null(), &mut factory_ptr),
+            S_OK
+        );
+    }
+    let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryX2Vtbl>) };
+    let f_vtbl = unsafe { &*factory.lp_vtbl };
+    unsafe {
+        assert_eq!(
+            (f_vtbl.create_status_array)(
+                factory_ptr,
+                8,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut status_ptr
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (f_vtbl.create_queue)(factory_ptr, &desc_x, std::ptr::null(), &mut queue_ptr),
+            S_OK
+        );
+    }
+    let q = unsafe { &*(queue_ptr as *const ComObject<IDStorageQueueX2Vtbl>) };
+    let q_vtbl = unsafe { &*q.lp_vtbl };
+    let st = unsafe { &*(status_ptr as *const ComObject<IDStorageStatusArrayVtbl>) };
+    let st_vtbl = unsafe { &*st.lp_vtbl };
+
+    let payload_small: Vec<u8> = (0..1024usize).map(|i| (i * 31 + 7) as u8).collect();
+    let src_offset = 512usize;
+    let payload_src: Vec<u8> = (0..512usize).map(|i| ((i * 19) ^ 0x5C) as u8).collect();
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            payload_src.as_ptr(),
+            va_alias.cast::<u8>().add(PHYS_PAGE + src_offset),
+            payload_src.len(),
+        );
+    }
+
+    let multi_offset = PHYS_PAGE - 128;
+    let payload_multi: Vec<u8> = (0..512usize).map(|i| ((i * 41) ^ 0x33) as u8).collect();
+
+    // 0: DestinationPageArray = [0] at EnqueueRequest, populated before Submit -> S_OK.
+    let mut deferred_dst = [0usize];
+    let deferred_dst_ptr = deferred_dst.as_mut_ptr();
+    let req_dst = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: deferred_dst_ptr,
+                destination_page_offset: 256,
+            },
+        },
+        destination_size: payload_small.len() as u32,
+        source: DStorageRequestSourceXbox {
+            source: payload_small.as_ptr() as *const c_void,
+        },
+        source_size: payload_small.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0x6000,
+        name: std::ptr::null(),
+    };
+
+    // 1: SourcePageArray = [0] at EnqueueRequest, populated before Submit -> S_OK.
+    let mut deferred_src = [0usize];
+    let deferred_src_ptr = deferred_src.as_mut_ptr();
+    let mut dst_from_src = vec![0u8; payload_src.len()];
+    let req_src = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, true),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst_from_src.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: payload_src.len() as u32,
+        source: DStorageRequestSourceXbox {
+            pages: DStorageRequestSourcePagesXbox {
+                source_page_array: deferred_src_ptr,
+                source_page_offset: src_offset as u16,
+            },
+        },
+        source_size: payload_src.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0x6001,
+        name: std::ptr::null(),
+    };
+
+    // 2: Multi-page DestinationPageArray = [valid, 0] at EnqueueRequest, index 1 populated before Submit.
+    let mut deferred_multi = [pfns[2] as usize, 0usize];
+    let deferred_multi_ptr = deferred_multi.as_mut_ptr();
+    let req_multi = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: deferred_multi_ptr,
+                destination_page_offset: multi_offset as u16,
+            },
+        },
+        destination_size: payload_multi.len() as u32,
+        source: DStorageRequestSourceXbox {
+            source: payload_multi.as_ptr() as *const c_void,
+        },
+        source_size: payload_multi.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0x6002,
+        name: std::ptr::null(),
+    };
+
+    // 3: DestinationPageArray still [0] at Submit -> E_INVALIDARG (dst_invalid_pfn, detail=0x0).
+    let still_zero = [0usize];
+    let req_still_zero = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: still_zero.as_ptr(),
+                destination_page_offset: 0,
+            },
+        },
+        destination_size: 64,
+        source: DStorageRequestSourceXbox {
+            source: payload_small.as_ptr() as *const c_void,
+        },
+        source_size: 64,
+        intermediate_size: 0,
+        cancellation_tag: 0x6003,
+        name: std::ptr::null(),
+    };
+
+    // 4: DestinationPageArray = [0] at Enqueue, replaced with dead PFN before Submit -> trace reflects refreshed PFN.
+    let mut updated_bad = [0usize];
+    let updated_bad_ptr = updated_bad.as_mut_ptr();
+    let req_updated_bad = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: updated_bad_ptr,
+                destination_page_offset: 0,
+            },
+        },
+        destination_size: 64,
+        source: DStorageRequestSourceXbox {
+            source: payload_small.as_ptr() as *const c_void,
+        },
+        source_size: 64,
+        intermediate_size: 0,
+        cancellation_tag: 0x6004,
+        name: std::ptr::null(),
+    };
+
+    // 5: Tracked guest VirtualAlloc page array protected to PAGE_NOACCESS before Submit -> fail closed.
+    let guest_arr = ctx.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert_ne!(guest_arr, 0, "alloc guest page array");
+    let guest_arr_ptr = guest_arr as *mut usize;
+    unsafe {
+        std::ptr::write(guest_arr_ptr, 0);
+    }
+    let req_protected = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: guest_arr_ptr,
+                destination_page_offset: 0,
+            },
+        },
+        destination_size: 64,
+        source: DStorageRequestSourceXbox {
+            source: payload_small.as_ptr() as *const c_void,
+        },
+        source_size: 64,
+        intermediate_size: 0,
+        cancellation_tag: 0x6005,
+        name: std::ptr::null(),
+    };
+
+    {
+        let _tg = TraceGuard::new(true);
+        unsafe {
+            (q_vtbl.enqueue_request)(queue_ptr, &req_dst);
+            (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 0);
+            (q_vtbl.enqueue_request)(queue_ptr, &req_src);
+            (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 1);
+            (q_vtbl.enqueue_request)(queue_ptr, &req_multi);
+            (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 2);
+            (q_vtbl.enqueue_request)(queue_ptr, &req_still_zero);
+            (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 3);
+            (q_vtbl.enqueue_request)(queue_ptr, &req_updated_bad);
+            (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 4);
+            (q_vtbl.enqueue_request)(queue_ptr, &req_protected);
+            (q_vtbl.enqueue_status)(queue_ptr, status_ptr, 5);
+        }
+
+        // Populate deferred arrays after EnqueueRequest and before Submit via the same raw
+        // pointers passed to `EnqueueRequest` so aliasing stays sound under strict provenance.
+        unsafe {
+            std::ptr::write(deferred_dst_ptr, pfns[0] as usize);
+            std::ptr::write(deferred_src_ptr, pfns[1] as usize);
+            std::ptr::write(deferred_multi_ptr.add(1), pfns[3] as usize);
+            std::ptr::write(updated_bad_ptr, 0xCAFE_BAB0_usize);
+            // Write valid PFN into tracked array, then revoke CPU read access before Submit.
+            std::ptr::write(guest_arr_ptr, pfns[0] as usize);
+        }
+        ctx.virtual_protect(guest_arr, 4096, PAGE_NOACCESS)
+            .expect("protect guest page array");
+
+        unsafe {
+            (q_vtbl.submit)(queue_ptr);
+        }
+
+        let entries = recent_hle_calls(64);
+        let fail_lines: Vec<&String> = entries
+            .iter()
+            .filter(|line| line.contains("IDStorageQueueX::RequestFailed("))
+            .collect();
+        assert_eq!(
+            fail_lines.len(),
+            3,
+            "unexpected fail traces: {fail_lines:?}"
+        );
+        assert!(
+            fail_lines[0].contains("reason=dst_invalid_pfn")
+                && fail_lines[0].contains("detail=0x0")
+                && fail_lines[0].contains("first_dst_pfn=0x0")
+                && fail_lines[0].contains("bad_pfn_idx=0"),
+            "unexpected still-zero trace: {}",
+            fail_lines[0]
+        );
+        assert!(
+            fail_lines[1].contains("reason=dst_invalid_pfn")
+                && fail_lines[1].contains("detail=0xcafebab0")
+                && fail_lines[1].contains("first_dst_pfn=0xcafebab0")
+                && fail_lines[1].contains("last_dst_pfn=0xcafebab0")
+                && fail_lines[1].contains("bad_pfn_idx=0"),
+            "unexpected updated-bad trace: {}",
+            fail_lines[1]
+        );
+        assert!(
+            fail_lines[2].contains("reason=dst_invalid_pfn")
+                && fail_lines[2].contains("detail=0x0")
+                && fail_lines[2].contains("bad_pfn_idx=0"),
+            "unexpected protected-array trace: {}",
+            fail_lines[2]
+        );
+    }
+
+    unsafe {
+        assert_eq!((st_vtbl.get_hresult)(status_ptr, 0), S_OK);
+        assert_eq!((st_vtbl.get_hresult)(status_ptr, 1), S_OK);
+        assert_eq!((st_vtbl.get_hresult)(status_ptr, 2), S_OK);
+        assert_eq!((st_vtbl.get_hresult)(status_ptr, 3), E_INVALIDARG);
+        assert_eq!((st_vtbl.get_hresult)(status_ptr, 4), E_INVALIDARG);
+        assert_eq!((st_vtbl.get_hresult)(status_ptr, 5), E_INVALIDARG);
+
+        let dst_slice =
+            std::slice::from_raw_parts(va_alias.cast::<u8>().add(256), payload_small.len());
+        assert_eq!(dst_slice, payload_small.as_slice());
+        assert_eq!(dst_from_src, payload_src);
+        let multi_slice = std::slice::from_raw_parts(
+            va_alias.cast::<u8>().add(2 * PHYS_PAGE + multi_offset),
+            payload_multi.len(),
+        );
+        assert_eq!(multi_slice, payload_multi.as_slice());
+
+        let mut err_rec = DStorageErrorRecord::default();
+        (q_vtbl.retrieve_error_record)(queue_ptr, &mut err_rec);
+        assert_eq!(err_rec.failure_count, 3);
+        assert_eq!(err_rec.first_failure_hresult, E_INVALIDARG);
+        assert_eq!(err_rec.failed_request_tag, 0x6003);
+
+        assert_eq!(xmem_free_phys(4, pfns.as_ptr()), 1);
+        (st_vtbl.release)(status_ptr);
+        (q_vtbl.close)(queue_ptr);
+        (q_vtbl.release)(queue_ptr);
+        (f_vtbl.release)(factory_ptr);
+    }
+    assert!(ctx.virtual_free(guest_arr, 0, MEM_RELEASE));
+    assert!(ctx.virtual_free(va_alias as usize, 0, MEM_RELEASE));
+}
