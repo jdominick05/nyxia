@@ -854,6 +854,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         index_buffer: None,
         guest_index_buffer: None,
         last_error: None,
+        last_error_op: None,
         ext_slot_131: None,
         ext_slot_132: None,
         ext_slot_131_accepted: 0,

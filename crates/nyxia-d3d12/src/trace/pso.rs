@@ -554,15 +554,20 @@ pub fn classify_shader_bridge_error(
     }
 }
 
-/// Classify a [`gantry_host_api::GpuError`] from pipeline creation into a privacy-safe static label.
+/// Classify a [`gantry_host_api::GpuError`] from pipeline creation or command-list recording into
+/// a privacy-safe static label.
 #[must_use]
 pub fn classify_host_pipeline_error(err: &gantry_host_api::GpuError) -> &'static str {
     match err {
-        gantry_host_api::GpuError::Unsupported(msg) => *msg,
-        gantry_host_api::GpuError::InvalidArgument(msg) => *msg,
+        gantry_host_api::GpuError::Unsupported(msg) => msg,
+        gantry_host_api::GpuError::InvalidArgument(msg) => msg,
         gantry_host_api::GpuError::OutOfMemory => "out_of_memory",
         gantry_host_api::GpuError::DeviceLost => "device_lost",
         gantry_host_api::GpuError::OutOfRange => "out_of_range",
+        gantry_host_api::GpuError::InvalidHandle => "invalid_handle",
+        gantry_host_api::GpuError::Timeout => "timeout",
+        gantry_host_api::GpuError::SurfaceLost => "surface_lost",
+        gantry_host_api::GpuError::OutOfDate => "out_of_date",
         _ => "host_pipeline_error",
     }
 }

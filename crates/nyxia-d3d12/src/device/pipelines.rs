@@ -3,8 +3,8 @@
 use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT};
 use crate::pipeline::{
     GraphicsPipelineTemplate, ID3D12PipelineState, OwnedAugmentedRootSignature, UnavailablePsoInfo,
-    create_host_graphics_pipeline, new_compute_pipeline, new_graphics_pipeline,
-    new_unavailable_pipeline,
+    create_host_graphics_pipeline, new_compute_pipeline_with_root_params,
+    new_graphics_pipeline_with_root_params, new_unavailable_pipeline,
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::{InlineStaticSampler, ShaderCompileOptions};
@@ -419,7 +419,11 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
             ok_count,
         });
     }
-    Ok(new_compute_pipeline(Arc::clone(&dev.state.host), id))
+    Ok(new_compute_pipeline_with_root_params(
+        Arc::clone(&dev.state.host),
+        id,
+        rs_meta.parameters.clone(),
+    ))
 }
 
 nyxia_guest_fn! {
@@ -1264,7 +1268,11 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         fragment_subgroup_size: ps_subgroup_size,
         variants: Mutex::new(variants),
     };
-    Ok(new_graphics_pipeline(Arc::clone(&dev.state.host), template))
+    Ok(new_graphics_pipeline_with_root_params(
+        Arc::clone(&dev.state.host),
+        template,
+        rs_meta.parameters,
+    ))
 }
 
 nyxia_guest_fn! {

@@ -497,6 +497,28 @@ impl CommandListState {
             slot_132_accepted: guard.ext_slot_132_accepted,
         }
     }
+
+    /// Return the static label of the command-list operation that first latched a host recording
+    /// error since creation or the last `Reset`, if any.
+    #[must_use]
+    pub fn last_recorded_error_op(&self) -> Option<&'static str> {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_error_op
+    }
+
+    /// Return the classified static reason of the first latched host recording error since
+    /// creation or the last `Reset`, if any.
+    #[must_use]
+    pub fn last_recorded_error_reason(&self) -> Option<&'static str> {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_error
+            .as_ref()
+            .map(crate::trace::classify_host_pipeline_error)
+    }
 }
 
 impl Drop for CommandListState {
@@ -713,6 +735,7 @@ fn new_command_list_with_vtbl(
         index_buffer: None,
         guest_index_buffer: None,
         last_error: None,
+        last_error_op: None,
         ext_slot_131: None,
         ext_slot_132: None,
         ext_slot_131_accepted: 0,
@@ -779,15 +802,16 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
         if !seg.ended {
             let r = obj.state.host.end_command_list(seg.id);
             seg.ended = true;
-            rec.record_err(r);
+            rec.record_err_for("EndCommandList", r);
         }
     }
     rec.closed = true;
     if let Some(err) = rec.last_error.as_ref() {
         crate::trace::record_cmdlist_close_error();
-        crate::trace::trace_cmdlist_lifecycle_error(
+        crate::trace::trace_cmdlist_lifecycle_error_with_first_op(
             "Close",
             crate::trace::classify_host_pipeline_error(err),
+            rec.last_error_op,
         );
         E_FAIL
     } else {
@@ -900,8 +924,8 @@ unsafe fn cmd_reset_inner(
             rec.bound_rtv0_tex_id = None;
             rec.last_drawn_rtv0 = None;
             rec.bound_dsv = None;
-            rec.compute_root.clear();
-            rec.graphics_root.clear();
+            rec.compute_root.clear_all();
+            rec.graphics_root.clear_all();
             rec.compute_pso = None;
             rec.graphics_pso = None;
             rec.unavailable_compute_pso = None;
@@ -920,6 +944,7 @@ unsafe fn cmd_reset_inner(
             rec.index_buffer = None;
             rec.guest_index_buffer = None;
             rec.last_error = None;
+            rec.last_error_op = None;
             rec.ext_slot_131 = None;
             rec.ext_slot_132 = None;
             rec.ext_slot_131_accepted = 0;
@@ -989,8 +1014,8 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.bound_rtv0_tex_id = None;
         rec.last_drawn_rtv0 = None;
         rec.bound_dsv = None;
-        rec.compute_root.clear();
-        rec.graphics_root.clear();
+        rec.compute_root.clear_all();
+        rec.graphics_root.clear_all();
         rec.compute_pso = None;
         rec.graphics_pso = None;
         rec.unavailable_compute_pso = None;

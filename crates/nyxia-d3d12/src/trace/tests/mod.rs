@@ -986,6 +986,19 @@ fn classify_shader_and_host_errors_emit_static_tokens() {
         classify_host_pipeline_error(&GpuError::OutOfRange),
         "out_of_range"
     );
+    assert_eq!(
+        classify_host_pipeline_error(&GpuError::InvalidHandle),
+        "invalid_handle"
+    );
+    assert_eq!(classify_host_pipeline_error(&GpuError::Timeout), "timeout");
+    assert_eq!(
+        classify_host_pipeline_error(&GpuError::SurfaceLost),
+        "surface_lost"
+    );
+    assert_eq!(
+        classify_host_pipeline_error(&GpuError::OutOfDate),
+        "out_of_date"
+    );
 }
 
 #[test]
@@ -1272,6 +1285,18 @@ fn cmdlist_telemetry_trace_formatters_and_disabled_emitters() {
         format_cmdlist_lifecycle_error_trace("Reset", "begin_failed"),
         "[nyxia-d3d12] cmdlist_lifecycle_error op=Reset reason=begin_failed"
     );
+    assert_eq!(
+        format_cmdlist_lifecycle_error_with_first_op_trace(
+            "Close",
+            "invalid_handle",
+            Some("CopyTextureRegion"),
+        ),
+        "[nyxia-d3d12] cmdlist_lifecycle_error op=Close reason=invalid_handle first_op=CopyTextureRegion"
+    );
+    assert_eq!(
+        format_cmdlist_lifecycle_error_with_first_op_trace("Close", "already_closed", None),
+        "[nyxia-d3d12] cmdlist_lifecycle_error op=Close reason=already_closed"
+    );
     let tex_id = gantry_host_api::TextureId::new(7, 2);
     assert_eq!(
         format_cmdlist_rt_event_trace("OMSetRenderTargets", 2, true, Some(tex_id)),
@@ -1290,6 +1315,11 @@ fn cmdlist_telemetry_trace_formatters_and_disabled_emitters() {
         format_cmdlist_dispatch_rejected_trace("closed"),
         format_cmdlist_execute_indirect_trace(1, false),
         format_cmdlist_lifecycle_error_trace("Close", "null_this"),
+        format_cmdlist_lifecycle_error_with_first_op_trace(
+            "Close",
+            "invalid_handle",
+            Some("CopyTextureRegion"),
+        ),
         format_cmdlist_rt_event_trace("ClearRenderTargetView", 1, false, None),
     ] {
         assert!(!line.contains("0x"), "unexpected address token: {line}");
@@ -1302,6 +1332,7 @@ fn cmdlist_telemetry_trace_formatters_and_disabled_emitters() {
     trace_cmdlist_dispatch_rejected("closed");
     trace_cmdlist_execute_indirect(2, true);
     trace_cmdlist_lifecycle_error("Close", "already_closed");
+    trace_cmdlist_lifecycle_error_with_first_op("Close", "invalid_handle", Some("Dispatch"));
     trace_cmdlist_rt_event("OMSetRenderTargets", 1, false, Some(tex_id));
 }
 
@@ -1527,13 +1558,53 @@ fn cmdlist_root_flush_err_and_clear_rt_color_trace_formatters_and_caps() {
         flush_cs,
         "[nyxia-d3d12] cmdlist_root_flush_err phase=compute op=constants param=0 reason=device_lost"
     );
+    let flush_tbl_diag = format_cmdlist_root_flush_table_err_trace(
+        "compute",
+        1,
+        "descriptor table does not match the signature",
+        &RootFlushTableDiag {
+            heap_kind: "cbv_srv_uav",
+            bound_ranges: 1,
+            bound_descs: 4,
+            pso_kind: Some("cbv_srv_uav_table"),
+            pso_ranges: Some(1),
+            pso_descs: Some(8),
+        },
+    );
+    assert_eq!(
+        flush_tbl_diag,
+        "[nyxia-d3d12] cmdlist_root_flush_err phase=compute op=table param=1 reason=descriptor table does not match the signature heap_kind=cbv_srv_uav bound_ranges=1 bound_descs=4 pso_kind=cbv_srv_uav_table pso_ranges=1 pso_descs=8"
+    );
+    let flush_tbl_none = format_cmdlist_root_flush_table_err_trace(
+        "graphics",
+        3,
+        "root parameter does not exist",
+        &RootFlushTableDiag {
+            heap_kind: "sampler",
+            bound_ranges: 1,
+            bound_descs: 2,
+            pso_kind: None,
+            pso_ranges: None,
+            pso_descs: None,
+        },
+    );
+    assert_eq!(
+        flush_tbl_none,
+        "[nyxia-d3d12] cmdlist_root_flush_err phase=graphics op=table param=3 reason=root parameter does not exist heap_kind=sampler bound_ranges=1 bound_descs=2 pso_kind=none pso_ranges=none pso_descs=none"
+    );
     let clear_col = format_cmdlist_clear_rt_color_trace(true, false);
     assert_eq!(
         clear_col,
         "[nyxia-d3d12] cmdlist_clear_rt_color rgb_nonzero=true alpha_nonzero=false"
     );
 
-    for line in [flush_gfx, flush_cs, clear_col] {
+    for line in [
+        flush_gfx,
+        flush_cs,
+        flush_tbl_diag,
+        flush_tbl_none,
+        clear_col,
+    ] {
         assert!(!line.contains("0x"), "unexpected address token: {line}");
         assert!(!line.contains('\\'), "unexpected path separator: {line}");
         assert!(!line.contains('/'), "unexpected path separator: {line}");
@@ -1573,6 +1644,19 @@ fn cmdlist_root_flush_err_and_clear_rt_color_trace_formatters_and_caps() {
 
     // Disabled emitters must be safe zero-work no-ops.
     trace_cmdlist_root_flush_err("graphics", "descriptor", 1, "bad_layout");
+    trace_cmdlist_root_flush_table_err(
+        "compute",
+        1,
+        "descriptor table does not match the signature",
+        &RootFlushTableDiag {
+            heap_kind: "cbv_srv_uav",
+            bound_ranges: 1,
+            bound_descs: 4,
+            pso_kind: None,
+            pso_ranges: None,
+            pso_descs: None,
+        },
+    );
     trace_cmdlist_clear_rt_color(false, true);
 }
 
