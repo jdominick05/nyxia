@@ -12,7 +12,12 @@ use gantry_host_api::resource::{
 };
 use gantry_host_api::{BufferId, FenceId, GpuError, GpuResult, HostGpu, TextureId};
 
-use super::is_committed_readable_guest_range;
+use super::gfx10_swizzle::{
+    DetileParams2d, DetileParams3d, Gfx10SwizzleMode, compute_gfx10_surface_layout,
+    detile_subresource_2d, detile_subresource_3d, is_xbox_tiled_layout, subresource_has_nonzero_2d,
+    subresource_has_nonzero_3d,
+};
+use super::{committed_readable_prefix_len, is_committed_readable_guest_range};
 use crate::exports::VirtualAllocationQueryCallback;
 use crate::types::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -47,7 +52,7 @@ pub(crate) fn has_any_nonzero_byte(bytes: &[u8]) -> bool {
     chunks.remainder().iter().any(|&b| b != 0)
 }
 
-/// Per-subresource layout metadata for an Xbox UMA placed texture.
+/// Per-subresource layout metadata for an Xbox UMA placed or committed texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct XboxTextureSubresourceLayout {
     pub(crate) mip: u32,
@@ -61,21 +66,57 @@ pub(crate) struct XboxTextureSubresourceLayout {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) depth: u32,
+    /// Padded width/height/depth in elements (or BCn blocks) for GFX10 tiled textures.
+    pub(crate) padded_width: u32,
+    pub(crate) padded_height: u32,
+    pub(crate) padded_depth: u32,
+    /// Byte stride between array slices (2D thin) or `block_slices`-thick groups (3D thick).
+    pub(crate) slice_stride: usize,
+    /// Hardware macro-block offset added to `slice_id * slice_stride` for GFX10 tiled textures.
+    pub(crate) macro_block_offset: usize,
+    pub(crate) mip_tail_coord_x: u32,
+    pub(crate) mip_tail_coord_y: u32,
+    pub(crate) mip_tail_coord_z: u32,
+    pub(crate) in_mip_tail: bool,
+    /// Tightly-packed linear snapshot offset and byte length (used for tiled dirty tracking).
+    pub(crate) logical_offset: usize,
+    pub(crate) logical_size: usize,
 }
 
-/// Full subresource layout table for an Xbox UMA placed texture.
+/// Full subresource layout table for an Xbox UMA placed or committed texture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct XboxTextureLayout {
     pub(crate) mip_levels: u32,
     pub(crate) array_size: u32,
     pub(crate) total_size: usize,
+    pub(crate) swizzle_mode: Option<Gfx10SwizzleMode>,
+    pub(crate) is_3d: bool,
+    pub(crate) block_dim: u32,
+    pub(crate) block_bytes: u32,
+    pub(crate) block_width: u32,
+    pub(crate) block_height: u32,
+    pub(crate) block_slices: u32,
+    pub(crate) slice_stride: usize,
+    pub(crate) first_mip_in_tail: u32,
+    pub(crate) logical_total_size: usize,
     pub(crate) subresources: Vec<XboxTextureSubresourceLayout>,
+}
+
+impl XboxTextureLayout {
+    /// Return `true` when this layout uses a supported GFX10 hardware swizzle mode.
+    #[inline]
+    pub(crate) const fn is_tiled(&self) -> bool {
+        self.swizzle_mode.is_some()
+    }
 }
 
 /// Compute the guest UMA subresource layout for a non-MSAA color texture descriptor.
 ///
-/// Returns `None` for non-texture dimensions, MSAA textures, depth-stencil/typeless formats,
-/// unknown DXGI formats, or overflowing dimensions.
+/// Supports linear (`ROW_MAJOR`, `XBOX_LINEAR`, `UNKNOWN` tight-pitch fallback) and the six
+/// non-XOR AMD GFX10/RDNA2 swizzle modes (`0x101`, `0x102`, `0x105`, `0x106`, `0x109`, `0x10A`).
+/// Fails closed (returns `None`) for unsupported Xbox tiled layouts (`0x101..=0x1FF`),
+/// non-texture dimensions, MSAA textures, depth-stencil/typeless formats, unknown DXGI formats,
+/// or overflowing dimensions.
 pub(crate) fn compute_xbox_texture_layout(rd: &D3D12_RESOURCE_DESC) -> Option<XboxTextureLayout> {
     if !matches!(
         rd.dimension,
@@ -109,6 +150,99 @@ pub(crate) fn compute_xbox_texture_layout(rd: &D3D12_RESOURCE_DESC) -> Option<Xb
     } else {
         u32::from(rd.mip_levels)
     };
+
+    if is_xbox_tiled_layout(rd.layout) {
+        let mode = Gfx10SwizzleMode::from_d3d12_layout(rd.layout)?;
+        let base_w_el = base_w.div_ceil(block_dim);
+        let base_h_el = base_h.div_ceil(block_dim);
+        let depth_or_array = if is_3d { base_d } else { array_size };
+        let surf = compute_gfx10_surface_layout(
+            mode,
+            is_3d,
+            base_w_el,
+            base_h_el,
+            depth_or_array,
+            mip_levels,
+            block_bytes,
+        )?;
+        let sub_count = usize::try_from(array_size)
+            .ok()?
+            .checked_mul(usize::try_from(mip_levels).ok()?)?;
+        let mut subresources = Vec::with_capacity(sub_count);
+        let mut logical_cursor = 0usize;
+        for array_slice in 0..array_size {
+            let slice_base = (array_slice as usize).checked_mul(surf.slice_stride)?;
+            for mip in 0..mip_levels {
+                let (width, height, depth) = if mip >= 32 {
+                    (1, 1, 1)
+                } else {
+                    (
+                        (base_w >> mip).max(1),
+                        (base_h >> mip).max(1),
+                        if is_3d { (base_d >> mip).max(1) } else { 1 },
+                    )
+                };
+                let m = &surf.mips[mip as usize];
+                let row_bytes = m.width_el.checked_mul(block_bytes)?;
+                let rows = m.height_el;
+                let slice_2d_size =
+                    usize::try_from(u64::from(row_bytes).checked_mul(u64::from(rows))?).ok()?;
+                let logical_size = slice_2d_size.checked_mul(usize::try_from(depth).ok()?)?;
+                let logical_offset = logical_cursor;
+                logical_cursor = logical_cursor.checked_add(logical_size)?;
+                let offset = if is_3d {
+                    m.macro_block_offset
+                } else {
+                    slice_base.checked_add(m.macro_block_offset)?
+                };
+                subresources.push(XboxTextureSubresourceLayout {
+                    mip,
+                    array_slice,
+                    offset,
+                    row_pitch: row_bytes,
+                    slice_2d_size,
+                    size: if m.in_mip_tail {
+                        logical_size
+                    } else {
+                        m.padded_size
+                    },
+                    row_bytes,
+                    rows,
+                    width,
+                    height,
+                    depth,
+                    padded_width: m.padded_width_el,
+                    padded_height: m.padded_height_el,
+                    padded_depth: m.padded_depth,
+                    slice_stride: surf.slice_stride,
+                    macro_block_offset: m.macro_block_offset,
+                    mip_tail_coord_x: m.mip_tail_coord_x,
+                    mip_tail_coord_y: m.mip_tail_coord_y,
+                    mip_tail_coord_z: m.mip_tail_coord_z,
+                    in_mip_tail: m.in_mip_tail,
+                    logical_offset,
+                    logical_size,
+                });
+            }
+        }
+        return Some(XboxTextureLayout {
+            mip_levels,
+            array_size,
+            total_size: surf.total_size,
+            swizzle_mode: Some(mode),
+            is_3d,
+            block_dim,
+            block_bytes,
+            block_width: surf.block_width,
+            block_height: surf.block_height,
+            block_slices: surf.block_slices,
+            slice_stride: surf.slice_stride,
+            first_mip_in_tail: surf.first_mip_in_tail,
+            logical_total_size: logical_cursor,
+            subresources,
+        });
+    }
+
     let linear = is_linear_texture_layout(rd.layout);
 
     struct MipEntry {
@@ -118,6 +252,7 @@ pub(crate) fn compute_xbox_texture_layout(rd: &D3D12_RESOURCE_DESC) -> Option<Xb
         slice_2d_size: usize,
         size: usize,
         row_bytes: u32,
+        blocks_w: u32,
         rows: u32,
         width: u32,
         height: u32,
@@ -154,6 +289,7 @@ pub(crate) fn compute_xbox_texture_layout(rd: &D3D12_RESOURCE_DESC) -> Option<Xb
             slice_2d_size,
             size,
             row_bytes,
+            blocks_w,
             rows,
             width,
             height,
@@ -175,10 +311,11 @@ pub(crate) fn compute_xbox_texture_layout(rd: &D3D12_RESOURCE_DESC) -> Option<Xb
     for array_slice in 0..array_size {
         let slice_base = (array_slice as usize).checked_mul(slice_stride)?;
         for entry in &mips {
+            let offset = slice_base.checked_add(entry.mip_offset)?;
             subresources.push(XboxTextureSubresourceLayout {
                 mip: entry.mip,
                 array_slice,
-                offset: slice_base.checked_add(entry.mip_offset)?,
+                offset,
                 row_pitch: entry.row_pitch,
                 slice_2d_size: entry.slice_2d_size,
                 size: entry.size,
@@ -187,6 +324,17 @@ pub(crate) fn compute_xbox_texture_layout(rd: &D3D12_RESOURCE_DESC) -> Option<Xb
                 width: entry.width,
                 height: entry.height,
                 depth: entry.depth,
+                padded_width: entry.blocks_w,
+                padded_height: entry.rows,
+                padded_depth: entry.depth,
+                slice_stride,
+                macro_block_offset: entry.mip_offset,
+                mip_tail_coord_x: 0,
+                mip_tail_coord_y: 0,
+                mip_tail_coord_z: 0,
+                in_mip_tail: false,
+                logical_offset: offset,
+                logical_size: entry.size,
             });
         }
     }
@@ -195,6 +343,16 @@ pub(crate) fn compute_xbox_texture_layout(rd: &D3D12_RESOURCE_DESC) -> Option<Xb
         mip_levels,
         array_size,
         total_size,
+        swizzle_mode: None,
+        is_3d,
+        block_dim,
+        block_bytes,
+        block_width: 1,
+        block_height: 1,
+        block_slices: 1,
+        slice_stride,
+        first_mip_in_tail: mip_levels,
+        logical_total_size: total_size,
         subresources,
     })
 }
@@ -205,6 +363,9 @@ pub(super) struct XboxTextureUploadState {
     last_submitted_value: u64,
     pending_staging: Vec<(u64, BufferId)>,
     pub(super) last_flushed: Option<Vec<u8>>,
+    /// Subresource indices of a tiled texture that were all-zero (or unreadable) at creation time
+    /// and await async population (e.g. DirectStorage streaming).
+    pub(super) pending_unpopulated: Vec<usize>,
 }
 
 impl Default for XboxTextureUploadState {
@@ -215,6 +376,7 @@ impl Default for XboxTextureUploadState {
             last_submitted_value: 0,
             pending_staging: Vec::new(),
             last_flushed: None,
+            pending_unpopulated: Vec::new(),
         }
     }
 }
@@ -230,6 +392,7 @@ pub(crate) struct XboxTextureGuestBacking {
     pub(crate) tex_id: TextureId,
     pub(crate) map_count: AtomicU32,
     pub(crate) ever_mapped: AtomicBool,
+    has_pending: AtomicBool,
     destroyed: AtomicBool,
     tracked_states: Mutex<Vec<GpuResourceState>>,
     pub(super) upload_state: Mutex<XboxTextureUploadState>,
@@ -255,6 +418,7 @@ impl XboxTextureGuestBacking {
             tex_id,
             map_count: AtomicU32::new(0),
             ever_mapped: AtomicBool::new(false),
+            has_pending: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
             tracked_states: Mutex::new(vec![initial_state; count]),
             upload_state: Mutex::new(XboxTextureUploadState::default()),
@@ -266,10 +430,17 @@ impl XboxTextureGuestBacking {
         self.destroyed.load(Ordering::Acquire)
     }
 
+    /// Return `true` when this tiled backing still has unpopulated subresources awaiting upload.
+    #[inline]
+    pub(crate) fn has_pending_unpopulated(&self) -> bool {
+        self.has_pending.load(Ordering::Acquire)
+    }
+
     /// Mark this backing destroyed so weak tracker entries never issue uploads against it.
     pub(crate) fn mark_destroyed(&self) {
         let _st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
         self.destroyed.store(true, Ordering::Release);
+        self.has_pending.store(false, Ordering::Release);
     }
 
     /// Return `(width, height)` of subresource 0 for trace diagnostics.
@@ -309,6 +480,194 @@ impl XboxTextureGuestBacking {
         }
     }
 
+    /// Return the safe contiguous committed readable guest byte length (up to `layout.total_size`).
+    ///
+    /// Linear textures require the full range; tiled textures allow a shorter prefix so
+    /// trailing tile-alignment padding past an allocation boundary never drops valid data or
+    /// causes out-of-bounds reads.
+    pub(crate) fn readable_guest_len(&self) -> usize {
+        if self.layout.total_size == 0 {
+            return 0;
+        }
+        if self.layout.is_tiled() {
+            committed_readable_prefix_len(
+                &self.query,
+                self.base_addr as u64,
+                self.layout.total_size as u64,
+            )
+        } else if is_committed_readable_guest_range(
+            &self.query,
+            self.base_addr as u64,
+            self.layout.total_size as u64,
+        ) {
+            self.layout.total_size
+        } else {
+            0
+        }
+    }
+
+    fn subresource_has_nonzero(&self, guest_bytes: &[u8], sub_idx: usize) -> bool {
+        let Some(sub) = self.layout.subresources.get(sub_idx) else {
+            return false;
+        };
+        if let Some(mode) = self.layout.swizzle_mode {
+            if self.layout.is_3d {
+                subresource_has_nonzero_3d(
+                    DetileParams3d {
+                        mode,
+                        elem_bytes: self.layout.block_bytes,
+                        width_el: sub.row_bytes / self.layout.block_bytes,
+                        height_el: sub.rows,
+                        depth: sub.depth,
+                        padded_width_el: sub.padded_width,
+                        slice_stride: sub.slice_stride,
+                        macro_block_offset: sub.macro_block_offset,
+                        tail_coord_x: sub.mip_tail_coord_x,
+                        tail_coord_y: sub.mip_tail_coord_y,
+                        tail_coord_z: sub.mip_tail_coord_z,
+                    },
+                    guest_bytes,
+                )
+            } else {
+                subresource_has_nonzero_2d(
+                    DetileParams2d {
+                        mode,
+                        elem_bytes: self.layout.block_bytes,
+                        width_el: sub.row_bytes / self.layout.block_bytes,
+                        height_el: sub.rows,
+                        padded_width_el: sub.padded_width,
+                        base_offset: sub.offset,
+                        tail_coord_x: sub.mip_tail_coord_x,
+                        tail_coord_y: sub.mip_tail_coord_y,
+                    },
+                    guest_bytes,
+                )
+            }
+        } else {
+            let end = sub.offset.saturating_add(sub.size);
+            if end > guest_bytes.len() {
+                return false;
+            }
+            has_any_nonzero_byte(&guest_bytes[sub.offset..end])
+        }
+    }
+
+    fn snapshot_subresource(&self, guest_bytes: &[u8], sub_idx: usize) -> Vec<u8> {
+        let sub = &self.layout.subresources[sub_idx];
+        if let Some(mode) = self.layout.swizzle_mode {
+            let mut out = vec![0u8; sub.logical_size];
+            if self.layout.is_3d {
+                detile_subresource_3d(
+                    DetileParams3d {
+                        mode,
+                        elem_bytes: self.layout.block_bytes,
+                        width_el: sub.row_bytes / self.layout.block_bytes,
+                        height_el: sub.rows,
+                        depth: sub.depth,
+                        padded_width_el: sub.padded_width,
+                        slice_stride: sub.slice_stride,
+                        macro_block_offset: sub.macro_block_offset,
+                        tail_coord_x: sub.mip_tail_coord_x,
+                        tail_coord_y: sub.mip_tail_coord_y,
+                        tail_coord_z: sub.mip_tail_coord_z,
+                    },
+                    guest_bytes,
+                    &mut out,
+                );
+            } else {
+                detile_subresource_2d(
+                    DetileParams2d {
+                        mode,
+                        elem_bytes: self.layout.block_bytes,
+                        width_el: sub.row_bytes / self.layout.block_bytes,
+                        height_el: sub.rows,
+                        padded_width_el: sub.padded_width,
+                        base_offset: sub.offset,
+                        tail_coord_x: sub.mip_tail_coord_x,
+                        tail_coord_y: sub.mip_tail_coord_y,
+                    },
+                    guest_bytes,
+                    &mut out,
+                );
+            }
+            out
+        } else {
+            guest_bytes[sub.offset..sub.offset + sub.size].to_vec()
+        }
+    }
+
+    /// Perform the one-time creation scan for an Xbox texture backing.
+    ///
+    /// For linear textures, uploads all subresources if any byte is non-zero.
+    /// For tiled textures, checks each subresource individually: already-populated subresources
+    /// upload immediately (avoiding any future submit-time scans), while zero or unreadable
+    /// subresources are recorded in `pending_unpopulated` when `track_pending_if_zero` is true.
+    pub(crate) fn upload_initial_or_mark_pending(
+        &self,
+        host: &Arc<dyn HostGpu>,
+        allow_initial_upload: bool,
+        track_pending_if_zero: bool,
+    ) -> u64 {
+        if self.destroyed.load(Ordering::Acquire) {
+            return 0;
+        }
+        let sub_count = self.layout.subresources.len();
+        if !self.layout.is_tiled() {
+            if !allow_initial_upload {
+                return 0;
+            }
+            let readable_len = self.readable_guest_len();
+            if readable_len == 0 {
+                return 0;
+            }
+            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+            // committed, readable, and bounded by `isize::MAX`.
+            let guest_bytes =
+                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+            if has_any_nonzero_byte(guest_bytes) {
+                let all_subs: Vec<usize> = (0..sub_count).collect();
+                return self.upload_subresources(host, &all_subs).unwrap_or(0);
+            }
+            return 0;
+        }
+
+        if !allow_initial_upload {
+            return 0;
+        }
+        let readable_len = self.readable_guest_len();
+        if readable_len == 0 {
+            if track_pending_if_zero && sub_count > 0 {
+                let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+                st.pending_unpopulated = (0..sub_count).collect();
+                self.has_pending.store(true, Ordering::Release);
+            }
+            return 0;
+        }
+        // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+        // committed, readable, and bounded by `isize::MAX`.
+        let guest_bytes =
+            unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+        let mut nonzero = Vec::new();
+        let mut zero = Vec::new();
+        for idx in 0..sub_count {
+            if self.subresource_has_nonzero(guest_bytes, idx) {
+                nonzero.push(idx);
+            } else {
+                zero.push(idx);
+            }
+        }
+        if track_pending_if_zero && !zero.is_empty() {
+            let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+            st.pending_unpopulated = zero;
+            self.has_pending.store(true, Ordering::Release);
+        }
+        if nonzero.is_empty() {
+            0
+        } else {
+            self.upload_subresources(host, &nonzero).unwrap_or(0)
+        }
+    }
+
     /// Asynchronously upload the specified subresources from guest UMA memory into `self.tex_id`
     /// using a single staging buffer and a lazily created timeline fence (never calling
     /// `wait_idle()`).
@@ -335,15 +694,11 @@ impl XboxTextureGuestBacking {
         valid_subs.sort_unstable();
         valid_subs.dedup();
 
-        if self.layout.total_size == 0
-            || !is_committed_readable_guest_range(
-                &self.query,
-                self.base_addr as u64,
-                self.layout.total_size as u64,
-            )
-        {
+        let readable_len = self.readable_guest_len();
+        if readable_len == 0 {
             return Ok(0);
         }
+        let is_tiled = self.layout.is_tiled();
 
         let unpack_b4g4r4a4 = self.guest_dxgi_format == DXGI_FORMAT_B4G4R4A4_UNORM
             && self.host_format == Format::B8G8R8A8Unorm;
@@ -448,19 +803,17 @@ impl XboxTextureGuestBacking {
         .in_memory(MemoryClass::Upload);
         let staging_id = host.create_buffer(&staging_desc)?;
 
-        // Snapshot guest bytes once per subresource (TOCTOU-safe against concurrent guest writes).
-        // SAFETY: `is_committed_readable_guest_range` verified that
-        // `[self.base_addr .. self.base_addr + self.layout.total_size)` is committed, readable,
-        // and bounded by `isize::MAX`.
-        let guest_bytes = unsafe {
-            std::slice::from_raw_parts(self.base_addr as *const u8, self.layout.total_size)
-        };
+        // Snapshot (and detile if needed) guest bytes once per subresource (TOCTOU-safe against
+        // concurrent guest writes).
+        // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+        // committed, readable, and bounded by `isize::MAX`.
+        let guest_bytes =
+            unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
         let mut snapshots: Vec<(usize, Vec<u8>)> = Vec::with_capacity(plans.len());
         for plan in &plans {
-            let sub = &self.layout.subresources[plan.sub_idx];
             snapshots.push((
                 plan.sub_idx,
-                guest_bytes[sub.offset..sub.offset + sub.size].to_vec(),
+                self.snapshot_subresource(guest_bytes, plan.sub_idx),
             ));
         }
 
@@ -471,7 +824,17 @@ impl XboxTextureGuestBacking {
                 let mut unpack_row = Vec::new();
                 'outer: for (plan, (_, snap)) in plans.iter().zip(snapshots.iter()) {
                     let sub = &self.layout.subresources[plan.sub_idx];
-                    if !unpack_b4g4r4a4 && plan.dst_row_pitch == sub.row_pitch {
+                    let src_row_pitch = if is_tiled {
+                        sub.row_bytes
+                    } else {
+                        sub.row_pitch
+                    };
+                    let src_slice_2d_size = if is_tiled {
+                        (sub.row_bytes as usize).saturating_mul(sub.rows as usize)
+                    } else {
+                        sub.slice_2d_size
+                    };
+                    if !unpack_b4g4r4a4 && plan.dst_row_pitch == src_row_pitch {
                         if let Err(e) = mapped.write(plan.buffer_offset, snap) {
                             r = Err(e);
                             break 'outer;
@@ -484,9 +847,9 @@ impl XboxTextureGuestBacking {
                     for z in 0..u64::from(sub.depth) {
                         for y in 0..u64::from(sub.rows) {
                             let src_off = (z as usize)
-                                .saturating_mul(sub.slice_2d_size)
+                                .saturating_mul(src_slice_2d_size)
                                 .saturating_add(
-                                    (y as usize).saturating_mul(sub.row_pitch as usize),
+                                    (y as usize).saturating_mul(src_row_pitch as usize),
                                 );
                             let src_end = src_off + sub.row_bytes as usize;
                             let dst_off = plan.buffer_offset
@@ -649,20 +1012,78 @@ impl XboxTextureGuestBacking {
             }
         }
 
-        let prev = st
-            .last_flushed
-            .get_or_insert_with(|| vec![0u8; self.layout.total_size]);
-        if prev.len() != self.layout.total_size {
-            *prev = vec![0u8; self.layout.total_size];
+        let snap_len = if is_tiled {
+            self.layout.logical_total_size
+        } else {
+            self.layout.total_size
+        };
+        let prev = st.last_flushed.get_or_insert_with(|| vec![0u8; snap_len]);
+        if prev.len() != snap_len {
+            *prev = vec![0u8; snap_len];
         }
         let mut total_guest_bytes = 0u64;
         for (sub_idx, snap) in snapshots {
             let sub = &self.layout.subresources[sub_idx];
-            prev[sub.offset..sub.offset + sub.size].copy_from_slice(&snap);
-            total_guest_bytes = total_guest_bytes.saturating_add(sub.size as u64);
+            let (dst_off, dst_size) = if is_tiled {
+                (sub.logical_offset, sub.logical_size)
+            } else {
+                (sub.offset, sub.size)
+            };
+            prev[dst_off..dst_off + dst_size].copy_from_slice(&snap);
+            total_guest_bytes = total_guest_bytes.saturating_add(dst_size as u64);
+        }
+        if !st.pending_unpopulated.is_empty() {
+            st.pending_unpopulated
+                .retain(|idx| valid_subs.binary_search(idx).is_err());
+            self.has_pending
+                .store(!st.pending_unpopulated.is_empty(), Ordering::Release);
         }
 
         Ok(total_guest_bytes)
+    }
+
+    /// For tiled textures with pending unpopulated subresources (and not mapped), scan ONLY those
+    /// still-unpopulated subresources and upload any that have become non-zero.
+    ///
+    /// Returns `Ok(0)` with zero guest reads once all pending subresources have been populated.
+    /// Linear textures and mapped tiled textures delegate to [`Self::upload_dirty_subresources`].
+    pub(crate) fn upload_pending_subresources(&self, host: &Arc<dyn HostGpu>) -> GpuResult<u64> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        if !self.layout.is_tiled()
+            || self.ever_mapped.load(Ordering::Acquire)
+            || self.map_count.load(Ordering::Acquire) > 0
+        {
+            return self.upload_dirty_subresources(host);
+        }
+        if !self.has_pending.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let readable_len = self.readable_guest_len();
+        if readable_len == 0 {
+            return Ok(0);
+        }
+        let newly_populated: Vec<usize> = {
+            let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.destroyed.load(Ordering::Acquire) || st.pending_unpopulated.is_empty() {
+                self.has_pending.store(false, Ordering::Release);
+                return Ok(0);
+            }
+            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+            // committed, readable, and bounded by `isize::MAX`.
+            let guest_bytes =
+                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+            st.pending_unpopulated
+                .iter()
+                .copied()
+                .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
+                .collect()
+        };
+        if newly_populated.is_empty() {
+            return Ok(0);
+        }
+        self.upload_subresources(host, &newly_populated)
     }
 
     /// Compare guest UMA memory against the last flushed snapshot (or check for any non-zero byte
@@ -671,47 +1092,47 @@ impl XboxTextureGuestBacking {
     /// Never holds `upload_state` across [`Self::upload_subresources`]. Returns `0` with zero GPU
     /// work when the range is unreadable or all subresources are clean.
     pub(crate) fn upload_dirty_subresources(&self, host: &Arc<dyn HostGpu>) -> GpuResult<u64> {
-        if self.destroyed.load(Ordering::Acquire)
-            || self.layout.total_size == 0
-            || !is_committed_readable_guest_range(
-                &self.query,
-                self.base_addr as u64,
-                self.layout.total_size as u64,
-            )
-        {
+        if self.destroyed.load(Ordering::Acquire) {
             return Ok(0);
         }
+        let readable_len = self.readable_guest_len();
+        if readable_len == 0 {
+            return Ok(0);
+        }
+        let is_tiled = self.layout.is_tiled();
+        let snap_len = if is_tiled {
+            self.layout.logical_total_size
+        } else {
+            self.layout.total_size
+        };
         let dirty_subs: Vec<usize> = {
             let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
             if self.destroyed.load(Ordering::Acquire) {
                 return Ok(0);
             }
-            // SAFETY: `is_committed_readable_guest_range` verified that
-            // `[self.base_addr .. self.base_addr + self.layout.total_size)` is committed, readable,
-            // and bounded by `isize::MAX`.
-            let guest_bytes = unsafe {
-                std::slice::from_raw_parts(self.base_addr as *const u8, self.layout.total_size)
-            };
+            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+            // committed, readable, and bounded by `isize::MAX`.
+            let guest_bytes =
+                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
             match st.last_flushed.as_ref() {
-                Some(prev) if prev.len() == self.layout.total_size => self
+                Some(prev) if prev.len() == snap_len => self
                     .layout
                     .subresources
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, sub)| {
-                        let range = sub.offset..sub.offset + sub.size;
-                        (guest_bytes[range.clone()] != prev[range]).then_some(idx)
+                        if is_tiled {
+                            let detiled = self.snapshot_subresource(guest_bytes, idx);
+                            let range = sub.logical_offset..sub.logical_offset + sub.logical_size;
+                            (detiled.as_slice() != &prev[range]).then_some(idx)
+                        } else {
+                            let range = sub.offset..sub.offset + sub.size;
+                            (guest_bytes[range.clone()] != prev[range]).then_some(idx)
+                        }
                     })
                     .collect(),
-                _ => self
-                    .layout
-                    .subresources
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, sub)| {
-                        let range = sub.offset..sub.offset + sub.size;
-                        has_any_nonzero_byte(&guest_bytes[range]).then_some(idx)
-                    })
+                _ => (0..self.layout.subresources.len())
+                    .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
                     .collect(),
             }
         };
@@ -730,6 +1151,7 @@ impl XboxTextureGuestBacking {
         let (fence, last_val, pending) = {
             let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
             self.destroyed.store(true, Ordering::Release);
+            self.has_pending.store(false, Ordering::Release);
             (
                 st.fence.take(),
                 st.last_submitted_value,

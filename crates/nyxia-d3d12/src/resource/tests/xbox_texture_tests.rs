@@ -937,3 +937,417 @@ fn mapped_once_gpu_writable_xbox_texture_does_not_auto_flush() {
         );
     }
 }
+
+#[test]
+fn xbox_texture_layout_rejects_unsupported_gfx10_modes_fail_closed() {
+    use crate::types::{
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_D, D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_D, D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_S,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_256B_D, D3D12_TEXTURE_LAYOUT_XBOX_SW_256B_S,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+
+    // All six supported non-XOR 2D modes succeed.
+    for layout in [
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_256B_S,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_256B_D,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_D,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_S,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_D,
+    ] {
+        let rd = make_tex_desc(64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, layout);
+        let computed = compute_xbox_texture_layout(&rd).expect("supported 2D mode");
+        assert!(computed.is_tiled());
+    }
+
+    // Unsupported XOR / unknown modes in 0x101..=0x1FF fail closed.
+    for layout in [
+        0x103u32, 0x104, 0x107, 0x108, 0x10B, 0x115, 0x116, 0x119, 0x1FF,
+    ] {
+        let rd = make_tex_desc(64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, layout);
+        assert!(
+            compute_xbox_texture_layout(&rd).is_none(),
+            "layout={layout:#x} should fail closed"
+        );
+    }
+
+    // 3D supports only SW_4KB_S (0x105) and SW_64KB_S (0x109).
+    for (layout, expected_ok) in [
+        (D3D12_TEXTURE_LAYOUT_XBOX_SW_256B_S, false),
+        (D3D12_TEXTURE_LAYOUT_XBOX_SW_256B_D, false),
+        (D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S, true),
+        (D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_D, false),
+        (D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_S, true),
+        (D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_D, false),
+    ] {
+        let mut rd = make_tex_desc(17, 17, 17, 1, DXGI_FORMAT_R8G8B8A8_UNORM, layout);
+        rd.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        assert_eq!(
+            compute_xbox_texture_layout(&rd).is_some(),
+            expected_ok,
+            "3D layout={layout:#x}"
+        );
+    }
+}
+
+#[test]
+fn async_tiled_texture_uploads_on_post_creation_population_and_prunes() {
+    use crate::resource::gfx10_swizzle::{
+        DetileParams2d, Gfx10SwizzleMode, swizzle_subresource_2d,
+    };
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let rd = make_tex_desc(
+        32,
+        32,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+    );
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let mut guest = vec![0u8; layout.total_size];
+    let tex_id = host
+        .create_texture(&TextureDesc::texture_2d(
+            32,
+            32,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+    let query = readable_query_for(guest.as_ptr() as usize, guest.len());
+    let backing = Arc::new(XboxTextureGuestBacking::new(
+        guest.as_ptr() as usize,
+        layout.clone(),
+        query,
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        tex_id,
+        GpuResourceState::ShaderResource,
+    ));
+
+    // All-zero at creation: no upload submitted, subresource 0 marked pending.
+    assert_eq!(backing.upload_initial_or_mark_pending(&host, true, true), 0);
+    assert!(backing.has_pending_unpopulated());
+    assert!(state.lock().unwrap().captured_copies.is_empty());
+    tracker.register_inline_xbox_texture(&host, &backing);
+
+    // Still zero on submit -> no upload.
+    tracker.flush_all_mapped().unwrap();
+    assert!(backing.has_pending_unpopulated());
+    assert!(state.lock().unwrap().captured_copies.is_empty());
+
+    // Populate guest memory with swizzled RGBA8 data (simulating DirectStorage completion).
+    let expected_linear: Vec<u8> = (0usize..(32 * 32 * 4))
+        .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) & 0xFF) as u8)
+        .collect();
+    swizzle_subresource_2d(
+        DetileParams2d {
+            mode: Gfx10SwizzleMode::Sw4KBS,
+            elem_bytes: 4,
+            width_el: 32,
+            height_el: 32,
+            padded_width_el: layout.subresources[0].padded_width,
+            base_offset: 0,
+            tail_coord_x: 0,
+            tail_coord_y: 0,
+        },
+        &expected_linear,
+        &mut guest,
+    );
+
+    tracker.flush_all_mapped().unwrap();
+    assert!(!backing.has_pending_unpopulated());
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.captured_copies.len(), 1);
+        let (copy, staging) = &st.captured_copies[0];
+        assert_eq!(copy.row_pitch, 256);
+        for y in 0..32usize {
+            let src_start = y * (32 * 4);
+            let dst_start = y * 256;
+            assert_eq!(
+                &staging[dst_start..dst_start + 32 * 4],
+                &expected_linear[src_start..src_start + 32 * 4],
+                "detiled row {y} mismatch"
+            );
+        }
+    }
+
+    // Mutating guest memory AFTER population without Map() must NOT re-scan/re-upload
+    // (inline tiled texture is done and pruned on next flush).
+    guest.fill(0xFE);
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(state.lock().unwrap().captured_copies.len(), 1);
+}
+
+#[test]
+fn progressive_partial_mip_chain_tiled_upload() {
+    use crate::resource::gfx10_swizzle::{
+        DetileParams2d, Gfx10SwizzleMode, swizzle_subresource_2d,
+    };
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S, DXGI_FORMAT_BC1_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let rd = make_tex_desc(
+        64,
+        64,
+        1,
+        5,
+        DXGI_FORMAT_BC1_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+    );
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    assert_eq!(layout.total_size, 4096);
+    assert_eq!(layout.first_mip_in_tail, 0);
+    let mut guest = vec![0u8; layout.total_size];
+
+    let write_mip = |buf: &mut [u8], mip_idx: usize, fill: u8| {
+        let sub = &layout.subresources[mip_idx];
+        let data = vec![fill; sub.logical_size];
+        swizzle_subresource_2d(
+            DetileParams2d {
+                mode: Gfx10SwizzleMode::Sw4KBS,
+                elem_bytes: 8,
+                width_el: sub.row_bytes / 8,
+                height_el: sub.rows,
+                padded_width_el: sub.padded_width,
+                base_offset: sub.offset,
+                tail_coord_x: sub.mip_tail_coord_x,
+                tail_coord_y: sub.mip_tail_coord_y,
+            },
+            &data,
+            buf,
+        );
+    };
+
+    // Initially populate only mip 4 (coarsest tail mip).
+    write_mip(&mut guest, 4, 0x44);
+
+    let (res, _) = make_placed_xbox_tex(
+        Arc::clone(&host),
+        &tracker,
+        &guest,
+        rd,
+        Format::Bc1Unorm,
+        GpuResourceState::ShaderResource,
+    );
+    let backing = Arc::clone(res.state.inner.xbox_texture_backing.as_ref().unwrap());
+    let uploaded0 = backing.upload_initial_or_mark_pending(&host, true, true);
+    assert_eq!(uploaded0, layout.subresources[4].logical_size as u64);
+    assert!(backing.has_pending_unpopulated());
+    assert_eq!(state.lock().unwrap().captured_copies.len(), 1);
+    assert_eq!(
+        state.lock().unwrap().captured_copies[0]
+            .0
+            .texture
+            .subresource
+            .base_mip,
+        4
+    );
+
+    // Populate mips 0..=3 later and flush progressively.
+    for mip in 0..4 {
+        write_mip(&mut guest, mip, (0x10 + mip) as u8);
+    }
+    tracker.flush_all_mapped().unwrap();
+    assert!(!backing.has_pending_unpopulated());
+    assert_eq!(state.lock().unwrap().captured_copies.len(), 5);
+
+    // Further submit is a zero-work no-op.
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(state.lock().unwrap().captured_copies.len(), 5);
+}
+
+#[test]
+fn tiled_b4g4r4a4_detiles_and_unpacks_to_b8g8r8a8() {
+    use crate::resource::gfx10_swizzle::{
+        DetileParams2d, Gfx10SwizzleMode, swizzle_subresource_2d,
+    };
+    use crate::types::D3D12_TEXTURE_LAYOUT_XBOX_SW_256B_S;
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let rd = make_tex_desc(
+        16,
+        8,
+        1,
+        1,
+        DXGI_FORMAT_B4G4R4A4_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_256B_S,
+    );
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let mut guest = vec![0u8; layout.total_size];
+    // Pixel (0,0) = 0xF123 (A=0xF, R=0x1, G=0x2, B=0x3 -> BGRA = [0x33, 0x22, 0x11, 0xFF]).
+    // Pixel (15,7) = 0x8ABC (A=0x8, R=0xA, G=0xB, B=0xC -> BGRA = [0xCC, 0xBB, 0xAA, 0x88]).
+    let mut linear = vec![0u8; 16 * 8 * 2];
+    linear[0..2].copy_from_slice(&0xF123u16.to_le_bytes());
+    let last = (7 * 16 + 15) * 2;
+    linear[last..last + 2].copy_from_slice(&0x8ABCu16.to_le_bytes());
+    swizzle_subresource_2d(
+        DetileParams2d {
+            mode: Gfx10SwizzleMode::Sw256BS,
+            elem_bytes: 2,
+            width_el: 16,
+            height_el: 8,
+            padded_width_el: layout.subresources[0].padded_width,
+            base_offset: 0,
+            tail_coord_x: 0,
+            tail_coord_y: 0,
+        },
+        &linear,
+        &mut guest,
+    );
+    let tex_id = host
+        .create_texture(&TextureDesc::texture_2d(
+            16,
+            8,
+            Format::B8G8R8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+    let query = readable_query_for(guest.as_ptr() as usize, guest.len());
+    let backing = XboxTextureGuestBacking::new(
+        guest.as_ptr() as usize,
+        layout,
+        query,
+        rd.format,
+        Format::B8G8R8A8Unorm,
+        tex_id,
+        GpuResourceState::ShaderResource,
+    );
+    let uploaded = backing.upload_subresources(&host, &[0]).unwrap();
+    assert_eq!(uploaded, (16 * 8 * 2) as u64);
+    let st = state.lock().unwrap();
+    let (copy, staging) = &st.captured_copies[0];
+    assert_eq!(&staging[0..4], &[0x33, 0x22, 0x11, 0xFF]);
+    let off = 7 * copy.row_pitch as usize + 15 * 4;
+    assert_eq!(&staging[off..off + 4], &[0xCC, 0xBB, 0xAA, 0x88]);
+}
+
+#[test]
+fn tiled_texture_truncated_guest_range_reads_prefix_safely() {
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let rd = make_tex_desc(
+        33,
+        17,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+    );
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    // Guest allocation is deliberately smaller than padded total_size (only 128 bytes readable).
+    let mut guest = vec![0u8; 128];
+    guest[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let tex_id = host
+        .create_texture(&TextureDesc::texture_2d(
+            33,
+            17,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+    let query = readable_query_for(guest.as_ptr() as usize, guest.len());
+    let backing = XboxTextureGuestBacking::new(
+        guest.as_ptr() as usize,
+        layout,
+        query,
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        tex_id,
+        GpuResourceState::ShaderResource,
+    );
+    assert_eq!(backing.readable_guest_len(), 128);
+    assert!(backing.upload_subresources(&host, &[0]).unwrap() > 0);
+    let st = state.lock().unwrap();
+    assert_eq!(st.captured_copies.len(), 1);
+    assert_eq!(&st.captured_copies[0].1[0..4], &[0xDE, 0xAD, 0xBE, 0xEF]);
+}
+
+#[test]
+fn mapped_tiled_texture_reuploads_modified_detiled_bytes() {
+    use crate::resource::gfx10_swizzle::{
+        DetileParams2d, Gfx10SwizzleMode, swizzle_subresource_2d,
+    };
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let rd = make_tex_desc(
+        32,
+        32,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+    );
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    let mut guest = vec![0u8; layout.total_size];
+    let (res, _) = make_placed_xbox_tex(
+        Arc::clone(&host),
+        &tracker,
+        &guest,
+        rd,
+        Format::R8G8B8A8Unorm,
+        GpuResourceState::ShaderResource,
+    );
+    let backing = Arc::clone(res.state.inner.xbox_texture_backing.as_ref().unwrap());
+    let mut p: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { ((*res.vtbl).map)(res.as_void_ptr(), 0, std::ptr::null(), &mut p) },
+        S_OK
+    );
+    let mut linear = vec![0u8; 32 * 32 * 4];
+    linear[0..4].copy_from_slice(&[1, 2, 3, 4]);
+    let params = DetileParams2d {
+        mode: Gfx10SwizzleMode::Sw4KBS,
+        elem_bytes: 4,
+        width_el: 32,
+        height_el: 32,
+        padded_width_el: layout.subresources[0].padded_width,
+        base_offset: 0,
+        tail_coord_x: 0,
+        tail_coord_y: 0,
+    };
+    swizzle_subresource_2d(params, &linear, &mut guest);
+    unsafe { ((*res.vtbl).unmap)(res.as_void_ptr(), 0, std::ptr::null()) };
+    assert!(backing.ever_mapped.load(Ordering::Acquire));
+    assert_eq!(state.lock().unwrap().captured_copies.len(), 1);
+    assert_eq!(
+        &state.lock().unwrap().captured_copies[0].1[0..4],
+        &[1, 2, 3, 4]
+    );
+
+    // Modify element (31, 31) and ensure submit-time auto-flush detects and detiles it.
+    let last = (31 * 32 + 31) * 4;
+    linear[last..last + 4].copy_from_slice(&[9, 8, 7, 6]);
+    swizzle_subresource_2d(params, &linear, &mut guest);
+    tracker.flush_all_mapped().unwrap();
+    let st = state.lock().unwrap();
+    assert_eq!(st.captured_copies.len(), 2);
+    let off = 31 * st.captured_copies[1].0.row_pitch as usize + 31 * 4;
+    assert_eq!(&st.captured_copies[1].1[off..off + 4], &[9, 8, 7, 6]);
+}

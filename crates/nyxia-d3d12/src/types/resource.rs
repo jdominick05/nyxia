@@ -202,6 +202,18 @@ pub const D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE: D3D12_TEXTURE_LAYOUT = 2;
 pub const D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE: D3D12_TEXTURE_LAYOUT = 3;
 /// Console-specific linear texture layout (256-byte row-pitch aligned per mip).
 pub const D3D12_TEXTURE_LAYOUT_XBOX_LINEAR: D3D12_TEXTURE_LAYOUT = 0x100;
+/// Xbox GFX10/RDNA2 `SW_256B_S` (2D micro-tiled standard, 256-byte blocks).
+pub const D3D12_TEXTURE_LAYOUT_XBOX_SW_256B_S: D3D12_TEXTURE_LAYOUT = 0x101;
+/// Xbox GFX10/RDNA2 `SW_256B_D` (2D micro-tiled display, 256-byte blocks).
+pub const D3D12_TEXTURE_LAYOUT_XBOX_SW_256B_D: D3D12_TEXTURE_LAYOUT = 0x102;
+/// Xbox GFX10/RDNA2 `SW_4KB_S` (2D thin / 3D thick `S3`, 4 KiB blocks).
+pub const D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S: D3D12_TEXTURE_LAYOUT = 0x105;
+/// Xbox GFX10/RDNA2 `SW_4KB_D` (2D thin display, 4 KiB blocks).
+pub const D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_D: D3D12_TEXTURE_LAYOUT = 0x106;
+/// Xbox GFX10/RDNA2 `SW_64KB_S` (2D thin / 3D thick `S3`, 64 KiB blocks).
+pub const D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_S: D3D12_TEXTURE_LAYOUT = 0x109;
+/// Xbox GFX10/RDNA2 `SW_64KB_D` (2D thin display, 64 KiB blocks).
+pub const D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_D: D3D12_TEXTURE_LAYOUT = 0x10A;
 
 /// Return `true` when `layout` stores texels in linear row-major order requiring 256-byte
 /// row-pitch alignment per mip level (`ROW_MAJOR` or [`D3D12_TEXTURE_LAYOUT_XBOX_LINEAR`]).
