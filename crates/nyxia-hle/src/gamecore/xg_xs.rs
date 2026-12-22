@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::dstorage::E_NOTIMPL;
 use crate::gdk::{E_INVALIDARG, S_OK};
 
 use super::xg_types::{
@@ -10,10 +11,17 @@ use super::xg_types::{
     XG_PACKED_TILE, XG_PLANE_USAGE_DEFAULT, XG_PLANE_USAGE_DEPTH, XG_PLANE_USAGE_STENCIL,
     XG_RESOURCE_DIMENSION_BUFFER, XG_RESOURCE_DIMENSION_TEXTURE1D, XG_RESOURCE_DIMENSION_TEXTURE3D,
     XG_ROW_PITCH_ALIGNMENT, XG_STANDARD_TILE_BYTES, XG_STENCIL_PLANE_ALIGNMENT,
-    XG_TEXTURE_LAYOUT_ROW_MAJOR, XG_TEXTURE_LAYOUT_XBOX_LINEAR, XG_TEXTURE_LAYOUT_XBOX_SWIZZLE_2D,
-    XGMipLevelLayout, XGPackedMipInfo, XGResourceDesc, XGResourceLayout, XGSubresourceTiling,
+    XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, XG_TEXTURE_LAYOUT_ROW_MAJOR,
+    XG_TEXTURE_LAYOUT_XBOX_LINEAR, XG_TEXTURE_LAYOUT_XBOX_SWIZZLE_2D, XGMipLevelLayout,
+    XGPackedMipInfo, XGResourceDesc, XGResourceLayout, XGSubresourceTiling,
     XGTextureComputerObject, XGTileShape,
 };
+
+fn xg_trace(render: impl FnOnce() -> String) {
+    if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::XgTextureComputer) {
+        crate::trace::record_hle_call(render());
+    }
+}
 
 nyxia_guest_fn! {
 unsafe extern "win64" fn xg_add_ref(this: *mut c_void) -> u32 {
@@ -173,10 +181,51 @@ fn normalize_xg_desc(d: &XGResourceDesc) -> XgNormalizedDesc {
     }
 }
 
+/// Compute the GFX10 64 KiB macro-tiled `(num_standard_mips, num_packed_mips)` split
+/// using public MIT-licensed AMD PAL `addrlib` rules (`Gfx10Lib::ComputeSurfaceInfoMacroTiled` /
+/// `Lib::GetMipTailDim` / `Gfx10Lib::IsInMipTail` / `Gfx10Lib::GetMaxNumMipsInTail`),
+/// shared by both `compute_xg_resource_layout` and `xg_get_resource_tiling`.
+fn xg_compute_standard_packed_mips(
+    norm: &XgNormalizedDesc,
+    bpe: u64,
+    is_bc: bool,
+) -> (usize, usize) {
+    if norm.is_buffer {
+        return (1, 0);
+    }
+    let (tw_elem, th_elem, _) = xg_standard_tile_shape_elements(norm, bpe.max(1));
+    let num_standard_mips = if norm.mips <= 1 {
+        norm.mips
+    } else {
+        // For `block_size_log2 = 16`, `GetMipTailDim` halves width for both
+        // 2D/1D thin and 3D thick surfaces (`16 % 3 == 1`).
+        let tail_max_w = (tw_elem >> 1).max(1);
+        let tail_max_h = th_elem;
+        // `Gfx10Lib::GetMaxNumMipsInTail(16, !norm.is_3d)`.
+        let max_mips_in_tail = if norm.is_3d { 10usize } else { 12usize };
+        let mut first_in_tail = norm.mips;
+        for mip in 0..norm.mips {
+            let mw = (norm.width >> mip).max(1);
+            let mh = (norm.height >> mip).max(1);
+            let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
+            let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
+            if elem_w <= tail_max_w && elem_h <= tail_max_h && (norm.mips - mip) <= max_mips_in_tail
+            {
+                first_in_tail = mip;
+                break;
+            }
+        }
+        first_in_tail
+    };
+    let num_packed_mips = norm.mips - num_standard_mips;
+    (num_standard_mips, num_packed_mips)
+}
+
 fn compute_xg_resource_layout(d: &XGResourceDesc) -> XGResourceLayout {
     let norm = normalize_xg_desc(d);
     let mut layout = XGResourceLayout {
         base_alignment_bytes: norm.base_align,
+        mip_levels: norm.mips as u32,
         dimension: d.dimension,
         ..XGResourceLayout::default()
     };
@@ -184,6 +233,7 @@ fn compute_xg_resource_layout(d: &XGResourceDesc) -> XGResourceLayout {
     if norm.is_buffer {
         let bytes = norm.width;
         let bytes_u32 = bytes.min(u32::MAX as u64) as u32;
+        let (num_standard_mips, num_packed_mips) = xg_compute_standard_packed_mips(&norm, 1, false);
         layout.planes = 1;
         layout.size_bytes = align_up_u64(bytes, norm.base_align);
         let p = &mut layout.plane[0];
@@ -193,6 +243,8 @@ fn compute_xg_resource_layout(d: &XGResourceDesc) -> XGResourceLayout {
         p.base_offset_bytes = 0;
         p.base_alignment_bytes = norm.base_align;
         p.bytes_per_element = 1;
+        p.num_standard_mips = num_standard_mips as u32;
+        p.num_packed_mips = num_packed_mips as u32;
         p.mip_layout[0] = XGMipLevelLayout {
             size_bytes: bytes,
             offset_bytes: 0,
@@ -225,14 +277,23 @@ fn compute_xg_resource_layout(d: &XGResourceDesc) -> XGResourceLayout {
         } else {
             align_up_u64(total_offset, plane_align)
         };
+        let (num_standard_mips, num_packed_mips) =
+            xg_compute_standard_packed_mips(&norm, bpe, is_bc);
         let mut mip_offset = 0u64;
         let plane_layout = &mut layout.plane[plane_idx];
         plane_layout.usage = usage;
         plane_layout.base_offset_bytes = plane_base_offset;
         plane_layout.base_alignment_bytes = plane_align;
-        plane_layout.bytes_per_element = bpe;
+        plane_layout.bytes_per_element = bpe.min(u32::MAX as u64) as u32;
+        plane_layout.num_standard_mips = num_standard_mips as u32;
+        plane_layout.num_packed_mips = num_packed_mips as u32;
 
-        for mip in 0..norm.mips {
+        for (mip, mip_layout) in plane_layout
+            .mip_layout
+            .iter_mut()
+            .enumerate()
+            .take(norm.mips)
+        {
             let mw = (norm.width >> mip).max(1);
             let mh = (norm.height >> mip).max(1);
             let md = if norm.is_3d {
@@ -268,7 +329,7 @@ fn compute_xg_resource_layout(d: &XGResourceDesc) -> XGResourceLayout {
                 bpe.max(1).min(u32::MAX as u64) as u32
             };
 
-            plane_layout.mip_layout[mip] = XGMipLevelLayout {
+            *mip_layout = XGMipLevelLayout {
                 size_bytes: mip_size_bytes,
                 offset_bytes: mip_offset,
                 slice_2d_size_bytes,
@@ -308,7 +369,7 @@ fn xg_standard_tile_shape_elements(norm: &XgNormalizedDesc, bpe: u64) -> (u64, u
             12 | 16 => (16, 16, 16),
             _ => {
                 let log2 = elems_per_tile.ilog2();
-                let x_bits = (log2 + 2) / 3;
+                let x_bits = log2.div_ceil(3);
                 let y_bits = (log2 + 1) / 3;
                 let z_bits = log2 - x_bits - y_bits;
                 (1u64 << x_bits, 1u64 << y_bits, 1u64 << z_bits)
@@ -388,15 +449,21 @@ unsafe extern "win64" fn xg_get_mip_level_offset_bytes(
 }
 
 nyxia_guest_fn! {
+#[allow(clippy::too_many_arguments)]
 unsafe extern "win64" fn xg_get_texel_element_offset_bytes(
     this: *mut c_void,
     plane: u32,
     mip: u32,
     x: u64,
-    y: u64,
+    y: u32,
     z: u32,
     sample: u32,
+    bit_position: *mut u32,
 ) -> u64 {
+    if !bit_position.is_null() {
+        // SAFETY: `bit_position` is verified non-null and caller provides a writable `u32`.
+        unsafe { std::ptr::write_unaligned(bit_position, 0) };
+    }
     if this.is_null() {
         return 0;
     }
@@ -414,8 +481,9 @@ unsafe extern "win64" fn xg_get_texel_element_offset_bytes(
     }
     let (_, plane_descs) = dxgi_format_planes(d.format);
     let (_, bpe, is_bc) = plane_descs[plane as usize];
+    let y64 = u64::from(y);
     let ex = if is_bc { x / 4 } else { x };
-    let ey = if is_bc { y / 4 } else { y };
+    let ey = if is_bc { y64 / 4 } else { y64 };
     let md = if norm.is_3d {
         (norm.base_depth >> mip).max(1)
     } else {
@@ -457,8 +525,7 @@ unsafe extern "win64" fn xg_get_texel_coordinate(
     let (_, plane_descs) = dxgi_format_planes(d.format);
 
     let mut found_plane = None;
-    for p_idx in 0..(layout.planes as usize) {
-        let pl = &layout.plane[p_idx];
+    for (p_idx, pl) in layout.plane.iter().enumerate().take(layout.planes as usize) {
         let end = pl.base_offset_bytes.saturating_add(pl.size_bytes);
         if offset >= pl.base_offset_bytes && offset < end {
             found_plane = Some(p_idx);
@@ -507,8 +574,7 @@ unsafe extern "win64" fn xg_get_texel_coordinate(
     };
 
     let mut found_mip = None;
-    for m_idx in 0..norm.mips {
-        let ml = &pl.mip_layout[m_idx];
+    for (m_idx, ml) in pl.mip_layout.iter().enumerate().take(norm.mips) {
         let end = ml.offset_bytes.saturating_add(ml.size_bytes);
         if rel_slice >= ml.offset_bytes && rel_slice < end {
             found_mip = Some(m_idx);
@@ -565,23 +631,54 @@ unsafe extern "win64" fn xg_get_texel_coordinate(
 }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn xg_copy_subresource_impl(
     this: *mut c_void,
     base_address: *mut u8,
     plane: u32,
     subresource: u32,
+    sample: u32,
     cpu_data: *mut u8,
     cpu_row_pitch: u32,
     cpu_slice_pitch: u32,
     into_resource: bool,
 ) -> i32 {
-    if this.is_null() || base_address.is_null() || cpu_data.is_null() {
+    if this.is_null() {
         return E_INVALIDARG;
     }
     let obj = unsafe { &*(this as *const XGTextureComputerObject) };
     let d = &obj.desc;
+    let op = if into_resource {
+        "CopyIntoSubresource"
+    } else {
+        "CopyFromSubresource"
+    };
+    xg_trace(|| {
+        format!(
+            "IXGTextureAddressComputer::{op}(dim={}, fmt={}, {}x{}x{}, mips={}, tile_mode={:#x}, plane={}, subresource={}, sample={}, row_pitch={}, slice_pitch={})",
+            d.dimension,
+            d.format,
+            d.width,
+            d.height,
+            d.depth_or_array_size,
+            d.mip_levels,
+            d.tile_mode,
+            plane,
+            subresource,
+            sample,
+            cpu_row_pitch,
+            cpu_slice_pitch,
+        )
+    });
+    if base_address.is_null() || cpu_data.is_null() {
+        return E_INVALIDARG;
+    }
     let norm = normalize_xg_desc(d);
     let layout = compute_xg_resource_layout(d);
+
+    if u64::from(sample) >= norm.samples {
+        return E_INVALIDARG;
+    }
 
     if norm.is_buffer {
         if plane != 0 || subresource != 0 {
@@ -666,10 +763,17 @@ unsafe fn xg_copy_subresource_impl(
     let Some(slice_offset) = array_slice.checked_mul(pl.array_slice_stride_bytes) else {
         return E_INVALIDARG;
     };
+    let Some(sample_stride) = ml.slice_2d_size_bytes.checked_mul(mip_depth) else {
+        return E_INVALIDARG;
+    };
+    let Some(sample_offset) = u64::from(sample).checked_mul(sample_stride) else {
+        return E_INVALIDARG;
+    };
     let Some(subres_base) = pl
         .base_offset_bytes
         .checked_add(slice_offset)
         .and_then(|v| v.checked_add(ml.offset_bytes))
+        .and_then(|v| v.checked_add(sample_offset))
     else {
         return E_INVALIDARG;
     };
@@ -738,6 +842,7 @@ unsafe extern "win64" fn xg_copy_into_subresource(
             base_address as *mut u8,
             plane,
             subresource,
+            0,
             src_data as *mut u8,
             src_row_pitch,
             src_slice_pitch,
@@ -748,11 +853,13 @@ unsafe extern "win64" fn xg_copy_into_subresource(
 }
 
 nyxia_guest_fn! {
+#[allow(clippy::too_many_arguments)]
 unsafe extern "win64" fn xg_copy_from_subresource(
     this: *mut c_void,
     dst_data: *mut c_void,
     plane: u32,
     subresource: u32,
+    sample: u32,
     base_address: *const c_void,
     dst_row_pitch: u32,
     dst_slice_pitch: u32,
@@ -763,6 +870,7 @@ unsafe extern "win64" fn xg_copy_from_subresource(
             base_address as *mut u8,
             plane,
             subresource,
+            sample,
             dst_data as *mut u8,
             dst_row_pitch,
             dst_slice_pitch,
@@ -830,37 +938,8 @@ unsafe extern "win64" fn xg_get_resource_tiling(
             }],
         )
     } else {
-        // GFX10 64 KiB macro-tiled mip-tail rules (public MIT-licensed AMD PAL
-        // `addrlib` `Gfx10Lib::ComputeSurfaceInfoMacroTiled` /
-        // `Lib::GetMipTailDim` / `Gfx10Lib::IsInMipTail` /
-        // `Gfx10Lib::GetMaxNumMipsInTail`), matching `nyxia-d3d12`'s
-        // `gfx10_swizzle.rs`.
-        let num_standard_mips = if norm.mips <= 1 {
-            norm.mips
-        } else {
-            // For `block_size_log2 = 16`, `GetMipTailDim` halves width for both
-            // 2D/1D thin and 3D thick surfaces (`16 % 3 == 1`).
-            let tail_max_w = (tw_elem >> 1).max(1);
-            let tail_max_h = th_elem;
-            // `Gfx10Lib::GetMaxNumMipsInTail(16, !norm.is_3d)`.
-            let max_mips_in_tail = if norm.is_3d { 10usize } else { 12usize };
-            let mut first_in_tail = norm.mips;
-            for mip in 0..norm.mips {
-                let mw = (norm.width >> mip).max(1);
-                let mh = (norm.height >> mip).max(1);
-                let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
-                let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
-                if elem_w <= tail_max_w
-                    && elem_h <= tail_max_h
-                    && (norm.mips - mip) <= max_mips_in_tail
-                {
-                    first_in_tail = mip;
-                    break;
-                }
-            }
-            first_in_tail
-        };
-        let num_packed_mips = norm.mips - num_standard_mips;
+        let (num_standard_mips, num_packed_mips) =
+            xg_compute_standard_packed_mips(&norm, bpe, is_bc);
         let packed_tiles_per_slice = if num_packed_mips == 0 {
             0
         } else if norm.is_3d {
@@ -964,6 +1043,36 @@ unsafe extern "win64" fn xg_get_resource_tiling(
 }
 }
 
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_get_texture_view_descriptor(
+    _this: *mut c_void,
+    _plane: u32,
+    _descriptor_out: *mut c_void,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_is_tiled_resource(this: *mut c_void) -> i32 {
+    if this.is_null() {
+        return 0;
+    }
+    let obj = unsafe { &*(this as *const XGTextureComputerObject) };
+    i32::from(obj.desc.tile_mode == XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)
+}
+}
+
+nyxia_guest_fn! {
+unsafe extern "win64" fn xg_get_swizzle_pattern_info(
+    _this: *mut c_void,
+    _plane: u32,
+    _info_out: *mut c_void,
+) -> i32 {
+    E_NOTIMPL
+}
+}
+
 fn xg_computer_vtbl() -> &'static IXGTextureAddressComputerVtbl {
     static VTBL: std::sync::OnceLock<IXGTextureAddressComputerVtbl> = std::sync::OnceLock::new();
     VTBL.get_or_init(|| {
@@ -979,6 +1088,9 @@ fn xg_computer_vtbl() -> &'static IXGTextureAddressComputerVtbl {
             copy_into_subresource: xg_copy_into_subresource,
             copy_from_subresource: xg_copy_from_subresource,
             get_resource_tiling: xg_get_resource_tiling,
+            get_texture_view_descriptor: xg_get_texture_view_descriptor,
+            is_tiled_resource: xg_is_tiled_resource,
+            get_swizzle_pattern_info: xg_get_swizzle_pattern_info,
         };
         // SAFETY: `IXGTextureAddressComputerVtbl` is a `#[repr(C)]` struct of fn pointers.
         unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
@@ -996,6 +1108,20 @@ pub(super) unsafe extern "win64" fn win64_xg_create_texture_computer(
     }
     // SAFETY: `desc` is verified non-null; use `read_unaligned` for guest pointers.
     let d = unsafe { std::ptr::read_unaligned(desc) };
+    xg_trace(|| {
+        format!(
+            "XGCreateTextureComputer(dim={}, fmt={}, {}x{}x{}, mips={}, samples={}, tile_mode={:#x}, align={})",
+            d.dimension,
+            d.format,
+            d.width,
+            d.height,
+            d.depth_or_array_size,
+            d.mip_levels,
+            d.sample_count,
+            d.tile_mode,
+            d.alignment,
+        )
+    });
     let obj = Box::new(XGTextureComputerObject {
         lp_vtbl: xg_computer_vtbl(),
         refcount: AtomicU32::new(1),
@@ -1033,4 +1159,190 @@ pub(super) unsafe extern "win64" fn win64_xg_suggest_swizzle_mode(
     unsafe { std::ptr::write_unaligned(suggested_layout, layout) };
     S_OK
 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::{
+        HLE_TRACE_CAPACITY, HLE_XG_TEXTURE_COMPUTER_TRACE_LIMIT, clear_hle_trace,
+        hle_trace_stderr_enabled, lock_trace_for_test, recent_hle_calls, set_hle_trace_stderr,
+    };
+
+    struct TraceRestoreGuard {
+        prev: bool,
+    }
+
+    impl Drop for TraceRestoreGuard {
+        fn drop(&mut self) {
+            clear_hle_trace();
+            set_hle_trace_stderr(self.prev);
+        }
+    }
+
+    fn recent_xg_calls() -> Vec<String> {
+        recent_hle_calls(HLE_TRACE_CAPACITY)
+            .into_iter()
+            .filter(|line| {
+                line.contains("XGCreateTextureComputer(")
+                    || line.contains("IXGTextureAddressComputer::")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn xg_texture_computer_tracing_is_gated_bounded_and_pointer_free() {
+        let _lock = lock_trace_for_test();
+        let _restore = TraceRestoreGuard {
+            prev: hle_trace_stderr_enabled(),
+        };
+        clear_hle_trace();
+
+        let desc = XGResourceDesc {
+            dimension: 3,
+            alignment: 65_536,
+            width: 16,
+            height: 8,
+            depth_or_array_size: 1,
+            mip_levels: 2,
+            format: 28,
+            sample_count: 2,
+            tile_mode: XG_TEXTURE_LAYOUT_XBOX_LINEAR,
+            ..XGResourceDesc::default()
+        };
+
+        let mut layout = XGResourceLayout::default();
+        let mut backing = vec![0u8; 65_536];
+        let src = vec![0x3Cu8; 16 * 4 * 8];
+        let mut dst = vec![0u8; 16 * 4 * 8];
+
+        // Disabled tracing records nothing and consumes no budget.
+        set_hle_trace_stderr(false);
+        let mut comp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { win64_xg_create_texture_computer(&desc, &mut comp) },
+            S_OK
+        );
+        assert_eq!(unsafe { xg_get_resource_layout(comp, &mut layout) }, S_OK);
+        assert_eq!(
+            unsafe {
+                xg_copy_into_subresource(
+                    comp,
+                    backing.as_mut_ptr().cast(),
+                    0,
+                    0,
+                    src.as_ptr().cast(),
+                    64,
+                    0,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(
+            unsafe {
+                xg_copy_from_subresource(
+                    comp,
+                    dst.as_mut_ptr().cast(),
+                    0,
+                    0,
+                    1,
+                    backing.as_ptr().cast(),
+                    64,
+                    0,
+                )
+            },
+            S_OK
+        );
+        assert!(recent_xg_calls().is_empty());
+        assert_eq!(unsafe { xg_release(comp) }, 0);
+
+        // Enabled tracing records create + copy calls with metadata only (no raw pointers).
+        clear_hle_trace();
+        set_hle_trace_stderr(true);
+        let mut comp2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { win64_xg_create_texture_computer(&desc, &mut comp2) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe {
+                xg_copy_into_subresource(
+                    comp2,
+                    backing.as_mut_ptr().cast(),
+                    0,
+                    0,
+                    src.as_ptr().cast(),
+                    64,
+                    512,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(
+            unsafe {
+                xg_copy_from_subresource(
+                    comp2,
+                    dst.as_mut_ptr().cast(),
+                    0,
+                    0,
+                    1,
+                    backing.as_ptr().cast(),
+                    64,
+                    512,
+                )
+            },
+            S_OK
+        );
+
+        let lines = recent_xg_calls();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("XGCreateTextureComputer("));
+        assert!(lines[0].contains("dim=3, fmt=28, 16x8x1, mips=2, samples=2, tile_mode=0x100"));
+        assert!(lines[1].contains("IXGTextureAddressComputer::CopyIntoSubresource("));
+        assert!(
+            lines[1].contains("plane=0, subresource=0, sample=0, row_pitch=64, slice_pitch=512")
+        );
+        assert!(lines[2].contains("IXGTextureAddressComputer::CopyFromSubresource("));
+        assert!(
+            lines[2].contains("plane=0, subresource=0, sample=1, row_pitch=64, slice_pitch=512")
+        );
+
+        let ptr_needles = [
+            format!("{:x}", comp2 as usize),
+            format!("{:x}", backing.as_ptr() as usize),
+            format!("{:x}", src.as_ptr() as usize),
+            format!("{:x}", dst.as_ptr() as usize),
+        ];
+        for line in &lines {
+            for needle in &ptr_needles {
+                assert!(
+                    !line.contains(needle),
+                    "trace line must not leak raw pointer {needle}: {line}"
+                );
+            }
+        }
+
+        // Cap enforcement at HLE_XG_TEXTURE_COMPUTER_TRACE_LIMIT (16).
+        for _ in 0..(HLE_XG_TEXTURE_COMPUTER_TRACE_LIMIT + 10) {
+            assert_eq!(
+                unsafe {
+                    xg_copy_from_subresource(
+                        comp2,
+                        dst.as_mut_ptr().cast(),
+                        0,
+                        0,
+                        0,
+                        backing.as_ptr().cast(),
+                        64,
+                        0,
+                    )
+                },
+                S_OK
+            );
+        }
+        let capped = recent_xg_calls();
+        assert_eq!(capped.len(), HLE_XG_TEXTURE_COMPUTER_TRACE_LIMIT);
+
+        assert_eq!(unsafe { xg_release(comp2) }, 0);
+    }
 }
