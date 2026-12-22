@@ -409,6 +409,47 @@ pub(super) fn build_committed_xbox_texture_backing(
     )))
 }
 
+/// Register an Xbox-origin committed texture's guest VA in `dev.texture_addrs` and return
+/// `(gpu_address, on_drop)` where `on_drop` removes `(gpu_address, tex_id)` before host
+/// texture destruction and guest allocation release.
+///
+/// Returns `(0, None)` on Windows-origin devices or whenever no non-zero guest allocation backs
+/// the texture.
+pub(super) fn register_committed_xbox_texture_va(
+    dev: &DeviceState,
+    guest: Option<&GuestAllocation>,
+    rd: &D3D12_RESOURCE_DESC,
+    tex_desc: &TextureDesc,
+    format: Format,
+    tex_id: TextureId,
+) -> (u64, Option<Box<dyn FnOnce() + Send + Sync>>) {
+    if dev.device_origin != DeviceOrigin::Xbox {
+        return (0, None);
+    }
+    let Some(guest_va) = guest.map(|g| g.address as u64).filter(|&addr| addr != 0) else {
+        return (0, None);
+    };
+    let entry = TextureVaEntry {
+        texture_id: tex_id,
+        format,
+        dimension: rd.dimension,
+        width: u64::from(tex_desc.width),
+        height: tex_desc.height,
+        depth_or_array: if rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            tex_desc.depth as u16
+        } else {
+            tex_desc.array_layers as u16
+        },
+        mip_levels: tex_desc.mip_levels as u16,
+    };
+    let texture_addrs = Arc::clone(&dev.texture_addrs);
+    texture_addrs.insert(guest_va, entry);
+    let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+        texture_addrs.remove(guest_va, tex_id);
+    });
+    (guest_va, Some(on_drop))
+}
+
 pub(super) fn create_committed_texture_with_guest(
     host: &Arc<dyn HostGpu>,
     allocator: Option<&Arc<dyn GuestResourceAllocator>>,
@@ -997,6 +1038,7 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
         buffer_registration,
         guest_allocation,
         xbox_backing,
+        on_drop,
         initial_tex_state,
     ) = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => {
@@ -1015,6 +1057,7 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
                         addr,
                         Some((addr, rd.width, buf_id)),
                         guest,
+                        None,
                         None,
                         gantry_host_api::resource::ResourceState::Common,
                     )
@@ -1056,12 +1099,21 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
                         tex_desc.initial_state,
                         dev.state.upload_tracker.staging_reaper(),
                     );
+                    let (gpu_address, on_drop) = register_committed_xbox_texture_va(
+                        &dev.state,
+                        guest.as_ref(),
+                        &rd,
+                        &tex_desc,
+                        format,
+                        tex_id,
+                    );
                     (
                         ResourceHandle::Texture { id: tex_id, format },
-                        0,
+                        gpu_address,
                         None,
                         guest,
                         xbox_backing,
+                        on_drop,
                         tex_desc.initial_state,
                     )
                 }
@@ -1092,6 +1144,7 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
         false,
         guest_allocation,
         xbox_backing,
+        on_drop,
     );
     res.state
         .inner
@@ -1548,6 +1601,7 @@ unsafe fn create_committed_resource_public_inner(
         buffer_registration,
         guest_allocation,
         xbox_backing,
+        on_drop,
         initial_tex_state,
     ) = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => match create_committed_buffer_with_guest(
@@ -1565,6 +1619,7 @@ unsafe fn create_committed_resource_public_inner(
                     addr,
                     Some((addr, rd.width, buf_id)),
                     guest,
+                    None,
                     None,
                     gantry_host_api::resource::ResourceState::Common,
                 )
@@ -1605,12 +1660,21 @@ unsafe fn create_committed_resource_public_inner(
                         tex_desc.initial_state,
                         dev.state.upload_tracker.staging_reaper(),
                     );
+                    let (gpu_address, on_drop) = register_committed_xbox_texture_va(
+                        &dev.state,
+                        guest.as_ref(),
+                        &rd,
+                        &tex_desc,
+                        format,
+                        tex_id,
+                    );
                     (
                         ResourceHandle::Texture { id: tex_id, format },
-                        0,
+                        gpu_address,
                         None,
                         guest,
                         xbox_backing,
+                        on_drop,
                         tex_desc.initial_state,
                     )
                 }
@@ -1640,6 +1704,7 @@ unsafe fn create_committed_resource_public_inner(
         false,
         guest_allocation,
         xbox_backing,
+        on_drop,
     );
     res.state.inner.set_tracked_texture_state(initial_tex_state);
     let hr = return_com_interface(res, riid_ptr, ppv_resource);

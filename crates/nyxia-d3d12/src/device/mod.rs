@@ -211,7 +211,7 @@ pub struct XboxVirtualMemoryMapping {
     pub byte_len: u64,
 }
 
-/// Registered placed-texture entry indexed by guest GPU virtual address.
+/// Registered Xbox-origin texture entry indexed by guest GPU virtual address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureVaEntry {
     /// Backing Gantry texture handle.
@@ -230,11 +230,12 @@ pub struct TextureVaEntry {
     pub mip_levels: u16,
 }
 
-/// Device-scoped registry of live placed textures keyed by guest GPU virtual address.
+/// Device-scoped registry of live Xbox-origin textures keyed by guest GPU virtual address.
 ///
-/// Placed textures registered by Xbox-origin `CreatePlacedResourceX` are removed before their
-/// backing host handle is destroyed on `ID3D12Resource::Release`, preventing stale `TextureId`
-/// lookups.
+/// Textures registered by Xbox-origin `CreatePlacedResourceX` and guest-allocated committed
+/// resource creation are removed before their backing host handle is destroyed (and before any
+/// committed guest allocation is freed) on `ID3D12Resource::Release`, preventing stale
+/// `TextureId` lookups.
 #[derive(Default)]
 pub struct TextureAddressRegistry {
     entries: RwLock<Vec<(u64, TextureVaEntry)>>,
@@ -300,7 +301,7 @@ pub struct DeviceState {
     pub upload_tracker: Arc<UploadTracker>,
     /// Buffer GPU VA registry.
     pub buffer_addrs: Arc<BufferAddressRegistry>,
-    /// Placed texture GPU VA registry.
+    /// Xbox-origin texture GPU VA registry (placed and guest-allocated committed textures).
     pub texture_addrs: Arc<TextureAddressRegistry>,
     /// Live Xbox slot-133 dual depth+UAV companion texture states keyed by primary `depth_id`.
     pub dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
