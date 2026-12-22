@@ -1,7 +1,20 @@
 use crate::boot_cli::probe::OsDirtyPageTracker;
-use crate::boot_cli::summary::{HostResourcesSnapshotGuard, append_thread_summary};
+use crate::boot_cli::summary::{
+    DStorageDeltaGuard, ExecuteIndirectDeltaGuard, HostResourcesSnapshotGuard,
+    ResourceMemoryProfileDeltaGuard, UploadFlushDeltaGuard, XboxExtSlotDeltaGuard,
+    append_thread_summary, dstorage_summary_from_snapshot, execute_indirect_summary_from_snapshot,
+    resource_memory_profile_summary_from_snapshot,
+};
 use crate::boot_cli::*;
-use crate::boot_summary::{FssmShaderCompilationSummary, ResourceCounterSummary};
+use crate::boot_summary::{
+    BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootGpuMilestonesSummary,
+    BootHleSummary, BootProbeStatus, BootProbeSummary, DStorageBcPackModeSummary, DStorageSummary,
+    ExecuteIndirectKindSummary, ExecuteIndirectSummary, FssmShaderCompilationSummary,
+    GpuRuntimeKind, ResourceCounterSummary, ResourceMemoryProfileSummary, UploadFlushSummary,
+    Wave67StderrTelemetry, XboxExtSlotSummary, dstorage_telemetry_delta,
+    format_execute_indirect_summary, format_wave67_telemetry_stderr_lines,
+    xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
+};
 use gantry_host_api::HostGpu;
 use nyxia_d3d12::SessionHostGpu;
 use std::sync::Arc;
@@ -653,4 +666,657 @@ fn bench_upload_flush_dirty_range_64mib() {
             }
         }
     }
+}
+
+#[test]
+fn wave67_telemetry_json_roundtrip_includes_all_fields_and_seven_execute_indirect_kinds() {
+    use nyxia_d3d12::cmdlist::XboxExtSlotStat;
+    use nyxia_d3d12::trace::{
+        ExecuteIndirectKindCounts, ExecuteIndirectTelemetrySnapshot, ResourceMemoryProfileSnapshot,
+        UploadFlushSnapshot,
+    };
+    use nyxia_hle::dstorage::{DSTORAGE_BCPACK_MODE_COUNT, DStorageTelemetrySnapshot};
+
+    let upload_snap = UploadFlushSnapshot {
+        upload_flush_calls: 15,
+        submit_flush_calls: 11,
+        unmap_flush_calls: 4,
+        upload_flush_buffers: 29,
+        upload_flush_bytes: 65_536,
+        shadow_bytes: 49_152,
+        guest_va_sync_bytes: 16_384,
+        upload_flush_us: 1_234,
+        submit_flush_us: 1_000,
+        unmap_flush_us: 234,
+        max_submission_flush_bytes: 32_768,
+        max_submission_flush_buffers: 6,
+        max_submission_flush_us: 800,
+        upload_flush_skipped_clean: 7,
+        latency_buckets: [10, 2, 1, 1, 1, 0],
+        worst_flush_us: 120_000,
+        worst_flush_bytes: 32_768,
+        worst_flush_buffers: 6,
+        worst_single_buffer_bytes: 16_384,
+    };
+    let upload_summary = upload_flush_summary_from_snapshot(upload_snap);
+
+    let mem_snap = ResourceMemoryProfileSnapshot {
+        buffers_created: 12,
+        buffers_destroyed: 5,
+        buffers_live_bytes: 131_072,
+        buffers_peak_bytes: 262_144,
+        buffer_cpu_shadow_bytes: 65_536,
+        buffer_cpu_shadow_peak_bytes: 131_072,
+        textures_created: 8,
+        textures_destroyed: 2,
+        textures_live_bytes: 4_194_304,
+        textures_peak_bytes: 8_388_608,
+        texture_cpu_shadow_bytes: 1_048_576,
+        texture_cpu_shadow_peak_bytes: 2_097_152,
+        reserved_created: 3,
+        reserved_destroyed: 1,
+    };
+    let mem_summary = resource_memory_profile_summary_from_snapshot(mem_snap);
+
+    let ei_snap = ExecuteIndirectTelemetrySnapshot {
+        draw: ExecuteIndirectKindCounts {
+            recorded: 1,
+            rejected: 2,
+        },
+        draw_indexed: ExecuteIndirectKindCounts {
+            recorded: 3,
+            rejected: 4,
+        },
+        dispatch: ExecuteIndirectKindCounts {
+            recorded: 5,
+            rejected: 6,
+        },
+        dispatch_mesh: ExecuteIndirectKindCounts {
+            recorded: 7,
+            rejected: 8,
+        },
+        dispatch_rays: ExecuteIndirectKindCounts {
+            recorded: 9,
+            rejected: 10,
+        },
+        xbox_ext: ExecuteIndirectKindCounts {
+            recorded: 11,
+            rejected: 12,
+        },
+        unknown: ExecuteIndirectKindCounts {
+            recorded: 0,
+            rejected: 13,
+        },
+    };
+    let ei_summary = execute_indirect_summary_from_snapshot(ei_snap);
+
+    let before_xbox = vec![
+        XboxExtSlotStat {
+            slot: 60,
+            calls: 5,
+            first_caller: 0x1000,
+            first_args: [1, 2, 3],
+        },
+        XboxExtSlotStat {
+            slot: 75,
+            calls: 10,
+            first_caller: 0x2000,
+            first_args: [4, 5, 6],
+        },
+    ];
+    let after_xbox = vec![
+        XboxExtSlotStat {
+            slot: 60,
+            calls: 5,
+            first_caller: 0x1000,
+            first_args: [1, 2, 3],
+        },
+        XboxExtSlotStat {
+            slot: 75,
+            calls: 17,
+            first_caller: 0x2000,
+            first_args: [4, 5, 6],
+        },
+        XboxExtSlotStat {
+            slot: 90,
+            calls: 7,
+            first_caller: 0x3000,
+            first_args: [7, 8, 9],
+        },
+        XboxExtSlotStat {
+            slot: 80,
+            calls: 20,
+            first_caller: 0x4000,
+            first_args: [10, 11, 12],
+        },
+    ];
+    let delta_xbox = xbox_ext_slot_stats_delta(&after_xbox, &before_xbox);
+    let xbox_summary = xbox_ext_slot_summaries_from_stats(&delta_xbox);
+    // Slot 60 had 0 new calls (omitted); slot 80 (20) comes first; slots 75 & 90 tie at 7 -> 75 before 90.
+    assert_eq!(
+        xbox_summary,
+        vec![
+            XboxExtSlotSummary {
+                slot: 80,
+                calls: 20
+            },
+            XboxExtSlotSummary { slot: 75, calls: 7 },
+            XboxExtSlotSummary { slot: 90, calls: 7 },
+        ]
+    );
+
+    let mut before_ds = DStorageTelemetrySnapshot {
+        status_enqueued: 1,
+        bcpack_distinct_dst_count: 1,
+        ..DStorageTelemetrySnapshot::default()
+    };
+    before_ds.bcpack_requests[2] = 2;
+    before_ds.bcpack_dst_bytes[2] = 4096;
+
+    let mut after_ds = DStorageTelemetrySnapshot {
+        status_enqueued: 6,
+        status_completed_ok: 4,
+        status_completed_err: 1,
+        event_enqueued: 3,
+        event_signaled: 2,
+        event_failed: 1,
+        signal_enqueued: 5,
+        signal_signaled: 4,
+        signal_failed: 1,
+        bcpack_requests: [0; DSTORAGE_BCPACK_MODE_COUNT],
+        bcpack_dst_bytes: [0; DSTORAGE_BCPACK_MODE_COUNT],
+        bcpack_dst_phys_requests: [0; DSTORAGE_BCPACK_MODE_COUNT],
+        bcpack_distinct_dst_count: 9,
+        distinct_dst_saturated: true,
+    };
+    after_ds.bcpack_requests[2] = 5;
+    after_ds.bcpack_dst_bytes[2] = 16_384;
+    after_ds.bcpack_dst_phys_requests[2] = 2;
+    after_ds.bcpack_requests[7] = 1;
+    after_ds.bcpack_dst_bytes[7] = 65_536;
+    after_ds.bcpack_dst_phys_requests[7] = 1;
+
+    let delta_ds = dstorage_telemetry_delta(&after_ds, &before_ds);
+    let ds_summary = dstorage_summary_from_snapshot(&delta_ds);
+
+    let summary = BootProbeSummary {
+        schema_version: BOOT_SUMMARY_SCHEMA_VERSION,
+        stage: BootStage::Entry,
+        status: BootProbeStatus::Exited,
+        exit_code: Some(0),
+        timeout_ms: 5000,
+        elapsed_ms: 42,
+        entry: Some("app.exe".to_string()),
+        gpu_runtime: GpuRuntimeKind::Vulkan13,
+        faults: BootFaultSummary::default(),
+        hle: BootHleSummary {
+            trace_requested: false,
+            recent_calls_retained: 0,
+        },
+        d3d12: BootD3d12Summary {
+            trace_enabled: false,
+        },
+        frames_presented: 1,
+        first_frame_dumped: false,
+        first_frame_dimensions: None,
+        first_nonblack_frame_dumped: false,
+        first_nonblack_frame_dimensions: None,
+        first_nonblack_frame_index: None,
+        last_frame_dumped: false,
+        last_frame_dimensions: None,
+        last_frame_index: None,
+        frame_at_dumps: Vec::new(),
+        gpu_milestones: BootGpuMilestonesSummary::default(),
+        host_resources: None,
+        fssm_shader_compilation: FssmShaderCompilationSummary::default(),
+        upload_flush: upload_summary,
+        resource_memory_profile: mem_summary,
+        execute_indirect: ei_summary,
+        xbox_cmdlist_ext_slots: xbox_summary,
+        dstorage: ds_summary,
+        pipeline_cache: None,
+        shader_cache: None,
+    };
+
+    let json = serde_json::to_string_pretty(&summary).expect("serialize summary");
+    let value: serde_json::Value = serde_json::from_str(&json).expect("parse json");
+
+    // Extended upload_flush fields
+    assert_eq!(value["upload_flush"]["submit_flush_us"], 1_000);
+    assert_eq!(value["upload_flush"]["unmap_flush_us"], 234);
+    assert_eq!(
+        value["upload_flush"]["latency_buckets"],
+        serde_json::json!([10, 2, 1, 1, 1, 0])
+    );
+    assert_eq!(value["upload_flush"]["worst_flush_us"], 120_000);
+    assert_eq!(value["upload_flush"]["worst_flush_bytes"], 32_768);
+    assert_eq!(value["upload_flush"]["worst_flush_buffers"], 6);
+    assert_eq!(value["upload_flush"]["worst_single_buffer_bytes"], 16_384);
+
+    // resource_memory_profile
+    assert_eq!(value["resource_memory_profile"]["buffers_created"], 12);
+    assert_eq!(value["resource_memory_profile"]["buffers_destroyed"], 5);
+    assert_eq!(
+        value["resource_memory_profile"]["buffers_live_bytes"],
+        131_072
+    );
+    assert_eq!(
+        value["resource_memory_profile"]["buffers_peak_bytes"],
+        262_144
+    );
+    assert_eq!(
+        value["resource_memory_profile"]["buffer_cpu_shadow_bytes"],
+        65_536
+    );
+    assert_eq!(
+        value["resource_memory_profile"]["buffer_cpu_shadow_peak_bytes"],
+        131_072
+    );
+    assert_eq!(value["resource_memory_profile"]["textures_created"], 8);
+    assert_eq!(value["resource_memory_profile"]["textures_destroyed"], 2);
+    assert_eq!(
+        value["resource_memory_profile"]["textures_live_bytes"],
+        4_194_304
+    );
+    assert_eq!(
+        value["resource_memory_profile"]["textures_peak_bytes"],
+        8_388_608
+    );
+    assert_eq!(
+        value["resource_memory_profile"]["texture_cpu_shadow_bytes"],
+        1_048_576
+    );
+    assert_eq!(
+        value["resource_memory_profile"]["texture_cpu_shadow_peak_bytes"],
+        2_097_152
+    );
+    assert_eq!(value["resource_memory_profile"]["reserved_created"], 3);
+    assert_eq!(value["resource_memory_profile"]["reserved_destroyed"], 1);
+
+    // execute_indirect covers ONLY the 7 actual action kinds (no invented multi_arg key)
+    let ei_obj = value["execute_indirect"].as_object().expect("ei object");
+    assert_eq!(ei_obj.len(), 7);
+    assert!(!ei_obj.contains_key("multi_arg"));
+    for (kind, rec, rej) in [
+        ("draw", 1, 2),
+        ("draw_indexed", 3, 4),
+        ("dispatch", 5, 6),
+        ("dispatch_mesh", 7, 8),
+        ("dispatch_rays", 9, 10),
+        ("xbox_ext", 11, 12),
+        ("unknown", 0, 13),
+    ] {
+        assert_eq!(value["execute_indirect"][kind]["recorded"], rec);
+        assert_eq!(value["execute_indirect"][kind]["rejected"], rej);
+    }
+
+    // xbox_cmdlist_ext_slots
+    assert_eq!(
+        value["xbox_cmdlist_ext_slots"],
+        serde_json::json!([
+            { "slot": 80, "calls": 20 },
+            { "slot": 75, "calls": 7 },
+            { "slot": 90, "calls": 7 },
+        ])
+    );
+
+    // dstorage
+    assert_eq!(value["dstorage"]["status_enqueued"], 5);
+    assert_eq!(value["dstorage"]["status_completed_ok"], 4);
+    assert_eq!(value["dstorage"]["status_completed_err"], 1);
+    assert_eq!(value["dstorage"]["event_enqueued"], 3);
+    assert_eq!(value["dstorage"]["event_signaled"], 2);
+    assert_eq!(value["dstorage"]["event_failed"], 1);
+    assert_eq!(value["dstorage"]["signal_enqueued"], 5);
+    assert_eq!(value["dstorage"]["signal_signaled"], 4);
+    assert_eq!(value["dstorage"]["signal_failed"], 1);
+    assert_eq!(value["dstorage"]["bcpack_distinct_destinations"], 8);
+    assert_eq!(
+        value["dstorage"]["bcpack_distinct_destinations_saturated"],
+        true
+    );
+    assert_eq!(
+        value["dstorage"]["bcpack_modes"],
+        serde_json::json!([
+            { "mode": 2, "requests": 3, "dst_bytes": 12_288, "dst_phys_requests": 2 },
+            { "mode": 7, "requests": 1, "dst_bytes": 65_536, "dst_phys_requests": 1 },
+        ])
+    );
+
+    // Round-trip deserialize matches exactly.
+    let decoded: BootProbeSummary = serde_json::from_str(&json).expect("deserialize summary");
+    assert_eq!(decoded, summary);
+}
+
+#[test]
+fn xbox_cmdlist_ext_slots_json_sanitization_strips_caller_and_args() {
+    use nyxia_d3d12::cmdlist::XboxExtSlotStat;
+
+    let raw_stats = vec![XboxExtSlotStat {
+        slot: 75,
+        calls: 42,
+        first_caller: 0x1234_5678_9ABC_u64 as usize,
+        first_args: [0xDEAD, 0xBEEF, 0xCAFE],
+    }];
+
+    let sanitized = xbox_ext_slot_summaries_from_stats(&raw_stats);
+    assert_eq!(
+        sanitized,
+        vec![XboxExtSlotSummary {
+            slot: 75,
+            calls: 42,
+        }]
+    );
+
+    let mut summary = BootProbeSummary::error(BootStage::Entry, 5000, 10, false, false);
+    summary.xbox_cmdlist_ext_slots = sanitized;
+    let json = serde_json::to_string_pretty(&summary).expect("serialize sanitized summary");
+    let lower = json.to_ascii_lowercase();
+
+    for forbidden in [
+        "first_caller",
+        "first_args",
+        "123456789abc",
+        "dead",
+        "beef",
+        "cafe",
+        "20015998343868",
+        "57005",
+        "48879",
+        "51966",
+    ] {
+        assert!(
+            !lower.contains(forbidden),
+            "sanitized JSON must never contain `{forbidden}`: {json}"
+        );
+    }
+
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse json");
+    let slots = parsed["xbox_cmdlist_ext_slots"]
+        .as_array()
+        .expect("slots array");
+    assert_eq!(slots.len(), 1);
+    let mut keys: Vec<&str> = slots[0]
+        .as_object()
+        .expect("slot object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["calls", "slot"]);
+    assert_eq!(slots[0]["slot"], 75);
+    assert_eq!(slots[0]["calls"], 42);
+
+    // Confirm raw caller/args are still emitted by the stderr-only formatter when D3D12 tracing is enabled.
+    let stderr_telemetry = Wave67StderrTelemetry {
+        xbox_ext_slots: raw_stats,
+        ..Wave67StderrTelemetry::default()
+    };
+    assert!(format_wave67_telemetry_stderr_lines(&stderr_telemetry, false, false).is_empty());
+
+    let hle_only = format_wave67_telemetry_stderr_lines(&stderr_telemetry, false, true);
+    assert_eq!(hle_only.len(), 1);
+    assert!(hle_only[0].starts_with("[nyxia-hle] dstorage:"));
+
+    let d3d_only = format_wave67_telemetry_stderr_lines(&stderr_telemetry, true, false);
+    assert_eq!(d3d_only.len(), 4);
+    assert!(d3d_only[0].contains("slot[75]=42"));
+    assert!(d3d_only[0].contains("a1=0xdead"));
+    assert!(d3d_only[1].starts_with("[nyxia-d3d12] resource_memory_profile: buffers("));
+    assert!(d3d_only[2].starts_with("[nyxia-d3d12] upload_flush_summary: calls("));
+    assert!(d3d_only[3].starts_with("[nyxia-hle] dstorage:"));
+
+    // When execute_indirect has activity, a 5th stderr line is emitted cleanly.
+    let mut with_ei = stderr_telemetry;
+    with_ei.execute_indirect.dispatch.recorded = 4;
+    with_ei.execute_indirect.xbox_ext.rejected = 1;
+    let both = format_wave67_telemetry_stderr_lines(&with_ei, true, true);
+    assert_eq!(both.len(), 5);
+    assert_eq!(
+        both[3],
+        "[nyxia-d3d12] execute_indirect_summary: total(recorded=4, rejected=1) dispatch=4/0 xbox_ext=0/1"
+    );
+    assert!(both[4].starts_with("[nyxia-hle] dstorage:"));
+    assert_eq!(format_execute_indirect_summary(&Default::default()), None);
+}
+
+#[test]
+fn wave67_summary_json_backward_compat_with_legacy_v1_and_partial_upload_flush() {
+    let legacy_json = r#"{
+  "schema_version": 1,
+  "stage": "entry",
+  "status": "EXITED",
+  "exit_code": 0,
+  "timeout_ms": 5000,
+  "elapsed_ms": 25,
+  "entry": "app.exe",
+  "gpu_runtime": "vulkan_1_3",
+  "faults": {
+    "host_fault_logs": 0,
+    "guest_faults": 0,
+    "guest_breakpoints": 0
+  },
+  "hle": {
+    "trace_requested": false,
+    "recent_calls_retained": 0
+  },
+  "d3d12": {
+    "trace_enabled": false
+  },
+  "upload_flush": {
+    "upload_flush_calls": 9,
+    "submit_flush_calls": 6,
+    "unmap_flush_calls": 3,
+    "upload_flush_buffers": 14,
+    "upload_flush_bytes": 16384,
+    "shadow_bytes": 12288,
+    "guest_va_sync_bytes": 4096,
+    "upload_flush_us": 55,
+    "max_submission_flush_bytes": 8192,
+    "max_submission_flush_buffers": 4,
+    "max_submission_flush_us": 20,
+    "upload_flush_skipped_clean": 2
+  }
+}
+"#;
+
+    let decoded: BootProbeSummary =
+        serde_json::from_str(legacy_json).expect("legacy v1 with partial upload_flush must parse");
+    assert_eq!(decoded.schema_version, 1);
+    assert_eq!(
+        decoded.upload_flush,
+        UploadFlushSummary {
+            upload_flush_calls: 9,
+            submit_flush_calls: 6,
+            unmap_flush_calls: 3,
+            upload_flush_buffers: 14,
+            upload_flush_bytes: 16_384,
+            shadow_bytes: 12_288,
+            guest_va_sync_bytes: 4_096,
+            upload_flush_us: 55,
+            max_submission_flush_bytes: 8_192,
+            max_submission_flush_buffers: 4,
+            max_submission_flush_us: 20,
+            upload_flush_skipped_clean: 2,
+            submit_flush_us: 0,
+            unmap_flush_us: 0,
+            latency_buckets: [0; 6],
+            worst_flush_us: 0,
+            worst_flush_bytes: 0,
+            worst_flush_buffers: 0,
+            worst_single_buffer_bytes: 0,
+        }
+    );
+    assert_eq!(
+        decoded.resource_memory_profile,
+        ResourceMemoryProfileSummary::default()
+    );
+    assert_eq!(decoded.execute_indirect, ExecuteIndirectSummary::default());
+    assert!(decoded.xbox_cmdlist_ext_slots.is_empty());
+    assert_eq!(decoded.dstorage, DStorageSummary::default());
+}
+
+#[test]
+fn dstorage_summary_omits_mode_zero_and_zero_request_modes() {
+    use nyxia_hle::dstorage::DStorageTelemetrySnapshot;
+
+    let mut snap = DStorageTelemetrySnapshot::default();
+    // Mode 0 must always be excluded even if populated.
+    snap.bcpack_requests[0] = 99;
+    snap.bcpack_dst_bytes[0] = 65_536;
+    snap.bcpack_dst_phys_requests[0] = 5;
+    // Mode 2 has non-zero requests -> included.
+    snap.bcpack_requests[2] = 4;
+    snap.bcpack_dst_bytes[2] = 32_768;
+    snap.bcpack_dst_phys_requests[2] = 1;
+    // Mode 5 has zero requests -> omitted.
+    snap.bcpack_requests[5] = 0;
+    snap.bcpack_dst_bytes[5] = 0;
+    // Mode 15 (max 4-bit mode) has non-zero requests -> included.
+    snap.bcpack_requests[15] = 2;
+    snap.bcpack_dst_bytes[15] = 8_192;
+    snap.bcpack_dst_phys_requests[15] = 2;
+
+    let direct = dstorage_summary_from_snapshot(&snap);
+    assert_eq!(
+        direct.bcpack_modes,
+        vec![
+            DStorageBcPackModeSummary {
+                mode: 2,
+                requests: 4,
+                dst_bytes: 32_768,
+                dst_phys_requests: 1,
+            },
+            DStorageBcPackModeSummary {
+                mode: 15,
+                requests: 2,
+                dst_bytes: 8_192,
+                dst_phys_requests: 2,
+            },
+        ]
+    );
+
+    // Delta against a pre-saturated baseline with zero new BCPack requests clears saturation.
+    let pre_sat = DStorageTelemetrySnapshot {
+        distinct_dst_saturated: true,
+        bcpack_distinct_dst_count: 65_536,
+        ..DStorageTelemetrySnapshot::default()
+    };
+    let delta_idle = dstorage_telemetry_delta(&pre_sat, &pre_sat);
+    let summary_idle = dstorage_summary_from_snapshot(&delta_idle);
+    assert!(summary_idle.bcpack_modes.is_empty());
+    assert_eq!(summary_idle.bcpack_distinct_destinations, 0);
+    assert!(!summary_idle.bcpack_distinct_destinations_saturated);
+
+    // Delta against an empty baseline strips mode 0 and serializes only non-zero modes >= 1.
+    let delta_active = dstorage_telemetry_delta(&snap, &DStorageTelemetrySnapshot::default());
+    assert_eq!(delta_active.bcpack_requests[0], 0);
+    let summary_active = dstorage_summary_from_snapshot(&delta_active);
+    let json = serde_json::to_value(&summary_active).expect("serialize dstorage");
+    let modes = json["bcpack_modes"].as_array().expect("bcpack_modes array");
+    assert_eq!(modes.len(), 2);
+    assert!(modes.iter().all(|m| m["mode"].as_u64().unwrap() >= 1));
+    assert!(modes.iter().all(|m| m["requests"].as_u64().unwrap() > 0));
+}
+
+#[test]
+fn wave67_delta_guards_finalize_on_drop_and_noop_when_baseline_none() {
+    let mut uf_out = UploadFlushSummary::default();
+    let mut uf_snap = nyxia_d3d12::trace::UploadFlushSnapshot::default();
+    let mut mem_out = ResourceMemoryProfileSummary::default();
+    let mut mem_snap = nyxia_d3d12::trace::ResourceMemoryProfileSnapshot::default();
+    let mut ei_out = ExecuteIndirectSummary::default();
+    let mut ei_snap = nyxia_d3d12::trace::ExecuteIndirectTelemetrySnapshot::default();
+    let mut xbox_out = Vec::new();
+    let mut xbox_raw = Vec::new();
+    let mut ds_out = DStorageSummary::default();
+    let mut ds_snap = nyxia_hle::dstorage::DStorageTelemetrySnapshot::default();
+
+    // `before: None` guards (Map stage) leave outputs at default on drop.
+    {
+        let _uf = UploadFlushDeltaGuard {
+            before: None,
+            out: &mut uf_out,
+            snapshot_out: Some(&mut uf_snap),
+            finalized: false,
+        };
+        let _mem = ResourceMemoryProfileDeltaGuard {
+            before: None,
+            out: &mut mem_out,
+            snapshot_out: Some(&mut mem_snap),
+            finalized: false,
+        };
+        let _ei = ExecuteIndirectDeltaGuard {
+            before: None,
+            out: &mut ei_out,
+            snapshot_out: Some(&mut ei_snap),
+            finalized: false,
+        };
+        let _xbox = XboxExtSlotDeltaGuard {
+            before: None,
+            out: &mut xbox_out,
+            raw_out: Some(&mut xbox_raw),
+            finalized: false,
+        };
+        let _ds = DStorageDeltaGuard {
+            before: None,
+            out: &mut ds_out,
+            snapshot_out: Some(&mut ds_snap),
+            finalized: false,
+        };
+    }
+    assert_eq!(uf_out, UploadFlushSummary::default());
+    assert_eq!(mem_out, ResourceMemoryProfileSummary::default());
+    assert_eq!(ei_out, ExecuteIndirectSummary::default());
+    assert!(xbox_out.is_empty());
+    assert_eq!(ds_out, DStorageSummary::default());
+
+    // `before: Some(...)` guards capture deltas on drop (mirroring error-path unwinding).
+    {
+        let _uf = UploadFlushDeltaGuard {
+            before: Some(nyxia_d3d12::trace::snapshot_upload_flush_stats()),
+            out: &mut uf_out,
+            snapshot_out: Some(&mut uf_snap),
+            finalized: false,
+        };
+        let _mem = ResourceMemoryProfileDeltaGuard {
+            before: Some(nyxia_d3d12::trace::resource_memory_profile_snapshot()),
+            out: &mut mem_out,
+            snapshot_out: Some(&mut mem_snap),
+            finalized: false,
+        };
+        let _ei = ExecuteIndirectDeltaGuard {
+            before: Some(nyxia_d3d12::trace::snapshot_execute_indirect_telemetry()),
+            out: &mut ei_out,
+            snapshot_out: Some(&mut ei_snap),
+            finalized: false,
+        };
+        let _xbox = XboxExtSlotDeltaGuard {
+            before: Some(nyxia_d3d12::cmdlist::snapshot_xbox_cmdlist_ext_slot_stats()),
+            out: &mut xbox_out,
+            raw_out: Some(&mut xbox_raw),
+            finalized: false,
+        };
+        let _ds = DStorageDeltaGuard {
+            before: Some(nyxia_hle::dstorage::dstorage_telemetry_snapshot()),
+            out: &mut ds_out,
+            snapshot_out: Some(&mut ds_snap),
+            finalized: false,
+        };
+    }
+    assert_eq!(uf_out, upload_flush_summary_from_snapshot(uf_snap));
+    assert_eq!(
+        mem_out,
+        resource_memory_profile_summary_from_snapshot(mem_snap)
+    );
+    assert_eq!(ei_out, execute_indirect_summary_from_snapshot(ei_snap));
+    assert_eq!(xbox_out, xbox_ext_slot_summaries_from_stats(&xbox_raw));
+    assert_eq!(ds_out, dstorage_summary_from_snapshot(&ds_snap));
+    assert_eq!(
+        ExecuteIndirectKindSummary::default(),
+        ExecuteIndirectKindSummary {
+            recorded: 0,
+            rejected: 0
+        }
+    );
 }

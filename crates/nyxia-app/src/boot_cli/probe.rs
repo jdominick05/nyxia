@@ -9,7 +9,7 @@ use crate::boot_summary::{
     BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootFaultSummary, BootGpuMilestonesSummary,
     BootHleSummary, BootProbeStatus, BootProbeSummary, BootVerbosity, FssmShaderCompilationSummary,
     GpuRuntimeKind, HostResourcesSummary, PipelineCacheSummary, ShaderCacheSummary,
-    UploadFlushSummary, render_boot_probe_stdout, write_summary_json,
+    emit_wave67_telemetry_stderr, render_boot_probe_stdout, write_summary_json,
 };
 use crate::pipeline_cache::{
     PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
@@ -39,10 +39,11 @@ use super::frames::{
     sanitize_dump_error_for,
 };
 use super::summary::{
-    BootProbeFacts, FssmEmitDeltaGuard, HleTraceStderrGuard, HostResourcesSnapshotGuard,
-    MilestoneDeltaGuard, SessionHostShutdownGuard, UploadFlushDeltaGuard, append_recent_hle_calls,
-    append_thread_summary, fault_exception_name, format_worker_fault_line,
-    thread_summary_has_live_threads,
+    BootProbeFacts, DStorageDeltaGuard, ExecuteIndirectDeltaGuard, FssmEmitDeltaGuard,
+    HleTraceStderrGuard, HostResourcesSnapshotGuard, MilestoneDeltaGuard,
+    ResourceMemoryProfileDeltaGuard, SessionHostShutdownGuard, UploadFlushDeltaGuard,
+    Wave67ProbeOutcomes, XboxExtSlotDeltaGuard, append_recent_hle_calls, append_thread_summary,
+    fault_exception_name, format_worker_fault_line, thread_summary_has_live_threads,
 };
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::veh::{DiagnosticVehGuard, veh};
@@ -117,7 +118,7 @@ pub(crate) fn run_boot_probe_with_facts(
     let mut milestones_outcome = BootGpuMilestonesSummary::default();
     let mut host_resources_outcome = None;
     let mut fssm_outcome = FssmShaderCompilationSummary::default();
-    let mut upload_flush_outcome = UploadFlushSummary::default();
+    let mut wave67_outcomes = Wave67ProbeOutcomes::default();
     run_boot_probe_with_facts_and_dump(
         path,
         entry_override,
@@ -133,7 +134,7 @@ pub(crate) fn run_boot_probe_with_facts(
         &mut milestones_outcome,
         &mut host_resources_outcome,
         &mut fssm_outcome,
-        &mut upload_flush_outcome,
+        &mut wave67_outcomes,
     )
 }
 
@@ -153,7 +154,7 @@ fn run_boot_probe_with_facts_and_dump(
     milestones_outcome: &mut BootGpuMilestonesSummary,
     host_resources_outcome: &mut Option<HostResourcesSummary>,
     fssm_outcome: &mut FssmShaderCompilationSummary,
-    upload_flush_outcome: &mut UploadFlushSummary,
+    wave67_outcomes: &mut Wave67ProbeOutcomes,
 ) -> Result<(String, BootProbeFacts)> {
     let mut pipeline_cache_outcome = None;
     let mut shader_cache_outcome = None;
@@ -179,7 +180,7 @@ fn run_boot_probe_with_facts_and_dump(
         milestones_outcome,
         host_resources_outcome,
         fssm_outcome,
-        upload_flush_outcome,
+        wave67_outcomes,
         &mut pipeline_cache_outcome,
         &mut shader_cache_outcome,
         #[cfg(test)]
@@ -211,7 +212,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
     milestones_outcome: &mut BootGpuMilestonesSummary,
     host_resources_outcome: &mut Option<HostResourcesSummary>,
     fssm_outcome: &mut FssmShaderCompilationSummary,
-    upload_flush_outcome: &mut UploadFlushSummary,
+    wave67_outcomes: &mut Wave67ProbeOutcomes,
     pipeline_cache_outcome: &mut Option<PipelineCacheSummary>,
     shader_cache_outcome: &mut Option<ShaderCacheSummary>,
     #[cfg(test)] injected_host: Option<Arc<dyn HostGpu>>,
@@ -422,22 +423,45 @@ fn run_boot_probe_with_facts_and_dump_inner(
         finalized: false,
     };
     let _d3d_guard = d3d_ctx.as_ref().map(|c| c.enter());
+    let capture_telemetry = matches!(stage, BootStage::Init | BootStage::Entry);
     let mut milestones_guard = MilestoneDeltaGuard {
-        before: matches!(stage, BootStage::Init | BootStage::Entry)
-            .then(nyxia_d3d12::trace::snapshot_gpu_execution_milestones),
+        before: capture_telemetry.then(nyxia_d3d12::trace::snapshot_gpu_execution_milestones),
         out: milestones_outcome,
         finalized: false,
     };
     let mut fssm_guard = FssmEmitDeltaGuard {
-        before: matches!(stage, BootStage::Init | BootStage::Entry)
-            .then(nyxia_d3d12::fssm_emit_counters),
+        before: capture_telemetry.then(nyxia_d3d12::fssm_emit_counters),
         out: fssm_outcome,
         finalized: false,
     };
     let mut upload_flush_guard = UploadFlushDeltaGuard {
-        before: matches!(stage, BootStage::Init | BootStage::Entry)
-            .then(nyxia_d3d12::trace::snapshot_upload_flush_stats),
-        out: upload_flush_outcome,
+        before: capture_telemetry.then(nyxia_d3d12::trace::snapshot_upload_flush_stats),
+        out: &mut wave67_outcomes.upload_flush,
+        snapshot_out: Some(&mut wave67_outcomes.stderr.upload_flush),
+        finalized: false,
+    };
+    let mut resource_memory_profile_guard = ResourceMemoryProfileDeltaGuard {
+        before: capture_telemetry.then(nyxia_d3d12::trace::resource_memory_profile_snapshot),
+        out: &mut wave67_outcomes.resource_memory_profile,
+        snapshot_out: Some(&mut wave67_outcomes.stderr.resource_memory_profile),
+        finalized: false,
+    };
+    let mut execute_indirect_guard = ExecuteIndirectDeltaGuard {
+        before: capture_telemetry.then(nyxia_d3d12::trace::snapshot_execute_indirect_telemetry),
+        out: &mut wave67_outcomes.execute_indirect,
+        snapshot_out: Some(&mut wave67_outcomes.stderr.execute_indirect),
+        finalized: false,
+    };
+    let mut xbox_ext_slots_guard = XboxExtSlotDeltaGuard {
+        before: capture_telemetry.then(nyxia_d3d12::cmdlist::snapshot_xbox_cmdlist_ext_slot_stats),
+        out: &mut wave67_outcomes.xbox_cmdlist_ext_slots,
+        raw_out: Some(&mut wave67_outcomes.stderr.xbox_ext_slots),
+        finalized: false,
+    };
+    let mut dstorage_guard = DStorageDeltaGuard {
+        before: capture_telemetry.then(nyxia_hle::dstorage::dstorage_telemetry_snapshot),
+        out: &mut wave67_outcomes.dstorage,
+        snapshot_out: Some(&mut wave67_outcomes.stderr.dstorage),
         finalized: false,
     };
 
@@ -1005,6 +1029,10 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let host_resources = host_resources_guard.finalize();
     let fssm_shader_compilation = fssm_guard.finalize();
     let upload_flush = upload_flush_guard.finalize();
+    let resource_memory_profile = resource_memory_profile_guard.finalize();
+    let execute_indirect = execute_indirect_guard.finalize();
+    let xbox_cmdlist_ext_slots = xbox_ext_slots_guard.finalize();
+    let dstorage = dstorage_guard.finalize();
     if let Some(summary) = shader_cache_slot
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1024,6 +1052,10 @@ fn run_boot_probe_with_facts_and_dump_inner(
         host_resources,
         fssm_shader_compilation,
         upload_flush,
+        resource_memory_profile,
+        execute_indirect,
+        xbox_cmdlist_ext_slots,
+        dstorage,
         pipeline_cache: pipeline_cache_outcome.clone(),
         shader_cache: shader_cache_outcome.clone(),
     };
@@ -1058,7 +1090,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
     let mut milestones_outcome = BootGpuMilestonesSummary::default();
     let mut host_resources_outcome = None;
     let mut fssm_outcome = FssmShaderCompilationSummary::default();
-    let mut upload_flush_outcome = UploadFlushSummary::default();
+    let mut wave67_outcomes = Wave67ProbeOutcomes::default();
     let mut pipeline_cache_outcome = None;
     let mut shader_cache_outcome = None;
     let resolved_save_dir = crate::save_storage::resolve_save_dir(opts.save_dir, false);
@@ -1083,7 +1115,7 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
         &mut milestones_outcome,
         &mut host_resources_outcome,
         &mut fssm_outcome,
-        &mut upload_flush_outcome,
+        &mut wave67_outcomes,
         &mut pipeline_cache_outcome,
         &mut shader_cache_outcome,
         #[cfg(test)]
@@ -1128,12 +1160,21 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                 host_resources: facts.host_resources,
                 fssm_shader_compilation: facts.fssm_shader_compilation,
                 upload_flush: facts.upload_flush,
+                resource_memory_profile: facts.resource_memory_profile,
+                execute_indirect: facts.execute_indirect,
+                xbox_cmdlist_ext_slots: facts.xbox_cmdlist_ext_slots,
+                dstorage: facts.dstorage,
                 pipeline_cache: facts.pipeline_cache,
                 shader_cache: facts.shader_cache,
             };
             if let Some(path) = opts.summary_json {
                 write_summary_json(path, &summary)?;
             }
+            emit_wave67_telemetry_stderr(
+                &wave67_outcomes.stderr,
+                opts.d3d12_trace_enabled,
+                opts.trace_hle,
+            );
             if matches!(opts.verbosity, BootVerbosity::Quiet)
                 && let Some(dump_err) = &dump_outcome.error
             {
@@ -1193,7 +1234,11 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
             summary.gpu_milestones = milestones_outcome;
             summary.host_resources = host_resources_outcome;
             summary.fssm_shader_compilation = fssm_outcome;
-            summary.upload_flush = upload_flush_outcome;
+            summary.upload_flush = wave67_outcomes.upload_flush;
+            summary.resource_memory_profile = wave67_outcomes.resource_memory_profile;
+            summary.execute_indirect = wave67_outcomes.execute_indirect;
+            summary.xbox_cmdlist_ext_slots = wave67_outcomes.xbox_cmdlist_ext_slots;
+            summary.dstorage = wave67_outcomes.dstorage;
             summary.pipeline_cache = pipeline_cache_outcome;
             summary.shader_cache = shader_cache_outcome;
             let mut err = err;
@@ -1224,6 +1269,11 @@ pub(super) fn run_boot_probe_cli_inner<W: std::io::Write>(
                     path.display()
                 ));
             }
+            emit_wave67_telemetry_stderr(
+                &wave67_outcomes.stderr,
+                opts.d3d12_trace_enabled,
+                opts.trace_hle,
+            );
             if matches!(opts.verbosity, BootVerbosity::Quiet) {
                 let rendered = render_boot_probe_stdout("", &summary, opts.verbosity);
                 if let Err(out_err) = crate::write_report_and_flush(&mut *out, &rendered) {
