@@ -4022,3 +4022,503 @@ fn xbox_queue_slot31_abi_validation_coalescing_and_origin_gating() {
         E_FAIL
     );
 }
+
+#[test]
+fn execute_command_lists_runs_deferred_xbox_copymem_overlap_resubmit_and_fail_closed() {
+    use crate::cmdlist::{BufferAddressRegistry, UmaAutoImporter, new_xbox_command_list_with_uma};
+    use crate::com::S_OK;
+    use crate::exports::{
+        GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    };
+    use crate::heap::DescriptorRegistry;
+    use crate::queue::queue_execute_command_lists;
+    use crate::resource::UploadTracker;
+    use crate::types::D3D12_COMMAND_LIST_TYPE_DIRECT;
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::mock::MockHost;
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+
+    struct DummyPin;
+    impl GuestMemoryPin for DummyPin {}
+
+    struct CommittedRegionPinner {
+        base: usize,
+        len: usize,
+        writable: bool,
+    }
+    impl GuestMemoryPinner for CommittedRegionPinner {
+        fn pin_readable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            let end = addr.checked_add(size)?;
+            if addr >= self.base && end <= self.base + self.len {
+                Some(Box::new(DummyPin))
+            } else {
+                None
+            }
+        }
+        fn pin_writable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            let end = addr.checked_add(size)?;
+            if self.writable && addr >= self.base && end <= self.base + self.len {
+                Some(Box::new(DummyPin))
+            } else {
+                None
+            }
+        }
+    }
+
+    let mut mem = vec![0u8; 4096];
+    for (i, b) in mem[..64].iter_mut().enumerate() {
+        *b = (i as u8).wrapping_add(1);
+    }
+    let base = mem.as_mut_ptr() as usize;
+    let mem_len = mem.len();
+    let query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+        if addr >= base && addr < base + mem_len {
+            Some(GuestVirtualAllocation {
+                allocation_base: base,
+                allocation_size: mem_len,
+                region_base: base,
+                region_size: mem_len,
+                committed: true,
+                protection: 0x04, // PAGE_READWRITE
+            })
+        } else {
+            None
+        }
+    });
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(CommittedRegionPinner {
+        base,
+        len: mem_len,
+        writable: true,
+    });
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let descriptors = Arc::new(DescriptorRegistry::default());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let tracker = Arc::new(UploadTracker::default());
+    let uma = Arc::new(UmaAutoImporter::new(
+        Arc::clone(&host),
+        Arc::clone(&buffer_addrs),
+        Some(Arc::clone(&query)),
+        Some(Arc::clone(&pinner)),
+        true,
+    ));
+
+    let cl = new_xbox_command_list_with_uma(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        Some(uma),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cmdlist");
+    let queue = super::new_command_queue_for_origin_with_descriptors(
+        Arc::clone(&host),
+        tracker,
+        descriptors,
+        D3D12_COMMAND_QUEUE_DESC::default(),
+        crate::device::DeviceOrigin::Xbox,
+    );
+
+    type CopyMemFn = unsafe extern "win64" fn(*mut c_void, u64, u64, u64, u32) -> i32;
+    type BopWriteFn = unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32;
+    let vtbl_words = unsafe { *(cl.as_void_ptr() as *const *const usize) };
+    let copymem: CopyMemFn = unsafe { std::mem::transmute(*vtbl_words.add(62)) };
+    let slot71: BopWriteFn = unsafe { std::mem::transmute(*vtbl_words.add(71)) };
+    let sentinel_addr = base + 256;
+
+    // Overlapping forward shift: [0..48] -> [16..64], plus an uncommitted copy that must fail
+    // closed without faulting or mutating memory, followed by a BOP write sentinel proving
+    // completion-worker execution order (UMA copy runs BEFORE BOP write).
+    assert_eq!(
+        unsafe { copymem(cl.as_void_ptr(), (base + 16) as u64, base as u64, 48, 0) },
+        S_OK
+    );
+    assert_eq!(
+        unsafe {
+            copymem(
+                cl.as_void_ptr(),
+                (base + 128) as u64,
+                0x7FFF_0000_1000,
+                16,
+                0,
+            )
+        },
+        S_OK
+    );
+    assert_eq!(
+        unsafe { slot71(cl.as_void_ptr(), sentinel_addr, 1, 0) },
+        S_OK
+    );
+    assert_eq!(unsafe { ((*cl.vtbl).close)(cl.as_void_ptr()) }, S_OK);
+
+    let wait_sentinel = |expected: u32| {
+        for _ in 0..400 {
+            // SAFETY: `sentinel_addr` is aligned, inside live `mem`, and written atomically by
+            // `execute_bop_writes` on the completion worker.
+            let val = unsafe {
+                std::sync::atomic::AtomicU32::from_ptr(sentinel_addr as *mut u32)
+                    .load(std::sync::atomic::Ordering::Acquire)
+            };
+            if val == expected {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    };
+
+    let list_ptrs = [cl.as_void_ptr()];
+    unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, list_ptrs.as_ptr()) };
+    assert!(wait_sentinel(1));
+    let expected: Vec<u8> = (1u8..=48).collect();
+    assert_eq!(&mem[16..64], expected.as_slice());
+    assert!(mem[128..144].iter().all(|&b| b == 0));
+
+    // Mutate [16..64] and reset sentinel to 0, then resubmit: deferred copy replays cleanly.
+    unsafe {
+        std::sync::atomic::AtomicU32::from_ptr(sentinel_addr as *mut u32)
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+    mem[16..64].fill(0xEE);
+    mem[..16].copy_from_slice(&[0x55; 16]);
+    let mut expected_replay = vec![0x55u8; 16];
+    expected_replay.extend_from_slice(&[0xEEu8; 32]);
+    unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, list_ptrs.as_ptr()) };
+    assert!(wait_sentinel(1));
+    assert_eq!(&mem[16..64], expected_replay.as_slice());
+}
+
+#[test]
+fn execute_command_lists_materializes_all_query_types_and_resubmits() {
+    use crate::cmdlist::{BufferAddressRegistry, new_command_list};
+    use crate::com::S_OK;
+    use crate::heap::DescriptorRegistry;
+    use crate::query_heap::{
+        D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION,
+        D3D12_QUERY_TYPE_PIPELINE_STATISTICS, D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0,
+        D3D12_QUERY_TYPE_TIMESTAMP, new_query_heap,
+    };
+    use crate::queue::queue_execute_command_lists;
+    use crate::resource::{ResourceHandle, UploadTracker, new_resource};
+    use crate::types::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_OCCLUSION,
+        D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, D3D12_QUERY_HEAP_TYPE_SO_STATISTICS,
+        D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC,
+    };
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
+    use std::sync::Arc;
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            crate::device::d3d12_create_device(
+                &host,
+                0,
+                &crate::com::IID_ID3D12DEVICE,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let dev =
+        unsafe { crate::com::ComPtr::from_raw_owned(dev_ptr as *mut crate::device::ID3D12Device) };
+
+    let occ_heap = new_query_heap(
+        dev.clone(),
+        D3D12_QUERY_HEAP_DESC {
+            ty: D3D12_QUERY_HEAP_TYPE_OCCLUSION,
+            count: 4,
+            node_mask: 0,
+        },
+    );
+    let ts_heap = new_query_heap(
+        dev.clone(),
+        D3D12_QUERY_HEAP_DESC {
+            ty: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            count: 4,
+            node_mask: 0,
+        },
+    );
+    let ps_heap = new_query_heap(
+        dev.clone(),
+        D3D12_QUERY_HEAP_DESC {
+            ty: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
+            count: 2,
+            node_mask: 0,
+        },
+    );
+    let so_heap = new_query_heap(
+        dev,
+        D3D12_QUERY_HEAP_DESC {
+            ty: D3D12_QUERY_HEAP_TYPE_SO_STATISTICS,
+            count: 2,
+            node_mask: 0,
+        },
+    );
+
+    let buf_size = 256u64;
+    let buf_id = host
+        .create_buffer(
+            &BufferDesc::new(
+                buf_size,
+                BufferUsage {
+                    copy_source: true,
+                    copy_dest: true,
+                    ..BufferUsage::default()
+                },
+            )
+            .in_memory(MemoryClass::Readback),
+        )
+        .unwrap();
+    // Pre-fill destination buffer with 0xAA to prove exact byte writes (no underwrite/overwrite).
+    {
+        let mut mapped = host.map_buffer(buf_id, 0, buf_size).unwrap();
+        mapped.write(0, &vec![0xAAu8; buf_size as usize]).unwrap();
+        host.unmap_buffer(mapped);
+    }
+
+    let tracker = Arc::new(UploadTracker::default());
+    let dst_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(buf_id),
+        D3D12_RESOURCE_DESC::buffer(buf_size, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Readback,
+        0,
+        &tracker,
+    );
+    let descriptors = Arc::new(DescriptorRegistry::default());
+    let cl = new_command_list(
+        Arc::clone(&host),
+        Arc::clone(&descriptors),
+        Arc::new(BufferAddressRegistry::default()),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cmdlist");
+    let queue = super::new_command_queue_for_origin_with_descriptors(
+        Arc::clone(&host),
+        tracker,
+        descriptors,
+        D3D12_COMMAND_QUEUE_DESC::default(),
+        crate::device::DeviceOrigin::Windows,
+    );
+
+    // Layout inside dst_res:
+    //   [0..8)    : OCCLUSION (1_000_000u64)
+    //   [8..16)   : BINARY_OCCLUSION (1u64)
+    //   [16..32)  : TIMESTAMP x 2 (strictly increasing u64 ticks)
+    //   [32..120) : PIPELINE_STATISTICS (88 zeroed bytes)
+    //   [120..136): SO_STATISTICS (16 zeroed bytes)
+    //   [136..256): untouched sentinel 0xAA
+    unsafe {
+        ((*cl.vtbl).resolve_query_data)(
+            cl.as_void_ptr(),
+            occ_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_OCCLUSION,
+            0,
+            1,
+            dst_res.as_void_ptr(),
+            0,
+        );
+        ((*cl.vtbl).resolve_query_data)(
+            cl.as_void_ptr(),
+            occ_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_BINARY_OCCLUSION,
+            1,
+            1,
+            dst_res.as_void_ptr(),
+            8,
+        );
+        ((*cl.vtbl).resolve_query_data)(
+            cl.as_void_ptr(),
+            ts_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            0,
+            2,
+            dst_res.as_void_ptr(),
+            16,
+        );
+        ((*cl.vtbl).resolve_query_data)(
+            cl.as_void_ptr(),
+            ps_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+            0,
+            1,
+            dst_res.as_void_ptr(),
+            32,
+        );
+        ((*cl.vtbl).resolve_query_data)(
+            cl.as_void_ptr(),
+            so_heap.as_void_ptr(),
+            D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0,
+            0,
+            1,
+            dst_res.as_void_ptr(),
+            120,
+        );
+        assert_eq!(((*cl.vtbl).close)(cl.as_void_ptr()), S_OK);
+    }
+
+    let read_buf = || {
+        let mut out = vec![0u8; buf_size as usize];
+        let mut mapped = host.map_buffer(buf_id, 0, buf_size).unwrap();
+        mapped.read(0, &mut out).unwrap();
+        host.unmap_buffer(mapped);
+        out
+    };
+
+    let wait_for = |pred: &dyn Fn() -> bool| {
+        for _ in 0..400 {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    };
+    let list_ptrs = [cl.as_void_ptr()];
+    unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, list_ptrs.as_ptr()) };
+    assert!(wait_for(&|| {
+        let cur = read_buf();
+        u64::from_le_bytes(cur[0..8].try_into().unwrap()) == 1_000_000
+            && cur[120..136].iter().all(|&b| b == 0)
+    }));
+    let first = read_buf();
+    assert_eq!(
+        u64::from_le_bytes(first[0..8].try_into().unwrap()),
+        1_000_000
+    );
+    assert_eq!(u64::from_le_bytes(first[8..16].try_into().unwrap()), 1);
+    let t0 = u64::from_le_bytes(first[16..24].try_into().unwrap());
+    let t1 = u64::from_le_bytes(first[24..32].try_into().unwrap());
+    assert!(t0 >= 1);
+    assert!(t1 > t0);
+    assert!(first[32..120].iter().all(|&b| b == 0));
+    assert!(first[120..136].iter().all(|&b| b == 0));
+    assert!(first[136..256].iter().all(|&b| b == 0xAA));
+
+    // Resubmitting advances timestamp ticks monotonically.
+    unsafe { queue_execute_command_lists(queue.as_void_ptr(), 1, list_ptrs.as_ptr()) };
+    assert!(wait_for(&|| {
+        let cur = read_buf();
+        u64::from_le_bytes(cur[16..24].try_into().unwrap()) > t1
+    }));
+    let second = read_buf();
+    let t2 = u64::from_le_bytes(second[16..24].try_into().unwrap());
+    let t3 = u64::from_le_bytes(second[24..32].try_into().unwrap());
+    assert!(t2 > t1);
+    assert!(t3 > t2);
+}
+
+#[test]
+fn execute_query_resolves_mirrors_guest_va_when_host_map_fails() {
+    use super::completion::{QueuedQueryResolve, execute_query_resolves};
+    use crate::cmdlist::PendingQueryResolve;
+    use crate::exports::{
+        GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation, VirtualAllocationQueryCallback,
+    };
+    use crate::query_heap::D3D12_QUERY_TYPE_OCCLUSION;
+    use crate::resource::{ResourceHandle, UploadTracker, new_resource};
+    use crate::types::{
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    };
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
+    use std::sync::Arc;
+
+    struct DummyPin;
+    impl GuestMemoryPin for DummyPin {}
+    struct WritablePin {
+        base: usize,
+        len: usize,
+    }
+    impl GuestMemoryPinner for WritablePin {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            None
+        }
+        fn pin_writable(&self, addr: usize, size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            let end = addr.checked_add(size)?;
+            if addr >= self.base && end <= self.base + self.len {
+                Some(Box::new(DummyPin))
+            } else {
+                None
+            }
+        }
+    }
+
+    let mut guest_mem = vec![0xAAu8; 64];
+    let base = guest_mem.as_mut_ptr() as usize;
+    let len = guest_mem.len();
+    let query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+        if addr >= base && addr < base + len {
+            Some(GuestVirtualAllocation {
+                allocation_base: base,
+                allocation_size: len,
+                region_base: base,
+                region_size: len,
+                committed: true,
+                protection: 0x04, // PAGE_READWRITE
+            })
+        } else {
+            None
+        }
+    });
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(WritablePin { base, len });
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    // `MemoryClass::Device` buffer is unmappable on host (`map_buffer` fails), verifying that
+    // `execute_query_resolves` still mirrors the resolved bytes to the verified Xbox guest VA.
+    let buf_id = host
+        .create_buffer(
+            &BufferDesc::new(
+                64,
+                BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::default()
+                },
+            )
+            .in_memory(MemoryClass::Device),
+        )
+        .unwrap();
+    let tracker = UploadTracker::default();
+    let dst_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(buf_id),
+        D3D12_RESOURCE_DESC::buffer(64, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        base as u64,
+        &tracker,
+    );
+    execute_query_resolves(&[QueuedQueryResolve {
+        resolve: PendingQueryResolve {
+            query_type: D3D12_QUERY_TYPE_OCCLUSION,
+            entry_size: 8,
+            num_queries: 1,
+            dst_res: Arc::clone(&dst_res.state.inner),
+            dst_buf_id: buf_id,
+            dst_offset: 8,
+            host_offset: 8,
+            is_xbox: true,
+        },
+        query: Some(query),
+        pinner: Some(pinner),
+    }]);
+    assert!(guest_mem[0..8].iter().all(|&b| b == 0xAA));
+    assert_eq!(
+        u64::from_le_bytes(guest_mem[8..16].try_into().unwrap()),
+        1_000_000
+    );
+    assert!(guest_mem[16..64].iter().all(|&b| b == 0xAA));
+}

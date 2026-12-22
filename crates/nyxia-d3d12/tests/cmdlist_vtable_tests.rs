@@ -2680,13 +2680,14 @@ fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
     // ExecuteIndirect is at Xbox slot 61 matching desktop slot 59.
     assert_eq!(unsafe { *x_vtbl.add(61) }, unsafe { *d_vtbl.add(59) });
     // Tail slots 62..=255 match desktop verbatim except Xbox-specific implemented slots
-    // 71 (`Write32BitValueBottomOfPipeX`), 72 (`Write64BitValueBottomOfPipeX`),
-    // 73 (`Wait32BitValueX`), 74 (`Wait64BitValueX`), and 146 (Enhanced Barriers `Barrier`).
+    // 62 (`CopyMemoryToMemoryX`), 71 (`Write32BitValueBottomOfPipeX`),
+    // 72 (`Write64BitValueBottomOfPipeX`), 73 (`Wait32BitValueX`), 74 (`Wait64BitValueX`),
+    // and 146 (Enhanced Barriers `Barrier`).
     let mut xbox_only_ptrs = HashSet::new();
     for slot in 62..=255 {
         let x_ptr = unsafe { *x_vtbl.add(slot) };
         let d_ptr = unsafe { *d_vtbl.add(slot) };
-        if matches!(slot, 71 | 72 | 73 | 74 | 146) {
+        if matches!(slot, 62 | 71 | 72 | 73 | 74 | 146) {
             assert_ne!(x_ptr, 0, "Xbox handler slot {slot} must be non-null");
             assert_ne!(
                 x_ptr, d_ptr,
@@ -2700,7 +2701,7 @@ fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
             assert_eq!(x_ptr, d_ptr, "tail slot {slot} must match");
         }
     }
-    assert_eq!(xbox_only_ptrs.len(), 5);
+    assert_eq!(xbox_only_ptrs.len(), 6);
 
     // Slots 27..=31 and 60 are distinct non-dereferencing E_NOTIMPL discovery stubs.
     type XboxStubFn =

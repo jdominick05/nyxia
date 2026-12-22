@@ -3,6 +3,7 @@
 mod barriers;
 mod copy;
 mod draws;
+mod queries;
 mod readback;
 mod recording;
 mod roots;
@@ -80,13 +81,14 @@ use readback::flush_b4g4r4a4_readbacks_for_staging;
 use recording::{PhaseRootState, Recording, ReplayOp, Segment, trace_cmdlist_resubmit};
 use vtable::{CMDLIST_VTBL, XBOX_CMDLIST_VTBL};
 
+pub(crate) use queries::PendingQueryResolve;
 pub(crate) use readback::{
     PendingB4g4r4a4Readback, destroy_retired_buffers_after_b4g4r4a4,
     drop_b4g4r4a4_readbacks_for_fence, enqueue_b4g4r4a4_readbacks_shared,
     flush_b4g4r4a4_readbacks_for_buffer, flush_b4g4r4a4_readbacks_for_fence,
     flush_ready_b4g4r4a4_readbacks, has_pending_b4g4r4a4_readbacks,
 };
-pub(crate) use recording::PendingBottomOfPipeWrite;
+pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy};
 #[cfg(test)]
 pub(crate) use uma::compute_uma_auto_import_window;
 pub use uma::{BufferAddressRegistry, UmaAutoImporter};
@@ -96,7 +98,7 @@ pub use vtable::{
     ID3D12GraphicsCommandListVtbl, ID3D12XboxGraphicsCommandListVtbl, XBOX_CMDLIST_EXT_BASE_SLOT,
     XBOX_CMDLIST_EXT_SLOT_COUNT, XBOX_CMDLIST_PRE_HEAPS_BASE_SLOT,
     XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT, XBOX_CMDLIST_TAIL_BASE_SLOT, XBOX_CMDLIST_TAIL_SLOT_COUNT,
-    XboxGraphicsCommandListExtensionFn,
+    XboxCmdlistTailVtbl, XboxGraphicsCommandListExtensionFn,
 };
 pub use xbox_slots::{
     format_xbox_cmdlist_ext_slot_trace, format_xbox_cmdlist_pre_heaps_slot_trace,
@@ -363,6 +365,34 @@ impl CommandListState {
         guard.pending_bop_writes.clone()
     }
 
+    /// Snapshot pending deferred guest-UMA memory copies (`CopyMemoryToMemoryX`, slot 62) so
+    /// closed command-list resubmission replays them on each submission.
+    pub(crate) fn snapshot_pending_uma_copies(&self) -> Vec<PendingGuestUmaCopy> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending_uma_copies.clone()
+    }
+
+    /// Snapshot pending deferred query resolutions (`ResolveQueryData`) so closed command-list
+    /// resubmission re-materializes them on each submission.
+    pub(crate) fn snapshot_pending_query_resolves(&self) -> Vec<PendingQueryResolve> {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending_query_resolves.clone()
+    }
+
+    /// Resolve the active `VirtualAllocationQueryCallback` from the command list's Xbox UMA
+    /// importer or the current `D3D12RuntimeContext`.
+    pub(crate) fn virtual_allocation_query(
+        &self,
+    ) -> Option<crate::exports::VirtualAllocationQueryCallback> {
+        self.uma_importer
+            .as_ref()
+            .and_then(|u| u.virtual_allocation_query().cloned())
+            .or_else(|| {
+                crate::exports::D3D12RuntimeContext::current()
+                    .and_then(|ctx| ctx.virtual_allocation_query.clone())
+            })
+    }
+
     /// Resolve the active `GuestMemoryPinner` from the command list's Xbox UMA importer or the
     /// current `D3D12RuntimeContext` so deferred bottom-of-pipe writes hold a live writable pin.
     pub(crate) fn memory_pinner(&self) -> Option<Arc<dyn crate::exports::GuestMemoryPinner>> {
@@ -482,6 +512,8 @@ impl Drop for CommandListState {
             guard.pending_xbox_texture_transitions.clear();
             guard.pending_texture_state_transitions.clear();
             guard.pending_bop_writes.clear();
+            guard.pending_uma_copies.clear();
+            guard.pending_query_resolves.clear();
             guard.bound_table_ranges.clear();
             (segs, pending, guard.submitted_since_reset, retire_tickets)
         };
@@ -648,6 +680,8 @@ fn new_command_list_with_vtbl(
         pending_xbox_texture_transitions: Vec::new(),
         pending_texture_state_transitions: Vec::new(),
         pending_bop_writes: Vec::new(),
+        pending_uma_copies: Vec::new(),
+        pending_query_resolves: Vec::new(),
         bound_table_ranges: Vec::new(),
         closed: false,
         submitted_since_reset: false,
@@ -848,6 +882,8 @@ unsafe fn cmd_reset_inner(
         rec.pending_xbox_texture_transitions.clear();
         rec.pending_texture_state_transitions.clear();
         rec.pending_bop_writes.clear();
+        rec.pending_uma_copies.clear();
+        rec.pending_query_resolves.clear();
         rec.bound_table_ranges.clear();
         let begin_err = obj.state.host.begin_command_list(seg_id).is_err();
         if !begin_err {
@@ -965,6 +1001,8 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.ext_slot_132_accepted = 0;
         rec.pending_texture_state_transitions.clear();
         rec.pending_bop_writes.clear();
+        rec.pending_uma_copies.clear();
+        rec.pending_query_resolves.clear();
         rec.bound_table_ranges.clear();
         obj.state.zero_inline_header_scratch();
     }

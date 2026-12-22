@@ -22,6 +22,7 @@ use super::draws::{
     cmd_om_set_render_targets, cmd_om_set_stencil_ref, cmd_rs_set_scissor_rects,
     cmd_rs_set_viewports, cmd_set_pipeline_state,
 };
+use super::queries::{cmd_begin_query, cmd_end_query, cmd_resolve_query_data};
 use super::roots::{
     cmd_set_compute_root_32bit_constant, cmd_set_compute_root_32bit_constants,
     cmd_set_compute_root_constant_buffer_view, cmd_set_compute_root_descriptor_table,
@@ -67,11 +68,26 @@ pub const XBOX_CMDLIST_TAIL_SLOT_COUNT: usize = 194;
 
 /// Win64 ABI signature shared by every Xbox graphics-command-list tail entry.
 ///
-/// Used by the 193 generic discovery stubs and the observed slot 131/132/139 handlers. The array
+/// Used by the generic discovery stubs and the observed slot 131/132/139 handlers. The array
 /// container passes `this` and three register words; the real handlers decode only the consumed
 /// register positions proven by live observation and never dereference raw argument words.
 pub type XboxGraphicsCommandListExtensionFn =
     nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> i32);
+
+/// Xbox-origin command-list tail covering slots `62..=255` (offset `0x1f0`, 1552 bytes).
+///
+/// Keeps slot `62` (`CopyMemoryToMemoryX`) typed with its exact 5-argument Win64 ABI signature
+/// (preserving the `u32 flags` stack parameter without transmuting function pointers), while
+/// preserving slots `63..=255` (including handlers at `71`, `72`, `73`, `74`, `131`, `132`,
+/// `139`, and `146`).
+#[repr(C)]
+pub struct XboxCmdlistTailVtbl {
+    /// Xbox `ID3D12GraphicsCommandList::CopyMemoryToMemoryX` (slot 62, byte offset `0x1f0`).
+    pub copy_memory_to_memory_x:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u64, u64, u64, u32) -> HRESULT),
+    /// Tail slots `63..=255`.
+    pub slots: [XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_TAIL_SLOT_COUNT - 1],
+}
 
 /// `ID3D12GraphicsCommandList` Win64 COM vtable.
 ///
@@ -605,16 +621,18 @@ pub struct ID3D12XboxGraphicsCommandListVtbl {
     pub execute_indirect: nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64)
     ),
-    /// Nyxia-owned tail for slots `62..=255` (offset 496, 1552 bytes), preserving observed
-    /// console-origin handlers at slots `131` (index 69), `132` (index 70), and `139`
-    /// (index 77, `ResetX`).
-    pub xbox_discovery: [XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_TAIL_SLOT_COUNT],
+    /// Nyxia-owned tail for slots `62..=255` (offset 496 / `0x1f0`, 1552 bytes), placing
+    /// `CopyMemoryToMemoryX` at slot `62` and preserving observed console-origin handlers at slots
+    /// `71`, `72`, `73`, `74`, `131`, `132`, `139` (`ResetX`), and `146` (`Barrier`).
+    pub xbox_discovery: XboxCmdlistTailVtbl,
 }
 const _: () = {
     assert!(std::mem::offset_of!(ID3D12GraphicsCommandList, vtbl) == 0x00);
     assert!(std::mem::offset_of!(ID3D12GraphicsCommandList, state) == 0x10);
     assert!(std::mem::offset_of!(CommandListState, inline_header_scratch) == 0x00);
     assert!(std::mem::offset_of!(CommandListState, host) >= 0x800);
+    assert!(size_of::<XboxCmdlistTailVtbl>() == XBOX_CMDLIST_TAIL_SLOT_COUNT * size_of::<usize>());
+    assert!(std::mem::offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_discovery) == 0x1f0);
     assert!(
         size_of::<ID3D12XboxGraphicsCommandListVtbl>()
             == size_of::<ID3D12GraphicsCommandListVtbl>()
@@ -678,9 +696,9 @@ pub(super) static CMDLIST_VTBL: ID3D12GraphicsCommandListVtbl = ID3D12GraphicsCo
     clear_unordered_access_view_uint: cmd_clear_unordered_access_view_uint,
     clear_unordered_access_view_float: cmd_clear_unordered_access_view_float,
     discard_resource: stub_discard_resource,
-    begin_query: stub_begin_query,
-    end_query: stub_end_query,
-    resolve_query_data: stub_resolve_query_data,
+    begin_query: cmd_begin_query,
+    end_query: cmd_end_query,
+    resolve_query_data: cmd_resolve_query_data,
     set_predication: stub_set_predication,
     set_marker: stub_set_marker,
     begin_event: stub_begin_event,
@@ -747,9 +765,9 @@ pub(super) static XBOX_CMDLIST_VTBL: ID3D12XboxGraphicsCommandListVtbl =
         clear_unordered_access_view_uint: cmd_clear_unordered_access_view_uint,
         clear_unordered_access_view_float: cmd_clear_unordered_access_view_float,
         discard_resource: stub_discard_resource,
-        begin_query: stub_begin_query,
-        end_query: stub_end_query,
-        resolve_query_data: stub_resolve_query_data,
+        begin_query: cmd_begin_query,
+        end_query: cmd_end_query,
+        resolve_query_data: cmd_resolve_query_data,
         set_predication: stub_set_predication,
         xbox_slot_60_discovery: xbox_ext_slot_00,
         execute_indirect: stub_execute_indirect,
@@ -840,39 +858,6 @@ unsafe extern "win64" fn stub_discard_resource(
     _this: *mut c_void,
     _resource: *mut c_void,
     _region: *const c_void,
-) {
-}
-}
-
-nyxia_guest_fn! {
-unsafe extern "win64" fn stub_begin_query(
-    _this: *mut c_void,
-    _query_heap: *mut c_void,
-    _ty: u32,
-    _index: u32,
-) {
-}
-}
-
-nyxia_guest_fn! {
-unsafe extern "win64" fn stub_end_query(
-    _this: *mut c_void,
-    _query_heap: *mut c_void,
-    _ty: u32,
-    _index: u32,
-) {
-}
-}
-
-nyxia_guest_fn! {
-unsafe extern "win64" fn stub_resolve_query_data(
-    _this: *mut c_void,
-    _query_heap: *mut c_void,
-    _ty: u32,
-    _start_index: u32,
-    _num_queries: u32,
-    _destination_buffer: *mut c_void,
-    _aligned_destination_buffer_offset: u64,
 ) {
 }
 }
