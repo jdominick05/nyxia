@@ -557,10 +557,7 @@ pub(super) fn xbox_fallback_format_block_info(fmt: DXGI_FORMAT) -> Option<(u64, 
     }
 }
 
-fn expanded_mip_count(rd: &D3D12_RESOURCE_DESC) -> u64 {
-    if rd.mip_levels != 0 {
-        return u64::from(rd.mip_levels);
-    }
+fn max_valid_mip_count(rd: &D3D12_RESOURCE_DESC) -> u64 {
     let is_1d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
     let is_3d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     let base_w = rd.width.max(1);
@@ -576,6 +573,13 @@ fn expanded_mip_count(rd: &D3D12_RESOURCE_DESC) -> u64 {
     };
     let max_dim = base_w.max(base_h).max(base_d);
     64 - u64::from(max_dim.leading_zeros())
+}
+
+fn expanded_mip_count(rd: &D3D12_RESOURCE_DESC) -> u64 {
+    if rd.mip_levels != 0 {
+        return u64::from(rd.mip_levels);
+    }
+    max_valid_mip_count(rd)
 }
 
 pub(super) fn estimate_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
@@ -636,34 +640,157 @@ pub(super) fn estimate_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
 const D3D12_SMALL_ALIGNMENT: u64 = 0x1000;
 const D3D12_SMALL_RESOURCE_MAX_TILES: u64 = 16;
 
-fn small_resource_tile_shape(
+fn gfx10_tile_shape(
+    mode: Gfx10SwizzleMode,
     dimension: D3D12_RESOURCE_DIMENSION,
     block_bytes: u64,
 ) -> Option<(u32, u32, u32)> {
     let elem_bytes = u32::try_from(block_bytes).ok()?;
     let elem_log2 = elem_bytes_log2(elem_bytes)?;
     match dimension {
-        D3D12_RESOURCE_DIMENSION_TEXTURE1D => Some((
-            u32::try_from(D3D12_SMALL_ALIGNMENT / block_bytes).ok()?,
-            1,
-            1,
-        )),
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D => Gfx10SwizzleMode::Sw4KBS.block_dims(elem_log2, false),
-        D3D12_RESOURCE_DIMENSION_TEXTURE3D => Gfx10SwizzleMode::Sw4KBS.block_dims(elem_log2, true),
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            let block_size = u64::try_from(mode.block_size()).ok()?;
+            Some((u32::try_from(block_size / block_bytes).ok()?, 1, 1))
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => mode.block_dims(elem_log2, false),
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => mode.block_dims(elem_log2, true),
         _ => None,
     }
+}
+
+/// Compute the AMD GFX10 tiled byte size for a non-MSAA texture under `mode`, optionally enforcing
+/// an upper bound `max_tiles` on total hardware tiles.
+///
+/// Reuses [`Gfx10SwizzleMode::block_dims`], [`Gfx10SwizzleMode::block_size_log2`], [`mip_tail_dim`],
+/// and [`max_num_mips_in_tail`] from [`crate::resource::gfx10_swizzle`], matching
+/// [`crate::resource::gfx10_swizzle::compute_gfx10_surface_layout`] across both thin 1D/2D
+/// (`num_groups = array`) and thick 3D (`num_groups = base_d.div_ceil(tile_d)`).
+///
+/// - Micro-tiled modes (`SW_256B_S` / `SW_256B_D`, 1D/2D only) emit no mip tail and pad every mip
+///   independently to `(tile_w, tile_h)`.
+/// - Macro-tiled modes (`SW_4KB_*` / `SW_64KB_*`) emit no mip tail for single-mip textures
+///   (`mip_count <= 1`). Multi-mip textures accumulate per-group tiles (`tiles_w * tiles_h` for
+///   each standalone mip, plus `1` tile for the packed tail starting at the first mip satisfying
+///   `blocks_w <= tail_max_w && blocks_h <= tail_max_h && (mip_count - mip) <= max_mips_in_tail`),
+///   then multiply by `num_groups` (matching AMD PAL `addrlib` `surfSize = mipChainSliceSize * numSlices`).
+pub(super) fn gfx10_tiled_texture_size(
+    mode: Gfx10SwizzleMode,
+    rd: &D3D12_RESOURCE_DESC,
+    max_tiles: Option<u64>,
+) -> Option<u64> {
+    if rd.width == 0 || rd.sample_desc.count > 1 {
+        return None;
+    }
+    let (block_dim, block_bytes) = xbox_fallback_format_block_info(rd.format)?;
+    let (tile_w_u32, tile_h_u32, tile_d_u32) = gfx10_tile_shape(mode, rd.dimension, block_bytes)?;
+    let (tile_w, tile_h, tile_d) = (
+        u64::from(tile_w_u32),
+        u64::from(tile_h_u32),
+        u64::from(tile_d_u32),
+    );
+    let block_size = u64::try_from(mode.block_size()).ok()?;
+    let is_1d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    let is_3d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let is_thin = !is_3d;
+    let base_w = rd.width;
+    let base_h = if is_1d {
+        1
+    } else {
+        u64::from(rd.height).max(1)
+    };
+    let num_groups = if is_3d {
+        u64::from(rd.depth_or_array_size).max(1).div_ceil(tile_d)
+    } else {
+        u64::from(rd.depth_or_array_size).max(1)
+    };
+    let max_tiles_per_group = match max_tiles {
+        Some(cap) => {
+            if num_groups > cap {
+                return None;
+            }
+            Some(cap / num_groups)
+        }
+        None => None,
+    };
+    let mip_count = expanded_mip_count(rd);
+    let tiles_per_group = if mode.is_micro_tiled() {
+        let mut tiles = 0u64;
+        for mip in 0..mip_count {
+            let (w, h) = if mip >= 64 {
+                (1, 1)
+            } else {
+                ((base_w >> mip).max(1), (base_h >> mip).max(1))
+            };
+            let blocks_w = w.div_ceil(block_dim);
+            let blocks_h = h.div_ceil(block_dim);
+            let mip_tiles = blocks_w
+                .div_ceil(tile_w)
+                .checked_mul(blocks_h.div_ceil(tile_h))?;
+            tiles = tiles.checked_add(mip_tiles)?;
+            if max_tiles_per_group.is_some_and(|cap| tiles > cap) {
+                return None;
+            }
+        }
+        tiles
+    } else if mip_count <= 1 {
+        let blocks_w = base_w.div_ceil(block_dim);
+        let blocks_h = base_h.div_ceil(block_dim);
+        let tiles = blocks_w
+            .div_ceil(tile_w)
+            .checked_mul(blocks_h.div_ceil(tile_h))?;
+        if max_tiles_per_group.is_some_and(|cap| tiles > cap) {
+            return None;
+        }
+        tiles
+    } else {
+        let block_size_log2 = mode.block_size_log2();
+        let (tail_max_w, tail_max_h, _) =
+            mip_tail_dim(block_size_log2, is_thin, tile_w_u32, tile_h_u32, tile_d_u32);
+        let tail_max_w = u64::from(tail_max_w.max(1));
+        let tail_max_h = u64::from(tail_max_h.max(1));
+        let max_mips_in_tail = u64::from(max_num_mips_in_tail(block_size_log2, is_thin));
+        let mut tiles = 0u64;
+        for mip in 0..mip_count {
+            let (w, h) = if mip >= 64 {
+                (1, 1)
+            } else {
+                ((base_w >> mip).max(1), (base_h >> mip).max(1))
+            };
+            let blocks_w = w.div_ceil(block_dim);
+            let blocks_h = h.div_ceil(block_dim);
+            if blocks_w <= tail_max_w
+                && blocks_h <= tail_max_h
+                && (mip_count - mip) <= max_mips_in_tail
+            {
+                tiles = tiles.checked_add(1)?;
+                if max_tiles_per_group.is_some_and(|cap| tiles > cap) {
+                    return None;
+                }
+                break;
+            }
+            let mip_tiles = blocks_w
+                .div_ceil(tile_w)
+                .checked_mul(blocks_h.div_ceil(tile_h))?;
+            tiles = tiles.checked_add(mip_tiles)?;
+            if max_tiles_per_group.is_some_and(|cap| tiles > cap) {
+                return None;
+            }
+        }
+        tiles
+    };
+    let total_tiles = tiles_per_group.checked_mul(num_groups)?;
+    if max_tiles.is_some_and(|cap| total_tiles > cap) {
+        return None;
+    }
+    total_tiles.checked_mul(block_size)
 }
 
 /// Compute the AMD GFX10 `SW_4KB_S` 4 KiB tile-padded size for an eligible small texture, or
 /// `None` when the descriptor is ineligible or exceeds the 16-tile (64 KiB) small-resource cap.
 ///
-/// Reuses [`Gfx10SwizzleMode::Sw4KBS`] (`block_size_log2 = 12`) tile shapes, [`mip_tail_dim`],
-/// and [`max_num_mips_in_tail`] from [`crate::resource::gfx10_swizzle`]. Single-mip textures
-/// emit no packed mip tail. Multi-mip textures enter the packed tail at the first mip whose
-/// element/block dimensions satisfy `blocks_w <= tail_max_w && blocks_h <= tail_max_h` with at
-/// most `max_mips_in_tail` levels remaining (`8` for thin 1D/2D, `5` for thick 3D), contributing
-/// `1` tile for 1D/2D or `d.div_ceil(tile_d).max(1)` tiles for 3D. Returns `None` to fall back
-/// cleanly to default (64 KiB) or MSAA placement rules.
+/// Delegates to [`gfx10_tiled_texture_size`] with [`Gfx10SwizzleMode::Sw4KBS`] and
+/// `max_tiles = Some(16)`. Returns `None` to fall back cleanly to default (64 KiB) or MSAA
+/// placement rules.
 pub(super) fn small_resource_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u64> {
     if rd.alignment != D3D12_SMALL_ALIGNMENT
         || rd.width == 0
@@ -676,93 +803,11 @@ pub(super) fn small_resource_texture_size(rd: &D3D12_RESOURCE_DESC) -> Option<u6
     {
         return None;
     }
-
-    let (block_dim, block_bytes) = xbox_fallback_format_block_info(rd.format)?;
-    let (tile_w_u32, tile_h_u32, tile_d_u32) =
-        small_resource_tile_shape(rd.dimension, block_bytes)?;
-    let (tile_w, tile_h, tile_d) = (
-        u64::from(tile_w_u32),
-        u64::from(tile_h_u32),
-        u64::from(tile_d_u32),
-    );
-    let is_1d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
-    let is_3d = rd.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    let is_thin = !is_3d;
-    let base_w = rd.width;
-    let base_h = if is_1d {
-        1
-    } else {
-        u64::from(rd.height).max(1)
-    };
-    let base_d = if is_3d {
-        u64::from(rd.depth_or_array_size).max(1)
-    } else {
-        1
-    };
-    let array = if is_3d {
-        1
-    } else {
-        u64::from(rd.depth_or_array_size).max(1)
-    };
-    let mip_count = expanded_mip_count(rd);
-    let tiles_per_slice = if mip_count <= 1 {
-        let blocks_w = base_w.div_ceil(block_dim);
-        let blocks_h = base_h.div_ceil(block_dim);
-        let tiles_w = blocks_w.div_ceil(tile_w);
-        let tiles_h = blocks_h.div_ceil(tile_h);
-        let tiles_d = base_d.div_ceil(tile_d);
-        let tiles = tiles_w.checked_mul(tiles_h)?.checked_mul(tiles_d)?;
-        if tiles > D3D12_SMALL_RESOURCE_MAX_TILES {
-            return None;
-        }
-        tiles
-    } else {
-        let block_size_log2 = Gfx10SwizzleMode::Sw4KBS.block_size_log2();
-        let (tail_max_w, tail_max_h, _) =
-            mip_tail_dim(block_size_log2, is_thin, tile_w_u32, tile_h_u32, tile_d_u32);
-        let tail_max_w = u64::from(tail_max_w.max(1));
-        let tail_max_h = u64::from(tail_max_h.max(1));
-        let max_mips_in_tail = u64::from(max_num_mips_in_tail(block_size_log2, is_thin));
-        let mut tiles = 0u64;
-        for mip in 0..mip_count {
-            let (w, h, d) = if mip >= 64 {
-                (1, 1, 1)
-            } else {
-                (
-                    (base_w >> mip).max(1),
-                    (base_h >> mip).max(1),
-                    if is_3d { (base_d >> mip).max(1) } else { 1 },
-                )
-            };
-            let blocks_w = w.div_ceil(block_dim);
-            let blocks_h = h.div_ceil(block_dim);
-            if blocks_w <= tail_max_w
-                && blocks_h <= tail_max_h
-                && (mip_count - mip) <= max_mips_in_tail
-            {
-                let tail_tiles = if is_3d { d.div_ceil(tile_d).max(1) } else { 1 };
-                tiles = tiles.checked_add(tail_tiles)?;
-                if tiles > D3D12_SMALL_RESOURCE_MAX_TILES {
-                    return None;
-                }
-                break;
-            }
-            let tiles_w = blocks_w.div_ceil(tile_w);
-            let tiles_h = blocks_h.div_ceil(tile_h);
-            let tiles_d = d.div_ceil(tile_d);
-            let mip_tiles = tiles_w.checked_mul(tiles_h)?.checked_mul(tiles_d)?;
-            tiles = tiles.checked_add(mip_tiles)?;
-            if tiles > D3D12_SMALL_RESOURCE_MAX_TILES {
-                return None;
-            }
-        }
-        tiles
-    };
-    let total_tiles = tiles_per_slice.checked_mul(array)?;
-    if total_tiles > D3D12_SMALL_RESOURCE_MAX_TILES {
-        return None;
-    }
-    total_tiles.checked_mul(D3D12_SMALL_ALIGNMENT)
+    gfx10_tiled_texture_size(
+        Gfx10SwizzleMode::Sw4KBS,
+        rd,
+        Some(D3D12_SMALL_RESOURCE_MAX_TILES),
+    )
 }
 
 pub(super) fn resource_alloc_info_for_desc(
@@ -816,7 +861,25 @@ pub(super) fn resource_alloc_info_for_desc(
         if let Some(size) = small_size {
             return Some((size, D3D12_SMALL_ALIGNMENT));
         }
-        let raw_size = estimate_texture_size(rd)?;
+        let is_rt_or_ds = (rd.flags
+            & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+            != 0;
+        let explicit_mode = Gfx10SwizzleMode::from_d3d12_layout(rd.layout);
+        let tiled_size = if !is_msaa
+            && !is_rt_or_ds
+            && !is_linear_texture_layout(rd.layout)
+            && (rd.layout == D3D12_TEXTURE_LAYOUT_UNKNOWN || explicit_mode.is_some())
+            && expanded_mip_count(rd) <= max_valid_mip_count(rd)
+        {
+            let mode = explicit_mode.unwrap_or(Gfx10SwizzleMode::Sw4KBS);
+            gfx10_tiled_texture_size(mode, rd, None)
+        } else {
+            None
+        };
+        let raw_size = match tiled_size {
+            Some(size) => size,
+            None => estimate_texture_size(rd)?,
+        };
         let base_default = if is_msaa && rd.alignment >= D3D12_DEFAULT_MSAA_ALIGNMENT {
             D3D12_DEFAULT_MSAA_ALIGNMENT
         } else {

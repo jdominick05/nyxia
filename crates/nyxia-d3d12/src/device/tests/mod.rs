@@ -14393,18 +14393,6 @@ fn small_resource_4k_packs_sub_tile_mip_tails() {
             ),
             (0x10000, 0x1000),
         ),
-        (
-            "16x16 array=17 rgba8 5 mips (exceeds 16-tile cap)",
-            make_tex(
-                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                16,
-                16,
-                17,
-                5,
-            ),
-            (0x10000, 0x10000),
-        ),
     ];
 
     for (label, rd, expected) in cases {
@@ -14420,8 +14408,29 @@ fn small_resource_4k_packs_sub_tile_mip_tails() {
         );
     }
 
+    // 16x16 array=17 RGBA8 5 mips exceeds the 16-tile 4 KiB cap: in GFX10 `SW_4KB_S` on Xbox the
+    // 17 array slices genuinely occupy 17 * 4 KiB = 0x11000 bytes (aligned to 0x20000 at 64 KiB),
+    // while Windows stays on host packed sizing (0x10000, 0x10000).
+    let array_17_exceeds = make_tex(
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        16,
+        16,
+        17,
+        5,
+    );
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &array_17_exceeds),
+        Some((0x20000, 0x10000))
+    );
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Windows, &array_17_exceeds),
+        Some((0x10000, 0x10000))
+    );
+
     // Standalone mips summing to exactly 16 tiles (12 + 4) fit at 4 KiB alignment, while adding
-    // mip 2 (24x32, exceeding `tail_max_w = 16`) exceeds the 16-tile cap and falls back to 64 KiB.
+    // mip 2 (24x32, exceeding `tail_max_w = 16`) exceeds the 16-tile cap (17 * 4 KiB = 0x11000 ->
+    // 0x20000 at 64 KiB on Xbox `SW_4KB_S`, while Windows stays on packed 0x10000).
     let mut exact_16_plus_tail = make_tex(
         D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -14437,6 +14446,10 @@ fn small_resource_4k_packs_sub_tile_mip_tails() {
     exact_16_plus_tail.mip_levels = 3;
     assert_eq!(
         resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &exact_16_plus_tail),
+        Some((0x20000, 0x10000))
+    );
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Windows, &exact_16_plus_tail),
         Some((0x10000, 0x10000))
     );
 
@@ -14859,7 +14872,7 @@ fn small_resource_4k_gfx10_mip_tail_asymmetry_3d_shapes_and_caps() {
             (0x2000, 0x1000),
         ),
         (
-            "16x8x32 3d r8 mips=6 (mip 0 standalone 2 tiles + mip 1 d=16 tail 1 tile)",
+            "16x8x32 3d r8 mips=6 (2 base depth groups * (1 standalone + 1 tail) = 4 tiles)",
             make_tex(
                 D3D12_RESOURCE_DIMENSION_TEXTURE3D,
                 DXGI_FORMAT_R8_UNORM,
@@ -14868,10 +14881,10 @@ fn small_resource_4k_gfx10_mip_tail_asymmetry_3d_shapes_and_caps() {
                 32,
                 6,
             ),
-            (0x3000, 0x1000),
+            (0x4000, 0x1000),
         ),
         (
-            "32x16x64 3d r8 mips=5 (mip 0 standalone 8 + mip 1 d=32 tail 2)",
+            "32x16x64 3d r8 mips=5 (4 base depth groups * (2 standalone + 1 tail) = 12 tiles)",
             make_tex(
                 D3D12_RESOURCE_DIMENSION_TEXTURE3D,
                 DXGI_FORMAT_R8_UNORM,
@@ -14880,10 +14893,10 @@ fn small_resource_4k_gfx10_mip_tail_asymmetry_3d_shapes_and_caps() {
                 64,
                 5,
             ),
-            (0xA000, 0x1000),
+            (0xC000, 0x1000),
         ),
         (
-            "16x8x256 3d r8 mips=5 (16 depth tail tiles at cap)",
+            "16x8x256 3d r8 mips=5 (16 depth groups * 1 tail = 16 tiles at cap)",
             make_tex(
                 D3D12_RESOURCE_DIMENSION_TEXTURE3D,
                 DXGI_FORMAT_R8_UNORM,
@@ -14893,18 +14906,6 @@ fn small_resource_4k_gfx10_mip_tail_asymmetry_3d_shapes_and_caps() {
                 5,
             ),
             (0x10000, 0x1000),
-        ),
-        (
-            "16x8x257 3d r8 mips=5 (17 depth tail tiles -> 64 KiB fallback)",
-            make_tex(
-                D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-                DXGI_FORMAT_R8_UNORM,
-                16,
-                8,
-                257,
-                5,
-            ),
-            (0x10000, 0x10000),
         ),
     ];
 
@@ -14920,6 +14921,26 @@ fn small_resource_4k_gfx10_mip_tail_asymmetry_3d_shapes_and_caps() {
             "{label} (windows)"
         );
     }
+
+    // 16x8x257 3D R8 mips=5 spans 17 base depth groups (17 * 4 KiB = 0x11000 in `SW_4KB_S`):
+    // exceeds the 16-tile small-resource cap on both origins, rounds to 0x20000 at 64 KiB on
+    // Xbox GFX10 tiled sizing, and stays at packed 0x10000 on Windows.
+    let deep_3d_17_groups = make_tex(
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        DXGI_FORMAT_R8_UNORM,
+        16,
+        8,
+        257,
+        5,
+    );
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &deep_3d_17_groups),
+        Some((0x20000, 0x10000))
+    );
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Windows, &deep_3d_17_groups),
+        Some((0x10000, 0x10000))
+    );
 
     // Ensure `rd.width > u32::MAX` never truncates to `u32` and sneaks into the 4 KiB mip tail.
     let huge_width = make_tex(
@@ -14938,13 +14959,16 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
     use crate::resource::gfx10_swizzle::{Gfx10SwizzleMode, compute_gfx10_surface_layout};
     use crate::types::{
         DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8_UNORM,
-        DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM,
+        DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
     };
 
-    let cases: &[(&str, DXGI_FORMAT, u64, u32, u16, u16, u32, u32)] = &[
-        // (label, fmt, width_px, height_px, array, mips, block_dim, elem_bytes)
+    // (label, is_3d, fmt, width_px, height_px, depth_or_array, mips, block_dim, elem_bytes)
+    let cases: &[(&str, bool, DXGI_FORMAT, u64, u32, u16, u16, u32, u32)] = &[
+        // 2D thin cases
         (
-            "128x64 bc5 mips=5",
+            "2d 128x64 bc5 mips=5",
+            false,
             DXGI_FORMAT_BC5_UNORM,
             128,
             64,
@@ -14954,7 +14978,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             16,
         ),
         (
-            "64x128 bc5 mips=5",
+            "2d 64x128 bc5 mips=5",
+            false,
             DXGI_FORMAT_BC5_UNORM,
             64,
             128,
@@ -14964,7 +14989,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             16,
         ),
         (
-            "128x64 bc7 mips=6",
+            "2d 128x64 bc7 mips=6",
+            false,
             DXGI_FORMAT_BC7_UNORM,
             128,
             64,
@@ -14974,7 +15000,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             16,
         ),
         (
-            "256x128 bc7 mips=7",
+            "2d 256x128 bc7 mips=7",
+            false,
             DXGI_FORMAT_BC7_UNORM,
             256,
             128,
@@ -14984,7 +15011,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             16,
         ),
         (
-            "256x128 bc7 mips=7 array=2 (exceeds 16 tiles)",
+            "2d 256x128 bc7 mips=7 array=2 (exceeds 16 tiles)",
+            false,
             DXGI_FORMAT_BC7_UNORM,
             256,
             128,
@@ -14994,7 +15022,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             16,
         ),
         (
-            "128x64 bc5 mips=5 array=4 (at 16 tiles)",
+            "2d 128x64 bc5 mips=5 array=4 (at 16 tiles)",
+            false,
             DXGI_FORMAT_BC5_UNORM,
             128,
             64,
@@ -15004,7 +15033,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             16,
         ),
         (
-            "512x64 bc1 mips=8",
+            "2d 512x64 bc1 mips=8",
+            false,
             DXGI_FORMAT_BC1_UNORM,
             512,
             64,
@@ -15014,7 +15044,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             8,
         ),
         (
-            "128x128 bc1 mips=6",
+            "2d 128x128 bc1 mips=6",
+            false,
             DXGI_FORMAT_BC1_UNORM,
             128,
             128,
@@ -15024,7 +15055,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             8,
         ),
         (
-            "128x4 rgba16 mips=8",
+            "2d 128x4 rgba16 mips=8",
+            false,
             DXGI_FORMAT_R16G16B16A16_UNORM,
             128,
             4,
@@ -15034,7 +15066,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             8,
         ),
         (
-            "128x4 rgba16 mips=1",
+            "2d 128x4 rgba16 mips=1",
+            false,
             DXGI_FORMAT_R16G16B16A16_UNORM,
             128,
             4,
@@ -15044,7 +15077,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             8,
         ),
         (
-            "32x32 rgba8 mips=6",
+            "2d 32x32 rgba8 mips=6",
+            false,
             DXGI_FORMAT_R8G8B8A8_UNORM,
             32,
             32,
@@ -15054,7 +15088,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             4,
         ),
         (
-            "16x16 rgba8 mips=5 array=16",
+            "2d 16x16 rgba8 mips=5 array=16",
+            false,
             DXGI_FORMAT_R8G8B8A8_UNORM,
             16,
             16,
@@ -15064,7 +15099,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             4,
         ),
         (
-            "16x16 rgba8 mips=5 array=17",
+            "2d 16x16 rgba8 mips=5 array=17",
+            false,
             DXGI_FORMAT_R8G8B8A8_UNORM,
             16,
             16,
@@ -15074,7 +15110,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             4,
         ),
         (
-            "1x1 rgba8 mips=10 (max_mips_in_tail cap)",
+            "2d 1x1 rgba8 mips=10 (max_mips_in_tail cap)",
+            false,
             DXGI_FORMAT_R8G8B8A8_UNORM,
             1,
             1,
@@ -15083,9 +15120,20 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             1,
             4,
         ),
-        ("64x64 r8 mips=7", DXGI_FORMAT_R8_UNORM, 64, 64, 1, 7, 1, 1),
         (
-            "128x32 r16 mips=6",
+            "2d 64x64 r8 mips=7",
+            false,
+            DXGI_FORMAT_R8_UNORM,
+            64,
+            64,
+            1,
+            7,
+            1,
+            1,
+        ),
+        (
+            "2d 128x32 r16 mips=6",
+            false,
             DXGI_FORMAT_R16_UNORM,
             128,
             32,
@@ -15095,7 +15143,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             2,
         ),
         (
-            "32x16 rgba32f mips=5",
+            "2d 32x16 rgba32f mips=5",
+            false,
             DXGI_FORMAT_R32G32B32A32_FLOAT,
             32,
             16,
@@ -15105,7 +15154,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             16,
         ),
         (
-            "16x32 rgba32f mips=5",
+            "2d 16x32 rgba32f mips=5",
+            false,
             DXGI_FORMAT_R32G32B32A32_FLOAT,
             16,
             32,
@@ -15115,7 +15165,8 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             16,
         ),
         (
-            "64x64 rgba32f mips=2 (exceeds 16 tiles)",
+            "2d 64x64 rgba32f mips=2 (exceeds 16 tiles)",
+            false,
             DXGI_FORMAT_R32G32B32A32_FLOAT,
             64,
             64,
@@ -15124,11 +15175,204 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
             1,
             16,
         ),
+        (
+            "2d 64x1024 bc1 mips=5 (>16 tiles: 31 tiles)",
+            false,
+            DXGI_FORMAT_BC1_UNORM,
+            64,
+            1024,
+            1,
+            5,
+            4,
+            8,
+        ),
+        (
+            "2d 1024x32 bc7 mips=4 (>16 tiles: 30 tiles)",
+            false,
+            DXGI_FORMAT_BC7_UNORM,
+            1024,
+            32,
+            1,
+            4,
+            4,
+            16,
+        ),
+        (
+            "2d 128x128x6 bc7 mips=6 (>16 tiles: 36 tiles)",
+            false,
+            DXGI_FORMAT_BC7_UNORM,
+            128,
+            128,
+            6,
+            6,
+            4,
+            16,
+        ),
+        (
+            "2d 256x256x6 bc7 mips=7 (>16 tiles: 132 tiles)",
+            false,
+            DXGI_FORMAT_BC7_UNORM,
+            256,
+            256,
+            6,
+            7,
+            4,
+            16,
+        ),
+        // 3D thick `SW_4KB_S` cases (matching `compute_gfx10_surface_layout(..., true, ...)`)
+        (
+            "3d 16x16x16 r8 mips=5",
+            true,
+            DXGI_FORMAT_R8_UNORM,
+            16,
+            16,
+            16,
+            5,
+            1,
+            1,
+        ),
+        (
+            "3d 8x8x8 r8 mips=6",
+            true,
+            DXGI_FORMAT_R8_UNORM,
+            8,
+            8,
+            8,
+            6,
+            1,
+            1,
+        ),
+        (
+            "3d 32x16x16 r8 mips=5",
+            true,
+            DXGI_FORMAT_R8_UNORM,
+            32,
+            16,
+            16,
+            5,
+            1,
+            1,
+        ),
+        (
+            "3d 16x32x16 r8 mips=5",
+            true,
+            DXGI_FORMAT_R8_UNORM,
+            16,
+            32,
+            16,
+            5,
+            1,
+            1,
+        ),
+        (
+            "3d 16x8x32 r8 mips=5",
+            true,
+            DXGI_FORMAT_R8_UNORM,
+            16,
+            8,
+            32,
+            5,
+            1,
+            1,
+        ),
+        (
+            "3d 16x8x32 r8 mips=6 (4 tiles = 0x4000)",
+            true,
+            DXGI_FORMAT_R8_UNORM,
+            16,
+            8,
+            32,
+            6,
+            1,
+            1,
+        ),
+        (
+            "3d 32x16x64 r8 mips=5 (12 tiles = 0xC000)",
+            true,
+            DXGI_FORMAT_R8_UNORM,
+            32,
+            16,
+            64,
+            5,
+            1,
+            1,
+        ),
+        (
+            "3d 16x8x256 r8 mips=5 (16 tiles = 0x10000)",
+            true,
+            DXGI_FORMAT_R8_UNORM,
+            16,
+            8,
+            256,
+            5,
+            1,
+            1,
+        ),
+        (
+            "3d 16x8x257 r8 mips=5 (17 tiles = 0x11000, exceeds small cap)",
+            true,
+            DXGI_FORMAT_R8_UNORM,
+            16,
+            8,
+            257,
+            5,
+            1,
+            1,
+        ),
+        (
+            "3d 8x16x16 r16 mips=1",
+            true,
+            DXGI_FORMAT_R16_UNORM,
+            8,
+            16,
+            16,
+            1,
+            1,
+            2,
+        ),
+        (
+            "3d 8x16x8 r32 mips=1",
+            true,
+            DXGI_FORMAT_R32_FLOAT,
+            8,
+            16,
+            8,
+            1,
+            1,
+            4,
+        ),
+        (
+            "3d 4x8x8 rgba32f mips=1",
+            true,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            4,
+            8,
+            8,
+            1,
+            1,
+            16,
+        ),
+        (
+            "3d 256x32x8 r16f mips=1 (64 tiles = 0x40000, exceeds small cap)",
+            true,
+            DXGI_FORMAT_R16_FLOAT,
+            256,
+            32,
+            8,
+            1,
+            1,
+            2,
+        ),
     ];
 
-    for &(label, fmt, w, h, array, mips, block_dim, elem_bytes) in cases {
+    for &(label, is_3d, fmt, w, h, depth_or_array, mips, block_dim, elem_bytes) in cases {
         let mut rd = D3D12_RESOURCE_DESC::texture_2d(fmt, w, h, D3D12_RESOURCE_FLAG_NONE);
-        rd.depth_or_array_size = array;
+        rd.dimension = if is_3d {
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        } else {
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        };
+        rd.depth_or_array_size = depth_or_array;
         rd.mip_levels = mips;
         rd.alignment = 0x1000;
 
@@ -15136,25 +15380,374 @@ fn small_resource_4k_matches_gfx10_sw4kbs_surface_layout() {
         let h_el = h.div_ceil(block_dim);
         let surf = compute_gfx10_surface_layout(
             Gfx10SwizzleMode::Sw4KBS,
-            false,
+            is_3d,
             w_el,
             h_el,
-            u32::from(array),
+            u32::from(depth_or_array),
             u32::from(mips),
             elem_bytes,
         )
         .unwrap_or_else(|| panic!("compute_gfx10_surface_layout returned None for {label}"));
 
-        let expected = if surf.total_size <= 0x10000 {
+        // Uncapped `gfx10_tiled_texture_size` must match `compute_gfx10_surface_layout` exactly.
+        assert_eq!(
+            super::sync::gfx10_tiled_texture_size(Gfx10SwizzleMode::Sw4KBS, &rd, None),
+            Some(surf.total_size as u64),
+            "{label}: uncapped Sw4KBS gfx10 total_size = {:#x}",
+            surf.total_size
+        );
+
+        let expected_small = if surf.total_size <= 0x10000 {
             Some(surf.total_size as u64)
         } else {
             None
         };
         assert_eq!(
             super::sync::small_resource_texture_size(&rd),
-            expected,
-            "{label}: gfx10 total_size = {:#x}",
+            expected_small,
+            "{label}: small_resource_texture_size vs gfx10 total_size = {:#x}",
             surf.total_size
+        );
+    }
+}
+
+#[test]
+fn xbox_default_alloc_info_uses_gfx10_tiled_sizing_for_large_and_explicit_swizzle_textures() {
+    use crate::resource::gfx10_swizzle::{Gfx10SwizzleMode, compute_gfx10_surface_layout};
+    use crate::types::{
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_S, D3D12_TEXTURE_LAYOUT_XBOX_SW_256B_S,
+        DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8_UNORM,
+        DXGI_FORMAT_R16_FLOAT,
+    };
+
+    let host = MockHost::new();
+    let make_tex = |dim: crate::types::D3D12_RESOURCE_DIMENSION,
+                    fmt: DXGI_FORMAT,
+                    w: u64,
+                    h: u32,
+                    depth_or_array: u16,
+                    mip_levels: u16,
+                    layout: u32,
+                    alignment: u64,
+                    flags: u32| {
+        let mut rd = D3D12_RESOURCE_DESC::texture_2d(fmt, w, h, flags);
+        rd.dimension = dim;
+        rd.depth_or_array_size = depth_or_array;
+        rd.mip_levels = mip_levels;
+        rd.layout = layout;
+        rd.alignment = alignment;
+        rd
+    };
+
+    // 1. 256x32x8 3D R16_FLOAT mips=1 Layout=SW_4KB_S (0x105) Alignment=0 -> (0x40000, 0x10000).
+    let vol_r16f = make_tex(
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        DXGI_FORMAT_R16_FLOAT,
+        256,
+        32,
+        8,
+        1,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+        0,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    let vol_surf =
+        compute_gfx10_surface_layout(Gfx10SwizzleMode::Sw4KBS, true, 256, 32, 8, 1, 2).unwrap();
+    assert_eq!(vol_surf.total_size, 0x40000);
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &vol_r16f),
+        Some((0x40000, 0x10000))
+    );
+    // Windows origin stays untouched (host packed 256*32*8*2 = 0x20000).
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Windows, &vol_r16f),
+        Some((0x20000, 0x10000))
+    );
+
+    // 2. Skinny 2D & 6-face cubemap SW_4KB_S (> 16 tiles) on Xbox.
+    let xbox_cases = [
+        (
+            "64x1024 2d bc1 mips=5 align=0x1000 (31 tiles = 0x1F000 -> 0x20000)",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                DXGI_FORMAT_BC1_UNORM,
+                64,
+                1024,
+                1,
+                5,
+                D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                0x1000,
+                D3D12_RESOURCE_FLAG_NONE,
+            ),
+            (0x20000, 0x10000),
+        ),
+        (
+            "1024x32 2d bc7 mips=4 align=0x1000 (30 tiles = 0x1E000 -> 0x20000)",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                DXGI_FORMAT_BC7_UNORM,
+                1024,
+                32,
+                1,
+                4,
+                D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                0x1000,
+                D3D12_RESOURCE_FLAG_NONE,
+            ),
+            (0x20000, 0x10000),
+        ),
+        (
+            "128x128x6 2d array bc7 mips=6 align=0 (36 tiles = 0x24000 -> 0x30000)",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                DXGI_FORMAT_BC7_UNORM,
+                128,
+                128,
+                6,
+                6,
+                D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                0,
+                D3D12_RESOURCE_FLAG_NONE,
+            ),
+            (0x30000, 0x10000),
+        ),
+        (
+            "256x256x6 2d array bc7 mips=7 align=0 (132 tiles = 0x84000 -> 0x90000)",
+            make_tex(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                DXGI_FORMAT_BC7_UNORM,
+                256,
+                256,
+                6,
+                7,
+                D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                0,
+                D3D12_RESOURCE_FLAG_NONE,
+            ),
+            (0x90000, 0x10000),
+        ),
+    ];
+    for (label, rd, expected) in xbox_cases {
+        assert_eq!(
+            resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &rd),
+            Some(expected),
+            "{label}"
+        );
+    }
+
+    // 3. Explicit `SW_64KB_S` (0x109) 2D and 3D matching `compute_gfx10_surface_layout`.
+    let bc5_64k = make_tex(
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        DXGI_FORMAT_BC5_UNORM,
+        2048,
+        1024,
+        1,
+        9,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_S,
+        0,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    let bc5_64k_surf = compute_gfx10_surface_layout(
+        Gfx10SwizzleMode::Sw64KBS,
+        false,
+        2048 / 4,
+        1024 / 4,
+        1,
+        9,
+        16,
+    )
+    .unwrap();
+    assert_eq!(bc5_64k_surf.total_size, 0x2C0000);
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &bc5_64k),
+        Some((0x2C0000, 0x10000))
+    );
+
+    for (label, w, h, d, mips, expected_bytes) in [
+        (
+            "32x16x64 r8 mips=5 SW_64KB_S",
+            32u64,
+            16u32,
+            64u16,
+            5u16,
+            0x20000u64,
+        ),
+        ("128x32x64 r8 mips=5 SW_64KB_S", 128, 32, 64, 5, 0x80000),
+    ] {
+        let rd = make_tex(
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            DXGI_FORMAT_R8_UNORM,
+            w,
+            h,
+            d,
+            mips,
+            D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_S,
+            0,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        let surf = compute_gfx10_surface_layout(
+            Gfx10SwizzleMode::Sw64KBS,
+            true,
+            w as u32,
+            h,
+            u32::from(d),
+            u32::from(mips),
+            1,
+        )
+        .unwrap();
+        assert_eq!(surf.total_size as u64, expected_bytes, "{label} (gfx10)");
+        assert_eq!(
+            super::sync::gfx10_tiled_texture_size(Gfx10SwizzleMode::Sw64KBS, &rd, None),
+            Some(expected_bytes),
+            "{label} (helper)"
+        );
+        assert_eq!(
+            resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &rd),
+            Some((expected_bytes, 0x10000)),
+            "{label} (xbox)"
+        );
+    }
+
+    // 4. Micro-tiled `SW_256B_S` (0x101): 2D matches `compute_gfx10_surface_layout`, 3D falls back
+    // cleanly to `estimate_texture_size`.
+    let micro_2d = make_tex(
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        256,
+        256,
+        1,
+        2,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_256B_S,
+        0,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    let micro_surf =
+        compute_gfx10_surface_layout(Gfx10SwizzleMode::Sw256BS, false, 256, 256, 1, 2, 4).unwrap();
+    assert_eq!(
+        super::sync::gfx10_tiled_texture_size(Gfx10SwizzleMode::Sw256BS, &micro_2d, None),
+        Some(micro_surf.total_size as u64)
+    );
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &micro_2d),
+        Some((
+            (micro_surf.total_size as u64).next_multiple_of(0x10000),
+            0x10000
+        ))
+    );
+    let micro_3d = make_tex(
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        DXGI_FORMAT_R8_UNORM,
+        16,
+        16,
+        16,
+        1,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_256B_S,
+        0,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    assert_eq!(
+        super::sync::gfx10_tiled_texture_size(Gfx10SwizzleMode::Sw256BS, &micro_3d, None),
+        None
+    );
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &micro_3d),
+        Some((0x10000, 0x10000))
+    );
+
+    // 5. Crafted extreme `mip_levels = u16::MAX` still bypasses GFX10 tiled sizing and falls back
+    // cleanly to `estimate_texture_size` -> (0x40000, 0x10000).
+    let extreme = make_tex(
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        1,
+        1,
+        1,
+        u16::MAX,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        0,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &extreme),
+        Some((0x40000, 0x10000))
+    );
+
+    // 6. RT, DS, MSAA, and linear textures remain on `estimate_texture_size` on Xbox.
+    // `64x32` array=6 RGBA8 mips=6 occupies 24 SW_4KB_S tiles (0x18000 -> 0x20000) when non-RT/DS,
+    // while packed `estimate_texture_size` is 65,520 <= 0x10000 -> 0x10000.
+    let tiled_non_rt = make_tex(
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        64,
+        32,
+        6,
+        6,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        0,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &tiled_non_rt),
+        Some((0x20000, 0x10000))
+    );
+    let mut rt_tex = tiled_non_rt;
+    rt_tex.flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &rt_tex),
+        Some((0x10000, 0x10000))
+    );
+    let mut ds_tex = tiled_non_rt;
+    ds_tex.flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &ds_tex),
+        Some((0x10000, 0x10000))
+    );
+    let mut msaa_tex = make_tex(
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        16,
+        16,
+        17,
+        1,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        0,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    msaa_tex.sample_desc.count = 4;
+    // 17 * 16 * 16 * 4 * 4 = 69,632 -> 0x20000 via estimate_texture_size; verify 16x16 array=15
+    // stays at 15 * 4096 = 61,440 -> 0x10000 (not 15 tiles inflated or misaligned).
+    msaa_tex.depth_or_array_size = 15;
+    assert_eq!(
+        resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &msaa_tex),
+        Some((0x10000, 0x10000))
+    );
+    for lin_layout in [
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+    ] {
+        let mut lin_tex = make_tex(
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            DXGI_FORMAT_R16_FLOAT,
+            256,
+            32,
+            8,
+            1,
+            lin_layout,
+            0,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        // 256*2 = 512 (pitch-aligned) * 32 * 8 = 0x20000 (not SW_4KB_S 0x40000).
+        assert_eq!(
+            resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &lin_tex),
+            Some((0x20000, 0x10000))
+        );
+        lin_tex.alignment = 0x1000;
+        assert_eq!(
+            resource_alloc_info_for_desc(&host, DeviceOrigin::Xbox, &lin_tex),
+            Some((0x20000, 0x10000))
         );
     }
 }
