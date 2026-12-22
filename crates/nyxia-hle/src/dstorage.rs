@@ -859,13 +859,32 @@ struct DStorageStatusArrayObject {
     entries: Mutex<Vec<StatusEntry>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DStorageRequestResult {
+    hr: i32,
+    reason: &'static str,
+    detail: u64,
+}
+
+impl DStorageRequestResult {
+    const OK: Self = Self {
+        hr: S_OK,
+        reason: "ok",
+        detail: 0,
+    };
+
+    const fn err(hr: i32, reason: &'static str, detail: u64) -> Self {
+        Self { hr, reason, detail }
+    }
+}
+
 struct QueuedRequestXbox {
     req: DStorageRequestXbox,
     dst_pages: Option<Vec<u64>>,
     dst_page_offset: usize,
     src_pages: Option<Vec<u64>>,
     src_page_offset: usize,
-    enqueue_error: Option<i32>,
+    enqueue_error: Option<DStorageRequestResult>,
 }
 
 enum QueuedOp {
@@ -1671,19 +1690,31 @@ fn snapshot_page_array(
     page_array: *const usize,
     page_offset: u16,
     byte_len: usize,
-) -> Result<Vec<u64>, i32> {
+) -> Result<Vec<u64>, DStorageRequestResult> {
     if byte_len == 0 {
         return Ok(Vec::new());
     }
     if byte_len > MAX_DSTORAGE_REQUEST_BYTES {
-        return Err(E_INVALIDARG);
+        return Err(DStorageRequestResult::err(
+            E_INVALIDARG,
+            "enqueue_size_too_large",
+            byte_len as u64,
+        ));
     }
     if page_array.is_null() {
-        return Err(E_POINTER);
+        return Err(DStorageRequestResult::err(
+            E_POINTER,
+            "enqueue_null_page_array",
+            0,
+        ));
     }
     let span = (page_offset as usize)
         .checked_add(byte_len)
-        .ok_or(E_INVALIDARG)?;
+        .ok_or(DStorageRequestResult::err(
+            E_INVALIDARG,
+            "enqueue_offset_overflow",
+            page_offset as u64,
+        ))?;
     let num_pages = span.div_ceil(XMEM_PAGE_SIZE_DEFAULT);
     let mut pfns = Vec::with_capacity(num_pages);
     for i in 0..num_pages {
@@ -1694,10 +1725,26 @@ fn snapshot_page_array(
     Ok(pfns)
 }
 
-fn map_physical_io_error(err: PhysicalPageIoError) -> i32 {
-    match err {
-        PhysicalPageIoError::InvalidPfn | PhysicalPageIoError::OutOfBounds => E_INVALIDARG,
-        PhysicalPageIoError::AllocationFailed => E_FAIL,
+fn map_physical_io_error(err: PhysicalPageIoError, is_dst: bool) -> DStorageRequestResult {
+    match (err, is_dst) {
+        (PhysicalPageIoError::InvalidPfn(pfn), true) => {
+            DStorageRequestResult::err(E_INVALIDARG, "dst_invalid_pfn", pfn)
+        }
+        (PhysicalPageIoError::InvalidPfn(pfn), false) => {
+            DStorageRequestResult::err(E_INVALIDARG, "src_invalid_pfn", pfn)
+        }
+        (PhysicalPageIoError::OutOfBounds, true) => {
+            DStorageRequestResult::err(E_INVALIDARG, "dst_out_of_bounds", 0)
+        }
+        (PhysicalPageIoError::OutOfBounds, false) => {
+            DStorageRequestResult::err(E_INVALIDARG, "src_out_of_bounds", 0)
+        }
+        (PhysicalPageIoError::AllocationFailed, true) => {
+            DStorageRequestResult::err(E_FAIL, "dst_alloc_failed", 0)
+        }
+        (PhysicalPageIoError::AllocationFailed, false) => {
+            DStorageRequestResult::err(E_FAIL, "src_alloc_failed", 0)
+        }
     }
 }
 
@@ -1726,7 +1773,16 @@ unsafe extern "win64" fn queue_enqueue_request_xbox(
         let dst_len = req.destination_size as usize;
         let src_len = req.source_size as usize;
         if dst_len > MAX_DSTORAGE_REQUEST_BYTES || src_len > MAX_DSTORAGE_REQUEST_BYTES {
-            enqueue_error = Some(E_INVALIDARG);
+            let bad = if dst_len > MAX_DSTORAGE_REQUEST_BYTES {
+                dst_len
+            } else {
+                src_len
+            };
+            enqueue_error = Some(DStorageRequestResult::err(
+                E_INVALIDARG,
+                "enqueue_size_too_large",
+                bad as u64,
+            ));
         } else {
             if opts.destination_is_physical_pages() {
                 // SAFETY: `destination.pages` is active when `destination_is_physical_pages()` is set.
@@ -1738,7 +1794,7 @@ unsafe extern "win64" fn queue_enqueue_request_xbox(
                     dst_len,
                 ) {
                     Ok(v) => dst_pages = Some(v),
-                    Err(hr) => enqueue_error = Some(hr),
+                    Err(err) => enqueue_error = Some(err),
                 }
             }
             if enqueue_error.is_none() && opts.source_is_physical_pages() {
@@ -1751,7 +1807,7 @@ unsafe extern "win64" fn queue_enqueue_request_xbox(
                     src_len,
                 ) {
                     Ok(v) => src_pages = Some(v),
-                    Err(hr) => enqueue_error = Some(hr),
+                    Err(err) => enqueue_error = Some(err),
                 }
             }
         }
@@ -1947,25 +2003,68 @@ fn decompress_zlib_into(compressed: &[u8], dst: &mut [u8]) -> Result<usize, i32>
     }
 }
 
-fn execute_request_xbox(queued: &QueuedRequestXbox) -> i32 {
-    if let Some(hr) = queued.enqueue_error {
-        return hr;
+fn read_file_into_xbox(
+    src: DStorageRequestSourceFileXbox,
+    dst: &mut [u8],
+) -> DStorageRequestResult {
+    if src.file.is_null() {
+        return DStorageRequestResult::err(E_POINTER, "null_src_file", 0);
+    }
+    // SAFETY: `src.file` is an `IDStorageFile*` (`DStorageFileObject`).
+    let file = unsafe { &*(src.file as *const DStorageFileObject) };
+    if file.closed.load(Ordering::Acquire) {
+        return DStorageRequestResult::err(E_INVALIDARG, "src_file_closed", 0);
+    }
+    let Some(end) = src.file_offset.checked_add(dst.len() as u64) else {
+        return DStorageRequestResult::err(E_HANDLE_EOF, "src_eof", src.file_offset);
+    };
+    if end > file.file_size {
+        return DStorageRequestResult::err(E_HANDLE_EOF, "src_eof", file.file_size);
+    }
+    match file.vfs.read_at(&file.handle, src.file_offset, dst) {
+        Ok(n) if n == dst.len() => DStorageRequestResult::OK,
+        Ok(n) => DStorageRequestResult::err(E_HANDLE_EOF, "src_eof", n as u64),
+        Err(_) => DStorageRequestResult::err(E_FAIL, "src_read_failed", 0),
+    }
+}
+
+fn execute_request_xbox(queued: &QueuedRequestXbox) -> DStorageRequestResult {
+    if let Some(err) = queued.enqueue_error {
+        return err;
     }
     let req = &queued.req;
     let opts = req.options;
-    if opts.bcpack_mode() != 0 || opts.swizzle_mode() != 0 {
-        return E_NOTIMPL;
+    if opts.bcpack_mode() != 0 {
+        return DStorageRequestResult::err(
+            E_NOTIMPL,
+            "bcpack_unsupported",
+            u64::from(opts.bcpack_mode()),
+        );
+    }
+    if opts.swizzle_mode() != 0 {
+        return DStorageRequestResult::err(
+            E_NOTIMPL,
+            "swizzle_unsupported",
+            u64::from(opts.swizzle_mode()),
+        );
     }
     let dst_len = req.destination_size as usize;
     let src_len = req.source_size as usize;
-    if dst_len > MAX_DSTORAGE_REQUEST_BYTES || src_len > MAX_DSTORAGE_REQUEST_BYTES {
-        return E_INVALIDARG;
+    if dst_len > MAX_DSTORAGE_REQUEST_BYTES {
+        return DStorageRequestResult::err(E_INVALIDARG, "size_too_large", dst_len as u64);
+    }
+    if src_len > MAX_DSTORAGE_REQUEST_BYTES {
+        return DStorageRequestResult::err(E_INVALIDARG, "size_too_large", src_len as u64);
     }
     if dst_len == 0 {
-        return if src_len == 0 { S_OK } else { E_INVALIDARG };
+        return if src_len == 0 {
+            DStorageRequestResult::OK
+        } else {
+            DStorageRequestResult::err(E_INVALIDARG, "zero_dst_nonzero_src", src_len as u64)
+        };
     }
     if !opts.zlib_decompress() && src_len > dst_len {
-        return E_INVALIDARG;
+        return DStorageRequestResult::err(E_INVALIDARG, "src_gt_dst", src_len as u64);
     }
 
     let dst_is_phys = opts.destination_is_physical_pages();
@@ -1975,7 +2074,7 @@ fn execute_request_xbox(queued: &QueuedRequestXbox) -> i32 {
         // SAFETY: `destination.destination` is active when `!dst_is_phys`.
         let dst_ptr = unsafe { req.destination.destination };
         if dst_ptr.is_null() {
-            return E_POINTER;
+            return DStorageRequestResult::err(E_POINTER, "null_dst_ptr", 0);
         }
         // SAFETY: `dst_ptr` is non-null and writable for `dst_len` bytes.
         let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
@@ -1985,34 +2084,17 @@ fn execute_request_xbox(queued: &QueuedRequestXbox) -> i32 {
                 0 => {
                     // SAFETY: `source.file` is active when `source_type == 0` and `!src_is_phys`.
                     let src = unsafe { req.source.file };
-                    if src.file.is_null() {
-                        return E_POINTER;
-                    }
-                    // SAFETY: `src.file` is an `IDStorageFile*` (`DStorageFileObject`).
-                    let file = unsafe { &*(src.file as *const DStorageFileObject) };
-                    if file.closed.load(Ordering::Acquire) {
-                        return E_INVALIDARG;
-                    }
-                    let Some(end) = src.file_offset.checked_add(u64::from(req.source_size)) else {
-                        return E_HANDLE_EOF;
-                    };
-                    if end > file.file_size {
-                        return E_HANDLE_EOF;
-                    }
-                    match file
-                        .vfs
-                        .read_at(&file.handle, src.file_offset, &mut dst_slice[..src_len])
-                    {
-                        Ok(n) if n == src_len => S_OK,
-                        Ok(_) => E_HANDLE_EOF,
-                        Err(_) => E_FAIL,
-                    }
+                    read_file_into_xbox(src, &mut dst_slice[..src_len])
                 }
                 1 => {
                     // SAFETY: `source.source` is active when `source_type == 1` and `!src_is_phys`.
                     let src_ptr = unsafe { req.source.source };
                     if src_len > 0 && src_ptr.is_null() {
-                        return E_POINTER;
+                        return DStorageRequestResult::err(
+                            E_POINTER,
+                            "null_src_ptr",
+                            src_len as u64,
+                        );
                     }
                     if src_len > 0 {
                         // SAFETY: `src_ptr` is non-null and readable for `src_len` bytes.
@@ -2020,15 +2102,19 @@ fn execute_request_xbox(queued: &QueuedRequestXbox) -> i32 {
                             unsafe { std::slice::from_raw_parts(src_ptr as *const u8, src_len) };
                         dst_slice[..src_len].copy_from_slice(src_slice);
                     }
-                    S_OK
+                    DStorageRequestResult::OK
                 }
-                _ => E_INVALIDARG,
+                _ => DStorageRequestResult::err(
+                    E_INVALIDARG,
+                    "invalid_source_type",
+                    u64::from(opts.source_type()),
+                ),
             };
         }
 
         if src_is_phys {
             let Some(src_pfns) = queued.src_pages.as_deref() else {
-                return E_POINTER;
+                return DStorageRequestResult::err(E_POINTER, "null_src_page_array", 0);
             };
             if !opts.zlib_decompress() {
                 return match read_physical_pages(
@@ -2036,18 +2122,18 @@ fn execute_request_xbox(queued: &QueuedRequestXbox) -> i32 {
                     queued.src_page_offset,
                     &mut dst_slice[..src_len],
                 ) {
-                    Ok(()) => S_OK,
-                    Err(err) => map_physical_io_error(err),
+                    Ok(()) => DStorageRequestResult::OK,
+                    Err(err) => map_physical_io_error(err, false),
                 };
             }
             let mut compressed = vec![0u8; src_len];
             if let Err(err) = read_physical_pages(src_pfns, queued.src_page_offset, &mut compressed)
             {
-                return map_physical_io_error(err);
+                return map_physical_io_error(err, false);
             }
             return match decompress_zlib_into(&compressed, dst_slice) {
-                Ok(_) => S_OK,
-                Err(hr) => hr,
+                Ok(_) => DStorageRequestResult::OK,
+                Err(hr) => DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64),
             };
         }
 
@@ -2056,38 +2142,23 @@ fn execute_request_xbox(queued: &QueuedRequestXbox) -> i32 {
             0 => {
                 // SAFETY: `source.file` is active when `source_type == 0` and `!src_is_phys`.
                 let src = unsafe { req.source.file };
-                if src.file.is_null() {
-                    return E_POINTER;
-                }
-                // SAFETY: `src.file` is an `IDStorageFile*` (`DStorageFileObject`).
-                let file = unsafe { &*(src.file as *const DStorageFileObject) };
-                if file.closed.load(Ordering::Acquire) {
-                    return E_INVALIDARG;
-                }
-                let Some(end) = src.file_offset.checked_add(u64::from(req.source_size)) else {
-                    return E_HANDLE_EOF;
-                };
-                if end > file.file_size {
-                    return E_HANDLE_EOF;
-                }
                 let mut compressed = vec![0u8; src_len];
-                match file
-                    .vfs
-                    .read_at(&file.handle, src.file_offset, &mut compressed)
-                {
-                    Ok(n) if n == src_len => match decompress_zlib_into(&compressed, dst_slice) {
-                        Ok(_) => S_OK,
-                        Err(hr) => hr,
-                    },
-                    Ok(_) => E_HANDLE_EOF,
-                    Err(_) => E_FAIL,
+                let read_res = read_file_into_xbox(src, &mut compressed);
+                if read_res.hr != S_OK {
+                    return read_res;
+                }
+                match decompress_zlib_into(&compressed, dst_slice) {
+                    Ok(_) => DStorageRequestResult::OK,
+                    Err(hr) => {
+                        DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64)
+                    }
                 }
             }
             1 => {
                 // SAFETY: `source.source` is active when `source_type == 1` and `!src_is_phys`.
                 let src_ptr = unsafe { req.source.source };
                 if src_len > 0 && src_ptr.is_null() {
-                    return E_POINTER;
+                    return DStorageRequestResult::err(E_POINTER, "null_src_ptr", src_len as u64);
                 }
                 let src_slice = if src_len == 0 {
                     &[]
@@ -2096,25 +2167,31 @@ fn execute_request_xbox(queued: &QueuedRequestXbox) -> i32 {
                     unsafe { std::slice::from_raw_parts(src_ptr as *const u8, src_len) }
                 };
                 match decompress_zlib_into(src_slice, dst_slice) {
-                    Ok(_) => S_OK,
-                    Err(hr) => hr,
+                    Ok(_) => DStorageRequestResult::OK,
+                    Err(hr) => {
+                        DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64)
+                    }
                 }
             }
-            _ => E_INVALIDARG,
+            _ => DStorageRequestResult::err(
+                E_INVALIDARG,
+                "invalid_source_type",
+                u64::from(opts.source_type()),
+            ),
         };
     }
 
     // Physical-page destination path (`dst_is_phys == true`).
     let Some(dst_pfns) = queued.dst_pages.as_deref() else {
-        return E_POINTER;
+        return DStorageRequestResult::err(E_POINTER, "null_dst_page_array", 0);
     };
     let src_bytes: std::borrow::Cow<'_, [u8]> = if src_is_phys {
         let Some(src_pfns) = queued.src_pages.as_deref() else {
-            return E_POINTER;
+            return DStorageRequestResult::err(E_POINTER, "null_src_page_array", 0);
         };
         let mut buf = vec![0u8; src_len];
         if let Err(err) = read_physical_pages(src_pfns, queued.src_page_offset, &mut buf) {
-            return map_physical_io_error(err);
+            return map_physical_io_error(err, false);
         }
         std::borrow::Cow::Owned(buf)
     } else {
@@ -2122,32 +2199,18 @@ fn execute_request_xbox(queued: &QueuedRequestXbox) -> i32 {
             0 => {
                 // SAFETY: `source.file` is active when `source_type == 0` and `!src_is_phys`.
                 let src = unsafe { req.source.file };
-                if src.file.is_null() {
-                    return E_POINTER;
-                }
-                // SAFETY: `src.file` is an `IDStorageFile*` (`DStorageFileObject`).
-                let file = unsafe { &*(src.file as *const DStorageFileObject) };
-                if file.closed.load(Ordering::Acquire) {
-                    return E_INVALIDARG;
-                }
-                let Some(end) = src.file_offset.checked_add(u64::from(req.source_size)) else {
-                    return E_HANDLE_EOF;
-                };
-                if end > file.file_size {
-                    return E_HANDLE_EOF;
-                }
                 let mut buf = vec![0u8; src_len];
-                match file.vfs.read_at(&file.handle, src.file_offset, &mut buf) {
-                    Ok(n) if n == src_len => std::borrow::Cow::Owned(buf),
-                    Ok(_) => return E_HANDLE_EOF,
-                    Err(_) => return E_FAIL,
+                let read_res = read_file_into_xbox(src, &mut buf);
+                if read_res.hr != S_OK {
+                    return read_res;
                 }
+                std::borrow::Cow::Owned(buf)
             }
             1 => {
                 // SAFETY: `source.source` is active when `source_type == 1` and `!src_is_phys`.
                 let src_ptr = unsafe { req.source.source };
                 if src_len > 0 && src_ptr.is_null() {
-                    return E_POINTER;
+                    return DStorageRequestResult::err(E_POINTER, "null_src_ptr", src_len as u64);
                 }
                 if src_len == 0 {
                     std::borrow::Cow::Borrowed(&[])
@@ -2158,25 +2221,31 @@ fn execute_request_xbox(queued: &QueuedRequestXbox) -> i32 {
                     })
                 }
             }
-            _ => return E_INVALIDARG,
+            _ => {
+                return DStorageRequestResult::err(
+                    E_INVALIDARG,
+                    "invalid_source_type",
+                    u64::from(opts.source_type()),
+                );
+            }
         }
     };
 
     if !opts.zlib_decompress() {
         return match write_physical_pages(dst_pfns, queued.dst_page_offset, &src_bytes) {
-            Ok(()) => S_OK,
-            Err(err) => map_physical_io_error(err),
+            Ok(()) => DStorageRequestResult::OK,
+            Err(err) => map_physical_io_error(err, true),
         };
     }
 
     let mut decompressed = vec![0u8; dst_len];
     let written = match decompress_zlib_into(&src_bytes, &mut decompressed) {
         Ok(n) => n,
-        Err(hr) => return hr,
+        Err(hr) => return DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64),
     };
     match write_physical_pages(dst_pfns, queued.dst_page_offset, &decompressed[..written]) {
-        Ok(()) => S_OK,
-        Err(err) => map_physical_io_error(err),
+        Ok(()) => DStorageRequestResult::OK,
+        Err(err) => map_physical_io_error(err, true),
     }
 }
 
@@ -2229,18 +2298,85 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                 }
             }
             QueuedOp::RequestXbox(req) => {
-                let hr = execute_request_xbox(&req);
-                if hr == S_OK {
+                let res = execute_request_xbox(&req);
+                if res.hr == S_OK {
                     ok_count += 1;
                 } else {
                     fail_count += 1;
                     if first_hr == S_OK {
-                        first_hr = hr;
+                        first_hr = res.hr;
                     }
                     if batch_hr == S_OK {
-                        batch_hr = hr;
+                        batch_hr = res.hr;
                     }
-                    record_request_failure(obj, hr, req.req.cancellation_tag);
+                    let trace_cat = if res.reason == "bcpack_unsupported" {
+                        crate::trace::HleTraceCategory::DStorageBcpackFailure
+                    } else {
+                        crate::trace::HleTraceCategory::DStorageFailure
+                    };
+                    if crate::trace::should_trace_capped(trace_cat) {
+                        use std::fmt::Write;
+                        let opts = req.req.options;
+                        let dst_phys = opts.destination_is_physical_pages();
+                        let src_phys = opts.source_is_physical_pages();
+                        let (dst_pfn_count, first_dst_pfn, last_dst_pfn) =
+                            req.dst_pages.as_deref().map_or((0, 0, 0), |pfns| {
+                                (
+                                    pfns.len(),
+                                    pfns.first().copied().unwrap_or(0),
+                                    pfns.last().copied().unwrap_or(0),
+                                )
+                            });
+                        let mut msg = format!(
+                            "IDStorageQueueX::RequestFailed(this={:#x}, hr={:#x}, reason={}, detail={:#x}, opts={:#x}, zlib={}, bcpack={}, dst_phys={dst_phys}, src_phys={src_phys}, dst_size={}, src_size={}, dst_page_off={:#x}, dst_pfn_count={dst_pfn_count}, first_dst_pfn={first_dst_pfn:#x}, last_dst_pfn={last_dst_pfn:#x}",
+                            this as usize,
+                            res.hr,
+                            res.reason,
+                            res.detail,
+                            opts.as_u64,
+                            opts.zlib_decompress(),
+                            opts.bcpack_mode(),
+                            req.req.destination_size,
+                            req.req.source_size,
+                            req.dst_page_offset,
+                        );
+                        if src_phys {
+                            let (src_pfn_count, first_src_pfn, last_src_pfn) =
+                                req.src_pages.as_deref().map_or((0, 0, 0), |pfns| {
+                                    (
+                                        pfns.len(),
+                                        pfns.first().copied().unwrap_or(0),
+                                        pfns.last().copied().unwrap_or(0),
+                                    )
+                                });
+                            let _ = write!(
+                                msg,
+                                ", src_page_off={:#x}, src_pfn_count={src_pfn_count}, first_src_pfn={first_src_pfn:#x}, last_src_pfn={last_src_pfn:#x}",
+                                req.src_page_offset,
+                            );
+                        }
+                        let bad_pfn_idx = match res.reason {
+                            "dst_invalid_pfn" => req.dst_pages.as_deref().and_then(|pfns| {
+                                let start = req.dst_page_offset / XMEM_PAGE_SIZE_DEFAULT;
+                                pfns.get(start..)
+                                    .and_then(|slice| slice.iter().position(|&p| p == res.detail))
+                                    .map(|i| start + i)
+                            }),
+                            "src_invalid_pfn" => req.src_pages.as_deref().and_then(|pfns| {
+                                let start = req.src_page_offset / XMEM_PAGE_SIZE_DEFAULT;
+                                pfns.get(start..)
+                                    .and_then(|slice| slice.iter().position(|&p| p == res.detail))
+                                    .map(|i| start + i)
+                            }),
+                            _ => None,
+                        };
+                        if let Some(idx) = bad_pfn_idx {
+                            let _ = write!(msg, ", bad_pfn_idx={idx}");
+                        }
+                        msg.push(')');
+                        crate::trace::record_hle_call(msg);
+                    }
+                    record_request_failure(obj, res.hr, req.req.cancellation_tag);
                 }
             }
             QueuedOp::Status { array, index } => {
@@ -2623,4 +2759,293 @@ pub fn register_dstorage_exports(registry: &mut ExportRegistry) {
         "DStorageSetConfiguration1",
         win64_dstorage_set_configuration as *const () as usize,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_mem_req(
+        opts: DStorageRequestOptionsXbox,
+        dst_ptr: *mut c_void,
+        dst_size: u32,
+        src_ptr: *const c_void,
+        src_size: u32,
+    ) -> QueuedRequestXbox {
+        QueuedRequestXbox {
+            req: DStorageRequestXbox {
+                options: opts,
+                destination: DStorageRequestDestinationXbox {
+                    destination: dst_ptr,
+                },
+                destination_size: dst_size,
+                source: DStorageRequestSourceXbox { source: src_ptr },
+                source_size: src_size,
+                intermediate_size: 0,
+                cancellation_tag: 0,
+                name: std::ptr::null(),
+            },
+            dst_pages: None,
+            dst_page_offset: 0,
+            src_pages: None,
+            src_page_offset: 0,
+            enqueue_error: None,
+        }
+    }
+
+    #[test]
+    fn execute_request_xbox_classifies_failures_and_preserves_hresults() {
+        let src = [0x11u8; 64];
+        let mut dst = [0u8; 64];
+
+        // BCPack unsupported (takes precedence over swizzle for separate trace budget).
+        let bcpack = dummy_mem_req(
+            DStorageRequestOptionsXbox::new(1, false, 3, 2, false, false),
+            dst.as_mut_ptr() as *mut c_void,
+            dst.len() as u32,
+            src.as_ptr() as *const c_void,
+            src.len() as u32,
+        );
+        assert_eq!(
+            execute_request_xbox(&bcpack),
+            DStorageRequestResult::err(E_NOTIMPL, "bcpack_unsupported", 3)
+        );
+
+        // Swizzle unsupported.
+        let swizzle = dummy_mem_req(
+            DStorageRequestOptionsXbox::new(1, false, 0, 7, false, false),
+            dst.as_mut_ptr() as *mut c_void,
+            dst.len() as u32,
+            src.as_ptr() as *const c_void,
+            src.len() as u32,
+        );
+        assert_eq!(
+            execute_request_xbox(&swizzle),
+            DStorageRequestResult::err(E_NOTIMPL, "swizzle_unsupported", 7)
+        );
+
+        // Enqueue snapshot validation tags.
+        assert_eq!(
+            snapshot_page_array(std::ptr::null(), 0, 64).unwrap_err(),
+            DStorageRequestResult::err(E_POINTER, "enqueue_null_page_array", 0)
+        );
+        assert_eq!(
+            snapshot_page_array(
+                std::ptr::dangling::<usize>(),
+                0,
+                MAX_DSTORAGE_REQUEST_BYTES + 1
+            )
+            .unwrap_err(),
+            DStorageRequestResult::err(
+                E_INVALIDARG,
+                "enqueue_size_too_large",
+                (MAX_DSTORAGE_REQUEST_BYTES + 1) as u64,
+            )
+        );
+        assert_eq!(
+            map_physical_io_error(PhysicalPageIoError::InvalidPfn(0xDEAD_BEE0), true),
+            DStorageRequestResult::err(E_INVALIDARG, "dst_invalid_pfn", 0xDEAD_BEE0)
+        );
+        assert_eq!(
+            map_physical_io_error(PhysicalPageIoError::InvalidPfn(0xCAFE_BAB0), false),
+            DStorageRequestResult::err(E_INVALIDARG, "src_invalid_pfn", 0xCAFE_BAB0)
+        );
+        assert_eq!(
+            map_physical_io_error(PhysicalPageIoError::OutOfBounds, true),
+            DStorageRequestResult::err(E_INVALIDARG, "dst_out_of_bounds", 0)
+        );
+        assert_eq!(
+            map_physical_io_error(PhysicalPageIoError::OutOfBounds, false),
+            DStorageRequestResult::err(E_INVALIDARG, "src_out_of_bounds", 0)
+        );
+        assert_eq!(
+            map_physical_io_error(PhysicalPageIoError::AllocationFailed, true),
+            DStorageRequestResult::err(E_FAIL, "dst_alloc_failed", 0)
+        );
+        assert_eq!(
+            map_physical_io_error(PhysicalPageIoError::AllocationFailed, false),
+            DStorageRequestResult::err(E_FAIL, "src_alloc_failed", 0)
+        );
+
+        // Size & pointer checks.
+        let too_large = dummy_mem_req(
+            DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+            dst.as_mut_ptr() as *mut c_void,
+            (MAX_DSTORAGE_REQUEST_BYTES + 1) as u32,
+            src.as_ptr() as *const c_void,
+            16,
+        );
+        assert_eq!(
+            execute_request_xbox(&too_large),
+            DStorageRequestResult::err(
+                E_INVALIDARG,
+                "size_too_large",
+                (MAX_DSTORAGE_REQUEST_BYTES + 1) as u64,
+            )
+        );
+
+        let zero_dst = dummy_mem_req(
+            DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+            dst.as_mut_ptr() as *mut c_void,
+            0,
+            src.as_ptr() as *const c_void,
+            12,
+        );
+        assert_eq!(
+            execute_request_xbox(&zero_dst),
+            DStorageRequestResult::err(E_INVALIDARG, "zero_dst_nonzero_src", 12)
+        );
+
+        let src_gt_dst = dummy_mem_req(
+            DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+            dst.as_mut_ptr() as *mut c_void,
+            8,
+            src.as_ptr() as *const c_void,
+            16,
+        );
+        assert_eq!(
+            execute_request_xbox(&src_gt_dst),
+            DStorageRequestResult::err(E_INVALIDARG, "src_gt_dst", 16)
+        );
+
+        let null_dst = dummy_mem_req(
+            DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+            std::ptr::null_mut(),
+            16,
+            src.as_ptr() as *const c_void,
+            16,
+        );
+        assert_eq!(
+            execute_request_xbox(&null_dst),
+            DStorageRequestResult::err(E_POINTER, "null_dst_ptr", 0)
+        );
+
+        let null_src = dummy_mem_req(
+            DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+            dst.as_mut_ptr() as *mut c_void,
+            16,
+            std::ptr::null(),
+            16,
+        );
+        assert_eq!(
+            execute_request_xbox(&null_src),
+            DStorageRequestResult::err(E_POINTER, "null_src_ptr", 16)
+        );
+
+        // Corrupt zlib stream.
+        let bad_zlib = dummy_mem_req(
+            DStorageRequestOptionsXbox::new(1, true, 0, 0, false, false),
+            dst.as_mut_ptr() as *mut c_void,
+            dst.len() as u32,
+            src.as_ptr() as *const c_void,
+            16,
+        );
+        assert_eq!(
+            execute_request_xbox(&bad_zlib),
+            DStorageRequestResult::err(E_FAIL, "zlib_decompress_failed", 16)
+        );
+
+        // Physical destination invalid PFN (reports exact bad PFN) and out-of-bounds.
+        let bad_dst_pfn = QueuedRequestXbox {
+            req: DStorageRequestXbox {
+                options: DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
+                destination: DStorageRequestDestinationXbox {
+                    pages: DStorageRequestDestinationPagesXbox {
+                        destination_page_array: std::ptr::null(),
+                        destination_page_offset: 0,
+                    },
+                },
+                destination_size: 64,
+                source: DStorageRequestSourceXbox {
+                    source: src.as_ptr() as *const c_void,
+                },
+                source_size: 64,
+                intermediate_size: 0,
+                cancellation_tag: 0,
+                name: std::ptr::null(),
+            },
+            dst_pages: Some(vec![0xBAD0_0010]),
+            dst_page_offset: 0,
+            src_pages: None,
+            src_page_offset: 0,
+            enqueue_error: None,
+        };
+        assert_eq!(
+            execute_request_xbox(&bad_dst_pfn),
+            DStorageRequestResult::err(E_INVALIDARG, "dst_invalid_pfn", 0xBAD0_0010)
+        );
+
+        let dst_oob = QueuedRequestXbox {
+            dst_pages: Some(Vec::new()),
+            ..bad_dst_pfn
+        };
+        assert_eq!(
+            execute_request_xbox(&dst_oob),
+            DStorageRequestResult::err(E_INVALIDARG, "dst_out_of_bounds", 0)
+        );
+
+        // Closed file source.
+        let temp_dir =
+            std::env::temp_dir().join(format!("nyxia-hle-dstorage-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let file_path = temp_dir.join("f.bin");
+        std::fs::write(&file_path, b"0123456789abcdef").unwrap();
+        let vfs: Arc<dyn TitleVfs> = Arc::new(nyxia_vfs::LooseDirVfs::open(&temp_dir).unwrap());
+        let handle = vfs.open("f.bin").unwrap();
+        let file_obj = DStorageFileObject {
+            lp_vtbl: dstorage_file_vtbl(),
+            refcount: AtomicU32::new(1),
+            vfs,
+            handle,
+            file_size: 16,
+            closed: AtomicBool::new(true),
+        };
+        let closed_req = QueuedRequestXbox {
+            req: DStorageRequestXbox {
+                options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, false),
+                destination: DStorageRequestDestinationXbox {
+                    destination: dst.as_mut_ptr() as *mut c_void,
+                },
+                destination_size: 16,
+                source: DStorageRequestSourceXbox {
+                    file: DStorageRequestSourceFileXbox {
+                        file: (&file_obj as *const DStorageFileObject) as *mut c_void,
+                        file_offset: 0,
+                    },
+                },
+                source_size: 16,
+                intermediate_size: 0,
+                cancellation_tag: 0,
+                name: std::ptr::null(),
+            },
+            dst_pages: None,
+            dst_page_offset: 0,
+            src_pages: None,
+            src_page_offset: 0,
+            enqueue_error: None,
+        };
+        assert_eq!(
+            execute_request_xbox(&closed_req),
+            DStorageRequestResult::err(E_INVALIDARG, "src_file_closed", 0)
+        );
+        file_obj.closed.store(false, Ordering::Release);
+        let eof_req = QueuedRequestXbox {
+            req: DStorageRequestXbox {
+                source: DStorageRequestSourceXbox {
+                    file: DStorageRequestSourceFileXbox {
+                        file: (&file_obj as *const DStorageFileObject) as *mut c_void,
+                        file_offset: 12,
+                    },
+                },
+                ..closed_req.req
+            },
+            ..closed_req
+        };
+        assert_eq!(
+            execute_request_xbox(&eof_req),
+            DStorageRequestResult::err(E_HANDLE_EOF, "src_eof", 16)
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

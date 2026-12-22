@@ -1951,3 +1951,208 @@ fn dstorage_xbox_physical_pages_raw_zlib_and_errors() {
     assert!(ctx.virtual_free(va_alias as usize, 0, MEM_RELEASE));
     assert!(ctx.virtual_free(va_a as usize, 0, MEM_RELEASE));
 }
+
+#[test]
+fn dstorage_xbox_request_failed_trace_and_separate_bcpack_budget() {
+    use nyxia_hle::register_gamecore_exports;
+    use nyxia_hle::trace::{HLE_DSTORAGE_BCPACK_TRACE_LIMIT, HLE_DSTORAGE_FAILURE_TRACE_LIMIT};
+
+    let _lock = TRACE_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let temp = TempDir::new("xs-fail-trace");
+    let (_ctx, _guard) = enter_temp_kernel(&temp);
+
+    let mut exports = nyxia_hle::ExportRegistry::new();
+    register_gamecore_exports(&mut exports);
+    let resolve = |name: &str| {
+        exports
+            .resolve(
+                "xmem.dll",
+                &nyxia_hle::pe::ImportSymbol::Name {
+                    name: name.to_string(),
+                    hint: 0,
+                },
+            )
+            .unwrap_or_else(|| panic!("missing xmem!{name}"))
+    };
+    let xmem_alloc_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32
+    ) = unsafe { std::mem::transmute(resolve("XMemAllocatePhysicalPages")) };
+    let xmem_free_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *const u64) -> i32) =
+        unsafe { std::mem::transmute(resolve("XMemFreePhysicalPages")) };
+
+    let mut live_count = 1u64;
+    let mut live_pfn = [0u64; 1];
+    unsafe {
+        assert_eq!(
+            xmem_alloc_phys(0, &mut live_count, live_pfn.as_mut_ptr()),
+            1
+        );
+    }
+
+    let mut factory_ptr: *mut c_void = std::ptr::null_mut();
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    let desc_x = DStorageQueueDescXbox::default();
+    unsafe {
+        assert_eq!(
+            win64_xcrdapi_dstorage_get_factory(std::ptr::null(), &mut factory_ptr),
+            S_OK
+        );
+    }
+    let factory = unsafe { &*(factory_ptr as *const ComObject<IDStorageFactoryX2Vtbl>) };
+    let f_vtbl = unsafe { &*factory.lp_vtbl };
+    unsafe {
+        assert_eq!(
+            (f_vtbl.create_queue)(factory_ptr, &desc_x, std::ptr::null(), &mut queue_ptr),
+            S_OK
+        );
+    }
+    let q = unsafe { &*(queue_ptr as *const ComObject<IDStorageQueueX2Vtbl>) };
+    let q_vtbl = unsafe { &*q.lp_vtbl };
+
+    let src = vec![0x42u8; 65_536 + 64];
+    let mut dst = [0u8; 64];
+    let dst_pfns = [live_pfn[0] as usize, 0xDEAD_BEE0_usize];
+    let bad_pfn = [0xDEAD_BEE0_usize];
+
+    let bcpack_req = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 1, 0, false, false),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: 64,
+        source: DStorageRequestSourceXbox {
+            source: src.as_ptr() as *const c_void,
+        },
+        source_size: 64,
+        intermediate_size: 0,
+        cancellation_tag: 0x5001,
+        name: std::ptr::null(),
+    };
+    let bad_pfn_req = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(1, false, 0, 0, true, false),
+        destination: DStorageRequestDestinationXbox {
+            pages: DStorageRequestDestinationPagesXbox {
+                destination_page_array: dst_pfns.as_ptr(),
+                destination_page_offset: 0x100,
+            },
+        },
+        destination_size: src.len() as u32,
+        source: DStorageRequestSourceXbox {
+            source: src.as_ptr() as *const c_void,
+        },
+        source_size: src.len() as u32,
+        intermediate_size: 0,
+        cancellation_tag: 0x5002,
+        name: std::ptr::null(),
+    };
+    let bad_src_pfn_req = DStorageRequestXbox {
+        options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, true),
+        destination: DStorageRequestDestinationXbox {
+            destination: dst.as_mut_ptr() as *mut c_void,
+        },
+        destination_size: 64,
+        source: DStorageRequestSourceXbox {
+            pages: DStorageRequestSourcePagesXbox {
+                source_page_array: bad_pfn.as_ptr(),
+                source_page_offset: 0x200,
+            },
+        },
+        source_size: 64,
+        intermediate_size: 0,
+        cancellation_tag: 0x5003,
+        name: std::ptr::null(),
+    };
+
+    // 1. Tracing disabled emits zero RequestFailed lines and consumes no budget.
+    {
+        let _tg = TraceGuard::new(false);
+        unsafe {
+            for _ in 0..(HLE_DSTORAGE_BCPACK_TRACE_LIMIT + 4) {
+                (q_vtbl.enqueue_request)(queue_ptr, &bcpack_req);
+            }
+            (q_vtbl.enqueue_request)(queue_ptr, &bad_pfn_req);
+            (q_vtbl.submit)(queue_ptr);
+        }
+        assert!(recent_hle_calls(256).is_empty());
+        let mut err_rec = DStorageErrorRecord::default();
+        unsafe {
+            (q_vtbl.retrieve_error_record)(queue_ptr, &mut err_rec);
+        }
+        assert_eq!(
+            err_rec.failure_count,
+            (HLE_DSTORAGE_BCPACK_TRACE_LIMIT + 5) as u32
+        );
+        assert_eq!(err_rec.first_failure_hresult, E_NOTIMPL);
+    }
+
+    // 2. Exhausting BCPack trace budget must not starve non-BCPack failure traces.
+    {
+        let _tg = TraceGuard::new(true);
+        unsafe {
+            for _ in 0..(HLE_DSTORAGE_BCPACK_TRACE_LIMIT + 4) {
+                (q_vtbl.enqueue_request)(queue_ptr, &bcpack_req);
+            }
+            (q_vtbl.enqueue_request)(queue_ptr, &bad_pfn_req);
+            (q_vtbl.enqueue_request)(queue_ptr, &bad_src_pfn_req);
+            (q_vtbl.submit)(queue_ptr);
+        }
+        let entries = recent_hle_calls(256);
+        let bcpack_lines: Vec<&String> = entries
+            .iter()
+            .filter(|line| {
+                line.contains("IDStorageQueueX::RequestFailed(")
+                    && line.contains("reason=bcpack_unsupported")
+            })
+            .collect();
+        let dst_pfn_lines: Vec<&String> = entries
+            .iter()
+            .filter(|line| {
+                line.contains("IDStorageQueueX::RequestFailed(")
+                    && line.contains("reason=dst_invalid_pfn")
+            })
+            .collect();
+        let src_pfn_lines: Vec<&String> = entries
+            .iter()
+            .filter(|line| {
+                line.contains("IDStorageQueueX::RequestFailed(")
+                    && line.contains("reason=src_invalid_pfn")
+            })
+            .collect();
+
+        assert_eq!(bcpack_lines.len(), HLE_DSTORAGE_BCPACK_TRACE_LIMIT);
+        assert_eq!(dst_pfn_lines.len(), 1);
+        assert!(
+            dst_pfn_lines[0].contains("detail=0xdeadbee0")
+                && dst_pfn_lines[0].contains("dst_page_off=0x100")
+                && dst_pfn_lines[0].contains("dst_pfn_count=2")
+                && dst_pfn_lines[0].contains(&format!("first_dst_pfn={:#x}", live_pfn[0]))
+                && dst_pfn_lines[0].contains("last_dst_pfn=0xdeadbee0")
+                && dst_pfn_lines[0].contains("bad_pfn_idx=1"),
+            "unexpected dst_invalid_pfn trace line: {}",
+            dst_pfn_lines[0]
+        );
+        assert_eq!(src_pfn_lines.len(), 1);
+        assert!(
+            src_pfn_lines[0].contains("detail=0xdeadbee0")
+                && src_pfn_lines[0].contains("src_phys=true")
+                && src_pfn_lines[0].contains("src_page_off=0x200")
+                && src_pfn_lines[0].contains("src_pfn_count=1")
+                && src_pfn_lines[0].contains("first_src_pfn=0xdeadbee0")
+                && src_pfn_lines[0].contains("last_src_pfn=0xdeadbee0")
+                && src_pfn_lines[0].contains("bad_pfn_idx=0"),
+            "unexpected src_invalid_pfn trace line: {}",
+            src_pfn_lines[0]
+        );
+        assert!(
+            HLE_DSTORAGE_FAILURE_TRACE_LIMIT > HLE_DSTORAGE_BCPACK_TRACE_LIMIT,
+            "general DirectStorage failure cap should be larger than BCPack cap"
+        );
+    }
+
+    unsafe {
+        assert_eq!(xmem_free_phys(1, live_pfn.as_ptr()), 1);
+        (q_vtbl.close)(queue_ptr);
+        (q_vtbl.release)(queue_ptr);
+        (f_vtbl.release)(factory_ptr);
+    }
+}
