@@ -1,3 +1,5 @@
+mod indirect_tests;
+
 use super::barriers::{
     cmd_resource_barrier, decode_d3d12_plane, decode_d3d12_subresource, single_texture_subresource,
     xbox_cmdlist_ext_slot_71, xbox_cmdlist_ext_slot_146,

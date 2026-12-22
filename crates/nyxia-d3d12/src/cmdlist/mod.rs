@@ -3,6 +3,7 @@
 mod barriers;
 mod copy;
 mod draws;
+mod indirect;
 mod queries;
 mod readback;
 mod recording;

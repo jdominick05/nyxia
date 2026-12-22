@@ -1,0 +1,3328 @@
+//! Unit tests (mock-host) and Vulkan/Lavapipe end-to-end tests for
+//! `ID3D12GraphicsCommandList::ExecuteIndirect`.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use gantry_host::context::{Context, validation_errors};
+use gantry_host::vkhost::VkHost;
+use gantry_host_api::command::{
+    CommandListKind, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, IndirectArgs,
+    RootConstants, RootDescriptor, VertexBufferView,
+};
+use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+use gantry_host_api::mock::MockHost;
+use gantry_host_api::pipeline::{
+    ComputePipelineDesc, GraphicsPipelineDesc, PrimitiveTopology, RootSignatureDesc, ShaderStage,
+};
+use gantry_host_api::resource::{
+    BufferDesc, BufferUsage, GpuAddress, MappedRange, MemoryClass, TextureDesc, TextureViewDesc,
+};
+use gantry_host_api::{
+    BufferId, CommandListId, ComputePipelineId, GpuError, GpuResult, GraphicsPipelineId, HostGpu,
+    RootSignatureId, TextureId, TextureViewId,
+};
+
+use crate::com::{
+    ComPtr, IID_ID3D12COMMAND_ALLOCATOR, IID_ID3D12COMMAND_QUEUE, IID_ID3D12COMMAND_SIGNATURE,
+    IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12FENCE, IID_ID3D12GRAPHICS_COMMAND_LIST,
+    IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE, IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
+};
+use crate::device::{
+    DeviceOrigin, ID3D12Device, create_device, create_device_with_callbacks_and_origin,
+};
+use crate::heap::DescriptorRegistry;
+use crate::pipeline::{
+    GraphicsPipelineTemplate, ID3D12PipelineState, new_compute_pipeline, new_graphics_pipeline,
+};
+use crate::resource::{
+    ID3D12Resource, ResourceHandle, UploadTracker, new_resource,
+    new_resource_with_aliased_host_import,
+};
+use crate::root_sig::{NyrsRootSignature, RootParamMeta};
+use crate::shader::{NyxsInput, NyxsInputKind, NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage};
+use crate::trace::{
+    ExecuteIndirectActionKind, format_cmdlist_execute_indirect_recorded_trace,
+    format_cmdlist_execute_indirect_rejected_trace, format_cmdlist_execute_indirect_xbox_ext_trace,
+    snapshot_execute_indirect_telemetry,
+};
+use crate::types::{
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_ROOT_SIGNATURE_VERSION_1_0,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_FENCE_FLAG_NONE,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_INDEX_BUFFER_VIEW, D3D12_INDIRECT_ARGUMENT_CONSTANT, D3D12_INDIRECT_ARGUMENT_DESC,
+    D3D12_INDIRECT_ARGUMENT_INCREMENTING_CONSTANT, D3D12_INDIRECT_ARGUMENT_ROOT_DESCRIPTOR,
+    D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT, D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT,
+    D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW,
+    D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW, D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
+    D3D12_INDIRECT_ARGUMENT_UNION, D3D12_INDIRECT_ARGUMENT_VERTEX_BUFFER, D3D12_INPUT_ELEMENT_DESC,
+    D3D12_INPUT_LAYOUT_DESC, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RECT, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_ROOT_SIGNATURE_DESC,
+    D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, D3D12_SHADER_BYTECODE,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_SAMPLE_DESC,
+};
+use crate::win64_d3d12_serialize_root_signature;
+
+use super::super::{
+    BufferAddressRegistry, ID3D12GraphicsCommandList, ID3D12XboxGraphicsCommandListVtbl,
+    new_command_list, new_xbox_command_list,
+};
+
+static INDIRECT_TELEMETRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+static VK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Safe COM `Release` that captures the function pointer before calling so freed memory is never
+/// re-read after refcount drops to zero.
+unsafe fn com_release(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes a valid COM object pointer.
+    let release_fn = unsafe {
+        let vtbl = *(ptr as *const *const IUnknownVtbl);
+        (*vtbl).release
+    };
+    // SAFETY: Valid COM `IUnknown::Release` invocation.
+    unsafe {
+        release_fn(ptr);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecordedIndirectCall {
+    DrawIndirect(CommandListId, IndirectArgs),
+    DrawIndexedIndirect(CommandListId, IndirectArgs),
+    DispatchIndirect(CommandListId, GpuAddress),
+    DispatchIndirectEx(CommandListId, IndirectArgs),
+    DrawMeshTasksIndirect(CommandListId, IndirectArgs),
+    Draw(CommandListId, DrawArgs),
+    DrawIndexed(CommandListId, DrawIndexedArgs),
+    Dispatch(CommandListId, DispatchArgs),
+    DrawMeshTasks(CommandListId, DispatchArgs),
+    SetVertexBuffers(CommandListId, u32, Vec<VertexBufferView>),
+    SetIndexBuffer(CommandListId, IndexBufferView),
+    SetRootConstants(CommandListId, u32, Vec<u32>),
+    SetRootDescriptor(CommandListId, RootDescriptor),
+}
+
+struct IndirectRecordingHost {
+    inner: MockHost,
+    features: Features,
+    calls: Mutex<Vec<RecordedIndirectCall>>,
+    dispatch_indirect_ex_unsupported: AtomicBool,
+    mesh_indirect_unsupported: AtomicBool,
+    enforce_indirect_usage: AtomicBool,
+    buffer_ranges: Mutex<Vec<(GpuAddress, u64, BufferId)>>,
+    snapshot_at_draw_indirect: Mutex<Option<(BufferId, Vec<u8>)>>,
+    watch_buffer_on_draw_indirect: Mutex<Option<(BufferId, u64)>>,
+    created_buffers: AtomicUsize,
+}
+
+impl IndirectRecordingHost {
+    fn new() -> Self {
+        let inner = MockHost::new();
+        let mut features = *inner.features();
+        features.indirect_draws = true;
+        features.indirect_dispatch_multi = true;
+        features.indirect_dispatch_count = true;
+        features.mesh_shaders = true;
+        Self {
+            inner,
+            features,
+            calls: Mutex::new(Vec::new()),
+            dispatch_indirect_ex_unsupported: AtomicBool::new(false),
+            mesh_indirect_unsupported: AtomicBool::new(false),
+            enforce_indirect_usage: AtomicBool::new(false),
+            buffer_ranges: Mutex::new(Vec::new()),
+            snapshot_at_draw_indirect: Mutex::new(None),
+            watch_buffer_on_draw_indirect: Mutex::new(None),
+            created_buffers: AtomicUsize::new(0),
+        }
+    }
+
+    fn take_calls(&self) -> Vec<RecordedIndirectCall> {
+        std::mem::take(&mut *self.calls.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn check_indirect_usage(&self, address: GpuAddress) -> GpuResult<()> {
+        if !self.enforce_indirect_usage.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let ranges = self
+            .buffer_ranges
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(&(_, _, buf_id)) = ranges
+            .iter()
+            .rev()
+            .find(|&&(base, size, _)| address >= base && address < base.saturating_add(size))
+            && let Ok(desc) = self.inner.buffer_desc(buf_id)
+            && !desc.usage.indirect
+        {
+            return Err(GpuError::InvalidArgument(
+                "indirect draw buffer lacks INDIRECT usage",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl HostGpu for IndirectRecordingHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &Features {
+        &self.features
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        self.created_buffers.fetch_add(1, Ordering::Relaxed);
+        let id = self.inner.create_buffer(desc)?;
+        if let Ok(addr) = self.inner.buffer_address(id) {
+            self.buffer_ranges
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((addr, desc.size, id));
+        }
+        Ok(id)
+    }
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.inner.destroy_buffer(buffer);
+    }
+    fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+    fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        self.inner.map_buffer(buffer, offset, size)
+    }
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, texture: TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+    fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        self.inner.destroy_texture_view(view);
+    }
+    fn create_descriptor_heap(
+        &self,
+        desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+    ) -> GpuResult<gantry_host_api::DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, heap: gantry_host_api::DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+    fn write_descriptors(
+        &self,
+        heap: gantry_host_api::DescriptorHeapId,
+        first: u32,
+        descriptors: &[gantry_host_api::descriptor::Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first, descriptors)
+    }
+    fn copy_descriptors(
+        &self,
+        copies: &[gantry_host_api::descriptor::DescriptorCopy],
+    ) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn descriptors_written(&self, range: gantry_host_api::descriptor::DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, sig: RootSignatureId) {
+        self.inner.destroy_root_signature(sig);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(pipeline);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(pipeline);
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, list: CommandListId) {
+        self.inner.destroy_command_list(list);
+    }
+    fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+    fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+    fn barriers(
+        &self,
+        list: CommandListId,
+        barriers: &[gantry_host_api::command::Barrier],
+    ) -> GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn copy_buffer(
+        &self,
+        list: CommandListId,
+        copy: &gantry_host_api::command::BufferCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer(list, copy)
+    }
+    fn copy_texture(
+        &self,
+        list: CommandListId,
+        copy: &gantry_host_api::command::TextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &gantry_host_api::command::BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &gantry_host_api::command::BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(
+        &self,
+        list: CommandListId,
+        desc: &gantry_host_api::command::RenderPassDesc<'_>,
+    ) -> GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.calls.lock().unwrap_or_else(|p| p.into_inner()).push(
+            RecordedIndirectCall::SetRootConstants(
+                list,
+                constants.parameter,
+                constants.data.to_vec(),
+            ),
+        );
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedIndirectCall::SetRootDescriptor(list, descriptor));
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: gantry_host_api::command::DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_viewports(
+        &self,
+        list: CommandListId,
+        viewports: &[gantry_host_api::command::Viewport],
+    ) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(
+        &self,
+        list: CommandListId,
+        scissors: &[gantry_host_api::command::ScissorRect],
+    ) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.calls.lock().unwrap_or_else(|p| p.into_inner()).push(
+            RecordedIndirectCall::SetVertexBuffers(list, first_slot, views.to_vec()),
+        );
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedIndirectCall::SetIndexBuffer(list, view));
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedIndirectCall::Draw(list, args));
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedIndirectCall::DrawIndexed(list, args));
+        self.inner.draw_indexed(list, args)
+    }
+    fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedIndirectCall::Dispatch(list, args));
+        self.inner.dispatch(list, args)
+    }
+    fn draw_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        if let Some((watch_id, len)) = *self
+            .watch_buffer_on_draw_indirect
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            let mut bytes = vec![0u8; len as usize];
+            if let Ok(mut mapped) = self.inner.map_buffer(watch_id, 0, len) {
+                let _ = mapped.read(0, &mut bytes);
+                self.inner.unmap_buffer(mapped);
+                *self
+                    .snapshot_at_draw_indirect
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some((watch_id, bytes));
+            }
+        }
+        self.check_indirect_usage(args.address)?;
+        if let Some(c_addr) = args.count_address {
+            self.check_indirect_usage(c_addr)?;
+        }
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedIndirectCall::DrawIndirect(list, args));
+        Ok(())
+    }
+    fn draw_indexed_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        self.check_indirect_usage(args.address)?;
+        if let Some(c_addr) = args.count_address {
+            self.check_indirect_usage(c_addr)?;
+        }
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedIndirectCall::DrawIndexedIndirect(list, args));
+        Ok(())
+    }
+    fn dispatch_indirect(&self, list: CommandListId, address: GpuAddress) -> GpuResult<()> {
+        self.check_indirect_usage(address)?;
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedIndirectCall::DispatchIndirect(list, address));
+        Ok(())
+    }
+    fn dispatch_indirect_ex(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        if self
+            .dispatch_indirect_ex_unsupported
+            .load(Ordering::Acquire)
+        {
+            return Err(GpuError::Unsupported("indirect dispatch multi"));
+        }
+        self.check_indirect_usage(args.address)?;
+        if let Some(c_addr) = args.count_address {
+            self.check_indirect_usage(c_addr)?;
+        }
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedIndirectCall::DispatchIndirectEx(list, args));
+        Ok(())
+    }
+    fn draw_mesh_tasks(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        if self.mesh_indirect_unsupported.load(Ordering::Acquire) {
+            return Err(GpuError::Unsupported("mesh shaders"));
+        }
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedIndirectCall::DrawMeshTasks(list, args));
+        Ok(())
+    }
+    fn draw_mesh_tasks_indirect(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
+        if self.mesh_indirect_unsupported.load(Ordering::Acquire) {
+            return Err(GpuError::Unsupported("mesh shaders"));
+        }
+        self.check_indirect_usage(args.address)?;
+        if let Some(c_addr) = args.count_address {
+            self.check_indirect_usage(c_addr)?;
+        }
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedIndirectCall::DrawMeshTasksIndirect(list, args));
+        Ok(())
+    }
+    fn create_fence(&self, initial_value: u64) -> GpuResult<gantry_host_api::FenceId> {
+        self.inner.create_fence(initial_value)
+    }
+    fn destroy_fence(&self, fence: gantry_host_api::FenceId) {
+        self.inner.destroy_fence(fence);
+    }
+    fn fence_value(&self, fence: gantry_host_api::FenceId) -> GpuResult<u64> {
+        self.inner.fence_value(fence)
+    }
+    fn submit(&self, desc: &gantry_host_api::command::SubmitDesc<'_>) -> GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_fence(
+        &self,
+        fence: gantry_host_api::FenceId,
+        value: u64,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<()> {
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(
+        &self,
+        desc: &gantry_host_api::swapchain::SwapchainDesc,
+    ) -> GpuResult<gantry_host_api::SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+        self.inner.destroy_swapchain(swapchain);
+    }
+    fn swapchain_info(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+    ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        image: gantry_host_api::swapchain::AcquiredImage,
+    ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
+
+fn make_mock_graphics_pso(
+    host: &Arc<dyn HostGpu>,
+    root_sig: RootSignatureId,
+) -> ComPtr<ID3D12PipelineState> {
+    let spv = [0x0723_0203u32, 0x0001_0300, 0, 1, 0];
+    let tmpl = GraphicsPipelineTemplate {
+        root_signature: root_sig,
+        augmented_root_signature: None,
+        vs_words: Arc::new(spv.to_vec()),
+        ps_words: Arc::new(spv.to_vec()),
+        vertices: Vec::new(),
+        per_instance_slots: Vec::new(),
+        raster: Default::default(),
+        depth: Default::default(),
+        render_targets: vec![gantry_host_api::pipeline::RenderTargetState::new(
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+        )],
+        depth_format: None,
+        sample_count: 1,
+        base_topology: PrimitiveTopology::TriangleList,
+        vertex_subgroup_size: None,
+        fragment_subgroup_size: None,
+        variants: Mutex::new(std::collections::HashMap::new()),
+    };
+    new_graphics_pipeline(Arc::clone(host), tmpl)
+}
+
+fn make_mock_compute_pso(
+    host: &Arc<dyn HostGpu>,
+    root_sig: RootSignatureId,
+) -> ComPtr<ID3D12PipelineState> {
+    let spv = [0x0723_0203u32, 0x0001_0300, 0, 1, 0];
+    let id = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            root_sig,
+            gantry_host_api::pipeline::ShaderDesc::new(
+                ShaderStage::Compute,
+                gantry_host_api::pipeline::ShaderCode::Spirv(&spv),
+                "main",
+            ),
+        ))
+        .expect("mock compute pipeline");
+    new_compute_pipeline(Arc::clone(host), id)
+}
+
+fn make_cmdsig(
+    dev: &ComPtr<ID3D12Device>,
+    byte_stride: u32,
+    args: &[D3D12_INDIRECT_ARGUMENT_DESC],
+    root_sig: *mut c_void,
+) -> *mut c_void {
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        byte_stride,
+        num_argument_descs: args.len() as u32,
+        p_argument_descs: args.as_ptr(),
+        node_mask: 0,
+    };
+    let mut out = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_command_signature)(
+            dev.as_void_ptr(),
+            &desc,
+            root_sig,
+            &IID_ID3D12COMMAND_SIGNATURE,
+            &mut out,
+        )
+    };
+    assert_eq!(hr, S_OK, "CreateCommandSignature must succeed");
+    assert!(!out.is_null());
+    out
+}
+
+fn make_root_sig(dev: &ComPtr<ID3D12Device>, params: Vec<RootParamMeta>) -> *mut c_void {
+    let blob = NyrsRootSignature {
+        parameters: params,
+        static_samplers: Vec::new(),
+    }
+    .encode();
+    let mut out = std::ptr::null_mut();
+    let hr = unsafe {
+        ((*dev.vtbl).create_root_signature)(
+            dev.as_void_ptr(),
+            0,
+            blob.as_ptr().cast(),
+            blob.len(),
+            &IID_ID3D12ROOT_SIGNATURE,
+            &mut out,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    out
+}
+
+fn make_buffer_res(
+    host: &Arc<dyn HostGpu>,
+    size: u64,
+    memory: MemoryClass,
+    indirect: bool,
+    gpu_addr: u64,
+    tracker: &UploadTracker,
+) -> (ComPtr<ID3D12Resource>, BufferId) {
+    let usage = BufferUsage {
+        copy_source: true,
+        copy_dest: memory == MemoryClass::Device,
+        vertex: true,
+        index: true,
+        constant: true,
+        shader_read: true,
+        unordered_access: memory == MemoryClass::Device,
+        indirect,
+    };
+    let desc = BufferDesc::new(size, usage).in_memory(memory);
+    let buf_id = host.create_buffer(&desc).expect("create_buffer");
+    let heap_ty = match memory {
+        MemoryClass::Upload => D3D12_HEAP_TYPE_UPLOAD,
+        MemoryClass::Readback => D3D12_HEAP_TYPE_READBACK,
+        MemoryClass::Device => D3D12_HEAP_TYPE_DEFAULT,
+    };
+    let res = new_resource(
+        Arc::clone(host),
+        ResourceHandle::Buffer(buf_id),
+        D3D12_RESOURCE_DESC::buffer(size, 0),
+        D3D12_HEAP_PROPERTIES::new(heap_ty),
+        D3D12_HEAP_FLAG_NONE,
+        memory,
+        gpu_addr,
+        tracker,
+    );
+    (res, buf_id)
+}
+
+fn arg_simple(ty: u32) -> D3D12_INDIRECT_ARGUMENT_DESC {
+    D3D12_INDIRECT_ARGUMENT_DESC {
+        ty,
+        data: D3D12_INDIRECT_ARGUMENT_UNION::default(),
+    }
+}
+
+#[test]
+fn execute_indirect_single_arg_draw_draw_indexed_mesh_and_replay() {
+    let _guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let dev = create_device(Arc::clone(&host));
+    let tracker = UploadTracker::default();
+    let descs = Arc::new(DescriptorRegistry::new());
+    let addrs = Arc::new(BufferAddressRegistry::default());
+
+    let host_rs = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("root sig");
+    let gfx_pso = make_mock_graphics_pso(&host, host_rs);
+
+    let cl = new_command_list(
+        Arc::clone(&host),
+        descs,
+        addrs,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        gfx_pso.as_void_ptr(),
+    )
+    .expect("cmdlist");
+
+    let (arg_res, arg_id) = make_buffer_res(&host, 256, MemoryClass::Device, true, 0, &tracker);
+    let (cnt_res, cnt_id) = make_buffer_res(&host, 64, MemoryClass::Device, true, 0, &tracker);
+    let arg_base = host.buffer_address(arg_id).expect("arg addr");
+    let cnt_base = host.buffer_address(cnt_id).expect("cnt addr");
+
+    let draw_sig = make_cmdsig(
+        &dev,
+        24,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)],
+        std::ptr::null_mut(),
+    );
+    let indexed_sig = make_cmdsig(
+        &dev,
+        24,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)],
+        std::ptr::null_mut(),
+    );
+    let mesh_sig = make_cmdsig(
+        &dev,
+        16,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)],
+        std::ptr::null_mut(),
+    );
+
+    let before = snapshot_execute_indirect_telemetry();
+    unsafe {
+        let vt = &*cl.vtbl;
+        let cp = cl.as_void_ptr();
+        // 1. Uncounted Draw with custom stride (24) & offset (16).
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            3,
+            arg_res.as_void_ptr(),
+            16,
+            std::ptr::null_mut(),
+            0,
+        );
+        // 2. Counted DrawIndexed with offset 8 & count offset 12.
+        (vt.execute_indirect)(
+            cp,
+            indexed_sig,
+            2,
+            arg_res.as_void_ptr(),
+            8,
+            cnt_res.as_void_ptr(),
+            12,
+        );
+        // 3. Supported DispatchMesh with count buffer.
+        (vt.execute_indirect)(
+            cp,
+            mesh_sig,
+            4,
+            arg_res.as_void_ptr(),
+            32,
+            cnt_res.as_void_ptr(),
+            4,
+        );
+        // 4. Unsupported DispatchMesh returns GpuError::Unsupported -> rejected telemetry, no panic.
+        host_impl
+            .mesh_indirect_unsupported
+            .store(true, Ordering::Release);
+        (vt.execute_indirect)(
+            cp,
+            mesh_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        host_impl
+            .mesh_indirect_unsupported
+            .store(false, Ordering::Release);
+        assert_eq!((vt.close)(cp), S_OK);
+    }
+
+    let delta = snapshot_execute_indirect_telemetry().saturating_sub(before);
+    assert_eq!(delta.draw.recorded, 1);
+    assert_eq!(delta.draw.rejected, 0);
+    assert_eq!(delta.draw_indexed.recorded, 1);
+    assert_eq!(delta.draw_indexed.rejected, 0);
+    assert_eq!(delta.dispatch_mesh.recorded, 1);
+    assert_eq!(delta.dispatch_mesh.rejected, 1);
+
+    let calls = host_impl.take_calls();
+    assert_eq!(calls.len(), 3);
+    assert!(matches!(
+        calls[0],
+        RecordedIndirectCall::DrawIndirect(_, args)
+            if args == IndirectArgs::draws(arg_base + 16, 3).with_stride(24)
+    ));
+    assert!(matches!(
+        calls[1],
+        RecordedIndirectCall::DrawIndexedIndirect(_, args)
+            if args == IndirectArgs::indexed_draws(arg_base + 8, 2).with_stride(24).counted_by(cnt_base + 12)
+    ));
+    assert!(matches!(
+        calls[2],
+        RecordedIndirectCall::DrawMeshTasksIndirect(_, args)
+            if args == IndirectArgs::mesh_draws(arg_base + 32, 4).with_stride(16).counted_by(cnt_base + 4)
+    ));
+
+    // Closed-list resubmission replay must re-emit all 3 indirect operations.
+    let replayed_ids = cl
+        .state
+        .materialize_replay_segments()
+        .expect("materialize_replay_segments");
+    assert_eq!(replayed_ids.len(), 1);
+    let replay_calls = host_impl.take_calls();
+    assert_eq!(replay_calls.len(), 3);
+    assert_eq!(
+        replay_calls[0],
+        RecordedIndirectCall::DrawIndirect(
+            replayed_ids[0],
+            IndirectArgs::draws(arg_base + 16, 3).with_stride(24)
+        )
+    );
+    assert_eq!(
+        replay_calls[1],
+        RecordedIndirectCall::DrawIndexedIndirect(
+            replayed_ids[0],
+            IndirectArgs::indexed_draws(arg_base + 8, 2)
+                .with_stride(24)
+                .counted_by(cnt_base + 12)
+        )
+    );
+    assert_eq!(
+        replay_calls[2],
+        RecordedIndirectCall::DrawMeshTasksIndirect(
+            replayed_ids[0],
+            IndirectArgs::mesh_draws(arg_base + 32, 4)
+                .with_stride(16)
+                .counted_by(cnt_base + 4)
+        )
+    );
+    for id in replayed_ids {
+        host.destroy_command_list(id);
+    }
+
+    unsafe {
+        com_release(mesh_sig);
+        com_release(indexed_sig);
+        com_release(draw_sig);
+    }
+    host.destroy_root_signature(host_rs);
+}
+
+#[test]
+fn execute_indirect_dispatch_routing_fallback_and_replay() {
+    let _guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let dev = create_device(Arc::clone(&host));
+    let tracker = UploadTracker::default();
+    let descs = Arc::new(DescriptorRegistry::new());
+    let addrs = Arc::new(BufferAddressRegistry::default());
+
+    let host_rs = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("root sig");
+    let cs_pso = make_mock_compute_pso(&host, host_rs);
+
+    let cl = new_command_list(
+        Arc::clone(&host),
+        descs,
+        addrs,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        cs_pso.as_void_ptr(),
+    )
+    .expect("cmdlist");
+
+    let (arg_res, arg_id) = make_buffer_res(&host, 256, MemoryClass::Device, true, 0, &tracker);
+    let (cnt_res, cnt_id) = make_buffer_res(&host, 64, MemoryClass::Device, true, 0, &tracker);
+    let arg_base = host.buffer_address(arg_id).expect("arg addr");
+    let cnt_base = host.buffer_address(cnt_id).expect("cnt addr");
+
+    let disp_sig = make_cmdsig(
+        &dev,
+        16,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)],
+        std::ptr::null_mut(),
+    );
+
+    let before = snapshot_execute_indirect_telemetry();
+    unsafe {
+        let vt = &*cl.vtbl;
+        let cp = cl.as_void_ptr();
+        // 1. Single uncounted dispatch -> MUST use `dispatch_indirect`.
+        (vt.execute_indirect)(
+            cp,
+            disp_sig,
+            1,
+            arg_res.as_void_ptr(),
+            16,
+            std::ptr::null_mut(),
+            0,
+        );
+        // 2. Multi uncounted dispatch -> uses `dispatch_indirect_ex`.
+        (vt.execute_indirect)(
+            cp,
+            disp_sig,
+            3,
+            arg_res.as_void_ptr(),
+            32,
+            std::ptr::null_mut(),
+            0,
+        );
+        // 3. Single counted dispatch -> MUST use `dispatch_indirect_ex` (NOT `dispatch_indirect`).
+        (vt.execute_indirect)(
+            cp,
+            disp_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            cnt_res.as_void_ptr(),
+            8,
+        );
+
+        // 4. `dispatch_indirect_ex` returning `Unsupported` WITHOUT count -> per-entry loop.
+        host_impl
+            .dispatch_indirect_ex_unsupported
+            .store(true, Ordering::Release);
+        (vt.execute_indirect)(
+            cp,
+            disp_sig,
+            3,
+            arg_res.as_void_ptr(),
+            64,
+            std::ptr::null_mut(),
+            0,
+        );
+        // 5. `dispatch_indirect_ex` returning `Unsupported` WITH count -> rejected, NO loop!
+        (vt.execute_indirect)(
+            cp,
+            disp_sig,
+            2,
+            arg_res.as_void_ptr(),
+            0,
+            cnt_res.as_void_ptr(),
+            0,
+        );
+        host_impl
+            .dispatch_indirect_ex_unsupported
+            .store(false, Ordering::Release);
+
+        assert_eq!((vt.close)(cp), S_OK);
+    }
+
+    let delta = snapshot_execute_indirect_telemetry().saturating_sub(before);
+    assert_eq!(delta.dispatch.recorded, 4);
+    assert_eq!(delta.dispatch.rejected, 1);
+
+    let calls = host_impl.take_calls();
+    assert_eq!(calls.len(), 6);
+    assert!(matches!(
+        calls[0],
+        RecordedIndirectCall::DispatchIndirect(_, addr) if addr == arg_base + 16
+    ));
+    assert!(matches!(
+        calls[1],
+        RecordedIndirectCall::DispatchIndirectEx(_, args)
+            if args == IndirectArgs::dispatches(arg_base + 32, 3, 16)
+    ));
+    assert!(matches!(
+        calls[2],
+        RecordedIndirectCall::DispatchIndirectEx(_, args)
+            if args == IndirectArgs::dispatches(arg_base, 1, 16).counted_by(cnt_base + 8)
+    ));
+    // Fallback loop emitted 3 individual `dispatch_indirect` calls at 64, 80, 96.
+    assert!(matches!(
+        calls[3],
+        RecordedIndirectCall::DispatchIndirect(_, addr) if addr == arg_base + 64
+    ));
+    assert!(matches!(
+        calls[4],
+        RecordedIndirectCall::DispatchIndirect(_, addr) if addr == arg_base + 80
+    ));
+    assert!(matches!(
+        calls[5],
+        RecordedIndirectCall::DispatchIndirect(_, addr) if addr == arg_base + 96
+    ));
+
+    // Replay closed list and confirm all 6 ops replay identically.
+    let replayed = cl.state.materialize_replay_segments().expect("replay");
+    assert_eq!(replayed.len(), 1);
+    let replay_calls = host_impl.take_calls();
+    assert_eq!(replay_calls.len(), 6);
+    assert_eq!(
+        replay_calls[0],
+        RecordedIndirectCall::DispatchIndirect(replayed[0], arg_base + 16)
+    );
+    assert_eq!(
+        replay_calls[1],
+        RecordedIndirectCall::DispatchIndirectEx(
+            replayed[0],
+            IndirectArgs::dispatches(arg_base + 32, 3, 16)
+        )
+    );
+    assert_eq!(
+        replay_calls[2],
+        RecordedIndirectCall::DispatchIndirectEx(
+            replayed[0],
+            IndirectArgs::dispatches(arg_base, 1, 16).counted_by(cnt_base + 8)
+        )
+    );
+    assert_eq!(
+        replay_calls[3],
+        RecordedIndirectCall::DispatchIndirect(replayed[0], arg_base + 64)
+    );
+    assert_eq!(
+        replay_calls[4],
+        RecordedIndirectCall::DispatchIndirect(replayed[0], arg_base + 80)
+    );
+    assert_eq!(
+        replay_calls[5],
+        RecordedIndirectCall::DispatchIndirect(replayed[0], arg_base + 96)
+    );
+    for id in replayed {
+        host.destroy_command_list(id);
+    }
+
+    unsafe { com_release(disp_sig) };
+    host.destroy_root_signature(host_rs);
+}
+
+#[test]
+fn execute_indirect_uses_host_buffer_address_with_offset_and_flushes_upload_before_record() {
+    let _guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let dev = create_device(Arc::clone(&host));
+    let tracker = UploadTracker::default();
+    let descs = Arc::new(DescriptorRegistry::new());
+    let addrs = Arc::new(BufferAddressRegistry::default());
+    let host_rs = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("root sig");
+    let gfx_pso = make_mock_graphics_pso(&host, host_rs);
+
+    let cl = new_command_list(
+        Arc::clone(&host),
+        descs,
+        addrs,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        gfx_pso.as_void_ptr(),
+    )
+    .expect("cmdlist");
+
+    // 1. Aliased buffer with non-zero `host_buffer_offset` (64) and decoy guest VA (`0x7FFF_1234_0000`).
+    let slab_id = host
+        .create_buffer(
+            &BufferDesc::new(
+                512,
+                BufferUsage {
+                    indirect: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("slab");
+    let slab_base = host.buffer_address(slab_id).expect("slab addr");
+    let decoy_guest_va = 0x7FFF_1234_0000u64;
+    let aliased_res = new_resource_with_aliased_host_import(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(slab_id),
+        64,
+        D3D12_RESOURCE_DESC::buffer(128, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Upload,
+        decoy_guest_va,
+        &tracker,
+        0x1000,
+        Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>,
+    );
+
+    // 2. Persistently mapped Upload buffer (`Map` without `Unmap`): flush MUST push shadow bytes
+    // into `upload_id` BEFORE `host.draw_indirect` runs.
+    let (upload_res, upload_id) =
+        make_buffer_res(&host, 64, MemoryClass::Upload, true, 0, &tracker);
+    let upload_base = host.buffer_address(upload_id).expect("upload addr");
+    let draw_words = [3u32, 1u32, 0u32, 0u32];
+    unsafe {
+        let rvt = &*upload_res.vtbl;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (rvt.map)(upload_res.as_void_ptr(), 0, std::ptr::null(), &mut ptr),
+            S_OK
+        );
+        std::ptr::copy_nonoverlapping(draw_words.as_ptr().cast::<u8>(), ptr.cast::<u8>(), 16);
+        // Intentionally NOT unmapped yet: `ExecuteIndirect` must call `flush_upload_if_mapped`.
+    }
+    *host_impl
+        .watch_buffer_on_draw_indirect
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some((upload_id, 16));
+
+    // 3. Upload buffer lacking `indirect: true` triggers scratch staging fallback when host enforces it.
+    let (non_ind_res, _) = make_buffer_res(&host, 64, MemoryClass::Upload, false, 0, &tracker);
+    unsafe {
+        let rvt = &*non_ind_res.vtbl;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (rvt.map)(non_ind_res.as_void_ptr(), 0, std::ptr::null(), &mut ptr),
+            S_OK
+        );
+        std::ptr::copy_nonoverlapping(draw_words.as_ptr().cast::<u8>(), ptr.cast::<u8>(), 16);
+        (rvt.unmap)(non_ind_res.as_void_ptr(), 0, std::ptr::null());
+    }
+
+    let draw_sig = make_cmdsig(
+        &dev,
+        16,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)],
+        std::ptr::null_mut(),
+    );
+    unsafe {
+        let vt = &*cl.vtbl;
+        let cp = cl.as_void_ptr();
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            1,
+            aliased_res.as_void_ptr(),
+            16,
+            std::ptr::null_mut(),
+            0,
+        );
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            1,
+            upload_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        host_impl
+            .enforce_indirect_usage
+            .store(true, Ordering::Release);
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            1,
+            non_ind_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        host_impl
+            .enforce_indirect_usage
+            .store(false, Ordering::Release);
+        assert_eq!((vt.close)(cp), S_OK);
+    }
+
+    let calls = host_impl.take_calls();
+    assert_eq!(calls.len(), 3);
+    // Call 0 used `slab_base + host_buffer_offset(64) + offset(16)`, NEVER `decoy_guest_va`!
+    assert!(matches!(
+        calls[0],
+        RecordedIndirectCall::DrawIndirect(_, args)
+            if args.address == slab_base + 64 + 16 && args.address != decoy_guest_va + 16
+    ));
+    // Call 1 used `upload_base` and saw the flushed shadow bytes at draw time.
+    assert!(matches!(
+        calls[1],
+        RecordedIndirectCall::DrawIndirect(_, args) if args.address == upload_base
+    ));
+    let snap = host_impl
+        .snapshot_at_draw_indirect
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .expect("watched upload snapshot");
+    let expected_bytes: Vec<u8> = draw_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(snap.1, expected_bytes);
+    // Call 2 staged into a scratch indirect buffer retained on the command list.
+    assert!(cl.state.has_scratch_buffers());
+    assert!(matches!(
+        calls[2],
+        RecordedIndirectCall::DrawIndirect(_, args) if args.count == 1 && args.stride == 16
+    ));
+
+    // Unmap upload_res cleanly before drop.
+    unsafe {
+        ((*upload_res.vtbl).unmap)(upload_res.as_void_ptr(), 0, std::ptr::null());
+        com_release(draw_sig);
+    }
+    drop(aliased_res);
+    host.destroy_buffer(slab_id);
+    host.destroy_root_signature(host_rs);
+}
+
+#[test]
+fn execute_indirect_xbox_ext_0x69_and_dispatch_rays_are_bounded_rejected_telemetry() {
+    let _guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let xbox_dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    let tracker = UploadTracker::default();
+    let descs = Arc::new(DescriptorRegistry::new());
+    let addrs = Arc::new(BufferAddressRegistry::default());
+    let dual = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+
+    let cl = new_xbox_command_list(
+        Arc::clone(&host),
+        descs,
+        addrs,
+        dual,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cmdlist");
+    let (arg_res, _) = make_buffer_res(&host, 256, MemoryClass::Device, true, 0, &tracker);
+
+    let ext_sig = make_cmdsig(
+        &xbox_dev,
+        12,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105)],
+        std::ptr::null_mut(),
+    );
+    let rays_sig = make_cmdsig(
+        &xbox_dev,
+        104,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS)],
+        std::ptr::null_mut(),
+    );
+
+    let before = snapshot_execute_indirect_telemetry();
+    // Call through Xbox vtable slot 61 (`ID3D12XboxGraphicsCommandListVtbl::execute_indirect`).
+    let xvt = unsafe { &*(cl.vtbl as *const _ as *const ID3D12XboxGraphicsCommandListVtbl) };
+    unsafe {
+        (xvt.execute_indirect)(
+            cl.as_void_ptr(),
+            ext_sig,
+            2,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        (xvt.execute_indirect)(
+            cl.as_void_ptr(),
+            rays_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert_eq!((xvt.close)(cl.as_void_ptr()), S_OK);
+    }
+
+    let delta = snapshot_execute_indirect_telemetry().saturating_sub(before);
+    assert_eq!(delta.xbox_ext.recorded, 0);
+    assert_eq!(delta.xbox_ext.rejected, 1);
+    assert_eq!(delta.dispatch_rays.recorded, 0);
+    assert_eq!(delta.dispatch_rays.rejected, 1);
+    assert!(host_impl.take_calls().is_empty());
+
+    // Trace formatters stay privacy-safe (no pointers/paths/addresses).
+    let ext_line = format_cmdlist_execute_indirect_xbox_ext_trace(0x69, 2, false);
+    assert_eq!(
+        ext_line,
+        "[nyxia-d3d12] cmdlist_execute_indirect_rejected kind=xbox_ext reason=unsupported_xbox_ext_action ty=0x69 max_command_count=2 has_count_buffer=false"
+    );
+    let rec_line = format_cmdlist_execute_indirect_recorded_trace(
+        ExecuteIndirectActionKind::Draw,
+        4,
+        true,
+        false,
+    );
+    assert_eq!(
+        rec_line,
+        "[nyxia-d3d12] cmdlist_execute_indirect_recorded kind=draw max_command_count=4 has_count_buffer=true multi_arg=false"
+    );
+    let rej_line = format_cmdlist_execute_indirect_rejected_trace(
+        ExecuteIndirectActionKind::DispatchRays,
+        "unsupported_dispatch_rays",
+        1,
+        false,
+    );
+    assert_eq!(
+        rej_line,
+        "[nyxia-d3d12] cmdlist_execute_indirect_rejected kind=dispatch_rays reason=unsupported_dispatch_rays max_command_count=1 has_count_buffer=false"
+    );
+
+    unsafe {
+        com_release(rays_sig);
+        com_release(ext_sig);
+    }
+}
+
+#[test]
+fn execute_indirect_multi_arg_cpu_expansion_and_fail_closed_cases() {
+    let _guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let dev = create_device(Arc::clone(&host));
+    let tracker = UploadTracker::default();
+    let descs = Arc::new(DescriptorRegistry::new());
+    let addrs = Arc::new(BufferAddressRegistry::default());
+
+    // Graphics root signature: param 0 = 4 constants, param 1 = root CBV.
+    let rs_ptr = make_root_sig(
+        &dev,
+        vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 4,
+            },
+            RootParamMeta::Cbv {
+                shader_register: 1,
+                register_space: 0,
+            },
+        ],
+    );
+    let rs_id = unsafe {
+        (*(rs_ptr as *const crate::root_sig::ID3D12RootSignature))
+            .state
+            .id
+    };
+    let gfx_pso = make_mock_graphics_pso(&host, rs_id);
+    let cs_pso = make_mock_compute_pso(&host, rs_id);
+
+    // Backing buffers for VB, IB, CBV referenced inside the indirect argument entries.
+    let (_vb_res, vb_id) = make_buffer_res(&host, 256, MemoryClass::Device, false, 0, &tracker);
+    let vb_addr = host.buffer_address(vb_id).expect("vb addr");
+    addrs.insert(vb_addr, 256, vb_id);
+
+    let (_ib_res, ib_id) = make_buffer_res(&host, 128, MemoryClass::Device, false, 0, &tracker);
+    let ib_addr = host.buffer_address(ib_id).expect("ib addr");
+    addrs.insert(ib_addr, 128, ib_id);
+
+    let (_cbv_res, cbv_id) = make_buffer_res(&host, 512, MemoryClass::Device, false, 0, &tracker);
+    let cbv_addr = host.buffer_address(cbv_id).expect("cbv addr");
+    addrs.insert(cbv_addr, 512, cbv_id);
+
+    // Graphics multi-arg signature: VB(0) + IB + Constant(p0, off0, 2) + IncConstant(p0, off2) + CBV(p1) + DrawIndexed.
+    // Payload size = 16 + 16 + 8 + 0 + 8 + 20 = 68 bytes; stride = 72 bytes.
+    let gfx_args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            ty: D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW,
+            data: D3D12_INDIRECT_ARGUMENT_UNION {
+                vertex_buffer: D3D12_INDIRECT_ARGUMENT_VERTEX_BUFFER { slot: 0 },
+            },
+        },
+        arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW),
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            ty: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            data: D3D12_INDIRECT_ARGUMENT_UNION {
+                constant: D3D12_INDIRECT_ARGUMENT_CONSTANT {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 0,
+                    num_32bit_values_to_set: 2,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            ty: D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT,
+            data: D3D12_INDIRECT_ARGUMENT_UNION {
+                incrementing_constant: D3D12_INDIRECT_ARGUMENT_INCREMENTING_CONSTANT {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 2,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            ty: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
+            data: D3D12_INDIRECT_ARGUMENT_UNION {
+                constant_buffer_view: D3D12_INDIRECT_ARGUMENT_ROOT_DESCRIPTOR {
+                    root_parameter_index: 1,
+                },
+            },
+        },
+        arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED),
+    ];
+    let gfx_sig = make_cmdsig(&dev, 72, &gfx_args, rs_ptr);
+
+    // Populate two entries into a host-visible Upload argument buffer (still mapped to test flush!).
+    let (upload_arg, _) = make_buffer_res(&host, 256, MemoryClass::Upload, true, 0, &tracker);
+    let (gpu_only_arg, _) = make_buffer_res(&host, 256, MemoryClass::Device, true, 0, &tracker);
+    let (cnt_res, _) = make_buffer_res(&host, 64, MemoryClass::Device, true, 0, &tracker);
+
+    let mut payload = [0u8; 72 * 2];
+    for entry in 0..2u32 {
+        let base = (entry as usize) * 72;
+        let vb_loc = vb_addr + u64::from(entry) * 32;
+        let ib_loc = ib_addr + u64::from(entry) * 16;
+        let cbv_loc = cbv_addr + u64::from(entry) * 256;
+        payload[base..base + 8].copy_from_slice(&vb_loc.to_le_bytes());
+        payload[base + 8..base + 12].copy_from_slice(&64u32.to_le_bytes());
+        payload[base + 12..base + 16].copy_from_slice(&16u32.to_le_bytes());
+        payload[base + 16..base + 24].copy_from_slice(&ib_loc.to_le_bytes());
+        payload[base + 24..base + 28].copy_from_slice(&24u32.to_le_bytes());
+        payload[base + 28..base + 32].copy_from_slice(&DXGI_FORMAT_R32_UINT.to_le_bytes());
+        payload[base + 32..base + 36].copy_from_slice(&(100 + entry).to_le_bytes());
+        payload[base + 36..base + 40].copy_from_slice(&(200 + entry).to_le_bytes());
+        payload[base + 40..base + 48].copy_from_slice(&cbv_loc.to_le_bytes());
+        // DrawIndexedArgs: index_count, instance_count, first_index, base_vertex, first_instance
+        payload[base + 48..base + 52].copy_from_slice(&(3 + entry * 3).to_le_bytes());
+        payload[base + 52..base + 56].copy_from_slice(&1u32.to_le_bytes());
+        payload[base + 56..base + 60].copy_from_slice(&0u32.to_le_bytes());
+        payload[base + 60..base + 64].copy_from_slice(&(-1i32 + entry as i32).to_le_bytes());
+        payload[base + 64..base + 68].copy_from_slice(&entry.to_le_bytes());
+    }
+    unsafe {
+        let rvt = &*upload_arg.vtbl;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (rvt.map)(upload_arg.as_void_ptr(), 0, std::ptr::null(), &mut ptr),
+            S_OK
+        );
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.cast::<u8>(), payload.len());
+    }
+
+    let cl = new_command_list(
+        Arc::clone(&host),
+        Arc::clone(&dev.state.descriptors),
+        Arc::clone(&addrs),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        gfx_pso.as_void_ptr(),
+    )
+    .expect("gfx cmdlist");
+
+    // Bind a real RTV so `ensure_pass_open` opens a render pass for `MockHost::draw_indexed`.
+    let (rtv_heap, rt_tex, rtv_handle) = unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+        let mut rtv_heap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_descriptor_heap)(
+                dp,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    num_descriptors: 1,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    node_mask: 0,
+                },
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut rtv_heap,
+            ),
+            S_OK
+        );
+        let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+        let mut rt_tex: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::texture_2d(
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    16,
+                    16,
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ),
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut rt_tex,
+            ),
+            S_OK
+        );
+        let rtv_vt = &*(*(rtv_heap as *const crate::heap::ID3D12DescriptorHeap)).vtbl;
+        let rtv_handle = (rtv_vt.get_cpu_handle)(rtv_heap);
+        (dvt.create_render_target_view)(dp, rt_tex, std::ptr::null(), rtv_handle);
+        (rtv_heap, rt_tex, rtv_handle)
+    };
+
+    let before = snapshot_execute_indirect_telemetry();
+    unsafe {
+        let vt = &*cl.vtbl;
+        let cp = cl.as_void_ptr();
+        (vt.om_set_render_targets)(cp, 1, &rtv_handle, 1, std::ptr::null());
+        (vt.set_graphics_root_signature)(cp, rs_ptr);
+
+        // Fail-closed 1: GPU-only buffer for multi-arg signature -> rejected, zero host calls.
+        (vt.execute_indirect)(
+            cp,
+            gfx_sig,
+            2,
+            gpu_only_arg.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        // Fail-closed 2: count buffer present on multi-arg signature -> rejected, zero host calls.
+        (vt.execute_indirect)(
+            cp,
+            gfx_sig,
+            2,
+            upload_arg.as_void_ptr(),
+            0,
+            cnt_res.as_void_ptr(),
+            0,
+        );
+        assert!(host_impl.take_calls().is_empty());
+
+        // Accepted: host-visible uncounted multi-arg expansion!
+        (vt.execute_indirect)(
+            cp,
+            gfx_sig,
+            2,
+            upload_arg.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert_eq!((vt.close)(cp), S_OK);
+    }
+
+    let delta = snapshot_execute_indirect_telemetry().saturating_sub(before);
+    assert_eq!(delta.draw_indexed.rejected, 2);
+    assert_eq!(delta.draw_indexed.recorded, 1);
+
+    let calls = host_impl.take_calls();
+    let draws: Vec<DrawIndexedArgs> = calls
+        .iter()
+        .filter_map(|c| match *c {
+            RecordedIndirectCall::DrawIndexed(_, args) => Some(args),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        draws,
+        vec![
+            DrawIndexedArgs {
+                index_count: 3,
+                instance_count: 1,
+                first_index: 0,
+                base_vertex: -1,
+                first_instance: 0,
+            },
+            DrawIndexedArgs {
+                index_count: 6,
+                instance_count: 1,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 1,
+            },
+        ]
+    );
+    let root_consts: Vec<Vec<u32>> = calls
+        .iter()
+        .filter_map(|c| match c {
+            RecordedIndirectCall::SetRootConstants(_, 0, words) => Some(words.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        root_consts,
+        vec![vec![100, 200, 0, 0], vec![101, 201, 1, 0]]
+    );
+    let root_descs: Vec<GpuAddress> = calls
+        .iter()
+        .filter_map(|c| match *c {
+            RecordedIndirectCall::SetRootDescriptor(_, d) if d.parameter == 1 => Some(d.address),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(root_descs, vec![cbv_addr, cbv_addr + 256]);
+
+    // Verify closed-list replay re-emits the expanded graphics draw sequence.
+    let replayed_gfx = cl.state.materialize_replay_segments().expect("replay gfx");
+    let replayed_draws: Vec<DrawIndexedArgs> = host_impl
+        .take_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            RecordedIndirectCall::DrawIndexed(_, args) => Some(args),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replayed_draws, draws);
+    for id in replayed_gfx {
+        host.destroy_command_list(id);
+    }
+
+    // Compute multi-arg CPU expansion (Constant + IncrementingConstant + Dispatch), including zero dispatch skip.
+    let cs_args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            ty: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            data: D3D12_INDIRECT_ARGUMENT_UNION {
+                constant: D3D12_INDIRECT_ARGUMENT_CONSTANT {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 0,
+                    num_32bit_values_to_set: 1,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            ty: D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT,
+            data: D3D12_INDIRECT_ARGUMENT_UNION {
+                incrementing_constant: D3D12_INDIRECT_ARGUMENT_INCREMENTING_CONSTANT {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 1,
+                },
+            },
+        },
+        arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH),
+    ];
+    let cs_sig = make_cmdsig(&dev, 16, &cs_args, rs_ptr);
+    let (cs_arg_buf, _) = make_buffer_res(&host, 64, MemoryClass::Upload, true, 0, &tracker);
+    let mut cs_bytes = Vec::new();
+    // Entry 0: const=42, dispatch=(2,1,1)
+    for w in [42u32, 2, 1, 1] {
+        cs_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    // Entry 1: const=99, dispatch=(0,1,1) -> zero-group dispatch skipped cleanly
+    for w in [99u32, 0, 1, 1] {
+        cs_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    // Entry 2: const=77, dispatch=(4,2,1)
+    for w in [77u32, 4, 2, 1] {
+        cs_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    unsafe {
+        let rvt = &*cs_arg_buf.vtbl;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (rvt.map)(cs_arg_buf.as_void_ptr(), 0, std::ptr::null(), &mut ptr),
+            S_OK
+        );
+        std::ptr::copy_nonoverlapping(cs_bytes.as_ptr(), ptr.cast::<u8>(), cs_bytes.len());
+        (rvt.unmap)(cs_arg_buf.as_void_ptr(), 0, std::ptr::null());
+    }
+    let cs_cl = new_command_list(
+        Arc::clone(&host),
+        descs,
+        addrs,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        cs_pso.as_void_ptr(),
+    )
+    .expect("cs cmdlist");
+    unsafe {
+        let vt = &*cs_cl.vtbl;
+        let cp = cs_cl.as_void_ptr();
+        (vt.set_compute_root_signature)(cp, rs_ptr);
+        (vt.execute_indirect)(
+            cp,
+            cs_sig,
+            3,
+            cs_arg_buf.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert_eq!((vt.close)(cp), S_OK);
+    }
+    let cs_calls = host_impl.take_calls();
+    let dispatches: Vec<DispatchArgs> = cs_calls
+        .iter()
+        .filter_map(|c| match *c {
+            RecordedIndirectCall::Dispatch(_, args) => Some(args),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dispatches,
+        vec![DispatchArgs::new(2, 1, 1), DispatchArgs::new(4, 2, 1)]
+    );
+    let cs_consts: Vec<Vec<u32>> = cs_calls
+        .iter()
+        .filter_map(|c| match c {
+            RecordedIndirectCall::SetRootConstants(_, 0, w) => Some(w.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cs_consts, vec![vec![42, 0, 0, 0], vec![77, 2, 0, 0]]);
+
+    unsafe {
+        ((*upload_arg.vtbl).unmap)(upload_arg.as_void_ptr(), 0, std::ptr::null());
+        com_release(rt_tex);
+        com_release(rtv_heap);
+        com_release(cs_sig);
+        com_release(gfx_sig);
+        com_release(rs_ptr);
+    }
+}
+
+#[test]
+fn execute_indirect_rejects_invalid_null_oob_unaligned_closed_and_handles_zero_count() {
+    let _guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let dev = create_device(Arc::clone(&host));
+    let tracker = UploadTracker::default();
+    let descs = Arc::new(DescriptorRegistry::new());
+    let addrs = Arc::new(BufferAddressRegistry::default());
+    let host_rs = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("root sig");
+    let gfx_pso = make_mock_graphics_pso(&host, host_rs);
+
+    let cl_no_pso = new_command_list(
+        Arc::clone(&host),
+        Arc::clone(&descs),
+        Arc::clone(&addrs),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("cmdlist no pso");
+    let cl = new_command_list(
+        Arc::clone(&host),
+        descs,
+        addrs,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        gfx_pso.as_void_ptr(),
+    )
+    .expect("cmdlist");
+
+    let (arg_res, _) = make_buffer_res(&host, 32, MemoryClass::Device, true, 0, &tracker);
+    let (cnt_res, _) = make_buffer_res(&host, 8, MemoryClass::Device, true, 0, &tracker);
+    let tex_id = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            gantry_host_api::resource::TextureUsage {
+                sampled: true,
+                ..gantry_host_api::resource::TextureUsage::NONE
+            },
+        ))
+        .expect("tex");
+    let tex_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id: tex_id,
+            format: gantry_host_api::resource::Format::R8G8B8A8Unorm,
+        },
+        D3D12_RESOURCE_DESC::texture_2d(DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &tracker,
+    );
+
+    let draw_sig = make_cmdsig(
+        &dev,
+        20,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)],
+        std::ptr::null_mut(),
+    );
+    let bogus = 0xDEAD_BEEFusize as *mut c_void;
+
+    let before = snapshot_execute_indirect_telemetry();
+    unsafe {
+        let vt = &*cl.vtbl;
+        let cp = cl.as_void_ptr();
+
+        // Null & bogus command list pointers (never dereferenced).
+        (vt.execute_indirect)(
+            std::ptr::null_mut(),
+            draw_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        (vt.execute_indirect)(
+            bogus,
+            draw_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        // Null & bogus command signature pointers.
+        (vt.execute_indirect)(
+            cp,
+            std::ptr::null_mut(),
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        (vt.execute_indirect)(
+            cp,
+            bogus,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        // Null, bogus, and texture argument buffers.
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        (vt.execute_indirect)(cp, draw_sig, 1, bogus, 0, std::ptr::null_mut(), 0);
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            1,
+            tex_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        // Bogus, texture, unaligned, OOB, and overflowing count buffer.
+        (vt.execute_indirect)(cp, draw_sig, 1, arg_res.as_void_ptr(), 0, bogus, 0);
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            tex_res.as_void_ptr(),
+            0,
+        );
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            cnt_res.as_void_ptr(),
+            2,
+        );
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            cnt_res.as_void_ptr(),
+            6,
+        );
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            cnt_res.as_void_ptr(),
+            u64::MAX,
+        );
+        // OOB argument span: stride=20, count=2 -> needs 20*1 + 16 = 36 > 32!
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            2,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        // Overflowing argument offset & count.
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            1,
+            arg_res.as_void_ptr(),
+            u64::MAX,
+            std::ptr::null_mut(),
+            0,
+        );
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            u32::MAX,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        // Unaligned argument offset (2).
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            1,
+            arg_res.as_void_ptr(),
+            2,
+            std::ptr::null_mut(),
+            0,
+        );
+        // Missing graphics PSO.
+        (vt.execute_indirect)(
+            cl_no_pso.as_void_ptr(),
+            draw_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+
+        // Clean no-op: max_command_count == 0 (valid inputs -> NOT rejected, NOT recorded).
+        let before_zero = snapshot_execute_indirect_telemetry();
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            0,
+            arg_res.as_void_ptr(),
+            0,
+            cnt_res.as_void_ptr(),
+            0,
+        );
+        let zero_delta = snapshot_execute_indirect_telemetry().saturating_sub(before_zero);
+        assert_eq!(zero_delta.draw.recorded, 0);
+        assert_eq!(zero_delta.draw.rejected, 0);
+
+        // Close still succeeds (invalid calls never poison `Close`).
+        assert_eq!((vt.close)(cp), S_OK);
+        // Closed command list rejects even valid arguments.
+        (vt.execute_indirect)(
+            cp,
+            draw_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+
+    let delta = snapshot_execute_indirect_telemetry().saturating_sub(before);
+    assert_eq!(delta.unknown.rejected, 4);
+    assert_eq!(delta.draw.rejected, 14);
+    assert_eq!(delta.draw.recorded, 0);
+    assert!(host_impl.take_calls().is_empty());
+
+    unsafe { com_release(draw_sig) };
+    host.destroy_root_signature(host_rs);
+}
+
+// ── Vulkan / Lavapipe end-to-end tests ───────────────────────────────────────
+
+fn try_create_vk_host() -> Option<Arc<dyn HostGpu>> {
+    let ctx = Context::new(true, None, None).ok()?;
+    let vk_host = VkHost::new(ctx).ok()?;
+    if !vk_host.features().indirect_draws {
+        return None;
+    }
+    Some(Arc::new(vk_host) as Arc<dyn HostGpu>)
+}
+
+fn build_dxbc_sig(elements: &[(&str, u32, u32, u32, u32, u8)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(elements.len() as u32).to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    let str_base = 8 + elements.len() * 24;
+    let mut strings = Vec::new();
+    for &(name, sem_idx, sys_val, comp_ty, reg, mask) in elements {
+        let name_off = str_base + strings.len();
+        strings.extend_from_slice(name.as_bytes());
+        strings.push(0);
+        out.extend_from_slice(&(name_off as u32).to_le_bytes());
+        out.extend_from_slice(&sem_idx.to_le_bytes());
+        out.extend_from_slice(&sys_val.to_le_bytes());
+        out.extend_from_slice(&comp_ty.to_le_bytes());
+        out.extend_from_slice(&reg.to_le_bytes());
+        out.push(mask);
+        out.push(mask);
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out.extend_from_slice(&strings);
+    out
+}
+
+fn build_dxbc_blob(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let header_size = 32 + chunks.len() * 4;
+    let mut offsets = Vec::with_capacity(chunks.len());
+    let mut cursor = header_size;
+    for (_, payload) in chunks {
+        offsets.push(cursor as u32);
+        cursor += 8 + payload.len();
+    }
+    let mut out = Vec::with_capacity(cursor);
+    out.extend_from_slice(b"DXBC");
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(cursor as u32).to_le_bytes());
+    out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for off in offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    for (fourcc, payload) in chunks {
+        out.extend_from_slice(*fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+    out
+}
+
+fn build_shex_stream(prog_type: u16, body_words: &[u32]) -> Vec<u8> {
+    let ver = (u32::from(prog_type) << 16) | (5 << 4);
+    let total_dwords = (2 + body_words.len()) as u32;
+    let mut out = Vec::with_capacity(total_dwords as usize * 4);
+    out.extend_from_slice(&ver.to_le_bytes());
+    out.extend_from_slice(&total_dwords.to_le_bytes());
+    for w in body_words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn sm_op_mask(reg_type: u32, mask: u8, reg: u32) -> [u32; 2] {
+    [
+        2 | (u32::from(mask) << 4) | (reg_type << 12) | (1 << 20),
+        reg,
+    ]
+}
+
+fn sm_op_swiz(reg_type: u32, reg: u32) -> [u32; 2] {
+    [
+        2 | (1 << 2) | (0xE4 << 4) | (reg_type << 12) | (1 << 20),
+        reg,
+    ]
+}
+
+fn sm_inst_words(opcode: u16, extra_bits: u32, ops: &[u32]) -> Vec<u32> {
+    let len = (1 + ops.len()) as u32;
+    let mut w = vec![u32::from(opcode) | extra_bits | (len << 24)];
+    w.extend_from_slice(ops);
+    w
+}
+
+fn build_pos_color_dxbc() -> (Vec<u8>, Vec<u8>) {
+    let vs_isgn = build_dxbc_sig(&[("POSITION", 0, 0, 3, 0, 0xF), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    let vs_osgn = build_dxbc_sig(&[("SV_Position", 0, 1, 3, 0, 0xF), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    let mut vs_body = Vec::new();
+    vs_body.extend(sm_inst_words(0x5F, 0, &sm_op_mask(1, 0xF, 0)));
+    vs_body.extend(sm_inst_words(0x5F, 0, &sm_op_mask(1, 0xF, 1)));
+    vs_body.extend(sm_inst_words(
+        0x67,
+        0,
+        &[sm_op_mask(2, 0xF, 0)[0], sm_op_mask(2, 0xF, 0)[1], 1],
+    ));
+    vs_body.extend(sm_inst_words(0x65, 0, &sm_op_mask(2, 0xF, 1)));
+    vs_body.extend(sm_inst_words(
+        0x36,
+        0,
+        &[
+            sm_op_mask(2, 0xF, 0)[0],
+            sm_op_mask(2, 0xF, 0)[1],
+            sm_op_swiz(1, 0)[0],
+            sm_op_swiz(1, 0)[1],
+        ],
+    ));
+    vs_body.extend(sm_inst_words(
+        0x36,
+        0,
+        &[
+            sm_op_mask(2, 0xF, 1)[0],
+            sm_op_mask(2, 0xF, 1)[1],
+            sm_op_swiz(1, 1)[0],
+            sm_op_swiz(1, 1)[1],
+        ],
+    ));
+    vs_body.extend(sm_inst_words(0x3E, 0, &[]));
+    let vs_dxbc = build_dxbc_blob(&[
+        (b"ISGN", &vs_isgn),
+        (b"OSGN", &vs_osgn),
+        (b"SHEX", &build_shex_stream(1, &vs_body)),
+    ]);
+
+    let ps_isgn = build_dxbc_sig(&[("SV_Position", 0, 1, 3, 0, 0xF), ("COLOR", 0, 0, 3, 1, 0xF)]);
+    let ps_osgn = build_dxbc_sig(&[("SV_Target", 0, 0, 3, 0, 0xF)]);
+    let mut ps_body = Vec::new();
+    ps_body.extend(sm_inst_words(0x62, 2 << 11, &sm_op_mask(1, 0xF, 1)));
+    ps_body.extend(sm_inst_words(0x65, 0, &sm_op_mask(2, 0xF, 0)));
+    ps_body.extend(sm_inst_words(
+        0x36,
+        0,
+        &[
+            sm_op_mask(2, 0xF, 0)[0],
+            sm_op_mask(2, 0xF, 0)[1],
+            sm_op_swiz(1, 1)[0],
+            sm_op_swiz(1, 1)[1],
+        ],
+    ));
+    ps_body.extend(sm_inst_words(0x3E, 0, &[]));
+    let ps_dxbc = build_dxbc_blob(&[
+        (b"ISGN", &ps_isgn),
+        (b"OSGN", &ps_osgn),
+        (b"SHEX", &build_shex_stream(0, &ps_body)),
+    ]);
+    (vs_dxbc, ps_dxbc)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkVertex {
+    pos: [f32; 4],
+    color: [f32; 4],
+}
+
+unsafe fn create_pos_color_pso(dev: &ComPtr<ID3D12Device>) -> (*mut c_void, *mut c_void) {
+    let (vs_dxbc, ps_dxbc) = build_pos_color_dxbc();
+    let dvt = unsafe { &*dev.vtbl };
+    let dp = dev.as_void_ptr();
+
+    let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+        num_parameters: 0,
+        p_parameters: std::ptr::null(),
+        num_static_samplers: 0,
+        p_static_samplers: std::ptr::null(),
+        flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+    };
+    let mut rs_blob: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_serialize_root_signature(
+                &rs_desc,
+                D3D_ROOT_SIGNATURE_VERSION_1_0,
+                &mut rs_blob,
+                std::ptr::null_mut(),
+            )
+        },
+        S_OK
+    );
+    let blob_vt = unsafe { &*(*(rs_blob as *const crate::blob::ID3DBlob)).vtbl };
+    let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_root_signature)(
+                dp,
+                0,
+                (blob_vt.get_buffer_pointer)(rs_blob),
+                (blob_vt.get_buffer_size)(rs_blob),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            )
+        },
+        S_OK
+    );
+    unsafe { com_release(rs_blob) };
+
+    let input_elems = [
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"POSITION".as_ptr().cast::<u8>(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            semantic_name: c"COLOR".as_ptr().cast::<u8>(),
+            semantic_index: 0,
+            format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            input_slot: 0,
+            aligned_byte_offset: 16,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        },
+    ];
+    let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        root_signature: rs_ptr,
+        vs: D3D12_SHADER_BYTECODE {
+            shader_bytecode: vs_dxbc.as_ptr().cast(),
+            byte_length: vs_dxbc.len(),
+        },
+        ps: D3D12_SHADER_BYTECODE {
+            shader_bytecode: ps_dxbc.as_ptr().cast(),
+            byte_length: ps_dxbc.len(),
+        },
+        blend_state: Default::default(),
+        sample_mask: u32::MAX,
+        rasterizer_state: Default::default(),
+        depth_stencil_state: Default::default(),
+        input_layout: D3D12_INPUT_LAYOUT_DESC {
+            input_element_descs: input_elems.as_ptr(),
+            num_elements: input_elems.len() as u32,
+        },
+        primitive_topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        num_render_targets: 1,
+        rtv_formats: [DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 0, 0, 0, 0, 0],
+        dsv_format: 0,
+        sample_desc: DXGI_SAMPLE_DESC {
+            count: 1,
+            quality: 0,
+        },
+        node_mask: 0,
+        flags: 0,
+    };
+    pso_desc.blend_state.render_target[0].render_target_write_mask = 0xF;
+    pso_desc.rasterizer_state.cull_mode = 1; // D3D12_CULL_MODE_NONE
+
+    let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_graphics_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            )
+        },
+        S_OK
+    );
+    (rs_ptr, pso_ptr)
+}
+
+unsafe fn create_committed_buf(
+    dev: &ComPtr<ID3D12Device>,
+    heap_type: u32,
+    bytes: u64,
+    flags: u32,
+    initial_state: u32,
+) -> *mut c_void {
+    let dvt = unsafe { &*dev.vtbl };
+    let hp = D3D12_HEAP_PROPERTIES::new(heap_type);
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_committed_resource)(
+                dev.as_void_ptr(),
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::buffer(bytes, flags),
+                initial_state,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut ptr,
+            )
+        },
+        S_OK
+    );
+    ptr
+}
+
+unsafe fn write_upload_bytes(res: *mut c_void, data: &[u8]) {
+    let vt = unsafe { &*(*(res as *const ID3D12Resource)).vtbl };
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { (vt.map)(res, 0, std::ptr::null(), &mut mapped) },
+        S_OK
+    );
+    unsafe {
+        std::ptr::copy_nonoverlapping(data.as_ptr(), mapped.cast::<u8>(), data.len());
+        (vt.unmap)(res, 0, std::ptr::null());
+    }
+}
+
+unsafe fn read_readback_bytes(res: *mut c_void, len: usize) -> Vec<u8> {
+    let vt = unsafe { &*(*(res as *const ID3D12Resource)).vtbl };
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { (vt.map)(res, 0, std::ptr::null(), &mut mapped) },
+        S_OK
+    );
+    let mut out = vec![0u8; len];
+    unsafe {
+        std::ptr::copy_nonoverlapping(mapped.cast::<u8>(), out.as_mut_ptr(), len);
+        (vt.unmap)(res, 0, std::ptr::null());
+    }
+    out
+}
+
+unsafe fn render_indirect_graphics_scene(
+    host: Arc<dyn HostGpu>,
+    indexed: bool,
+    use_upload_arg_directly: bool,
+    count_value: Option<u32>,
+) -> Vec<u8> {
+    const W: u32 = 64;
+    const H: u32 = 64;
+    const ROW_PITCH: u32 = W * 4;
+    const RB_BYTES: u64 = (ROW_PITCH * H) as u64;
+
+    let dev = create_device(Arc::clone(&host));
+    let dvt = unsafe { &*dev.vtbl };
+    let dp = dev.as_void_ptr();
+
+    let (rs_ptr, pso_ptr) = unsafe { create_pos_color_pso(&dev) };
+
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    let qdesc = D3D12_COMMAND_QUEUE_DESC {
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe { (dvt.create_command_queue)(dp, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr) },
+        S_OK
+    );
+    let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            )
+        },
+        S_OK
+    );
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                alloc_ptr,
+                pso_ptr,
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr,
+            )
+        },
+        S_OK
+    );
+
+    let mut rtv_heap: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_descriptor_heap)(
+                dp,
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    num_descriptors: 1,
+                    flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    node_mask: 0,
+                },
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut rtv_heap,
+            )
+        },
+        S_OK
+    );
+
+    let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+    let mut rt_tex: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_committed_resource)(
+                dp,
+                &default_hp,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC::texture_2d(
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    u64::from(W),
+                    H,
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ),
+                D3D12_RESOURCE_STATE_COMMON,
+                std::ptr::null(),
+                &IID_ID3D12RESOURCE,
+                &mut rt_tex,
+            )
+        },
+        S_OK
+    );
+    let rtv_vt = unsafe { &*(*(rtv_heap as *const crate::heap::ID3D12DescriptorHeap)).vtbl };
+    let rtv_handle = unsafe { (rtv_vt.get_cpu_handle)(rtv_heap) };
+    unsafe { (dvt.create_render_target_view)(dp, rt_tex, std::ptr::null(), rtv_handle) };
+
+    let color = if indexed {
+        [0.0f32, 1.0, 1.0, 1.0] // cyan for indexed
+    } else {
+        [0.0f32, 1.0, 0.0, 1.0] // green for non-indexed
+    };
+    let vertices = [
+        VkVertex {
+            pos: [-0.8, -0.8, 0.5, 1.0],
+            color,
+        },
+        VkVertex {
+            pos: [0.8, -0.8, 0.5, 1.0],
+            color,
+        },
+        VkVertex {
+            pos: [0.8, 0.8, 0.5, 1.0],
+            color,
+        },
+        VkVertex {
+            pos: [-0.8, 0.8, 0.5, 1.0],
+            color,
+        },
+    ];
+    let vb_bytes = std::mem::size_of_val(&vertices) as u64;
+    let vb_upload = unsafe {
+        create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_UPLOAD,
+            vb_bytes,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )
+    };
+    let vb_default = unsafe {
+        create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_DEFAULT,
+            vb_bytes,
+            0,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )
+    };
+    unsafe {
+        write_upload_bytes(
+            vb_upload,
+            std::slice::from_raw_parts(vertices.as_ptr().cast::<u8>(), vb_bytes as usize),
+        );
+    }
+
+    let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
+    let ib_bytes = std::mem::size_of_val(&indices) as u64;
+    let ib_upload = unsafe {
+        create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_UPLOAD,
+            ib_bytes,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )
+    };
+    let ib_default = unsafe {
+        create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_DEFAULT,
+            ib_bytes,
+            0,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )
+    };
+    unsafe {
+        write_upload_bytes(
+            ib_upload,
+            std::slice::from_raw_parts(indices.as_ptr().cast::<u8>(), ib_bytes as usize),
+        );
+    }
+
+    let (cmd_sig, arg_payload): (*mut c_void, Vec<u8>) = if indexed {
+        let sig = make_cmdsig(
+            &dev,
+            20,
+            &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)],
+            std::ptr::null_mut(),
+        );
+        let words = [6u32, 1u32, 0u32, 0u32, 0u32];
+        (sig, words.iter().flat_map(|w| w.to_le_bytes()).collect())
+    } else {
+        let sig = make_cmdsig(
+            &dev,
+            16,
+            &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)],
+            std::ptr::null_mut(),
+        );
+        let words = [3u32, 1u32, 0u32, 0u32];
+        (sig, words.iter().flat_map(|w| w.to_le_bytes()).collect())
+    };
+
+    let arg_upload = unsafe {
+        create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_UPLOAD,
+            64,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )
+    };
+    unsafe { write_upload_bytes(arg_upload, &arg_payload) };
+    let arg_default = unsafe {
+        create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_DEFAULT,
+            64,
+            0,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )
+    };
+
+    let (cnt_upload, cnt_default) = if let Some(cnt) = count_value {
+        let cu = unsafe {
+            create_committed_buf(
+                &dev,
+                D3D12_HEAP_TYPE_UPLOAD,
+                16,
+                0,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )
+        };
+        unsafe { write_upload_bytes(cu, &cnt.to_le_bytes()) };
+        let cd = unsafe {
+            create_committed_buf(
+                &dev,
+                D3D12_HEAP_TYPE_DEFAULT,
+                16,
+                0,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )
+        };
+        (Some(cu), Some(cd))
+    } else {
+        (None, None)
+    };
+
+    let readback_buf = unsafe {
+        create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_READBACK,
+            RB_BYTES,
+            0,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )
+    };
+
+    let cl_vt = unsafe { &*(*(cl_ptr as *const ID3D12GraphicsCommandList)).vtbl };
+    let vb_va = unsafe {
+        let vt = &*(*(vb_default as *const ID3D12Resource)).vtbl;
+        (vt.get_gpu_virtual_address)(vb_default)
+    };
+    let ib_va = unsafe {
+        let vt = &*(*(ib_default as *const ID3D12Resource)).vtbl;
+        (vt.get_gpu_virtual_address)(ib_default)
+    };
+
+    unsafe {
+        (cl_vt.copy_buffer_region)(cl_ptr, vb_default, 0, vb_upload, 0, vb_bytes);
+        (cl_vt.copy_buffer_region)(cl_ptr, ib_default, 0, ib_upload, 0, ib_bytes);
+        if !use_upload_arg_directly {
+            (cl_vt.copy_buffer_region)(
+                cl_ptr,
+                arg_default,
+                0,
+                arg_upload,
+                0,
+                arg_payload.len() as u64,
+            );
+        }
+        if let (Some(cu), Some(cd)) = (cnt_upload, cnt_default) {
+            (cl_vt.copy_buffer_region)(cl_ptr, cd, 0, cu, 0, 4);
+        }
+
+        let mut barriers = vec![
+            D3D12_RESOURCE_BARRIER::transition(
+                rt_tex,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                vb_default,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                ib_default,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_INDEX_BUFFER,
+            ),
+        ];
+        if !use_upload_arg_directly {
+            barriers.push(D3D12_RESOURCE_BARRIER::transition(
+                arg_default,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            ));
+        }
+        if let Some(cd) = cnt_default {
+            barriers.push(D3D12_RESOURCE_BARRIER::transition(
+                cd,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            ));
+        }
+        (cl_vt.resource_barrier)(cl_ptr, barriers.len() as u32, barriers.as_ptr());
+
+        let clear = [0.0f32, 0.0, 0.25, 1.0]; // dark blue [0, 0, 64, 255]
+        (cl_vt.om_set_render_targets)(cl_ptr, 1, &rtv_handle, 1, std::ptr::null());
+        (cl_vt.clear_render_target_view)(cl_ptr, rtv_handle, &clear, 0, std::ptr::null());
+        let vp = D3D12_VIEWPORT {
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            width: W as f32,
+            height: H as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let sc = D3D12_RECT {
+            left: 0,
+            top: 0,
+            right: W as i32,
+            bottom: H as i32,
+        };
+        (cl_vt.rs_set_viewports)(cl_ptr, 1, &vp);
+        (cl_vt.rs_set_scissor_rects)(cl_ptr, 1, &sc);
+        (cl_vt.set_graphics_root_signature)(cl_ptr, rs_ptr);
+        (cl_vt.ia_set_primitive_topology)(cl_ptr, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        let vbv = D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: vb_va,
+            size_in_bytes: vb_bytes as u32,
+            stride_in_bytes: std::mem::size_of::<VkVertex>() as u32,
+        };
+        (cl_vt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &vbv);
+        if indexed {
+            let ibv = D3D12_INDEX_BUFFER_VIEW {
+                buffer_location: ib_va,
+                size_in_bytes: ib_bytes as u32,
+                format: DXGI_FORMAT_R32_UINT,
+            };
+            (cl_vt.ia_set_index_buffer)(cl_ptr, &ibv);
+        }
+
+        let arg_buf_ptr = if use_upload_arg_directly {
+            arg_upload
+        } else {
+            arg_default
+        };
+        let cnt_buf_ptr = cnt_default.unwrap_or(std::ptr::null_mut());
+        (cl_vt.execute_indirect)(cl_ptr, cmd_sig, 1, arg_buf_ptr, 0, cnt_buf_ptr, 0);
+
+        let b_copy = [D3D12_RESOURCE_BARRIER::transition(
+            rt_tex,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        (cl_vt.resource_barrier)(cl_ptr, 1, b_copy.as_ptr());
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION::subresource(rt_tex, 0);
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION::placed_footprint(
+            readback_buf,
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                offset: 0,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                width: W,
+                height: H,
+                depth: 1,
+                row_pitch: ROW_PITCH,
+            },
+        );
+        (cl_vt.copy_texture_region)(cl_ptr, &dst_loc, 0, 0, 0, &src_loc, std::ptr::null());
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const crate::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const crate::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+    }
+
+    let pixels = unsafe { read_readback_bytes(readback_buf, RB_BYTES as usize) };
+
+    unsafe {
+        com_release(readback_buf);
+        if let Some(cd) = cnt_default {
+            com_release(cd);
+        }
+        if let Some(cu) = cnt_upload {
+            com_release(cu);
+        }
+        com_release(arg_default);
+        com_release(arg_upload);
+        com_release(cmd_sig);
+        com_release(ib_default);
+        com_release(ib_upload);
+        com_release(vb_default);
+        com_release(vb_upload);
+        com_release(rt_tex);
+        com_release(rtv_heap);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+    }
+    drop(dev);
+    pixels
+}
+
+fn pixel_at(pixels: &[u8], x: usize, y: usize, width: usize) -> [u8; 4] {
+    let off = (y * width + x) * 4;
+    [
+        pixels[off],
+        pixels[off + 1],
+        pixels[off + 2],
+        pixels[off + 3],
+    ]
+}
+
+#[test]
+fn vk_execute_indirect_draw_renders_expected_pixels() {
+    let _guard = VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(host) = try_create_vk_host() else {
+        return;
+    };
+    let baseline = validation_errors();
+    // 1. DEFAULT indirect buffer path.
+    let pixels = unsafe { render_indirect_graphics_scene(Arc::clone(&host), false, false, None) };
+    let center = pixel_at(&pixels, 32, 32, 64);
+    let corner = pixel_at(&pixels, 0, 0, 64);
+    assert!(
+        center[1] >= 250 && center[0] <= 5 && center[2] <= 5,
+        "expected green center pixel from indirect Draw, got {center:?}"
+    );
+    assert!(
+        corner[2].abs_diff(64) <= 2 && corner[1] <= 5,
+        "expected dark-blue clear corner pixel, got {corner:?}"
+    );
+
+    // 2. Direct UPLOAD indirect buffer path (verifies scratch indirect staging fallback).
+    let pixels_up = unsafe { render_indirect_graphics_scene(Arc::clone(&host), false, true, None) };
+    let center_up = pixel_at(&pixels_up, 32, 32, 64);
+    assert!(
+        center_up[1] >= 250 && center_up[0] <= 5 && center_up[2] <= 5,
+        "expected green center pixel from UPLOAD-heap indirect Draw, got {center_up:?}"
+    );
+
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
+
+#[test]
+fn vk_execute_indirect_draw_indexed_renders_expected_geometry() {
+    let _guard = VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(host) = try_create_vk_host() else {
+        return;
+    };
+    let baseline = validation_errors();
+    let pixels = unsafe { render_indirect_graphics_scene(Arc::clone(&host), true, false, None) };
+    // Indexed quad covers both lower-right and upper-left interior pixels with cyan [0, 255, 255, 255].
+    let upper_left = pixel_at(&pixels, 16, 16, 64);
+    let lower_right = pixel_at(&pixels, 48, 48, 64);
+    let corner = pixel_at(&pixels, 0, 0, 64);
+    assert!(
+        upper_left[0] <= 5 && upper_left[1] >= 250 && upper_left[2] >= 250,
+        "expected cyan upper-left interior pixel from indirect DrawIndexed, got {upper_left:?}"
+    );
+    assert!(
+        lower_right[0] <= 5 && lower_right[1] >= 250 && lower_right[2] >= 250,
+        "expected cyan lower-right interior pixel from indirect DrawIndexed, got {lower_right:?}"
+    );
+    assert!(
+        corner[2].abs_diff(64) <= 2 && corner[1] <= 5,
+        "expected dark-blue clear corner pixel, got {corner:?}"
+    );
+
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
+
+#[test]
+fn vk_execute_indirect_count_buffer_respects_zero_and_one() {
+    let _guard = VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(host) = try_create_vk_host() else {
+        return;
+    };
+    let baseline = validation_errors();
+
+    // Count = 0 -> draws nothing, center stays dark blue clear color [0, 0, 64, 255].
+    let pixels_zero =
+        unsafe { render_indirect_graphics_scene(Arc::clone(&host), false, false, Some(0)) };
+    let center_zero = pixel_at(&pixels_zero, 32, 32, 64);
+    assert!(
+        center_zero[0] <= 5 && center_zero[1] <= 5 && center_zero[2].abs_diff(64) <= 2,
+        "expected untouched clear color for count=0, got {center_zero:?}"
+    );
+
+    // Count = 1 -> draws green triangle at center.
+    let pixels_one =
+        unsafe { render_indirect_graphics_scene(Arc::clone(&host), false, false, Some(1)) };
+    let center_one = pixel_at(&pixels_one, 32, 32, 64);
+    assert!(
+        center_one[1] >= 250 && center_one[0] <= 5 && center_one[2] <= 5,
+        "expected green center pixel for count=1, got {center_one:?}"
+    );
+
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
+
+fn encode_mubuf(
+    opcode: u32,
+    vdata: u32,
+    vaddr: u32,
+    srsrc_base: u32,
+    offset: u16,
+    offen: bool,
+) -> [u32; 2] {
+    let null_soffset = gfx10_spv::gfx10::NULL as u32;
+    let w0 = 0xE000_0000 | (opcode << 18) | u32::from(offset) | if offen { 1 << 12 } else { 0 };
+    let w1 = (null_soffset << 24) | ((srsrc_base / 4) << 16) | (vdata << 8) | vaddr;
+    [w0, w1]
+}
+
+fn build_indirect_compute_nyxs() -> Vec<u8> {
+    let mut words = Vec::new();
+    words.push(0x3404_0082); // v_lshlrev_b32 v2, 2, v0
+    words.extend(encode_mubuf(0x0C, 1, 2, 4, 0, true)); // buffer_load_dword v1, v2, s[4:7] offen
+    words.push(0x4A02_0200); // v_add_nc_u32 v1, s0, v1
+    words.push(0x4A02_0201); // v_add_nc_u32 v1, s1, v1
+    words.push(0x4A02_0300); // v_add_nc_u32 v1, v0, v1
+    words.extend(encode_mubuf(0x1C, 1, 2, 8, 0, true)); // buffer_store_dword v1, v2, s[8:11] offen
+    words.push(0xBF81_0000); // s_endpgm
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+
+    NyxsShaderPackage {
+        stage: ShaderStage::Compute,
+        workgroup: [64, 1, 1],
+        code,
+        inputs: vec![NyxsInput {
+            is_sgpr: false,
+            reg: 0,
+            kind: NyxsInputKind::ThreadIdInGroup(0),
+        }],
+        exports: Vec::new(),
+        root_shapes: vec![
+            NyxsRootShape::Constants(2),
+            NyxsRootShape::Descriptor,
+            NyxsRootShape::Descriptor,
+        ],
+        sgpr_bindings: vec![
+            (0, NyxsSgprBinding::Constant { field: 0, dword: 0 }),
+            (1, NyxsSgprBinding::Constant { field: 0, dword: 1 }),
+            (4, NyxsSgprBinding::Descriptor { field: 1, dword: 0 }),
+            (5, NyxsSgprBinding::Descriptor { field: 1, dword: 1 }),
+            (6, NyxsSgprBinding::Descriptor { field: 1, dword: 2 }),
+            (7, NyxsSgprBinding::Descriptor { field: 1, dword: 3 }),
+            (8, NyxsSgprBinding::Descriptor { field: 2, dword: 0 }),
+            (9, NyxsSgprBinding::Descriptor { field: 2, dword: 1 }),
+            (10, NyxsSgprBinding::Descriptor { field: 2, dword: 2 }),
+            (11, NyxsSgprBinding::Descriptor { field: 2, dword: 3 }),
+        ],
+        initialized_sgprs: None,
+        lds_dwords: 0,
+        wave64: false,
+        has_static_samplers: false,
+    }
+    .encode()
+}
+
+unsafe fn run_vk_indirect_dispatch(
+    host: Arc<dyn HostGpu>,
+    count_value: Option<u32>,
+) -> ([u32; 64], [u32; 64]) {
+    let dev = create_device(Arc::clone(&host));
+
+    const LANES: usize = 64;
+    const BYTES: u64 = (LANES as u64) * 4;
+    const C0: u32 = 0x2000;
+    const C1: u32 = 13;
+
+    let input_words: [u32; LANES] = std::array::from_fn(|i| (i as u32 * 5) + 17);
+    let mut output_words = [0u32; LANES];
+
+    unsafe {
+        let dvt = &*dev.vtbl;
+        let dp = dev.as_void_ptr();
+
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            ..Default::default()
+        };
+        assert_eq!(
+            (dvt.create_command_queue)(dp, &qdesc, &IID_ID3D12COMMAND_QUEUE, &mut queue_ptr),
+            S_OK
+        );
+        let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_allocator)(
+                dp,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                &IID_ID3D12COMMAND_ALLOCATOR,
+                &mut alloc_ptr,
+            ),
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_command_list)(
+                dp,
+                0,
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                alloc_ptr,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            ),
+            S_OK
+        );
+        let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_fence)(
+                dp,
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                &IID_ID3D12FENCE,
+                &mut fence_ptr
+            ),
+            S_OK
+        );
+
+        let input_upload = create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_UPLOAD,
+            BYTES,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let zero_upload = create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_UPLOAD,
+            BYTES,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let srv_buf = create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_DEFAULT,
+            BYTES,
+            0,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let uav_buf = create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_DEFAULT,
+            BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let readback_buf = create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_READBACK,
+            BYTES,
+            0,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let arg_upload = create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_UPLOAD,
+            64,
+            0,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let arg_default = create_committed_buf(
+            &dev,
+            D3D12_HEAP_TYPE_DEFAULT,
+            64,
+            0,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let (cnt_upload, cnt_default) = if let Some(cnt) = count_value {
+            let cu = create_committed_buf(
+                &dev,
+                D3D12_HEAP_TYPE_UPLOAD,
+                16,
+                0,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            write_upload_bytes(cu, &cnt.to_le_bytes());
+            let cd = create_committed_buf(
+                &dev,
+                D3D12_HEAP_TYPE_DEFAULT,
+                16,
+                0,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            (Some(cu), Some(cd))
+        } else {
+            (None, None)
+        };
+
+        write_upload_bytes(
+            input_upload,
+            std::slice::from_raw_parts(input_words.as_ptr().cast::<u8>(), BYTES as usize),
+        );
+        let zeros = [0u8; BYTES as usize];
+        write_upload_bytes(zero_upload, &zeros);
+        let dispatch_words = [1u32, 1u32, 1u32];
+        let dispatch_bytes: Vec<u8> = dispatch_words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        write_upload_bytes(arg_upload, &dispatch_bytes);
+
+        let rs_ptr = make_root_sig(
+            &dev,
+            vec![
+                RootParamMeta::Constants {
+                    shader_register: 0,
+                    register_space: 0,
+                    dword_count: 2,
+                },
+                RootParamMeta::Srv {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+                RootParamMeta::Uav {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+            ],
+        );
+
+        let nyxs = build_indirect_compute_nyxs();
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: nyxs.as_ptr().cast(),
+                byte_length: nyxs.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (dvt.create_compute_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            ),
+            S_OK
+        );
+
+        let disp_sig = make_cmdsig(
+            &dev,
+            12,
+            &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)],
+            std::ptr::null_mut(),
+        );
+
+        let srv_va = {
+            let vt = &*(*(srv_buf as *const ID3D12Resource)).vtbl;
+            (vt.get_gpu_virtual_address)(srv_buf)
+        };
+        let uav_va = {
+            let vt = &*(*(uav_buf as *const ID3D12Resource)).vtbl;
+            (vt.get_gpu_virtual_address)(uav_buf)
+        };
+
+        let cl_vt = &*(*(cl_ptr as *const ID3D12GraphicsCommandList)).vtbl;
+        let b_copy_in = [
+            D3D12_RESOURCE_BARRIER::transition(
+                srv_buf,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                uav_buf,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+        ];
+        (cl_vt.resource_barrier)(cl_ptr, b_copy_in.len() as u32, b_copy_in.as_ptr());
+        (cl_vt.copy_buffer_region)(cl_ptr, srv_buf, 0, input_upload, 0, BYTES);
+        (cl_vt.copy_buffer_region)(cl_ptr, uav_buf, 0, zero_upload, 0, BYTES);
+        (cl_vt.copy_buffer_region)(cl_ptr, arg_default, 0, arg_upload, 0, 12);
+        if let (Some(cu), Some(cd)) = (cnt_upload, cnt_default) {
+            (cl_vt.copy_buffer_region)(cl_ptr, cd, 0, cu, 0, 4);
+        }
+
+        let mut b_prep = vec![
+            D3D12_RESOURCE_BARRIER::transition(
+                srv_buf,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                uav_buf,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+            D3D12_RESOURCE_BARRIER::transition(
+                arg_default,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            ),
+        ];
+        if let Some(cd) = cnt_default {
+            b_prep.push(D3D12_RESOURCE_BARRIER::transition(
+                cd,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            ));
+        }
+        (cl_vt.resource_barrier)(cl_ptr, b_prep.len() as u32, b_prep.as_ptr());
+
+        (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
+        (cl_vt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        let consts = [C0, C1];
+        (cl_vt.set_compute_root_32bit_constants)(cl_ptr, 0, 2, consts.as_ptr().cast(), 0);
+        (cl_vt.set_compute_root_shader_resource_view)(cl_ptr, 1, srv_va);
+        (cl_vt.set_compute_root_unordered_access_view)(cl_ptr, 2, uav_va);
+        (cl_vt.execute_indirect)(
+            cl_ptr,
+            disp_sig,
+            1,
+            arg_default,
+            0,
+            cnt_default.unwrap_or(std::ptr::null_mut()),
+            0,
+        );
+
+        let b_rb = [D3D12_RESOURCE_BARRIER::transition(
+            uav_buf,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )];
+        (cl_vt.resource_barrier)(cl_ptr, 1, b_rb.as_ptr());
+        (cl_vt.copy_buffer_region)(cl_ptr, readback_buf, 0, uav_buf, 0, BYTES);
+        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+        let q_vt = &*(*(queue_ptr as *const crate::queue::ID3D12CommandQueue)).vtbl;
+        let lists = [cl_ptr];
+        (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+        let f_vt = &*(*(fence_ptr as *const crate::fence::ID3D12Fence)).vtbl;
+        assert_eq!(
+            (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+            S_OK
+        );
+
+        let out_bytes = read_readback_bytes(readback_buf, BYTES as usize);
+        for (lane, dst) in output_words.iter_mut().enumerate() {
+            *dst = u32::from_le_bytes(out_bytes[lane * 4..lane * 4 + 4].try_into().unwrap());
+        }
+
+        com_release(disp_sig);
+        com_release(pso_ptr);
+        com_release(rs_ptr);
+        if let Some(cd) = cnt_default {
+            com_release(cd);
+        }
+        if let Some(cu) = cnt_upload {
+            com_release(cu);
+        }
+        com_release(arg_default);
+        com_release(arg_upload);
+        com_release(readback_buf);
+        com_release(uav_buf);
+        com_release(srv_buf);
+        com_release(zero_upload);
+        com_release(input_upload);
+        com_release(fence_ptr);
+        com_release(cl_ptr);
+        com_release(alloc_ptr);
+        com_release(queue_ptr);
+    }
+
+    drop(dev);
+    (input_words, output_words)
+}
+
+#[test]
+fn vk_execute_indirect_dispatch_writes_expected_uav_output() {
+    let _guard = VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(host) = try_create_vk_host() else {
+        return;
+    };
+    let baseline = validation_errors();
+    const C0: u32 = 0x2000;
+    const C1: u32 = 13;
+
+    // 1. Uncounted single indirect Dispatch (`HostGpu::dispatch_indirect`).
+    let (input_words, out_uncounted) = unsafe { run_vk_indirect_dispatch(Arc::clone(&host), None) };
+    for lane in 0..64 {
+        let expected = input_words[lane]
+            .wrapping_add(C0)
+            .wrapping_add(C1)
+            .wrapping_add(lane as u32);
+        assert_eq!(
+            out_uncounted[lane], expected,
+            "uncounted lane {lane} mismatch: got {:#x}, expected {expected:#x}",
+            out_uncounted[lane]
+        );
+    }
+
+    // 2. Counted indirect Dispatch (`HostGpu::dispatch_indirect_ex` with count 0 vs 1).
+    if host.features().indirect_dispatch_count {
+        let (_, out_zero) = unsafe { run_vk_indirect_dispatch(Arc::clone(&host), Some(0)) };
+        assert!(
+            out_zero.iter().all(|&v| v == 0),
+            "expected all-zero UAV output for counted dispatch count=0"
+        );
+        let (in_one, out_one) = unsafe { run_vk_indirect_dispatch(Arc::clone(&host), Some(1)) };
+        for lane in 0..64 {
+            let expected = in_one[lane]
+                .wrapping_add(C0)
+                .wrapping_add(C1)
+                .wrapping_add(lane as u32);
+            assert_eq!(
+                out_one[lane], expected,
+                "counted(1) lane {lane} mismatch: got {:#x}, expected {expected:#x}",
+                out_one[lane]
+            );
+        }
+    }
+
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}

@@ -1270,3 +1270,311 @@ pub fn trace_cmdlist_query(op: &'static str, query_type: u32, count: u32, status
         format_cmdlist_query_trace(op, query_type, count, status)
     );
 }
+
+/// Process-wide cap on recorded `ExecuteIndirect` detail trace lines.
+pub(crate) const MAX_CMDLIST_EXECUTE_INDIRECT_RECORDED_TRACE_LINES: u32 = 16;
+
+/// Process-wide cap on rejected/unsupported `ExecuteIndirect` detail trace lines.
+pub(crate) const MAX_CMDLIST_EXECUTE_INDIRECT_REJECTED_TRACE_LINES: u32 = 32;
+
+/// Action-kind classification for `ExecuteIndirect` telemetry counters and traces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecuteIndirectActionKind {
+    /// `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW`.
+    Draw,
+    /// `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED`.
+    DrawIndexed,
+    /// `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH`.
+    Dispatch,
+    /// `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH`.
+    DispatchMesh,
+    /// `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS`.
+    DispatchRays,
+    /// Console extended indirect action (for example discriminant `0x69`).
+    XboxExt,
+    /// Command signature was null, non-live, or malformed before action decoding.
+    Unknown,
+}
+
+impl ExecuteIndirectActionKind {
+    /// Static privacy-safe token naming this indirect action kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Draw => "draw",
+            Self::DrawIndexed => "draw_indexed",
+            Self::Dispatch => "dispatch",
+            Self::DispatchMesh => "dispatch_mesh",
+            Self::DispatchRays => "dispatch_rays",
+            Self::XboxExt => "xbox_ext",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Recorded vs rejected/skipped counts for one `ExecuteIndirect` action kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExecuteIndirectKindCounts {
+    /// Number of `ExecuteIndirect` calls successfully recorded for this kind.
+    pub recorded: u64,
+    /// Number of `ExecuteIndirect` calls rejected or skipped as unsupported for this kind.
+    pub rejected: u64,
+}
+
+impl ExecuteIndirectKindCounts {
+    /// Compute per-field saturating delta relative to `baseline`.
+    #[must_use]
+    pub const fn saturating_sub(self, baseline: Self) -> Self {
+        Self {
+            recorded: self.recorded.saturating_sub(baseline.recorded),
+            rejected: self.rejected.saturating_sub(baseline.rejected),
+        }
+    }
+}
+
+/// Process-wide snapshot of per-action-kind `ExecuteIndirect` recorded and rejected counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExecuteIndirectTelemetrySnapshot {
+    /// `Draw` indirect counts.
+    pub draw: ExecuteIndirectKindCounts,
+    /// `DrawIndexed` indirect counts.
+    pub draw_indexed: ExecuteIndirectKindCounts,
+    /// `Dispatch` indirect counts.
+    pub dispatch: ExecuteIndirectKindCounts,
+    /// `DispatchMesh` indirect counts.
+    pub dispatch_mesh: ExecuteIndirectKindCounts,
+    /// `DispatchRays` indirect counts.
+    pub dispatch_rays: ExecuteIndirectKindCounts,
+    /// Console extended indirect action counts.
+    pub xbox_ext: ExecuteIndirectKindCounts,
+    /// Calls rejected before an action kind could be decoded.
+    pub unknown: ExecuteIndirectKindCounts,
+}
+
+impl ExecuteIndirectTelemetrySnapshot {
+    /// Compute per-field saturating delta relative to `baseline`.
+    #[must_use]
+    pub const fn saturating_sub(self, baseline: Self) -> Self {
+        Self {
+            draw: self.draw.saturating_sub(baseline.draw),
+            draw_indexed: self.draw_indexed.saturating_sub(baseline.draw_indexed),
+            dispatch: self.dispatch.saturating_sub(baseline.dispatch),
+            dispatch_mesh: self.dispatch_mesh.saturating_sub(baseline.dispatch_mesh),
+            dispatch_rays: self.dispatch_rays.saturating_sub(baseline.dispatch_rays),
+            xbox_ext: self.xbox_ext.saturating_sub(baseline.xbox_ext),
+            unknown: self.unknown.saturating_sub(baseline.unknown),
+        }
+    }
+}
+
+struct AtomicExecuteIndirectKindCounts {
+    recorded: AtomicU64,
+    rejected: AtomicU64,
+}
+
+impl AtomicExecuteIndirectKindCounts {
+    const fn new() -> Self {
+        Self {
+            recorded: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> ExecuteIndirectKindCounts {
+        ExecuteIndirectKindCounts {
+            recorded: self.recorded.load(Ordering::Acquire),
+            rejected: self.rejected.load(Ordering::Acquire),
+        }
+    }
+}
+
+struct ExecuteIndirectTelemetryCounters {
+    draw: AtomicExecuteIndirectKindCounts,
+    draw_indexed: AtomicExecuteIndirectKindCounts,
+    dispatch: AtomicExecuteIndirectKindCounts,
+    dispatch_mesh: AtomicExecuteIndirectKindCounts,
+    dispatch_rays: AtomicExecuteIndirectKindCounts,
+    xbox_ext: AtomicExecuteIndirectKindCounts,
+    unknown: AtomicExecuteIndirectKindCounts,
+}
+
+impl ExecuteIndirectTelemetryCounters {
+    const fn new() -> Self {
+        Self {
+            draw: AtomicExecuteIndirectKindCounts::new(),
+            draw_indexed: AtomicExecuteIndirectKindCounts::new(),
+            dispatch: AtomicExecuteIndirectKindCounts::new(),
+            dispatch_mesh: AtomicExecuteIndirectKindCounts::new(),
+            dispatch_rays: AtomicExecuteIndirectKindCounts::new(),
+            xbox_ext: AtomicExecuteIndirectKindCounts::new(),
+            unknown: AtomicExecuteIndirectKindCounts::new(),
+        }
+    }
+
+    fn slot(&self, kind: ExecuteIndirectActionKind) -> &AtomicExecuteIndirectKindCounts {
+        match kind {
+            ExecuteIndirectActionKind::Draw => &self.draw,
+            ExecuteIndirectActionKind::DrawIndexed => &self.draw_indexed,
+            ExecuteIndirectActionKind::Dispatch => &self.dispatch,
+            ExecuteIndirectActionKind::DispatchMesh => &self.dispatch_mesh,
+            ExecuteIndirectActionKind::DispatchRays => &self.dispatch_rays,
+            ExecuteIndirectActionKind::XboxExt => &self.xbox_ext,
+            ExecuteIndirectActionKind::Unknown => &self.unknown,
+        }
+    }
+}
+
+static EXECUTE_INDIRECT_TELEMETRY: ExecuteIndirectTelemetryCounters =
+    ExecuteIndirectTelemetryCounters::new();
+
+/// Increment the recorded counter for `kind`.
+pub fn record_execute_indirect_recorded(kind: ExecuteIndirectActionKind) {
+    EXECUTE_INDIRECT_TELEMETRY
+        .slot(kind)
+        .recorded
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment the rejected/unsupported counter for `kind`.
+pub fn record_execute_indirect_rejected(kind: ExecuteIndirectActionKind) {
+    EXECUTE_INDIRECT_TELEMETRY
+        .slot(kind)
+        .rejected
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Snapshot process-wide per-action-kind `ExecuteIndirect` telemetry counters.
+#[must_use]
+pub fn snapshot_execute_indirect_telemetry() -> ExecuteIndirectTelemetrySnapshot {
+    ExecuteIndirectTelemetrySnapshot {
+        draw: EXECUTE_INDIRECT_TELEMETRY.draw.snapshot(),
+        draw_indexed: EXECUTE_INDIRECT_TELEMETRY.draw_indexed.snapshot(),
+        dispatch: EXECUTE_INDIRECT_TELEMETRY.dispatch.snapshot(),
+        dispatch_mesh: EXECUTE_INDIRECT_TELEMETRY.dispatch_mesh.snapshot(),
+        dispatch_rays: EXECUTE_INDIRECT_TELEMETRY.dispatch_rays.snapshot(),
+        xbox_ext: EXECUTE_INDIRECT_TELEMETRY.xbox_ext.snapshot(),
+        unknown: EXECUTE_INDIRECT_TELEMETRY.unknown.snapshot(),
+    }
+}
+
+/// Pure formatter for a privacy-safe `ExecuteIndirect` recorded trace line.
+///
+/// Emits only static action tokens, scalar counts, and booleans; never formats pointers,
+/// guest addresses, or host paths.
+#[must_use]
+pub fn format_cmdlist_execute_indirect_recorded_trace(
+    kind: ExecuteIndirectActionKind,
+    max_command_count: u32,
+    has_count_buffer: bool,
+    multi_arg: bool,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_execute_indirect_recorded kind={} max_command_count={max_command_count} has_count_buffer={has_count_buffer} multi_arg={multi_arg}",
+        kind.as_str()
+    )
+}
+
+/// Emit one bounded `ExecuteIndirect` recorded trace line (capped at 16 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_execute_indirect_recorded(
+    kind: ExecuteIndirectActionKind,
+    max_command_count: u32,
+    has_count_buffer: bool,
+    multi_arg: bool,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, MAX_CMDLIST_EXECUTE_INDIRECT_RECORDED_TRACE_LINES) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_execute_indirect_recorded_trace(
+            kind,
+            max_command_count,
+            has_count_buffer,
+            multi_arg,
+        )
+    );
+}
+
+/// Pure formatter for a privacy-safe `ExecuteIndirect` rejected/unsupported trace line.
+///
+/// Emits only static action/reason tokens, scalar counts, and booleans; never formats pointers,
+/// guest addresses, or host paths.
+#[must_use]
+pub fn format_cmdlist_execute_indirect_rejected_trace(
+    kind: ExecuteIndirectActionKind,
+    reason: &'static str,
+    max_command_count: u32,
+    has_count_buffer: bool,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_execute_indirect_rejected kind={} reason={reason} max_command_count={max_command_count} has_count_buffer={has_count_buffer}",
+        kind.as_str()
+    )
+}
+
+/// Emit one bounded `ExecuteIndirect` rejected/unsupported trace line (capped at 32 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_execute_indirect_rejected(
+    kind: ExecuteIndirectActionKind,
+    reason: &'static str,
+    max_command_count: u32,
+    has_count_buffer: bool,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, MAX_CMDLIST_EXECUTE_INDIRECT_REJECTED_TRACE_LINES) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_execute_indirect_rejected_trace(
+            kind,
+            reason,
+            max_command_count,
+            has_count_buffer,
+        )
+    );
+}
+
+/// Pure formatter for an unsupported console extended indirect action (`ty`) trace line.
+#[must_use]
+pub fn format_cmdlist_execute_indirect_xbox_ext_trace(
+    ty: u32,
+    max_command_count: u32,
+    has_count_buffer: bool,
+) -> String {
+    format!(
+        "[nyxia-d3d12] cmdlist_execute_indirect_rejected kind=xbox_ext reason=unsupported_xbox_ext_action ty=0x{ty:x} max_command_count={max_command_count} has_count_buffer={has_count_buffer}"
+    )
+}
+
+/// Emit one bounded trace line for an unsupported console extended indirect action
+/// (capped at 32 per process).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_execute_indirect_xbox_ext(
+    ty: u32,
+    max_command_count: u32,
+    has_count_buffer: bool,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    if !take_saturating_trace_budget(&EMITTED, MAX_CMDLIST_EXECUTE_INDIRECT_REJECTED_TRACE_LINES) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_execute_indirect_xbox_ext_trace(ty, max_command_count, has_count_buffer)
+    );
+}

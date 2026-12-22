@@ -13,12 +13,12 @@ use crate::types::{
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, ColorAttachment,
     CommandListKind, DepthAttachment, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs,
-    IndexBufferView, IndexFormat, LoadOp, Rect, RenderPassDesc, RootConstants, RootDescriptor,
-    ScissorRect, StoreOp, TextureCopy, TextureResolve, VertexBufferView, Viewport,
+    IndexBufferView, IndexFormat, IndirectArgs, LoadOp, Rect, RenderPassDesc, RootConstants,
+    RootDescriptor, ScissorRect, StoreOp, TextureCopy, TextureResolve, VertexBufferView, Viewport,
 };
 use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorRange, SamplerDesc};
 use gantry_host_api::pipeline::{PrimitiveTopology, VertexElement};
-use gantry_host_api::resource::{BufferUsage, ResourceState, SubresourceRange};
+use gantry_host_api::resource::{BufferUsage, GpuAddress, ResourceState, SubresourceRange};
 use gantry_host_api::{
     BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, GpuError, GpuResult,
     GraphicsPipelineId, HostGpu, TextureId, TextureViewId,
@@ -97,6 +97,12 @@ pub(super) enum ReplayOp {
     Draw(DrawArgs),
     DrawIndexed(DrawIndexedArgs),
     Dispatch(DispatchArgs),
+    DrawIndirect(IndirectArgs),
+    DrawIndexedIndirect(IndirectArgs),
+    DispatchIndirect(GpuAddress),
+    DispatchIndirectEx(IndirectArgs),
+    DrawMeshTasks(DispatchArgs),
+    DrawMeshTasksIndirect(IndirectArgs),
 }
 
 impl ReplayOp {
@@ -163,6 +169,12 @@ impl ReplayOp {
             ReplayOp::Draw(args) => host.draw(cmd, *args),
             ReplayOp::DrawIndexed(args) => host.draw_indexed(cmd, *args),
             ReplayOp::Dispatch(args) => host.dispatch(cmd, *args),
+            ReplayOp::DrawIndirect(args) => host.draw_indirect(cmd, *args),
+            ReplayOp::DrawIndexedIndirect(args) => host.draw_indexed_indirect(cmd, *args),
+            ReplayOp::DispatchIndirect(address) => host.dispatch_indirect(cmd, *address),
+            ReplayOp::DispatchIndirectEx(args) => host.dispatch_indirect_ex(cmd, *args),
+            ReplayOp::DrawMeshTasks(args) => host.draw_mesh_tasks(cmd, *args),
+            ReplayOp::DrawMeshTasksIndirect(args) => host.draw_mesh_tasks_indirect(cmd, *args),
         }
     }
 }

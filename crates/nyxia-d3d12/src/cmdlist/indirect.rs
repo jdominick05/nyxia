@@ -1,0 +1,1546 @@
+//! `ID3D12GraphicsCommandList::ExecuteIndirect` bridge to Gantry `HostGpu` indirect execution
+//! and bounded CPU-side expansion for host-visible multi-argument command signatures.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use gantry_host_api::command::{CommandListKind, DispatchArgs, IndirectArgs};
+use gantry_host_api::resource::{BufferUsage, GpuAddress};
+use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu};
+
+use crate::command_signature::{
+    ID3D12CommandSignature, IndirectArgumentDesc, is_live_command_signature,
+};
+use crate::resource::{ID3D12Resource, ResourceHandle, ResourceInner, is_active_resource};
+use crate::trace::{
+    ExecuteIndirectActionKind, classify_host_pipeline_error, d3d12_trace_enabled,
+    record_execute_indirect_call, record_execute_indirect_recorded,
+    record_execute_indirect_rejected, trace_cmdlist_execute_indirect,
+    trace_cmdlist_execute_indirect_recorded, trace_cmdlist_execute_indirect_rejected,
+    trace_cmdlist_execute_indirect_xbox_ext,
+};
+use crate::types::{
+    D3D12_INDEX_BUFFER_VIEW, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_VERTEX_BUFFER_VIEW,
+};
+
+use super::draws::{
+    cmd_dispatch, cmd_draw_indexed_instanced, cmd_draw_instanced, cmd_ia_set_index_buffer,
+    cmd_ia_set_vertex_buffers, upload_temp_buffer,
+};
+use super::recording::{Recording, ReplayOp};
+use super::roots::{
+    cmd_set_compute_root_32bit_constant, cmd_set_compute_root_32bit_constants,
+    cmd_set_compute_root_constant_buffer_view, cmd_set_compute_root_shader_resource_view,
+    cmd_set_compute_root_unordered_access_view, cmd_set_graphics_root_32bit_constant,
+    cmd_set_graphics_root_32bit_constants, cmd_set_graphics_root_constant_buffer_view,
+    cmd_set_graphics_root_shader_resource_view, cmd_set_graphics_root_unordered_access_view,
+};
+use super::{ID3D12GraphicsCommandList, is_active_cmdlist};
+
+/// Defensive upper bound on uncounted multi-dispatch `dispatch_indirect` fallback loop entries
+/// when `HostGpu::dispatch_indirect_ex` returns [`GpuError::Unsupported`].
+const MAX_INDIRECT_DISPATCH_FALLBACK_COMMANDS: u32 = 4096;
+
+/// Defensive upper bound on CPU-expanded multi-argument commands in a single `ExecuteIndirect`.
+const MAX_MULTI_ARG_EXPAND_COMMANDS: u32 = 4096;
+
+/// Defensive upper bound (16 MiB) on bytes snapshotted for CPU-expanded multi-argument signatures.
+const MAX_MULTI_ARG_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+
+#[inline]
+fn classify_action_kind(desc: IndirectArgumentDesc) -> ExecuteIndirectActionKind {
+    match desc {
+        IndirectArgumentDesc::Draw => ExecuteIndirectActionKind::Draw,
+        IndirectArgumentDesc::DrawIndexed => ExecuteIndirectActionKind::DrawIndexed,
+        IndirectArgumentDesc::Dispatch => ExecuteIndirectActionKind::Dispatch,
+        IndirectArgumentDesc::DispatchMesh => ExecuteIndirectActionKind::DispatchMesh,
+        IndirectArgumentDesc::DispatchRays => ExecuteIndirectActionKind::DispatchRays,
+        IndirectArgumentDesc::XboxExtAction { .. } => ExecuteIndirectActionKind::XboxExt,
+        _ => ExecuteIndirectActionKind::Unknown,
+    }
+}
+
+#[inline]
+fn reject_indirect(
+    kind: ExecuteIndirectActionKind,
+    reason: &'static str,
+    max_command_count: u32,
+    has_count_buffer: bool,
+) {
+    record_execute_indirect_rejected(kind);
+    trace_cmdlist_execute_indirect_rejected(kind, reason, max_command_count, has_count_buffer);
+}
+
+#[inline]
+fn record_indirect_ok(
+    kind: ExecuteIndirectActionKind,
+    max_command_count: u32,
+    has_count_buffer: bool,
+    multi_arg: bool,
+) {
+    record_execute_indirect_recorded(kind);
+    trace_cmdlist_execute_indirect_recorded(kind, max_command_count, has_count_buffer, multi_arg);
+}
+
+fn read_host_visible_range(
+    host: &dyn HostGpu,
+    buf_id: BufferId,
+    offset: u64,
+    len: u64,
+) -> GpuResult<Vec<u8>> {
+    let len_usize = usize::try_from(len).map_err(|_| GpuError::OutOfRange)?;
+    if len_usize == 0 {
+        return Ok(Vec::new());
+    }
+    let mut mapped = host.map_buffer(buf_id, offset, len)?;
+    let mut out = vec![0u8; len_usize];
+    let res = mapped.read(0, &mut out);
+    host.unmap_buffer(mapped);
+    res?;
+    Ok(out)
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+#[inline]
+fn read_i32_le(bytes: &[u8], offset: usize) -> Option<i32> {
+    read_u32_le(bytes, offset).map(|v| v as i32)
+}
+
+#[inline]
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice = bytes.get(offset..offset.checked_add(8)?)?;
+    Some(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+#[inline]
+fn is_missing_indirect_usage_err(err: &GpuError) -> bool {
+    matches!(err, GpuError::InvalidArgument(msg) if msg.contains("lacks INDIRECT usage"))
+}
+
+struct ResolvedIndirectBuffer<'a> {
+    inner: &'a Arc<ResourceInner>,
+    buf_id: BufferId,
+    host_offset: u64,
+    host_addr: GpuAddress,
+    span_bytes: u64,
+}
+
+/// Stage any host-visible indirect argument/count buffer lacking `BufferUsage::indirect` into a
+/// scratch `Upload` buffer with `indirect | shader_read | copy_source` usage (retained on
+/// `rec.scratch_buffers` until `Reset`/`Drop`) so desktop `UPLOAD`-heap indirect buffers execute
+/// cleanly on `VkHost`.
+fn stage_host_visible_indirect_buffers(
+    host: &dyn HostGpu,
+    rec: &mut Recording,
+    arg: &ResolvedIndirectBuffer<'_>,
+    count: Option<&ResolvedIndirectBuffer<'_>>,
+) -> GpuResult<(GpuAddress, Option<GpuAddress>)> {
+    let indirect_usage = BufferUsage {
+        indirect: true,
+        shader_read: true,
+        copy_source: true,
+        ..BufferUsage::NONE
+    };
+    let mut staged_scratch: Vec<BufferId> = Vec::with_capacity(2);
+
+    let arg_addr = if arg.inner.memory_class.is_host_visible() {
+        let bytes = read_host_visible_range(host, arg.buf_id, arg.host_offset, arg.span_bytes)?;
+        let scratch_id = upload_temp_buffer(host, indirect_usage, &bytes)?;
+        match host.buffer_address(scratch_id) {
+            Ok(addr) => {
+                staged_scratch.push(scratch_id);
+                addr
+            }
+            Err(e) => {
+                host.destroy_buffer(scratch_id);
+                return Err(e);
+            }
+        }
+    } else {
+        arg.host_addr
+    };
+
+    let count_addr = match count {
+        Some(cnt) if cnt.inner.memory_class.is_host_visible() => {
+            let bytes =
+                match read_host_visible_range(host, cnt.buf_id, cnt.host_offset, cnt.span_bytes) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        for id in staged_scratch {
+                            host.destroy_buffer(id);
+                        }
+                        return Err(e);
+                    }
+                };
+            let scratch_id = match upload_temp_buffer(host, indirect_usage, &bytes) {
+                Ok(id) => id,
+                Err(e) => {
+                    for id in staged_scratch {
+                        host.destroy_buffer(id);
+                    }
+                    return Err(e);
+                }
+            };
+            match host.buffer_address(scratch_id) {
+                Ok(addr) => {
+                    staged_scratch.push(scratch_id);
+                    Some(addr)
+                }
+                Err(e) => {
+                    host.destroy_buffer(scratch_id);
+                    for id in staged_scratch {
+                        host.destroy_buffer(id);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Some(cnt) => Some(cnt.host_addr),
+        None => None,
+    };
+
+    rec.scratch_buffers.extend(staged_scratch);
+    Ok((arg_addr, count_addr))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_single_arg_graphics(
+    obj: &ID3D12GraphicsCommandList,
+    terminal: IndirectArgumentDesc,
+    action_kind: ExecuteIndirectActionKind,
+    byte_stride: u32,
+    max_command_count: u32,
+    arg: &ResolvedIndirectBuffer<'_>,
+    count: Option<&ResolvedIndirectBuffer<'_>>,
+) {
+    let has_count_buffer = count.is_some();
+    let host = &*obj.state.host;
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if rec.closed {
+        reject_indirect(
+            action_kind,
+            "closed_cmdlist",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+    if rec.graphics_pso.is_none() {
+        reject_indirect(
+            action_kind,
+            "no_graphics_pipeline",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+    let Some(cmd) = rec.ensure_pass_open(host) else {
+        reject_indirect(
+            action_kind,
+            "ensure_pass_open_failed",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
+    if let Err(reason) = rec.flush_graphics_root(host, cmd) {
+        reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+        return;
+    }
+
+    let make_args = |arg_addr: GpuAddress, count_addr: Option<GpuAddress>| -> IndirectArgs {
+        let mut args = match terminal {
+            IndirectArgumentDesc::Draw => IndirectArgs::draws(arg_addr, max_command_count),
+            IndirectArgumentDesc::DrawIndexed => {
+                IndirectArgs::indexed_draws(arg_addr, max_command_count)
+            }
+            IndirectArgumentDesc::DispatchMesh => {
+                IndirectArgs::mesh_draws(arg_addr, max_command_count)
+            }
+            _ => unreachable!("non-graphics terminal passed to execute_single_arg_graphics"),
+        }
+        .with_stride(byte_stride);
+        if let Some(c_addr) = count_addr {
+            args = args.counted_by(c_addr);
+        }
+        args
+    };
+
+    let call_host = |args: IndirectArgs| -> GpuResult<()> {
+        match terminal {
+            IndirectArgumentDesc::Draw => host.draw_indirect(cmd, args),
+            IndirectArgumentDesc::DrawIndexed => host.draw_indexed_indirect(cmd, args),
+            IndirectArgumentDesc::DispatchMesh => host.draw_mesh_tasks_indirect(cmd, args),
+            _ => unreachable!("non-graphics terminal passed to execute_single_arg_graphics"),
+        }
+    };
+
+    let mut final_args = make_args(arg.host_addr, count.map(|c| c.host_addr));
+    let mut res = call_host(final_args);
+
+    if let Err(ref err) = res
+        && is_missing_indirect_usage_err(err)
+        && (arg.inner.memory_class.is_host_visible()
+            || count.is_some_and(|c| c.inner.memory_class.is_host_visible()))
+    {
+        match stage_host_visible_indirect_buffers(host, &mut rec, arg, count) {
+            Ok((staged_arg_addr, staged_cnt_addr)) => {
+                final_args = make_args(staged_arg_addr, staged_cnt_addr);
+                res = call_host(final_args);
+            }
+            Err(stage_err) => {
+                res = Err(stage_err);
+            }
+        }
+    }
+
+    match res {
+        Ok(()) => {
+            let op = match terminal {
+                IndirectArgumentDesc::Draw => ReplayOp::DrawIndirect(final_args),
+                IndirectArgumentDesc::DrawIndexed => ReplayOp::DrawIndexedIndirect(final_args),
+                IndirectArgumentDesc::DispatchMesh => ReplayOp::DrawMeshTasksIndirect(final_args),
+                _ => unreachable!("non-graphics terminal passed to execute_single_arg_graphics"),
+            };
+            rec.push_replay_op(op);
+            if d3d12_trace_enabled()
+                && let Some(tex_id) = rec.bound_rtv0_tex_id
+            {
+                rec.last_drawn_rtv0 =
+                    crate::resource::lookup_trace_rtv_resource(&obj.state.host, tex_id);
+            }
+            record_indirect_ok(action_kind, max_command_count, has_count_buffer, false);
+        }
+        Err(GpuError::Unsupported(_)) => {
+            reject_indirect(
+                action_kind,
+                "unsupported",
+                max_command_count,
+                has_count_buffer,
+            );
+        }
+        Err(e) => {
+            reject_indirect(
+                action_kind,
+                classify_host_pipeline_error(&e),
+                max_command_count,
+                has_count_buffer,
+            );
+            rec.record_err(Err(e));
+        }
+    }
+}
+
+fn execute_single_arg_dispatch(
+    obj: &ID3D12GraphicsCommandList,
+    byte_stride: u32,
+    max_command_count: u32,
+    arg: &ResolvedIndirectBuffer<'_>,
+    count: Option<&ResolvedIndirectBuffer<'_>>,
+) {
+    let has_count_buffer = count.is_some();
+    let action_kind = ExecuteIndirectActionKind::Dispatch;
+    let host = &*obj.state.host;
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if rec.closed {
+        reject_indirect(
+            action_kind,
+            "closed_cmdlist",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+    if rec.compute_pso.is_none() {
+        reject_indirect(
+            action_kind,
+            "no_compute_pipeline",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+    rec.end_pass_if_active(host);
+    let Some(cmd) = rec.ensure_segment_kind(host, CommandListKind::Compute) else {
+        reject_indirect(
+            action_kind,
+            "ensure_segment_failed",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
+    if let Err(reason) = rec.flush_compute_root(host, cmd) {
+        reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
+        return;
+    }
+
+    if max_command_count == 1 && !has_count_buffer {
+        let mut final_addr = arg.host_addr;
+        let mut res = host.dispatch_indirect(cmd, final_addr);
+        if let Err(ref err) = res
+            && is_missing_indirect_usage_err(err)
+            && arg.inner.memory_class.is_host_visible()
+        {
+            match stage_host_visible_indirect_buffers(host, &mut rec, arg, None) {
+                Ok((staged_arg_addr, _)) => {
+                    final_addr = staged_arg_addr;
+                    res = host.dispatch_indirect(cmd, final_addr);
+                }
+                Err(stage_err) => {
+                    res = Err(stage_err);
+                }
+            }
+        }
+        match res {
+            Ok(()) => {
+                rec.push_replay_op(ReplayOp::DispatchIndirect(final_addr));
+                record_indirect_ok(action_kind, max_command_count, false, false);
+            }
+            Err(GpuError::Unsupported(_)) => {
+                reject_indirect(action_kind, "unsupported", max_command_count, false);
+            }
+            Err(e) => {
+                reject_indirect(
+                    action_kind,
+                    classify_host_pipeline_error(&e),
+                    max_command_count,
+                    false,
+                );
+                rec.record_err(Err(e));
+            }
+        }
+        return;
+    }
+
+    let make_args = |arg_addr: GpuAddress, count_addr: Option<GpuAddress>| -> IndirectArgs {
+        let mut args = IndirectArgs::dispatches(arg_addr, max_command_count, byte_stride);
+        if let Some(c_addr) = count_addr {
+            args = args.counted_by(c_addr);
+        }
+        args
+    };
+
+    let mut final_args = make_args(arg.host_addr, count.map(|c| c.host_addr));
+    let mut res = host.dispatch_indirect_ex(cmd, final_args);
+
+    if let Err(ref err) = res
+        && is_missing_indirect_usage_err(err)
+        && (arg.inner.memory_class.is_host_visible()
+            || count.is_some_and(|c| c.inner.memory_class.is_host_visible()))
+    {
+        match stage_host_visible_indirect_buffers(host, &mut rec, arg, count) {
+            Ok((staged_arg_addr, staged_cnt_addr)) => {
+                final_args = make_args(staged_arg_addr, staged_cnt_addr);
+                res = host.dispatch_indirect_ex(cmd, final_args);
+            }
+            Err(stage_err) => {
+                res = Err(stage_err);
+            }
+        }
+    }
+
+    match res {
+        Ok(()) => {
+            rec.push_replay_op(ReplayOp::DispatchIndirectEx(final_args));
+            record_indirect_ok(action_kind, max_command_count, has_count_buffer, false);
+        }
+        Err(GpuError::Unsupported(_)) if !has_count_buffer => {
+            if max_command_count > MAX_INDIRECT_DISPATCH_FALLBACK_COMMANDS {
+                reject_indirect(
+                    action_kind,
+                    "dispatch_count_too_large",
+                    max_command_count,
+                    false,
+                );
+                return;
+            }
+            let mut base_addr = final_args.address;
+            for i in 0..max_command_count {
+                let Some(entry_off) = u64::from(i).checked_mul(u64::from(byte_stride)) else {
+                    reject_indirect(
+                        action_kind,
+                        "argument_span_overflow",
+                        max_command_count,
+                        false,
+                    );
+                    return;
+                };
+                let Some(entry_addr) = base_addr.checked_add(entry_off) else {
+                    reject_indirect(
+                        action_kind,
+                        "host_address_overflow",
+                        max_command_count,
+                        false,
+                    );
+                    return;
+                };
+                let mut entry_res = host.dispatch_indirect(cmd, entry_addr);
+                if i == 0
+                    && let Err(ref err) = entry_res
+                    && is_missing_indirect_usage_err(err)
+                    && arg.inner.memory_class.is_host_visible()
+                {
+                    match stage_host_visible_indirect_buffers(host, &mut rec, arg, None) {
+                        Ok((staged_arg_addr, _)) => {
+                            base_addr = staged_arg_addr;
+                            entry_res = host.dispatch_indirect(cmd, base_addr);
+                        }
+                        Err(stage_err) => {
+                            entry_res = Err(stage_err);
+                        }
+                    }
+                }
+                match entry_res {
+                    Ok(()) => {
+                        let actual_addr = if i == 0 { base_addr } else { entry_addr };
+                        rec.push_replay_op(ReplayOp::DispatchIndirect(actual_addr));
+                    }
+                    Err(GpuError::Unsupported(_)) => {
+                        reject_indirect(action_kind, "unsupported", max_command_count, false);
+                        return;
+                    }
+                    Err(e) => {
+                        reject_indirect(
+                            action_kind,
+                            classify_host_pipeline_error(&e),
+                            max_command_count,
+                            false,
+                        );
+                        rec.record_err(Err(e));
+                        return;
+                    }
+                }
+            }
+            record_indirect_ok(action_kind, max_command_count, false, false);
+        }
+        Err(GpuError::Unsupported(_)) => {
+            reject_indirect(
+                action_kind,
+                "unsupported",
+                max_command_count,
+                has_count_buffer,
+            );
+        }
+        Err(e) => {
+            reject_indirect(
+                action_kind,
+                classify_host_pipeline_error(&e),
+                max_command_count,
+                has_count_buffer,
+            );
+            rec.record_err(Err(e));
+        }
+    }
+}
+
+/// CPU-side expansion for multi-argument (state-changing) command signatures when no count buffer
+/// is present and the argument buffer has host-visible CPU-readable backing.
+#[allow(clippy::too_many_arguments)]
+fn execute_multi_arg_cpu_expanded(
+    this: *mut c_void,
+    obj: &ID3D12GraphicsCommandList,
+    arguments: &[IndirectArgumentDesc],
+    terminal: IndirectArgumentDesc,
+    action_kind: ExecuteIndirectActionKind,
+    byte_stride: u32,
+    max_command_count: u32,
+    arg_inner: &Arc<ResourceInner>,
+    arg_buf_id: BufferId,
+    arg_host_off: u64,
+    required_span: u64,
+) {
+    let is_compute = matches!(terminal, IndirectArgumentDesc::Dispatch);
+    if !matches!(
+        terminal,
+        IndirectArgumentDesc::Draw
+            | IndirectArgumentDesc::DrawIndexed
+            | IndirectArgumentDesc::Dispatch
+            | IndirectArgumentDesc::DispatchMesh
+    ) {
+        reject_indirect(
+            action_kind,
+            "unsupported_terminal",
+            max_command_count,
+            false,
+        );
+        return;
+    }
+
+    if !arg_inner.memory_class.is_host_visible() {
+        reject_indirect(
+            action_kind,
+            "multi_arg_gpu_only_buffer",
+            max_command_count,
+            false,
+        );
+        return;
+    }
+
+    if max_command_count > MAX_MULTI_ARG_EXPAND_COMMANDS
+        || required_span > MAX_MULTI_ARG_SNAPSHOT_BYTES
+    {
+        reject_indirect(action_kind, "multi_arg_too_large", max_command_count, false);
+        return;
+    }
+
+    // Validate open command list and bound pipeline before mutating any VB/IB/root state.
+    let had_err_before = {
+        let rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if rec.closed {
+            reject_indirect(action_kind, "closed_cmdlist", max_command_count, false);
+            return;
+        }
+        if is_compute && rec.compute_pso.is_none() {
+            reject_indirect(action_kind, "no_compute_pipeline", max_command_count, false);
+            return;
+        }
+        if !is_compute && rec.graphics_pso.is_none() {
+            reject_indirect(
+                action_kind,
+                "no_graphics_pipeline",
+                max_command_count,
+                false,
+            );
+            return;
+        }
+        rec.last_error.is_some()
+    };
+
+    let snapshot =
+        match read_host_visible_range(&*obj.state.host, arg_buf_id, arg_host_off, required_span) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                reject_indirect(
+                    action_kind,
+                    "multi_arg_snapshot_failed",
+                    max_command_count,
+                    false,
+                );
+                return;
+            }
+        };
+
+    let stride = byte_stride as usize;
+    for cmd_idx in 0..max_command_count {
+        let Some(entry_base) = (cmd_idx as usize).checked_mul(stride) else {
+            reject_indirect(
+                action_kind,
+                "argument_span_overflow",
+                max_command_count,
+                false,
+            );
+            return;
+        };
+        let mut cursor = entry_base;
+        for &arg_desc in arguments {
+            match arg_desc {
+                IndirectArgumentDesc::VertexBufferView { slot } => {
+                    let (Some(loc), Some(size), Some(vb_stride)) = (
+                        read_u64_le(&snapshot, cursor),
+                        read_u32_le(&snapshot, cursor + 8),
+                        read_u32_le(&snapshot, cursor + 12),
+                    ) else {
+                        reject_indirect(
+                            action_kind,
+                            "argument_buffer_oob",
+                            max_command_count,
+                            false,
+                        );
+                        return;
+                    };
+                    let view = D3D12_VERTEX_BUFFER_VIEW {
+                        buffer_location: loc,
+                        size_in_bytes: size,
+                        stride_in_bytes: vb_stride,
+                    };
+                    // SAFETY: `this` is a live `ID3D12GraphicsCommandList` and `view` is a valid
+                    // stack-allocated `D3D12_VERTEX_BUFFER_VIEW`.
+                    unsafe { cmd_ia_set_vertex_buffers(this, slot, 1, &view) };
+                    cursor += 16;
+                }
+                IndirectArgumentDesc::IndexBufferView => {
+                    let (Some(loc), Some(size), Some(format)) = (
+                        read_u64_le(&snapshot, cursor),
+                        read_u32_le(&snapshot, cursor + 8),
+                        read_u32_le(&snapshot, cursor + 12),
+                    ) else {
+                        reject_indirect(
+                            action_kind,
+                            "argument_buffer_oob",
+                            max_command_count,
+                            false,
+                        );
+                        return;
+                    };
+                    let view = D3D12_INDEX_BUFFER_VIEW {
+                        buffer_location: loc,
+                        size_in_bytes: size,
+                        format,
+                    };
+                    // SAFETY: `this` is a live `ID3D12GraphicsCommandList` and `view` is a valid
+                    // stack-allocated `D3D12_INDEX_BUFFER_VIEW`.
+                    unsafe { cmd_ia_set_index_buffer(this, &view) };
+                    cursor += 16;
+                }
+                IndirectArgumentDesc::Constant {
+                    root_parameter_index,
+                    dest_offset_in_32bit_values,
+                    num_32bit_values_to_set,
+                } => {
+                    let count = num_32bit_values_to_set as usize;
+                    let mut words = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let Some(word) = read_u32_le(&snapshot, cursor + i * 4) else {
+                            reject_indirect(
+                                action_kind,
+                                "argument_buffer_oob",
+                                max_command_count,
+                                false,
+                            );
+                            return;
+                        };
+                        words.push(word);
+                    }
+                    // SAFETY: `this` is a live `ID3D12GraphicsCommandList` and `words` contains
+                    // `num_32bit_values_to_set` initialized 4-byte-aligned `u32` words.
+                    unsafe {
+                        if is_compute {
+                            cmd_set_compute_root_32bit_constants(
+                                this,
+                                root_parameter_index,
+                                num_32bit_values_to_set,
+                                words.as_ptr().cast(),
+                                dest_offset_in_32bit_values,
+                            );
+                        } else {
+                            cmd_set_graphics_root_32bit_constants(
+                                this,
+                                root_parameter_index,
+                                num_32bit_values_to_set,
+                                words.as_ptr().cast(),
+                                dest_offset_in_32bit_values,
+                            );
+                        }
+                    }
+                    cursor += count * 4;
+                }
+                IndirectArgumentDesc::IncrementingConstant {
+                    root_parameter_index,
+                    dest_offset_in_32bit_values,
+                } => {
+                    // SAFETY: `this` is a live `ID3D12GraphicsCommandList`.
+                    unsafe {
+                        if is_compute {
+                            cmd_set_compute_root_32bit_constant(
+                                this,
+                                root_parameter_index,
+                                cmd_idx,
+                                dest_offset_in_32bit_values,
+                            );
+                        } else {
+                            cmd_set_graphics_root_32bit_constant(
+                                this,
+                                root_parameter_index,
+                                cmd_idx,
+                                dest_offset_in_32bit_values,
+                            );
+                        }
+                    }
+                }
+                IndirectArgumentDesc::ConstantBufferView {
+                    root_parameter_index,
+                } => {
+                    let Some(gpu_va) = read_u64_le(&snapshot, cursor) else {
+                        reject_indirect(
+                            action_kind,
+                            "argument_buffer_oob",
+                            max_command_count,
+                            false,
+                        );
+                        return;
+                    };
+                    // SAFETY: `this` is a live `ID3D12GraphicsCommandList`.
+                    unsafe {
+                        if is_compute {
+                            cmd_set_compute_root_constant_buffer_view(
+                                this,
+                                root_parameter_index,
+                                gpu_va,
+                            );
+                        } else {
+                            cmd_set_graphics_root_constant_buffer_view(
+                                this,
+                                root_parameter_index,
+                                gpu_va,
+                            );
+                        }
+                    }
+                    cursor += 8;
+                }
+                IndirectArgumentDesc::ShaderResourceView {
+                    root_parameter_index,
+                } => {
+                    let Some(gpu_va) = read_u64_le(&snapshot, cursor) else {
+                        reject_indirect(
+                            action_kind,
+                            "argument_buffer_oob",
+                            max_command_count,
+                            false,
+                        );
+                        return;
+                    };
+                    // SAFETY: `this` is a live `ID3D12GraphicsCommandList`.
+                    unsafe {
+                        if is_compute {
+                            cmd_set_compute_root_shader_resource_view(
+                                this,
+                                root_parameter_index,
+                                gpu_va,
+                            );
+                        } else {
+                            cmd_set_graphics_root_shader_resource_view(
+                                this,
+                                root_parameter_index,
+                                gpu_va,
+                            );
+                        }
+                    }
+                    cursor += 8;
+                }
+                IndirectArgumentDesc::UnorderedAccessView {
+                    root_parameter_index,
+                } => {
+                    let Some(gpu_va) = read_u64_le(&snapshot, cursor) else {
+                        reject_indirect(
+                            action_kind,
+                            "argument_buffer_oob",
+                            max_command_count,
+                            false,
+                        );
+                        return;
+                    };
+                    // SAFETY: `this` is a live `ID3D12GraphicsCommandList`.
+                    unsafe {
+                        if is_compute {
+                            cmd_set_compute_root_unordered_access_view(
+                                this,
+                                root_parameter_index,
+                                gpu_va,
+                            );
+                        } else {
+                            cmd_set_graphics_root_unordered_access_view(
+                                this,
+                                root_parameter_index,
+                                gpu_va,
+                            );
+                        }
+                    }
+                    cursor += 8;
+                }
+                IndirectArgumentDesc::Draw => {
+                    let (Some(v_count), Some(i_count), Some(start_v), Some(start_i)) = (
+                        read_u32_le(&snapshot, cursor),
+                        read_u32_le(&snapshot, cursor + 4),
+                        read_u32_le(&snapshot, cursor + 8),
+                        read_u32_le(&snapshot, cursor + 12),
+                    ) else {
+                        reject_indirect(
+                            action_kind,
+                            "argument_buffer_oob",
+                            max_command_count,
+                            false,
+                        );
+                        return;
+                    };
+                    // SAFETY: `this` is a live `ID3D12GraphicsCommandList`.
+                    unsafe { cmd_draw_instanced(this, v_count, i_count, start_v, start_i) };
+                    cursor += 16;
+                }
+                IndirectArgumentDesc::DrawIndexed => {
+                    let (
+                        Some(idx_count),
+                        Some(inst_count),
+                        Some(start_idx),
+                        Some(base_vtx),
+                        Some(start_inst),
+                    ) = (
+                        read_u32_le(&snapshot, cursor),
+                        read_u32_le(&snapshot, cursor + 4),
+                        read_u32_le(&snapshot, cursor + 8),
+                        read_i32_le(&snapshot, cursor + 12),
+                        read_u32_le(&snapshot, cursor + 16),
+                    )
+                    else {
+                        reject_indirect(
+                            action_kind,
+                            "argument_buffer_oob",
+                            max_command_count,
+                            false,
+                        );
+                        return;
+                    };
+                    // SAFETY: `this` is a live `ID3D12GraphicsCommandList`.
+                    unsafe {
+                        cmd_draw_indexed_instanced(
+                            this, idx_count, inst_count, start_idx, base_vtx, start_inst,
+                        );
+                    }
+                    cursor += 20;
+                }
+                IndirectArgumentDesc::Dispatch => {
+                    let (Some(x), Some(y), Some(z)) = (
+                        read_u32_le(&snapshot, cursor),
+                        read_u32_le(&snapshot, cursor + 4),
+                        read_u32_le(&snapshot, cursor + 8),
+                    ) else {
+                        reject_indirect(
+                            action_kind,
+                            "argument_buffer_oob",
+                            max_command_count,
+                            false,
+                        );
+                        return;
+                    };
+                    if x > 0 && y > 0 && z > 0 {
+                        // SAFETY: `this` is a live `ID3D12GraphicsCommandList`.
+                        unsafe { cmd_dispatch(this, x, y, z) };
+                    }
+                    cursor += 12;
+                }
+                IndirectArgumentDesc::DispatchMesh => {
+                    let (Some(x), Some(y), Some(z)) = (
+                        read_u32_le(&snapshot, cursor),
+                        read_u32_le(&snapshot, cursor + 4),
+                        read_u32_le(&snapshot, cursor + 8),
+                    ) else {
+                        reject_indirect(
+                            action_kind,
+                            "argument_buffer_oob",
+                            max_command_count,
+                            false,
+                        );
+                        return;
+                    };
+                    let host = &*obj.state.host;
+                    let mut rec = obj
+                        .state
+                        .recording
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let Some(cmd) = rec.ensure_pass_open(host) else {
+                        reject_indirect(
+                            action_kind,
+                            "ensure_pass_open_failed",
+                            max_command_count,
+                            false,
+                        );
+                        return;
+                    };
+                    if let Err(reason) = rec.flush_graphics_root(host, cmd) {
+                        reject_indirect(action_kind, reason, max_command_count, false);
+                        return;
+                    }
+                    let args = DispatchArgs::new(x, y, z);
+                    match host.draw_mesh_tasks(cmd, args) {
+                        Ok(()) => rec.push_replay_op(ReplayOp::DrawMeshTasks(args)),
+                        Err(GpuError::Unsupported(_)) => {
+                            reject_indirect(action_kind, "unsupported", max_command_count, false);
+                            return;
+                        }
+                        Err(e) => {
+                            reject_indirect(
+                                action_kind,
+                                classify_host_pipeline_error(&e),
+                                max_command_count,
+                                false,
+                            );
+                            rec.record_err(Err(e));
+                            return;
+                        }
+                    }
+                    cursor += 12;
+                }
+                IndirectArgumentDesc::DispatchRays | IndirectArgumentDesc::XboxExtAction { .. } => {
+                    reject_indirect(
+                        action_kind,
+                        "unsupported_terminal",
+                        max_command_count,
+                        false,
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    let failed = !had_err_before
+        && obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_error
+            .is_some();
+    if failed {
+        reject_indirect(action_kind, "host_error", max_command_count, false);
+    } else {
+        record_indirect_ok(action_kind, max_command_count, false, true);
+    }
+}
+
+nyxia_guest_fn! {
+/// `ID3D12GraphicsCommandList::ExecuteIndirect` (public slot 59, Xbox slot 61).
+pub(super) unsafe extern "win64" fn cmd_execute_indirect(
+    this: *mut c_void,
+    command_signature: *mut c_void,
+    max_command_count: u32,
+    argument_buffer: *mut c_void,
+    argument_buffer_offset: u64,
+    count_buffer: *mut c_void,
+    count_buffer_offset: u64,
+) {
+    let has_count_buffer = !count_buffer.is_null();
+    record_execute_indirect_call();
+    trace_cmdlist_execute_indirect(max_command_count, has_count_buffer);
+
+    // 1. Validate live command list pointer before any dereference.
+    if !is_active_cmdlist(this) {
+        reject_indirect(
+            ExecuteIndirectActionKind::Unknown,
+            "invalid_cmdlist",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+    // SAFETY: `is_active_cmdlist(this)` confirmed a live registered command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        reject_indirect(
+            ExecuteIndirectActionKind::Unknown,
+            "invalid_cmdlist",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
+
+    // 2. Validate live `ID3D12CommandSignature` pointer before any dereference.
+    if !is_live_command_signature(command_signature) {
+        reject_indirect(
+            ExecuteIndirectActionKind::Unknown,
+            "invalid_command_signature",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+    // SAFETY: `is_live_command_signature` confirmed a live registered `ID3D12CommandSignature`.
+    let Some(sig_obj) = (unsafe { ID3D12CommandSignature::from_raw(command_signature) }) else {
+        reject_indirect(
+            ExecuteIndirectActionKind::Unknown,
+            "invalid_command_signature",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
+
+    let sig = &sig_obj.state;
+    let Some(&terminal) = sig.arguments.last() else {
+        reject_indirect(
+            ExecuteIndirectActionKind::Unknown,
+            "empty_command_signature",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
+    if !terminal.is_action() {
+        reject_indirect(
+            ExecuteIndirectActionKind::Unknown,
+            "missing_terminal_action",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+    let action_kind = classify_action_kind(terminal);
+
+    // Re-verify minimum required stride defensively using checked arithmetic.
+    let mut min_required_stride = 0u32;
+    for (idx, &arg) in sig.arguments.iter().enumerate() {
+        let is_last = idx + 1 == sig.arguments.len();
+        if !is_last && arg.is_action() {
+            reject_indirect(
+                action_kind,
+                "non_terminal_action",
+                max_command_count,
+                has_count_buffer,
+            );
+            return;
+        }
+        let Some(sz) = arg.byte_size() else {
+            reject_indirect(
+                action_kind,
+                "invalid_stride",
+                max_command_count,
+                has_count_buffer,
+            );
+            return;
+        };
+        let Some(next) = min_required_stride.checked_add(sz) else {
+            reject_indirect(
+                action_kind,
+                "invalid_stride",
+                max_command_count,
+                has_count_buffer,
+            );
+            return;
+        };
+        min_required_stride = next;
+    }
+    if sig.byte_stride == 0 || min_required_stride == 0 || sig.byte_stride < min_required_stride {
+        reject_indirect(
+            action_kind,
+            "invalid_stride",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+
+    // 3. Validate live `argument_buffer` before any dereference.
+    if !is_active_resource(argument_buffer) {
+        reject_indirect(
+            action_kind,
+            "invalid_argument_buffer",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+    // SAFETY: `is_active_resource` confirmed a live registered `ID3D12Resource`.
+    let Some(arg_res) = (unsafe { ID3D12Resource::from_raw(argument_buffer) }) else {
+        reject_indirect(
+            action_kind,
+            "invalid_argument_buffer",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
+    let arg_inner = &arg_res.state.inner;
+    if arg_inner.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        reject_indirect(
+            action_kind,
+            "argument_buffer_not_buffer",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+    let ResourceHandle::Buffer(arg_buf_id) = arg_inner.handle else {
+        reject_indirect(
+            action_kind,
+            "argument_buffer_not_buffer",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
+    let arg_buffer_size = arg_inner.desc.width;
+
+    // 4. Validate optional live `count_buffer` before any dereference.
+    let count_info = if has_count_buffer {
+        if !is_active_resource(count_buffer) {
+            reject_indirect(
+                action_kind,
+                "invalid_count_buffer",
+                max_command_count,
+                true,
+            );
+            return;
+        }
+        // SAFETY: `is_active_resource` confirmed a live registered `ID3D12Resource`.
+        let Some(cnt_res) = (unsafe { ID3D12Resource::from_raw(count_buffer) }) else {
+            reject_indirect(
+                action_kind,
+                "invalid_count_buffer",
+                max_command_count,
+                true,
+            );
+            return;
+        };
+        let cnt_inner = &cnt_res.state.inner;
+        if cnt_inner.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+            reject_indirect(
+                action_kind,
+                "count_buffer_not_buffer",
+                max_command_count,
+                true,
+            );
+            return;
+        }
+        let ResourceHandle::Buffer(cnt_buf_id) = cnt_inner.handle else {
+            reject_indirect(
+                action_kind,
+                "count_buffer_not_buffer",
+                max_command_count,
+                true,
+            );
+            return;
+        };
+        if !count_buffer_offset.is_multiple_of(4) {
+            reject_indirect(
+                action_kind,
+                "unaligned_count_offset",
+                max_command_count,
+                true,
+            );
+            return;
+        }
+        let Some(cnt_end) = count_buffer_offset.checked_add(4) else {
+            reject_indirect(
+                action_kind,
+                "count_span_overflow",
+                max_command_count,
+                true,
+            );
+            return;
+        };
+        if cnt_end > cnt_inner.desc.width {
+            reject_indirect(action_kind, "count_buffer_oob", max_command_count, true);
+            return;
+        }
+        Some((cnt_inner, cnt_buf_id))
+    } else {
+        None
+    };
+
+    // 5. Reject recording onto a closed command list (even when `max_command_count == 0`).
+    {
+        let rec = obj
+            .state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if rec.closed {
+            reject_indirect(
+                action_kind,
+                "closed_cmdlist",
+                max_command_count,
+                has_count_buffer,
+            );
+            return;
+        }
+    }
+
+    // 6. Clean no-op after validation when `max_command_count == 0`.
+    if max_command_count == 0 {
+        if argument_buffer_offset > arg_buffer_size {
+            reject_indirect(
+                action_kind,
+                "argument_buffer_oob",
+                max_command_count,
+                has_count_buffer,
+            );
+        }
+        return;
+    }
+
+    // 7. Full argument span check with checked arithmetic:
+    // `argument_buffer_offset + byte_stride * (max_command_count - 1) + min_required_stride <= arg_buffer_size`.
+    let Some(required_span) = u64::from(sig.byte_stride)
+        .checked_mul(u64::from(max_command_count - 1))
+        .and_then(|s| s.checked_add(u64::from(min_required_stride)))
+    else {
+        reject_indirect(
+            action_kind,
+            "argument_span_overflow",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
+    let Some(arg_end) = argument_buffer_offset.checked_add(required_span) else {
+        reject_indirect(
+            action_kind,
+            "argument_span_overflow",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
+    if arg_end > arg_buffer_size {
+        reject_indirect(
+            action_kind,
+            "argument_buffer_oob",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+
+    // 8. Unsupported terminal actions fail closed with bounded telemetry before any GPU/state touch.
+    match terminal {
+        IndirectArgumentDesc::XboxExtAction { ty, .. } => {
+            record_execute_indirect_rejected(ExecuteIndirectActionKind::XboxExt);
+            trace_cmdlist_execute_indirect_xbox_ext(ty, max_command_count, has_count_buffer);
+            return;
+        }
+        IndirectArgumentDesc::DispatchRays => {
+            reject_indirect(
+                ExecuteIndirectActionKind::DispatchRays,
+                "unsupported_dispatch_rays",
+                max_command_count,
+                has_count_buffer,
+            );
+            return;
+        }
+        _ => {}
+    }
+
+    // 9. Flush pending CPU shadow / `GuestVaSync` writes on argument & count buffers before recording.
+    if let Err(e) = arg_inner.flush_upload_if_mapped() {
+        reject_indirect(
+            action_kind,
+            classify_host_pipeline_error(&e),
+            max_command_count,
+            has_count_buffer,
+        );
+        obj.state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .record_err(Err(e));
+        return;
+    }
+    if let Some((cnt_inner, _)) = count_info
+        && let Err(e) = cnt_inner.flush_upload_if_mapped()
+    {
+        reject_indirect(
+            action_kind,
+            classify_host_pipeline_error(&e),
+            max_command_count,
+            true,
+        );
+        obj.state
+            .recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .record_err(Err(e));
+        return;
+    }
+
+    let Some(arg_host_off) = arg_inner
+        .host_buffer_offset()
+        .checked_add(argument_buffer_offset)
+    else {
+        reject_indirect(
+            action_kind,
+            "host_offset_overflow",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
+
+    // 10. Multi-argument (state-changing) signatures: bounded CPU expansion when uncounted & host-visible.
+    if sig.arguments.len() > 1 {
+        if has_count_buffer {
+            reject_indirect(
+                action_kind,
+                "multi_arg_count_buffer_unsupported",
+                max_command_count,
+                true,
+            );
+            return;
+        }
+        execute_multi_arg_cpu_expanded(
+            this,
+            obj,
+            &sig.arguments,
+            terminal,
+            action_kind,
+            sig.byte_stride,
+            max_command_count,
+            arg_inner,
+            arg_buf_id,
+            arg_host_off,
+            required_span,
+        );
+        return;
+    }
+
+    // 11. Single-argument direct Gantry bridge: validate 4-byte alignment preconditions and resolve
+    // host BDA from `HostGpu::buffer_address(buf_id) + host_buffer_offset() + offset`.
+    if !argument_buffer_offset.is_multiple_of(4) {
+        reject_indirect(
+            action_kind,
+            "unaligned_argument_offset",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+    if !sig.byte_stride.is_multiple_of(4) {
+        reject_indirect(
+            action_kind,
+            "unaligned_stride",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+
+    let arg_base = match obj.state.host.buffer_address(arg_buf_id) {
+        Ok(addr) => addr,
+        Err(e) => {
+            reject_indirect(
+                action_kind,
+                classify_host_pipeline_error(&e),
+                max_command_count,
+                has_count_buffer,
+            );
+            obj.state
+                .recording
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_err(Err(e));
+            return;
+        }
+    };
+    let Some(arg_addr) = arg_base.checked_add(arg_host_off) else {
+        reject_indirect(
+            action_kind,
+            "host_address_overflow",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    };
+    if !arg_addr.is_multiple_of(4) {
+        reject_indirect(
+            action_kind,
+            "unaligned_argument_offset",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
+    let resolved_arg = ResolvedIndirectBuffer {
+        inner: arg_inner,
+        buf_id: arg_buf_id,
+        host_offset: arg_host_off,
+        host_addr: arg_addr,
+        span_bytes: required_span,
+    };
+
+    let resolved_count = if let Some((cnt_inner, cnt_buf_id)) = count_info {
+        let Some(cnt_host_off) = cnt_inner
+            .host_buffer_offset()
+            .checked_add(count_buffer_offset)
+        else {
+            reject_indirect(action_kind, "host_offset_overflow", max_command_count, true);
+            return;
+        };
+        let cnt_base = match obj.state.host.buffer_address(cnt_buf_id) {
+            Ok(addr) => addr,
+            Err(e) => {
+                reject_indirect(
+                    action_kind,
+                    classify_host_pipeline_error(&e),
+                    max_command_count,
+                    true,
+                );
+                obj.state
+                    .recording
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .record_err(Err(e));
+                return;
+            }
+        };
+        let Some(cnt_addr) = cnt_base.checked_add(cnt_host_off) else {
+            reject_indirect(
+                action_kind,
+                "host_address_overflow",
+                max_command_count,
+                true,
+            );
+            return;
+        };
+        if !cnt_addr.is_multiple_of(4) {
+            reject_indirect(
+                action_kind,
+                "unaligned_count_offset",
+                max_command_count,
+                true,
+            );
+            return;
+        }
+        Some(ResolvedIndirectBuffer {
+            inner: cnt_inner,
+            buf_id: cnt_buf_id,
+            host_offset: cnt_host_off,
+            host_addr: cnt_addr,
+            span_bytes: 4,
+        })
+    } else {
+        None
+    };
+
+    match terminal {
+        IndirectArgumentDesc::Draw
+        | IndirectArgumentDesc::DrawIndexed
+        | IndirectArgumentDesc::DispatchMesh => {
+            execute_single_arg_graphics(
+                obj,
+                terminal,
+                action_kind,
+                sig.byte_stride,
+                max_command_count,
+                &resolved_arg,
+                resolved_count.as_ref(),
+            );
+        }
+        IndirectArgumentDesc::Dispatch => {
+            execute_single_arg_dispatch(
+                obj,
+                sig.byte_stride,
+                max_command_count,
+                &resolved_arg,
+                resolved_count.as_ref(),
+            );
+        }
+        _ => {
+            reject_indirect(
+                action_kind,
+                "unsupported_terminal",
+                max_command_count,
+                has_count_buffer,
+            );
+        }
+    }
+}
+}
