@@ -2,6 +2,8 @@ use gantry_host_api::resource::Format;
 
 use super::*;
 
+mod translator_files;
+
 #[test]
 fn b4g4r4a4_and_sibling_dxgi_formats_map_and_size_correctly() {
     assert_eq!(DXGI_FORMAT_B8G8R8X8_UNORM, 88);
