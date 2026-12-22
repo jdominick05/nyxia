@@ -29,6 +29,9 @@ use crate::com::{
     IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12FENCE, IID_ID3D12GRAPHICS_COMMAND_LIST,
     IID_ID3D12PIPELINE_STATE, IID_ID3D12RESOURCE, IID_ID3D12ROOT_SIGNATURE, IUnknownVtbl, S_OK,
 };
+use crate::command_signature::{
+    IndirectArgumentDesc, ValidatedCommandSignature, new_command_signature,
+};
 use crate::device::{
     DeviceOrigin, ID3D12Device, create_device, create_device_with_callbacks_and_origin,
 };
@@ -61,6 +64,7 @@ use crate::types::{
     D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
     D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT,
     D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW,
+    D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
     D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW, D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
     D3D12_INDIRECT_ARGUMENT_UNION, D3D12_INDIRECT_ARGUMENT_VERTEX_BUFFER, D3D12_INPUT_ELEMENT_DESC,
     D3D12_INPUT_LAYOUT_DESC, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -1273,7 +1277,7 @@ fn execute_indirect_uses_host_buffer_address_with_offset_and_flushes_upload_befo
 }
 
 #[test]
-fn execute_indirect_xbox_ext_0x69_and_dispatch_rays_are_bounded_rejected_telemetry() {
+fn execute_indirect_xbox_ext_0x69_without_compute_pso_and_dispatch_rays_reject_cleanly() {
     let _guard = INDIRECT_TELEMETRY_TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -1292,6 +1296,10 @@ fn execute_indirect_xbox_ext_0x69_and_dispatch_rays_are_bounded_rejected_telemet
     let descs = Arc::new(DescriptorRegistry::new());
     let addrs = Arc::new(BufferAddressRegistry::default());
     let dual = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+    let host_rs = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("root sig");
+    let gfx_pso = make_mock_graphics_pso(&host, host_rs);
 
     let cl = new_xbox_command_list(
         Arc::clone(&host),
@@ -1321,6 +1329,7 @@ fn execute_indirect_xbox_ext_0x69_and_dispatch_rays_are_bounded_rejected_telemet
     // Call through Xbox vtable slot 61 (`ID3D12XboxGraphicsCommandListVtbl::execute_indirect`).
     let xvt = unsafe { &*(cl.vtbl as *const _ as *const ID3D12XboxGraphicsCommandListVtbl) };
     unsafe {
+        // 1. No compute pipeline bound -> `0x69` reaches compute dispatch and rejects with `no_compute_pipeline`.
         (xvt.execute_indirect)(
             cl.as_void_ptr(),
             ext_sig,
@@ -1330,6 +1339,18 @@ fn execute_indirect_xbox_ext_0x69_and_dispatch_rays_are_bounded_rejected_telemet
             std::ptr::null_mut(),
             0,
         );
+        // 2. Only a graphics pipeline bound -> `0x69` still rejects with `no_compute_pipeline` (never routed to graphics/mesh).
+        (xvt.set_pipeline_state)(cl.as_void_ptr(), gfx_pso.as_void_ptr());
+        (xvt.execute_indirect)(
+            cl.as_void_ptr(),
+            ext_sig,
+            1,
+            arg_res.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        // 3. `DispatchRays` remains fail-closed unsupported.
         (xvt.execute_indirect)(
             cl.as_void_ptr(),
             rays_sig,
@@ -1344,16 +1365,28 @@ fn execute_indirect_xbox_ext_0x69_and_dispatch_rays_are_bounded_rejected_telemet
 
     let delta = snapshot_execute_indirect_telemetry().saturating_sub(before);
     assert_eq!(delta.xbox_ext.recorded, 0);
-    assert_eq!(delta.xbox_ext.rejected, 1);
+    assert_eq!(delta.xbox_ext.rejected, 2);
+    assert_eq!(delta.dispatch.recorded, 0);
+    assert_eq!(delta.dispatch.rejected, 0);
     assert_eq!(delta.dispatch_rays.recorded, 0);
     assert_eq!(delta.dispatch_rays.rejected, 1);
     assert!(host_impl.take_calls().is_empty());
 
     // Trace formatters stay privacy-safe (no pointers/paths/addresses).
-    let ext_line = format_cmdlist_execute_indirect_xbox_ext_trace(0x69, 2, false);
+    let no_cs_line = format_cmdlist_execute_indirect_rejected_trace(
+        ExecuteIndirectActionKind::XboxExt,
+        "no_compute_pipeline",
+        2,
+        false,
+    );
+    assert_eq!(
+        no_cs_line,
+        "[nyxia-d3d12] cmdlist_execute_indirect_rejected kind=xbox_ext reason=no_compute_pipeline max_command_count=2 has_count_buffer=false"
+    );
+    let ext_line = format_cmdlist_execute_indirect_xbox_ext_trace(0x6a, 2, false);
     assert_eq!(
         ext_line,
-        "[nyxia-d3d12] cmdlist_execute_indirect_rejected kind=xbox_ext reason=unsupported_xbox_ext_action ty=0x69 max_command_count=2 has_count_buffer=false"
+        "[nyxia-d3d12] cmdlist_execute_indirect_rejected kind=xbox_ext reason=unsupported_xbox_ext_action ty=0x6a max_command_count=2 has_count_buffer=false"
     );
     let rec_line = format_cmdlist_execute_indirect_recorded_trace(
         ExecuteIndirectActionKind::Draw,
@@ -1380,6 +1413,589 @@ fn execute_indirect_xbox_ext_0x69_and_dispatch_rays_are_bounded_rejected_telemet
         com_release(rays_sig);
         com_release(ext_sig);
     }
+    host.destroy_root_signature(host_rs);
+}
+
+#[test]
+fn execute_indirect_xbox_ext_0x69_single_arg_dispatch_count_fallback_and_replay() {
+    let _guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let xbox_dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    let tracker = UploadTracker::default();
+    let descs = Arc::new(DescriptorRegistry::new());
+    let addrs = Arc::new(BufferAddressRegistry::default());
+    let dual = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+
+    let host_rs = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("root sig");
+    let cs_pso = make_mock_compute_pso(&host, host_rs);
+
+    let cl = new_xbox_command_list(
+        Arc::clone(&host),
+        descs,
+        addrs,
+        dual,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        cs_pso.as_void_ptr(),
+    )
+    .expect("xbox cmdlist");
+
+    let (arg_res, arg_id) = make_buffer_res(&host, 256, MemoryClass::Device, true, 0, &tracker);
+    let (cnt_res, cnt_id) = make_buffer_res(&host, 64, MemoryClass::Device, true, 0, &tracker);
+    let (non_ind_upload, _) = make_buffer_res(&host, 64, MemoryClass::Upload, false, 0, &tracker);
+    let arg_base = host.buffer_address(arg_id).expect("arg addr");
+    let cnt_base = host.buffer_address(cnt_id).expect("cnt addr");
+
+    let dispatch_words = [2u32, 1u32, 1u32];
+    unsafe {
+        let rvt = &*non_ind_upload.vtbl;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (rvt.map)(non_ind_upload.as_void_ptr(), 0, std::ptr::null(), &mut ptr),
+            S_OK
+        );
+        std::ptr::copy_nonoverlapping(dispatch_words.as_ptr().cast::<u8>(), ptr.cast::<u8>(), 12);
+        (rvt.unmap)(non_ind_upload.as_void_ptr(), 0, std::ptr::null());
+    }
+
+    let ext_sig_12 = make_cmdsig(
+        &xbox_dev,
+        12,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105)],
+        std::ptr::null_mut(),
+    );
+    let ext_sig_16 = make_cmdsig(
+        &xbox_dev,
+        16,
+        &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105)],
+        std::ptr::null_mut(),
+    );
+
+    let before = snapshot_execute_indirect_telemetry();
+    let xvt = unsafe { &*(cl.vtbl as *const _ as *const ID3D12XboxGraphicsCommandListVtbl) };
+    unsafe {
+        let cp = cl.as_void_ptr();
+        // 1. Single uncounted `0x69` (stride=12) -> `HostGpu::dispatch_indirect`.
+        (xvt.execute_indirect)(
+            cp,
+            ext_sig_12,
+            1,
+            arg_res.as_void_ptr(),
+            16,
+            std::ptr::null_mut(),
+            0,
+        );
+        // 2. Multi uncounted `0x69` (stride=16) -> `HostGpu::dispatch_indirect_ex`.
+        (xvt.execute_indirect)(
+            cp,
+            ext_sig_16,
+            3,
+            arg_res.as_void_ptr(),
+            32,
+            std::ptr::null_mut(),
+            0,
+        );
+        // 3. Counted `0x69` -> `HostGpu::dispatch_indirect_ex` with count address.
+        (xvt.execute_indirect)(
+            cp,
+            ext_sig_16,
+            2,
+            arg_res.as_void_ptr(),
+            0,
+            cnt_res.as_void_ptr(),
+            8,
+        );
+        // 4. `dispatch_indirect_ex` returning `Unsupported` WITHOUT count -> per-entry loop.
+        host_impl
+            .dispatch_indirect_ex_unsupported
+            .store(true, Ordering::Release);
+        (xvt.execute_indirect)(
+            cp,
+            ext_sig_16,
+            2,
+            arg_res.as_void_ptr(),
+            64,
+            std::ptr::null_mut(),
+            0,
+        );
+        // 5. `dispatch_indirect_ex` returning `Unsupported` WITH count -> rejected under `XboxExt`, no loop.
+        (xvt.execute_indirect)(
+            cp,
+            ext_sig_16,
+            2,
+            arg_res.as_void_ptr(),
+            0,
+            cnt_res.as_void_ptr(),
+            0,
+        );
+        host_impl
+            .dispatch_indirect_ex_unsupported
+            .store(false, Ordering::Release);
+        // 6. Upload buffer lacking `INDIRECT` usage stages into scratch buffer and dispatches cleanly.
+        host_impl
+            .enforce_indirect_usage
+            .store(true, Ordering::Release);
+        (xvt.execute_indirect)(
+            cp,
+            ext_sig_12,
+            1,
+            non_ind_upload.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        host_impl
+            .enforce_indirect_usage
+            .store(false, Ordering::Release);
+        assert_eq!((xvt.close)(cp), S_OK);
+    }
+
+    let delta = snapshot_execute_indirect_telemetry().saturating_sub(before);
+    assert_eq!(delta.xbox_ext.recorded, 5);
+    assert_eq!(delta.xbox_ext.rejected, 1);
+    assert_eq!(delta.dispatch.recorded, 0);
+    assert_eq!(delta.dispatch.rejected, 0);
+    assert!(cl.state.has_scratch_buffers());
+
+    let calls = host_impl.take_calls();
+    assert_eq!(calls.len(), 6);
+    assert!(matches!(
+        calls[0],
+        RecordedIndirectCall::DispatchIndirect(_, addr) if addr == arg_base + 16
+    ));
+    assert!(matches!(
+        calls[1],
+        RecordedIndirectCall::DispatchIndirectEx(_, args)
+            if args == IndirectArgs::dispatches(arg_base + 32, 3, 16)
+    ));
+    assert!(matches!(
+        calls[2],
+        RecordedIndirectCall::DispatchIndirectEx(_, args)
+            if args == IndirectArgs::dispatches(arg_base, 2, 16).counted_by(cnt_base + 8)
+    ));
+    assert!(matches!(
+        calls[3],
+        RecordedIndirectCall::DispatchIndirect(_, addr) if addr == arg_base + 64
+    ));
+    assert!(matches!(
+        calls[4],
+        RecordedIndirectCall::DispatchIndirect(_, addr) if addr == arg_base + 80
+    ));
+    let staged_addr = match calls[5] {
+        RecordedIndirectCall::DispatchIndirect(_, addr) => addr,
+        ref other => panic!("expected staged DispatchIndirect, got {other:?}"),
+    };
+
+    // Closed-list resubmission replay must re-emit all 6 compute indirect ops identically.
+    let replayed = cl.state.materialize_replay_segments().expect("replay");
+    assert_eq!(replayed.len(), 1);
+    let replay_calls = host_impl.take_calls();
+    assert_eq!(
+        replay_calls,
+        vec![
+            RecordedIndirectCall::DispatchIndirect(replayed[0], arg_base + 16),
+            RecordedIndirectCall::DispatchIndirectEx(
+                replayed[0],
+                IndirectArgs::dispatches(arg_base + 32, 3, 16),
+            ),
+            RecordedIndirectCall::DispatchIndirectEx(
+                replayed[0],
+                IndirectArgs::dispatches(arg_base, 2, 16).counted_by(cnt_base + 8),
+            ),
+            RecordedIndirectCall::DispatchIndirect(replayed[0], arg_base + 64),
+            RecordedIndirectCall::DispatchIndirect(replayed[0], arg_base + 80),
+            RecordedIndirectCall::DispatchIndirect(replayed[0], staged_addr),
+        ]
+    );
+    for id in replayed {
+        host.destroy_command_list(id);
+    }
+
+    unsafe {
+        com_release(ext_sig_16);
+        com_release(ext_sig_12);
+    }
+    host.destroy_root_signature(host_rs);
+}
+
+#[test]
+fn execute_indirect_xbox_ext_0x69_multi_arg_cpu_expansion_and_replay() {
+    let _guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let xbox_dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    let tracker = UploadTracker::default();
+    let descs = Arc::new(DescriptorRegistry::new());
+    let addrs = Arc::new(BufferAddressRegistry::default());
+    let dual = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+
+    let rs_ptr = make_root_sig(
+        &xbox_dev,
+        vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 4,
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ],
+    );
+    let rs_id = unsafe {
+        (*(rs_ptr as *const crate::root_sig::ID3D12RootSignature))
+            .state
+            .id
+    };
+    let cs_pso = make_mock_compute_pso(&host, rs_id);
+
+    let (_uav_res, uav_id) = make_buffer_res(&host, 512, MemoryClass::Device, false, 0, &tracker);
+    let uav_addr = host.buffer_address(uav_id).expect("uav addr");
+    addrs.insert(uav_addr, 512, uav_id);
+
+    // Multi-arg signature: Constant(p0, off0, 1) + IncConstant(p0, off1) + UAV(p1) + XboxExt 0x69 (12 bytes).
+    // Payload size = 4 + 0 + 8 + 12 = 24 bytes; stride = 24 bytes.
+    let args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            ty: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            data: D3D12_INDIRECT_ARGUMENT_UNION {
+                constant: D3D12_INDIRECT_ARGUMENT_CONSTANT {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 0,
+                    num_32bit_values_to_set: 1,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            ty: D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT,
+            data: D3D12_INDIRECT_ARGUMENT_UNION {
+                incrementing_constant: D3D12_INDIRECT_ARGUMENT_INCREMENTING_CONSTANT {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 1,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            ty: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+            data: D3D12_INDIRECT_ARGUMENT_UNION {
+                unordered_access_view: D3D12_INDIRECT_ARGUMENT_ROOT_DESCRIPTOR {
+                    root_parameter_index: 1,
+                },
+            },
+        },
+        arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105),
+    ];
+    let ext_multi_sig = make_cmdsig(&xbox_dev, 24, &args, rs_ptr);
+
+    let (upload_arg, _) = make_buffer_res(&host, 128, MemoryClass::Upload, true, 0, &tracker);
+    let (gpu_only_arg, _) = make_buffer_res(&host, 128, MemoryClass::Device, true, 0, &tracker);
+    let (cnt_res, _) = make_buffer_res(&host, 64, MemoryClass::Device, true, 0, &tracker);
+
+    let mut payload = Vec::with_capacity(24 * 3);
+    // Entry 0: const=42, uav=uav_addr, dispatch=(2, 1, 1)
+    payload.extend_from_slice(&42u32.to_le_bytes());
+    payload.extend_from_slice(&uav_addr.to_le_bytes());
+    for w in [2u32, 1, 1] {
+        payload.extend_from_slice(&w.to_le_bytes());
+    }
+    // Entry 1: const=99, uav=uav_addr+64, dispatch=(0, 3, 1) -> zero-group skipped cleanly
+    payload.extend_from_slice(&99u32.to_le_bytes());
+    payload.extend_from_slice(&(uav_addr + 64).to_le_bytes());
+    for w in [0u32, 3, 1] {
+        payload.extend_from_slice(&w.to_le_bytes());
+    }
+    // Entry 2: const=77, uav=uav_addr+128, dispatch=(4, 2, 3)
+    payload.extend_from_slice(&77u32.to_le_bytes());
+    payload.extend_from_slice(&(uav_addr + 128).to_le_bytes());
+    for w in [4u32, 2, 3] {
+        payload.extend_from_slice(&w.to_le_bytes());
+    }
+    unsafe {
+        let rvt = &*upload_arg.vtbl;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            (rvt.map)(upload_arg.as_void_ptr(), 0, std::ptr::null(), &mut ptr),
+            S_OK
+        );
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.cast::<u8>(), payload.len());
+        (rvt.unmap)(upload_arg.as_void_ptr(), 0, std::ptr::null());
+    }
+
+    let cl = new_xbox_command_list(
+        Arc::clone(&host),
+        descs,
+        addrs,
+        dual,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        cs_pso.as_void_ptr(),
+    )
+    .expect("xbox cs cmdlist");
+
+    let before = snapshot_execute_indirect_telemetry();
+    let xvt = unsafe { &*(cl.vtbl as *const _ as *const ID3D12XboxGraphicsCommandListVtbl) };
+    unsafe {
+        let cp = cl.as_void_ptr();
+        (xvt.set_compute_root_signature)(cp, rs_ptr);
+
+        // Fail-closed 1: GPU-only buffer for multi-arg `0x69`.
+        (xvt.execute_indirect)(
+            cp,
+            ext_multi_sig,
+            3,
+            gpu_only_arg.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        // Fail-closed 2: count buffer on multi-arg `0x69`.
+        (xvt.execute_indirect)(
+            cp,
+            ext_multi_sig,
+            3,
+            upload_arg.as_void_ptr(),
+            0,
+            cnt_res.as_void_ptr(),
+            0,
+        );
+        assert!(host_impl.take_calls().is_empty());
+
+        // Accepted: host-visible uncounted multi-arg `0x69` expansion.
+        (xvt.execute_indirect)(
+            cp,
+            ext_multi_sig,
+            3,
+            upload_arg.as_void_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert_eq!((xvt.close)(cp), S_OK);
+    }
+
+    let delta = snapshot_execute_indirect_telemetry().saturating_sub(before);
+    assert_eq!(delta.xbox_ext.rejected, 2);
+    assert_eq!(delta.xbox_ext.recorded, 1);
+    assert_eq!(delta.dispatch.recorded, 0);
+    assert_eq!(delta.dispatch.rejected, 0);
+
+    let calls = host_impl.take_calls();
+    let dispatches: Vec<DispatchArgs> = calls
+        .iter()
+        .filter_map(|c| match *c {
+            RecordedIndirectCall::Dispatch(_, args) => Some(args),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dispatches,
+        vec![DispatchArgs::new(2, 1, 1), DispatchArgs::new(4, 2, 3)]
+    );
+    let consts: Vec<Vec<u32>> = calls
+        .iter()
+        .filter_map(|c| match c {
+            RecordedIndirectCall::SetRootConstants(_, 0, words) => Some(words.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(consts, vec![vec![42, 0, 0, 0], vec![77, 2, 0, 0]]);
+    let descs_set: Vec<GpuAddress> = calls
+        .iter()
+        .filter_map(|c| match *c {
+            RecordedIndirectCall::SetRootDescriptor(_, d) if d.parameter == 1 => Some(d.address),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(descs_set, vec![uav_addr, uav_addr + 128]);
+
+    let replayed = cl.state.materialize_replay_segments().expect("replay");
+    let replayed_dispatches: Vec<DispatchArgs> = host_impl
+        .take_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            RecordedIndirectCall::Dispatch(_, args) => Some(args),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replayed_dispatches, dispatches);
+    for id in replayed {
+        host.destroy_command_list(id);
+    }
+
+    unsafe {
+        com_release(ext_multi_sig);
+        com_release(rs_ptr);
+    }
+}
+
+#[test]
+fn execute_indirect_xbox_ext_unknown_discriminant_and_wrong_size_fail_closed() {
+    let _guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = Arc::clone(&host_impl) as Arc<dyn HostGpu>;
+    let xbox_dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    let tracker = UploadTracker::default();
+    let descs = Arc::new(DescriptorRegistry::new());
+    let addrs = Arc::new(BufferAddressRegistry::default());
+    let dual = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+
+    let rs_ptr = make_root_sig(
+        &xbox_dev,
+        vec![RootParamMeta::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        }],
+    );
+    let rs_id = unsafe {
+        (*(rs_ptr as *const crate::root_sig::ID3D12RootSignature))
+            .state
+            .id
+    };
+    let cs_pso = make_mock_compute_pso(&host, rs_id);
+
+    // Bind a live compute PSO so rejection proves fail-closed step-8 handling, not missing PSO.
+    let cl = new_xbox_command_list(
+        Arc::clone(&host),
+        descs,
+        addrs,
+        dual,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        cs_pso.as_void_ptr(),
+    )
+    .expect("xbox cs cmdlist");
+
+    let (upload_arg, _) = make_buffer_res(&host, 256, MemoryClass::Upload, true, 0, &tracker);
+
+    // Construct non-0x69 and mismatched-size `XboxExtAction` signatures directly since the parser
+    // only ever produces `(ty = 0x69, byte_size = 12)`.
+    let unknown_ty_sig = new_command_signature(
+        xbox_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 12,
+            node_mask: 0,
+            arguments: vec![IndirectArgumentDesc::XboxExtAction {
+                ty: 0x6A,
+                byte_size: 12,
+            }],
+            root_signature: None,
+        },
+    );
+    let wrong_size_sig = new_command_signature(
+        xbox_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 16,
+            node_mask: 0,
+            arguments: vec![IndirectArgumentDesc::XboxExtAction {
+                ty: D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
+                byte_size: 16,
+            }],
+            root_signature: None,
+        },
+    );
+    let multi_unknown_ty_sig = new_command_signature(
+        xbox_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 16,
+            node_mask: 0,
+            arguments: vec![
+                IndirectArgumentDesc::Constant {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 0,
+                    num_32bit_values_to_set: 1,
+                },
+                IndirectArgumentDesc::XboxExtAction {
+                    ty: 0x6A,
+                    byte_size: 12,
+                },
+            ],
+            root_signature: None,
+        },
+    );
+    let multi_wrong_size_sig = new_command_signature(
+        xbox_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 20,
+            node_mask: 0,
+            arguments: vec![
+                IndirectArgumentDesc::Constant {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 0,
+                    num_32bit_values_to_set: 1,
+                },
+                IndirectArgumentDesc::XboxExtAction {
+                    ty: D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
+                    byte_size: 16,
+                },
+            ],
+            root_signature: None,
+        },
+    );
+
+    let before = snapshot_execute_indirect_telemetry();
+    let xvt = unsafe { &*(cl.vtbl as *const _ as *const ID3D12XboxGraphicsCommandListVtbl) };
+    unsafe {
+        let cp = cl.as_void_ptr();
+        (xvt.set_compute_root_signature)(cp, rs_ptr);
+        for sig in [
+            unknown_ty_sig.as_void_ptr(),
+            wrong_size_sig.as_void_ptr(),
+            multi_unknown_ty_sig.as_void_ptr(),
+            multi_wrong_size_sig.as_void_ptr(),
+        ] {
+            (xvt.execute_indirect)(
+                cp,
+                sig,
+                1,
+                upload_arg.as_void_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        assert_eq!((xvt.close)(cp), S_OK);
+    }
+
+    let delta = snapshot_execute_indirect_telemetry().saturating_sub(before);
+    assert_eq!(delta.xbox_ext.recorded, 0);
+    assert_eq!(delta.xbox_ext.rejected, 4);
+    assert_eq!(delta.dispatch.recorded, 0);
+    assert_eq!(delta.dispatch.rejected, 0);
+    assert!(host_impl.take_calls().is_empty());
+
+    unsafe { com_release(rs_ptr) };
 }
 
 #[test]
@@ -2957,8 +3573,21 @@ fn build_indirect_compute_nyxs() -> Vec<u8> {
 unsafe fn run_vk_indirect_dispatch(
     host: Arc<dyn HostGpu>,
     count_value: Option<u32>,
+    xbox_ext_0x69: bool,
 ) -> ([u32; 64], [u32; 64]) {
-    let dev = create_device(Arc::clone(&host));
+    let dev = if xbox_ext_0x69 {
+        create_device_with_callbacks_and_origin(
+            Arc::clone(&host),
+            None,
+            None,
+            None,
+            None,
+            None,
+            DeviceOrigin::Xbox,
+        )
+    } else {
+        create_device(Arc::clone(&host))
+    };
 
     const LANES: usize = 64;
     const BYTES: u64 = (LANES as u64) * 4;
@@ -3144,7 +3773,11 @@ unsafe fn run_vk_indirect_dispatch(
         let disp_sig = make_cmdsig(
             &dev,
             12,
-            &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)],
+            &[arg_simple(if xbox_ext_0x69 {
+                D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105
+            } else {
+                D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH
+            })],
             std::ptr::null_mut(),
         );
 
@@ -3157,7 +3790,6 @@ unsafe fn run_vk_indirect_dispatch(
             (vt.get_gpu_virtual_address)(uav_buf)
         };
 
-        let cl_vt = &*(*(cl_ptr as *const ID3D12GraphicsCommandList)).vtbl;
         let b_copy_in = [
             D3D12_RESOURCE_BARRIER::transition(
                 srv_buf,
@@ -3172,14 +3804,6 @@ unsafe fn run_vk_indirect_dispatch(
                 D3D12_RESOURCE_STATE_COPY_DEST,
             ),
         ];
-        (cl_vt.resource_barrier)(cl_ptr, b_copy_in.len() as u32, b_copy_in.as_ptr());
-        (cl_vt.copy_buffer_region)(cl_ptr, srv_buf, 0, input_upload, 0, BYTES);
-        (cl_vt.copy_buffer_region)(cl_ptr, uav_buf, 0, zero_upload, 0, BYTES);
-        (cl_vt.copy_buffer_region)(cl_ptr, arg_default, 0, arg_upload, 0, 12);
-        if let (Some(cu), Some(cd)) = (cnt_upload, cnt_default) {
-            (cl_vt.copy_buffer_region)(cl_ptr, cd, 0, cu, 0, 4);
-        }
-
         let mut b_prep = vec![
             D3D12_RESOURCE_BARRIER::transition(
                 srv_buf,
@@ -3208,33 +3832,56 @@ unsafe fn run_vk_indirect_dispatch(
                 D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
             ));
         }
-        (cl_vt.resource_barrier)(cl_ptr, b_prep.len() as u32, b_prep.as_ptr());
-
-        (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
-        (cl_vt.set_compute_root_signature)(cl_ptr, rs_ptr);
-        let consts = [C0, C1];
-        (cl_vt.set_compute_root_32bit_constants)(cl_ptr, 0, 2, consts.as_ptr().cast(), 0);
-        (cl_vt.set_compute_root_shader_resource_view)(cl_ptr, 1, srv_va);
-        (cl_vt.set_compute_root_unordered_access_view)(cl_ptr, 2, uav_va);
-        (cl_vt.execute_indirect)(
-            cl_ptr,
-            disp_sig,
-            1,
-            arg_default,
-            0,
-            cnt_default.unwrap_or(std::ptr::null_mut()),
-            0,
-        );
-
         let b_rb = [D3D12_RESOURCE_BARRIER::transition(
             uav_buf,
             D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
         )];
-        (cl_vt.resource_barrier)(cl_ptr, 1, b_rb.as_ptr());
-        (cl_vt.copy_buffer_region)(cl_ptr, readback_buf, 0, uav_buf, 0, BYTES);
-        assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+        let consts = [C0, C1];
+        let cnt_ptr = cnt_default.unwrap_or(std::ptr::null_mut());
+
+        if xbox_ext_0x69 {
+            let xvt = &*(*(cl_ptr as *const ID3D12GraphicsCommandList)).vtbl as *const _
+                as *const ID3D12XboxGraphicsCommandListVtbl;
+            let xvt = &*xvt;
+            (xvt.resource_barrier)(cl_ptr, b_copy_in.len() as u32, b_copy_in.as_ptr());
+            (xvt.copy_buffer_region)(cl_ptr, srv_buf, 0, input_upload, 0, BYTES);
+            (xvt.copy_buffer_region)(cl_ptr, uav_buf, 0, zero_upload, 0, BYTES);
+            (xvt.copy_buffer_region)(cl_ptr, arg_default, 0, arg_upload, 0, 12);
+            if let (Some(cu), Some(cd)) = (cnt_upload, cnt_default) {
+                (xvt.copy_buffer_region)(cl_ptr, cd, 0, cu, 0, 4);
+            }
+            (xvt.resource_barrier)(cl_ptr, b_prep.len() as u32, b_prep.as_ptr());
+            (xvt.set_pipeline_state)(cl_ptr, pso_ptr);
+            (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+            (xvt.set_compute_root_32bit_constants)(cl_ptr, 0, 2, consts.as_ptr().cast(), 0);
+            (xvt.set_compute_root_shader_resource_view)(cl_ptr, 1, srv_va);
+            (xvt.set_compute_root_unordered_access_view)(cl_ptr, 2, uav_va);
+            (xvt.execute_indirect)(cl_ptr, disp_sig, 1, arg_default, 0, cnt_ptr, 0);
+            (xvt.resource_barrier)(cl_ptr, 1, b_rb.as_ptr());
+            (xvt.copy_buffer_region)(cl_ptr, readback_buf, 0, uav_buf, 0, BYTES);
+            assert_eq!((xvt.close)(cl_ptr), S_OK);
+        } else {
+            let cl_vt = &*(*(cl_ptr as *const ID3D12GraphicsCommandList)).vtbl;
+            (cl_vt.resource_barrier)(cl_ptr, b_copy_in.len() as u32, b_copy_in.as_ptr());
+            (cl_vt.copy_buffer_region)(cl_ptr, srv_buf, 0, input_upload, 0, BYTES);
+            (cl_vt.copy_buffer_region)(cl_ptr, uav_buf, 0, zero_upload, 0, BYTES);
+            (cl_vt.copy_buffer_region)(cl_ptr, arg_default, 0, arg_upload, 0, 12);
+            if let (Some(cu), Some(cd)) = (cnt_upload, cnt_default) {
+                (cl_vt.copy_buffer_region)(cl_ptr, cd, 0, cu, 0, 4);
+            }
+            (cl_vt.resource_barrier)(cl_ptr, b_prep.len() as u32, b_prep.as_ptr());
+            (cl_vt.set_pipeline_state)(cl_ptr, pso_ptr);
+            (cl_vt.set_compute_root_signature)(cl_ptr, rs_ptr);
+            (cl_vt.set_compute_root_32bit_constants)(cl_ptr, 0, 2, consts.as_ptr().cast(), 0);
+            (cl_vt.set_compute_root_shader_resource_view)(cl_ptr, 1, srv_va);
+            (cl_vt.set_compute_root_unordered_access_view)(cl_ptr, 2, uav_va);
+            (cl_vt.execute_indirect)(cl_ptr, disp_sig, 1, arg_default, 0, cnt_ptr, 0);
+            (cl_vt.resource_barrier)(cl_ptr, 1, b_rb.as_ptr());
+            (cl_vt.copy_buffer_region)(cl_ptr, readback_buf, 0, uav_buf, 0, BYTES);
+            assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+        }
 
         let q_vt = &*(*(queue_ptr as *const crate::queue::ID3D12CommandQueue)).vtbl;
         let lists = [cl_ptr];
@@ -3288,7 +3935,8 @@ fn vk_execute_indirect_dispatch_writes_expected_uav_output() {
     const C1: u32 = 13;
 
     // 1. Uncounted single indirect Dispatch (`HostGpu::dispatch_indirect`).
-    let (input_words, out_uncounted) = unsafe { run_vk_indirect_dispatch(Arc::clone(&host), None) };
+    let (input_words, out_uncounted) =
+        unsafe { run_vk_indirect_dispatch(Arc::clone(&host), None, false) };
     for lane in 0..64 {
         let expected = input_words[lane]
             .wrapping_add(C0)
@@ -3303,12 +3951,13 @@ fn vk_execute_indirect_dispatch_writes_expected_uav_output() {
 
     // 2. Counted indirect Dispatch (`HostGpu::dispatch_indirect_ex` with count 0 vs 1).
     if host.features().indirect_dispatch_count {
-        let (_, out_zero) = unsafe { run_vk_indirect_dispatch(Arc::clone(&host), Some(0)) };
+        let (_, out_zero) = unsafe { run_vk_indirect_dispatch(Arc::clone(&host), Some(0), false) };
         assert!(
             out_zero.iter().all(|&v| v == 0),
             "expected all-zero UAV output for counted dispatch count=0"
         );
-        let (in_one, out_one) = unsafe { run_vk_indirect_dispatch(Arc::clone(&host), Some(1)) };
+        let (in_one, out_one) =
+            unsafe { run_vk_indirect_dispatch(Arc::clone(&host), Some(1), false) };
         for lane in 0..64 {
             let expected = in_one[lane]
                 .wrapping_add(C0)
@@ -3317,6 +3966,70 @@ fn vk_execute_indirect_dispatch_writes_expected_uav_output() {
             assert_eq!(
                 out_one[lane], expected,
                 "counted(1) lane {lane} mismatch: got {:#x}, expected {expected:#x}",
+                out_one[lane]
+            );
+        }
+    }
+
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}
+
+#[test]
+fn vk_execute_indirect_xbox_ext_0x69_writes_expected_uav_output() {
+    let _vk_guard = VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _telemetry_guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let Some(host) = try_create_vk_host() else {
+        return;
+    };
+    let baseline = validation_errors();
+    const C0: u32 = 0x2000;
+    const C1: u32 = 13;
+
+    // Compute-only pipeline (no graphics PSO, no render pass, no mesh shader) proves `0x69`
+    // executes as a compute indirect dispatch rather than being misrouted to graphics/mesh.
+    let before = snapshot_execute_indirect_telemetry();
+    let (input_words, out_uncounted) =
+        unsafe { run_vk_indirect_dispatch(Arc::clone(&host), None, true) };
+    let delta_uncounted = snapshot_execute_indirect_telemetry().saturating_sub(before);
+    assert_eq!(delta_uncounted.xbox_ext.recorded, 1);
+    assert_eq!(delta_uncounted.xbox_ext.rejected, 0);
+    assert_eq!(delta_uncounted.dispatch.recorded, 0);
+    for lane in 0..64 {
+        let expected = input_words[lane]
+            .wrapping_add(C0)
+            .wrapping_add(C1)
+            .wrapping_add(lane as u32);
+        assert_eq!(
+            out_uncounted[lane], expected,
+            "xbox_ext 0x69 uncounted lane {lane} mismatch: got {:#x}, expected {expected:#x}",
+            out_uncounted[lane]
+        );
+    }
+
+    if host.features().indirect_dispatch_count {
+        let before_counted = snapshot_execute_indirect_telemetry();
+        let (_, out_zero) = unsafe { run_vk_indirect_dispatch(Arc::clone(&host), Some(0), true) };
+        assert!(
+            out_zero.iter().all(|&v| v == 0),
+            "expected all-zero UAV output for xbox_ext 0x69 counted dispatch count=0"
+        );
+        let (in_one, out_one) =
+            unsafe { run_vk_indirect_dispatch(Arc::clone(&host), Some(1), true) };
+        let delta_counted = snapshot_execute_indirect_telemetry().saturating_sub(before_counted);
+        assert_eq!(delta_counted.xbox_ext.recorded, 2);
+        assert_eq!(delta_counted.xbox_ext.rejected, 0);
+        for lane in 0..64 {
+            let expected = in_one[lane]
+                .wrapping_add(C0)
+                .wrapping_add(C1)
+                .wrapping_add(lane as u32);
+            assert_eq!(
+                out_one[lane], expected,
+                "xbox_ext 0x69 counted(1) lane {lane} mismatch: got {:#x}, expected {expected:#x}",
                 out_one[lane]
             );
         }
