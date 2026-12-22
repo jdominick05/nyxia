@@ -15,9 +15,9 @@ use gantry_host_api::resource::{
 use gantry_host_api::{BufferId, HostGpu};
 
 use super::{
-    DualDepthUavState, GuestAllocation, GuestVaSync, HostImportRangeGuard, ResourceHandle,
-    ResourceInner, UploadTracker, XboxTextureGuestBacking, active_resources, register_resource,
-    unregister_resource,
+    DualDepthUavState, EvictableExternalHostImport, GuestAllocation, GuestVaSync,
+    HostImportRangeGuard, ResourceHandle, ResourceInner, UploadTracker, XboxTextureGuestBacking,
+    active_resources, register_resource, unregister_resource,
 };
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, GUID, HRESULT,
@@ -161,6 +161,7 @@ pub fn new_resource(
         None,
         None,
         None,
+        None,
         0,
         true,
         None,
@@ -194,6 +195,7 @@ pub(crate) fn new_resource_with_drop_hook(
         gpu_address,
         upload_tracker,
         false,
+        None,
         None,
         None,
         None,
@@ -236,6 +238,7 @@ pub(crate) fn new_resource_with_xbox_texture_backing(
         None,
         None,
         None,
+        None,
         0,
         true,
         None,
@@ -274,6 +277,7 @@ pub(crate) fn new_resource_with_dual_depth_uav(
         None,
         None,
         None,
+        None,
         0,
         true,
         None,
@@ -308,6 +312,7 @@ pub fn new_reserved_resource(
         gpu_address,
         upload_tracker,
         true,
+        None,
         None,
         None,
         None,
@@ -353,6 +358,7 @@ pub(crate) fn new_resource_with_guest_allocation_and_xbox_texture_backing(
         None,
         None,
         None,
+        None,
         0,
         true,
         None,
@@ -393,6 +399,7 @@ pub(crate) fn new_resource_with_external_host_import(
         Some(host_import_addr),
         Some(host_import_pin),
         Some(host_import_range),
+        None,
         0,
         true,
         None,
@@ -400,6 +407,48 @@ pub(crate) fn new_resource_with_external_host_import(
         None,
         None,
         None,
+    )
+}
+
+/// Create an `ID3D12Resource` COM object backed by an evictable external host-memory import
+/// registered with `UmaAutoImporter` so `UpdatePageMappingsX` can quiesce, destroy, and unpin it
+/// while the resource is still live without double-destroy on `Release()`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_resource_with_evictable_external_host_import(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    host_import_addr: usize,
+    evictable_import: EvictableExternalHostImport,
+    on_drop: Box<dyn FnOnce() + Send + Sync>,
+) -> ComPtr<ID3D12Resource> {
+    new_resource_inner(
+        host,
+        handle,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        false,
+        None,
+        Some(host_import_addr),
+        None,
+        None,
+        Some(evictable_import),
+        0,
+        true,
+        None,
+        None,
+        None,
+        None,
+        Some(on_drop),
     )
 }
 
@@ -435,6 +484,7 @@ pub(crate) fn new_resource_with_aliased_host_import(
         false,
         None,
         Some(host_import_addr),
+        None,
         None,
         None,
         host_buffer_offset,
@@ -494,6 +544,7 @@ pub(crate) fn new_guest_va_sync_buffer_inner(
         external_host_import_addr: None,
         external_host_import_pin: None,
         external_host_import_range: None,
+        evictable_external_host_import: None,
         host_buffer_offset: 0,
         owns_host_buffer: true,
         aliased_host_import_owner: None,
@@ -538,6 +589,7 @@ pub(crate) fn new_resource_with_guest_va_sync(
         None,
         None,
         None,
+        None,
         0,
         true,
         None,
@@ -563,6 +615,7 @@ fn new_resource_inner(
     external_host_import_addr: Option<usize>,
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     external_host_import_range: Option<HostImportRangeGuard>,
+    evictable_external_host_import: Option<EvictableExternalHostImport>,
     host_buffer_offset: u64,
     owns_host_buffer: bool,
     aliased_host_import_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -600,6 +653,7 @@ fn new_resource_inner(
         external_host_import_addr,
         external_host_import_pin,
         external_host_import_range,
+        evictable_external_host_import,
         host_buffer_offset,
         owns_host_buffer,
         aliased_host_import_owner,

@@ -4,13 +4,13 @@ use crate::device::{
     SparseRemappedReservations, range_touches_sparse_remapped, range_touches_sparse_remapped_set,
 };
 use crate::resource::{
-    ResourceInner, is_committed_readable_guest_range, is_readable_page_protection,
-    range_touches_physical_allocation,
+    ExternalHostImportBacking, ResourceInner, is_committed_readable_guest_range,
+    is_readable_page_protection, range_touches_physical_allocation,
 };
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{BufferId, GpuError, HostGpu};
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use super::copy::align_up_u64;
 
@@ -486,6 +486,10 @@ pub(super) struct OverlapFallbackBuffer {
 #[derive(Default)]
 pub(super) struct UmaImporterState {
     pub(super) slabs: Vec<ImportedUmaSlab>,
+    /// Weak handles to live static `MEM_PHYSICAL` `CreatePlacedResourceX` direct `buffer-imported`
+    /// backings so `evict_overlapping_slabs` can quiesce, destroy, and unpin them on demand if
+    /// `UpdatePageMappingsX` later remaps their reservation while the `ID3D12Resource` is live.
+    pub(super) evictable_placed_imports: Vec<Weak<Mutex<Option<ExternalHostImportBacking>>>>,
     pub(super) fallback_buffers: Vec<OverlapFallbackBuffer>,
     pub(super) overlap_fallback_bytes: u64,
     pub(super) overlap_fallback_count: usize,
@@ -590,13 +594,37 @@ impl UmaAutoImporter {
         self.virtual_allocation_query.as_ref()
     }
 
-    /// Evict every cached `MEM_PHYSICAL` [`ImportedUmaSlab`] whose `[base .. base + size)`
-    /// overlaps any half-open `[start .. end)` interval in `ranges`.
+    /// Register a live static `MEM_PHYSICAL` placed-buffer external host import so
+    /// [`Self::evict_overlapping_slabs`] can quiesce, destroy, and unpin it if
+    /// `UpdatePageMappingsX` later targets its range while the `ID3D12Resource` is still live.
     ///
-    /// Removes evicted slab handles from [`BufferAddressRegistry`] before releasing the internal
-    /// lock, drains the GPU once via `host.wait_idle()`, then destroys each host buffer and drops
-    /// its pin and active-import range guard. If `wait_idle()` fails, both the pin and range guard
-    /// are leaked (`std::mem::forget`) and `destroy_buffer` is skipped (fail-closed, matching
+    /// Callers MUST invoke this while holding `sparse_reservations.read()` so lock ordering stays
+    /// strictly `sparse_reservations` -> `imported_regions` and no concurrent `UpdatePageMappingsX`
+    /// can miss the newly pinned import.
+    pub(crate) fn register_evictable_placed_import(
+        &self,
+        import: Weak<Mutex<Option<ExternalHostImportBacking>>>,
+    ) {
+        let mut state = self
+            .imported_regions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if state.evictable_placed_imports.len() >= 64 {
+            state
+                .evictable_placed_imports
+                .retain(|w| w.strong_count() > 0);
+        }
+        state.evictable_placed_imports.push(import);
+    }
+
+    /// Evict every cached `MEM_PHYSICAL` [`ImportedUmaSlab`] AND every registered live
+    /// `MEM_PHYSICAL` placed-buffer external host import whose `[base .. base + size)` overlaps
+    /// any half-open `[start .. end)` interval in `ranges`.
+    ///
+    /// Removes evicted handles from [`BufferAddressRegistry`] before releasing the internal lock,
+    /// drains the GPU once via `host.wait_idle()`, then destroys each host buffer and drops its
+    /// pin and active-import range guard. If `wait_idle()` fails, both the pin and range guard are
+    /// leaked (`std::mem::forget`) and `destroy_buffer` is skipped (fail-closed, matching
     /// [`Self::drop`]).
     ///
     /// Non-physical slabs (which may be aliased by placed `ID3D12Resource` instances) and
@@ -606,51 +634,88 @@ impl UmaAutoImporter {
         if ranges.is_empty() {
             return 0;
         }
-        let overlaps_any = |slab: &ImportedUmaSlab| {
-            if !slab.touches_physical {
-                return false;
-            }
-            let slab_start = slab.base;
-            let slab_end = slab.base.saturating_add(slab.size);
+        let range_overlaps_any = |base: u64, size: u64| {
+            let end_va = base.saturating_add(size);
             ranges
                 .iter()
-                .any(|&(start, end)| start < end && slab_start < end && start < slab_end)
+                .any(|&(start, end)| start < end && base < end && start < end_va)
         };
-        let evicted: Vec<ImportedUmaSlab> = {
+        let slab_overlaps_any = |slab: &ImportedUmaSlab| {
+            slab.touches_physical && range_overlaps_any(slab.base, slab.size)
+        };
+        let (evicted_slabs, evicted_placed): (
+            Vec<ImportedUmaSlab>,
+            Vec<ExternalHostImportBacking>,
+        ) = {
             let mut state = self
                 .imported_regions
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if !state.slabs.iter().any(overlaps_any) {
-                return 0;
-            }
-            let mut kept = Vec::with_capacity(state.slabs.len());
-            let mut removed = Vec::new();
-            for slab in state.slabs.drain(..) {
-                if overlaps_any(&slab) {
-                    self.buffer_addrs.remove_by_id(slab.buf_id);
-                    removed.push(slab);
-                } else {
-                    kept.push(slab);
+            let mut removed_slabs = Vec::new();
+            if state.slabs.iter().any(slab_overlaps_any) {
+                let mut kept = Vec::with_capacity(state.slabs.len());
+                for slab in state.slabs.drain(..) {
+                    if slab_overlaps_any(&slab) {
+                        self.buffer_addrs.remove_by_id(slab.buf_id);
+                        removed_slabs.push(slab);
+                    } else {
+                        kept.push(slab);
+                    }
                 }
+                state.slabs = kept;
             }
-            state.slabs = kept;
-            removed
+            let mut removed_placed = Vec::new();
+            if !state.evictable_placed_imports.is_empty() {
+                let mut kept_placed = Vec::with_capacity(state.evictable_placed_imports.len());
+                for weak in state.evictable_placed_imports.drain(..) {
+                    let Some(arc) = weak.upgrade() else {
+                        continue;
+                    };
+                    let taken = {
+                        let mut slot = arc.lock().unwrap_or_else(|p| p.into_inner());
+                        match slot.as_ref() {
+                            Some(b) if range_overlaps_any(b.base, b.size) => slot.take(),
+                            Some(_) => None,
+                            None => {
+                                // Already torn down by `ResourceInner::drop`; drop the dead entry.
+                                continue;
+                            }
+                        }
+                    };
+                    if let Some(backing) = taken {
+                        self.buffer_addrs.remove_by_id(backing.buf_id);
+                        removed_placed.push(backing);
+                    } else {
+                        kept_placed.push(weak);
+                    }
+                }
+                state.evictable_placed_imports = kept_placed;
+            }
+            (removed_slabs, removed_placed)
         };
-        let evicted_count = evicted.len();
+        let evicted_count = evicted_slabs.len() + evicted_placed.len();
         if evicted_count == 0 {
             return 0;
         }
         if self.host.wait_idle().is_ok() {
-            for slab in evicted {
+            for slab in evicted_slabs {
                 self.host.destroy_buffer(slab.buf_id);
                 drop(slab.pin);
                 drop(slab.range_guard);
             }
+            for backing in evicted_placed {
+                self.host.destroy_buffer(backing.buf_id);
+                drop(backing.pin);
+                drop(backing.range_guard);
+            }
         } else {
-            for slab in evicted {
+            for slab in evicted_slabs {
                 std::mem::forget(slab.pin);
                 std::mem::forget(slab.range_guard);
+            }
+            for backing in evicted_placed {
+                std::mem::forget(backing.pin);
+                std::mem::forget(backing.range_guard);
             }
         }
         evicted_count
@@ -678,33 +743,6 @@ impl UmaAutoImporter {
             }
         }
         None
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_import_clamped_slab_locked(
-        &self,
-        imported: &mut Vec<ImportedUmaSlab>,
-        guest_va_usize: usize,
-        clamp_min_len: u64,
-        win_start: u64,
-        win_end: u64,
-        align: u64,
-    ) -> Result<(u64, u64, BufferId), &'static str> {
-        let sparse_guard = self
-            .sparse_reservations
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        self.try_import_clamped_slab_locked_with_sparse(
-            imported,
-            &sparse_guard,
-            guest_va_usize,
-            clamp_min_len,
-            win_start,
-            win_end,
-            align,
-            true,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]

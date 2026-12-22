@@ -2820,7 +2820,9 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         GraphicsPipelineId, HostGpu, RootSignatureId, SwapchainId, TextureId, TextureViewId,
     };
     use nyxia_d3d12::cmdlist::ID3D12XboxGraphicsCommandListVtbl;
-    use nyxia_d3d12::com::{GUID, IID_ID3D12COMMAND_QUEUE, IID_ID3D12GRAPHICS_COMMAND_LIST, S_OK};
+    use nyxia_d3d12::com::{
+        E_FAIL, GUID, IID_ID3D12COMMAND_QUEUE, IID_ID3D12GRAPHICS_COMMAND_LIST, S_OK,
+    };
     use nyxia_d3d12::device::ID3D12Device;
     use nyxia_d3d12::queue::{
         D3D12XboxPageMappingRange, D3D12XboxPageMappingRegion, ID3D12CommandQueue,
@@ -2845,6 +2847,8 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
     struct ImportSpyHost {
         inner: MockHost,
         imports: Mutex<Vec<(usize, u64)>>,
+        destroyed: Mutex<Vec<BufferId>>,
+        wait_idle_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl HostGpu for ImportSpyHost {
@@ -2872,6 +2876,7 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
             self.inner.create_buffer(desc)
         }
         fn destroy_buffer(&self, buffer: BufferId) {
+            self.destroyed.lock().unwrap().push(buffer);
             self.inner.destroy_buffer(buffer);
         }
         fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
@@ -3098,6 +3103,8 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
             self.inner.wait_fence(fence, value, timeout_ns)
         }
         fn wait_idle(&self) -> GpuResult<()> {
+            self.wait_idle_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.inner.wait_idle()
         }
         fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
@@ -3227,6 +3234,8 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
     let spy_host = Arc::new(ImportSpyHost {
         inner: MockHost::new(),
         imports: Mutex::new(Vec::new()),
+        destroyed: Mutex::new(Vec::new()),
+        wait_idle_calls: std::sync::atomic::AtomicUsize::new(0),
     });
     let d3d_ctx = build_d3d12_runtime_context(
         Arc::clone(&spy_host) as Arc<dyn HostGpu>,
@@ -3311,8 +3320,36 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         &[(static_phys_va, 4096)]
     );
 
-    // 2. Pre-remap UmaAutoImporter hit on page 1 of `gpu_va`: imports ONLY a tight 4 KiB slab
-    //    (NOT the full 128 KiB reservation!).
+    // 2. Pre-remap static-physical placed buffer on page 0 of `gpu_va` (kept LIVE across
+    //    `UpdatePageMappingsX`) AND pre-remap UmaAutoImporter hit on page 1 of `gpu_va`:
+    //    both import tight 4 KiB windows before `gpu_va` is ever targeted by `UpdatePageMappingsX`.
+    let mut pre_remap_placed_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            create_placed_x(
+                dev_ptr,
+                gpu_va,
+                &uav_desc as *const _ as usize,
+                D3D12_BARRIER_LAYOUT_UNDEFINED as usize,
+                0,
+                &nyxia_d3d12::com::IID_ID3D12RESOURCE as *const _ as usize,
+                &mut pre_remap_placed_ptr as *mut _ as usize,
+                0,
+                0,
+                0,
+                0,
+            )
+        },
+        S_OK
+    );
+    let pre_remap_placed = unsafe { &*(pre_remap_placed_ptr as *const ID3D12Resource) };
+    let ResourceHandle::Buffer(pre_remap_placed_buf) = pre_remap_placed.state.inner.handle else {
+        panic!("expected buffer");
+    };
+    assert_eq!(
+        dev.state.buffer_addrs.resolve(gpu_va as u64).map(|x| x.0),
+        Some(pre_remap_placed_buf)
+    );
     let mut cl_ptr: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe {
@@ -3346,13 +3383,16 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         spy_host.imports.lock().unwrap().as_slice(),
         &[
             (static_phys_va, 4096),
+            (gpu_va, 4096),
             (gpu_va + ALLOCATION_GRANULARITY, 4096),
         ]
     );
 
-    // 3. `UpdatePageMappingsX` unmapping `gpu_va` (pages 0..2) MUST evict the overlapping
-    //    UmaAutoImporter slab, remove its stale BufferId from `BufferAddressRegistry`, mark
-    //    `gpu_va` sparse, and succeed with `S_OK` (zero `overlapping_pin`)!
+    // 3. `UpdatePageMappingsX` unmapping `gpu_va` (pages 0..2) WHILE `pre_remap_placed_ptr` IS
+    //    STILL LIVE MUST evict BOTH the live placed `buffer-imported` backing and the overlapping
+    //    UmaAutoImporter slab with a single coalesced `wait_idle()`, remove both stale BufferIds
+    //    from `BufferAddressRegistry`, mark `gpu_va` sparse, and succeed with `S_OK` (zero
+    //    `overlapping_pin` in real `KernelContext`)!
     let unmap_range = [D3D12XboxPageMappingRange {
         op: XBOX_PAGE_MAPPING_OP_UNMAP,
         phys_page_index: 0,
@@ -3364,17 +3404,68 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         _pad: 0,
         p_ranges: unmap_range.as_ptr(),
     }];
+    let wait_before = spy_host
+        .wait_idle_calls
+        .load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(
         unsafe { slot31(queue_ptr, 1, unmap_region.as_ptr(), 0, 0, 0) },
         S_OK,
-        "UpdatePageMappingsX unmap over pre-imported MEM_PHYSICAL UMA slab must evict and succeed"
+        "UpdatePageMappingsX unmap over live placed MEM_PHYSICAL buffer + UMA slab must evict both and succeed"
     );
+    assert_eq!(
+        spy_host
+            .wait_idle_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        wait_before + 1,
+        "eviction of overlapping placed import + UMA slab must coalesce into a single wait_idle()"
+    );
+    assert_eq!(dev.state.buffer_addrs.resolve(gpu_va as u64), None);
     assert_eq!(
         dev.state
             .buffer_addrs
             .resolve((gpu_va + ALLOCATION_GRANULARITY) as u64),
         None,
         "evicted UMA slab BufferId must be removed from BufferAddressRegistry"
+    );
+    {
+        let destroyed = spy_host.destroyed.lock().unwrap();
+        assert!(destroyed.contains(&pre_remap_placed_buf));
+        assert!(destroyed.contains(&pre_remap_uma_buf));
+    }
+    // Evicted live placed resource fails closed on `Map()`, and later `Release()` does not
+    // double-destroy or call `wait_idle()` again.
+    let mut evicted_map_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*pre_remap_placed.vtbl).map)(
+                pre_remap_placed_ptr,
+                0,
+                std::ptr::null(),
+                &mut evicted_map_ptr,
+            )
+        },
+        E_FAIL
+    );
+    let destroys_before_release = spy_host.destroyed.lock().unwrap().len();
+    let waits_before_release = spy_host
+        .wait_idle_calls
+        .load(std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        let pre_rel = (*(*pre_remap_placed_ptr.cast::<ID3D12Resource>()).vtbl)
+            .unknown
+            .release;
+        assert_eq!(pre_rel(pre_remap_placed_ptr), 0);
+    }
+    assert_eq!(
+        spy_host.destroyed.lock().unwrap().len(),
+        destroys_before_release,
+        "releasing an already-evicted placed MEM_PHYSICAL resource must not double-destroy"
+    );
+    assert_eq!(
+        spy_host
+            .wait_idle_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        waits_before_release
     );
 
     // 4. Remap `gpu_va` to initial backing pages 0..2 via `UpdatePageMappingsX`.
@@ -3443,7 +3534,7 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
     assert_eq!(uma_off, 0);
     assert!(uma_rem >= 256);
     // Zero new `import_host_buffer` calls for either sparse path!
-    assert_eq!(spy_host.imports.lock().unwrap().len(), 2);
+    assert_eq!(spy_host.imports.lock().unwrap().len(), 3);
 
     let read_buf = |buf_id: BufferId, len: usize| -> Vec<u8> {
         let mut out = vec![0u8; len];
@@ -3525,6 +3616,7 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         spy_host.imports.lock().unwrap().as_slice(),
         &[
             (static_phys_va, 4096),
+            (gpu_va, 4096),
             (gpu_va + ALLOCATION_GRANULARITY, 4096),
             (regular_va, ALLOCATION_GRANULARITY as u64),
         ]

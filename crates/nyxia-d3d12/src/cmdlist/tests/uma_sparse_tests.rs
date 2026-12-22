@@ -388,3 +388,136 @@ fn uma_auto_importer_evict_overlapping_slabs_wait_idle_failure_fails_closed() {
     drop(uma);
     assert_eq!(live.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn uma_auto_importer_evict_overlapping_placed_imports_coalesces_wait_idle_and_fails_closed() {
+    use crate::resource::{EvictableExternalHostImport, ExternalHostImportBacking};
+    use std::sync::Mutex;
+
+    const ALIGN: usize = 64 * 1024;
+    const PAGE_READWRITE: u32 = 0x04;
+
+    let backing = vec![0x3Cu8; 4 * ALIGN];
+    let phys_va = (backing.as_ptr() as usize + (ALIGN - 1)) & !(ALIGN - 1);
+    let page0 = phys_va;
+    let page1 = phys_va + ALIGN;
+    let page2 = phys_va + 2 * ALIGN;
+    let query: crate::exports::VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+        if (phys_va..phys_va + 3 * ALIGN).contains(&addr) {
+            Some(GuestVirtualAllocation {
+                allocation_base: phys_va,
+                allocation_size: 3 * ALIGN,
+                region_base: phys_va,
+                region_size: 3 * ALIGN,
+                committed: true,
+                protection: PAGE_READWRITE,
+                is_physical: true,
+            })
+        } else {
+            None
+        }
+    });
+
+    let host = Arc::new(ReplayTestHost::new());
+    *host.import_align.lock().unwrap() = Some(ALIGN as u64);
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let active_imports = Arc::new(ActiveHostImportRegistry::default());
+    let live = Arc::new(AtomicUsize::new(0));
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(CountingPinner {
+        allow: Arc::new(AtomicBool::new(true)),
+        acquires: Arc::new(AtomicUsize::new(0)),
+        live: Arc::clone(&live),
+    });
+    let uma = UmaAutoImporter::new(
+        host.clone(),
+        Arc::clone(&buffer_addrs),
+        Some(query),
+        Some(Arc::clone(&pinner)),
+        true,
+    )
+    .with_active_host_imports(Arc::clone(&active_imports));
+
+    // 1. Create a UMA slab on page 0 and an evictable placed external host import on page 1.
+    let (_slab_buf, _, _) = uma
+        .resolve_or_auto_import_buffer((page0 + 64) as u64, 128)
+        .expect("page 0 UMA import succeeds");
+    let placed_guard = active_imports
+        .try_reserve(page1, ALIGN)
+        .expect("page 1 range guard");
+    let placed_pin = pinner.pin_readable(page1, ALIGN).expect("page 1 pin");
+    let placed_desc =
+        BufferDesc::new(ALIGN as u64, BufferUsage::VERTEX).in_memory(MemoryClass::Upload);
+    let placed_buf = unsafe { host.import_host_buffer(&placed_desc, page1) }.unwrap();
+    buffer_addrs.insert(page1 as u64, ALIGN as u64, placed_buf);
+    let placed_slot: EvictableExternalHostImport =
+        Arc::new(Mutex::new(Some(ExternalHostImportBacking {
+            base: page1 as u64,
+            size: ALIGN as u64,
+            buf_id: placed_buf,
+            pin: placed_pin,
+            range_guard: placed_guard,
+        })));
+    uma.register_evictable_placed_import(Arc::downgrade(&placed_slot));
+    assert_eq!(live.load(Ordering::Acquire), 2);
+
+    // Non-overlapping range evicts nothing and skips wait_idle.
+    assert_eq!(
+        uma.evict_overlapping_slabs(&[(page2 as u64, (page2 + ALIGN) as u64)]),
+        0
+    );
+    assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
+    assert!(placed_slot.lock().unwrap().is_some());
+
+    // Evicting pages 0..2 coalesces both the UMA slab and the placed import into ONE wait_idle().
+    assert_eq!(
+        uma.evict_overlapping_slabs(&[(page0 as u64, (page1 + ALIGN) as u64)]),
+        2
+    );
+    assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(host.destroyed_buffers.load(Ordering::Relaxed), 2);
+    assert_eq!(live.load(Ordering::Acquire), 0);
+    assert_eq!(buffer_addrs.resolve((page0 + 64) as u64), None);
+    assert_eq!(buffer_addrs.resolve((page1 + 64) as u64), None);
+    assert!(placed_slot.lock().unwrap().is_none());
+    drop(
+        active_imports
+            .try_reserve(page1, ALIGN)
+            .expect("evicted placed range guard released"),
+    );
+
+    // 2. Evicting a placed import when wait_idle() fails MUST fail closed: skip destroy_buffer,
+    //    leak pin + range_guard, clear BufferAddressRegistry, and empty the slot so later drop
+    //    will not double-destroy.
+    let fail_guard = active_imports
+        .try_reserve(page2, ALIGN)
+        .expect("page 2 range guard");
+    let fail_pin = pinner.pin_readable(page2, ALIGN).expect("page 2 pin");
+    let fail_buf = unsafe { host.import_host_buffer(&placed_desc, page2) }.unwrap();
+    buffer_addrs.insert(page2 as u64, ALIGN as u64, fail_buf);
+    let fail_slot: EvictableExternalHostImport =
+        Arc::new(Mutex::new(Some(ExternalHostImportBacking {
+            base: page2 as u64,
+            size: ALIGN as u64,
+            buf_id: fail_buf,
+            pin: fail_pin,
+            range_guard: fail_guard,
+        })));
+    uma.register_evictable_placed_import(Arc::downgrade(&fail_slot));
+    assert_eq!(live.load(Ordering::Acquire), 1);
+
+    host.fail_wait_idle.store(true, Ordering::Release);
+    assert_eq!(
+        uma.evict_overlapping_slabs(&[(page2 as u64, (page2 + ALIGN) as u64)]),
+        1
+    );
+    assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(host.destroyed_buffers.load(Ordering::Relaxed), 2);
+    assert_eq!(buffer_addrs.resolve((page2 + 64) as u64), None);
+    assert!(fail_slot.lock().unwrap().is_none());
+    // Pin + range guard stayed leaked on wait_idle failure.
+    assert_eq!(live.load(Ordering::Acquire), 1);
+    assert!(active_imports.try_reserve(page2, ALIGN).is_none());
+
+    drop(uma);
+    assert_eq!(live.load(Ordering::Acquire), 1);
+}

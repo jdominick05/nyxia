@@ -52,9 +52,8 @@ use std::sync::Arc;
 
 use super::descriptors::is_valid_node_mask;
 use super::{
-    DEVICE_NODE_COUNT, DeviceOrigin, DeviceState, ID3D12Device, InlineTextureKey,
-    SparseRemappedReservations, TextureVaEntry, format_support_for_dxgi, is_active_device,
-    range_touches_sparse_remapped_set, return_com_interface,
+    DEVICE_NODE_COUNT, DeviceOrigin, DeviceState, ID3D12Device, InlineTextureKey, TextureVaEntry,
+    format_support_for_dxgi, is_active_device, return_com_interface,
 };
 
 pub(super) enum GantryResourceDesc {
@@ -253,13 +252,11 @@ fn committed_buffer_import_eligible(
     address_u64 % alignment == 0 && footprint % alignment == 0
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn create_committed_buffer_with_guest(
     host: &Arc<dyn HostGpu>,
     allocator: Option<&Arc<dyn GuestResourceAllocator>>,
     active_host_imports: &crate::resource::ActiveHostImportRegistry,
     virtual_allocation_query: Option<&VirtualAllocationQueryCallback>,
-    sparse_reservations: &SparseRemappedReservations,
     buf_desc: &BufferDesc,
     footprint: u64,
     attributes: u64,
@@ -278,45 +275,38 @@ pub(super) fn create_committed_buffer_with_guest(
             .map_err(CommittedBackingError::Host),
         GuestAllocationOutcome::Failed => Err(CommittedBackingError::OutOfMemory),
         GuestAllocationOutcome::Allocated(address) if address != 0 => {
-            let imported = if committed_buffer_import_eligible(host, buf_desc, address, footprint) {
-                let sparse_guard = sparse_reservations
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner());
-                let touches_sparse = virtual_allocation_query.is_some_and(|q| {
-                    range_touches_sparse_remapped_set(q, &sparse_guard, address as u64, footprint)
-                });
-                if !touches_sparse
-                    && let Some(range_guard) = active_host_imports.try_reserve(address, size)
-                {
-                    let import_desc = BufferDesc {
-                        size: footprint,
-                        ..*buf_desc
-                    };
-                    // SAFETY: `address` was returned by the guest resource allocator for this
-                    // footprint-sized committed guest allocation and stays valid through the
-                    // paired free after `destroy_buffer` and device quiescence; `range_guard`
-                    // reserves `[address .. address + size)` against overlapping live host
-                    // imports across the device (leaked via `mem::forget` if `wait_idle()` fails),
-                    // `address` and `footprint` are multiples of the host import alignment,
-                    // host/device access is externally synchronized through the resource's
-                    // Map/submit lifecycle, and only CPU-visible Upload/Readback heaps reach this
-                    // import path (DEFAULT stays on device-local host allocations).
-                    match unsafe { host.import_host_buffer(&import_desc, address) } {
-                        Ok(id) => Some((id, range_guard)),
-                        Err(_) => {
-                            drop(range_guard);
-                            None
-                        }
+            // Keep `#687`'s `!touches_physical` guard for committed buffers because
+            // `GuestAllocation` registers no kernel pin (so a subsequent remap could otherwise
+            // succeed while a zero-copy import still aliases the old VA).
+            let touches_physical = virtual_allocation_query.is_some_and(|q| {
+                crate::resource::range_touches_physical_allocation(q, address as u64, footprint)
+            });
+            let (host_result, import_range) = if !touches_physical
+                && committed_buffer_import_eligible(host, buf_desc, address, footprint)
+                && let Some(range_guard) = active_host_imports.try_reserve(address, size)
+            {
+                let import_desc = BufferDesc {
+                    size: footprint,
+                    ..*buf_desc
+                };
+                // SAFETY: `address` was returned by the guest resource allocator for this
+                // footprint-sized committed guest allocation and stays valid through the
+                // paired free after `destroy_buffer` and device quiescence; `range_guard`
+                // reserves `[address .. address + size)` against overlapping live host
+                // imports across the device (leaked via `mem::forget` if `wait_idle()` fails),
+                // `address` and `footprint` are multiples of the host import alignment,
+                // host/device access is externally synchronized through the resource's
+                // Map/submit lifecycle, and only CPU-visible Upload/Readback heaps reach this
+                // import path (DEFAULT stays on device-local host allocations).
+                match unsafe { host.import_host_buffer(&import_desc, address) } {
+                    Ok(id) => (Ok(id), Some(range_guard)),
+                    Err(_) => {
+                        drop(range_guard);
+                        (host.create_buffer(buf_desc), None)
                     }
-                } else {
-                    None
                 }
             } else {
-                None
-            };
-            let (host_result, import_range) = match imported {
-                Some((id, range_guard)) => (Ok(id), Some(range_guard)),
-                None => (host.create_buffer(buf_desc), None),
+                (host.create_buffer(buf_desc), None)
             };
             match host_result {
                 Ok(buf_id) => {
@@ -1065,7 +1055,6 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
                 allocator,
                 &dev.state.active_host_imports,
                 dev.state.virtual_allocation_query.as_ref(),
-                &dev.state.sparse_reservations,
                 &buf_desc,
                 footprint,
                 attributes,
@@ -1629,7 +1618,6 @@ unsafe fn create_committed_resource_public_inner(
             allocator,
             &dev.state.active_host_imports,
             dev.state.virtual_allocation_query.as_ref(),
-            &dev.state.sparse_reservations,
             &buf_desc,
             footprint,
             attributes,

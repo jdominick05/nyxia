@@ -8,10 +8,11 @@ use crate::com::{
 use crate::heap::UavTextureSubresource;
 use crate::queue::new_command_queue_for_device;
 use crate::resource::{
-    DualDepthUavState, GuestVaSync, ResourceHandle, XboxTextureGuestBacking,
-    compute_xbox_texture_layout, is_committed_readable_guest_range, new_resource,
-    new_resource_with_aliased_host_import, new_resource_with_drop_hook,
-    new_resource_with_dual_depth_uav, new_resource_with_external_host_import,
+    DualDepthUavState, ExternalHostImportBacking, GuestVaSync, ResourceHandle,
+    XboxTextureGuestBacking, compute_xbox_texture_layout, is_committed_readable_guest_range,
+    new_resource, new_resource_with_aliased_host_import, new_resource_with_drop_hook,
+    new_resource_with_dual_depth_uav, new_resource_with_evictable_external_host_import,
+    new_resource_with_external_host_import,
     new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
     new_resource_with_xbox_texture_backing, range_touches_physical_allocation,
 };
@@ -55,8 +56,8 @@ use gantry_host_api::resource::{
 };
 use std::ffi::c_void;
 use std::mem::align_of;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::descriptors::{
     depth_stencil_plane_srv_format, format_name, resolve_descriptor_destination,
@@ -2286,10 +2287,23 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         !tail_bleeds_other_physical
                             && is_committed_readable_guest_range(&query, resource_location, size)
                     });
-                    let imported_tuple = if let Some(import_size) = import_size {
-                        // Hold `sparse_reservations.read()` across the sparse check, pin, and
-                        // `import_host_buffer` so a concurrent `UpdatePageMappingsX` cannot mark
-                        // this reservation sparse between the check and the pin.
+                    enum PlacedExternalImport {
+                        Direct(
+                            gantry_host_api::BufferId,
+                            Box<dyn crate::exports::GuestMemoryPin>,
+                            crate::resource::HostImportRangeGuard,
+                        ),
+                        Evictable(
+                            gantry_host_api::BufferId,
+                            crate::resource::EvictableExternalHostImport,
+                        ),
+                    }
+                    let imported_backing = if let Some(import_size) = import_size {
+                        // Hold `sparse_reservations.read()` across the sparse check, pin,
+                        // `import_host_buffer`, and `register_evictable_placed_import` so a
+                        // concurrent `UpdatePageMappingsX` cannot mark this reservation sparse
+                        // between the check and registration (lock order: `sparse_reservations` ->
+                        // `imported_regions`).
                         let sparse_guard = dev
                             .state
                             .sparse_reservations
@@ -2309,7 +2323,8 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                 .try_reserve(resource_location as usize, import_size as usize)
                         {
                             // Tail pages past `rd.width` up to the rounded `import_size` stay pinned
-                            // for the lifetime of the imported buffer.
+                            // for the lifetime of the imported buffer (or until evicted by
+                            // `UpdatePageMappingsX` for `MEM_PHYSICAL`).
                             if let Some(pin) = dev.state.memory_pinner.as_ref().and_then(|p| {
                                 p.pin_readable(resource_location as usize, import_size as usize)
                             }) {
@@ -2322,16 +2337,46 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                 // range, `range_guard` reserves that range against overlapping live
                                 // host imports across the device, and `pin` prevents release, decommit,
                                 // or readability revocation until after `wait_idle()` and
-                                // `destroy_buffer()` in `ResourceInner::drop` (both are leaked via
-                                // `mem::forget` if `wait_idle()` fails); base and `import_size` are
-                                // multiples of `host_memory_import_alignment()`.
+                                // `destroy_buffer()` in `ResourceInner::drop` or
+                                // `evict_overlapping_slabs` (both leak via `mem::forget` if
+                                // `wait_idle()` fails); base and `import_size` are multiples of
+                                // `host_memory_import_alignment()`.
                                 match unsafe {
                                     dev.state.host.import_host_buffer(
                                         &import_buf_desc,
                                         resource_location as usize,
                                     )
                                 } {
-                                    Ok(buf_id) => Some((buf_id, pin, range_guard)),
+                                    Ok(buf_id) => {
+                                        dev.state.buffer_addrs.insert(
+                                            resource_location,
+                                            rd.width,
+                                            buf_id,
+                                        );
+                                        if import_touches_physical {
+                                            let evictable = Arc::new(Mutex::new(Some(
+                                                ExternalHostImportBacking {
+                                                    base: resource_location,
+                                                    size: import_size,
+                                                    buf_id,
+                                                    pin,
+                                                    range_guard,
+                                                },
+                                            )));
+                                            dev.state
+                                                .uma_importer
+                                                .register_evictable_placed_import(Arc::downgrade(
+                                                    &evictable,
+                                                ));
+                                            Some(PlacedExternalImport::Evictable(buf_id, evictable))
+                                        } else {
+                                            Some(PlacedExternalImport::Direct(
+                                                buf_id,
+                                                pin,
+                                                range_guard,
+                                            ))
+                                        }
+                                    }
                                     Err(_) => {
                                         drop(pin);
                                         drop(range_guard);
@@ -2348,24 +2393,45 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     } else {
                         None
                     };
-                    if let Some((buf_id, pin, range_guard)) = imported_tuple {
-                        dev.state
-                            .buffer_addrs
-                            .insert(resource_location, rd.width, buf_id);
+                    if let Some(imported) = imported_backing {
                         trace.backing = "buffer-imported";
-                        new_resource_with_external_host_import(
-                            Arc::clone(&dev.state.host),
-                            ResourceHandle::Buffer(buf_id),
-                            rd,
-                            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
-                            D3D12_HEAP_FLAG_NONE,
-                            MemoryClass::Upload,
-                            resource_location,
-                            &dev.state.upload_tracker,
-                            resource_location as usize,
-                            pin,
-                            range_guard,
-                        )
+                        match imported {
+                            PlacedExternalImport::Direct(buf_id, pin, range_guard) => {
+                                new_resource_with_external_host_import(
+                                    Arc::clone(&dev.state.host),
+                                    ResourceHandle::Buffer(buf_id),
+                                    rd,
+                                    D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                                    D3D12_HEAP_FLAG_NONE,
+                                    MemoryClass::Upload,
+                                    resource_location,
+                                    &dev.state.upload_tracker,
+                                    resource_location as usize,
+                                    pin,
+                                    range_guard,
+                                )
+                            }
+                            PlacedExternalImport::Evictable(buf_id, evictable) => {
+                                let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
+                                let on_drop: Box<dyn FnOnce() + Send + Sync> =
+                                    Box::new(move || {
+                                        buffer_addrs.remove_by_id(buf_id);
+                                    });
+                                new_resource_with_evictable_external_host_import(
+                                    Arc::clone(&dev.state.host),
+                                    ResourceHandle::Buffer(buf_id),
+                                    rd,
+                                    D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                                    D3D12_HEAP_FLAG_NONE,
+                                    MemoryClass::Upload,
+                                    resource_location,
+                                    &dev.state.upload_tracker,
+                                    resource_location as usize,
+                                    evictable,
+                                    on_drop,
+                                )
+                            }
+                        }
                     } else {
                         let buf_id = match dev.state.host.create_buffer(&upload_buf_desc) {
                             Ok(id) => id,
@@ -2907,7 +2973,6 @@ unsafe fn xbox_create_committed_resource3_inner(
             allocator,
             &dev.state.active_host_imports,
             dev.state.virtual_allocation_query.as_ref(),
-            &dev.state.sparse_reservations,
             &buf_desc,
             footprint,
             attributes,

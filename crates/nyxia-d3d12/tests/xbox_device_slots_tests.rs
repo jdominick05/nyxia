@@ -4645,8 +4645,9 @@ mod uma_placed_sync_tests {
     }
 
     #[test]
-    fn create_command_queue_x_and_committed_buffer_respect_sparse_physical_reservations() {
-        use nyxia_d3d12::com::IID_ID3D12COMMAND_QUEUE;
+    fn create_command_queue_x_evicts_live_static_physical_placed_import_and_committed_skips_physical()
+     {
+        use nyxia_d3d12::com::{E_FAIL, IID_ID3D12COMMAND_QUEUE};
         use nyxia_d3d12::exports::{
             GuestAllocationOutcome, GuestResourceAllocator, XboxPageMappingOp,
             XboxVirtualMemoryMapper,
@@ -4660,10 +4661,18 @@ mod uma_placed_sync_tests {
             D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
         };
 
-        struct AcceptAllMapper;
-        impl XboxVirtualMemoryMapper for AcceptAllMapper {
+        struct PinCheckingMapper {
+            pin_events: Arc<Mutex<Vec<String>>>,
+            saw_zero_live_pins: Arc<AtomicBool>,
+        }
+        impl XboxVirtualMemoryMapper for PinCheckingMapper {
             fn apply_page_mappings(&self, _ops: &[XboxPageMappingOp]) -> bool {
-                true
+                let ev = self.pin_events.lock().unwrap();
+                let acq = ev.iter().filter(|e| e.starts_with("pin:")).count() as isize;
+                let drp = ev.iter().filter(|e| e.starts_with("pin_drop:")).count() as isize;
+                let zero = acq - drp == 0;
+                self.saw_zero_live_pins.store(zero, Ordering::Release);
+                zero
             }
         }
 
@@ -4681,7 +4690,7 @@ mod uma_placed_sync_tests {
         }
 
         const ALIGN_64K: usize = 65_536;
-        let backing = vec![0u8; 3 * ALIGN_64K];
+        let backing = vec![0x42u8; 3 * ALIGN_64K];
         let phys_base = (backing.as_ptr() as usize + (ALIGN_64K - 1)) & !(ALIGN_64K - 1);
         let addr0 = phys_base;
         let addr1 = phys_base + ALIGN_64K;
@@ -4703,8 +4712,10 @@ mod uma_placed_sync_tests {
         });
 
         let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
+        let pin_events = Arc::new(Mutex::new(Vec::new()));
+        let pinner = TestMemoryPinner::new(true, Arc::clone(&pin_events));
         let alloc = Arc::new(FixedSequenceAllocator {
-            addrs: Mutex::new(std::collections::VecDeque::from([addr0, addr1])),
+            addrs: Mutex::new(std::collections::VecDeque::from([addr1])),
         });
         let ctx = D3D12RuntimeContext::new(
             Arc::clone(&host) as Arc<dyn HostGpu>,
@@ -4712,6 +4723,7 @@ mod uma_placed_sync_tests {
             None,
         )
         .with_virtual_allocation_query(query)
+        .with_guest_memory_pinner(Arc::clone(&pinner) as Arc<dyn GuestMemoryPinner>)
         .with_guest_resource_allocator(alloc);
         let _guard = ctx.enter();
 
@@ -4730,10 +4742,18 @@ mod uma_placed_sync_tests {
         );
         let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
 
-        // 1. Committed UPLOAD buffer in a static MEM_PHYSICAL reservation imports zero-copy.
+        let live_pins = |events: &Arc<Mutex<Vec<String>>>| -> isize {
+            let ev = events.lock().unwrap();
+            let acq = ev.iter().filter(|e| e.starts_with("pin:")).count() as isize;
+            let drp = ev.iter().filter(|e| e.starts_with("pin_drop:")).count() as isize;
+            acq - drp
+        };
+
+        // 1. Committed UPLOAD buffer backed by `MEM_PHYSICAL` skips `import_host_buffer` even
+        //    before any `UpdatePageMappingsX` (committed allocations register no kernel pin).
         let hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
         let rd = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
-        let mut res0_ptr: *mut c_void = std::ptr::null_mut();
+        let mut committed_ptr: *mut c_void = std::ptr::null_mut();
         assert_eq!(
             unsafe {
                 ((*dev.vtbl).create_committed_resource)(
@@ -4744,17 +4764,42 @@ mod uma_placed_sync_tests {
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     std::ptr::null(),
                     &IID_ID3D12RESOURCE,
-                    &mut res0_ptr,
+                    &mut committed_ptr,
                 )
             },
             S_OK
         );
+        assert!(host.import_calls.lock().unwrap().is_empty());
+        assert_eq!(host.create_calls.lock().unwrap().len(), 1);
+        assert_eq!(live_pins(&pin_events), 0);
+
+        // 2. Create static-physical `CreatePlacedResourceX` buffer at `addr0` -> zero-copy
+        //    `buffer-imported` holding 1 live kernel pin, and KEEP the `ID3D12Resource` LIVE!
+        let rd_uav = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let placed_live_ptr = unsafe { call_slot133(dev_ptr, addr0 as u64, &rd_uav) };
+        let placed_live = unsafe { &*(placed_live_ptr as *const ID3D12Resource) };
+        let ResourceHandle::Buffer(placed_buf_id) = placed_live.state.inner.handle else {
+            panic!("expected buffer");
+        };
         assert_eq!(host.import_calls.lock().unwrap().len(), 1);
         assert_eq!(host.import_calls.lock().unwrap()[0].1, addr0);
-        assert!(host.create_calls.lock().unwrap().is_empty());
+        assert_eq!(live_pins(&pin_events), 1);
+        assert_eq!(
+            dev.state.buffer_addrs.resolve(addr0 as u64).map(|x| x.0),
+            Some(placed_buf_id)
+        );
+        // Before eviction, `Map()` succeeds and returns `addr0`.
+        let mut mapped_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*placed_live.vtbl).map)(placed_live_ptr, 0, std::ptr::null(), &mut mapped_ptr)
+            },
+            S_OK
+        );
+        assert_eq!(mapped_ptr as usize, addr0);
 
-        // 2. Create queue via Xbox slot 48 (`CreateCommandQueueX`) and run `UpdatePageMappingsX`
-        //    on `phys_base`, marking `phys_base` sparse.
+        // 3. Create queue via Xbox slot 48 (`CreateCommandQueueX`) and run `UpdatePageMappingsX`
+        //    over `addr0` WHILE `placed_live_ptr` IS STILL LIVE!
         let slot48 = slot_fn!(dev_ptr, 48, crate::SlotFn);
         let q_desc = D3D12_COMMAND_QUEUE_DESC {
             ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -4775,7 +4820,11 @@ mod uma_placed_sync_tests {
             S_OK
         );
         let queue = unsafe { &*(queue_ptr as *const ID3D12CommandQueue) };
-        queue.set_xbox_vm_mapper(Some(Arc::new(AcceptAllMapper)));
+        let saw_zero_live_pins = Arc::new(AtomicBool::new(false));
+        queue.set_xbox_vm_mapper(Some(Arc::new(PinCheckingMapper {
+            pin_events: Arc::clone(&pin_events),
+            saw_zero_live_pins: Arc::clone(&saw_zero_live_pins),
+        })));
         let slot31 = unsafe {
             (*queue.vtbl).xbox_discovery.slots[XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX]
                 .update_page_mappings_x
@@ -4786,39 +4835,61 @@ mod uma_placed_sync_tests {
             num_pages: 1,
         }];
         let unmap_region = [D3D12XboxPageMappingRegion {
-            va: phys_base as u64,
+            va: addr0 as u64,
             num_ranges: 1,
             _pad: 0,
             p_ranges: unmap_range.as_ptr(),
         }];
+        host.clear_events();
         assert_eq!(
             unsafe { slot31(queue_ptr, 1, unmap_region.as_ptr(), 0, 0, 0) },
             S_OK
         );
-
-        // 3. Subsequent committed UPLOAD buffer in the same now-sparse MEM_PHYSICAL reservation
-        //    skips `import_host_buffer` and uses normal `create_buffer`.
-        let mut res1_ptr: *mut c_void = std::ptr::null_mut();
+        assert!(
+            saw_zero_live_pins.load(Ordering::Acquire),
+            "placed physical import pin MUST be dropped BEFORE mapper.apply_page_mappings runs"
+        );
+        assert_eq!(live_pins(&pin_events), 0);
+        assert_eq!(dev.state.buffer_addrs.resolve(addr0 as u64), None);
+        assert_eq!(
+            host.events(),
+            vec![
+                "wait_idle".to_string(),
+                format!("destroy:{}", placed_buf_id.index()),
+            ]
+        );
+        // Evicted resource fails closed on `Map()`.
+        let mut evicted_map_ptr: *mut c_void = std::ptr::null_mut();
         assert_eq!(
             unsafe {
-                ((*dev.vtbl).create_committed_resource)(
-                    dev_ptr,
-                    &hp,
-                    D3D12_HEAP_FLAG_NONE,
-                    &rd,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                ((*placed_live.vtbl).map)(
+                    placed_live_ptr,
+                    0,
                     std::ptr::null(),
-                    &IID_ID3D12RESOURCE,
-                    &mut res1_ptr,
+                    &mut evicted_map_ptr,
                 )
             },
-            S_OK
+            E_FAIL
         );
-        assert_eq!(host.import_calls.lock().unwrap().len(), 1);
-        assert_eq!(host.create_calls.lock().unwrap().len(), 1);
 
-        assert_eq!(unsafe { release_com(res0_ptr) }, 0);
-        assert_eq!(unsafe { release_com(res1_ptr) }, 0);
+        // 4. Subsequent `Release()` of the already-evicted `ID3D12Resource` completes cleanly
+        //    with ZERO double-destroy and ZERO second `wait_idle()`.
+        host.clear_events();
+        assert_eq!(unsafe { release_com(placed_live_ptr) }, 0);
+        assert!(
+            host.events().is_empty(),
+            "releasing an already-evicted placed import must not call wait_idle or destroy_buffer again"
+        );
+
+        // 5. Subsequent `CreatePlacedResourceX` in the same now-sparse `MEM_PHYSICAL` reservation
+        //    skips `import_host_buffer` and falls back to transient-pinned `buffer-upload-sync`.
+        let placed_sparse_ptr = unsafe { call_slot133(dev_ptr, addr1 as u64, &rd_uav) };
+        assert_eq!(host.import_calls.lock().unwrap().len(), 1);
+        assert_eq!(host.create_calls.lock().unwrap().len(), 2);
+        assert_eq!(live_pins(&pin_events), 0);
+
+        assert_eq!(unsafe { release_com(placed_sparse_ptr) }, 0);
+        assert_eq!(unsafe { release_com(committed_ptr) }, 0);
         assert_eq!(unsafe { release_com(queue_ptr) }, 0);
         assert_eq!(unsafe { release_com(dev_ptr) }, 0);
     }

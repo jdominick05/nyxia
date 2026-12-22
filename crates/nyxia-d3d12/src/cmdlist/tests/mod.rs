@@ -7974,17 +7974,20 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
 
     // 3. Direct clamped-slab call touching sparse-remapped physical memory returns
     //    `"physical_range"` with zero imports or pins (guarding `[clamped_start .. clamped_end)`
-    //    even when guest_va is non-physical).
+    //    even when guest_va is non-physical). Lock order: `sparse_reservations` -> `imported_regions`.
     {
+        let sparse_guard = uma.sparse_reservations.read().unwrap();
         let mut st = uma.imported_regions.lock().unwrap();
         assert_eq!(
-            uma.try_import_clamped_slab_locked(
+            uma.try_import_clamped_slab_locked_with_sparse(
                 &mut st.slabs,
+                &sparse_guard,
                 base_va,
                 64,
                 base_va as u64,
                 (phys_va + ALIGN) as u64,
                 ALIGN as u64,
+                true,
             ),
             Err("physical_range")
         );
