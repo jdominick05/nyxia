@@ -492,20 +492,17 @@ fn xbox_texture_staging_reap_and_drop_waits_fence_not_idle() {
     backing.upload_subresources(&host, &[0]).unwrap();
     assert!(state.lock().unwrap().destroyed_buffers.is_empty());
 
-    // Advance completed fence value to 1: only staging buffer #1 should be reaped on upload #3.
+    // Advance completed fence value to 1: staging buffer #0 is reaped into the pool and reused
+    // by upload #3 without allocating a third buffer or destroying buffer #0 early.
     state.lock().unwrap().override_fence_value = Some(1);
     backing.upload_subresources(&host, &[0]).unwrap();
-    let (buf0, buf1, buf2) = {
+    let (buf0, buf1) = {
         let st = state.lock().unwrap();
-        assert_eq!(st.created_buffers.len(), 3);
-        assert_eq!(st.destroyed_buffers, vec![st.created_buffers[0]]);
-        (
-            st.created_buffers[0],
-            st.created_buffers[1],
-            st.created_buffers[2],
-        )
+        assert_eq!(st.created_buffers.len(), 2);
+        assert!(st.destroyed_buffers.is_empty());
+        assert_eq!(st.captured_copies[2].0.buffer, st.created_buffers[0]);
+        (st.created_buffers[0], st.created_buffers[1])
     };
-    let _ = buf0;
     drop(backing);
     drop(res);
 
@@ -514,8 +511,8 @@ fn xbox_texture_staging_reap_and_drop_waits_fence_not_idle() {
         assert_eq!(st.wait_idle_calls, 0);
         assert_eq!(st.wait_fence_calls.len(), 1);
         assert_eq!(st.wait_fence_calls[0].1, 3);
+        assert!(st.destroyed_buffers.contains(&buf0));
         assert!(st.destroyed_buffers.contains(&buf1));
-        assert!(st.destroyed_buffers.contains(&buf2));
         assert_eq!(st.destroyed_fences.len(), 1);
     }
 
@@ -1725,16 +1722,17 @@ fn shared_staging_reaper_uses_one_fence_reaps_on_flush_and_drains_on_device_drop
     tracker.flush_all_mapped().unwrap();
     assert_eq!(tracker.staging_reaper().pending_staging_count(), 8);
 
-    // Advancing fence value to 5 reaps 5 completed staging buffers on flush_all_mapped
-    // without requiring a second upload to any texture.
+    // Advancing fence value to 5 reaps 5 completed staging buffers into the reusable pool on
+    // flush_all_mapped without requiring a second upload to any texture.
     track.lock().unwrap().override_fence_value = Some(5);
     tracker.flush_all_mapped().unwrap();
     {
         let st = track.lock().unwrap();
-        assert_eq!(st.destroyed_buffers.len(), 5);
+        assert!(st.destroyed_buffers.is_empty());
         assert!(st.destroyed_fences.is_empty());
     }
     assert_eq!(tracker.staging_reaper().pending_staging_count(), 3);
+    assert_eq!(tracker.staging_reaper().pooled_staging_count(), 5);
 
     // Destroying an earlier completed backing (ticket 3) does not wait or destroy the shared fence.
     assert!(backings[2].destroy_host_resources(&*host));
@@ -1744,24 +1742,28 @@ fn shared_staging_reaper_uses_one_fence_reaps_on_flush_and_drains_on_device_drop
         assert!(st.destroyed_fences.is_empty());
     }
 
-    // Destroying backing with ticket 8 waits up to 8 on the shared fence without destroying it.
+    // Destroying backing with ticket 8 waits up to 8 on the shared fence and reaps remaining
+    // buffers into the pool without destroying the shared fence.
     assert!(backings[7].destroy_host_resources(&*host));
     {
         let st = track.lock().unwrap();
         assert_eq!(st.wait_fence_calls.len(), 1);
         assert_eq!(st.wait_fence_calls[0].1, 8);
-        assert_eq!(st.destroyed_buffers.len(), 8);
+        assert!(st.destroyed_buffers.is_empty());
         assert!(st.destroyed_fences.is_empty());
     }
     assert_eq!(tracker.staging_reaper().pending_staging_count(), 0);
+    assert_eq!(tracker.staging_reaper().pooled_staging_count(), 8);
 
-    // Dropping DeviceState while backings still survive waits/reaps without destroying the
-    // shared fence; dropping the final Arc destroys the single shared fence via Drop.
+    // Dropping DeviceState while backings still survive waits/reaps and destroys pooled buffers
+    // without destroying the shared fence; dropping the final Arc destroys the single shared
+    // fence via Drop.
     drop(tracker);
     drop(dev);
     {
         let st = track.lock().unwrap();
         assert_eq!(st.created_fences.len(), 1);
+        assert_eq!(st.destroyed_buffers.len(), 8);
         assert!(st.destroyed_fences.is_empty());
     }
     drop(backings);
@@ -2994,22 +2996,23 @@ fn map_keeps_linear_texture_hot_and_unmapped_ever_mapped_demotes_after_streak() 
     }
     assert!(mapped_backing.clean_submit_streak() >= LINEAR_COLD_STREAK_THRESHOLD);
 
-    // Unmap({0, 0}) resets streak to 0 and keeps it hot for the next threshold submits.
+    // Unmap({0, 0}) resets streak to 0 and keeps the ever_mapped texture hot across
+    // DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD submits before demoting.
     mapped_res
         .state
         .inner
         .unmap(0, Some(D3D12_RANGE { begin: 0, end: 0 }));
     assert_eq!(mapped_backing.clean_submit_streak(), 0);
-    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+    for _ in 0..DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD {
         let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
         assert_eq!(skipped, (MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 1) as u64);
     }
     assert_eq!(
         mapped_backing.clean_submit_streak(),
-        LINEAR_COLD_STREAK_THRESHOLD
+        DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD
     );
 
-    // Once unmapped and past threshold, the ever_mapped texture demotes into the cold budget.
+    // Once unmapped and past the dynamic threshold, the ever_mapped texture demotes into cold.
     let cold_skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
     assert_eq!(cold_skipped, MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64);
 
@@ -3038,12 +3041,12 @@ fn map_keeps_linear_texture_hot_and_unmapped_ever_mapped_demotes_after_streak() 
     );
 
     // Re-demote, then verify force_full bypasses cold deferral immediately.
-    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+    for _ in 0..DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD {
         tracker.flush_all_mapped().unwrap();
     }
     assert_eq!(
         mapped_backing.clean_submit_streak(),
-        LINEAR_COLD_STREAK_THRESHOLD
+        DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD
     );
     mapped_guest[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
     tracker.set_force_full_flush(true);
@@ -3738,14 +3741,14 @@ fn ever_mapped_tiled_texture_demotes_when_unmapped_keeps_snapshot_and_repromotes
         ids.push(id);
     }
 
-    // All ever_mapped unmapped tiled textures scan hot until threshold.
-    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+    // All ever_mapped unmapped tiled textures scan hot until the dynamic threshold.
+    for _ in 0..DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD {
         assert_eq!(
             tracker.flush_all_mapped_skipped_clean().unwrap(),
             count as u64
         );
     }
-    // After threshold, cold budget limits per-submit scans to 16.
+    // After dynamic threshold, cold budget limits per-submit scans to 16.
     assert_eq!(
         tracker.flush_all_mapped_skipped_clean().unwrap(),
         MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64
@@ -3784,7 +3787,7 @@ fn ever_mapped_tiled_texture_demotes_when_unmapped_keeps_snapshot_and_repromotes
 
     // Active map keeps it hot even past threshold.
     // Wait out any re-promotion of resources[count - 1] first so exact cold count is stable.
-    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+    for _ in 0..DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD {
         tracker.flush_all_mapped().unwrap();
     }
     let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -3815,4 +3818,480 @@ fn ever_mapped_tiled_texture_demotes_when_unmapped_keeps_snapshot_and_repromotes
     state.lock().unwrap().captured_copies.clear();
     tracker.flush_all_mapped().unwrap();
     assert_eq!(state.lock().unwrap().captured_copies.len(), count);
+}
+
+#[test]
+fn dynamic_triple_buffered_ring_stays_hot_and_static_demotes_at_four() {
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let rd_lin = make_tex_desc(
+        4,
+        2,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+    );
+    let lin_layout = compute_xbox_texture_layout(&rd_lin).unwrap();
+
+    // Saturate the cold queue with static never-mapped linear textures.
+    let cold_count = MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 48;
+    let cold_guests: Vec<Vec<u8>> = (0..cold_count)
+        .map(|_| vec![0u8; lin_layout.total_size])
+        .collect();
+    let cold_placed: Vec<_> = cold_guests
+        .iter()
+        .map(|g| {
+            make_placed_xbox_tex(
+                Arc::clone(&host),
+                &tracker,
+                g,
+                rd_lin,
+                Format::R8G8B8A8Unorm,
+                GpuResourceState::ShaderResource,
+            )
+            .0
+        })
+        .collect();
+
+    // Create a 3-slot triple-buffered ring of ever_mapped linear textures (unmapped after setup).
+    let mut ring_guests: Vec<Vec<u8>> = (0..3).map(|_| vec![0u8; lin_layout.total_size]).collect();
+    let mut ring_res = Vec::with_capacity(3);
+    let mut ring_ids = Vec::with_capacity(3);
+    for g in &ring_guests {
+        let (res, id) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            g,
+            rd_lin,
+            Format::R8G8B8A8Unorm,
+            GpuResourceState::ShaderResource,
+        );
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+        res.state
+            .inner
+            .unmap(0, Some(D3D12_RANGE { begin: 0, end: 0 }));
+        ring_res.push(res);
+        ring_ids.push(id);
+    }
+
+    // Create a never-mapped multi-upload inline linear texture.
+    let mut inline_guest = vec![0u8; lin_layout.total_size];
+    inline_guest[0..4].copy_from_slice(&[1, 0, 0, 0]);
+    let inline_backing =
+        make_inline_linear_xbox_tex(&host, &tracker, &inline_guest, rd_lin, lin_layout.clone());
+    // First upload (upload_count = 1): still static.
+    assert!(inline_backing.upload_dirty_subresources(&host).unwrap() > 0);
+    assert!(!inline_backing.is_dynamic());
+    assert_eq!(
+        inline_backing.cold_streak_threshold(),
+        LINEAR_COLD_STREAK_THRESHOLD
+    );
+    // Second upload (upload_count = 2): promoted to dynamic.
+    inline_guest[0..4].copy_from_slice(&[2, 0, 0, 0]);
+    assert!(inline_backing.upload_dirty_subresources(&host).unwrap() > 0);
+    assert!(inline_backing.is_dynamic());
+    assert_eq!(
+        inline_backing.cold_streak_threshold(),
+        DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD
+    );
+
+    // Demote static textures at LINEAR_COLD_STREAK_THRESHOLD = 4.
+    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+        tracker.flush_all_mapped().unwrap();
+    }
+    for (idx, res) in cold_placed.iter().enumerate() {
+        let b = res.state.inner.xbox_texture_backing.as_ref().unwrap();
+        assert_eq!(
+            b.clean_submit_streak(),
+            LINEAR_COLD_STREAK_THRESHOLD,
+            "static texture {idx} must demote at LINEAR_COLD_STREAK_THRESHOLD"
+        );
+    }
+
+    // Simulate triple-buffered video playback with 10 clean submits between writes to each slot
+    // (well past LINEAR_COLD_STREAK_THRESHOLD = 4, well below 128). Every single write MUST flush
+    // immediately on the very next submit with zero cold-queue stalling!
+    for round in 1u8..=4 {
+        for slot in 0..3 {
+            // 10 submits between writes to a given slot (slot written once every 30 submits ->
+            // each slot actually sees > 20 clean submits between its writes!).
+            for sub in 0..10 {
+                if sub == 0 {
+                    ring_guests[slot][0..4].copy_from_slice(&[round, slot as u8, 0xAA, 0x55]);
+                    inline_guest[0..4].copy_from_slice(&[round, slot as u8, 0x77, 0x88]);
+                    state.lock().unwrap().captured_copies.clear();
+                    tracker.flush_all_mapped().unwrap();
+                    let st = state.lock().unwrap();
+                    assert!(
+                        st.captured_copies
+                            .iter()
+                            .any(|(c, _)| c.texture.texture == ring_ids[slot]),
+                        "ring slot {slot} round {round} must flush immediately without cold stall"
+                    );
+                    assert!(
+                        st.captured_copies
+                            .iter()
+                            .any(|(c, _)| c.texture.texture == inline_backing.tex_id),
+                        "multi-upload inline texture must flush immediately without cold stall"
+                    );
+                } else {
+                    tracker.flush_all_mapped().unwrap();
+                }
+            }
+        }
+    }
+
+    // Once playback stops, all 3 ring slots + multi-upload inline stay hot until
+    // DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD and then demote to cold.
+    inline_guest[0..4].copy_from_slice(&[0xFF, 0xEE, 0xDD, 0xCC]);
+    tracker.flush_all_mapped().unwrap();
+    // Reset all 3 ring slots after the inline flush so all 4 dynamic textures start at streak 0.
+    for res in &ring_res {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+        res.state
+            .inner
+            .unmap(0, Some(D3D12_RANGE { begin: 0, end: 0 }));
+    }
+    for step in 0..DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD {
+        let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+        assert_eq!(
+            skipped,
+            (MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 4) as u64,
+            "step {step}: 3 ring + 1 dynamic inline must stay hot until threshold 128"
+        );
+    }
+    // Past threshold: all 4 demote into the cold queue.
+    let cold_skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+    assert_eq!(cold_skipped, MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64);
+
+    drop(cold_placed);
+    drop(ring_res);
+    let _ = (&cold_guests, &ring_guests, &inline_guest);
+}
+
+#[test]
+fn staging_pool_reuse_size_matching_caps_and_full_drain() {
+    let state = Arc::new(Mutex::new(RecordingState {
+        override_fence_value: Some(0),
+        ..Default::default()
+    }));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let reaper = Arc::new(XboxTextureStagingReaper::new_shared(Some(Arc::downgrade(
+        &host,
+    ))));
+    let fence = reaper.ensure_fence_and_reap(&host).unwrap().unwrap();
+
+    let submit_dummy = |size: u64| -> (BufferId, u64) {
+        let (buf_id, cap) = reaper.acquire_staging_buffer(host.as_ref(), size).unwrap();
+        let cmd = host.create_command_list(CommandListKind::Graphics).unwrap();
+        host.begin_command_list(cmd).unwrap();
+        host.end_command_list(cmd).unwrap();
+        let ticket = reaper
+            .submit_staging(host.as_ref(), fence, cmd, buf_id, cap)
+            .unwrap()
+            .unwrap();
+        (buf_id, ticket)
+    };
+
+    // Submit a 4096-byte staging buffer and confirm it is NOT pooled while pending.
+    let (buf_4k, t1) = submit_dummy(4096);
+    assert_eq!(reaper.pending_staging_count(), 1);
+    assert_eq!(reaper.pooled_staging_count(), 0);
+    // Requesting 4096 while buf_4k is still pending must allocate a fresh buffer.
+    let (buf_4k_b, t2) = submit_dummy(4096);
+    assert_ne!(buf_4k, buf_4k_b);
+    assert_eq!(reaper.pending_staging_count(), 2);
+
+    // Complete t1 and t2: both move to pool.
+    state.lock().unwrap().override_fence_value = Some(t2);
+    reaper.reap_completed();
+    assert_eq!(reaper.pending_staging_count(), 0);
+    assert_eq!(reaper.pooled_staging_count(), 2);
+    assert_eq!(reaper.pooled_staging_bytes(), 8192);
+    assert!(state.lock().unwrap().destroyed_buffers.is_empty());
+
+    // Exact-size reuse pops buf_4k (no new buffer created).
+    let created_before = state.lock().unwrap().created_buffers.len();
+    let (reused_exact, reused_cap) = reaper.acquire_staging_buffer(host.as_ref(), 4096).unwrap();
+    assert_eq!(reused_cap, 4096);
+    assert!(reused_exact == buf_4k || reused_exact == buf_4k_b);
+    assert_eq!(state.lock().unwrap().created_buffers.len(), created_before);
+    assert_eq!(reaper.pooled_staging_count(), 1);
+
+    // Put the buffer back via submit + complete, then verify 2x upper bound:
+    // - needed = 2048 -> 4096 <= 2048 * 2 -> REUSES pooled 4096 buffer!
+    let cmd = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    host.end_command_list(cmd).unwrap();
+    let t_re = reaper
+        .submit_staging(host.as_ref(), fence, cmd, reused_exact, reused_cap)
+        .unwrap()
+        .unwrap();
+    state.lock().unwrap().override_fence_value = Some(t_re);
+    reaper.reap_completed();
+    assert_eq!(reaper.pooled_staging_count(), 2);
+    let (reused_2x, cap_2x) = reaper.acquire_staging_buffer(host.as_ref(), 2048).unwrap();
+    assert_eq!(cap_2x, 4096);
+    assert_eq!(reaper.pooled_staging_count(), 1);
+    host.destroy_buffer(reused_2x);
+
+    // - needed = 1024 -> 4096 > 1024 * 2 -> MUST NOT reuse oversized 4096 buffer!
+    let created_before_small = state.lock().unwrap().created_buffers.len();
+    let (fresh_1k, cap_1k) = reaper.acquire_staging_buffer(host.as_ref(), 1024).unwrap();
+    assert_eq!(cap_1k, 1024);
+    assert_eq!(
+        state.lock().unwrap().created_buffers.len(),
+        created_before_small + 1
+    );
+    host.destroy_buffer(fresh_1k);
+
+    // Test MAX_POOLED_STAGING_BUFFERS count cap eviction (FIFO oldest evicted).
+    let mut last_ticket = t_re;
+    for _ in 0..(MAX_POOLED_STAGING_BUFFERS + 3) {
+        let (b, t) = submit_dummy(1024);
+        let _ = b;
+        last_ticket = t;
+    }
+    state.lock().unwrap().override_fence_value = Some(last_ticket);
+    reaper.reap_completed();
+    assert_eq!(reaper.pooled_staging_count(), MAX_POOLED_STAGING_BUFFERS);
+    assert!(
+        state.lock().unwrap().destroyed_buffers.len() >= 4,
+        "oldest excess buffers must be destroyed when count cap is exceeded"
+    );
+
+    // Drain & destroy destroys ALL remaining pooled buffers and the fence.
+    assert!(reaper.drain_and_destroy(host.as_ref()));
+    assert_eq!(reaper.pooled_staging_count(), 0);
+    assert_eq!(reaper.pooled_staging_bytes(), 0);
+    assert_eq!(state.lock().unwrap().destroyed_fences.len(), 1);
+    // Every created buffer has been destroyed exactly once.
+    let st = state.lock().unwrap();
+    assert_eq!(st.destroyed_buffers.len(), st.created_buffers.len());
+
+    // Test MAX_POOLED_STAGING_BYTES byte cap eviction and oversized bypass.
+    let byte_state = Arc::new(Mutex::new(RecordingState {
+        override_fence_value: Some(0),
+        ..Default::default()
+    }));
+    let byte_host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&byte_state));
+    let byte_reaper = Arc::new(XboxTextureStagingReaper::new_shared(Some(Arc::downgrade(
+        &byte_host,
+    ))));
+    let byte_fence = byte_reaper
+        .ensure_fence_and_reap(&byte_host)
+        .unwrap()
+        .unwrap();
+    let chunk = 16 * 1024 * 1024u64; // 16 MiB; 4 fit in 64 MiB.
+    let mut chunk_ids = Vec::new();
+    let mut last_t = 0u64;
+    for _ in 0..5 {
+        let (b, cap) = byte_reaper
+            .acquire_staging_buffer(byte_host.as_ref(), chunk)
+            .unwrap();
+        let cmd = byte_host
+            .create_command_list(CommandListKind::Graphics)
+            .unwrap();
+        byte_host.begin_command_list(cmd).unwrap();
+        byte_host.end_command_list(cmd).unwrap();
+        last_t = byte_reaper
+            .submit_staging(byte_host.as_ref(), byte_fence, cmd, b, cap)
+            .unwrap()
+            .unwrap();
+        chunk_ids.push(b);
+    }
+    byte_state.lock().unwrap().override_fence_value = Some(last_t);
+    byte_reaper.reap_completed();
+    assert_eq!(byte_reaper.pooled_staging_count(), 4);
+    assert_eq!(byte_reaper.pooled_staging_bytes(), MAX_POOLED_STAGING_BYTES);
+    assert_eq!(byte_state.lock().unwrap().destroyed_buffers.len(), 1);
+
+    // Oversized buffer (> MAX_POOLED_STAGING_BYTES) is destroyed directly without evicting the
+    // 4 healthy pooled 16 MiB buffers.
+    let huge = MAX_POOLED_STAGING_BYTES + 4096;
+    let (huge_id, huge_cap) = byte_reaper
+        .acquire_staging_buffer(byte_host.as_ref(), huge)
+        .unwrap();
+    let cmd = byte_host
+        .create_command_list(CommandListKind::Graphics)
+        .unwrap();
+    byte_host.begin_command_list(cmd).unwrap();
+    byte_host.end_command_list(cmd).unwrap();
+    let huge_t = byte_reaper
+        .submit_staging(byte_host.as_ref(), byte_fence, cmd, huge_id, huge_cap)
+        .unwrap()
+        .unwrap();
+    byte_state.lock().unwrap().override_fence_value = Some(huge_t);
+    byte_reaper.reap_completed();
+    assert_eq!(byte_reaper.pooled_staging_count(), 4);
+    assert_eq!(byte_reaper.pooled_staging_bytes(), MAX_POOLED_STAGING_BYTES);
+    assert!(
+        byte_state
+            .lock()
+            .unwrap()
+            .destroyed_buffers
+            .contains(&huge_id)
+    );
+
+    // Drop destroys all remaining pooled buffers cleanly.
+    drop(byte_reaper);
+    let bst = byte_state.lock().unwrap();
+    assert_eq!(bst.destroyed_buffers.len(), bst.created_buffers.len());
+    assert_eq!(bst.destroyed_fences.len(), 1);
+    let _ = t1;
+}
+
+#[test]
+fn in_place_linear_upload_exactness_error_invalidation_and_b4g4r4a4_parity() {
+    use crate::types::{
+        D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_B4G4R4A4_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+
+    // 1. Pitch-padded linear (XBOX_LINEAR) + tight-pitch (UNKNOWN) multi-mip exactness &
+    //    error-path last_flushed invalidation.
+    for layout_enum in [
+        D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    ] {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+        let tracker = UploadTracker::default();
+        let rd = make_tex_desc(4, 2, 1, 2, DXGI_FORMAT_R8G8B8A8_UNORM, layout_enum);
+        let layout = compute_xbox_texture_layout(&rd).unwrap();
+        let mut guest = vec![0u8; layout.total_size];
+        for (i, b) in guest.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(1);
+        }
+        let (res, _) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            &guest,
+            rd,
+            Format::R8G8B8A8Unorm,
+            GpuResourceState::Common,
+        );
+        let backing = Arc::clone(res.state.inner.xbox_texture_backing.as_ref().unwrap());
+        assert!(backing.upload_subresources(&host, &[0, 1]).unwrap() > 0);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.captured_copies.len(), 2);
+            let sub0 = &layout.subresources[0];
+            // Verify every pixel row of mip 0 matches guest verbatim.
+            for y in 0..sub0.rows as usize {
+                let g_off = sub0.offset + y * sub0.row_pitch as usize;
+                let s_off = st.captured_copies[0].0.buffer_offset as usize
+                    + y * st.captured_copies[0].0.row_pitch as usize;
+                let row_len = sub0.row_bytes as usize;
+                assert_eq!(
+                    &st.captured_copies[0].1[s_off..s_off + row_len],
+                    &guest[g_off..g_off + row_len]
+                );
+            }
+        }
+        let saved_frame1 = backing
+            .upload_state
+            .lock()
+            .unwrap()
+            .last_flushed
+            .clone()
+            .unwrap();
+        assert_eq!(saved_frame1, guest);
+
+        // create_buffer failure (with fence held at 0 so the staging pool cannot satisfy the
+        // request) happens BEFORE mutating last_flushed -> prior snapshot preserved.
+        guest[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        {
+            let mut st = state.lock().unwrap();
+            st.override_fence_value = Some(0);
+            st.fail_next_create_buffer = true;
+        }
+        assert!(backing.upload_subresources(&host, &[0]).is_err());
+        state.lock().unwrap().override_fence_value = None;
+        assert_eq!(
+            backing.upload_state.lock().unwrap().last_flushed.as_deref(),
+            Some(saved_frame1.as_slice()),
+            "create_buffer error must preserve prior last_flushed snapshot"
+        );
+
+        // map_buffer failure AFTER mutating last_flushed -> invalidates last_flushed to None.
+        state.lock().unwrap().fail_next_map = true;
+        assert!(backing.upload_subresources(&host, &[0]).is_err());
+        assert!(
+            backing.upload_state.lock().unwrap().last_flushed.is_none(),
+            "map_buffer error must invalidate last_flushed so next scan retries"
+        );
+        // Recovery: upload_dirty_subresources sees last_flushed == None and uploads the new bytes.
+        state.lock().unwrap().captured_copies.clear();
+        assert!(backing.upload_dirty_subresources(&host).unwrap() > 0);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(&st.captured_copies[0].1[0..4], &[0xDE, 0xAD, 0xBE, 0xEF]);
+        }
+
+        // submit failure AFTER mutating last_flushed -> invalidates last_flushed to None.
+        guest[0..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+        state.lock().unwrap().fail_next_submit = true;
+        assert!(backing.upload_subresources(&host, &[0]).is_err());
+        assert!(
+            backing.upload_state.lock().unwrap().last_flushed.is_none(),
+            "submit error must invalidate last_flushed so next scan retries"
+        );
+        // Recovery: dirty scan uploads [0xCA, 0xFE, 0xBA, 0xBE].
+        state.lock().unwrap().captured_copies.clear();
+        assert!(backing.upload_dirty_subresources(&host).unwrap() > 0);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(&st.captured_copies[0].1[0..4], &[0xCA, 0xFE, 0xBA, 0xBE]);
+        }
+    }
+
+    // 2. B4G4R4A4 -> B8G8R8A8 repacked path retains exact unpacking and snapshot semantics.
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let rd_b4 = make_tex_desc(
+        2,
+        1,
+        1,
+        1,
+        DXGI_FORMAT_B4G4R4A4_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+    );
+    let b4_layout = compute_xbox_texture_layout(&rd_b4).unwrap();
+    let mut b4_guest = vec![0u8; b4_layout.total_size];
+    // Pixel 0: 0xF0F0 -> B=0, G=15, R=0, A=15 -> BGRA (0, 255, 0, 255).
+    // Pixel 1: 0x0FF0 -> B=0, G=15, R=15, A=0 -> BGRA (0, 255, 255, 0).
+    b4_guest[0..4].copy_from_slice(&[0xF0, 0xF0, 0xF0, 0x0F]);
+    let (res_b4, _) = make_placed_xbox_tex(
+        Arc::clone(&host),
+        &tracker,
+        &b4_guest,
+        rd_b4,
+        Format::B8G8R8A8Unorm,
+        GpuResourceState::Common,
+    );
+    let b4_backing = Arc::clone(res_b4.state.inner.xbox_texture_backing.as_ref().unwrap());
+    assert!(b4_backing.upload_subresources(&host, &[0]).unwrap() > 0);
+    let st = state.lock().unwrap();
+    assert_eq!(
+        &st.captured_copies[0].1[0..8],
+        &[0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0xFF, 0x00]
+    );
+    drop(st);
+    assert_eq!(
+        b4_backing
+            .upload_state
+            .lock()
+            .unwrap()
+            .last_flushed
+            .as_deref(),
+        Some(b4_guest.as_slice())
+    );
 }

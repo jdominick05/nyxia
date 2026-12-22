@@ -35,9 +35,17 @@ pub const MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT: usize = 16;
 /// scan path into a bounded cold round-robin queue.
 pub const LINEAR_COLD_STREAK_THRESHOLD: u32 = 4;
 
+/// Consecutive clean dirty-subresource compares required before a dynamically updated Xbox UMA
+/// texture (`ever_mapped == true` or uploaded more than once after creation) demotes from the
+/// hot every-submit scan path into the bounded cold round-robin queue.
+///
+/// Keeps triple- and quad-buffered streaming video rings hot across inter-frame gaps while still
+/// demoting idle textures after roughly two seconds once playback stops.
+pub const DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD: u32 = 128;
+
 /// Maximum number of cold unmapped non-writable Xbox UMA textures (linear and tiled, including
-/// `ever_mapped`) scanned per [`UploadTracker::flush_all_mapped`] submission across placed and
-/// inline textures combined.
+/// `ever_mapped` and multi-upload textures once idle) scanned per
+/// [`UploadTracker::flush_all_mapped`] submission across placed and inline textures combined.
 pub const MAX_COLD_LINEAR_SCANS_PER_SUBMIT: usize = 16;
 
 /// Minimum `GuestVaSync` buffer size (64 KiB) eligible for cold round-robin demotion.
@@ -772,7 +780,7 @@ impl UploadTracker {
         };
         let is_cold_unmapped_xbox_backing = |b: &XboxTextureGuestBacking| {
             b.map_count.load(Ordering::Acquire) == 0
-                && b.clean_submit_streak() >= LINEAR_COLD_STREAK_THRESHOLD
+                && b.clean_submit_streak() >= b.cold_streak_threshold()
         };
         let is_cold_guest_va_sync = |res: &ResourceInner| {
             res.memory_class == MemoryClass::Upload

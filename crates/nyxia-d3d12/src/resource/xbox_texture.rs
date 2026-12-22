@@ -1,5 +1,6 @@
 //! Guest UMA backing metadata and asynchronous staging-upload helpers for Xbox placed textures.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -17,7 +18,10 @@ use super::gfx10_swizzle::{
     covering_byte_range_2d, covering_byte_range_3d, detile_subresource_2d, detile_subresource_3d,
     is_xbox_tiled_layout, subresource_has_nonzero_2d, subresource_has_nonzero_3d,
 };
-use super::{committed_readable_prefix_len, is_committed_readable_guest_range};
+use super::{
+    DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD, LINEAR_COLD_STREAK_THRESHOLD,
+    committed_readable_prefix_len, is_committed_readable_guest_range,
+};
 use crate::exports::VirtualAllocationQueryCallback;
 use crate::types::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -357,13 +361,22 @@ pub(crate) fn compute_xbox_texture_layout(rd: &D3D12_RESOURCE_DESC) -> Option<Xb
     })
 }
 
+/// Maximum number of reusable completed staging buffers retained in [`XboxTextureStagingReaper`].
+pub(crate) const MAX_POOLED_STAGING_BUFFERS: usize = 16;
+
+/// Maximum cumulative byte capacity of reusable completed staging buffers retained in
+/// [`XboxTextureStagingReaper`] (64 MiB).
+pub(crate) const MAX_POOLED_STAGING_BYTES: u64 = 64 * 1024 * 1024;
+
 struct ReaperState {
     host: Option<Weak<dyn HostGpu>>,
     fence: Option<FenceId>,
     next_fence_value: u64,
     last_submitted_value: u64,
     completed_value: u64,
-    pending_staging: Vec<(u64, BufferId)>,
+    pending_staging: Vec<(u64, BufferId, u64)>,
+    pooled_staging: VecDeque<(BufferId, u64)>,
+    pooled_bytes: u64,
     closed: bool,
     is_drained: bool,
     wait_failed: bool,
@@ -378,6 +391,8 @@ impl Default for ReaperState {
             last_submitted_value: 0,
             completed_value: 0,
             pending_staging: Vec::new(),
+            pooled_staging: VecDeque::new(),
+            pooled_bytes: 0,
             closed: false,
             is_drained: false,
             wait_failed: false,
@@ -434,7 +449,25 @@ impl XboxTextureStagingReaper {
             .len()
     }
 
-    /// Non-blockingly destroy any staging buffers whose timeline fence ticket has completed.
+    #[cfg(test)]
+    pub(crate) fn pooled_staging_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pooled_staging
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pooled_staging_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pooled_bytes
+    }
+
+    /// Non-blockingly reap any staging buffers whose timeline fence ticket has completed into the
+    /// bounded reusable staging pool (destroying overflow or oversized buffers).
     pub(crate) fn reap_completed(&self) {
         let (host, fence) = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -459,13 +492,31 @@ impl XboxTextureStagingReaper {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.completed_value = st.completed_value.max(completed);
             let done_val = st.completed_value;
+            let can_pool = !st.closed && !st.is_drained && !st.wait_failed;
             let mut drained = Vec::new();
             let mut i = 0;
             while i < st.pending_staging.len() {
                 if done_val >= st.pending_staging[i].0 {
-                    drained.push(st.pending_staging.swap_remove(i).1);
+                    let (_, buf_id, buf_size) = st.pending_staging.swap_remove(i);
+                    if can_pool && buf_size > 0 && buf_size <= MAX_POOLED_STAGING_BYTES {
+                        st.pooled_staging.push_back((buf_id, buf_size));
+                        st.pooled_bytes = st.pooled_bytes.saturating_add(buf_size);
+                    } else {
+                        drained.push(buf_id);
+                    }
                 } else {
                     i += 1;
+                }
+            }
+            if can_pool {
+                while st.pooled_staging.len() > MAX_POOLED_STAGING_BUFFERS
+                    || st.pooled_bytes > MAX_POOLED_STAGING_BYTES
+                {
+                    let Some((evicted_id, evicted_size)) = st.pooled_staging.pop_front() else {
+                        break;
+                    };
+                    st.pooled_bytes = st.pooled_bytes.saturating_sub(evicted_size);
+                    drained.push(evicted_id);
                 }
             }
             drained
@@ -475,7 +526,55 @@ impl XboxTextureStagingReaper {
         }
     }
 
-    fn ensure_fence_and_reap(&self, host: &Arc<dyn HostGpu>) -> GpuResult<Option<FenceId>> {
+    /// Acquire a completed reusable `Upload` staging buffer satisfying `buf_size >= needed` and
+    /// `buf_size <= needed * 2` (best-fit smallest match), or allocate a fresh buffer of size
+    /// `needed`. Returns `(buffer_id, allocated_capacity)`.
+    pub(super) fn acquire_staging_buffer(
+        &self,
+        host: &dyn HostGpu,
+        needed: u64,
+    ) -> GpuResult<(BufferId, u64)> {
+        let max_size = needed.saturating_mul(2);
+        let pooled = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closed || st.is_drained {
+                None
+            } else {
+                let best = st
+                    .pooled_staging
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, sz))| *sz >= needed && *sz <= max_size)
+                    .min_by_key(|(_, (_, sz))| *sz)
+                    .map(|(idx, _)| idx);
+                if let Some(idx) = best {
+                    let (buf_id, buf_size) = st.pooled_staging.remove(idx).unwrap();
+                    st.pooled_bytes = st.pooled_bytes.saturating_sub(buf_size);
+                    Some((buf_id, buf_size))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(entry) = pooled {
+            return Ok(entry);
+        }
+        let staging_desc = BufferDesc::new(
+            needed,
+            BufferUsage {
+                copy_source: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Upload);
+        let staging_id = host.create_buffer(&staging_desc)?;
+        Ok((staging_id, needed))
+    }
+
+    pub(super) fn ensure_fence_and_reap(
+        &self,
+        host: &Arc<dyn HostGpu>,
+    ) -> GpuResult<Option<FenceId>> {
         let (fence_opt, has_pending) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if st.closed || st.is_drained {
@@ -513,12 +612,13 @@ impl XboxTextureStagingReaper {
         }
     }
 
-    fn submit_staging(
+    pub(super) fn submit_staging(
         &self,
         host: &dyn HostGpu,
         fence: FenceId,
         cmd: CommandListId,
         staging_id: BufferId,
+        staging_capacity: u64,
     ) -> GpuResult<Option<u64>> {
         let submit_outcome = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -530,7 +630,8 @@ impl XboxTextureStagingReaper {
                 if res.is_ok() {
                     st.next_fence_value = ticket.saturating_add(1);
                     st.last_submitted_value = ticket;
-                    st.pending_staging.push((ticket, staging_id));
+                    st.pending_staging
+                        .push((ticket, staging_id, staging_capacity));
                 }
                 Some(res.map(|()| ticket))
             }
@@ -610,12 +711,32 @@ impl XboxTextureStagingReaper {
             st.wait_failed = true;
             return false;
         }
-        self.reap_up_to(host, target);
+        let to_destroy: Vec<BufferId> = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.completed_value = st.completed_value.max(target);
+            let done_val = st.completed_value;
+            let mut drained = Vec::new();
+            let mut i = 0;
+            while i < st.pending_staging.len() {
+                if done_val >= st.pending_staging[i].0 {
+                    drained.push(st.pending_staging.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+            drained.extend(st.pooled_staging.drain(..).map(|(id, _)| id));
+            st.pooled_bytes = 0;
+            drained
+        };
+        for buf_id in to_destroy {
+            host.destroy_buffer(buf_id);
+        }
         true
     }
 
-    /// Wait for all submitted staging buffers to complete, destroy them, and destroy the single
-    /// shared fence. Fails closed (leaving in-flight buffers and fence alive) if waiting fails.
+    /// Wait for all submitted staging buffers to complete, destroy them (along with all pooled
+    /// idle buffers), and destroy the single shared fence. Fails closed (leaving in-flight and
+    /// pooled buffers and fence alive) if waiting fails.
     pub(crate) fn drain_and_destroy(&self, host: &dyn HostGpu) -> bool {
         let (fence, target, already_done) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -628,8 +749,10 @@ impl XboxTextureStagingReaper {
             }
             let Some(fence) = st.fence else {
                 if st.last_submitted_value == 0 {
-                    let to_destroy: Vec<BufferId> =
-                        st.pending_staging.drain(..).map(|(_, id)| id).collect();
+                    let mut to_destroy: Vec<BufferId> =
+                        st.pending_staging.drain(..).map(|(_, id, _)| id).collect();
+                    to_destroy.extend(st.pooled_staging.drain(..).map(|(id, _)| id));
+                    st.pooled_bytes = 0;
                     st.is_drained = true;
                     drop(st);
                     for buf_id in to_destroy {
@@ -652,7 +775,10 @@ impl XboxTextureStagingReaper {
         let (to_destroy, fence_to_destroy) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.completed_value = st.completed_value.max(target);
-            let drained: Vec<BufferId> = st.pending_staging.drain(..).map(|(_, id)| id).collect();
+            let mut drained: Vec<BufferId> =
+                st.pending_staging.drain(..).map(|(_, id, _)| id).collect();
+            drained.extend(st.pooled_staging.drain(..).map(|(id, _)| id));
+            st.pooled_bytes = 0;
             let fence_id = st.fence.take();
             st.is_drained = true;
             (drained, fence_id)
@@ -719,6 +845,7 @@ pub(crate) struct XboxTextureGuestBacking {
     pub(crate) tex_id: TextureId,
     pub(crate) map_count: AtomicU32,
     pub(crate) ever_mapped: AtomicBool,
+    upload_count: AtomicU32,
     clean_submit_streak: AtomicU32,
     has_pending: AtomicBool,
     destroyed: AtomicBool,
@@ -771,6 +898,7 @@ impl XboxTextureGuestBacking {
             tex_id,
             map_count: AtomicU32::new(0),
             ever_mapped: AtomicBool::new(false),
+            upload_count: AtomicU32::new(0),
             clean_submit_streak: AtomicU32::new(0),
             has_pending: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
@@ -812,6 +940,33 @@ impl XboxTextureGuestBacking {
     #[inline]
     pub(crate) fn record_dirty_upload(&self) {
         self.clean_submit_streak.store(0, Ordering::Release);
+    }
+
+    /// Record a completed staging upload (saturating at `u32::MAX`).
+    #[inline]
+    fn record_completed_upload(&self) {
+        let _ = self
+            .upload_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                count.checked_add(1)
+            });
+    }
+
+    /// Return `true` when this backing has been dynamically updated (either `Map()` was called
+    /// or more than one upload submission completed after creation).
+    #[inline]
+    pub(crate) fn is_dynamic(&self) -> bool {
+        self.ever_mapped.load(Ordering::Acquire) || self.upload_count.load(Ordering::Acquire) >= 2
+    }
+
+    /// Return the clean-submit streak threshold before cold round-robin demotion for this backing.
+    #[inline]
+    pub(crate) fn cold_streak_threshold(&self) -> u32 {
+        if self.is_dynamic() {
+            DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD
+        } else {
+            LINEAR_COLD_STREAK_THRESHOLD
+        }
     }
 
     /// Mark this backing destroyed so weak tracker entries never issue uploads against it.
@@ -1167,28 +1322,38 @@ impl XboxTextureGuestBacking {
             return Ok(0);
         };
 
-        let staging_desc = BufferDesc::new(
-            staging_total,
-            BufferUsage {
-                copy_source: true,
-                ..BufferUsage::NONE
-            },
-        )
-        .in_memory(MemoryClass::Upload);
-        let staging_id = host.create_buffer(&staging_desc)?;
+        let (staging_id, staging_capacity) = self
+            .reaper
+            .acquire_staging_buffer(host.as_ref(), staging_total)?;
 
         // Snapshot (and detile if needed) guest bytes once per subresource (TOCTOU-safe against
-        // concurrent guest writes).
+        // concurrent guest writes). For linear non-repacked uploads, copy directly into
+        // `st.last_flushed` in place to eliminate per-upload multi-MB `to_vec()` heap churn.
         // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
         // committed, readable, and bounded by `isize::MAX`.
         let guest_bytes =
             unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
-        let mut snapshots: Vec<(usize, Vec<u8>)> = Vec::with_capacity(plans.len());
-        for plan in &plans {
-            snapshots.push((
-                plan.sub_idx,
-                self.snapshot_subresource(guest_bytes, plan.sub_idx),
-            ));
+        let in_place_linear = !is_tiled && !unpack_b4g4r4a4;
+        let mut snapshots: Vec<(usize, Vec<u8>)> = Vec::new();
+        if in_place_linear {
+            let snap_len = self.layout.total_size;
+            let prev = st.last_flushed.get_or_insert_with(|| vec![0u8; snap_len]);
+            if prev.len() != snap_len {
+                *prev = vec![0u8; snap_len];
+            }
+            for plan in &plans {
+                let sub = &self.layout.subresources[plan.sub_idx];
+                let range = sub.offset..sub.offset + sub.size;
+                prev[range.clone()].copy_from_slice(&guest_bytes[range]);
+            }
+        } else {
+            snapshots.reserve(plans.len());
+            for plan in &plans {
+                snapshots.push((
+                    plan.sub_idx,
+                    self.snapshot_subresource(guest_bytes, plan.sub_idx),
+                ));
+            }
         }
 
         let write_res = host
@@ -1196,8 +1361,18 @@ impl XboxTextureGuestBacking {
             .and_then(|mut mapped| {
                 let mut r = Ok(());
                 let mut unpack_row = Vec::new();
-                'outer: for (plan, (_, snap)) in plans.iter().zip(snapshots.iter()) {
+                let prev_slice = if in_place_linear {
+                    st.last_flushed.as_deref()
+                } else {
+                    None
+                };
+                'outer: for (plan_idx, plan) in plans.iter().enumerate() {
                     let sub = &self.layout.subresources[plan.sub_idx];
+                    let snap: &[u8] = if let Some(prev) = prev_slice {
+                        &prev[sub.offset..sub.offset + sub.size]
+                    } else {
+                        snapshots[plan_idx].1.as_slice()
+                    };
                     let src_row_pitch = if is_tiled {
                         sub.row_bytes
                     } else {
@@ -1249,6 +1424,9 @@ impl XboxTextureGuestBacking {
                 r
             });
         if let Err(e) = write_res {
+            if in_place_linear {
+                st.last_flushed = None;
+            }
             host.destroy_buffer(staging_id);
             return Err(e);
         }
@@ -1326,6 +1504,9 @@ impl XboxTextureGuestBacking {
         let cmd = match host.create_command_list(CommandListKind::Graphics) {
             Ok(c) => c,
             Err(e) => {
+                if in_place_linear {
+                    st.last_flushed = None;
+                }
                 host.destroy_buffer(staging_id);
                 return Err(e);
             }
@@ -1354,16 +1535,34 @@ impl XboxTextureGuestBacking {
             })
             .and_then(|()| host.end_command_list(cmd));
         if let Err(e) = rec_res {
+            if in_place_linear {
+                st.last_flushed = None;
+            }
             host.destroy_command_list(cmd);
             host.destroy_buffer(staging_id);
             return Err(e);
         }
 
-        let Some(ticket) = self
-            .reaper
-            .submit_staging(host.as_ref(), fence, cmd, staging_id)?
-        else {
-            return Ok(0);
+        let ticket = match self.reaper.submit_staging(
+            host.as_ref(),
+            fence,
+            cmd,
+            staging_id,
+            staging_capacity,
+        ) {
+            Ok(Some(ticket)) => ticket,
+            Ok(None) => {
+                if in_place_linear {
+                    st.last_flushed = None;
+                }
+                return Ok(0);
+            }
+            Err(e) => {
+                if in_place_linear {
+                    st.last_flushed = None;
+                }
+                return Err(e);
+            }
         };
         st.last_submitted_value = ticket;
 
@@ -1385,7 +1584,12 @@ impl XboxTextureGuestBacking {
             || self.ever_mapped.load(Ordering::Acquire)
             || self.map_count.load(Ordering::Acquire) > 0;
         let mut total_guest_bytes = 0u64;
-        if keep_last_flushed {
+        if in_place_linear {
+            for plan in &plans {
+                let sub = &self.layout.subresources[plan.sub_idx];
+                total_guest_bytes = total_guest_bytes.saturating_add(sub.size as u64);
+            }
+        } else if keep_last_flushed {
             let snap_len = if is_tiled {
                 self.layout.logical_total_size
             } else {
@@ -1419,6 +1623,7 @@ impl XboxTextureGuestBacking {
         }
         if total_guest_bytes > 0 {
             self.record_dirty_upload();
+            self.record_completed_upload();
         }
 
         Ok(total_guest_bytes)
