@@ -282,6 +282,8 @@ fn veh_stack_scan_depth_match_cap_and_unreadable_stop() {
     let len = veh_sibling::format_stack_scan(
         rsp,
         &mut buf,
+        0,
+        0,
         |addr| {
             let idx = addr.checked_sub(rsp)? / std::mem::size_of::<u64>();
             deep_stack.get(idx).copied()
@@ -299,6 +301,8 @@ fn veh_stack_scan_depth_match_cap_and_unreadable_stop() {
     let len = veh_sibling::format_stack_scan(
         rsp,
         &mut buf,
+        0,
+        0,
         |addr| {
             let idx = addr.checked_sub(rsp)? / std::mem::size_of::<u64>();
             many_matches.get(idx).copied()
@@ -316,6 +320,8 @@ fn veh_stack_scan_depth_match_cap_and_unreadable_stop() {
     let len = veh_sibling::format_stack_scan(
         rsp,
         &mut buf,
+        0,
+        0,
         |addr| {
             let idx = addr.checked_sub(rsp)? / std::mem::size_of::<u64>();
             (idx < veh_sibling::MAX_STACK_SCAN_MATCHES + 2).then_some(u64::MAX)
@@ -335,6 +341,8 @@ fn veh_stack_scan_depth_match_cap_and_unreadable_stop() {
     let len = veh_sibling::format_stack_scan(
         rsp,
         &mut buf,
+        0,
+        0,
         |addr| {
             read_calls += 1;
             let idx = addr.checked_sub(rsp)? / std::mem::size_of::<u64>();
@@ -349,4 +357,263 @@ fn veh_stack_scan_depth_match_cap_and_unreadable_stop() {
     let text = std::str::from_utf8(&buf[..len]).unwrap();
     assert_eq!(read_calls, 3);
     assert_eq!(text.lines().count(), 2);
+}
+
+#[test]
+fn veh_stack_scan_host_only_and_zero_host_bounds() {
+    let host_base: usize = 0x0000_7FF6_1000_0000;
+    let host_size: usize = 0x0004_0000;
+    let rsp: usize = 0x0000_0060_0000;
+    let guest_base: usize = 0x0001_0000_0000;
+    let guest_size: usize = 0x0001_0000;
+    let guest_lookup = |addr: usize| -> Option<usize> {
+        (addr >= guest_base && addr < guest_base.saturating_add(guest_size)).then_some(guest_base)
+    };
+
+    let stack = [
+        (host_base + 0x0000) as u64,    // inclusive lower bound -> host_rva=0x0
+        (host_base - 1) as u64,         // just below host image -> ignored
+        (host_base + 0x1234) as u64,    // in host image -> host_rva=0x1234
+        (host_base + host_size) as u64, // exclusive upper bound -> ignored
+        0xDEAD_BEEF,                    // unrelated -> ignored
+    ];
+    let mut buf = [0u8; veh_sibling::STACK_SCAN_BUF_LEN];
+    let len = veh_sibling::format_stack_scan(
+        rsp,
+        &mut buf,
+        host_base,
+        host_size,
+        |addr| {
+            let idx = addr.checked_sub(rsp)? / std::mem::size_of::<u64>();
+            stack.get(idx).copied()
+        },
+        |_| None,
+    );
+    let text = std::str::from_utf8(&buf[..len]).unwrap();
+    assert_eq!(
+        text,
+        concat!(
+            "  stack[+0x00]=0x00007FF610000000 (host_base=0x00007FF610000000 host_rva=0x0)\n",
+            "  stack[+0x10]=0x00007FF610001234 (host_base=0x00007FF610000000 host_rva=0x1234)\n",
+        )
+    );
+
+    // Zero host_base or zero host_size degrades cleanly to guest-only matching.
+    let mixed = [
+        (host_base + 0x1234) as u64,
+        (guest_base + 0x0200) as u64,
+        (host_base + 0x2000) as u64,
+    ];
+    for (base, size) in [(0usize, host_size), (host_base, 0usize), (0usize, 0usize)] {
+        let len = veh_sibling::format_stack_scan(
+            rsp,
+            &mut buf,
+            base,
+            size,
+            |addr| {
+                let idx = addr.checked_sub(rsp)? / std::mem::size_of::<u64>();
+                mixed.get(idx).copied()
+            },
+            guest_lookup,
+        );
+        let text = std::str::from_utf8(&buf[..len]).unwrap();
+        assert_eq!(
+            text, "  stack[+0x08]=0x0000000100000200 (base=0x0000000100000000 rva=0x200)\n",
+            "host_base=0x{base:X} host_size=0x{size:X} must degrade to guest-only"
+        );
+    }
+
+    // Worst-case 64-bit host-match formatting for MAX_STACK_SCAN_MATCHES must fit without truncation.
+    let len = veh_sibling::format_stack_scan(
+        rsp,
+        &mut buf,
+        1,
+        usize::MAX,
+        |addr| {
+            let idx = addr.checked_sub(rsp)? / std::mem::size_of::<u64>();
+            (idx < veh_sibling::STACK_SCAN_QWORDS).then_some(u64::MAX - 1)
+        },
+        |_| None,
+    );
+    assert!(
+        len < buf.len(),
+        "worst-case host stack scan must fit in STACK_SCAN_BUF_LEN"
+    );
+    let text = std::str::from_utf8(&buf[..len]).unwrap();
+    assert_eq!(text.lines().count(), veh_sibling::MAX_STACK_SCAN_MATCHES);
+    assert!(text.ends_with(")\n"));
+}
+
+#[test]
+fn veh_stack_scan_mixed_guest_host_precedence_and_shared_cap() {
+    let guest_base: usize = 0x0001_0000_0000;
+    let guest_size: usize = 0x0002_0000;
+    let host_base: usize = 0x0000_7FF6_2000_0000;
+    let host_size: usize = 0x0004_0000;
+    let rsp: usize = 0x0000_0070_0000;
+    let guest_lookup = |addr: usize| -> Option<usize> {
+        (addr >= guest_base && addr < guest_base.saturating_add(guest_size)).then_some(guest_base)
+    };
+
+    // Build 32 alternating host and guest entries (> MAX_STACK_SCAN_MATCHES = 24).
+    let mut stack = Vec::with_capacity(32);
+    for i in 0..32usize {
+        if i % 2 == 0 {
+            stack.push((host_base + 0x100 + i * 0x10) as u64);
+        } else {
+            stack.push((guest_base + 0x200 + i * 0x10) as u64);
+        }
+    }
+    let mut buf = [0u8; veh_sibling::STACK_SCAN_BUF_LEN];
+    let len = veh_sibling::format_stack_scan(
+        rsp,
+        &mut buf,
+        host_base,
+        host_size,
+        |addr| {
+            let idx = addr.checked_sub(rsp)? / std::mem::size_of::<u64>();
+            stack.get(idx).copied()
+        },
+        guest_lookup,
+    );
+    let text = std::str::from_utf8(&buf[..len]).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), veh_sibling::MAX_STACK_SCAN_MATCHES);
+    assert_eq!(
+        lines[0],
+        "  stack[+0x00]=0x00007FF620000100 (host_base=0x00007FF620000000 host_rva=0x100)"
+    );
+    assert_eq!(
+        lines[1],
+        "  stack[+0x08]=0x0000000100000210 (base=0x0000000100000000 rva=0x210)"
+    );
+    // 12 host matches + 12 guest matches = shared cap of 24; slot 24 (+0xC0) is excluded.
+    assert_eq!(
+        lines.iter().filter(|l| l.contains("host_base=")).count(),
+        12
+    );
+    assert_eq!(lines.iter().filter(|l| l.contains("(base=")).count(), 12);
+    assert!(!text.contains("stack[+0xC0]="));
+
+    // When an address matches both guest lookup and host span, guest format takes precedence.
+    let overlap_stack = [(host_base + 0x0500) as u64];
+    let len = veh_sibling::format_stack_scan(
+        rsp,
+        &mut buf,
+        host_base,
+        host_size,
+        |addr| {
+            let idx = addr.checked_sub(rsp)? / std::mem::size_of::<u64>();
+            overlap_stack.get(idx).copied()
+        },
+        |_| Some(host_base),
+    );
+    let text = std::str::from_utf8(&buf[..len]).unwrap();
+    assert_eq!(
+        text,
+        "  stack[+0x00]=0x00007FF620000500 (base=0x00007FF620000000 rva=0x500)\n"
+    );
+}
+
+#[test]
+fn veh_mbi_pure_formatters_output_and_bounds() {
+    let mut buf = [0u8; veh_sibling::MBI_META_BUF_LEN];
+
+    let fault = veh_sibling::MbiSummary {
+        base: 0x0000_0200_1000_0000,
+        alloc_base: 0x0000_0200_0000_0000,
+        size: 0x10_0000,
+        state: 0x1000,     // MEM_COMMIT
+        protect: 0x02,     // PAGE_READONLY
+        mem_type: 0x20000, // MEM_PRIVATE
+    };
+    let len = veh_sibling::format_fault_mbi(&fault, &mut buf);
+    assert_eq!(
+        std::str::from_utf8(&buf[..len]).unwrap(),
+        "  fault_mbi base=0x0000020010000000 alloc=0x0000020000000000 size=0x100000 state=0x1000 prot=0x2 type=0x20000\n"
+    );
+
+    let dll_mbi = veh_sibling::MbiSummary {
+        base: 0x0000_7FF8_5000_1000,
+        alloc_base: 0x0000_7FF8_5000_0000,
+        size: 0x4_0000,
+        state: 0x1000,
+        protect: 0x20,
+        mem_type: 0x0100_0000, // MEM_IMAGE
+    };
+    let len = veh_sibling::format_rip_mbi(0x0000_7FF8_5001_2345, &dll_mbi, &mut buf);
+    assert_eq!(
+        std::str::from_utf8(&buf[..len]).unwrap(),
+        "  rip_mbi alloc=0x00007FF850000000 off=0x12345 type=0x1000000\n"
+    );
+
+    // Saturating subtraction when rip < alloc_base avoids underflow.
+    let len = veh_sibling::format_rip_mbi(0x0000_7FF8_4FFF_FFFF, &dll_mbi, &mut buf);
+    assert_eq!(
+        std::str::from_utf8(&buf[..len]).unwrap(),
+        "  rip_mbi alloc=0x00007FF850000000 off=0x0 type=0x1000000\n"
+    );
+
+    // ret0 with Some(mbi).
+    let len = veh_sibling::format_ret0_mbi(0x0000_7FF8_5002_ABCD, Some(&dll_mbi), &mut buf);
+    assert_eq!(
+        std::str::from_utf8(&buf[..len]).unwrap(),
+        "  ret0=0x00007FF85002ABCD alloc=0x00007FF850000000 off=0x2ABCD type=0x1000000\n"
+    );
+
+    // ret0 with None.
+    let len = veh_sibling::format_ret0_mbi(0x0000_7FF8_5002_ABCD, None, &mut buf);
+    assert_eq!(
+        std::str::from_utf8(&buf[..len]).unwrap(),
+        "  ret0=0x00007FF85002ABCD\n"
+    );
+
+    // Worst-case field widths fit in MBI_META_BUF_LEN without truncation.
+    let worst = veh_sibling::MbiSummary {
+        base: usize::MAX,
+        alloc_base: usize::MAX,
+        size: usize::MAX,
+        state: u32::MAX,
+        protect: u32::MAX,
+        mem_type: u32::MAX,
+    };
+    let len_fault = veh_sibling::format_fault_mbi(&worst, &mut buf);
+    assert!(len_fault < buf.len());
+    assert!(
+        std::str::from_utf8(&buf[..len_fault])
+            .unwrap()
+            .ends_with('\n')
+    );
+
+    let worst_zero_alloc = veh_sibling::MbiSummary {
+        alloc_base: 0,
+        ..worst
+    };
+    let len_rip = veh_sibling::format_rip_mbi(usize::MAX, &worst_zero_alloc, &mut buf);
+    assert!(len_rip < buf.len());
+    assert!(
+        std::str::from_utf8(&buf[..len_rip])
+            .unwrap()
+            .ends_with('\n')
+    );
+
+    let len_ret0 = veh_sibling::format_ret0_mbi(u64::MAX, Some(&worst_zero_alloc), &mut buf);
+    assert!(len_ret0 < buf.len());
+    assert!(
+        std::str::from_utf8(&buf[..len_ret0])
+            .unwrap()
+            .ends_with('\n')
+    );
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn veh_query_mbi_returns_host_image_region() {
+    let (host_base, _) = veh::snapshot_host_image_bounds();
+    let fn_addr = veh_query_mbi_returns_host_image_region as *const () as usize;
+    let mbi = veh::query_mbi(fn_addr).expect("VirtualQuery must succeed for test function address");
+    assert_eq!(mbi.alloc_base, host_base);
+    assert!(mbi.size > 0);
+    assert_eq!(mbi.state, 0x1000); // MEM_COMMIT
+    assert_eq!(mbi.mem_type, 0x0100_0000); // MEM_IMAGE
 }

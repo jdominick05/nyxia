@@ -22,6 +22,7 @@ pub(super) mod veh_sibling {
     pub(in crate::boot_cli) const STACK_SCAN_QWORDS: usize = 128;
     pub(in crate::boot_cli) const MAX_STACK_SCAN_MATCHES: usize = 24;
     pub(in crate::boot_cli) const STACK_SCAN_BUF_LEN: usize = 3072;
+    pub(in crate::boot_cli) const MBI_META_BUF_LEN: usize = 512;
 
     static VEH_SIBLING_DUMP_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -40,14 +41,18 @@ pub(super) mod veh_sibling {
     }
 
     /// Collect and format up to [`MAX_STACK_SCAN_MATCHES`] stack slots whose values
-    /// fall inside a registered guest module span, scanning at most
-    /// [`STACK_SCAN_QWORDS`] qwords starting at `rsp`.
+    /// fall inside a registered guest module span or the host executable image span,
+    /// scanning at most [`STACK_SCAN_QWORDS`] qwords starting at `rsp`.
     ///
+    /// Guest module matches take precedence over host image matches; passing
+    /// `host_base == 0` or `host_size == 0` degrades to guest-only matching.
     /// Stops early if `read_qword` returns `None` (unreadable or overflowing address)
     /// or once [`MAX_STACK_SCAN_MATCHES`] matching entries have been written.
     pub(in crate::boot_cli) fn format_stack_scan<R, L>(
         rsp: usize,
         buf: &mut [u8],
+        host_base: usize,
+        host_size: usize,
         mut read_qword: R,
         mut lookup_base: L,
     ) -> usize
@@ -77,7 +82,74 @@ pub(super) mod veh_sibling {
                     "  stack[+0x{off:02X}]=0x{val:016X} (base=0x{mod_base:016X} rva=0x{mod_rva:X})"
                 );
                 matches += 1;
+            } else if let Some(host_rva) =
+                super::compute_host_rva(val as usize, host_base, host_size)
+            {
+                let _ = writeln!(
+                    cursor,
+                    "  stack[+0x{off:02X}]=0x{val:016X} (host_base=0x{host_base:016X} host_rva=0x{host_rva:X})"
+                );
+                matches += 1;
             }
+        }
+        cursor.position() as usize
+    }
+
+    /// Compact, platform-neutral summary of a virtual memory region for
+    /// allocation-free VEH diagnostic formatting.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::boot_cli) struct MbiSummary {
+        pub(in crate::boot_cli) base: usize,
+        pub(in crate::boot_cli) alloc_base: usize,
+        pub(in crate::boot_cli) size: usize,
+        pub(in crate::boot_cli) state: u32,
+        pub(in crate::boot_cli) protect: u32,
+        pub(in crate::boot_cli) mem_type: u32,
+    }
+
+    /// Format a `fault_mbi` line into a caller-provided buffer without heap allocation.
+    pub(in crate::boot_cli) fn format_fault_mbi(mbi: &MbiSummary, buf: &mut [u8]) -> usize {
+        let mut cursor = Cursor::new(buf);
+        let _ = writeln!(
+            cursor,
+            "  fault_mbi base=0x{:016X} alloc=0x{:016X} size=0x{:X} state=0x{:X} prot=0x{:X} type=0x{:X}",
+            mbi.base, mbi.alloc_base, mbi.size, mbi.state, mbi.protect, mbi.mem_type
+        );
+        cursor.position() as usize
+    }
+
+    /// Format a `rip_mbi` line into a caller-provided buffer without heap allocation.
+    pub(in crate::boot_cli) fn format_rip_mbi(
+        rip: usize,
+        mbi: &MbiSummary,
+        buf: &mut [u8],
+    ) -> usize {
+        let mut cursor = Cursor::new(buf);
+        let off = rip.saturating_sub(mbi.alloc_base);
+        let _ = writeln!(
+            cursor,
+            "  rip_mbi alloc=0x{:016X} off=0x{:X} type=0x{:X}",
+            mbi.alloc_base, off, mbi.mem_type
+        );
+        cursor.position() as usize
+    }
+
+    /// Format a `ret0` line into a caller-provided buffer without heap allocation.
+    pub(in crate::boot_cli) fn format_ret0_mbi(
+        ret0: u64,
+        mbi: Option<&MbiSummary>,
+        buf: &mut [u8],
+    ) -> usize {
+        let mut cursor = Cursor::new(buf);
+        if let Some(mbi) = mbi {
+            let off = (ret0 as usize).saturating_sub(mbi.alloc_base);
+            let _ = writeln!(
+                cursor,
+                "  ret0=0x{ret0:016X} alloc=0x{:016X} off=0x{:X} type=0x{:X}",
+                mbi.alloc_base, off, mbi.mem_type
+            );
+        } else {
+            let _ = writeln!(cursor, "  ret0=0x{ret0:016X}");
         }
         cursor.position() as usize
     }
@@ -510,11 +582,8 @@ pub(super) mod veh {
         }
     }
 
-    /// Verify via `VirtualQuery` that `[addr, addr + len)` lies in committed, readable, non-guard memory.
-    fn is_readable_range(addr: usize, len: usize) -> bool {
-        let Some(end) = addr.checked_add(len) else {
-            return false;
-        };
+    /// Query virtual memory region metadata for `addr` via `VirtualQuery` (lock-free, no allocation).
+    pub(in crate::boot_cli) fn query_mbi(addr: usize) -> Option<super::veh_sibling::MbiSummary> {
         let mut mbi = MemoryBasicInformation::default();
         // SAFETY: `mbi` is valid writable stack storage of `size_of::<MemoryBasicInformation>()` bytes.
         let queried = unsafe {
@@ -525,16 +594,34 @@ pub(super) mod veh {
             )
         };
         if queried < size_of::<MemoryBasicInformation>() {
-            return false;
+            return None;
         }
+        Some(super::veh_sibling::MbiSummary {
+            base: mbi.base_address,
+            alloc_base: mbi.allocation_base,
+            size: mbi.region_size,
+            state: mbi.state,
+            protect: mbi.protect,
+            mem_type: mbi.mem_type,
+        })
+    }
+
+    /// Verify via `VirtualQuery` that `[addr, addr + len)` lies in committed, readable, non-guard memory.
+    fn is_readable_range(addr: usize, len: usize) -> bool {
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        let Some(mbi) = query_mbi(addr) else {
+            return false;
+        };
         if mbi.state != MEM_COMMIT
             || (mbi.protect & PAGE_GUARD) != 0
             || (mbi.protect & READABLE_PROTECT_MASK) == 0
         {
             return false;
         }
-        let region_end = mbi.base_address.saturating_add(mbi.region_size);
-        addr >= mbi.base_address && end <= region_end
+        let region_end = mbi.base.saturating_add(mbi.size);
+        addr >= mbi.base && end <= region_end
     }
 
     /// Safely read a `u64` from `addr` after verifying via `VirtualQuery` that the
@@ -569,10 +656,14 @@ pub(super) mod veh {
 
     #[inline(never)]
     unsafe fn emit_stack_scan(rsp: usize) {
+        let host_base = VEH_HOST_IMAGE_BASE.load(Ordering::Acquire);
+        let host_size = VEH_HOST_IMAGE_SIZE.load(Ordering::Acquire);
         let mut scan_buf = [0u8; super::veh_sibling::STACK_SCAN_BUF_LEN];
         let len = super::veh_sibling::format_stack_scan(
             rsp,
             &mut scan_buf,
+            host_base,
+            host_size,
             // SAFETY: `try_read_u64_safe` validates each 8-byte read with `VirtualQuery`.
             |slot_addr| unsafe { try_read_u64_safe(slot_addr) },
             lookup_module_base_for_pc,
@@ -712,6 +803,14 @@ pub(super) mod veh {
             (record.number_parameters as usize).min(record.exception_information.len());
         // SAFETY: `GetCurrentThreadId` is always safe and lock-free.
         let tid = unsafe { GetCurrentThreadId() };
+        let (host_base, host_size) = if module_base.is_none() {
+            (
+                VEH_HOST_IMAGE_BASE.load(Ordering::Acquire),
+                VEH_HOST_IMAGE_SIZE.load(Ordering::Acquire),
+            )
+        } else {
+            (0, 0)
+        };
 
         let mut header_buf = [0u8; 1024];
         let header_len = {
@@ -723,22 +822,18 @@ pub(super) mod veh {
                     "[nyxia-veh] guest fault {name} (0x{code:08X}) rip=0x{:016X} base=0x{base:016X} rva=0x{rva:X}",
                     ctx.rip
                 );
+            } else if let Some(host_rva) = super::compute_host_rva(rip, host_base, host_size) {
+                let _ = write!(
+                    cursor,
+                    "[nyxia-veh] host/external fault {name} (0x{code:08X}) rip=0x{:016X} host_base=0x{host_base:016X} host_rva=0x{host_rva:X}",
+                    ctx.rip
+                );
             } else {
-                let host_base = VEH_HOST_IMAGE_BASE.load(Ordering::Acquire);
-                let host_size = VEH_HOST_IMAGE_SIZE.load(Ordering::Acquire);
-                if let Some(host_rva) = super::compute_host_rva(rip, host_base, host_size) {
-                    let _ = write!(
-                        cursor,
-                        "[nyxia-veh] host/external fault {name} (0x{code:08X}) rip=0x{:016X} host_base=0x{host_base:016X} host_rva=0x{host_rva:X}",
-                        ctx.rip
-                    );
-                } else {
-                    let _ = write!(
-                        cursor,
-                        "[nyxia-veh] host/external fault {name} (0x{code:08X}) rip=0x{:016X}",
-                        ctx.rip
-                    );
-                }
+                let _ = write!(
+                    cursor,
+                    "[nyxia-veh] host/external fault {name} (0x{code:08X}) rip=0x{:016X}",
+                    ctx.rip
+                );
             }
             let _ = write!(cursor, " tid={tid}");
             if code == EXCEPTION_ACCESS_VIOLATION && num_params >= 2 {
@@ -781,10 +876,42 @@ pub(super) mod veh {
             cursor.position() as usize
         };
 
-        // Flush header + GPRs immediately before scanning the stack so telemetry is preserved
-        // even if stack inspection faults. Skip stack scan on stack overflow to avoid a secondary guard hit.
+        // Flush header + GPRs immediately before querying MBI or scanning the stack so telemetry
+        // is preserved even if subsequent inspection faults.
         // SAFETY: `header_buf[..header_len]` is valid formatted output on the stack.
         unsafe { write_stderr(&header_buf[..header_len]) };
+
+        let mut meta_buf = [0u8; super::veh_sibling::MBI_META_BUF_LEN];
+        if code == EXCEPTION_ACCESS_VIOLATION
+            && num_params >= 2
+            && let Some(mbi) = query_mbi(record.exception_information[1])
+        {
+            let len = super::veh_sibling::format_fault_mbi(&mbi, &mut meta_buf);
+            // SAFETY: `meta_buf[..len]` is valid formatted output on the stack.
+            unsafe { write_stderr(&meta_buf[..len]) };
+        }
+        if module_base.is_none() {
+            if let Some(mbi) = query_mbi(rip) {
+                let len = super::veh_sibling::format_rip_mbi(rip, &mbi, &mut meta_buf);
+                // SAFETY: `meta_buf[..len]` is valid formatted output on the stack.
+                unsafe { write_stderr(&meta_buf[..len]) };
+            }
+            if code != EXCEPTION_STACK_OVERFLOW {
+                // SAFETY: `try_read_u64_safe` validates the 8-byte read with `VirtualQuery`.
+                if let Some(ret0) = unsafe { try_read_u64_safe(ctx.rsp as usize) }
+                    && lookup_module_base_for_pc(ret0 as usize).is_none()
+                    && super::compute_host_rva(ret0 as usize, host_base, host_size).is_none()
+                {
+                    let ret0_mbi = query_mbi(ret0 as usize);
+                    let len =
+                        super::veh_sibling::format_ret0_mbi(ret0, ret0_mbi.as_ref(), &mut meta_buf);
+                    // SAFETY: `meta_buf[..len]` is valid formatted output on the stack.
+                    unsafe { write_stderr(&meta_buf[..len]) };
+                }
+            }
+        }
+
+        // Skip stack scan on stack overflow to avoid a secondary guard hit.
         if code == EXCEPTION_STACK_OVERFLOW {
             return EXCEPTION_CONTINUE_SEARCH;
         }
