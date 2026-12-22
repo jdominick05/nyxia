@@ -830,48 +830,45 @@ unsafe extern "win64" fn xg_get_resource_tiling(
             }],
         )
     } else {
-        let mut num_standard_mips = 0usize;
-        for mip in 0..norm.mips {
-            let mw = (norm.width >> mip).max(1);
-            let mh = (norm.height >> mip).max(1);
-            let md = if norm.is_3d {
-                (norm.base_depth >> mip).max(1)
-            } else {
-                1
-            };
-            let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
-            let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
-            if elem_w >= tw_elem && elem_h >= th_elem && md >= td_elem {
-                num_standard_mips += 1;
-            } else {
-                break;
+        // GFX10 64 KiB macro-tiled mip-tail rules (public MIT-licensed AMD PAL
+        // `addrlib` `Gfx10Lib::ComputeSurfaceInfoMacroTiled` /
+        // `Lib::GetMipTailDim` / `Gfx10Lib::IsInMipTail` /
+        // `Gfx10Lib::GetMaxNumMipsInTail`), matching `nyxia-d3d12`'s
+        // `gfx10_swizzle.rs`.
+        let num_standard_mips = if norm.mips <= 1 {
+            norm.mips
+        } else {
+            // For `block_size_log2 = 16`, `GetMipTailDim` halves width for both
+            // 2D/1D thin and 3D thick surfaces (`16 % 3 == 1`).
+            let tail_max_w = (tw_elem >> 1).max(1);
+            let tail_max_h = th_elem;
+            // `Gfx10Lib::GetMaxNumMipsInTail(16, !norm.is_3d)`.
+            let max_mips_in_tail = if norm.is_3d { 10usize } else { 12usize };
+            let mut first_in_tail = norm.mips;
+            for mip in 0..norm.mips {
+                let mw = (norm.width >> mip).max(1);
+                let mh = (norm.height >> mip).max(1);
+                let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
+                let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
+                if elem_w <= tail_max_w
+                    && elem_h <= tail_max_h
+                    && (norm.mips - mip) <= max_mips_in_tail
+                {
+                    first_in_tail = mip;
+                    break;
+                }
             }
-        }
+            first_in_tail
+        };
         let num_packed_mips = norm.mips - num_standard_mips;
-        let mut packed_bytes_per_slice = 0u64;
-        for mip in num_standard_mips..norm.mips {
-            let mw = (norm.width >> mip).max(1);
-            let mh = (norm.height >> mip).max(1);
-            let md = if norm.is_3d {
-                (norm.base_depth >> mip).max(1)
-            } else {
-                1
-            };
-            let elem_w = if is_bc { mw.div_ceil(4) } else { mw };
-            let elem_h = if is_bc { mh.div_ceil(4) } else { mh };
-            let mip_bytes = elem_w
-                .saturating_mul(elem_h)
-                .saturating_mul(md)
-                .saturating_mul(bpe)
-                .saturating_mul(norm.samples);
-            packed_bytes_per_slice = packed_bytes_per_slice.saturating_add(mip_bytes);
-        }
-        let packed_tiles_per_slice = if num_packed_mips > 0 {
-            packed_bytes_per_slice
-                .div_ceil(XG_STANDARD_TILE_BYTES)
+        let packed_tiles_per_slice = if num_packed_mips == 0 {
+            0
+        } else if norm.is_3d {
+            ((norm.base_depth >> num_standard_mips).max(1))
+                .div_ceil(td_elem)
                 .max(1)
         } else {
-            0
+            1
         };
 
         let total_subresources = norm.mips.saturating_mul(norm.array_size as usize);
