@@ -23,6 +23,12 @@ pub const HLE_XMEM_TRACE_LIMIT: usize = 32;
 pub const HLE_DSTORAGE_FAILURE_TRACE_LIMIT: usize = 64;
 /// Maximum number of `IDStorageQueueX` BCPack `E_NOTIMPL` failures traced per [`clear_hle_trace`] epoch.
 pub const HLE_DSTORAGE_BCPACK_TRACE_LIMIT: usize = 16;
+/// Maximum number of `XApuGetResultCount` / `XApuDequeueResult` polls traced per [`clear_hle_trace`] epoch.
+pub const HLE_XAPU_POLL_TRACE_LIMIT: usize = 16;
+/// Maximum number of failing `IDStorageStatusArray::GetHResult` calls traced per [`clear_hle_trace`] epoch.
+pub const HLE_DSTORAGE_STATUS_ERROR_TRACE_LIMIT: usize = 32;
+/// Maximum number of GDK provider `E_NOTIMPL` stub calls traced per [`clear_hle_trace`] epoch.
+pub const HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT: usize = 32;
 
 /// Independent capped-trace category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,15 +49,27 @@ pub enum HleTraceCategory {
     DStorageFailure,
     /// `IDStorageQueueX` BCPack `E_NOTIMPL` per-request failure diagnostics.
     DStorageBcpackFailure,
+    /// `XApuGetResultCount` / `XApuDequeueResult` silent-sink polling diagnostics.
+    XApuPoll,
+    /// Failing (`hr < 0`) `IDStorageStatusArray::GetHResult` diagnostics.
+    DStorageStatusError,
+    /// GDK `QueryApiImpl` provider `E_NOTIMPL` stub diagnostics.
+    GdkProviderUnimpl,
 }
 
-const HLE_TRACE_CATEGORY_COUNT: usize = 8;
+const HLE_TRACE_CATEGORY_COUNT: usize = 11;
 
 static HLE_TRACE_STDERR: AtomicBool = AtomicBool::new(false);
 static HLE_CAPPED_TRACE_COUNTS: [AtomicUsize; HLE_TRACE_CATEGORY_COUNT] =
     [const { AtomicUsize::new(0) }; HLE_TRACE_CATEGORY_COUNT];
 static HLE_TRACE_START: OnceLock<Instant> = OnceLock::new();
 static HLE_TRACE_RING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+#[cfg(test)]
+pub(crate) fn lock_trace_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 const fn trace_category_limit(category: HleTraceCategory) -> usize {
     match category {
@@ -63,6 +81,9 @@ const fn trace_category_limit(category: HleTraceCategory) -> usize {
         HleTraceCategory::Xmem => HLE_XMEM_TRACE_LIMIT,
         HleTraceCategory::DStorageFailure => HLE_DSTORAGE_FAILURE_TRACE_LIMIT,
         HleTraceCategory::DStorageBcpackFailure => HLE_DSTORAGE_BCPACK_TRACE_LIMIT,
+        HleTraceCategory::XApuPoll => HLE_XAPU_POLL_TRACE_LIMIT,
+        HleTraceCategory::DStorageStatusError => HLE_DSTORAGE_STATUS_ERROR_TRACE_LIMIT,
+        HleTraceCategory::GdkProviderUnimpl => HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT,
     }
 }
 
@@ -159,13 +180,10 @@ pub fn clear_hle_trace() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn capped_hle_trace_stops_at_limit_and_resets_on_clear() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock_trace_for_test();
         let prev = hle_trace_stderr_enabled();
         clear_hle_trace();
 
@@ -196,7 +214,7 @@ mod tests {
 
     #[test]
     fn per_category_caps_are_gated_independent_and_reset() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock_trace_for_test();
         let prev = hle_trace_stderr_enabled();
         clear_hle_trace();
 
@@ -217,6 +235,15 @@ mod tests {
             (
                 HleTraceCategory::DStorageBcpackFailure,
                 HLE_DSTORAGE_BCPACK_TRACE_LIMIT,
+            ),
+            (HleTraceCategory::XApuPoll, HLE_XAPU_POLL_TRACE_LIMIT),
+            (
+                HleTraceCategory::DStorageStatusError,
+                HLE_DSTORAGE_STATUS_ERROR_TRACE_LIMIT,
+            ),
+            (
+                HleTraceCategory::GdkProviderUnimpl,
+                HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT,
             ),
         ];
 
@@ -254,6 +281,37 @@ mod tests {
         assert!(should_trace_capped(HleTraceCategory::Xmem));
         assert!(should_trace_capped(HleTraceCategory::DStorageFailure));
         assert!(should_trace_capped(HleTraceCategory::DStorageBcpackFailure));
+        assert!(should_trace_capped(HleTraceCategory::XApuPoll));
+        assert!(should_trace_capped(HleTraceCategory::DStorageStatusError));
+        assert!(should_trace_capped(HleTraceCategory::GdkProviderUnimpl));
+
+        // Exhausting XApuPoll must not starve DStorageStatusError or GdkProviderUnimpl.
+        clear_hle_trace();
+        for _ in 0..HLE_XAPU_POLL_TRACE_LIMIT {
+            assert!(should_trace_capped(HleTraceCategory::XApuPoll));
+        }
+        assert!(!should_trace_capped(HleTraceCategory::XApuPoll));
+        assert!(should_trace_capped(HleTraceCategory::DStorageStatusError));
+        assert!(should_trace_capped(HleTraceCategory::GdkProviderUnimpl));
+        assert!(should_trace_capped(HleTraceCategory::HighFrequency));
+
+        // Exhausting DStorageStatusError must not starve GdkProviderUnimpl or DStorageFailure.
+        clear_hle_trace();
+        for _ in 0..HLE_DSTORAGE_STATUS_ERROR_TRACE_LIMIT {
+            assert!(should_trace_capped(HleTraceCategory::DStorageStatusError));
+        }
+        assert!(!should_trace_capped(HleTraceCategory::DStorageStatusError));
+        assert!(should_trace_capped(HleTraceCategory::GdkProviderUnimpl));
+        assert!(should_trace_capped(HleTraceCategory::DStorageFailure));
+
+        // Exhausting GdkProviderUnimpl must not starve XApuPoll or DStorageStatusError.
+        clear_hle_trace();
+        for _ in 0..HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT {
+            assert!(should_trace_capped(HleTraceCategory::GdkProviderUnimpl));
+        }
+        assert!(!should_trace_capped(HleTraceCategory::GdkProviderUnimpl));
+        assert!(should_trace_capped(HleTraceCategory::XApuPoll));
+        assert!(should_trace_capped(HleTraceCategory::DStorageStatusError));
 
         // Exhausting BCPack failures must not starve general DirectStorage failure traces.
         clear_hle_trace();
