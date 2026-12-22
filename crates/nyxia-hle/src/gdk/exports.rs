@@ -5,13 +5,19 @@ use super::async_ops::{
     win64_xasync_cancel, win64_xasync_get_result_size, win64_xasync_get_status, win64_xasync_wait,
 };
 use super::common::{
-    E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_XGAME_PROVIDER, IID_XGAMESAVE_PROVIDER,
-    IID_XNETWORKING_PROVIDER, IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER, IID_XSYSTEM_PROVIDER,
-    IID_XUSER_DEVICE, IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER, PROVIDER_XASYNC, PROVIDER_XGAME,
-    PROVIDER_XGAMESAVE, PROVIDER_XNETWORKING, PROVIDER_XPERSISTENT_LOCAL_STORAGE, PROVIDER_XSYSTEM,
+    E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_XDISPLAY_PROVIDER, IID_XGAME_PROVIDER,
+    IID_XGAMESAVE_PROVIDER, IID_XNETWORKING_PROVIDER, IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER,
+    IID_XSPEECH_PROVIDER, IID_XSYSTEM_PROVIDER, IID_XUSER_DEVICE, IID_XUSER_GAMERTAG,
+    IID_XUSER_PROVIDER, PROVIDER_XASYNC, PROVIDER_XDISPLAY, PROVIDER_XGAME, PROVIDER_XGAMESAVE,
+    PROVIDER_XNETWORKING, PROVIDER_XPERSISTENT_LOCAL_STORAGE, PROVIDER_XSPEECH, PROVIDER_XSYSTEM,
     PROVIDER_XUSER, PROVIDER_XUSER_DEVICE, S_OK, format_mixed_endian_guid,
 };
 use super::provider_async::{XAsyncProviderObject, xasync_provider_vtbl};
+use super::provider_display::{
+    XDisplayProviderObject, win64_xdisplay_acquire_timeout_deferral,
+    win64_xdisplay_close_timeout_deferral_handle, win64_xdisplay_try_enable_hdr_mode,
+    xdisplay_provider_vtbl,
+};
 use super::provider_gamesave::{
     XGameSaveProviderObject, win64_xgame_save_close_container, win64_xgame_save_close_provider,
     win64_xgame_save_close_update, win64_xgame_save_create_container,
@@ -27,6 +33,16 @@ use super::provider_gamesave::{
     win64_xgame_save_submit_blob_delete, win64_xgame_save_submit_blob_write,
     win64_xgame_save_submit_update, win64_xgame_save_submit_update_async,
     win64_xgame_save_submit_update_result, xgame_save_provider_vtbl,
+};
+use super::provider_speech::{
+    XSpeechProviderObject, win64_xspeech_synthesizer_close_handle,
+    win64_xspeech_synthesizer_close_stream_handle, win64_xspeech_synthesizer_create,
+    win64_xspeech_synthesizer_create_stream_from_ssml,
+    win64_xspeech_synthesizer_create_stream_from_text,
+    win64_xspeech_synthesizer_enumerate_installed_voices,
+    win64_xspeech_synthesizer_get_stream_data, win64_xspeech_synthesizer_get_stream_data_size,
+    win64_xspeech_synthesizer_set_custom_voice, win64_xspeech_synthesizer_set_default_voice,
+    xspeech_provider_vtbl,
 };
 use super::provider_storage::{
     XPersistentLocalStorageProviderObject, win64_xpersistent_local_storage_get_path,
@@ -181,6 +197,24 @@ pub unsafe extern "win64" fn win64_query_api_impl(
         {
             let obj = Box::new(XGameSaveProviderObject {
                 lp_vtbl: xgame_save_provider_vtbl(),
+                refcount: AtomicU32::new(1),
+            });
+            Box::into_raw(obj) as *mut c_void
+        }
+        (PROVIDER_XDISPLAY, iid)
+            if iid == IID_XDISPLAY_PROVIDER || iid == PROVIDER_XDISPLAY || iid == IID_IUNKNOWN =>
+        {
+            let obj = Box::new(XDisplayProviderObject {
+                lp_vtbl: xdisplay_provider_vtbl(),
+                refcount: AtomicU32::new(1),
+            });
+            Box::into_raw(obj) as *mut c_void
+        }
+        (PROVIDER_XSPEECH, iid)
+            if iid == IID_XSPEECH_PROVIDER || iid == PROVIDER_XSPEECH || iid == IID_IUNKNOWN =>
+        {
+            let obj = Box::new(XSpeechProviderObject {
+                lp_vtbl: xspeech_provider_vtbl(),
                 refcount: AtomicU32::new(1),
             });
             Box::into_raw(obj) as *mut c_void
@@ -577,6 +611,73 @@ pub fn register_gdk_exports(registry: &mut ExportRegistry) {
         gdk,
         "XGameSaveSubmitUpdateResult",
         win64_xgame_save_submit_update_result as *const () as usize,
+    );
+
+    registry.register_fn(
+        gdk,
+        "XDisplayAcquireTimeoutDeferral",
+        win64_xdisplay_acquire_timeout_deferral as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XDisplayTryEnableHdrMode",
+        win64_xdisplay_try_enable_hdr_mode as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XDisplayCloseTimeoutDeferralHandle",
+        win64_xdisplay_close_timeout_deferral_handle as *const () as usize,
+    );
+
+    registry.register_fn(
+        gdk,
+        "XSpeechSynthesizerEnumerateInstalledVoices",
+        win64_xspeech_synthesizer_enumerate_installed_voices as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSpeechSynthesizerCreate",
+        win64_xspeech_synthesizer_create as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSpeechSynthesizerCloseHandle",
+        win64_xspeech_synthesizer_close_handle as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSpeechSynthesizerSetDefaultVoice",
+        win64_xspeech_synthesizer_set_default_voice as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSpeechSynthesizerSetCustomVoice",
+        win64_xspeech_synthesizer_set_custom_voice as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSpeechSynthesizerCreateStreamFromText",
+        win64_xspeech_synthesizer_create_stream_from_text as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSpeechSynthesizerCloseStreamHandle",
+        win64_xspeech_synthesizer_close_stream_handle as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSpeechSynthesizerGetStreamDataSize",
+        win64_xspeech_synthesizer_get_stream_data_size as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSpeechSynthesizerGetStreamData",
+        win64_xspeech_synthesizer_get_stream_data as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XSpeechSynthesizerCreateStreamFromSsml",
+        win64_xspeech_synthesizer_create_stream_from_ssml as *const () as usize,
     );
 
     crate::xaudio2::register_xaudio2_exports(registry);

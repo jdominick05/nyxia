@@ -1,6 +1,6 @@
 //! Clean-room Xbox GDK / GameCore runtime HLE (`XGameRuntime`, `XTaskQueue`,
 //! `XAsync`, `XUser`, `XSystem`, `XNetworking`, `XPersistentLocalStorage`,
-//! `XGameSave`).
+//! `XGameSave`, `XDisplay`, `XSpeechSynthesizer`).
 //!
 //! Implemented strictly from public Microsoft GDK documentation.
 
@@ -8,7 +8,9 @@ mod async_ops;
 mod common;
 mod exports;
 mod provider_async;
+mod provider_display;
 mod provider_gamesave;
+mod provider_speech;
 mod provider_storage;
 mod provider_user;
 mod provider_user_device;
@@ -27,24 +29,29 @@ pub use self::common::{
     E_GAMEUSER_FAILED_TO_GET_TOKEN, E_GAMEUSER_USER_NOT_FOUND, E_GS_BLOB_NOT_FOUND,
     E_GS_INVALID_CONTAINER_NAME, E_GS_PROVIDED_BUFFER_TOO_SMALL, E_GS_QUOTA_EXCEEDED,
     E_GS_UPDATE_TOO_BIG, E_HANDLE, E_INSUFFICIENT_BUFFER, E_INVALIDARG, E_NOINTERFACE, E_PENDING,
-    E_POINTER, GdkGuid, IID_XGAME_PROVIDER, IID_XGAMESAVE_PROVIDER, IID_XNETWORKING_PROVIDER,
-    IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER, IID_XSYSTEM_PROVIDER, IID_XUSER_DEVICE,
-    IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER, LocalUserProfile, MAX_USER_GAMERTAG_BYTES,
-    PROVIDER_XASYNC, PROVIDER_XGAME, PROVIDER_XGAMESAVE, PROVIDER_XNETWORKING,
-    PROVIDER_XPERSISTENT_LOCAL_STORAGE, PROVIDER_XSYSTEM, PROVIDER_XUSER, PROVIDER_XUSER_DEVICE,
-    S_OK, SYNTHETIC_XBOX_TITLE_ID, SYNTHETIC_XUID, XAsyncCompletionRoutine, XAsyncProviderCallback,
-    XAsyncProviderData, XAsyncWorkCallback, XErrorCallback, XGameRuntimeOptions,
-    XNETWORKING_CONNECTIVITY_COST_UNKNOWN, XNETWORKING_CONNECTIVITY_LEVEL_NONE,
-    XNETWORKING_DEFAULT_UDP_MULTIPLAYER_PORT, XNetworkingConnectivityHint,
-    XSYSTEM_DEVICE_TYPE_XBOX_SERIES_S, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XSystemAnalyticsInfo,
-    XTaskQueueCallback, XTaskQueueHandle, XTaskQueuePortHandle, XUSER_AGE_GROUP_ADULT,
-    XUSER_GAMERTAG_COMPONENT_CLASSIC, XUSER_GAMERTAG_COMPONENT_MODERN,
-    XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX, XUSER_GAMERTAG_COMPONENT_UNIQUE_MODERN,
-    XUSER_STATE_SIGNED_IN, XUserHandle, XVersion, local_user_profile, sanitize_user_gamertag,
-    set_local_user_profile,
+    E_POINTER, GdkGuid, IID_XDISPLAY_PROVIDER, IID_XGAME_PROVIDER, IID_XGAMESAVE_PROVIDER,
+    IID_XNETWORKING_PROVIDER, IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER, IID_XSPEECH_PROVIDER,
+    IID_XSYSTEM_PROVIDER, IID_XUSER_DEVICE, IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER,
+    LocalUserProfile, MAX_USER_GAMERTAG_BYTES, PROVIDER_XASYNC, PROVIDER_XDISPLAY, PROVIDER_XGAME,
+    PROVIDER_XGAMESAVE, PROVIDER_XNETWORKING, PROVIDER_XPERSISTENT_LOCAL_STORAGE, PROVIDER_XSPEECH,
+    PROVIDER_XSYSTEM, PROVIDER_XUSER, PROVIDER_XUSER_DEVICE, S_OK, SYNTHETIC_XBOX_TITLE_ID,
+    SYNTHETIC_XUID, XAsyncCompletionRoutine, XAsyncProviderCallback, XAsyncProviderData,
+    XAsyncWorkCallback, XErrorCallback, XGameRuntimeOptions, XNETWORKING_CONNECTIVITY_COST_UNKNOWN,
+    XNETWORKING_CONNECTIVITY_LEVEL_NONE, XNETWORKING_DEFAULT_UDP_MULTIPLAYER_PORT,
+    XNetworkingConnectivityHint, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_S,
+    XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XSystemAnalyticsInfo, XTaskQueueCallback, XTaskQueueHandle,
+    XTaskQueuePortHandle, XUSER_AGE_GROUP_ADULT, XUSER_GAMERTAG_COMPONENT_CLASSIC,
+    XUSER_GAMERTAG_COMPONENT_MODERN, XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX,
+    XUSER_GAMERTAG_COMPONENT_UNIQUE_MODERN, XUSER_STATE_SIGNED_IN, XUserHandle, XVersion,
+    local_user_profile, sanitize_user_gamertag, set_local_user_profile,
 };
 pub use self::exports::{register_gdk_exports, win64_query_api_impl};
 pub use self::provider_async::IXAsyncProviderVtbl;
+pub use self::provider_display::{
+    IXDisplayProviderVtbl, XDisplayHdrModeInfo, XDisplayHdrModePreference, XDisplayHdrModeResult,
+    XDisplayTimeoutDeferralHandle, win64_xdisplay_acquire_timeout_deferral,
+    win64_xdisplay_close_timeout_deferral_handle, win64_xdisplay_try_enable_hdr_mode,
+};
 pub use self::provider_gamesave::{
     IXGameSaveProviderVtbl, XGAMESAVE_DEFAULT_QUOTA_BYTES, XGAMESAVE_MAX_CONTAINER_NAME_LEN,
     XGAMESAVE_MAX_UPDATE_SIZE_BYTES, XGameSaveBlob, XGameSaveBlobInfo, XGameSaveBlobInfoCallback,
@@ -63,6 +70,19 @@ pub use self::provider_gamesave::{
     win64_xgame_save_read_blob_data_result, win64_xgame_save_submit_blob_delete,
     win64_xgame_save_submit_blob_write, win64_xgame_save_submit_update,
     win64_xgame_save_submit_update_async, win64_xgame_save_submit_update_result,
+};
+pub use self::provider_speech::{
+    IXSpeechProviderVtbl, XSPEECH_SILENT_WAV_BYTES, XSPEECH_SYNTHETIC_VOICE_DESCRIPTION,
+    XSPEECH_SYNTHETIC_VOICE_DISPLAY_NAME, XSPEECH_SYNTHETIC_VOICE_ID,
+    XSPEECH_SYNTHETIC_VOICE_LANGUAGE, XSpeechSynthesizerHandle,
+    XSpeechSynthesizerInstalledVoicesCallback, XSpeechSynthesizerStreamHandle,
+    XSpeechSynthesizerVoiceGender, XSpeechSynthesizerVoiceInformation,
+    win64_xspeech_synthesizer_close_handle, win64_xspeech_synthesizer_close_stream_handle,
+    win64_xspeech_synthesizer_create, win64_xspeech_synthesizer_create_stream_from_ssml,
+    win64_xspeech_synthesizer_create_stream_from_text,
+    win64_xspeech_synthesizer_enumerate_installed_voices,
+    win64_xspeech_synthesizer_get_stream_data, win64_xspeech_synthesizer_get_stream_data_size,
+    win64_xspeech_synthesizer_set_custom_voice, win64_xspeech_synthesizer_set_default_voice,
 };
 pub use self::provider_storage::{
     IXPersistentLocalStorageProviderVtbl, PERSISTENT_LOCAL_STORAGE_PATH,
