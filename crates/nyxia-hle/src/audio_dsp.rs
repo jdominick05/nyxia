@@ -23,13 +23,17 @@
 //! immediately so long-running titles never stall waiting for hardware DMA,
 //! and returns `S_OK`. `GetNumMessages` and `PopMessage` expose a bounded
 //! software message queue that remains empty in silent-sink mode (leaving
-//! caller output buffers untouched). `xapu.dll` similarly tracks live opaque
-//! session handles in silent-sink mode (`XApuGetResultCount` returns `0` and
-//! `XApuDequeueResult` leaves caller buffers untouched and returns `E_PENDING`,
-//! `0x8000_000A`). `chad.dll` tracks live opaque session handles and accepts
-//! activation, deactivation, and command submission without touching caller
-//! buffer payloads or hardware state. Unmodeled hardware execution
-//! (`XApuEnqueueCommand`) returns honest `E_NOTIMPL` (`0x8000_4001`).
+//! `xapu.dll` similarly tracks live opaque session handles in silent-sink mode
+//! with a bounded per-session FIFO completion queue (`MAX_XAPU_QUEUED_RESULTS`).
+//! `XApuEnqueueCommand` validates the 2-argument Win64 ABI handle and verifies
+//! the 8-byte command header (`cmd_type`, `stream_id`) before enqueuing a
+//! silent-PCM completion and signaling `result_ready_event` when enabled;
+//! `XApuGetResultCount` returns the live queue depth; `XApuDequeueResult` pops
+//! in FIFO order and writes a 64-byte clean-room silent-sink result header
+//! (with `output_bytes = 0`), or leaves caller buffers untouched and returns
+//! `E_PENDING` (`0x8000_000A`) when empty. `chad.dll` tracks live opaque
+//! session handles and accepts activation, deactivation, and command submission
+//! without touching caller buffer payloads or hardware state.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{HashMap, VecDeque};
@@ -38,10 +42,9 @@ use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::dstorage::E_NOTIMPL;
 use crate::exports::ExportRegistry;
 use crate::gdk::{E_FAIL, E_INVALIDARG, E_PENDING, E_POINTER, S_OK};
-use crate::kernel::KernelContext;
+use crate::kernel::{KernelContext, VirtualRangePin};
 use crate::trace::HleTraceCategory;
 
 const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
@@ -75,6 +78,14 @@ pub const SHAPE_CONTEXT_STRIDE_BYTES: usize = 256;
 pub const SHAPE_CONTEXT_ALIGN_BYTES: usize = 64;
 /// Maximum allowed `base_data_length` accepted by `XApuConnect`.
 pub const MAX_XAPU_BASE_DATA_BYTES: u32 = 64 * 1024 * 1024;
+/// Maximum number of completed silent-sink results buffered per XAPU session.
+pub const MAX_XAPU_QUEUED_RESULTS: usize = 4096;
+/// Byte size of the leading clean-room `XApuCommandHeader` (`cmd_type`, `stream_id`).
+pub const XAPU_COMMAND_HEADER_BYTES: usize = 8;
+/// Byte size of the clean-room silent-sink [`XApuResultHeader`] (`0x40` bytes).
+pub const XAPU_RESULT_BYTES: usize = 64;
+/// Clean-room assumed byte offset of `output_bytes: u32` inside [`XApuResultHeader`].
+pub const XAPU_RESULT_OUTPUT_BYTES_OFFSET: usize = 0x34;
 /// Maximum allowed `base_buffer_length` accepted by `XDspConnectWithMaximumStreamLimit`.
 pub const MAX_XDSP_BASE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of `XApuEnqueueCommand` calls traced per process.
@@ -133,10 +144,77 @@ pub struct XApuConnectOutputParameters {
     pub result_ready_event: usize,
 }
 
+/// Clean-room leading header read from `XApuEnqueueCommand`'s `pCommand` (8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XApuCommandHeader {
+    /// Command discriminant (`+0x00`).
+    pub cmd_type: u32,
+    /// Target stream identifier (`+0x04`).
+    pub stream_id: u32,
+}
+
+/// Clean-room assumed 64-byte (`0x40`) silent-sink result layout written by
+/// `XApuDequeueResult`.
+///
+/// This layout is a clean-room assumption (not confirmed by a cited public
+/// `xapu.h` header) pinned by layout tests:
+/// - `+0x00`: `cmd_type` copied from the enqueued command header.
+/// - `+0x04`: `stream_id` copied from the enqueued command header.
+/// - `+0x08..+0x40`: zeroed, including `output_bytes = 0` at `+0x34` so
+///   silent-PCM callers skip PCM extraction with zero out-of-bounds reads.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XApuResultHeader {
+    /// Command discriminant (`+0x00`).
+    pub cmd_type: u32,
+    /// Target stream identifier (`+0x04`).
+    pub stream_id: u32,
+    /// Zeroed silent-sink payload bytes (`+0x08..+0x34`).
+    pub reserved0: [u8; XAPU_RESULT_OUTPUT_BYTES_OFFSET - 8],
+    /// Decoded PCM output byte count (`+0x34`), always `0` in silent-sink mode.
+    pub output_bytes: u32,
+    /// Zeroed trailing payload bytes (`+0x38..+0x40`).
+    pub reserved1: [u8; XAPU_RESULT_BYTES - XAPU_RESULT_OUTPUT_BYTES_OFFSET - 4],
+}
+
+impl Default for XApuResultHeader {
+    fn default() -> Self {
+        Self {
+            cmd_type: 0,
+            stream_id: 0,
+            reserved0: [0; XAPU_RESULT_OUTPUT_BYTES_OFFSET - 8],
+            output_bytes: 0,
+            reserved1: [0; XAPU_RESULT_BYTES - XAPU_RESULT_OUTPUT_BYTES_OFFSET - 4],
+        }
+    }
+}
+
+impl XApuResultHeader {
+    /// Build a zero-initialized silent-sink completion header for `item`.
+    pub fn silent_completion(item: XApuQueuedResult) -> Self {
+        Self {
+            cmd_type: item.cmd_type,
+            stream_id: item.stream_id,
+            ..Self::default()
+        }
+    }
+}
+
+/// Internal FIFO queue entry retained per live XAPU session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XApuQueuedResult {
+    /// Command discriminant copied from `XApuCommandHeader::cmd_type`.
+    pub cmd_type: u32,
+    /// Target stream identifier copied from `XApuCommandHeader::stream_id`.
+    pub stream_id: u32,
+}
+
 struct XApuSessionState {
     _options: u32,
     base_data: Option<(usize, Layout)>,
     result_ready_event: Option<(Arc<KernelContext>, u64)>,
+    results: VecDeque<XApuQueuedResult>,
 }
 
 struct XApuSessionRegistry {
@@ -1128,6 +1206,7 @@ pub unsafe extern "win64" fn win64_xapu_connect(
             _options: options,
             base_data,
             result_ready_event: created_event,
+            results: VecDeque::new(),
         })
     };
 
@@ -1174,34 +1253,96 @@ pub unsafe extern "win64" fn win64_xapu_disconnect(handle: *mut c_void) -> i32 {
 }
 }
 
-/// Safely read the leading `u32` command ID from `p_command` only when the
-/// active [`KernelContext`] confirms `[p_command, p_command + 4)` is covered
-/// by non-placeholder committed, CPU-readable guest virtual pages, holding the
-/// pin alive across the unaligned read.
-fn probe_xapu_command_id(p_command: *const c_void) -> Option<u32> {
-    let ctx = KernelContext::current()?;
-    let _pin = ctx.pin_virtual_range(p_command as usize, std::mem::size_of::<u32>())?;
-    // SAFETY: `_pin` guarantees `[p_command, p_command + 4)` is non-placeholder,
-    // committed, and CPU-readable, and keeps it pinned across this read.
-    Some(unsafe { ptr::read_unaligned(p_command.cast::<u32>()) })
+fn overlaps_tracked_guest_allocation(ctx: &KernelContext, addr: usize, len: usize) -> bool {
+    if ctx.query_virtual_allocation(addr).is_some() {
+        return true;
+    }
+    if len > 1
+        && let Some(last) = addr.checked_add(len - 1)
+        && ctx.query_virtual_allocation(last).is_some()
+    {
+        return true;
+    }
+    false
+}
+
+/// Safely read the leading 8-byte [`XApuCommandHeader`] (`cmd_type`, `stream_id`)
+/// from `p_command` only when `[p_command, p_command + 8)` is either pinned as
+/// non-placeholder committed CPU-readable guest memory via
+/// [`KernelContext::pin_virtual_range`] or (on Windows x86-64 only) full-range
+/// verified committed readable via `VirtualQuery`. Fails closed (`None`) on
+/// every platform for unverifiable pointers without dereferencing.
+fn read_xapu_command_header(p_command: *const c_void) -> Option<XApuCommandHeader> {
+    if p_command.is_null() {
+        return None;
+    }
+    let addr = p_command as usize;
+    let len = std::mem::size_of::<XApuCommandHeader>();
+    if let Some(ctx) = KernelContext::current() {
+        if let Some(_pin) = ctx.pin_virtual_range(addr, len) {
+            // SAFETY: `_pin` guarantees `[addr, addr + len)` is non-placeholder,
+            // committed, and CPU-readable, and keeps it pinned across this read.
+            return Some(unsafe { ptr::read_unaligned(p_command.cast::<XApuCommandHeader>()) });
+        }
+        if overlaps_tracked_guest_allocation(&ctx, addr, len) {
+            return None;
+        }
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if crate::exception_dispatch::is_readable_argument_range(addr, len) {
+        // SAFETY: `is_readable_argument_range` confirmed every byte in `[addr, addr + len)`
+        // is committed and readable without `PAGE_GUARD` or `PAGE_NOACCESS`.
+        return Some(unsafe { ptr::read_unaligned(p_command.cast::<XApuCommandHeader>()) });
+    }
+    None
+}
+
+/// Verify that `[p_result, p_result + 64)` is writable before popping a result
+/// from the session queue. Returns `None` if unverifiable, `Some(Some(pin))`
+/// when pinned in `KernelContext`, or `Some(None)` on Windows x86-64 when
+/// full-range verified committed writable via `VirtualQuery`.
+fn verify_xapu_result_target(p_result: *mut c_void) -> Option<Option<VirtualRangePin>> {
+    if p_result.is_null() {
+        return None;
+    }
+    let addr = p_result as usize;
+    let len = std::mem::size_of::<XApuResultHeader>();
+    if let Some(ctx) = KernelContext::current() {
+        if let Some(pin) = ctx.pin_virtual_range_writable(addr, len) {
+            return Some(Some(pin));
+        }
+        if overlaps_tracked_guest_allocation(&ctx, addr, len) {
+            return None;
+        }
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if crate::exception_dispatch::is_writable_argument_range(addr, len) {
+        return Some(None);
+    }
+    None
 }
 
 nyxia_guest_fn! {
 /// `XApuEnqueueCommand(handle, pCommand)`.
 ///
 /// Uses the 2-argument Win64 register ABI. Returns `E_INVALIDARG` if `handle`
-/// is null or unknown, `E_POINTER` if `p_command` is null, and honest
-/// `E_NOTIMPL` since XAPU command execution is not modeled. When `stderr`
-/// tracing is enabled and within `XAPU_ENQUEUE_TRACE_LIMIT`, safely reads
-/// the leading `u32` `cmd_id` only if [`KernelContext::pin_virtual_range`]
-/// pins `[p_command, p_command + 4)`; otherwise logs `cmd_id=unverified`
-/// without dereferencing `p_command`.
+/// is null or unknown, `E_POINTER` if `p_command` is null, and `E_INVALIDARG`
+/// without dereferencing if `[p_command, p_command + 8)` cannot be verified as
+/// committed readable memory.
+///
+/// On success, appends a silent-PCM completion entry (`cmd_type`, `stream_id`,
+/// `output_bytes = 0`) to the session's bounded FIFO queue (capped at
+/// [`MAX_XAPU_QUEUED_RESULTS`], returning `E_OUTOFMEMORY` when full), signals
+/// `result_ready_event` if enabled via
+/// [`XAPU_CONNECT_OPTION_ENABLE_RESULT_READY_EVENT`], and returns `S_OK`.
+/// Trace logging remains gated behind `hle_trace_stderr_enabled()` and capped
+/// at `XAPU_ENQUEUE_TRACE_LIMIT`.
 ///
 /// # Safety
 ///
 /// Always safe with respect to `handle` and `p_command`; `handle` is never
-/// dereferenced and `p_command` is only read while pinned as committed readable
-/// guest memory.
+/// dereferenced and `p_command` is only read after full-range committed
+/// readability verification (and held pinned for `KernelContext` memory).
 pub unsafe extern "win64" fn win64_xapu_enqueue_command(
     handle: *mut c_void,
     p_command: *const c_void,
@@ -1209,9 +1350,10 @@ pub unsafe extern "win64" fn win64_xapu_enqueue_command(
     if handle.is_null() {
         return E_INVALIDARG;
     }
+    let id = handle as usize;
     let valid = {
         let reg = XAPU_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-        reg.sessions.contains_key(&(handle as usize))
+        reg.sessions.contains_key(&id)
     };
     if !valid {
         return E_INVALIDARG;
@@ -1219,38 +1361,83 @@ pub unsafe extern "win64" fn win64_xapu_enqueue_command(
     if p_command.is_null() {
         return E_POINTER;
     }
-    if crate::trace::hle_trace_stderr_enabled()
-        && should_trace_limited(&XAPU_ENQUEUE_TRACE_COUNT, XAPU_ENQUEUE_TRACE_LIMIT)
-    {
-        match probe_xapu_command_id(p_command) {
-            Some(cmd_id) => crate::trace::record_hle_call(format!(
-                "XApuEnqueueCommand(handle={:#x}, pCommand={:#x}, cmd_id={cmd_id:#x}) -> {E_NOTIMPL:#x}",
-                handle as usize, p_command as usize
-            )),
-            None => crate::trace::record_hle_call(format!(
-                "XApuEnqueueCommand(handle={:#x}, pCommand={:#x}, cmd_id=unverified) -> {E_NOTIMPL:#x}",
-                handle as usize, p_command as usize
-            )),
+    let Some(header) = read_xapu_command_header(p_command) else {
+        if crate::trace::hle_trace_stderr_enabled()
+            && should_trace_limited(&XAPU_ENQUEUE_TRACE_COUNT, XAPU_ENQUEUE_TRACE_LIMIT)
+        {
+            crate::trace::record_hle_call(format!(
+                "XApuEnqueueCommand(handle={id:#x}, pCommand={:#x}, cmd_type=unverified) -> {E_INVALIDARG:#x}",
+                p_command as usize
+            ));
+        }
+        return E_INVALIDARG;
+    };
+
+    let (result, event_to_signal) = {
+        let mut reg = XAPU_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = reg.sessions.get_mut(&id) else {
+            return E_INVALIDARG;
+        };
+        if session.results.len() >= MAX_XAPU_QUEUED_RESULTS {
+            (Err(E_OUTOFMEMORY), None)
+        } else {
+            session.results.push_back(XApuQueuedResult {
+                cmd_type: header.cmd_type,
+                stream_id: header.stream_id,
+            });
+            let depth = session.results.len();
+            let ev = session.result_ready_event.clone();
+            (Ok(depth), ev)
+        }
+    };
+
+    match result {
+        Ok(depth) => {
+            if let Some((ctx, ev)) = event_to_signal {
+                let _ = ctx.set_event(ev);
+            }
+            if crate::trace::hle_trace_stderr_enabled()
+                && should_trace_limited(&XAPU_ENQUEUE_TRACE_COUNT, XAPU_ENQUEUE_TRACE_LIMIT)
+            {
+                crate::trace::record_hle_call(format!(
+                    "XApuEnqueueCommand(handle={id:#x}, pCommand={:#x}, cmd_type={:#x}, stream_id={:#x}, depth={depth}) -> {S_OK:#x} (silent-sink)",
+                    p_command as usize, header.cmd_type, header.stream_id
+                ));
+            }
+            S_OK
+        }
+        Err(hr) => {
+            if crate::trace::hle_trace_stderr_enabled()
+                && should_trace_limited(&XAPU_ENQUEUE_TRACE_COUNT, XAPU_ENQUEUE_TRACE_LIMIT)
+            {
+                crate::trace::record_hle_call(format!(
+                    "XApuEnqueueCommand(handle={id:#x}, pCommand={:#x}, cmd_type={:#x}, stream_id={:#x}) -> {hr:#x} (queue full)",
+                    p_command as usize, header.cmd_type, header.stream_id
+                ));
+            }
+            hr
         }
     }
-    E_NOTIMPL
 }
 }
 
 nyxia_guest_fn! {
 /// `XApuDequeueResult(handle, pResult)`.
 ///
-/// Uses the 2-argument Win64 register ABI without dereferencing `p_result`.
-/// Returns `E_INVALIDARG` if `handle` is null or not a live session and
-/// `E_POINTER` if `p_result` is null. When the session's result queue is empty
-/// (always true in silent-sink mode), leaves `*p_result` untouched and returns
-/// [`E_PENDING`] (`0x8000_000A`, `hr < 0`) so callers checking `FAILED(hr)` do
-/// not parse an uninitialized result buffer.
+/// Uses the 2-argument Win64 register ABI. Returns `E_INVALIDARG` if `handle`
+/// is null or not a live session and `E_POINTER` if `p_result` is null. When
+/// the session's FIFO queue is empty, leaves `*p_result` untouched and returns
+/// [`E_PENDING`] (`0x8000_000A`, `hr < 0`). When a result is queued, verifies
+/// that all [`XAPU_RESULT_BYTES`] (`0x40`) bytes at `p_result` are committed
+/// and writable (returning `E_INVALIDARG` without popping or writing if
+/// unverifiable), pops the oldest result in FIFO order, writes a zeroed
+/// 64-byte [`XApuResultHeader`] with `output_bytes = 0`, and returns `S_OK`.
 ///
 /// # Safety
 ///
-/// Always safe with respect to `handle` and `p_result`; neither pointer is
-/// dereferenced.
+/// Always safe with respect to `handle` and `p_result`; `handle` is never
+/// dereferenced and `p_result` is only written after full-range committed
+/// writability verification (and held pinned for `KernelContext` memory).
 pub unsafe extern "win64" fn win64_xapu_dequeue_result(
     handle: *mut c_void,
     p_result: *mut c_void,
@@ -1258,25 +1445,78 @@ pub unsafe extern "win64" fn win64_xapu_dequeue_result(
     if handle.is_null() {
         return E_INVALIDARG;
     }
-    let valid = {
+    let id = handle as usize;
+    let is_empty = {
         let reg = XAPU_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-        reg.sessions.contains_key(&(handle as usize))
+        let Some(session) = reg.sessions.get(&id) else {
+            return E_INVALIDARG;
+        };
+        session.results.is_empty()
     };
-    if !valid {
-        return E_INVALIDARG;
-    }
     if p_result.is_null() {
         return E_POINTER;
+    }
+    if is_empty {
+        if crate::trace::hle_trace_stderr_enabled()
+            && crate::trace::should_trace_capped(HleTraceCategory::XApuPoll)
+        {
+            crate::trace::record_hle_call(format!(
+                "XApuDequeueResult(handle={id:#x}, pResult={:#x}) -> {E_PENDING:#x} (silent-sink)",
+                p_result as usize
+            ));
+        }
+        return E_PENDING;
+    }
+
+    // Verify full-range writability (and acquire any `KernelContext` pin) before
+    // popping so an invalid `p_result` never drops a queued completion.
+    let Some(_write_guard) = verify_xapu_result_target(p_result) else {
+        if crate::trace::hle_trace_stderr_enabled()
+            && crate::trace::should_trace_capped(HleTraceCategory::XApuPoll)
+        {
+            crate::trace::record_hle_call(format!(
+                "XApuDequeueResult(handle={id:#x}, pResult={:#x}) -> {E_INVALIDARG:#x} (unverified)",
+                p_result as usize
+            ));
+        }
+        return E_INVALIDARG;
+    };
+
+    let popped = {
+        let mut reg = XAPU_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = reg.sessions.get_mut(&id) else {
+            return E_INVALIDARG;
+        };
+        session.results.pop_front()
+    };
+    let Some(item) = popped else {
+        if crate::trace::hle_trace_stderr_enabled()
+            && crate::trace::should_trace_capped(HleTraceCategory::XApuPoll)
+        {
+            crate::trace::record_hle_call(format!(
+                "XApuDequeueResult(handle={id:#x}, pResult={:#x}) -> {E_PENDING:#x} (silent-sink)",
+                p_result as usize
+            ));
+        }
+        return E_PENDING;
+    };
+
+    let header = XApuResultHeader::silent_completion(item);
+    // SAFETY: `verify_xapu_result_target` guaranteed all `size_of::<XApuResultHeader>()`
+    // bytes at `p_result` are committed and writable (and `_write_guard` holds any
+    // `KernelContext` pin across this unaligned write).
+    unsafe {
+        ptr::write_unaligned(p_result.cast::<XApuResultHeader>(), header);
     }
     if crate::trace::hle_trace_stderr_enabled()
         && crate::trace::should_trace_capped(HleTraceCategory::XApuPoll)
     {
         crate::trace::record_hle_call(format!(
-            "XApuDequeueResult(handle={:#x}, pResult={:#x}) -> {E_PENDING:#x} (silent-sink)",
-            handle as usize, p_result as usize
+            "XApuDequeueResult(handle={id:#x}, pResult={:#x}, cmd_type={:#x}, stream_id={:#x}, output_bytes=0) -> {S_OK:#x} (silent-sink)",
+            p_result as usize, item.cmd_type, item.stream_id
         ));
     }
-    E_PENDING
+    S_OK
 }
 }
 
@@ -1285,8 +1525,8 @@ nyxia_guest_fn! {
 ///
 /// Returns the pending result count directly as a `u32` (never an `HRESULT`).
 /// `options` is a flags/filter integer and is never dereferenced. Returns `0`
-/// for null or unknown handles and for live silent-sink sessions with no queued
-/// results.
+/// for null or unknown handles; otherwise returns the current FIFO completion
+/// queue depth clamped to `u32::MAX`.
 ///
 /// # Safety
 ///
@@ -1298,22 +1538,22 @@ pub unsafe extern "win64" fn win64_xapu_get_result_count(
     if handle.is_null() {
         return 0;
     }
-    let valid = {
+    let id = handle as usize;
+    let count = {
         let reg = XAPU_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-        reg.sessions.contains_key(&(handle as usize))
+        let Some(session) = reg.sessions.get(&id) else {
+            return 0;
+        };
+        session.results.len().min(u32::MAX as usize) as u32
     };
-    if !valid {
-        return 0;
-    }
     if crate::trace::hle_trace_stderr_enabled()
         && crate::trace::should_trace_capped(HleTraceCategory::XApuPoll)
     {
         crate::trace::record_hle_call(format!(
-            "XApuGetResultCount(handle={:#x}, options={options:#x}) -> 0 (silent-sink)",
-            handle as usize
+            "XApuGetResultCount(handle={id:#x}, options={options:#x}) -> {count} (silent-sink)"
         ));
     }
-    0
+    count
 }
 }
 
@@ -1661,10 +1901,10 @@ pub fn register_audio_dsp_exports(registry: &mut ExportRegistry) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE};
+    use crate::kernel::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
     use crate::trace::{
-        HLE_XAPU_POLL_TRACE_LIMIT, clear_hle_trace, hle_trace_stderr_enabled, lock_trace_for_test,
-        recent_hle_calls, set_hle_trace_stderr,
+        HLE_TRACE_CAPACITY, HLE_XAPU_POLL_TRACE_LIMIT, clear_hle_trace, hle_trace_stderr_enabled,
+        lock_trace_for_test, recent_hle_calls, set_hle_trace_stderr,
     };
     use nyxia_os::{HostClock, HostMemory, default_clock, default_memory};
     use nyxia_vfs::{LooseDirVfs, TitleVfs};
@@ -1686,37 +1926,70 @@ mod tests {
     }
 
     #[test]
-    fn probe_xapu_command_id_reads_only_pinned_committed_guest_memory() {
-        // Without an active KernelContext, probing must fail closed without dereferencing.
+    fn read_and_verify_xapu_pointers_fail_closed() {
+        // Without an active KernelContext, unmapped pointers fail closed without dereferencing.
         let unmapped = 0xDEAD_BEE0usize as *const c_void;
-        assert_eq!(probe_xapu_command_id(unmapped), None);
+        assert_eq!(read_xapu_command_header(unmapped), None);
+        assert!(verify_xapu_result_target(unmapped.cast_mut()).is_none());
 
         let ctx = test_kernel();
         let _guard = KernelContext::enter(&ctx);
 
-        // Unmapped pointer and reserved/no-access pages must return None.
-        assert_eq!(probe_xapu_command_id(unmapped), None);
+        // Unmapped pointer and reserved/no-access pages must fail closed.
+        assert_eq!(read_xapu_command_header(unmapped), None);
+        assert!(verify_xapu_result_target(unmapped.cast_mut()).is_none());
         let reserved = ctx.virtual_alloc(0, 4096, MEM_RESERVE, PAGE_NOACCESS);
         assert_ne!(reserved, 0);
-        assert_eq!(probe_xapu_command_id(reserved as *const c_void), None);
+        assert_eq!(read_xapu_command_header(reserved as *const c_void), None);
+        assert!(verify_xapu_result_target(reserved as *mut c_void).is_none());
 
-        // Committed readable guest allocation succeeds (including unaligned offset).
-        let committed = ctx.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        assert_ne!(committed, 0);
-        let expected = 0x1234_5678u32;
-        // SAFETY: `committed` is a freshly committed 4 KiB read-write guest page.
+        // Read-only committed guest page allows reading header but rejects writable result.
+        let ro = ctx.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert_ne!(ro, 0);
+        let expected = XApuCommandHeader {
+            cmd_type: 0x1234_5678,
+            stream_id: 0x0000_002A,
+        };
+        // SAFETY: `ro` is a freshly committed 4 KiB read-write guest page.
         unsafe {
-            ptr::write_unaligned((committed + 1) as *mut u32, expected);
+            ptr::write_unaligned((ro + 1) as *mut XApuCommandHeader, expected);
         }
         assert_eq!(
-            probe_xapu_command_id((committed + 1) as *const c_void),
+            ctx.virtual_protect(ro, 4096, PAGE_READONLY).unwrap(),
+            PAGE_READWRITE
+        );
+        assert_eq!(
+            read_xapu_command_header((ro + 1) as *const c_void),
             Some(expected)
         );
-        // Straddling past the end of the committed page fails closed.
-        assert_eq!(
-            probe_xapu_command_id((committed + 4094) as *const c_void),
-            None
+        assert!(verify_xapu_result_target(ro as *mut c_void).is_none());
+        // Straddling past the end of the committed page fails closed for both read and write.
+        assert_eq!(read_xapu_command_header((ro + 4092) as *const c_void), None);
+
+        // Committed read-write guest page accepts full 64-byte result and rejects straddling.
+        let rw = ctx.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert_ne!(rw, 0);
+        assert!(
+            verify_xapu_result_target((rw + 4096 - XAPU_RESULT_BYTES) as *mut c_void).is_some()
         );
+        assert!(
+            verify_xapu_result_target((rw + 4096 - XAPU_RESULT_BYTES + 1) as *mut c_void).is_none()
+        );
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn windows_stack_xapu_pointers_verify_via_virtual_query() {
+        let cmd = XApuCommandHeader {
+            cmd_type: 3,
+            stream_id: 7,
+        };
+        let mut out = [0u8; XAPU_RESULT_BYTES];
+        assert_eq!(
+            read_xapu_command_header((&cmd as *const XApuCommandHeader).cast()),
+            Some(cmd)
+        );
+        assert!(verify_xapu_result_target(out.as_mut_ptr().cast()).is_some());
     }
 
     #[test]
@@ -1739,51 +2012,59 @@ mod tests {
         // `win64_xapu_connect` records unconditionally into the ring buffer.
         clear_hle_trace();
 
-        let cmd_mem = ctx.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        assert_ne!(cmd_mem, 0);
-        // SAFETY: `cmd_mem` is a freshly committed 4 KiB read-write guest page.
+        let guest_mem = ctx.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert_ne!(guest_mem, 0);
+        let cmd_ptr = guest_mem as *const c_void;
+        let out_ptr = (guest_mem + 64) as *mut c_void;
+        // SAFETY: `guest_mem` is a freshly committed 4 KiB read-write guest page.
         unsafe {
-            ptr::write_unaligned(cmd_mem as *mut u32, 0xCAFE_0042u32);
+            ptr::write_unaligned(
+                guest_mem as *mut XApuCommandHeader,
+                XApuCommandHeader {
+                    cmd_type: 0xCAFE_0042,
+                    stream_id: 0x0000_0007,
+                },
+            );
         }
         let unmapped = 0xBAD0_1000usize as *const c_void;
-        let mut out_buf = [0u8; 8];
 
         // Tracing disabled: no entries recorded and enqueue/poll budgets untouched.
         set_hle_trace_stderr(false);
-        // SAFETY: safe against live handle and either pinned or unmapped pointers.
+        // SAFETY: safe against live handle and verified guest memory.
+        assert_eq!(unsafe { win64_xapu_enqueue_command(handle, cmd_ptr) }, S_OK);
+        assert_eq!(unsafe { win64_xapu_get_result_count(handle, 0) }, 1);
+        assert_eq!(unsafe { win64_xapu_dequeue_result(handle, out_ptr) }, S_OK);
         assert_eq!(
-            unsafe { win64_xapu_enqueue_command(handle, cmd_mem as *const c_void) },
-            E_NOTIMPL
-        );
-        assert_eq!(unsafe { win64_xapu_get_result_count(handle, 0) }, 0);
-        assert_eq!(
-            unsafe { win64_xapu_dequeue_result(handle, out_buf.as_mut_ptr().cast()) },
+            unsafe { win64_xapu_dequeue_result(handle, out_ptr) },
             E_PENDING
         );
-        assert!(recent_hle_calls(16).is_empty());
+        assert!(
+            !recent_hle_calls(HLE_TRACE_CAPACITY)
+                .iter()
+                .any(|e| e.contains("XApu"))
+        );
         assert_eq!(XAPU_ENQUEUE_TRACE_COUNT.load(Ordering::Relaxed), 0);
 
-        // Tracing enabled: pinned command logs cmd_id, unmapped logs cmd_id=unverified.
+        // Tracing enabled: pinned command logs cmd_type/stream_id, unmapped logs unverified.
         clear_hle_trace();
         set_hle_trace_stderr(true);
         // SAFETY: safe against live handle and either pinned or unmapped pointers.
-        assert_eq!(
-            unsafe { win64_xapu_enqueue_command(handle, cmd_mem as *const c_void) },
-            E_NOTIMPL
-        );
+        assert_eq!(unsafe { win64_xapu_enqueue_command(handle, cmd_ptr) }, S_OK);
         assert_eq!(
             unsafe { win64_xapu_enqueue_command(handle, unmapped) },
-            E_NOTIMPL
+            E_INVALIDARG
         );
 
         let entries = recent_hle_calls(16);
         assert!(
-            entries.iter().any(|e| e.contains("cmd_id=0xcafe0042")),
-            "expected pinned cmd_id in trace, got {entries:?}"
+            entries
+                .iter()
+                .any(|e| e.contains("cmd_type=0xcafe0042") && e.contains("stream_id=0x7")),
+            "expected pinned cmd_type and stream_id in trace, got {entries:?}"
         );
         assert!(
-            entries.iter().any(|e| e.contains("cmd_id=unverified")),
-            "expected unverified cmd_id in trace, got {entries:?}"
+            entries.iter().any(|e| e.contains("cmd_type=unverified")),
+            "expected unverified cmd_type in trace, got {entries:?}"
         );
 
         // Poll cap: only first HLE_XAPU_POLL_TRACE_LIMIT valid-handle calls trace.
@@ -1795,23 +2076,22 @@ mod tests {
             0
         );
         assert_eq!(
-            unsafe {
-                win64_xapu_dequeue_result(0xDEADusize as *mut c_void, out_buf.as_mut_ptr().cast())
-            },
+            unsafe { win64_xapu_dequeue_result(0xDEADusize as *mut c_void, out_ptr) },
             E_INVALIDARG
         );
-        assert!(recent_hle_calls(16).is_empty());
+        assert!(
+            !recent_hle_calls(HLE_TRACE_CAPACITY)
+                .iter()
+                .any(|e| e.contains("XApu"))
+        );
 
         for i in 0..(HLE_XAPU_POLL_TRACE_LIMIT + 4) {
             if i % 2 == 0 {
                 // SAFETY: live handle.
-                assert_eq!(unsafe { win64_xapu_get_result_count(handle, i as u32) }, 0);
+                let _ = unsafe { win64_xapu_get_result_count(handle, i as u32) };
             } else {
                 // SAFETY: live handle and valid output pointer.
-                assert_eq!(
-                    unsafe { win64_xapu_dequeue_result(handle, out_buf.as_mut_ptr().cast()) },
-                    E_PENDING
-                );
+                let _ = unsafe { win64_xapu_dequeue_result(handle, out_ptr) };
             }
         }
         let poll_entries: Vec<String> = recent_hle_calls(64)

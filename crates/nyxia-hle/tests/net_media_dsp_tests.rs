@@ -642,7 +642,10 @@ fn audio_dsp_apu_heap_and_honest_notimpl() {
             win64_xapu_enqueue_command(out, ptr::null()),
             nyxia_hle::gdk::E_POINTER
         );
-        assert_eq!(win64_xapu_enqueue_command(out, base_sentinel), E_NOTIMPL);
+        assert_eq!(
+            win64_xapu_enqueue_command(out, base_sentinel),
+            nyxia_hle::gdk::E_INVALIDARG
+        );
         assert_eq!(
             win64_xapu_dequeue_result(out, ptr::null_mut()),
             nyxia_hle::gdk::E_POINTER

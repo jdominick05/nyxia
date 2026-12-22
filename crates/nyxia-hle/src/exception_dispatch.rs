@@ -829,7 +829,7 @@ fn is_memory_range_accessible(addr: usize, len: usize, protect_mask: u32) -> boo
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn is_readable_argument_range(addr: usize, len: usize) -> bool {
+pub(crate) fn is_readable_argument_range(addr: usize, len: usize) -> bool {
     const PAGE_READONLY: u32 = 0x02;
     const PAGE_READWRITE: u32 = 0x04;
     const PAGE_WRITECOPY: u32 = 0x08;

@@ -13,17 +13,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use nyxia_hle::audio_dsp::{
     ACP_E_ALREADY_ALLOCATED, ACP_HAL_MESSAGE_BYTES, AcpHalObject, AcpHalShapeContexts,
     AcpHalSubmittedCommand, IAcpHalVtbl, MAX_ACP_HAL_QUEUE_LENGTH, MAX_ACP_HAL_RECENT_COMMANDS,
-    MAX_SHAPE_CONTEXT_COUNT, MAX_XAPU_BASE_DATA_BYTES, MAX_XDSP_BASE_BUFFER_BYTES,
-    SHAPE_CONTEXT_ALIGN_BYTES, SHAPE_CONTEXT_STRIDE_BYTES, SHAPE_CONTEXT_TYPE_COUNT,
-    XAPU_CONNECT_OPTION_ENABLE_RESULT_READY_EVENT, XApuConnectInputParameters,
-    XApuConnectOutputParameters, win64_acp_hal_allocate_shape_contexts, win64_acp_hal_create,
-    win64_acp_hal_release_shape_contexts, win64_xapu_connect, win64_xapu_dequeue_result,
-    win64_xapu_disconnect, win64_xapu_enqueue_command, win64_xapu_get_result_count,
-    win64_xdsp_activate, win64_xdsp_connect_with_max_stream_limit, win64_xdsp_deactivate,
-    win64_xdsp_disconnect, win64_xdsp_submit_command,
+    MAX_SHAPE_CONTEXT_COUNT, MAX_XAPU_BASE_DATA_BYTES, MAX_XAPU_QUEUED_RESULTS,
+    MAX_XDSP_BASE_BUFFER_BYTES, SHAPE_CONTEXT_ALIGN_BYTES, SHAPE_CONTEXT_STRIDE_BYTES,
+    SHAPE_CONTEXT_TYPE_COUNT, XAPU_COMMAND_HEADER_BYTES,
+    XAPU_CONNECT_OPTION_ENABLE_RESULT_READY_EVENT, XAPU_RESULT_BYTES,
+    XAPU_RESULT_OUTPUT_BYTES_OFFSET, XApuCommandHeader, XApuConnectInputParameters,
+    XApuConnectOutputParameters, XApuResultHeader, win64_acp_hal_allocate_shape_contexts,
+    win64_acp_hal_create, win64_acp_hal_release_shape_contexts, win64_xapu_connect,
+    win64_xapu_dequeue_result, win64_xapu_disconnect, win64_xapu_enqueue_command,
+    win64_xapu_get_result_count, win64_xdsp_activate, win64_xdsp_connect_with_max_stream_limit,
+    win64_xdsp_deactivate, win64_xdsp_disconnect, win64_xdsp_submit_command,
 };
-use nyxia_hle::dstorage::E_NOTIMPL;
 use nyxia_hle::gdk::{E_FAIL, E_INVALIDARG, E_PENDING, E_POINTER, S_OK};
+use nyxia_hle::kernel::{MEM_COMMIT, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE};
 use nyxia_hle::{KernelContext, KernelGuard};
 use nyxia_os::{default_clock, default_memory};
 use nyxia_vfs::{LooseDirVfs, TitleVfs};
@@ -88,6 +90,20 @@ fn acp_hal_and_xapu_abi_layouts() {
         offset_of!(XApuConnectOutputParameters, result_ready_event),
         0x08
     );
+
+    assert_eq!(size_of::<XApuCommandHeader>(), XAPU_COMMAND_HEADER_BYTES);
+    assert_eq!(offset_of!(XApuCommandHeader, cmd_type), 0x00);
+    assert_eq!(offset_of!(XApuCommandHeader, stream_id), 0x04);
+
+    assert_eq!(size_of::<XApuResultHeader>(), XAPU_RESULT_BYTES);
+    assert_eq!(XAPU_RESULT_BYTES, 0x40);
+    assert_eq!(offset_of!(XApuResultHeader, cmd_type), 0x00);
+    assert_eq!(offset_of!(XApuResultHeader, stream_id), 0x04);
+    assert_eq!(
+        offset_of!(XApuResultHeader, output_bytes),
+        XAPU_RESULT_OUTPUT_BYTES_OFFSET
+    );
+    assert_eq!(XAPU_RESULT_OUTPUT_BYTES_OFFSET, 0x34);
 }
 
 #[test]
@@ -218,7 +234,23 @@ fn acp_hal_shape_contexts_validation() {
 
 #[test]
 fn xapu_session_lifecycle_and_validation() {
+    let temp = TempDir::new("nyxia_xapu_lifecycle");
+    let (kernel, _guard) = enter_temp_kernel(&temp);
+    let page = kernel.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert_ne!(page, 0);
+    let cmd_ptr = page as *const c_void;
+    let result_ptr = (page + 64) as *mut c_void;
+
     unsafe {
+        ptr::write_unaligned(
+            page as *mut XApuCommandHeader,
+            XApuCommandHeader {
+                cmd_type: 1,
+                stream_id: 9,
+            },
+        );
+        ptr::write_bytes(result_ptr.cast::<u8>(), 0xAA, XAPU_RESULT_BYTES);
+
         // Null output handle pointer.
         assert_eq!(
             win64_xapu_connect(ptr::null(), ptr::null_mut(), ptr::null_mut()),
@@ -271,29 +303,17 @@ fn xapu_session_lifecycle_and_validation() {
         base_slice[0] = 0x42;
         base_slice[1023] = 0x99;
 
-        // Enqueue validates handle & pointer, then returns honest E_NOTIMPL.
-        let cmd = [0x11u8, 0x22, 0x33, 0x44];
+        // Enqueue validates handle, null pointer, and unverifiable pointers.
         let bogus = 0xDEAD_BEEFusize as *mut c_void;
+        let unmapped = 0xBAD0_2000usize as *const c_void;
         assert_eq!(
-            win64_xapu_enqueue_command(ptr::null_mut(), cmd.as_ptr() as *const c_void),
+            win64_xapu_enqueue_command(ptr::null_mut(), cmd_ptr),
             E_INVALIDARG
         );
-        assert_eq!(
-            win64_xapu_enqueue_command(bogus, cmd.as_ptr() as *const c_void),
-            E_INVALIDARG
-        );
+        assert_eq!(win64_xapu_enqueue_command(bogus, cmd_ptr), E_INVALIDARG);
         assert_eq!(win64_xapu_enqueue_command(handle, ptr::null()), E_POINTER);
-        assert_eq!(
-            win64_xapu_enqueue_command(handle, cmd.as_ptr() as *const c_void),
-            E_NOTIMPL
-        );
-        // Exercise past the per-process trace limit (64) without failing.
-        for _ in 0..70 {
-            assert_eq!(
-                win64_xapu_enqueue_command(handle, cmd.as_ptr() as *const c_void),
-                E_NOTIMPL
-            );
-        }
+        assert_eq!(win64_xapu_enqueue_command(handle, unmapped), E_INVALIDARG);
+        assert_eq!(win64_xapu_get_result_count(handle, 0), 0);
 
         // GetResultCount returns u32 count directly and never dereferences options.
         assert_eq!(win64_xapu_get_result_count(ptr::null_mut(), 0), 0);
@@ -307,42 +327,179 @@ fn xapu_session_lifecycle_and_validation() {
 
         // DequeueResult validates handle/pointer, leaves caller buffer untouched,
         // and returns failing E_PENDING on empty queue.
-        let mut result_buf = [0xAAu8; 16];
         assert_eq!(
-            win64_xapu_dequeue_result(ptr::null_mut(), result_buf.as_mut_ptr() as *mut c_void),
+            win64_xapu_dequeue_result(ptr::null_mut(), result_ptr),
             E_INVALIDARG
         );
-        assert_eq!(
-            win64_xapu_dequeue_result(bogus, result_buf.as_mut_ptr() as *mut c_void),
-            E_INVALIDARG
-        );
+        assert_eq!(win64_xapu_dequeue_result(bogus, result_ptr), E_INVALIDARG);
         assert_eq!(
             win64_xapu_dequeue_result(handle, ptr::null_mut()),
             E_POINTER
         );
-        let hr = win64_xapu_dequeue_result(handle, result_buf.as_mut_ptr() as *mut c_void);
+        let hr = win64_xapu_dequeue_result(handle, result_ptr);
         assert_eq!(hr, E_PENDING);
         assert!(hr < 0);
-        assert!(result_buf.iter().all(|&b| b == 0xAA));
+        let result_bytes = std::slice::from_raw_parts(result_ptr.cast::<u8>(), XAPU_RESULT_BYTES);
+        assert!(result_bytes.iter().all(|&b| b == 0xAA));
 
         // Invalid and null handles are rejected.
         assert_eq!(win64_xapu_disconnect(ptr::null_mut()), E_INVALIDARG);
         assert_eq!(win64_xapu_disconnect(bogus), E_INVALIDARG);
 
-        // Disconnect frees base_data and rejects double-disconnect and post-disconnect calls.
+        // Enqueue past the per-process trace limit (64), leaving items queued for disconnect drop.
+        for _ in 0..70 {
+            assert_eq!(win64_xapu_enqueue_command(handle, cmd_ptr), S_OK);
+        }
+        assert_eq!(win64_xapu_get_result_count(handle, 0), 70);
+
+        // Disconnect frees base_data, drops queued results, and rejects post-disconnect calls.
         assert_eq!(win64_xapu_disconnect(handle), S_OK);
         assert_eq!(win64_xapu_disconnect(handle), E_INVALIDARG);
-        assert_eq!(
-            win64_xapu_enqueue_command(handle, cmd.as_ptr() as *const c_void),
-            E_INVALIDARG
-        );
+        assert_eq!(win64_xapu_enqueue_command(handle, cmd_ptr), E_INVALIDARG);
         assert_eq!(win64_xapu_get_result_count(handle, 0), 0);
         assert_eq!(win64_xapu_get_result_count(handle, 0xDEAD_BEEF), 0);
+        assert_eq!(win64_xapu_dequeue_result(handle, result_ptr), E_INVALIDARG);
+        let result_bytes = std::slice::from_raw_parts(result_ptr.cast::<u8>(), XAPU_RESULT_BYTES);
+        assert!(result_bytes.iter().all(|&b| b == 0xAA));
+    }
+}
+
+#[test]
+fn xapu_fifo_ordering_silent_result_and_drain_to_pending() {
+    let temp = TempDir::new("nyxia_xapu_fifo");
+    let (kernel, _guard) = enter_temp_kernel(&temp);
+    let page = kernel.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert_ne!(page, 0);
+    let ro_page = kernel.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert_ne!(ro_page, 0);
+    assert_eq!(
+        kernel
+            .virtual_protect(ro_page, 4096, PAGE_READONLY)
+            .unwrap(),
+        PAGE_READWRITE
+    );
+
+    let cmd_ptr = page as *const c_void;
+    let result_ptr = (page + 128) as *mut c_void;
+    let commands = [(1u32, 10u32), (3u32, 20u32), (5u32, 30u32), (2u32, 40u32)];
+
+    unsafe {
+        let mut handle: *mut c_void = ptr::null_mut();
         assert_eq!(
-            win64_xapu_dequeue_result(handle, result_buf.as_mut_ptr() as *mut c_void),
+            win64_xapu_connect(ptr::null(), ptr::null_mut(), &mut handle),
+            S_OK
+        );
+
+        for (idx, &(cmd_type, stream_id)) in commands.iter().enumerate() {
+            ptr::write_unaligned(
+                page as *mut XApuCommandHeader,
+                XApuCommandHeader {
+                    cmd_type,
+                    stream_id,
+                },
+            );
+            assert_eq!(win64_xapu_enqueue_command(handle, cmd_ptr), S_OK);
+            assert_eq!(win64_xapu_get_result_count(handle, 0), (idx + 1) as u32);
+        }
+
+        // Unwritable/unverifiable p_result must fail closed without dropping the head item.
+        assert_eq!(
+            win64_xapu_dequeue_result(handle, ro_page as *mut c_void),
             E_INVALIDARG
         );
-        assert!(result_buf.iter().all(|&b| b == 0xAA));
+        assert_eq!(
+            win64_xapu_dequeue_result(handle, 0xBAD0_3000usize as *mut c_void),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            win64_xapu_get_result_count(handle, 0),
+            commands.len() as u32
+        );
+
+        // Drain in exact FIFO order and verify full 64-byte silent-sink layout.
+        for (idx, &(expected_type, expected_stream)) in commands.iter().enumerate() {
+            ptr::write_bytes(result_ptr.cast::<u8>(), 0xEE, XAPU_RESULT_BYTES);
+            assert_eq!(win64_xapu_dequeue_result(handle, result_ptr), S_OK);
+            let raw = std::slice::from_raw_parts(result_ptr.cast::<u8>(), XAPU_RESULT_BYTES);
+            assert_eq!(
+                u32::from_le_bytes(raw[0x00..0x04].try_into().unwrap()),
+                expected_type
+            );
+            assert_eq!(
+                u32::from_le_bytes(raw[0x04..0x08].try_into().unwrap()),
+                expected_stream
+            );
+            assert!(
+                raw[0x08..XAPU_RESULT_BYTES].iter().all(|&b| b == 0),
+                "expected bytes +0x08..+0x40 (including output_bytes at +0x34) to be zero"
+            );
+            assert_eq!(
+                win64_xapu_get_result_count(handle, 0),
+                (commands.len() - idx - 1) as u32
+            );
+        }
+
+        // Once empty, DequeueResult returns E_PENDING without overwriting p_result.
+        ptr::write_bytes(result_ptr.cast::<u8>(), 0xCC, XAPU_RESULT_BYTES);
+        assert_eq!(win64_xapu_dequeue_result(handle, result_ptr), E_PENDING);
+        let raw = std::slice::from_raw_parts(result_ptr.cast::<u8>(), XAPU_RESULT_BYTES);
+        assert!(raw.iter().all(|&b| b == 0xCC));
+
+        assert_eq!(win64_xapu_disconnect(handle), S_OK);
+    }
+}
+
+#[test]
+fn xapu_queue_capacity_cap_returns_out_of_memory() {
+    let temp = TempDir::new("nyxia_xapu_cap");
+    let (kernel, _guard) = enter_temp_kernel(&temp);
+    let page = kernel.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert_ne!(page, 0);
+    let cmd_ptr = page as *const c_void;
+    let result_ptr = (page + 64) as *mut c_void;
+    const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+
+    unsafe {
+        let mut handle: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            win64_xapu_connect(ptr::null(), ptr::null_mut(), &mut handle),
+            S_OK
+        );
+
+        for i in 0..MAX_XAPU_QUEUED_RESULTS {
+            ptr::write_unaligned(
+                page as *mut XApuCommandHeader,
+                XApuCommandHeader {
+                    cmd_type: 3,
+                    stream_id: i as u32,
+                },
+            );
+            assert_eq!(win64_xapu_enqueue_command(handle, cmd_ptr), S_OK);
+        }
+        assert_eq!(
+            win64_xapu_get_result_count(handle, 0),
+            MAX_XAPU_QUEUED_RESULTS as u32
+        );
+        // Enqueue past capacity returns E_OUTOFMEMORY without growing queue.
+        assert_eq!(win64_xapu_enqueue_command(handle, cmd_ptr), E_OUTOFMEMORY);
+        assert_eq!(
+            win64_xapu_get_result_count(handle, 0),
+            MAX_XAPU_QUEUED_RESULTS as u32
+        );
+
+        // Draining one slot makes room again and preserves the oldest entry first.
+        assert_eq!(win64_xapu_dequeue_result(handle, result_ptr), S_OK);
+        let first = ptr::read_unaligned(result_ptr.cast::<XApuResultHeader>());
+        assert_eq!(first.cmd_type, 3);
+        assert_eq!(first.stream_id, 0);
+        assert_eq!(first.output_bytes, 0);
+        assert_eq!(win64_xapu_enqueue_command(handle, cmd_ptr), S_OK);
+        assert_eq!(
+            win64_xapu_get_result_count(handle, 0),
+            MAX_XAPU_QUEUED_RESULTS as u32
+        );
+
+        assert_eq!(win64_xapu_disconnect(handle), S_OK);
     }
 }
 
@@ -372,6 +529,23 @@ fn xapu_connect_result_ready_event_closes_on_owning_kernel() {
         assert!(output.base_data.is_null());
         assert_ne!(output.result_ready_event, 0);
         let ev = output.result_ready_event as u64;
+
+        // Enqueueing a command signals the auto-reset result_ready_event.
+        let page = kernel1.virtual_alloc(0, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert_ne!(page, 0);
+        ptr::write_unaligned(
+            page as *mut XApuCommandHeader,
+            XApuCommandHeader {
+                cmd_type: 1,
+                stream_id: 5,
+            },
+        );
+        assert_eq!(kernel1.wait_for_single_object(ev, 0), 0x102); // WAIT_TIMEOUT
+        assert_eq!(win64_xapu_enqueue_command(h, page as *const c_void), S_OK);
+        assert_eq!(kernel1.wait_for_single_object(ev, 0), 0); // WAIT_OBJECT_0
+        // Auto-reset clears after one successful wait.
+        assert_eq!(kernel1.wait_for_single_object(ev, 0), 0x102); // WAIT_TIMEOUT
+
         assert!(kernel1.set_event(ev).is_ok());
         assert!(kernel1.reset_event(ev).is_ok());
         (h, ev)
