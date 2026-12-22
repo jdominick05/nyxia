@@ -19,10 +19,11 @@ use crate::trace::{
 use crate::types::{
     D3D12_APPEND_ALIGNED_ELEMENT, D3D12_BLEND_DESC, D3D12_CACHED_PIPELINE_STATE,
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_STENCIL_DESC1,
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_INPUT_LAYOUT_DESC, D3D12_PIPELINE_STATE_STREAM_DESC,
-    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
-    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
-    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC,
+    D3D12_PIPELINE_STATE_STREAM_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS,
@@ -57,7 +58,7 @@ use gantry_host_api::pipeline::{
     ShaderDesc, ShaderStage, VertexElement,
 };
 use gantry_host_api::resource::Format;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::align_of;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -503,6 +504,160 @@ pub(crate) fn sanitize_d3d12_depth_state(
     depth
 }
 
+pub(super) const MAX_INPUT_SEMANTIC_NAME_LEN: usize = 256;
+
+#[derive(Clone, Copy)]
+pub(super) struct InputLayoutElem {
+    pub(super) semantic_index: u32,
+    pub(super) format: DXGI_FORMAT,
+    pub(super) input_slot: u32,
+    pub(super) aligned_byte_offset: u32,
+    pub(super) input_slot_class: u32,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct BuiltInputLayout {
+    pub(super) vertices: Vec<VertexElement>,
+    pub(super) per_instance_slots: Vec<u32>,
+}
+
+fn is_vertex_system_semantic(name: &str) -> bool {
+    name.eq_ignore_ascii_case("SV_VertexID")
+        || name.eq_ignore_ascii_case("SV_InstanceID")
+        || name.eq_ignore_ascii_case("SV_PrimitiveID")
+}
+
+/// Extract non-system-value vertex shader inputs (`(semantic_name, semantic_index, register)`)
+/// from a DXBC `ISGN`/`ISG1` signature chunk.
+///
+/// Mirrors `dxil/emit/setup.rs` and `nobc_fssm/stage_io.rs`, returning an empty list for non-DXBC
+/// bytecode (such as raw SPIR-V) or shaders with only system-value inputs.
+pub(super) fn collect_vs_input_semantics(vs_bytes: &[u8]) -> Vec<(String, u32, u32)> {
+    let Ok(container) = crate::dxbc::parse_dxbc_container(vs_bytes) else {
+        return Vec::new();
+    };
+    container
+        .inputs
+        .into_iter()
+        .filter(|el| el.system_value_type == 0 && !is_vertex_system_semantic(&el.semantic_name))
+        .map(|el| (el.semantic_name, el.semantic_index, el.register))
+        .collect()
+}
+
+/// Read a bounded NUL-terminated UTF-8 semantic name from a `D3D12_INPUT_ELEMENT_DESC`.
+///
+/// # Safety
+/// When non-null, `ptr` must be valid for reads up to the terminating NUL byte or
+/// `MAX_INPUT_SEMANTIC_NAME_LEN + 1` bytes, whichever comes first.
+pub(super) unsafe fn read_input_semantic_name(ptr: *const u8) -> Result<String, &'static str> {
+    if ptr.is_null() {
+        return Err("invalid_input_semantic");
+    }
+    let mut bytes = Vec::new();
+    for i in 0..=MAX_INPUT_SEMANTIC_NAME_LEN {
+        // SAFETY: Caller guarantees `ptr` is readable through the NUL terminator or bound.
+        let b = unsafe { ptr.add(i).read() };
+        if b == 0 {
+            return std::str::from_utf8(&bytes)
+                .map(str::to_owned)
+                .map_err(|_| "invalid_input_semantic");
+        }
+        if i == MAX_INPUT_SEMANTIC_NAME_LEN {
+            return Err("invalid_input_semantic");
+        }
+        bytes.push(b);
+    }
+    Err("invalid_input_semantic")
+}
+
+pub(super) fn build_vertex_input_layout(
+    elems: &[InputLayoutElem],
+    vs_inputs: &[(String, u32, u32)],
+    mut read_semantic: impl FnMut(usize) -> Result<String, &'static str>,
+) -> Result<BuiltInputLayout, &'static str> {
+    let vs_input_map: Option<HashMap<(String, u32), u32>> = if vs_inputs.is_empty() {
+        None
+    } else {
+        let mut map = HashMap::with_capacity(vs_inputs.len());
+        for (name, sem_idx, reg) in vs_inputs {
+            map.entry((name.to_ascii_uppercase(), *sem_idx))
+                .or_insert(*reg);
+        }
+        Some(map)
+    };
+
+    let mut vertices = Vec::with_capacity(elems.len());
+    let mut per_instance_slots = Vec::new();
+    let mut slot_offsets: HashMap<u32, u32> = HashMap::new();
+    let mut used_locations: HashSet<u32> = HashSet::new();
+
+    for (idx, elem) in elems.iter().enumerate() {
+        let vfmt = dxgi_to_vertex_format(elem.format).ok_or("unsupported_vertex_format")?;
+        let offset = if elem.aligned_byte_offset == D3D12_APPEND_ALIGNED_ELEMENT {
+            *slot_offsets.get(&elem.input_slot).unwrap_or(&0)
+        } else {
+            elem.aligned_byte_offset
+        };
+        let next_offset = offset
+            .checked_add(vertex_format_byte_size(vfmt))
+            .ok_or("invalid_vertex_offset")?;
+        slot_offsets.insert(elem.input_slot, next_offset);
+        if elem.input_slot_class == 1 && !per_instance_slots.contains(&elem.input_slot) {
+            per_instance_slots.push(elem.input_slot);
+        }
+
+        if let Some(map) = &vs_input_map {
+            let sem_name = read_semantic(idx)?;
+            let key = (sem_name.to_ascii_uppercase(), elem.semantic_index);
+            if let Some(&location) = map.get(&key) {
+                if !used_locations.insert(location) {
+                    return Err("duplicate_vertex_location");
+                }
+                vertices.push(VertexElement::new(location, elem.input_slot, offset, vfmt));
+            }
+        } else {
+            vertices.push(VertexElement::new(
+                idx as u32,
+                elem.input_slot,
+                offset,
+                vfmt,
+            ));
+        }
+    }
+
+    Ok(BuiltInputLayout {
+        vertices,
+        per_instance_slots,
+    })
+}
+
+/// Resolve `D3D12_INPUT_ELEMENT_DESC` entries against the vertex shader's `ISGN`/`ISG1`
+/// signature registers, falling back to positional indices when no non-SV signature inputs exist.
+///
+/// # Safety
+/// Each non-null `semantic_name` in `elems` must point to a readable NUL-terminated string
+/// (bounded by `MAX_INPUT_SEMANTIC_NAME_LEN`).
+pub(super) unsafe fn resolve_vertex_input_layout(
+    elems: &[D3D12_INPUT_ELEMENT_DESC],
+    vs_bytes: &[u8],
+) -> Result<BuiltInputLayout, &'static str> {
+    let vs_inputs = collect_vs_input_semantics(vs_bytes);
+    let parsed: Vec<InputLayoutElem> = elems
+        .iter()
+        .map(|elem| InputLayoutElem {
+            semantic_index: elem.semantic_index,
+            format: elem.format,
+            input_slot: elem.input_slot,
+            aligned_byte_offset: elem.aligned_byte_offset,
+            input_slot_class: elem.input_slot_class,
+        })
+        .collect();
+    build_vertex_input_layout(&parsed, &vs_inputs, |idx| {
+        // SAFETY: Caller guarantees valid readable semantic strings when non-null.
+        unsafe { read_input_semantic_name(elems[idx].semantic_name) }
+    })
+}
+
 /// Compile and create the shared graphics pipeline object for slots 10 and 47.
 ///
 /// Preserves exact error ordering and paired Vertex/Pixel `NYXIA_TRACE_D3D12` PSO diagnostics.
@@ -828,46 +983,32 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     let vs_words = vs_compiled.words;
     let ps_words = ps_compiled.words;
 
-    let mut vertices = Vec::new();
-    let mut per_instance_slots = Vec::new();
-    if d.input_layout.num_elements > 0 && !d.input_layout.input_element_descs.is_null() {
-        // SAFETY: Caller passes `num_elements` valid `D3D12_INPUT_ELEMENT_DESC` structs.
-        let elems = unsafe {
-            std::slice::from_raw_parts(
-                d.input_layout.input_element_descs,
-                d.input_layout.num_elements as usize,
-            )
-        };
-        let mut slot_offsets: HashMap<u32, u32> = HashMap::new();
-        for (idx, elem) in elems.iter().enumerate() {
-            let Some(vfmt) = dxgi_to_vertex_format(elem.format) else {
-                trace_graphics_pso_validation_failure(
-                    ordinal,
-                    vs_duration_us,
-                    vs_cache_hit,
-                    ps_duration_us,
-                    ps_cache_hit,
-                    "unsupported_vertex_format",
-                );
-                return Err(E_INVALIDARG);
+    let (vertices, per_instance_slots) =
+        if d.input_layout.num_elements > 0 && !d.input_layout.input_element_descs.is_null() {
+            // SAFETY: Caller passes `num_elements` valid `D3D12_INPUT_ELEMENT_DESC` structs.
+            let elems = unsafe {
+                std::slice::from_raw_parts(
+                    d.input_layout.input_element_descs,
+                    d.input_layout.num_elements as usize,
+                )
             };
-            let offset = if elem.aligned_byte_offset == D3D12_APPEND_ALIGNED_ELEMENT {
-                *slot_offsets.get(&elem.input_slot).unwrap_or(&0)
-            } else {
-                elem.aligned_byte_offset
-            };
-            slot_offsets.insert(elem.input_slot, offset + vertex_format_byte_size(vfmt));
-            if elem.input_slot_class == 1 && !per_instance_slots.contains(&elem.input_slot) {
-                per_instance_slots.push(elem.input_slot);
+            match unsafe { resolve_vertex_input_layout(elems, vs_bytes) } {
+                Ok(built) => (built.vertices, built.per_instance_slots),
+                Err(reason) => {
+                    trace_graphics_pso_validation_failure(
+                        ordinal,
+                        vs_duration_us,
+                        vs_cache_hit,
+                        ps_duration_us,
+                        ps_cache_hit,
+                        reason,
+                    );
+                    return Err(E_INVALIDARG);
+                }
             }
-            vertices.push(VertexElement::new(
-                idx as u32,
-                elem.input_slot,
-                offset,
-                vfmt,
-            ));
-        }
-    }
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
     let rt_count = (d.num_render_targets as usize).min(8);
     let mut render_targets = Vec::with_capacity(rt_count);
