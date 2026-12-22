@@ -7,7 +7,9 @@ use crate::types::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GPU_VIRTUAL_ADDRESS,
 };
+use gantry_host_api::DescriptorHeapId;
 use gantry_host_api::descriptor::{DescriptorKind, DescriptorRange};
+use gantry_host_api::pipeline::TableRange;
 use std::ffi::c_void;
 use std::mem::{align_of, size_of};
 use std::sync::Arc;
@@ -179,6 +181,48 @@ fn table_range_compatible(heap_ty: u32, kind: DescriptorKind) -> bool {
     }
 }
 
+/// Build host [`DescriptorRange`] entries matching [`crate::root_sig::coalesce_host_table_ranges`]
+/// for a descriptor table bound at `(host_heap, start_slot)`.
+///
+/// Validates that every declared range has a non-zero count compatible with `heap_ty`, coalesces
+/// via `coalesce_host_table_ranges` for exact element-for-element parity with host root-signature
+/// creation, computes cumulative slot offsets from `start_slot` without overflow, and bounds-checks
+/// every range against `heap_num_descriptors`. Returns `None` on any violation.
+pub(super) fn build_table_descriptor_ranges(
+    host_heap: DescriptorHeapId,
+    heap_ty: u32,
+    heap_num_descriptors: u32,
+    start_slot: u32,
+    ranges: &[TableRange],
+) -> Option<Vec<DescriptorRange>> {
+    if ranges.is_empty() || start_slot >= heap_num_descriptors {
+        return None;
+    }
+    for r in ranges {
+        if r.count == 0 || !table_range_compatible(heap_ty, r.kind) {
+            return None;
+        }
+    }
+    let host_ranges = crate::root_sig::coalesce_host_table_ranges(ranges);
+    if host_ranges.is_empty() {
+        return None;
+    }
+    let mut cursor = start_slot;
+    let mut desc_ranges = Vec::with_capacity(host_ranges.len());
+    for hr in &host_ranges {
+        if hr.count == 0 || !table_range_compatible(heap_ty, hr.kind) {
+            return None;
+        }
+        let next_cursor = cursor.checked_add(hr.count)?;
+        if next_cursor > heap_num_descriptors {
+            return None;
+        }
+        desc_ranges.push(DescriptorRange::new(host_heap, cursor, hr.count));
+        cursor = next_cursor;
+    }
+    Some(desc_ranges)
+}
+
 /// Validate and record a descriptor table binding.
 ///
 /// Invalid handles, heaps, parameter metadata, range kinds, or bounds return before any
@@ -220,26 +264,16 @@ pub(super) fn record_root_table(
     let Some(RootParamMeta::Table { ranges, .. }) = phase.params.get(param_index as usize) else {
         return;
     };
-    if ranges.is_empty() {
-        return;
-    }
-    let mut total = 0u32;
-    for r in ranges {
-        if r.count == 0 || !table_range_compatible(heap.desc.ty, r.kind) {
-            return;
-        }
-        let Some(next) = total.checked_add(r.count) else {
-            return;
-        };
-        total = next;
-    }
-    let Some(end_slot) = start_slot.checked_add(total) else {
+    let Some(desc_ranges) = build_table_descriptor_ranges(
+        host_heap,
+        heap.desc.ty,
+        heap.desc.num_descriptors,
+        start_slot,
+        ranges,
+    ) else {
         return;
     };
-    if end_slot > heap.desc.num_descriptors {
-        return;
-    }
-    let desc_ranges = vec![DescriptorRange::new(host_heap, start_slot, total)];
+    let xbox_ranges = obj.state.is_xbox.then(|| desc_ranges.clone());
     phase.tables.insert(
         param_index,
         BoundTable {
@@ -248,19 +282,27 @@ pub(super) fn record_root_table(
         },
     );
     phase.dirty = true;
-    if obj.state.is_xbox {
-        if !rec
-            .bound_table_ranges
-            .iter()
-            .any(|(h, s, c)| Arc::ptr_eq(h, &heap) && *s == start_slot && *c == total)
-        {
-            rec.bound_table_ranges
-                .push((Arc::clone(&heap), start_slot, total));
+    if let Some(sync_ranges) = xbox_ranges {
+        for range in &sync_ranges {
+            if !rec
+                .bound_table_ranges
+                .iter()
+                .any(|(h, s, c)| Arc::ptr_eq(h, &heap) && *s == range.first && *c == range.count)
+            {
+                rec.bound_table_ranges
+                    .push((Arc::clone(&heap), range.first, range.count));
+            }
         }
         drop(rec);
-        obj.state
-            .descriptors
-            .sync_heap_range(&*obj.state.host, &heap, start_slot, total, "table");
+        for range in &sync_ranges {
+            obj.state.descriptors.sync_heap_range(
+                &*obj.state.host,
+                &heap,
+                range.first,
+                range.count,
+                "table",
+            );
+        }
     }
 }
 

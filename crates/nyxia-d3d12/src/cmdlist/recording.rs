@@ -16,13 +16,16 @@ use gantry_host_api::command::{
     IndexBufferView, IndexFormat, IndirectArgs, LoadOp, Rect, RenderPassDesc, RootConstants,
     RootDescriptor, ScissorRect, StoreOp, TextureCopy, TextureResolve, VertexBufferView, Viewport,
 };
-use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorRange, SamplerDesc};
+use gantry_host_api::descriptor::{
+    BufferView, Descriptor, DescriptorKind, DescriptorRange, SamplerDesc,
+};
 use gantry_host_api::pipeline::{PrimitiveTopology, VertexElement};
 use gantry_host_api::resource::{BufferUsage, GpuAddress, ResourceState, SubresourceRange};
 use gantry_host_api::{
     BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, GpuError, GpuResult,
     GraphicsPipelineId, HostGpu, TextureId, TextureViewId,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -107,6 +110,49 @@ pub(super) enum ReplayOp {
 }
 
 impl ReplayOp {
+    /// Privacy-safe static command-list operation name for first-error attribution.
+    pub(super) const fn op_name(&self) -> &'static str {
+        match self {
+            ReplayOp::Barriers(_) => "ResourceBarrier",
+            ReplayOp::CopyBuffer(_) => "CopyBuffer",
+            ReplayOp::CopyTexture(_) => "CopyTexture",
+            ReplayOp::CopyBufferToTexture(_) => "CopyBufferToTexture",
+            ReplayOp::CopyTextureToBuffer(_) => "CopyTextureToBuffer",
+            ReplayOp::FillBuffer(_) => "FillBuffer",
+            ReplayOp::ClearColorTexture { .. } => "ClearUnorderedAccessView",
+            ReplayOp::ClearRenderTarget { .. } => "ClearRenderTargetView",
+            ReplayOp::ClearDepthStencil { .. } | ReplayOp::ClearDepthStencilPlanes { .. } => {
+                "ClearDepthStencilView"
+            }
+            ReplayOp::ResolveTexture(_) => "ResolveSubresource",
+            ReplayOp::BeginRenderPass { .. } => "BeginRenderPass",
+            ReplayOp::EndRenderPass => "EndRenderPass",
+            ReplayOp::SetDescriptorHeaps(_) => "SetDescriptorHeaps",
+            ReplayOp::BindGraphicsPipeline(_) | ReplayOp::BindComputePipeline(_) => {
+                "SetPipelineState"
+            }
+            ReplayOp::SetRootConstants { .. } => "SetRootConstants",
+            ReplayOp::SetRootDescriptor(_) => "SetRootDescriptor",
+            ReplayOp::SetDescriptorTable { .. } => "SetDescriptorTable",
+            ReplayOp::SetViewports(_) => "RSSetViewports",
+            ReplayOp::SetScissors(_) => "RSSetScissorRects",
+            ReplayOp::SetBlendFactor(_) => "OMSetBlendFactor",
+            ReplayOp::SetStencilReference(_) => "OMSetStencilRef",
+            ReplayOp::SetDepthBounds(_, _) => "OMSetDepthBounds",
+            ReplayOp::SetVertexBuffers { .. } => "IASetVertexBuffers",
+            ReplayOp::SetIndexBuffer(_) => "IASetIndexBuffer",
+            ReplayOp::Draw(_) => "DrawInstanced",
+            ReplayOp::DrawIndexed(_) => "DrawIndexedInstanced",
+            ReplayOp::Dispatch(_) => "Dispatch",
+            ReplayOp::DrawIndirect(_)
+            | ReplayOp::DrawIndexedIndirect(_)
+            | ReplayOp::DispatchIndirect(_)
+            | ReplayOp::DispatchIndirectEx(_)
+            | ReplayOp::DrawMeshTasksIndirect(_) => "ExecuteIndirect",
+            ReplayOp::DrawMeshTasks(_) => "DrawMeshTasks",
+        }
+    }
+
     pub(super) fn replay(&self, host: &dyn HostGpu, cmd: CommandListId) -> GpuResult<()> {
         match self {
             ReplayOp::Barriers(barriers) => host.barriers(cmd, barriers),
@@ -306,10 +352,62 @@ pub(super) fn ensure_table_ranges_written(
     Ok(())
 }
 
+fn heap_kind_token(heap_ty: u32) -> &'static str {
+    match heap_ty {
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV => "cbv_srv_uav",
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => "sampler",
+        _ => "other",
+    }
+}
+
+fn pso_param_table_diag(
+    pso_params: Option<&[RootParamMeta]>,
+    param: u32,
+) -> (Option<&'static str>, Option<usize>, Option<u64>) {
+    let Some(meta) = pso_params.and_then(|ps| ps.get(param as usize)) else {
+        return (None, None, None);
+    };
+    match meta {
+        RootParamMeta::Constants { .. } => (Some("constants"), None, None),
+        RootParamMeta::Cbv { .. } => (Some("cbv"), None, None),
+        RootParamMeta::Srv { .. } => (Some("srv"), None, None),
+        RootParamMeta::Uav { .. } => (Some("uav"), None, None),
+        RootParamMeta::ResourceHeap => (Some("res_heap"), None, None),
+        RootParamMeta::SamplerHeap => (Some("smp_heap"), None, None),
+        RootParamMeta::Table { ranges, .. } => {
+            let host_ranges = crate::root_sig::coalesce_host_table_ranges(ranges);
+            let total_descs: u64 = host_ranges
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(u64::from(r.count)));
+            let kind = if host_ranges.is_empty() {
+                "empty_table"
+            } else if host_ranges
+                .iter()
+                .all(|r| r.kind == DescriptorKind::Sampler)
+            {
+                "sampler_table"
+            } else if host_ranges
+                .iter()
+                .all(|r| r.kind != DescriptorKind::Sampler)
+            {
+                "cbv_srv_uav_table"
+            } else {
+                "mixed_table"
+            };
+            (Some(kind), Some(host_ranges.len()), Some(total_descs))
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PhaseRootState {
     pub(super) bound: bool,
     pub(super) params: Vec<RootParamMeta>,
+    /// Root-signature parameters from the currently bound PSO for this phase, when known.
+    ///
+    /// Preserved across `Set*RootSignature` (`clear`), cleared on `Reset`, `ClearState`, or
+    /// binding an unavailable PSO (`clear_all` / `pso_params = None`).
+    pub(super) pso_params: Option<Arc<Vec<RootParamMeta>>>,
     pub(super) constants: HashMap<u32, Vec<u32>>,
     pub(super) descriptors: HashMap<u32, (u64, u64)>,
     pub(super) tables: HashMap<u32, BoundTable>,
@@ -326,12 +424,29 @@ impl PhaseRootState {
         self.dirty = false;
     }
 
+    pub(super) fn clear_all(&mut self) {
+        self.clear();
+        self.pso_params = None;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn replay(
         &mut self,
         host: &dyn HostGpu,
         cmd: CommandListId,
         phase_name: &'static str,
         replay_ops: &mut Vec<ReplayOp>,
+    ) -> GpuResult<()> {
+        self.replay_with_bound_tables(host, cmd, phase_name, replay_ops, None)
+    }
+
+    pub(super) fn replay_with_bound_tables(
+        &mut self,
+        host: &dyn HostGpu,
+        cmd: CommandListId,
+        phase_name: &'static str,
+        replay_ops: &mut Vec<ReplayOp>,
+        mut bound_table_ranges: Option<&mut Vec<(Arc<HeapEntry>, u32, u32)>>,
     ) -> GpuResult<()> {
         let mut first_err: Option<gantry_host_api::GpuError> = None;
         for (&param, words) in &self.constants {
@@ -374,30 +489,86 @@ impl PhaseRootState {
                 }
             }
         }
+        let pso_params = self.pso_params.as_deref().map(Vec::as_slice);
         for (&param, bound) in &self.tables {
-            if let Err(e) = ensure_table_ranges_written(host, &bound.heap, &bound.ranges) {
-                crate::trace::trace_cmdlist_root_flush_err(
+            let effective_ranges: Cow<'_, [DescriptorRange]> = if let Some(RootParamMeta::Table {
+                ranges: pso_ranges,
+                ..
+            }) =
+                pso_params.and_then(|ps| ps.get(param as usize))
+                && let (Some(host_heap), Some(first_range)) =
+                    (bound.heap.host_heap, bound.ranges.first())
+                && let Some(adapted) = super::roots::build_table_descriptor_ranges(
+                    host_heap,
+                    bound.heap.desc.ty,
+                    bound.heap.desc.num_descriptors,
+                    first_range.first,
+                    pso_ranges,
+                ) {
+                if adapted == bound.ranges {
+                    Cow::Borrowed(&bound.ranges)
+                } else {
+                    if let Some(tracked) = bound_table_ranges.as_deref_mut()
+                        && !tracked.is_empty()
+                    {
+                        for range in &adapted {
+                            if !tracked.iter().any(|(h, s, c)| {
+                                Arc::ptr_eq(h, &bound.heap)
+                                    && *s == range.first
+                                    && *c == range.count
+                            }) {
+                                tracked.push((Arc::clone(&bound.heap), range.first, range.count));
+                            }
+                        }
+                    }
+                    Cow::Owned(adapted)
+                }
+            } else {
+                Cow::Borrowed(&bound.ranges)
+            };
+            let make_table_diag = || {
+                let bound_descs: u64 = effective_ranges
+                    .iter()
+                    .fold(0u64, |acc, r| acc.saturating_add(u64::from(r.count)));
+                let (pso_kind, pso_ranges, pso_descs) = pso_param_table_diag(pso_params, param);
+                crate::trace::RootFlushTableDiag {
+                    heap_kind: heap_kind_token(bound.heap.desc.ty),
+                    bound_ranges: effective_ranges.len(),
+                    bound_descs,
+                    pso_kind,
+                    pso_ranges,
+                    pso_descs,
+                }
+            };
+            if let Err(e) =
+                ensure_table_ranges_written(host, &bound.heap, effective_ranges.as_ref())
+            {
+                let diag = make_table_diag();
+                crate::trace::trace_cmdlist_root_flush_table_err(
                     phase_name,
-                    "table",
                     param,
                     crate::trace::classify_host_pipeline_error(&e),
+                    &diag,
                 );
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
                 continue;
             }
-            match host.set_descriptor_table(cmd, DescriptorTable::new(param, &bound.ranges)) {
+            match host
+                .set_descriptor_table(cmd, DescriptorTable::new(param, effective_ranges.as_ref()))
+            {
                 Ok(()) => replay_ops.push(ReplayOp::SetDescriptorTable {
                     parameter: param,
-                    ranges: bound.ranges.clone(),
+                    ranges: effective_ranges.into_owned(),
                 }),
                 Err(e) => {
-                    crate::trace::trace_cmdlist_root_flush_err(
+                    let diag = make_table_diag();
+                    crate::trace::trace_cmdlist_root_flush_table_err(
                         phase_name,
-                        "table",
                         param,
                         crate::trace::classify_host_pipeline_error(&e),
+                        &diag,
                     );
                     if first_err.is_none() {
                         first_err = Some(e);
@@ -518,6 +689,7 @@ pub(super) struct Recording {
     pub(super) index_buffer: Option<IndexBufferView>,
     pub(super) guest_index_buffer: Option<(IndexBufferView, D3D12_INDEX_BUFFER_VIEW)>,
     pub(super) last_error: Option<gantry_host_api::GpuError>,
+    pub(super) last_error_op: Option<&'static str>,
     /// Last validated slot-131 scalar flag pair, or `None` after creation/reset/clear.
     pub(super) ext_slot_131: Option<(u32, u32)>,
     /// Last validated slot-132 scalar flag word, or `None` after creation/reset/clear.
@@ -531,6 +703,15 @@ pub(super) struct Recording {
 impl Recording {
     pub(super) fn active_segment(&self) -> Option<&Segment> {
         self.segments.last()
+    }
+
+    pub(super) fn record_err_for(&mut self, op: &'static str, res: GpuResult<()>) {
+        if let Err(e) = res {
+            if self.last_error.is_none() {
+                self.last_error = Some(e);
+                self.last_error_op = Some(op);
+            }
+        }
     }
 
     pub(super) fn record_err(&mut self, res: GpuResult<()>) {
@@ -547,12 +728,22 @@ impl Recording {
         }
     }
 
-    pub(super) fn record_op(&mut self, res: GpuResult<()>, op: ReplayOp) {
+    pub(super) fn record_op_for(
+        &mut self,
+        op_name: &'static str,
+        res: GpuResult<()>,
+        op: ReplayOp,
+    ) {
         if res.is_ok() {
             self.push_replay_op(op);
         } else {
-            self.record_err(res);
+            self.record_err_for(op_name, res);
         }
+    }
+
+    pub(super) fn record_op(&mut self, res: GpuResult<()>, op: ReplayOp) {
+        let op_name = op.op_name();
+        self.record_op_for(op_name, res, op);
     }
 
     pub(super) fn flush_graphics_root(
@@ -567,7 +758,13 @@ impl Recording {
             return Ok(());
         }
         let mut ops = Vec::new();
-        let res = self.graphics_root.replay(host, cmd, "graphics", &mut ops);
+        let res = self.graphics_root.replay_with_bound_tables(
+            host,
+            cmd,
+            "graphics",
+            &mut ops,
+            Some(&mut self.bound_table_ranges),
+        );
         if let Some(seg) = self.segments.last_mut() {
             seg.replay_ops.extend(ops);
         }
@@ -575,7 +772,7 @@ impl Recording {
             Ok(()) => Ok(()),
             Err(e) => {
                 let reason = crate::trace::classify_host_pipeline_error(&e);
-                self.record_err(Err(e));
+                self.record_err_for("FlushGraphicsRoot", Err(e));
                 Err(reason)
             }
         }
@@ -593,7 +790,13 @@ impl Recording {
             return Ok(());
         }
         let mut ops = Vec::new();
-        let res = self.compute_root.replay(host, cmd, "compute", &mut ops);
+        let res = self.compute_root.replay_with_bound_tables(
+            host,
+            cmd,
+            "compute",
+            &mut ops,
+            Some(&mut self.bound_table_ranges),
+        );
         if let Some(seg) = self.segments.last_mut() {
             seg.replay_ops.extend(ops);
         }
@@ -601,7 +804,7 @@ impl Recording {
             Ok(()) => Ok(()),
             Err(e) => {
                 let reason = crate::trace::classify_host_pipeline_error(&e);
-                self.record_err(Err(e));
+                self.record_err_for("FlushComputeRoot", Err(e));
                 Err(reason)
             }
         }
@@ -616,12 +819,16 @@ impl Recording {
             Ok(pipe_id) => {
                 if self.bound_graphics_variant != Some(pipe_id) {
                     let r = host.bind_graphics_pipeline(cmd, pipe_id);
-                    self.record_op(r, ReplayOp::BindGraphicsPipeline(pipe_id));
+                    self.record_op_for(
+                        "SetPipelineState",
+                        r,
+                        ReplayOp::BindGraphicsPipeline(pipe_id),
+                    );
                     self.bound_graphics_variant = Some(pipe_id);
                     self.graphics_root.dirty = true;
                 }
             }
-            Err(e) => self.record_err(Err(e)),
+            Err(e) => self.record_err_for("SetPipelineState", Err(e)),
         }
     }
 
@@ -673,13 +880,13 @@ impl Recording {
                 let seg_id = seg.id;
                 seg.ended = true;
                 let r = host.end_command_list(seg_id);
-                self.record_err(r);
+                self.record_err_for("EndCommandList", r);
             }
         }
         match host.create_command_list(wanted) {
             Ok(id) => {
                 if let Err(e) = host.begin_command_list(id) {
-                    self.record_err(Err(e));
+                    self.record_err_for("BeginCommandList", Err(e));
                     host.destroy_command_list(id);
                     return None;
                 }
@@ -696,7 +903,7 @@ impl Recording {
                         let heaps = self.descriptor_heaps.clone();
                         self.push_replay_op(ReplayOp::SetDescriptorHeaps(heaps));
                     } else {
-                        self.record_err(r);
+                        self.record_err_for("SetDescriptorHeaps", r);
                     }
                 }
                 match wanted {
@@ -717,7 +924,7 @@ impl Recording {
                                 let vps = self.viewports.clone();
                                 self.push_replay_op(ReplayOp::SetViewports(vps));
                             } else {
-                                self.record_err(r);
+                                self.record_err_for("RSSetViewports", r);
                             }
                         }
                         if !self.scissors.is_empty() {
@@ -726,7 +933,7 @@ impl Recording {
                                 let scs = self.scissors.clone();
                                 self.push_replay_op(ReplayOp::SetScissors(scs));
                             } else {
-                                self.record_err(r);
+                                self.record_err_for("RSSetScissorRects", r);
                             }
                         }
                         self.replay_dynamic_om_state(host, id);
@@ -748,7 +955,7 @@ impl Recording {
                             seg.replay_ops.extend(ok_vbs);
                         }
                         if let Some(e) = vb_err {
-                            self.record_err(Err(e));
+                            self.record_err_for("IASetVertexBuffers", Err(e));
                         }
                         if let Some(ib) = self.index_buffer {
                             let r = host.set_index_buffer(id, ib);
@@ -760,7 +967,7 @@ impl Recording {
                 Some(id)
             }
             Err(e) => {
-                self.record_err(Err(e));
+                self.record_err_for("CreateCommandList", Err(e));
                 None
             }
         }
@@ -804,7 +1011,7 @@ impl Recording {
                 desc = desc.with_depth(d);
             }
             if let Err(e) = host.begin_render_pass(cmd, &desc) {
-                self.record_err(Err(e));
+                self.record_err_for("BeginRenderPass", Err(e));
                 return None;
             }
             self.push_replay_op(ReplayOp::BeginRenderPass {
@@ -820,7 +1027,7 @@ impl Recording {
                     let vps = self.viewports.clone();
                     self.push_replay_op(ReplayOp::SetViewports(vps));
                 } else {
-                    self.record_err(r);
+                    self.record_err_for("RSSetViewports", r);
                 }
             }
             if !self.scissors.is_empty() {
@@ -829,7 +1036,7 @@ impl Recording {
                     let scs = self.scissors.clone();
                     self.push_replay_op(ReplayOp::SetScissors(scs));
                 } else {
-                    self.record_err(r);
+                    self.record_err_for("RSSetScissorRects", r);
                 }
             }
             self.replay_dynamic_om_state(host, cmd);
@@ -1092,7 +1299,7 @@ impl Recording {
                     views: vec![orig_vb],
                 });
             } else {
-                self.record_err(restore_res);
+                self.record_err_for("IASetVertexBuffers", restore_res);
             }
         }
 
@@ -1410,7 +1617,7 @@ impl Recording {
                     if restore_res.is_ok() {
                         self.push_replay_op(ReplayOp::SetIndexBuffer(orig_ib));
                     } else {
-                        self.record_err(restore_res);
+                        self.record_err_for("IASetIndexBuffer", restore_res);
                     }
                 }
                 res

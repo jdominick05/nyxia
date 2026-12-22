@@ -18,6 +18,7 @@ use crate::com::{
     ComImpl, ComObject, ComPtr, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT,
     IID_ID3D12PAGEABLE, IID_ID3D12PIPELINE_STATE, IUnknownVtbl, S_OK, unknown_vtbl,
 };
+use crate::root_sig::RootParamMeta;
 use crate::trace::{
     PsoTraceStage, record_vertex_subgroup_fallback, trace_pso_vertex_subgroup_fallback,
 };
@@ -287,6 +288,11 @@ pub struct PipelineState {
     pub host: Arc<dyn HostGpu>,
     /// Pipeline handle/template.
     pub kind: PipelineKind,
+    /// Root-signature parameter metadata the PSO was created with, when known.
+    ///
+    /// Retained so deferred descriptor-table flushes stay aligned with the bound pipeline's
+    /// declared table layout and can report scalar mismatch diagnostics.
+    pub(crate) root_params: Option<Arc<Vec<RootParamMeta>>>,
 }
 
 impl Drop for PipelineState {
@@ -346,6 +352,25 @@ pub fn new_compute_pipeline(
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             kind: PipelineKind::Compute(id),
+            root_params: None,
+        },
+    )
+}
+
+/// Wrap a [`ComputePipelineId`] together with its root-signature parameter metadata in an
+/// `ID3D12PipelineState` COM object.
+pub fn new_compute_pipeline_with_root_params(
+    host: Arc<dyn HostGpu>,
+    id: ComputePipelineId,
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
+    ComObject::new(
+        &PSO_VTBL,
+        PipelineState {
+            inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            host,
+            kind: PipelineKind::Compute(id),
+            root_params: Some(Arc::new(root_params)),
         },
     )
 }
@@ -361,6 +386,25 @@ pub fn new_graphics_pipeline(
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             kind: PipelineKind::Graphics(Arc::new(template)),
+            root_params: None,
+        },
+    )
+}
+
+/// Wrap a [`GraphicsPipelineTemplate`] together with its root-signature parameter metadata in an
+/// `ID3D12PipelineState` COM object.
+pub fn new_graphics_pipeline_with_root_params(
+    host: Arc<dyn HostGpu>,
+    template: GraphicsPipelineTemplate,
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
+    ComObject::new(
+        &PSO_VTBL,
+        PipelineState {
+            inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            host,
+            kind: PipelineKind::Graphics(Arc::new(template)),
+            root_params: Some(Arc::new(root_params)),
         },
     )
 }
@@ -376,6 +420,7 @@ pub fn new_unavailable_pipeline(
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             kind: PipelineKind::Unavailable(info),
+            root_params: None,
         },
     )
 }

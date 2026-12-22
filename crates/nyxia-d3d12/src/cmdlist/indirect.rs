@@ -358,7 +358,7 @@ fn execute_single_arg_graphics(
                 max_command_count,
                 has_count_buffer,
             );
-            rec.record_err(Err(e));
+            rec.record_err_for("ExecuteIndirect", Err(e));
         }
     }
 }
@@ -448,7 +448,7 @@ fn execute_single_arg_dispatch(
                     max_command_count,
                     false,
                 );
-                rec.record_err(Err(e));
+                rec.record_err_for("ExecuteIndirect", Err(e));
             }
         }
         return;
@@ -548,7 +548,7 @@ fn execute_single_arg_dispatch(
                             max_command_count,
                             false,
                         );
-                        rec.record_err(Err(e));
+                        rec.record_err_for("ExecuteIndirect", Err(e));
                         return;
                     }
                 }
@@ -570,7 +570,7 @@ fn execute_single_arg_dispatch(
                 max_command_count,
                 has_count_buffer,
             );
-            rec.record_err(Err(e));
+            rec.record_err_for("ExecuteIndirect", Err(e));
         }
     }
 }
@@ -1029,7 +1029,7 @@ fn execute_multi_arg_cpu_expanded(
                                 max_command_count,
                                 false,
                             );
-                            rec.record_err(Err(e));
+                            rec.record_err_for("ExecuteIndirect", Err(e));
                             return;
                         }
                     }
@@ -1389,7 +1389,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
             .recording
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .record_err(Err(e));
+            .record_err_for("ExecuteIndirect", Err(e));
         return;
     }
     if let Some((cnt_inner, _)) = count_info
@@ -1405,7 +1405,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
             .recording
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .record_err(Err(e));
+            .record_err_for("ExecuteIndirect", Err(e));
         return;
     }
 
@@ -1483,7 +1483,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                 .recording
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .record_err(Err(e));
+                .record_err_for("ExecuteIndirect", Err(e));
             return;
         }
     };
@@ -1534,7 +1534,7 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
                     .recording
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .record_err(Err(e));
+                    .record_err_for("ExecuteIndirect", Err(e));
                 return;
             }
         };

@@ -426,7 +426,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
             );
         }
     }
-    rec.record_err(r);
+    rec.record_err_for("DrawInstanced", r);
 }
 }
 
@@ -572,7 +572,7 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
             );
         }
     }
-    rec.record_err(r);
+    rec.record_err_for("DrawIndexedInstanced", r);
 }
 }
 
@@ -639,7 +639,7 @@ pub(super) unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u
             );
         }
     }
-    rec.record_err(r);
+    rec.record_err_for("Dispatch", r);
 }
 }
 nyxia_guest_fn! {
@@ -704,7 +704,7 @@ pub(super) unsafe extern "win64" fn cmd_rs_set_viewports(
                 let vps = rec.viewports.clone();
                 rec.push_replay_op(ReplayOp::SetViewports(vps));
             } else {
-                rec.record_err(r);
+                rec.record_err_for("RSSetViewports", r);
             }
         }
     }
@@ -751,7 +751,7 @@ pub(super) unsafe extern "win64" fn cmd_rs_set_scissor_rects(
                 let scs = rec.scissors.clone();
                 rec.push_replay_op(ReplayOp::SetScissors(scs));
             } else {
-                rec.record_err(r);
+                rec.record_err_for("RSSetScissorRects", r);
             }
         }
     }
@@ -832,17 +832,19 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
         PipelineKind::Compute(id) => {
             let id = *id;
             rec.unavailable_compute_pso = None;
+            rec.compute_root.pso_params = pso.state.root_params.clone();
             if rec.compute_pso != Some(id) {
                 rec.compute_pso = Some(id);
                 rec.compute_root.dirty = true;
             }
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Compute) {
                 let r = obj.state.host.bind_compute_pipeline(cmd, id);
-                rec.record_op(r, ReplayOp::BindComputePipeline(id));
+                rec.record_op_for("SetPipelineState", r, ReplayOp::BindComputePipeline(id));
             }
         }
         PipelineKind::Graphics(tmpl) => {
             rec.unavailable_graphics_pso = None;
+            rec.graphics_root.pso_params = pso.state.root_params.clone();
             let changed = !rec
                 .graphics_pso
                 .as_ref()
@@ -860,10 +862,12 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             PsoTraceStage::Compute => {
                 rec.unavailable_compute_pso = Some(*info);
                 rec.compute_pso = None;
+                rec.compute_root.pso_params = None;
             }
             PsoTraceStage::Vertex | PsoTraceStage::Pixel => {
                 rec.unavailable_graphics_pso = Some(*info);
                 rec.graphics_pso = None;
+                rec.graphics_root.pso_params = None;
                 rec.bound_graphics_variant = None;
             }
         },

@@ -82,24 +82,60 @@ pub fn trace_cmdlist_execute_indirect(max_command_count: u32, has_count_buffer: 
     );
 }
 
+static CMDLIST_LIFECYCLE_ERROR_EMITTED: AtomicU32 = AtomicU32::new(0);
+
 /// Pure formatter for a command-list lifecycle (`Close`/`Reset`) error trace line.
 #[must_use]
 pub fn format_cmdlist_lifecycle_error_trace(op: &'static str, reason: &'static str) -> String {
     format!("[nyxia-d3d12] cmdlist_lifecycle_error op={op} reason={reason}")
 }
 
+/// Pure formatter for a command-list lifecycle (`Close`/`Reset`) error trace line with an
+/// optional originating command-list operation label (`first_op`).
+///
+/// Accepts only static tokens; never formats pointers, guest addresses, or paths.
+#[must_use]
+pub fn format_cmdlist_lifecycle_error_with_first_op_trace(
+    op: &'static str,
+    reason: &'static str,
+    first_op: Option<&'static str>,
+) -> String {
+    match first_op {
+        Some(src_op) => {
+            format!(
+                "[nyxia-d3d12] cmdlist_lifecycle_error op={op} reason={reason} first_op={src_op}"
+            )
+        }
+        None => format_cmdlist_lifecycle_error_trace(op, reason),
+    }
+}
+
 /// Emit one command-list lifecycle error trace line (capped at 16 per process).
 ///
 /// The disabled path returns before formatting, touching atomics, or allocating.
 pub fn trace_cmdlist_lifecycle_error(op: &'static str, reason: &'static str) {
+    trace_cmdlist_lifecycle_error_with_first_op(op, reason, None);
+}
+
+/// Emit one command-list lifecycle error trace line with optional `first_op` attribution
+/// (sharing the 16-line process-wide cap with [`trace_cmdlist_lifecycle_error`]).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_lifecycle_error_with_first_op(
+    op: &'static str,
+    reason: &'static str,
+    first_op: Option<&'static str>,
+) {
     if !d3d12_trace_enabled() {
         return;
     }
-    static EMITTED: AtomicU32 = AtomicU32::new(0);
-    if EMITTED.fetch_add(1, Ordering::Relaxed) >= CMDLIST_TRACE_CAP {
+    if !take_saturating_trace_budget(&CMDLIST_LIFECYCLE_ERROR_EMITTED, CMDLIST_TRACE_CAP) {
         return;
     }
-    eprintln!("{}", format_cmdlist_lifecycle_error_trace(op, reason));
+    eprintln!(
+        "{}",
+        format_cmdlist_lifecycle_error_with_first_op_trace(op, reason, first_op)
+    );
 }
 
 /// Pure formatter for a render-target lifecycle event trace line.
@@ -528,6 +564,28 @@ pub fn trace_cmdlist_rt_rejected(
     );
 }
 
+static CMDLIST_ROOT_FLUSH_ERR_EMITTED: AtomicU32 = AtomicU32::new(0);
+
+/// Privacy-safe scalar diagnostic details for a failed descriptor-table root flush.
+///
+/// Holds only static kind tokens and scalar range/descriptor counts; never stores pointers,
+/// guest addresses, heap IDs, or paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootFlushTableDiag {
+    /// Bound descriptor heap kind (`"cbv_srv_uav"`, `"sampler"`, or `"other"`).
+    pub heap_kind: &'static str,
+    /// Number of host `DescriptorRange` entries passed to `set_descriptor_table`.
+    pub bound_ranges: usize,
+    /// Sum of descriptor counts across `bound_ranges`.
+    pub bound_descs: u64,
+    /// Parameter kind declared on the bound pipeline's root signature at this index, if known.
+    pub pso_kind: Option<&'static str>,
+    /// Coalesced host range count declared on the bound pipeline's root signature, if a table.
+    pub pso_ranges: Option<usize>,
+    /// Total descriptor count declared on the bound pipeline's root signature, if a table.
+    pub pso_descs: Option<u64>,
+}
+
 /// Pure formatter for a deferred root-flush error trace line.
 ///
 /// Accepts only static phase/op/reason tokens and a scalar parameter index; never formats
@@ -544,6 +602,37 @@ pub fn format_cmdlist_root_flush_err_trace(
     )
 }
 
+/// Pure formatter for a deferred descriptor-table root-flush error trace line enriched with
+/// privacy-safe scalar heap/range/PSO shape details.
+#[must_use]
+pub fn format_cmdlist_root_flush_table_err_trace(
+    phase: &'static str,
+    param: u32,
+    reason: &'static str,
+    diag: &RootFlushTableDiag,
+) -> String {
+    let mut out = format!(
+        "[nyxia-d3d12] cmdlist_root_flush_err phase={phase} op=table param={param} reason={reason} heap_kind={} bound_ranges={} bound_descs={} pso_kind={}",
+        diag.heap_kind,
+        diag.bound_ranges,
+        diag.bound_descs,
+        diag.pso_kind.unwrap_or("none"),
+    );
+    match diag.pso_ranges {
+        Some(n) => {
+            let _ = write!(&mut out, " pso_ranges={n}");
+        }
+        None => out.push_str(" pso_ranges=none"),
+    }
+    match diag.pso_descs {
+        Some(n) => {
+            let _ = write!(&mut out, " pso_descs={n}");
+        }
+        None => out.push_str(" pso_descs=none"),
+    }
+    out
+}
+
 /// Emit one deferred root-flush error trace line (capped at 16 total per process).
 ///
 /// The disabled path returns before formatting, touching atomics, or allocating.
@@ -556,13 +645,40 @@ pub fn trace_cmdlist_root_flush_err(
     if !d3d12_trace_enabled() {
         return;
     }
-    static EMITTED: AtomicU32 = AtomicU32::new(0);
-    if !take_saturating_trace_budget(&EMITTED, CMDLIST_ROOT_FLUSH_ERR_TRACE_CAP) {
+    if !take_saturating_trace_budget(
+        &CMDLIST_ROOT_FLUSH_ERR_EMITTED,
+        CMDLIST_ROOT_FLUSH_ERR_TRACE_CAP,
+    ) {
         return;
     }
     eprintln!(
         "{}",
         format_cmdlist_root_flush_err_trace(phase, op, param, reason)
+    );
+}
+
+/// Emit one deferred descriptor-table root-flush error trace line with scalar shape details
+/// (sharing the 16-line process-wide cap with [`trace_cmdlist_root_flush_err`]).
+///
+/// The disabled path returns before formatting, touching atomics, or allocating.
+pub fn trace_cmdlist_root_flush_table_err(
+    phase: &'static str,
+    param: u32,
+    reason: &'static str,
+    diag: &RootFlushTableDiag,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    if !take_saturating_trace_budget(
+        &CMDLIST_ROOT_FLUSH_ERR_EMITTED,
+        CMDLIST_ROOT_FLUSH_ERR_TRACE_CAP,
+    ) {
+        return;
+    }
+    eprintln!(
+        "{}",
+        format_cmdlist_root_flush_table_err_trace(phase, param, reason, diag)
     );
 }
 
