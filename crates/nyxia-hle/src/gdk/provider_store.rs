@@ -29,8 +29,7 @@ pub const STORE_SKU_ID_SIZE: usize = 18;
 pub const TRIAL_UNIQUE_ID_MAX_SIZE: usize = 64;
 /// Maximum buffer size for `XStoreAddonLicense::in_app_offer_token` (64 bytes).
 pub const IN_APP_OFFER_TOKEN_MAX_SIZE: usize = 64;
-/// Maximum buffer size for a package identifier string including NUL (33 bytes).
-pub const XPACKAGE_IDENTIFIER_MAX_LENGTH: usize = 33;
+pub use super::common::XPACKAGE_IDENTIFIER_MAX_LENGTH;
 /// Buffer size for a short 4-character SKU identifier including NUL (`"0001\0"` / `"DISC\0"`).
 ///
 /// Public `docs.xbox.com` documentation declares `char licensableSku[SKU_ID_SIZE]`

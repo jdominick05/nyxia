@@ -6,12 +6,13 @@ use super::async_ops::{
 };
 use super::common::{
     E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_XDISPLAY_PROVIDER, IID_XGAME_PROVIDER,
-    IID_XGAMESAVE_PROVIDER, IID_XNETWORKING_PROVIDER, IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER,
-    IID_XSPEECH_PROVIDER, IID_XSTORE_DURABLES, IID_XSTORE_PROVIDER, IID_XSYSTEM_PROVIDER,
-    IID_XUSER_DEVICE, IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER, PROVIDER_XASYNC, PROVIDER_XDISPLAY,
-    PROVIDER_XGAME, PROVIDER_XGAMESAVE, PROVIDER_XNETWORKING, PROVIDER_XPERSISTENT_LOCAL_STORAGE,
-    PROVIDER_XSPEECH, PROVIDER_XSTORE, PROVIDER_XSYSTEM, PROVIDER_XUSER, PROVIDER_XUSER_DEVICE,
-    S_OK, format_mixed_endian_guid,
+    IID_XGAMESAVE_PROVIDER, IID_XNETWORKING_PROVIDER, IID_XPACKAGE_PROVIDER,
+    IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER, IID_XSPEECH_PROVIDER, IID_XSTORE_DURABLES,
+    IID_XSTORE_PROVIDER, IID_XSYSTEM_PROVIDER, IID_XUSER_DEVICE, IID_XUSER_GAMERTAG,
+    IID_XUSER_PROVIDER, PROVIDER_XASYNC, PROVIDER_XDISPLAY, PROVIDER_XGAME, PROVIDER_XGAMESAVE,
+    PROVIDER_XNETWORKING, PROVIDER_XPACKAGE, PROVIDER_XPERSISTENT_LOCAL_STORAGE, PROVIDER_XSPEECH,
+    PROVIDER_XSTORE, PROVIDER_XSYSTEM, PROVIDER_XUSER, PROVIDER_XUSER_DEVICE, S_OK,
+    format_mixed_endian_guid,
 };
 use super::provider_async::{XAsyncProviderObject, xasync_provider_vtbl};
 use super::provider_display::{
@@ -34,6 +35,21 @@ use super::provider_gamesave::{
     win64_xgame_save_submit_blob_delete, win64_xgame_save_submit_blob_write,
     win64_xgame_save_submit_update, win64_xgame_save_submit_update_async,
     win64_xgame_save_submit_update_result, xgame_save_provider_vtbl,
+};
+use super::provider_package::{
+    XPackageProviderObject, win64_xpackage_change_chunk_install_order,
+    win64_xpackage_close_installation_monitor_handle, win64_xpackage_close_mount_handle,
+    win64_xpackage_create_installation_monitor, win64_xpackage_enumerate_packages,
+    win64_xpackage_estimate_download_size, win64_xpackage_find_chunk_availability,
+    win64_xpackage_get_current_process_package_identifier,
+    win64_xpackage_get_installation_progress, win64_xpackage_get_mount_path,
+    win64_xpackage_get_mount_path_size, win64_xpackage_install_chunks_async,
+    win64_xpackage_install_chunks_result, win64_xpackage_is_packaged_process,
+    win64_xpackage_mount_with_ui_async, win64_xpackage_mount_with_ui_result,
+    win64_xpackage_register_installation_progress_changed, win64_xpackage_uninstall_chunks,
+    win64_xpackage_unregister_installation_progress_changed,
+    win64_xpackage_unregister_package_installed, win64_xpackage_update_installation_monitor,
+    xpackage_provider_vtbl,
 };
 use super::provider_speech::{
     XSpeechProviderObject, win64_xspeech_synthesizer_close_handle,
@@ -220,6 +236,15 @@ pub unsafe extern "win64" fn win64_query_api_impl(
         {
             let obj = Box::new(XGameSaveProviderObject {
                 lp_vtbl: xgame_save_provider_vtbl(),
+                refcount: AtomicU32::new(1),
+            });
+            Box::into_raw(obj) as *mut c_void
+        }
+        (PROVIDER_XPACKAGE, iid)
+            if iid == IID_XPACKAGE_PROVIDER || iid == PROVIDER_XPACKAGE || iid == IID_IUNKNOWN =>
+        {
+            let obj = Box::new(XPackageProviderObject {
+                lp_vtbl: xpackage_provider_vtbl(),
                 refcount: AtomicU32::new(1),
             });
             Box::into_raw(obj) as *mut c_void
@@ -646,6 +671,112 @@ pub fn register_gdk_exports(registry: &mut ExportRegistry) {
         gdk,
         "XGameSaveSubmitUpdateResult",
         win64_xgame_save_submit_update_result as *const () as usize,
+    );
+
+    registry.register_fn(
+        gdk,
+        "XPackageGetCurrentProcessPackageIdentifier",
+        win64_xpackage_get_current_process_package_identifier as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageIsPackagedProcess",
+        win64_xpackage_is_packaged_process as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageCreateInstallationMonitor",
+        win64_xpackage_create_installation_monitor as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageCloseInstallationMonitorHandle",
+        win64_xpackage_close_installation_monitor_handle as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageGetInstallationProgress",
+        win64_xpackage_get_installation_progress as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageUpdateInstallationMonitor",
+        win64_xpackage_update_installation_monitor as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageRegisterInstallationProgressChanged",
+        win64_xpackage_register_installation_progress_changed as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageUnregisterInstallationProgressChanged",
+        win64_xpackage_unregister_installation_progress_changed as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageFindChunkAvailability",
+        win64_xpackage_find_chunk_availability as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageChangeChunkInstallOrder",
+        win64_xpackage_change_chunk_install_order as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageInstallChunksAsync",
+        win64_xpackage_install_chunks_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageInstallChunksResult",
+        win64_xpackage_install_chunks_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageEstimateDownloadSize",
+        win64_xpackage_estimate_download_size as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageUninstallChunks",
+        win64_xpackage_uninstall_chunks as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageGetMountPathSize",
+        win64_xpackage_get_mount_path_size as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageGetMountPath",
+        win64_xpackage_get_mount_path as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageCloseMountHandle",
+        win64_xpackage_close_mount_handle as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageUnregisterPackageInstalled",
+        win64_xpackage_unregister_package_installed as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageMountWithUiAsync",
+        win64_xpackage_mount_with_ui_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageMountWithUiResult",
+        win64_xpackage_mount_with_ui_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XPackageEnumeratePackages",
+        win64_xpackage_enumerate_packages as *const () as usize,
     );
 
     registry.register_fn(
