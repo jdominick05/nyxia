@@ -99,7 +99,7 @@ Decompresses to:
 Each `ManifestEntry`:
 
 | Field | Size | Type | Description |
-|---|---:|---|---|---|
+|---|---:|---|---|
 | `entry_kind` | 1 | `u8` | `0 = File`, `1 = Directory`, `2 = Whiteout` |
 | `attributes` | 4 | `u32` | Platform-neutral attribute bits |
 | `file_size` | 8 | `u64` | Uncompressed size in bytes (`0` for `Directory` / `Whiteout`) |
@@ -145,3 +145,27 @@ All `u64` fields are naturally 8-byte aligned.
 | `0x50` | 4 | `u32` | `footer_crc32c` | Castagnoli CRC-32C (`0x82F63B78`) over footer bytes `0x00..0x50` (bytes `0..80`) |
 | `0x54` | 4 | `u32` | `reserved` | Must be `0` |
 | `0x58` | 8 | `[u8; 8]` | `footer_magic` | `b"DVZS\x00\x01\x00\x00"` (`44 56 5A 53 00 01 00 00`) |
+
+---
+
+## 8. Runtime Chunk Cache (`nyxia-vfs`)
+
+`SzvdReader` maintains a bounded, thread-safe, **single-flight** in-memory cache of decompressed chunks (`crates/nyxia-vfs/src/chunk_cache.rs`) so concurrent readers coalesce misses on the same chunk instead of decompressing it multiple times:
+
+- **Default budget:** **`384 MiB`** per `SzvdReader` (`DEFAULT_CHUNK_CACHE_BYTES`).
+- **Environment override:** Set **`NYXIA_VFS_CHUNK_CACHE_MB`** to an integer value in MiB (`0` disables caching; values above `4096` are clamped to `4096 MiB`). Unset, empty, or malformed values fall back to the `384 MiB` default.
+- **Statistics:** `ChunkCacheStats` exposes `hits`, `misses`, `coalesced`, `loads`, `decompressions`, `evictions`, `bytes_used`, `max_bytes`, and `cached_chunks`.
+
+---
+
+## 9. `nyxia-pack` CLI Summary
+
+All subcommands support `-q` / `--quiet` to suppress live progress output on `stderr`:
+
+| Subcommand | Options | Description |
+|---|---|---|
+| `pack <input_dir> -o <output>` | `--chunk-kib <64\|128\|256>` (default `128`), `--level <1..=19>` (default `3`), `--align-4k`, `--threads <N>` | Pack a directory tree into a base `.szvd` v1 container. |
+| `delta --base <base> <updated_dir> -o <output>` | `--level <1..=19>` (default `3`), `--threads <N>` | Create a delta overlay `.szvd` against an existing base container. |
+| `verify <file>` | `--base <base>`, `--threads <N>` | Verify header/footer CRC-32C, BLAKE3 Merkle tree, and chunk payloads. |
+| `info <file>` | — | Print container header, chunk statistics, and root digest. |
+| `extract <file> -o <output>` | `--overlay <delta>` *(repeatable)* | Extract a base container with optional stacked delta overlays. |
