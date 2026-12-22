@@ -2315,6 +2315,7 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                         crate::trace::HleTraceCategory::DStorageFailure
                     };
                     if crate::trace::should_trace_capped(trace_cat) {
+                        use std::fmt::Write;
                         let opts = req.req.options;
                         let dst_phys = opts.destination_is_physical_pages();
                         let src_phys = opts.source_is_physical_pages();
@@ -2326,6 +2327,19 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                                     pfns.last().copied().unwrap_or(0),
                                 )
                             });
+                        let mut msg = format!(
+                            "IDStorageQueueX::RequestFailed(this={:#x}, hr={:#x}, reason={}, detail={:#x}, opts={:#x}, zlib={}, bcpack={}, dst_phys={dst_phys}, src_phys={src_phys}, dst_size={}, src_size={}, dst_page_off={:#x}, dst_pfn_count={dst_pfn_count}, first_dst_pfn={first_dst_pfn:#x}, last_dst_pfn={last_dst_pfn:#x}",
+                            this as usize,
+                            res.hr,
+                            res.reason,
+                            res.detail,
+                            opts.as_u64,
+                            opts.zlib_decompress(),
+                            opts.bcpack_mode(),
+                            req.req.destination_size,
+                            req.req.source_size,
+                            req.dst_page_offset,
+                        );
                         if src_phys {
                             let (src_pfn_count, first_src_pfn, last_src_pfn) =
                                 req.src_pages.as_deref().map_or((0, 0, 0), |pfns| {
@@ -2335,35 +2349,32 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
                                         pfns.last().copied().unwrap_or(0),
                                     )
                                 });
-                            crate::trace::record_hle_call(format!(
-                                "IDStorageQueueX::RequestFailed(this={:#x}, hr={:#x}, reason={}, detail={:#x}, opts={:#x}, zlib={}, bcpack={}, dst_phys={dst_phys}, src_phys={src_phys}, dst_size={}, src_size={}, dst_page_off={:#x}, dst_pfn_count={dst_pfn_count}, first_dst_pfn={first_dst_pfn:#x}, last_dst_pfn={last_dst_pfn:#x}, src_page_off={:#x}, src_pfn_count={src_pfn_count}, first_src_pfn={first_src_pfn:#x}, last_src_pfn={last_src_pfn:#x})",
-                                this as usize,
-                                res.hr,
-                                res.reason,
-                                res.detail,
-                                opts.as_u64,
-                                opts.zlib_decompress(),
-                                opts.bcpack_mode(),
-                                req.req.destination_size,
-                                req.req.source_size,
-                                req.dst_page_offset,
+                            let _ = write!(
+                                msg,
+                                ", src_page_off={:#x}, src_pfn_count={src_pfn_count}, first_src_pfn={first_src_pfn:#x}, last_src_pfn={last_src_pfn:#x}",
                                 req.src_page_offset,
-                            ));
-                        } else {
-                            crate::trace::record_hle_call(format!(
-                                "IDStorageQueueX::RequestFailed(this={:#x}, hr={:#x}, reason={}, detail={:#x}, opts={:#x}, zlib={}, bcpack={}, dst_phys={dst_phys}, src_phys={src_phys}, dst_size={}, src_size={}, dst_page_off={:#x}, dst_pfn_count={dst_pfn_count}, first_dst_pfn={first_dst_pfn:#x}, last_dst_pfn={last_dst_pfn:#x})",
-                                this as usize,
-                                res.hr,
-                                res.reason,
-                                res.detail,
-                                opts.as_u64,
-                                opts.zlib_decompress(),
-                                opts.bcpack_mode(),
-                                req.req.destination_size,
-                                req.req.source_size,
-                                req.dst_page_offset,
-                            ));
+                            );
                         }
+                        let bad_pfn_idx = match res.reason {
+                            "dst_invalid_pfn" => req.dst_pages.as_deref().and_then(|pfns| {
+                                let start = req.dst_page_offset / XMEM_PAGE_SIZE_DEFAULT;
+                                pfns.get(start..)
+                                    .and_then(|slice| slice.iter().position(|&p| p == res.detail))
+                                    .map(|i| start + i)
+                            }),
+                            "src_invalid_pfn" => req.src_pages.as_deref().and_then(|pfns| {
+                                let start = req.src_page_offset / XMEM_PAGE_SIZE_DEFAULT;
+                                pfns.get(start..)
+                                    .and_then(|slice| slice.iter().position(|&p| p == res.detail))
+                                    .map(|i| start + i)
+                            }),
+                            _ => None,
+                        };
+                        if let Some(idx) = bad_pfn_idx {
+                            let _ = write!(msg, ", bad_pfn_idx={idx}");
+                        }
+                        msg.push(')');
+                        crate::trace::record_hle_call(msg);
                     }
                     record_request_failure(obj, res.hr, req.req.cancellation_tag);
                 }
