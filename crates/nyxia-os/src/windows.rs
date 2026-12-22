@@ -6,22 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
-    GetWriteWatch, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_MAPPED_VIEW_ADDRESS,
-    MapViewOfFile, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
-    PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, ResetWriteWatch, SEC_COMMIT,
-    UnmapViewOfFile, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualFree, VirtualProtect,
+    GetWriteWatch, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
+    MEM_RELEASE, MEM_RESERVE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    MemExtendedParameterAddressRequirements, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE,
+    ResetWriteWatch, SEC_COMMIT, UnmapViewOfFile, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc,
+    VirtualFree, VirtualProtect,
 };
-
-const MEM_WRITE_WATCH: VIRTUAL_ALLOCATION_TYPE = 0x0020_0000;
-const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
-const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002;
-const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
-const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
-const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
-const WRITE_WATCH_FLAG_RESET: u32 = 0x0000_0001;
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
@@ -33,6 +27,39 @@ use crate::memory::{
 };
 use crate::physical::PhysicalSection;
 use crate::watch::{PageWatch, WatchCallback, WatchHandle};
+
+const MEM_WRITE_WATCH: VIRTUAL_ALLOCATION_TYPE = 0x0020_0000;
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
+const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002;
+const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
+const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
+const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+const WRITE_WATCH_FLAG_RESET: u32 = 0x0000_0001;
+
+/// Exclusive 40-bit GPU virtual address ceiling (`1 TiB`) on 64-bit Windows.
+///
+/// Guest virtual reservations must satisfy `base + size <= GUEST_GPU_VA_CEILING` so every
+/// guest byte address has bits `[63:40] == 0`.
+#[cfg(target_pointer_width = "64")]
+const GUEST_GPU_VA_CEILING: usize = 1usize << 40;
+
+/// Inclusive upper address bound passed to `MEM_ADDRESS_REQUIREMENTS::HighestEndingAddress`
+/// (`0x0000_00FF_FFFF_FFFF`, which is `64 KiB - 1` aligned as required by Win32).
+#[cfg(target_pointer_width = "64")]
+const GUEST_GPU_VA_HIGHEST_ENDING_ADDRESS: usize = GUEST_GPU_VA_CEILING - 1;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<MEM_ADDRESS_REQUIREMENTS>() == 24);
+    assert!(std::mem::align_of::<MEM_ADDRESS_REQUIREMENTS>() == 8);
+    assert!(std::mem::size_of::<MEM_EXTENDED_PARAMETER>() == 16);
+    assert!(std::mem::align_of::<MEM_EXTENDED_PARAMETER>() == 8);
+    assert!((GUEST_GPU_VA_CEILING & (ALLOCATION_GRANULARITY - 1)) == 0);
+    assert!(
+        (GUEST_GPU_VA_HIGHEST_ENDING_ADDRESS & (ALLOCATION_GRANULARITY - 1))
+            == (ALLOCATION_GRANULARITY - 1)
+    );
+};
 
 type CreateFileMappingWFn = unsafe extern "system" fn(
     file: HANDLE,
@@ -49,7 +76,7 @@ type VirtualAlloc2Fn = unsafe extern "system" fn(
     size: usize,
     allocation_type: u32,
     page_protection: u32,
-    extended_parameters: *mut c_void,
+    extended_parameters: *mut MEM_EXTENDED_PARAMETER,
     parameter_count: u32,
 ) -> *mut c_void;
 
@@ -82,20 +109,42 @@ fn current_process_handle() -> HANDLE {
     (-1isize) as HANDLE
 }
 
-fn load_physical_api() -> OsResult<&'static Win32PhysicalApi> {
-    static API: OnceLock<Option<Win32PhysicalApi>> = OnceLock::new();
-    let opt = API.get_or_init(|| {
-        let dll_name: Vec<u16> = "kernelbase.dll\0".encode_utf16().collect();
-        // SAFETY: `dll_name` is a NUL-terminated UTF-16 string and `kernelbase.dll`
-        // is loaded in every Win32 process.
-        let module = unsafe { GetModuleHandleW(dll_name.as_ptr()) };
+fn kernelbase_module() -> HMODULE {
+    let dll_name: Vec<u16> = "kernelbase.dll\0".encode_utf16().collect();
+    // SAFETY: `dll_name` is a NUL-terminated UTF-16 string and `kernelbase.dll`
+    // is loaded in every Win32 process.
+    unsafe { GetModuleHandleW(dll_name.as_ptr()) }
+}
+
+fn load_virtual_alloc2() -> Option<VirtualAlloc2Fn> {
+    static VA2: OnceLock<Option<VirtualAlloc2Fn>> = OnceLock::new();
+    *VA2.get_or_init(|| {
+        let module = kernelbase_module();
         if module.is_null() {
             return None;
         }
+        // SAFETY: looking up documented Windows 10 1803+ export by NUL-terminated ASCII name.
+        unsafe {
+            let va2 = GetProcAddress(module, c"VirtualAlloc2".as_ptr().cast())?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                VirtualAlloc2Fn,
+            >(va2))
+        }
+    })
+}
+
+fn load_physical_api() -> OsResult<&'static Win32PhysicalApi> {
+    static API: OnceLock<Option<Win32PhysicalApi>> = OnceLock::new();
+    let opt = API.get_or_init(|| {
+        let module = kernelbase_module();
+        if module.is_null() {
+            return None;
+        }
+        let virtual_alloc2 = load_virtual_alloc2()?;
         // SAFETY: looking up documented Windows 10 1803+ exports by NUL-terminated ASCII name.
         unsafe {
             let cfm = GetProcAddress(module, c"CreateFileMappingW".as_ptr().cast())?;
-            let va2 = GetProcAddress(module, c"VirtualAlloc2".as_ptr().cast())?;
             let mv3 = GetProcAddress(module, c"MapViewOfFile3".as_ptr().cast())?;
             let umv2 = GetProcAddress(module, c"UnmapViewOfFile2".as_ptr().cast())?;
             Some(Win32PhysicalApi {
@@ -103,10 +152,7 @@ fn load_physical_api() -> OsResult<&'static Win32PhysicalApi> {
                     unsafe extern "system" fn() -> isize,
                     CreateFileMappingWFn,
                 >(cfm),
-                virtual_alloc2: std::mem::transmute::<
-                    unsafe extern "system" fn() -> isize,
-                    VirtualAlloc2Fn,
-                >(va2),
+                virtual_alloc2,
                 map_view_of_file3: std::mem::transmute::<
                     unsafe extern "system" fn() -> isize,
                     MapViewOfFile3Fn,
@@ -121,6 +167,131 @@ fn load_physical_api() -> OsResult<&'static Win32PhysicalApi> {
     opt.as_ref().ok_or(OsError::Unsupported(
         "VirtualAlloc2/MapViewOfFile3/UnmapViewOfFile2 unavailable in kernelbase.dll",
     ))
+}
+
+fn is_within_guest_va_limit(base: usize, size: usize) -> bool {
+    #[cfg(target_pointer_width = "64")]
+    {
+        base.checked_add(size)
+            .is_some_and(|end| end <= GUEST_GPU_VA_CEILING)
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        base.checked_add(size).is_some()
+    }
+}
+
+/// Reserve `[base, base + size)` via `VirtualAlloc2` constrained strictly below the
+/// 40-bit GPU VA ceiling on 64-bit Windows (`base + size <= (1usize << 40)`), with
+/// kernel-enforced power-of-two alignment whenever `align > ALLOCATION_GRANULARITY`.
+///
+/// Fails closed with [`OsError::OutOfMemory`] if `VirtualAlloc2` cannot satisfy the
+/// bounded request.
+fn reserve_bounded_virtual_alloc2(
+    virtual_alloc2: VirtualAlloc2Fn,
+    size: usize,
+    align: usize,
+    flags: VIRTUAL_ALLOCATION_TYPE,
+) -> OsResult<usize> {
+    let req_align = if align > ALLOCATION_GRANULARITY {
+        align
+    } else {
+        0
+    };
+
+    #[cfg(target_pointer_width = "64")]
+    let highest_ending = GUEST_GPU_VA_HIGHEST_ENDING_ADDRESS as *mut c_void;
+    #[cfg(not(target_pointer_width = "64"))]
+    let highest_ending = std::ptr::null_mut();
+
+    let mut addr_req = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: std::ptr::null_mut(),
+        HighestEndingAddress: highest_ending,
+        Alignment: req_align,
+    };
+
+    let use_ext = !addr_req.HighestEndingAddress.is_null() || addr_req.Alignment != 0;
+    let mut ext = MEM_EXTENDED_PARAMETER::default();
+    let (ext_ptr, ext_count) = if use_ext {
+        ext.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        ext.Anonymous2.Pointer = std::ptr::from_mut(&mut addr_req).cast::<c_void>();
+        (std::ptr::from_mut(&mut ext), 1u32)
+    } else {
+        (std::ptr::null_mut(), 0u32)
+    };
+
+    // SAFETY: `BaseAddress` is null so `MEM_ADDRESS_REQUIREMENTS` is permitted;
+    // `addr_req` and `ext` stay alive across the synchronous `VirtualAlloc2` call,
+    // `HighestEndingAddress` is `(64 KiB - 1)`-aligned on 64-bit Windows, and
+    // `Alignment` is either `0` or a power-of-two multiple of `ALLOCATION_GRANULARITY`.
+    let ptr = unsafe {
+        virtual_alloc2(
+            current_process_handle(),
+            std::ptr::null(),
+            size,
+            flags,
+            PAGE_NOACCESS,
+            ext_ptr,
+            ext_count,
+        )
+    };
+    if ptr.is_null() {
+        return Err(OsError::OutOfMemory);
+    }
+    let base = ptr as usize;
+    if !base.is_multiple_of(align) || !is_within_guest_va_limit(base, size) {
+        // SAFETY: `ptr` was just returned by `VirtualAlloc2(..., MEM_RESERVE, ...)`.
+        unsafe {
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        return Err(OsError::OutOfMemory);
+    }
+    Ok(base)
+}
+
+/// Legacy pre-Windows 10 1803 fallback used only when `VirtualAlloc2` is absent from
+/// `kernelbase.dll`.
+fn reserve_legacy_virtual_alloc(
+    size: usize,
+    align: usize,
+    flags: VIRTUAL_ALLOCATION_TYPE,
+) -> OsResult<usize> {
+    if align <= ALLOCATION_GRANULARITY {
+        // SAFETY: reserving unbacked virtual address space with PAGE_NOACCESS.
+        let ptr = unsafe { VirtualAlloc(std::ptr::null(), size, flags, PAGE_NOACCESS) };
+        if ptr.is_null() {
+            return Err(OsError::OutOfMemory);
+        }
+        return Ok(ptr as usize);
+    }
+
+    // For alignments larger than 64 KiB without `VirtualAlloc2`, probe a free VA hole of
+    // `size + align` and reserve at the aligned sub-address.
+    for _ in 0..16 {
+        let probe_size = size
+            .checked_add(align)
+            .ok_or(OsError::InvalidArgument("size + alignment overflow"))?;
+        // SAFETY: probing virtual address space; immediately released before aligned reserve.
+        let probe =
+            unsafe { VirtualAlloc(std::ptr::null(), probe_size, MEM_RESERVE, PAGE_NOACCESS) };
+        if probe.is_null() {
+            return Err(OsError::OutOfMemory);
+        }
+        let probe_addr = probe as usize;
+        // SAFETY: `probe` was returned by `VirtualAlloc(..., MEM_RESERVE, ...)`.
+        let freed = unsafe { VirtualFree(probe, 0, MEM_RELEASE) };
+        if freed == 0 {
+            return Err(OsError::Io(std::io::Error::last_os_error()));
+        }
+        let aligned = (probe_addr + align - 1) & !(align - 1);
+        // SAFETY: attempting exact aligned reservation inside just-released hole.
+        let ptr = unsafe { VirtualAlloc(aligned as *const c_void, size, flags, PAGE_NOACCESS) };
+        if !ptr.is_null() {
+            return Ok(ptr as usize);
+        }
+    }
+
+    Err(OsError::OutOfMemory)
 }
 
 /// Windows pagefile-backed section with a persistent linear host-accessible view.
@@ -773,43 +944,12 @@ impl WindowsMemory {
     ) -> OsResult<VirtualRegion> {
         let align = validate_reserve_args(size, alignment)?;
         let flags = MEM_RESERVE | if write_watch { MEM_WRITE_WATCH } else { 0 };
-
-        if align <= ALLOCATION_GRANULARITY {
-            // SAFETY: reserving unbacked virtual address space with PAGE_NOACCESS.
-            let ptr = unsafe { VirtualAlloc(std::ptr::null(), size, flags, PAGE_NOACCESS) };
-            if ptr.is_null() {
-                return Err(OsError::OutOfMemory);
-            }
-            return Ok(VirtualRegion::from_raw(ptr as usize, size, write_watch));
-        }
-
-        // For alignments larger than 64 KiB, probe a free VA hole of `size + align`
-        // and reserve at the aligned sub-address.
-        for _ in 0..16 {
-            let probe_size = size
-                .checked_add(align)
-                .ok_or(OsError::InvalidArgument("size + alignment overflow"))?;
-            // SAFETY: probing virtual address space; immediately released before aligned reserve.
-            let probe =
-                unsafe { VirtualAlloc(std::ptr::null(), probe_size, MEM_RESERVE, PAGE_NOACCESS) };
-            if probe.is_null() {
-                return Err(OsError::OutOfMemory);
-            }
-            let probe_addr = probe as usize;
-            // SAFETY: `probe` was returned by `VirtualAlloc(..., MEM_RESERVE, ...)`.
-            let freed = unsafe { VirtualFree(probe, 0, MEM_RELEASE) };
-            if freed == 0 {
-                return Err(OsError::Io(std::io::Error::last_os_error()));
-            }
-            let aligned = (probe_addr + align - 1) & !(align - 1);
-            // SAFETY: attempting exact aligned reservation inside just-released hole.
-            let ptr = unsafe { VirtualAlloc(aligned as *const c_void, size, flags, PAGE_NOACCESS) };
-            if !ptr.is_null() {
-                return Ok(VirtualRegion::from_raw(ptr as usize, size, write_watch));
-            }
-        }
-
-        Err(OsError::OutOfMemory)
+        let base = if let Some(virtual_alloc2) = load_virtual_alloc2() {
+            reserve_bounded_virtual_alloc2(virtual_alloc2, size, align, flags)?
+        } else {
+            reserve_legacy_virtual_alloc(size, align, flags)?
+        };
+        Ok(VirtualRegion::from_raw(base, size, write_watch))
     }
 }
 
@@ -838,6 +978,7 @@ impl HostMemory for WindowsMemory {
         if let Some(hint) = preferred_base
             && hint != 0
             && hint.is_multiple_of(align)
+            && is_within_guest_va_limit(hint, size)
         {
             // SAFETY: probing exact preferred base address with PAGE_NOACCESS; falls back if unavailable.
             let ptr =
@@ -977,13 +1118,15 @@ impl HostMemory for WindowsMemory {
         let api = load_physical_api()?;
         let flags = MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
 
-        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mut base = 0usize;
         if let Some(hint) = preferred_base
             && hint != 0
             && hint.is_multiple_of(align)
+            && is_within_guest_va_limit(hint, size)
         {
-            // SAFETY: reserving an exact preferred placeholder range with `PAGE_NOACCESS`.
-            ptr = unsafe {
+            // SAFETY: reserving an exact preferred placeholder range with `PAGE_NOACCESS`;
+            // `extended_parameters` must be null/0 whenever `BaseAddress` is non-null.
+            let ptr = unsafe {
                 (api.virtual_alloc2)(
                     current_process_handle(),
                     hint as *const c_void,
@@ -994,63 +1137,13 @@ impl HostMemory for WindowsMemory {
                     0,
                 )
             };
-        }
-        if ptr.is_null() {
-            if align <= ALLOCATION_GRANULARITY {
-                // SAFETY: reserving an unbacked placeholder range with `PAGE_NOACCESS`.
-                ptr = unsafe {
-                    (api.virtual_alloc2)(
-                        current_process_handle(),
-                        std::ptr::null(),
-                        size,
-                        flags,
-                        PAGE_NOACCESS,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                };
-            } else {
-                for _ in 0..16 {
-                    let probe_size = size
-                        .checked_add(align)
-                        .ok_or(OsError::InvalidArgument("size + alignment overflow"))?;
-                    // SAFETY: probing VA space for an `align`-aligned hole.
-                    let probe = unsafe {
-                        VirtualAlloc(std::ptr::null(), probe_size, MEM_RESERVE, PAGE_NOACCESS)
-                    };
-                    if probe.is_null() {
-                        return Err(OsError::OutOfMemory);
-                    }
-                    let probe_addr = probe as usize;
-                    // SAFETY: `probe` was returned by `VirtualAlloc(..., MEM_RESERVE, ...)`.
-                    let freed = unsafe { VirtualFree(probe, 0, MEM_RELEASE) };
-                    if freed == 0 {
-                        return Err(OsError::Io(std::io::Error::last_os_error()));
-                    }
-                    let aligned = (probe_addr + align - 1) & !(align - 1);
-                    // SAFETY: attempting aligned placeholder reservation inside the released hole.
-                    let candidate = unsafe {
-                        (api.virtual_alloc2)(
-                            current_process_handle(),
-                            aligned as *const c_void,
-                            size,
-                            flags,
-                            PAGE_NOACCESS,
-                            std::ptr::null_mut(),
-                            0,
-                        )
-                    };
-                    if !candidate.is_null() {
-                        ptr = candidate;
-                        break;
-                    }
-                }
+            if !ptr.is_null() {
+                base = ptr as usize;
             }
         }
-        if ptr.is_null() {
-            return Err(OsError::OutOfMemory);
+        if base == 0 {
+            base = reserve_bounded_virtual_alloc2(api.virtual_alloc2, size, align, flags)?;
         }
-        let base = ptr as usize;
         let mut guard = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(base, PlaceholderReservation::new(base, size));
         Ok(VirtualRegion::from_raw(base, size, false))
@@ -1367,10 +1460,325 @@ mod tests {
     use std::sync::Arc;
 
     use crate::error::OsError;
-    use crate::memory::{ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping};
+    use crate::memory::{
+        ALLOCATION_GRANULARITY, HostMemory, MemoryProtection, PhysicalMapping, VirtualRegion,
+    };
     use crate::physical::PhysicalSection;
+    use crate::watch::PageWatch;
 
-    use super::WindowsMemory;
+    use super::{WindowsMemory, WindowsPageWatch, is_within_guest_va_limit, load_virtual_alloc2};
+
+    #[cfg(target_pointer_width = "64")]
+    use super::GUEST_GPU_VA_CEILING;
+
+    fn assert_region_within_40bit_va(region: &VirtualRegion, expected_size: usize, align: usize) {
+        let eff_align = if align == 0 {
+            ALLOCATION_GRANULARITY
+        } else {
+            align
+        };
+        assert_ne!(region.base(), 0, "reservation base must be non-zero");
+        assert_eq!(region.size(), expected_size);
+        assert_eq!(
+            region.base() % eff_align,
+            0,
+            "base {:#x} is not aligned to {eff_align:#x}",
+            region.base()
+        );
+        #[cfg(target_pointer_width = "64")]
+        {
+            let end = region
+                .base()
+                .checked_add(region.size())
+                .expect("region base + size must not overflow");
+            assert!(
+                end <= GUEST_GPU_VA_CEILING,
+                "reservation [{:#x}, {end:#x}) exceeds 40-bit GPU VA ceiling ({:#x})",
+                region.base(),
+                GUEST_GPU_VA_CEILING
+            );
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn guest_va_limit_helper_checks_exact_40bit_boundaries() {
+        let g = ALLOCATION_GRANULARITY;
+        assert!(is_within_guest_va_limit(g, g));
+        assert!(is_within_guest_va_limit(GUEST_GPU_VA_CEILING - g, g));
+        assert!(!is_within_guest_va_limit(GUEST_GPU_VA_CEILING - g, 2 * g));
+        assert!(!is_within_guest_va_limit(GUEST_GPU_VA_CEILING, g));
+        assert!(!is_within_guest_va_limit(GUEST_GPU_VA_CEILING + g, g));
+        assert!(!is_within_guest_va_limit(usize::MAX - (g - 1), 2 * g));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn default_and_large_alignment_reservations_stay_within_40bit_va() {
+        assert!(
+            load_virtual_alloc2().is_some(),
+            "VirtualAlloc2 must resolve from kernelbase.dll on Windows 10 1803+"
+        );
+
+        let mem = WindowsMemory::new();
+        let g = ALLOCATION_GRANULARITY;
+        let align_2m = 2 * 1024 * 1024;
+        let align_4m = 4 * 1024 * 1024;
+
+        let cases: &[(usize, usize)] = &[
+            (g, 0),
+            (4 * g, g),
+            (g, align_2m),
+            (align_2m, align_2m),
+            (g, align_4m),
+            (align_4m, align_4m),
+            (2 * align_4m, align_2m),
+        ];
+
+        for &(size, align) in cases {
+            let r = mem.reserve(size, align).unwrap();
+            assert_region_within_40bit_va(&r, size, align);
+            mem.commit(&r, 0, mem.page_size(), MemoryProtection::ReadWrite)
+                .unwrap();
+            // SAFETY: first page of `r` was just committed ReadWrite.
+            unsafe {
+                *r.as_mut_ptr() = 0xA5;
+                assert_eq!(*r.as_ptr(), 0xA5);
+            }
+            mem.free(r).unwrap();
+
+            let r_at = mem.reserve_at(None, size, align).unwrap();
+            assert_region_within_40bit_va(&r_at, size, align);
+            mem.free(r_at).unwrap();
+
+            let r_phys = mem.reserve_physical_at(None, size, align).unwrap();
+            assert_region_within_40bit_va(&r_phys, size, align);
+            mem.free(r_phys).unwrap();
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn reserve_at_and_physical_hints_enforce_40bit_va_ceiling() {
+        let mem = WindowsMemory::new();
+        let g = ALLOCATION_GRANULARITY;
+        let above_hints = [
+            GUEST_GPU_VA_CEILING,
+            GUEST_GPU_VA_CEILING + 0x0000_00C7_0000_0000,
+            GUEST_GPU_VA_CEILING - g, // straddles ceiling when size == 2 * g
+        ];
+
+        for &hint in &above_hints {
+            let r = mem.reserve_at(Some(hint), 2 * g, g).unwrap();
+            assert_region_within_40bit_va(&r, 2 * g, g);
+            assert_ne!(r.base(), hint);
+            mem.free(r).unwrap();
+
+            let r_phys = mem.reserve_physical_at(Some(hint), 2 * g, g).unwrap();
+            assert_region_within_40bit_va(&r_phys, 2 * g, g);
+            assert_ne!(r_phys.base(), hint);
+            mem.free(r_phys).unwrap();
+        }
+
+        // Busy in-ceiling hint falls back within 40-bit space.
+        let busy = mem.reserve(2 * g, g).unwrap();
+        assert_region_within_40bit_va(&busy, 2 * g, g);
+        let fallback = mem.reserve_at(Some(busy.base()), 2 * g, g).unwrap();
+        assert_region_within_40bit_va(&fallback, 2 * g, g);
+        assert_ne!(fallback.base(), busy.base());
+        let phys_fallback = mem
+            .reserve_physical_at(Some(busy.base()), 2 * g, g)
+            .unwrap();
+        assert_region_within_40bit_va(&phys_fallback, 2 * g, g);
+        assert_ne!(phys_fallback.base(), busy.base());
+
+        let reusable_hint = fallback.base();
+        mem.free(phys_fallback).unwrap();
+        mem.free(fallback).unwrap();
+        mem.free(busy).unwrap();
+
+        // An uncontested in-ceiling hint stays within 40-bit space for both ordinary and
+        // physical placeholder reservations.
+        let in_range = mem.reserve_at(Some(reusable_hint), 2 * g, g).unwrap();
+        assert_region_within_40bit_va(&in_range, 2 * g, g);
+        mem.free(in_range).unwrap();
+
+        let phys_in_range = mem
+            .reserve_physical_at(Some(reusable_hint), 2 * g, g)
+            .unwrap();
+        assert_region_within_40bit_va(&phys_in_range, 2 * g, g);
+        mem.free(phys_in_range).unwrap();
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn reserve_watched_stays_within_40bit_va_and_reports_dirty_pages() {
+        let mem = WindowsMemory::new();
+        let watch = WindowsPageWatch::new();
+        let page = mem.page_size();
+        let g = ALLOCATION_GRANULARITY;
+        let align_2m = 2 * 1024 * 1024;
+        let align_4m = 4 * 1024 * 1024;
+
+        for &(size, align) in &[(g, 0), (g, align_2m), (align_4m, align_4m)] {
+            let region = mem.reserve_watched(size, align).unwrap();
+            assert!(region.is_write_watched());
+            assert_region_within_40bit_va(&region, size, align);
+
+            mem.commit(&region, 0, page * 4, MemoryProtection::ReadWrite)
+                .unwrap();
+            let handle = watch.register_watch(&region, None).unwrap();
+            watch.reset_dirty_pages(&handle).unwrap();
+
+            let page1 = region.base() + page;
+            let page3 = region.base() + page * 3;
+            // SAFETY: pages 0..4 are committed ReadWrite inside `region`.
+            unsafe {
+                *(page1 as *mut u8) = 0x33;
+                *(page3 as *mut u8) = 0x77;
+            }
+
+            let dirty = watch.poll_dirty_pages(&handle, true).unwrap();
+            assert!(
+                dirty.contains(&page1) && dirty.contains(&page3),
+                "expected dirty pages {page1:#x} and {page3:#x}, got {dirty:x?}"
+            );
+            let after_reset = watch.poll_dirty_pages(&handle, false).unwrap();
+            assert!(
+                after_reset.is_empty(),
+                "expected empty dirty list after reset, got {after_reset:x?}"
+            );
+
+            watch.unregister_watch(handle).unwrap();
+            mem.free(region).unwrap();
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn physical_40bit_large_alignment_maps_splits_and_coalesces_cleanly() {
+        let mem = WindowsMemory::new();
+        let g = ALLOCATION_GRANULARITY;
+        let align_2m = 2 * 1024 * 1024;
+        let align_4m = 4 * 1024 * 1024;
+
+        for &align in &[align_2m, align_4m] {
+            let total = 4 * g;
+            let sec = Arc::new(PhysicalSection::allocate(total).unwrap());
+            let region = mem.reserve_physical_at(None, total, align).unwrap();
+            assert_region_within_40bit_va(&region, total, align);
+
+            let full_run = PhysicalMapping {
+                va_offset: 0,
+                len: total,
+                section: Arc::clone(&sec),
+                section_offset: 0,
+            };
+            mem.map_physical_runs(&region, 0, total, &[full_run])
+                .unwrap();
+
+            // SAFETY: all 4 x 64 KiB pages are mapped RW.
+            unsafe {
+                for i in 0..4 {
+                    *region.as_mut_ptr().add(i * g) = 0x40 + i as u8;
+                }
+            }
+
+            // Unmap interior pages 1..3 (split) and coalesce them back on unmap.
+            mem.unmap_physical(&region, g, 2 * g).unwrap();
+            {
+                let guard = mem.placeholders.lock().unwrap();
+                let res = guard.get(&region.base()).unwrap();
+                let free: Vec<(usize, usize)> = res
+                    .free_placeholders
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
+                assert_eq!(free, vec![(region.base() + g, 2 * g)]);
+            }
+
+            // Remap pages 1..3 reversed against section pages 3 and 0.
+            let remap = [
+                PhysicalMapping {
+                    va_offset: g,
+                    len: g,
+                    section: Arc::clone(&sec),
+                    section_offset: (3 * g) as u64,
+                },
+                PhysicalMapping {
+                    va_offset: 2 * g,
+                    len: g,
+                    section: Arc::clone(&sec),
+                    section_offset: 0,
+                },
+            ];
+            mem.map_physical_runs(&region, g, 2 * g, &remap).unwrap();
+
+            // SAFETY: all 4 pages are mapped RW with expected aliases.
+            unsafe {
+                assert_eq!(*region.as_ptr(), 0x40);
+                assert_eq!(*region.as_ptr().add(g), 0x43);
+                assert_eq!(*region.as_ptr().add(2 * g), 0x40);
+                assert_eq!(*region.as_ptr().add(3 * g), 0x43);
+            }
+
+            // Unmap all and verify full coalescing back to a single placeholder before free.
+            mem.unmap_physical(&region, 0, total).unwrap();
+            {
+                let guard = mem.placeholders.lock().unwrap();
+                let res = guard.get(&region.base()).unwrap();
+                let free: Vec<(usize, usize)> = res
+                    .free_placeholders
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
+                assert_eq!(free, vec![(region.base(), total)]);
+            }
+
+            mem.free(region).unwrap();
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn bounded_reservation_fails_closed_when_impossible_below_40bit_va() {
+        let mem = WindowsMemory::new();
+        let g = ALLOCATION_GRANULARITY;
+
+        // Alignment == 1 TiB cannot be satisfied strictly below 1 TiB; must fail closed
+        // instead of falling back to an unbounded above-40-bit `VirtualAlloc`.
+        match mem.reserve(g, GUEST_GPU_VA_CEILING) {
+            Err(OsError::OutOfMemory) => {}
+            Ok(region) => {
+                let base = region.base();
+                let _ = mem.free(region);
+                panic!("expected fail-closed OutOfMemory, got reservation at {base:#x}");
+            }
+            Err(other) => panic!("expected OutOfMemory, got {other:?}"),
+        }
+
+        // Size == 1 TiB cannot fit below 1 TiB (low 64 KiB + process image occupy range).
+        match mem.reserve(GUEST_GPU_VA_CEILING, g) {
+            Err(OsError::OutOfMemory) => {}
+            Ok(region) => {
+                let base = region.base();
+                let _ = mem.free(region);
+                panic!("expected fail-closed OutOfMemory, got 1 TiB reservation at {base:#x}");
+            }
+            Err(other) => panic!("expected OutOfMemory, got {other:?}"),
+        }
+
+        // Physical placeholder reservations must also fail closed below 1 TiB.
+        match mem.reserve_physical_at(None, g, GUEST_GPU_VA_CEILING) {
+            Err(OsError::OutOfMemory) => {}
+            Ok(region) => {
+                let base = region.base();
+                let _ = mem.free(region);
+                panic!("expected fail-closed OutOfMemory for physical placeholder, got {base:#x}");
+            }
+            Err(other) => panic!("expected OutOfMemory, got {other:?}"),
+        }
+    }
 
     #[test]
     fn placeholder_views_and_private_blocks_stay_64k_granular() {
