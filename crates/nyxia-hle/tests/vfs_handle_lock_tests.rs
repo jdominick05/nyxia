@@ -249,7 +249,7 @@ fn concurrent_reads_on_distinct_handles_run_in_parallel_without_table_lock() {
     );
 
     let handles: Vec<u64> = (0..THREADS)
-        .map(|i| ctx.create_file(&format!("T:\\asset_{i}.bin"), GENERIC_READ, OPEN_EXISTING))
+        .map(|i| ctx.create_file(&format!("G:\\asset_{i}.bin"), GENERIC_READ, OPEN_EXISTING))
         .collect();
 
     let mut workers = Vec::new();
@@ -308,7 +308,7 @@ fn concurrent_overlapped_reads_on_same_handle_do_not_serialize_or_corrupt_cursor
         default_memory().into(),
         default_clock().into(),
     );
-    let h = ctx.create_file("T:\\shared.bin", GENERIC_READ, OPEN_EXISTING);
+    let h = ctx.create_file("G:\\shared.bin", GENERIC_READ, OPEN_EXISTING);
 
     // Advance sequential cursor to offset 128.
     let mut head = [0u8; 128];
@@ -360,7 +360,7 @@ fn sequential_reads_and_seeks_preserve_exact_cursor_ordering() {
 
     let vfs = Arc::new(LooseDirVfs::open(tmp.path()).unwrap());
     let ctx = KernelContext::new(vfs, default_memory().into(), default_clock().into());
-    let h = ctx.create_file("T:\\ordered.bin", GENERIC_READ, OPEN_EXISTING);
+    let h = ctx.create_file("G:\\ordered.bin", GENERIC_READ, OPEN_EXISTING);
 
     // Verify SetFilePointerEx basics before concurrent test.
     assert_eq!(ctx.set_file_pointer_ex(h, 128, FILE_BEGIN).unwrap(), 128);
@@ -467,7 +467,7 @@ fn duplicate_handle_shares_cursor_and_survives_closing_original() {
         unsafe extern "win64" fn(u64, u64, u64, *mut u64, u32, i32, u32) -> i32
     ) = unsafe { std::mem::transmute(dup_addr) };
 
-    let h1 = ctx.create_file("T:\\dup.bin", GENERIC_READ, OPEN_EXISTING);
+    let h1 = ctx.create_file("G:\\dup.bin", GENERIC_READ, OPEN_EXISTING);
     let mut h2 = 0u64;
     assert_eq!(unsafe { duplicate_handle(0, h1, 0, &mut h2, 0, 0, 0) }, 1);
     assert_ne!(h2, 0);
@@ -519,7 +519,7 @@ fn close_handle_during_active_read_invalidates_table_entry_while_read_completes(
             default_memory().into(),
             default_clock().into(),
         );
-        let h = ctx.create_file("T:\\closing.bin", GENERIC_READ, OPEN_EXISTING);
+        let h = ctx.create_file("G:\\closing.bin", GENERIC_READ, OPEN_EXISTING);
 
         let reader_ctx = Arc::clone(&ctx);
         let expected = data.clone();
@@ -543,7 +543,7 @@ fn close_handle_during_active_read_invalidates_table_entry_while_read_completes(
 
         // Unrelated table operations and metadata queries succeed immediately.
         assert_eq!(ctx.get_file_size_ex(h).unwrap(), 1024);
-        let other = ctx.create_file("T:\\other.bin", GENERIC_READ, OPEN_EXISTING);
+        let other = ctx.create_file("G:\\other.bin", GENERIC_READ, OPEN_EXISTING);
         assert_ne!(other, u64::MAX);
         ctx.close_handle(other).unwrap();
 
@@ -605,7 +605,7 @@ fn bench_multithreaded_vfs_reads() {
         default_clock().into(),
     );
     let handles: Vec<u64> = (0..THREADS)
-        .map(|i| ctx.create_file(&format!("T:\\stream_{i}.bin"), GENERIC_READ, OPEN_EXISTING))
+        .map(|i| ctx.create_file(&format!("G:\\stream_{i}.bin"), GENERIC_READ, OPEN_EXISTING))
         .collect();
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -694,7 +694,7 @@ fn bench_multithreaded_vfs_reads() {
         default_clock().into(),
     );
     let cpu_handles: Vec<u64> = (0..THREADS)
-        .map(|i| ctx_cpu.create_file(&format!("T:\\cpu_{i}.bin"), GENERIC_READ, OPEN_EXISTING))
+        .map(|i| ctx_cpu.create_file(&format!("G:\\cpu_{i}.bin"), GENERIC_READ, OPEN_EXISTING))
         .collect();
 
     let stop_cpu = Arc::new(AtomicBool::new(false));

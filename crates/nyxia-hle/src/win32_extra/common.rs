@@ -5,8 +5,6 @@ use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nyxia_vfs::VfsMetadata;
-
 use crate::kernel::set_last_error as kernel_set_last_error;
 use crate::ucrt::time::timestamp_to_tm;
 
@@ -132,8 +130,17 @@ pub struct GUID {
     pub data4: [u8; 8],
 }
 
+pub(super) struct FindEntryData {
+    pub(super) name: String,
+    pub(super) attributes: u32,
+    pub(super) size: u64,
+    pub(super) creation_time: u64,
+    pub(super) last_access_time: u64,
+    pub(super) last_write_time: u64,
+}
+
 pub(super) struct FindSearchState {
-    pub(super) entries: Vec<(String, VfsMetadata)>,
+    pub(super) entries: Vec<FindEntryData>,
     pub(super) index: usize,
 }
 
@@ -184,12 +191,14 @@ pub(super) unsafe fn read_wstr(ptr: *const u16) -> String {
     String::from_utf16_lossy(&units)
 }
 
-pub(super) fn current_filetime_u64() -> u64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+pub(super) fn systemtime_to_filetime_u64(t: SystemTime) -> u64 {
+    let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
     let ticks = dur.as_secs().saturating_mul(10_000_000) + u64::from(dur.subsec_nanos() / 100);
     FILETIME_UNIX_DIFF_100NS.saturating_add(ticks)
+}
+
+pub(super) fn current_filetime_u64() -> u64 {
+    systemtime_to_filetime_u64(SystemTime::now())
 }
 
 pub(super) fn u64_to_filetime(ticks: u64) -> FILETIME {

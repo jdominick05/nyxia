@@ -162,10 +162,15 @@ pub unsafe extern "win64" fn win64_read_file(
                 1
             }
             Err(_) => {
-                ov.internal = STATUS_INVALID_HANDLE;
+                let err = get_last_error();
+                ov.internal = if err == ERROR_ACCESS_DENIED {
+                    STATUS_ACCESS_DENIED
+                } else {
+                    STATUS_INVALID_HANDLE
+                };
                 if crate::trace::hle_trace_stderr_enabled() {
                     crate::trace::record_hle_call(format!(
-                        "ReadFile(h={h_file:#x}, len={len}, ov_off={offset:#x}) -> 0 (err)"
+                        "ReadFile(h={h_file:#x}, len={len}, ov_off={offset:#x}) -> 0 (err={err})"
                     ));
                 }
                 0
@@ -218,7 +223,12 @@ unsafe fn get_overlapped_result_impl(
         return 0;
     }
     if ov.internal != 0 {
-        set_last_error(ERROR_INVALID_HANDLE);
+        let err = if ov.internal == STATUS_ACCESS_DENIED {
+            ERROR_ACCESS_DENIED
+        } else {
+            ERROR_INVALID_HANDLE
+        };
+        set_last_error(err);
         if crate::trace::hle_trace_stderr_enabled() {
             crate::trace::record_hle_call(format!(
                 "{fn_name}(h={h_file:#x}) -> 0 (status={:#x})",
@@ -417,14 +427,15 @@ nyxia_guest_fn! {
 /// Win64 ABI thunk for `kernel32!WriteFile`.
 ///
 /// # Safety
-/// `lp_buffer` must be readable for `n_number_of_bytes_to_write` bytes, and
-/// `lp_number_of_bytes_written` (if non-null) must be writable.
+/// `lp_buffer` must be readable for `n_number_of_bytes_to_write` bytes,
+/// `lp_number_of_bytes_written` (if non-null) must be writable, and
+/// `lp_overlapped` (if non-null) must point to writable `Overlapped` storage.
 pub unsafe extern "win64" fn win64_write_file(
         h_file: isize,
         lp_buffer: *const u8,
         n_number_of_bytes_to_write: u32,
         lp_number_of_bytes_written: *mut u32,
-        _lp_overlapped: *mut c_void,
+        lp_overlapped: *mut c_void,
     ) -> i32 {
         let Some(ctx) = active_ctx() else {
             return 0;
@@ -444,21 +455,108 @@ pub unsafe extern "win64" fn win64_write_file(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .extend_from_slice(bytes);
-        } else if h_file == STD_ERROR_VAL {
+            if !lp_number_of_bytes_written.is_null() {
+                // SAFETY: Checked non-null.
+                unsafe { *lp_number_of_bytes_written = n_number_of_bytes_to_write };
+            }
+            set_last_error(ERROR_SUCCESS);
+            return 1;
+        }
+        if h_file == STD_ERROR_VAL {
             ctx.stderr_log
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .extend_from_slice(bytes);
-        } else {
-            set_last_error(ERROR_INVALID_HANDLE);
-            return 0;
+            if !lp_number_of_bytes_written.is_null() {
+                // SAFETY: Checked non-null.
+                unsafe { *lp_number_of_bytes_written = n_number_of_bytes_to_write };
+            }
+            set_last_error(ERROR_SUCCESS);
+            return 1;
         }
-        if !lp_number_of_bytes_written.is_null() {
-            // SAFETY: Checked non-null.
-            unsafe { *lp_number_of_bytes_written = n_number_of_bytes_to_write };
+
+        let handle = h_file as u64;
+        if lp_overlapped.is_null() {
+            return match ctx.write_file(handle, bytes) {
+                Ok(written) => {
+                    if !lp_number_of_bytes_written.is_null() {
+                        // SAFETY: Checked non-null.
+                        unsafe { *lp_number_of_bytes_written = written };
+                    }
+                    if crate::trace::hle_trace_stderr_enabled() {
+                        crate::trace::record_hle_call(format!(
+                            "WriteFile(h={handle:#x}, len={}) -> 1 (written={written})",
+                            bytes.len()
+                        ));
+                    }
+                    1
+                }
+                Err(_) => {
+                    if !lp_number_of_bytes_written.is_null() {
+                        // SAFETY: Checked non-null.
+                        unsafe { *lp_number_of_bytes_written = 0 };
+                    }
+                    if crate::trace::hle_trace_stderr_enabled() {
+                        crate::trace::record_hle_call(format!(
+                            "WriteFile(h={handle:#x}, len={}) -> 0 (err={})",
+                            bytes.len(),
+                            get_last_error()
+                        ));
+                    }
+                    0
+                }
+            };
         }
-        set_last_error(ERROR_SUCCESS);
-        1
+
+        // SAFETY: `lp_overlapped` is non-null and points to writable `Overlapped` storage.
+        let ov = unsafe { &mut *(lp_overlapped as *mut Overlapped) };
+        let event_handle = ov.h_event & !1;
+        let offset = (u64::from(ov.offset_high) << 32) | u64::from(ov.offset);
+        match ctx.write_file_at(handle, offset, bytes) {
+            Ok(written) => {
+                ov.internal = 0;
+                ov.internal_high = written as usize;
+                if !lp_number_of_bytes_written.is_null() {
+                    // SAFETY: Checked non-null.
+                    unsafe { *lp_number_of_bytes_written = written };
+                }
+                if event_handle != 0 {
+                    let _ = ctx.set_event(event_handle);
+                }
+                set_last_error(ERROR_SUCCESS);
+                if crate::trace::hle_trace_stderr_enabled() {
+                    crate::trace::record_hle_call(format!(
+                        "WriteFile(h={handle:#x}, len={}, ov_off={offset:#x}) -> 1 (written={written})",
+                        bytes.len()
+                    ));
+                }
+                1
+            }
+            Err(_) => {
+                let err = get_last_error();
+                ov.internal = if err == ERROR_ACCESS_DENIED {
+                    STATUS_ACCESS_DENIED
+                } else {
+                    STATUS_INVALID_HANDLE
+                };
+                ov.internal_high = 0;
+                if !lp_number_of_bytes_written.is_null() {
+                    // SAFETY: Checked non-null.
+                    unsafe { *lp_number_of_bytes_written = 0 };
+                }
+                if event_handle != 0 {
+                    let _ = ctx.set_event(event_handle);
+                }
+                set_last_error(err);
+                if crate::trace::hle_trace_stderr_enabled() {
+                    crate::trace::record_hle_call(format!(
+                        "WriteFile(h={handle:#x}, len={}, ov_off={offset:#x}) -> 0 (err={err})",
+                        bytes.len()
+                    ));
+                }
+                0
+            }
+        }
     }
 }
 
