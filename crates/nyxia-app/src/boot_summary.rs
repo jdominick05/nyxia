@@ -1,6 +1,8 @@
 //! Boot-probe verbosity rendering, structured summary JSON writer, and D3D12 trace env setup.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -230,6 +232,8 @@ pub(crate) struct FssmShaderCompilationSummary {
     pub(crate) approx_and_bvh_stub_ok: u64,
 }
 
+const _: () = assert!(nyxia_d3d12::trace::UPLOAD_FLUSH_LATENCY_BUCKET_COUNT == 6);
+
 /// Mapped upload buffer flush telemetry counters captured during a boot probe.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UploadFlushSummary {
@@ -257,6 +261,431 @@ pub(crate) struct UploadFlushSummary {
     pub(crate) max_submission_flush_us: u64,
     /// Upload buffers skipped because zero dirty bytes were pending.
     pub(crate) upload_flush_skipped_clean: u64,
+    /// Cumulative wall microseconds spent in `ExecuteCommandLists` submit-batch upload flushes.
+    #[serde(default)]
+    pub(crate) submit_flush_us: u64,
+    /// Cumulative wall microseconds spent in `ID3D12Resource::Unmap` upload flushes.
+    #[serde(default)]
+    pub(crate) unmap_flush_us: u64,
+    /// Flush call counts bucketed by duration (`<100us`, `100us..1ms`, `1ms..10ms`,
+    /// `10ms..100ms`, `100ms..500ms`, `>=500ms`).
+    #[serde(default)]
+    pub(crate) latency_buckets: [u64; 6],
+    /// Longest single flush duration observed (microseconds) exceeding baseline (`0` otherwise).
+    #[serde(default)]
+    pub(crate) worst_flush_us: u64,
+    /// Total bytes flushed during the worst-duration flush event (`0` if baseline not exceeded).
+    #[serde(default)]
+    pub(crate) worst_flush_bytes: u64,
+    /// Number of buffers flushed during the worst-duration flush event (`0` if baseline not exceeded).
+    #[serde(default)]
+    pub(crate) worst_flush_buffers: u64,
+    /// Largest single buffer flushed during the worst-duration flush event (`0` if baseline not exceeded).
+    #[serde(default)]
+    pub(crate) worst_single_buffer_bytes: u64,
+}
+
+/// Guest resource lifecycle, live/peak residency, and CPU shadow duplication profile.
+///
+/// Distinct from `HostResourcesSummary` (`SessionHostResourceStats`): do not sum byte totals
+/// across the two structures. Peak fields report `0` when the session did not exceed baseline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ResourceMemoryProfileSummary {
+    /// Cumulative guest buffer resources created.
+    pub(crate) buffers_created: u64,
+    /// Cumulative guest buffer resources destroyed.
+    pub(crate) buffers_destroyed: u64,
+    /// Current live logical buffer bytes (aliased views contribute `0`).
+    pub(crate) buffers_live_bytes: u64,
+    /// Peak observed live logical buffer bytes exceeding baseline (`0` otherwise).
+    pub(crate) buffers_peak_bytes: u64,
+    /// Current live host-side CPU shadow/snapshot bytes allocated for buffers.
+    pub(crate) buffer_cpu_shadow_bytes: u64,
+    /// Peak observed host-side CPU shadow/snapshot bytes for buffers exceeding baseline.
+    pub(crate) buffer_cpu_shadow_peak_bytes: u64,
+    /// Cumulative guest texture resources created.
+    pub(crate) textures_created: u64,
+    /// Cumulative guest texture resources destroyed.
+    pub(crate) textures_destroyed: u64,
+    /// Current live estimated mip-chain bytes across guest textures.
+    pub(crate) textures_live_bytes: u64,
+    /// Peak observed live estimated mip-chain bytes across guest textures exceeding baseline.
+    pub(crate) textures_peak_bytes: u64,
+    /// Current live host-side CPU shadow/snapshot bytes allocated for textures.
+    pub(crate) texture_cpu_shadow_bytes: u64,
+    /// Peak observed host-side CPU shadow/snapshot bytes for textures exceeding baseline.
+    pub(crate) texture_cpu_shadow_peak_bytes: u64,
+    /// Cumulative reserved (`CreateReservedResource*`) guest resources created.
+    pub(crate) reserved_created: u64,
+    /// Cumulative reserved guest resources destroyed.
+    pub(crate) reserved_destroyed: u64,
+}
+
+impl ResourceMemoryProfileSummary {
+    /// Construct a summary from a `ResourceMemoryProfileSnapshot` (or delta snapshot).
+    pub(crate) fn from_snapshot(
+        snapshot: nyxia_d3d12::trace::ResourceMemoryProfileSnapshot,
+    ) -> Self {
+        Self {
+            buffers_created: snapshot.buffers_created,
+            buffers_destroyed: snapshot.buffers_destroyed,
+            buffers_live_bytes: snapshot.buffers_live_bytes,
+            buffers_peak_bytes: snapshot.buffers_peak_bytes,
+            buffer_cpu_shadow_bytes: snapshot.buffer_cpu_shadow_bytes,
+            buffer_cpu_shadow_peak_bytes: snapshot.buffer_cpu_shadow_peak_bytes,
+            textures_created: snapshot.textures_created,
+            textures_destroyed: snapshot.textures_destroyed,
+            textures_live_bytes: snapshot.textures_live_bytes,
+            textures_peak_bytes: snapshot.textures_peak_bytes,
+            texture_cpu_shadow_bytes: snapshot.texture_cpu_shadow_bytes,
+            texture_cpu_shadow_peak_bytes: snapshot.texture_cpu_shadow_peak_bytes,
+            reserved_created: snapshot.reserved_created,
+            reserved_destroyed: snapshot.reserved_destroyed,
+        }
+    }
+}
+
+/// Recorded vs rejected/skipped counts for one `ExecuteIndirect` action kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExecuteIndirectKindSummary {
+    /// Number of `ExecuteIndirect` calls successfully recorded for this kind.
+    pub(crate) recorded: u64,
+    /// Number of `ExecuteIndirect` calls rejected or skipped as unsupported for this kind.
+    pub(crate) rejected: u64,
+}
+
+impl ExecuteIndirectKindSummary {
+    fn from_counts(counts: nyxia_d3d12::trace::ExecuteIndirectKindCounts) -> Self {
+        Self {
+            recorded: counts.recorded,
+            rejected: counts.rejected,
+        }
+    }
+}
+
+/// Per-action-kind `ExecuteIndirect` telemetry counters captured during a boot probe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExecuteIndirectSummary {
+    /// `Draw` indirect counts.
+    pub(crate) draw: ExecuteIndirectKindSummary,
+    /// `DrawIndexed` indirect counts.
+    pub(crate) draw_indexed: ExecuteIndirectKindSummary,
+    /// `Dispatch` indirect counts.
+    pub(crate) dispatch: ExecuteIndirectKindSummary,
+    /// `DispatchMesh` indirect counts.
+    pub(crate) dispatch_mesh: ExecuteIndirectKindSummary,
+    /// `DispatchRays` indirect counts.
+    pub(crate) dispatch_rays: ExecuteIndirectKindSummary,
+    /// Console extended indirect action counts.
+    pub(crate) xbox_ext: ExecuteIndirectKindSummary,
+    /// Calls rejected before an action kind could be decoded.
+    pub(crate) unknown: ExecuteIndirectKindSummary,
+}
+
+impl ExecuteIndirectSummary {
+    /// Construct a summary from an `ExecuteIndirectTelemetrySnapshot` (or delta snapshot).
+    pub(crate) fn from_snapshot(
+        snapshot: nyxia_d3d12::trace::ExecuteIndirectTelemetrySnapshot,
+    ) -> Self {
+        Self {
+            draw: ExecuteIndirectKindSummary::from_counts(snapshot.draw),
+            draw_indexed: ExecuteIndirectKindSummary::from_counts(snapshot.draw_indexed),
+            dispatch: ExecuteIndirectKindSummary::from_counts(snapshot.dispatch),
+            dispatch_mesh: ExecuteIndirectKindSummary::from_counts(snapshot.dispatch_mesh),
+            dispatch_rays: ExecuteIndirectKindSummary::from_counts(snapshot.dispatch_rays),
+            xbox_ext: ExecuteIndirectKindSummary::from_counts(snapshot.xbox_ext),
+            unknown: ExecuteIndirectKindSummary::from_counts(snapshot.unknown),
+        }
+    }
+}
+
+/// Privacy-safe summary of one invoked Xbox command-list discovery slot (`60..=255`).
+///
+/// Intentionally contains ONLY `slot` and `calls` — never raw `first_caller` or `first_args`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct XboxExtSlotSummary {
+    /// Vtable slot index in `60..=255`.
+    pub(crate) slot: u32,
+    /// Number of discovery stub invocations recorded for this slot during the probe.
+    pub(crate) calls: u64,
+}
+
+/// Per-mode DirectStorage BCPack telemetry counters for one non-zero `BcpackMode` (`1..=15`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DStorageBcPackModeSummary {
+    /// 4-bit Xbox DirectStorage `BcpackMode` (`1..=15`; mode `0` is never emitted).
+    pub(crate) mode: u8,
+    /// Number of Xbox requests enqueued with this BCPack mode.
+    pub(crate) requests: u64,
+    /// Total destination bytes requested with this BCPack mode.
+    pub(crate) dst_bytes: u64,
+    /// Number of physical-page-destination Xbox requests with this BCPack mode.
+    pub(crate) dst_phys_requests: u64,
+}
+
+/// Privacy-safe summary of DirectStorage completion-mechanism and BCPack telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DStorageSummary {
+    /// Total `EnqueueStatus` operations accepted into queues.
+    pub(crate) status_enqueued: u64,
+    /// Total status array completions recorded with a success `HRESULT` (`>= 0`).
+    pub(crate) status_completed_ok: u64,
+    /// Total status array completions recorded with a failure `HRESULT` (`< 0`) or invalid slot.
+    pub(crate) status_completed_err: u64,
+    /// Total `EnqueueSetEvent` operations accepted into queues.
+    pub(crate) event_enqueued: u64,
+    /// Total queued event notifications successfully signaled during `Submit`.
+    pub(crate) event_signaled: u64,
+    /// Total queued event notifications that failed during `Submit`.
+    pub(crate) event_failed: u64,
+    /// Total `EnqueueSignal` operations accepted into queues.
+    pub(crate) signal_enqueued: u64,
+    /// Total queued `ID3D12Fence::Signal` invocations that returned a success `HRESULT` (`>= 0`).
+    pub(crate) signal_signaled: u64,
+    /// Total queued `ID3D12Fence::Signal` invocations that failed.
+    pub(crate) signal_failed: u64,
+    /// Count of distinct BCPack destination pages observed across all non-zero BCPack modes.
+    pub(crate) bcpack_distinct_destinations: u64,
+    /// Whether distinct BCPack destination tracking reached saturation.
+    pub(crate) bcpack_distinct_destinations_saturated: bool,
+    /// Non-zero per-mode BCPack counters (`mode >= 1` only, sorted ascending by `mode`).
+    #[serde(default)]
+    pub(crate) bcpack_modes: Vec<DStorageBcPackModeSummary>,
+}
+
+impl DStorageSummary {
+    /// Construct a privacy-safe DirectStorage summary from a snapshot (or delta snapshot).
+    ///
+    /// Omits mode `0` (no BCPack) and any mode with zero requests.
+    pub(crate) fn from_snapshot(snap: &nyxia_hle::dstorage::DStorageTelemetrySnapshot) -> Self {
+        let mut bcpack_modes = Vec::new();
+        for mode in 1..nyxia_hle::dstorage::DSTORAGE_BCPACK_MODE_COUNT {
+            let requests = snap.bcpack_requests[mode];
+            if requests == 0 {
+                continue;
+            }
+            bcpack_modes.push(DStorageBcPackModeSummary {
+                mode: mode as u8,
+                requests,
+                dst_bytes: snap.bcpack_dst_bytes[mode],
+                dst_phys_requests: snap.bcpack_dst_phys_requests[mode],
+            });
+        }
+        Self {
+            status_enqueued: snap.status_enqueued,
+            status_completed_ok: snap.status_completed_ok,
+            status_completed_err: snap.status_completed_err,
+            event_enqueued: snap.event_enqueued,
+            event_signaled: snap.event_signaled,
+            event_failed: snap.event_failed,
+            signal_enqueued: snap.signal_enqueued,
+            signal_signaled: snap.signal_signaled,
+            signal_failed: snap.signal_failed,
+            bcpack_distinct_destinations: snap.bcpack_distinct_dst_count,
+            bcpack_distinct_destinations_saturated: snap.distinct_dst_saturated,
+            bcpack_modes,
+        }
+    }
+}
+
+/// Compute component-wise saturating delta between two `DStorageTelemetrySnapshot` values.
+///
+/// Mode `0` is always zeroed. `distinct_dst_saturated` is preserved when `after` is saturated
+/// and either `before` was not saturated or this delta observed at least one BCPack request.
+pub(crate) fn dstorage_telemetry_delta(
+    after: &nyxia_hle::dstorage::DStorageTelemetrySnapshot,
+    before: &nyxia_hle::dstorage::DStorageTelemetrySnapshot,
+) -> nyxia_hle::dstorage::DStorageTelemetrySnapshot {
+    let mut bcpack_requests = [0u64; nyxia_hle::dstorage::DSTORAGE_BCPACK_MODE_COUNT];
+    let mut bcpack_dst_bytes = [0u64; nyxia_hle::dstorage::DSTORAGE_BCPACK_MODE_COUNT];
+    let mut bcpack_dst_phys_requests = [0u64; nyxia_hle::dstorage::DSTORAGE_BCPACK_MODE_COUNT];
+    let mut any_delta_bcpack = false;
+    for mode in 1..nyxia_hle::dstorage::DSTORAGE_BCPACK_MODE_COUNT {
+        bcpack_requests[mode] =
+            after.bcpack_requests[mode].saturating_sub(before.bcpack_requests[mode]);
+        bcpack_dst_bytes[mode] =
+            after.bcpack_dst_bytes[mode].saturating_sub(before.bcpack_dst_bytes[mode]);
+        bcpack_dst_phys_requests[mode] = after.bcpack_dst_phys_requests[mode]
+            .saturating_sub(before.bcpack_dst_phys_requests[mode]);
+        if bcpack_requests[mode] > 0
+            || bcpack_dst_bytes[mode] > 0
+            || bcpack_dst_phys_requests[mode] > 0
+        {
+            any_delta_bcpack = true;
+        }
+    }
+    nyxia_hle::dstorage::DStorageTelemetrySnapshot {
+        status_enqueued: after.status_enqueued.saturating_sub(before.status_enqueued),
+        status_completed_ok: after
+            .status_completed_ok
+            .saturating_sub(before.status_completed_ok),
+        status_completed_err: after
+            .status_completed_err
+            .saturating_sub(before.status_completed_err),
+        event_enqueued: after.event_enqueued.saturating_sub(before.event_enqueued),
+        event_signaled: after.event_signaled.saturating_sub(before.event_signaled),
+        event_failed: after.event_failed.saturating_sub(before.event_failed),
+        signal_enqueued: after.signal_enqueued.saturating_sub(before.signal_enqueued),
+        signal_signaled: after.signal_signaled.saturating_sub(before.signal_signaled),
+        signal_failed: after.signal_failed.saturating_sub(before.signal_failed),
+        bcpack_requests,
+        bcpack_dst_bytes,
+        bcpack_dst_phys_requests,
+        bcpack_distinct_dst_count: after
+            .bcpack_distinct_dst_count
+            .saturating_sub(before.bcpack_distinct_dst_count),
+        distinct_dst_saturated: after.distinct_dst_saturated
+            && (!before.distinct_dst_saturated || any_delta_bcpack),
+    }
+}
+
+/// Compute per-slot saturating call-count delta against `before`, keeping only slots with
+/// `calls > 0` sorted descending by `calls` then ascending by `slot`.
+///
+/// Retains raw `first_caller` and `first_args` from `after` strictly for local `stderr`
+/// diagnostics; callers persisting JSON must pass the result through
+/// [`xbox_ext_slot_summaries_from_stats`].
+pub(crate) fn xbox_ext_slot_stats_delta(
+    after: &[nyxia_d3d12::cmdlist::XboxExtSlotStat],
+    before: &[nyxia_d3d12::cmdlist::XboxExtSlotStat],
+) -> Vec<nyxia_d3d12::cmdlist::XboxExtSlotStat> {
+    let before_counts: HashMap<u32, u64> = before.iter().map(|s| (s.slot, s.calls)).collect();
+    let mut delta = Vec::new();
+    for stat in after {
+        let base = before_counts.get(&stat.slot).copied().unwrap_or(0);
+        let calls = stat.calls.saturating_sub(base);
+        if calls == 0 {
+            continue;
+        }
+        delta.push(nyxia_d3d12::cmdlist::XboxExtSlotStat {
+            slot: stat.slot,
+            calls,
+            first_caller: stat.first_caller,
+            first_args: stat.first_args,
+        });
+    }
+    delta.sort_unstable_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.slot.cmp(&b.slot)));
+    delta
+}
+
+/// Sanitize raw `XboxExtSlotStat` entries into privacy-safe [`XboxExtSlotSummary`] records
+/// (`slot` + `calls` only, omitting zero-call entries, sorted descending by `calls` then
+/// ascending by `slot`).
+pub(crate) fn xbox_ext_slot_summaries_from_stats(
+    stats: &[nyxia_d3d12::cmdlist::XboxExtSlotStat],
+) -> Vec<XboxExtSlotSummary> {
+    let mut out: Vec<XboxExtSlotSummary> = stats
+        .iter()
+        .filter(|s| s.calls > 0)
+        .map(|s| XboxExtSlotSummary {
+            slot: s.slot,
+            calls: s.calls,
+        })
+        .collect();
+    out.sort_unstable_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.slot.cmp(&b.slot)));
+    out
+}
+
+/// Format a concise single-line `stderr` summary for `ExecuteIndirect` telemetry when at least
+/// one recorded or rejected call occurred; returns `None` when all counters are zero.
+pub(crate) fn format_execute_indirect_summary(
+    snap: &nyxia_d3d12::trace::ExecuteIndirectTelemetrySnapshot,
+) -> Option<String> {
+    use nyxia_d3d12::trace::ExecuteIndirectActionKind;
+
+    let kinds = [
+        (ExecuteIndirectActionKind::Draw, snap.draw),
+        (ExecuteIndirectActionKind::DrawIndexed, snap.draw_indexed),
+        (ExecuteIndirectActionKind::Dispatch, snap.dispatch),
+        (ExecuteIndirectActionKind::DispatchMesh, snap.dispatch_mesh),
+        (ExecuteIndirectActionKind::DispatchRays, snap.dispatch_rays),
+        (ExecuteIndirectActionKind::XboxExt, snap.xbox_ext),
+        (ExecuteIndirectActionKind::Unknown, snap.unknown),
+    ];
+    let total_recorded = kinds
+        .iter()
+        .fold(0u64, |acc, (_, counts)| acc.saturating_add(counts.recorded));
+    let total_rejected = kinds
+        .iter()
+        .fold(0u64, |acc, (_, counts)| acc.saturating_add(counts.rejected));
+    if total_recorded == 0 && total_rejected == 0 {
+        return None;
+    }
+    let mut out = format!(
+        "[nyxia-d3d12] execute_indirect_summary: total(recorded={total_recorded}, rejected={total_rejected})"
+    );
+    for (kind, counts) in kinds {
+        if counts.recorded > 0 || counts.rejected > 0 {
+            let _ = write!(
+                out,
+                " {}={}/{}",
+                kind.as_str(),
+                counts.recorded,
+                counts.rejected
+            );
+        }
+    }
+    Some(out)
+}
+
+/// Delta snapshots retained at probe/launch shutdown so `stderr` formatters render the exact
+/// delta window serialized into `--probe-summary-json` without reconstructing snapshots.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Wave67StderrTelemetry {
+    pub(crate) upload_flush: nyxia_d3d12::trace::UploadFlushSnapshot,
+    pub(crate) resource_memory_profile: nyxia_d3d12::trace::ResourceMemoryProfileSnapshot,
+    pub(crate) execute_indirect: nyxia_d3d12::trace::ExecuteIndirectTelemetrySnapshot,
+    /// Delta-counted raw Xbox discovery slot stats (retains `first_caller`/`first_args` for
+    /// local `stderr` diagnostics ONLY; never serialized to JSON).
+    pub(crate) xbox_ext_slots: Vec<nyxia_d3d12::cmdlist::XboxExtSlotStat>,
+    pub(crate) dstorage: nyxia_hle::dstorage::DStorageTelemetrySnapshot,
+}
+
+/// Format the concise Wave 67 shutdown diagnostic lines gated by D3D12/HLE trace flags.
+pub(crate) fn format_wave67_telemetry_stderr_lines(
+    telemetry: &Wave67StderrTelemetry,
+    d3d12_trace_enabled: bool,
+    hle_trace_enabled: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if d3d12_trace_enabled {
+        lines.push(nyxia_d3d12::cmdlist::format_xbox_cmdlist_ext_slot_summary(
+            &telemetry.xbox_ext_slots,
+        ));
+        lines.push(format!(
+            "[nyxia-d3d12] resource_memory_profile: {}",
+            nyxia_d3d12::trace::format_resource_memory_profile_summary(
+                &telemetry.resource_memory_profile
+            )
+        ));
+        lines.push(format!(
+            "[nyxia-d3d12] upload_flush_summary: {}",
+            nyxia_d3d12::trace::format_upload_flush_summary(&telemetry.upload_flush)
+        ));
+        if let Some(ei_line) = format_execute_indirect_summary(&telemetry.execute_indirect) {
+            lines.push(ei_line);
+        }
+    }
+    if hle_trace_enabled || d3d12_trace_enabled {
+        lines.push(format!(
+            "[nyxia-hle] {}",
+            nyxia_hle::dstorage::format_dstorage_telemetry_summary(&telemetry.dstorage)
+        ));
+    }
+    lines
+}
+
+/// Emit concise Wave 67 shutdown diagnostic summaries to `stderr` when tracing is enabled.
+pub(crate) fn emit_wave67_telemetry_stderr(
+    telemetry: &Wave67StderrTelemetry,
+    d3d12_trace_enabled: bool,
+    hle_trace_enabled: bool,
+) {
+    for line in
+        format_wave67_telemetry_stderr_lines(telemetry, d3d12_trace_enabled, hle_trace_enabled)
+    {
+        eprintln!("{line}");
+    }
 }
 
 /// Privacy-safe summary of `VkPipelineCache` loading and initialization.
@@ -466,6 +895,19 @@ pub(crate) struct BootProbeSummary {
     /// Mapped upload buffer flush telemetry counters observed during the probe.
     #[serde(default)]
     pub(crate) upload_flush: UploadFlushSummary,
+    /// Guest resource lifecycle/residency and CPU shadow memory profile observed during the probe.
+    #[serde(default)]
+    pub(crate) resource_memory_profile: ResourceMemoryProfileSummary,
+    /// Per-action-kind `ExecuteIndirect` recorded and rejected counts observed during the probe.
+    #[serde(default)]
+    pub(crate) execute_indirect: ExecuteIndirectSummary,
+    /// Sanitized (`slot` + `calls` only) Xbox command-list discovery slot counts observed during
+    /// the probe, sorted descending by `calls` then ascending by `slot`.
+    #[serde(default)]
+    pub(crate) xbox_cmdlist_ext_slots: Vec<XboxExtSlotSummary>,
+    /// DirectStorage completion-mechanism and BCPack telemetry observed during the probe.
+    #[serde(default)]
+    pub(crate) dstorage: DStorageSummary,
     /// Privacy-safe `VkPipelineCache` initialization diagnostics (omitted when `--pipeline-cache` was not supplied).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pipeline_cache: Option<PipelineCacheSummary>,
@@ -514,6 +956,10 @@ impl BootProbeSummary {
             host_resources: None,
             fssm_shader_compilation: FssmShaderCompilationSummary::default(),
             upload_flush: UploadFlushSummary::default(),
+            resource_memory_profile: ResourceMemoryProfileSummary::default(),
+            execute_indirect: ExecuteIndirectSummary::default(),
+            xbox_cmdlist_ext_slots: Vec::new(),
+            dstorage: DStorageSummary::default(),
             pipeline_cache: None,
             shader_cache: None,
         }
@@ -838,6 +1284,10 @@ mod tests {
             host_resources: None,
             fssm_shader_compilation: FssmShaderCompilationSummary::default(),
             upload_flush: UploadFlushSummary::default(),
+            resource_memory_profile: ResourceMemoryProfileSummary::default(),
+            execute_indirect: ExecuteIndirectSummary::default(),
+            xbox_cmdlist_ext_slots: Vec::new(),
+            dstorage: DStorageSummary::default(),
             pipeline_cache: None,
             shader_cache: None,
         }
@@ -957,8 +1407,10 @@ mod tests {
                 sorted_object_keys(&value),
                 vec![
                     "d3d12",
+                    "dstorage",
                     "elapsed_ms",
                     "entry",
+                    "execute_indirect",
                     "exit_code",
                     "faults",
                     "first_frame_dimensions",
@@ -976,28 +1428,86 @@ mod tests {
                     "last_frame_dimensions",
                     "last_frame_dumped",
                     "last_frame_index",
+                    "resource_memory_profile",
                     "schema_version",
                     "stage",
                     "status",
                     "timeout_ms",
                     "upload_flush",
+                    "xbox_cmdlist_ext_slots",
                 ]
             );
             assert_eq!(
                 sorted_object_keys(&value["upload_flush"]),
                 vec![
                     "guest_va_sync_bytes",
+                    "latency_buckets",
                     "max_submission_flush_buffers",
                     "max_submission_flush_bytes",
                     "max_submission_flush_us",
                     "shadow_bytes",
                     "submit_flush_calls",
+                    "submit_flush_us",
                     "unmap_flush_calls",
+                    "unmap_flush_us",
                     "upload_flush_buffers",
                     "upload_flush_bytes",
                     "upload_flush_calls",
                     "upload_flush_skipped_clean",
                     "upload_flush_us",
+                    "worst_flush_buffers",
+                    "worst_flush_bytes",
+                    "worst_flush_us",
+                    "worst_single_buffer_bytes",
+                ]
+            );
+            assert_eq!(
+                sorted_object_keys(&value["resource_memory_profile"]),
+                vec![
+                    "buffer_cpu_shadow_bytes",
+                    "buffer_cpu_shadow_peak_bytes",
+                    "buffers_created",
+                    "buffers_destroyed",
+                    "buffers_live_bytes",
+                    "buffers_peak_bytes",
+                    "reserved_created",
+                    "reserved_destroyed",
+                    "texture_cpu_shadow_bytes",
+                    "texture_cpu_shadow_peak_bytes",
+                    "textures_created",
+                    "textures_destroyed",
+                    "textures_live_bytes",
+                    "textures_peak_bytes",
+                ]
+            );
+            assert_eq!(
+                sorted_object_keys(&value["execute_indirect"]),
+                vec![
+                    "dispatch",
+                    "dispatch_mesh",
+                    "dispatch_rays",
+                    "draw",
+                    "draw_indexed",
+                    "unknown",
+                    "xbox_ext",
+                ]
+            );
+            assert_eq!(value["xbox_cmdlist_ext_slots"], serde_json::json!([]));
+            assert_eq!(
+                sorted_object_keys(&value["dstorage"]),
+                vec![
+                    "bcpack_distinct_destinations",
+                    "bcpack_distinct_destinations_saturated",
+                    "bcpack_modes",
+                    "event_enqueued",
+                    "event_failed",
+                    "event_signaled",
+                    "signal_enqueued",
+                    "signal_failed",
+                    "signal_signaled",
+                    "status_completed_err",
+                    "status_completed_ok",
+                    "status_enqueued",
                 ]
             );
             assert_eq!(
@@ -1132,6 +1642,13 @@ mod tests {
             FssmShaderCompilationSummary::default()
         );
         assert_eq!(legacy.upload_flush, UploadFlushSummary::default());
+        assert_eq!(
+            legacy.resource_memory_profile,
+            ResourceMemoryProfileSummary::default()
+        );
+        assert_eq!(legacy.execute_indirect, ExecuteIndirectSummary::default());
+        assert!(legacy.xbox_cmdlist_ext_slots.is_empty());
+        assert_eq!(legacy.dstorage, DStorageSummary::default());
 
         // Legacy v1 JSON with the original 7 gpu_milestones fields still deserializes cleanly.
         let legacy_milestones_json = r#"{
@@ -1229,6 +1746,13 @@ mod tests {
             max_submission_flush_buffers: 2,
             max_submission_flush_us: 11,
             upload_flush_skipped_clean: 4,
+            submit_flush_us: 30,
+            unmap_flush_us: 12,
+            latency_buckets: [5, 3, 1, 1, 0, 0],
+            worst_flush_us: 15_000,
+            worst_flush_bytes: 16_384,
+            worst_flush_buffers: 3,
+            worst_single_buffer_bytes: 8_192,
         };
         let upload_json = render_boot_summary_json(&with_upload).unwrap();
         let upload_decoded: BootProbeSummary = serde_json::from_str(&upload_json).unwrap();
@@ -1279,6 +1803,10 @@ mod tests {
             "host_resources",
             "fssm_shader_compilation",
             "upload_flush",
+            "resource_memory_profile",
+            "execute_indirect",
+            "xbox_cmdlist_ext_slots",
+            "dstorage",
         ]
         .iter()
         .map(|key| fixed.find(&format!("  \"{key}\":")).unwrap())

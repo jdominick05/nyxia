@@ -4,9 +4,11 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::boot_summary::{
-    BootFaultSummary, BootGpuMilestonesSummary, BootProbeStatus, FssmShaderCompilationSummary,
-    GpuRuntimeKind, HostResourcesSummary, PipelineCacheSummary, ResourceCounterSummary,
-    ShaderCacheSummary, UploadFlushSummary,
+    BootFaultSummary, BootGpuMilestonesSummary, BootProbeStatus, DStorageSummary,
+    ExecuteIndirectSummary, FssmShaderCompilationSummary, GpuRuntimeKind, HostResourcesSummary,
+    PipelineCacheSummary, ResourceCounterSummary, ResourceMemoryProfileSummary, ShaderCacheSummary,
+    UploadFlushSummary, Wave67StderrTelemetry, XboxExtSlotSummary, dstorage_telemetry_delta,
+    xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
 };
 use crate::pipeline_cache::{PipelineCacheSaver, ShaderCacheSaver};
 use nyxia_d3d12::SessionHostGpu;
@@ -168,8 +170,26 @@ pub(crate) struct BootProbeFacts {
     pub(super) host_resources: Option<HostResourcesSummary>,
     pub(super) fssm_shader_compilation: FssmShaderCompilationSummary,
     pub(super) upload_flush: UploadFlushSummary,
+    pub(super) resource_memory_profile: ResourceMemoryProfileSummary,
+    pub(super) execute_indirect: ExecuteIndirectSummary,
+    pub(super) xbox_cmdlist_ext_slots: Vec<XboxExtSlotSummary>,
+    pub(super) dstorage: DStorageSummary,
     pub(super) pipeline_cache: Option<PipelineCacheSummary>,
     pub(super) shader_cache: Option<ShaderCacheSummary>,
+}
+
+/// Aggregated Wave 67 telemetry outcomes populated by RAII delta guards during a boot probe.
+///
+/// Retains both the privacy-safe JSON summaries and the underlying delta/raw snapshots needed by
+/// the shutdown `stderr` formatters so they render the exact delta window without reconstruction.
+#[derive(Debug, Default)]
+pub(super) struct Wave67ProbeOutcomes {
+    pub(super) upload_flush: UploadFlushSummary,
+    pub(super) resource_memory_profile: ResourceMemoryProfileSummary,
+    pub(super) execute_indirect: ExecuteIndirectSummary,
+    pub(super) xbox_cmdlist_ext_slots: Vec<XboxExtSlotSummary>,
+    pub(super) dstorage: DStorageSummary,
+    pub(super) stderr: Wave67StderrTelemetry,
 }
 
 fn counter_summary_from_snapshot(
@@ -337,12 +357,20 @@ pub(crate) fn upload_flush_summary_from_snapshot(
         max_submission_flush_buffers: snapshot.max_submission_flush_buffers,
         max_submission_flush_us: snapshot.max_submission_flush_us,
         upload_flush_skipped_clean: snapshot.upload_flush_skipped_clean,
+        submit_flush_us: snapshot.submit_flush_us,
+        unmap_flush_us: snapshot.unmap_flush_us,
+        latency_buckets: snapshot.latency_buckets,
+        worst_flush_us: snapshot.worst_flush_us,
+        worst_flush_bytes: snapshot.worst_flush_bytes,
+        worst_flush_buffers: snapshot.worst_flush_buffers,
+        worst_single_buffer_bytes: snapshot.worst_single_buffer_bytes,
     }
 }
 
 pub(super) struct UploadFlushDeltaGuard<'a> {
     pub(super) before: Option<nyxia_d3d12::trace::UploadFlushSnapshot>,
     pub(super) out: &'a mut UploadFlushSummary,
+    pub(super) snapshot_out: Option<&'a mut nyxia_d3d12::trace::UploadFlushSnapshot>,
     pub(super) finalized: bool,
 }
 
@@ -354,6 +382,9 @@ impl UploadFlushDeltaGuard<'_> {
                 let delta =
                     nyxia_d3d12::trace::snapshot_upload_flush_stats().saturating_sub(before);
                 *self.out = upload_flush_summary_from_snapshot(delta);
+                if let Some(snap_out) = self.snapshot_out.as_deref_mut() {
+                    *snap_out = delta;
+                }
             }
         }
         *self.out
@@ -361,6 +392,144 @@ impl UploadFlushDeltaGuard<'_> {
 }
 
 impl Drop for UploadFlushDeltaGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(crate) fn resource_memory_profile_summary_from_snapshot(
+    snapshot: nyxia_d3d12::trace::ResourceMemoryProfileSnapshot,
+) -> ResourceMemoryProfileSummary {
+    ResourceMemoryProfileSummary::from_snapshot(snapshot)
+}
+
+pub(super) struct ResourceMemoryProfileDeltaGuard<'a> {
+    pub(super) before: Option<nyxia_d3d12::trace::ResourceMemoryProfileSnapshot>,
+    pub(super) out: &'a mut ResourceMemoryProfileSummary,
+    pub(super) snapshot_out: Option<&'a mut nyxia_d3d12::trace::ResourceMemoryProfileSnapshot>,
+    pub(super) finalized: bool,
+}
+
+impl ResourceMemoryProfileDeltaGuard<'_> {
+    pub(super) fn finalize(&mut self) -> ResourceMemoryProfileSummary {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(before) = self.before {
+                let delta =
+                    nyxia_d3d12::trace::resource_memory_profile_snapshot().saturating_sub(before);
+                *self.out = resource_memory_profile_summary_from_snapshot(delta);
+                if let Some(snap_out) = self.snapshot_out.as_deref_mut() {
+                    *snap_out = delta;
+                }
+            }
+        }
+        *self.out
+    }
+}
+
+impl Drop for ResourceMemoryProfileDeltaGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(crate) fn execute_indirect_summary_from_snapshot(
+    snapshot: nyxia_d3d12::trace::ExecuteIndirectTelemetrySnapshot,
+) -> ExecuteIndirectSummary {
+    ExecuteIndirectSummary::from_snapshot(snapshot)
+}
+
+pub(super) struct ExecuteIndirectDeltaGuard<'a> {
+    pub(super) before: Option<nyxia_d3d12::trace::ExecuteIndirectTelemetrySnapshot>,
+    pub(super) out: &'a mut ExecuteIndirectSummary,
+    pub(super) snapshot_out: Option<&'a mut nyxia_d3d12::trace::ExecuteIndirectTelemetrySnapshot>,
+    pub(super) finalized: bool,
+}
+
+impl ExecuteIndirectDeltaGuard<'_> {
+    pub(super) fn finalize(&mut self) -> ExecuteIndirectSummary {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(before) = self.before {
+                let delta = nyxia_d3d12::trace::snapshot_execute_indirect_telemetry()
+                    .saturating_sub(before);
+                *self.out = execute_indirect_summary_from_snapshot(delta);
+                if let Some(snap_out) = self.snapshot_out.as_deref_mut() {
+                    *snap_out = delta;
+                }
+            }
+        }
+        *self.out
+    }
+}
+
+impl Drop for ExecuteIndirectDeltaGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(super) struct XboxExtSlotDeltaGuard<'a> {
+    pub(super) before: Option<Vec<nyxia_d3d12::cmdlist::XboxExtSlotStat>>,
+    pub(super) out: &'a mut Vec<XboxExtSlotSummary>,
+    pub(super) raw_out: Option<&'a mut Vec<nyxia_d3d12::cmdlist::XboxExtSlotStat>>,
+    pub(super) finalized: bool,
+}
+
+impl XboxExtSlotDeltaGuard<'_> {
+    pub(super) fn finalize(&mut self) -> Vec<XboxExtSlotSummary> {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(before) = self.before.as_deref() {
+                let after = nyxia_d3d12::cmdlist::snapshot_xbox_cmdlist_ext_slot_stats();
+                let delta_raw = xbox_ext_slot_stats_delta(&after, before);
+                *self.out = xbox_ext_slot_summaries_from_stats(&delta_raw);
+                if let Some(raw_out) = self.raw_out.as_deref_mut() {
+                    *raw_out = delta_raw;
+                }
+            }
+        }
+        self.out.clone()
+    }
+}
+
+impl Drop for XboxExtSlotDeltaGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
+pub(crate) fn dstorage_summary_from_snapshot(
+    snapshot: &nyxia_hle::dstorage::DStorageTelemetrySnapshot,
+) -> DStorageSummary {
+    DStorageSummary::from_snapshot(snapshot)
+}
+
+pub(super) struct DStorageDeltaGuard<'a> {
+    pub(super) before: Option<nyxia_hle::dstorage::DStorageTelemetrySnapshot>,
+    pub(super) out: &'a mut DStorageSummary,
+    pub(super) snapshot_out: Option<&'a mut nyxia_hle::dstorage::DStorageTelemetrySnapshot>,
+    pub(super) finalized: bool,
+}
+
+impl DStorageDeltaGuard<'_> {
+    pub(super) fn finalize(&mut self) -> DStorageSummary {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(before) = self.before.as_ref() {
+                let after = nyxia_hle::dstorage::dstorage_telemetry_snapshot();
+                let delta = dstorage_telemetry_delta(&after, before);
+                *self.out = dstorage_summary_from_snapshot(&delta);
+                if let Some(snap_out) = self.snapshot_out.as_deref_mut() {
+                    *snap_out = delta;
+                }
+            }
+        }
+        self.out.clone()
+    }
+}
+
+impl Drop for DStorageDeltaGuard<'_> {
     fn drop(&mut self) {
         let _ = self.finalize();
     }

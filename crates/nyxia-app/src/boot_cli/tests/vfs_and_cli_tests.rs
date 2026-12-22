@@ -610,6 +610,48 @@ fn boot_probe_cli_entry_exited_summary_json() {
     ] {
         assert!(value["gpu_milestones"][key].is_u64(), "missing {key}");
     }
+    for key in [
+        "submit_flush_us",
+        "unmap_flush_us",
+        "worst_flush_us",
+        "worst_flush_bytes",
+        "worst_flush_buffers",
+        "worst_single_buffer_bytes",
+    ] {
+        assert!(
+            value["upload_flush"][key].is_u64(),
+            "missing upload_flush.{key}"
+        );
+    }
+    assert_eq!(
+        value["upload_flush"]["latency_buckets"]
+            .as_array()
+            .expect("upload_flush.latency_buckets array")
+            .len(),
+        6
+    );
+    assert!(value["resource_memory_profile"]["buffers_created"].is_u64());
+    for kind in [
+        "draw",
+        "draw_indexed",
+        "dispatch",
+        "dispatch_mesh",
+        "dispatch_rays",
+        "xbox_ext",
+        "unknown",
+    ] {
+        assert!(
+            value["execute_indirect"][kind]["recorded"].is_u64(),
+            "missing execute_indirect.{kind}.recorded"
+        );
+        assert!(
+            value["execute_indirect"][kind]["rejected"].is_u64(),
+            "missing execute_indirect.{kind}.rejected"
+        );
+    }
+    assert!(value["xbox_cmdlist_ext_slots"].is_array());
+    assert!(value["dstorage"]["status_enqueued"].is_u64());
+    assert!(value["dstorage"]["bcpack_modes"].is_array());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -657,6 +699,10 @@ fn boot_probe_summary_status_mapping_renders_all_terminal_states() {
         host_resources: None,
         fssm_shader_compilation: FssmShaderCompilationSummary::default(),
         upload_flush: UploadFlushSummary::default(),
+        resource_memory_profile: crate::boot_summary::ResourceMemoryProfileSummary::default(),
+        execute_indirect: crate::boot_summary::ExecuteIndirectSummary::default(),
+        xbox_cmdlist_ext_slots: Vec::new(),
+        dstorage: crate::boot_summary::DStorageSummary::default(),
         pipeline_cache: None,
         shader_cache: None,
     };

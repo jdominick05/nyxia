@@ -24,8 +24,11 @@ use crate::boot_cli::{
 };
 use crate::boot_summary::{
     BOOT_SUMMARY_SCHEMA_VERSION, BootD3d12Summary, BootGpuMilestonesSummary, BootHleSummary,
-    BootProbeStatus, BootProbeSummary, FssmShaderCompilationSummary, GpuRuntimeKind,
-    HostResourcesSummary, UploadFlushSummary, write_bytes_atomic, write_summary_json,
+    BootProbeStatus, BootProbeSummary, DStorageSummary, ExecuteIndirectSummary,
+    FssmShaderCompilationSummary, GpuRuntimeKind, HostResourcesSummary,
+    ResourceMemoryProfileSummary, UploadFlushSummary, Wave67StderrTelemetry, XboxExtSlotSummary,
+    dstorage_telemetry_delta, emit_wave67_telemetry_stderr, write_bytes_atomic, write_summary_json,
+    xbox_ext_slot_stats_delta, xbox_ext_slot_summaries_from_stats,
 };
 use crate::config::{GameWindowConfig, MouseReleaseShortcut};
 use crate::headless_png::encode_rgba_png;
@@ -76,6 +79,10 @@ pub struct CliLaunchState {
     baseline_milestones: GpuExecutionMilestonesSnapshot,
     baseline_fssm: FssmEmitCounters,
     baseline_upload_flush: nyxia_d3d12::trace::UploadFlushSnapshot,
+    baseline_resource_memory_profile: nyxia_d3d12::trace::ResourceMemoryProfileSnapshot,
+    baseline_execute_indirect: nyxia_d3d12::trace::ExecuteIndirectTelemetrySnapshot,
+    baseline_xbox_ext_slots: Vec<nyxia_d3d12::cmdlist::XboxExtSlotStat>,
+    baseline_dstorage: nyxia_hle::dstorage::DStorageTelemetrySnapshot,
     finalized: bool,
 }
 
@@ -122,6 +129,11 @@ impl CliLaunchState {
             baseline_milestones: snapshot_gpu_execution_milestones(),
             baseline_fssm: fssm_emit_counters(),
             baseline_upload_flush: nyxia_d3d12::trace::snapshot_upload_flush_stats(),
+            baseline_resource_memory_profile: nyxia_d3d12::trace::resource_memory_profile_snapshot(
+            ),
+            baseline_execute_indirect: nyxia_d3d12::trace::snapshot_execute_indirect_telemetry(),
+            baseline_xbox_ext_slots: nyxia_d3d12::cmdlist::snapshot_xbox_cmdlist_ext_slot_stats(),
+            baseline_dstorage: nyxia_hle::dstorage::dstorage_telemetry_snapshot(),
             finalized: false,
         }
     }
@@ -144,6 +156,10 @@ pub(crate) fn build_launch_probe_summary(
     host_resources: Option<HostResourcesSummary>,
     fssm_shader_compilation: FssmShaderCompilationSummary,
     upload_flush: UploadFlushSummary,
+    resource_memory_profile: ResourceMemoryProfileSummary,
+    execute_indirect: ExecuteIndirectSummary,
+    xbox_cmdlist_ext_slots: Vec<XboxExtSlotSummary>,
+    dstorage: DStorageSummary,
 ) -> BootProbeSummary {
     let status = if timed_out {
         BootProbeStatus::Timeout
@@ -195,6 +211,10 @@ pub(crate) fn build_launch_probe_summary(
         host_resources,
         fssm_shader_compilation,
         upload_flush,
+        resource_memory_profile,
+        execute_indirect,
+        xbox_cmdlist_ext_slots,
+        dstorage,
         pipeline_cache: telemetry.pipeline_cache_summary.clone(),
         shader_cache: telemetry.shader_cache_summary.clone(),
     }
@@ -280,38 +300,70 @@ pub(crate) fn finalize_cli_launch_on_close(win: &mut TitleWindowSession, timed_o
         }
     }
 
-    if let Some(summary_path) = cli_state.probe_summary_json.as_deref() {
-        let elapsed_ms = u64::try_from(win.session.session_started_at().elapsed().as_millis())
-            .unwrap_or(u64::MAX);
-        let telemetry = win.session.telemetry_snapshot();
-        let milestones = milestones_summary_from_snapshot(
-            snapshot_gpu_execution_milestones().saturating_sub(cli_state.baseline_milestones),
-        );
-        let fssm = fssm_summary_delta(fssm_emit_counters(), cli_state.baseline_fssm);
-        let upload_flush = upload_flush_summary_from_snapshot(
-            nyxia_d3d12::trace::snapshot_upload_flush_stats()
-                .saturating_sub(cli_state.baseline_upload_flush),
-        );
-        let recent_calls_retained = nyxia_hle::recent_hle_calls(usize::MAX).len();
-        let summary = build_launch_probe_summary(
-            timed_out,
-            cli_state.timeout_ms,
-            elapsed_ms,
-            &runtime_state,
-            &telemetry,
-            cli_state.trace_hle,
-            recent_calls_retained,
-            win.session.frame_sink.frame_count(),
-            &nonblack_outcome,
-            &late_outcome,
-            milestones,
-            host_resources,
-            fssm,
-            upload_flush,
-        );
-        if write_summary_json(summary_path, &summary).is_err() {
-            eprintln!("[nyxia-launch] warning: failed to write --probe-summary-json");
+    let d3d12_trace_enabled = nyxia_d3d12::trace::d3d12_trace_enabled();
+    let hle_trace_enabled = cli_state.trace_hle || nyxia_hle::hle_trace_stderr_enabled();
+    if cli_state.probe_summary_json.is_some() || d3d12_trace_enabled || hle_trace_enabled {
+        let delta_upload_flush = nyxia_d3d12::trace::snapshot_upload_flush_stats()
+            .saturating_sub(cli_state.baseline_upload_flush);
+        let delta_resource_memory_profile = nyxia_d3d12::trace::resource_memory_profile_snapshot()
+            .saturating_sub(cli_state.baseline_resource_memory_profile);
+        let delta_execute_indirect = nyxia_d3d12::trace::snapshot_execute_indirect_telemetry()
+            .saturating_sub(cli_state.baseline_execute_indirect);
+        let after_xbox_ext_slots = nyxia_d3d12::cmdlist::snapshot_xbox_cmdlist_ext_slot_stats();
+        let delta_xbox_ext_slots =
+            xbox_ext_slot_stats_delta(&after_xbox_ext_slots, &cli_state.baseline_xbox_ext_slots);
+        let after_dstorage = nyxia_hle::dstorage::dstorage_telemetry_snapshot();
+        let delta_dstorage =
+            dstorage_telemetry_delta(&after_dstorage, &cli_state.baseline_dstorage);
+
+        if let Some(summary_path) = cli_state.probe_summary_json.as_deref() {
+            let elapsed_ms = u64::try_from(win.session.session_started_at().elapsed().as_millis())
+                .unwrap_or(u64::MAX);
+            let telemetry = win.session.telemetry_snapshot();
+            let milestones = milestones_summary_from_snapshot(
+                snapshot_gpu_execution_milestones().saturating_sub(cli_state.baseline_milestones),
+            );
+            let fssm = fssm_summary_delta(fssm_emit_counters(), cli_state.baseline_fssm);
+            let upload_flush = upload_flush_summary_from_snapshot(delta_upload_flush);
+            let resource_memory_profile =
+                ResourceMemoryProfileSummary::from_snapshot(delta_resource_memory_profile);
+            let execute_indirect = ExecuteIndirectSummary::from_snapshot(delta_execute_indirect);
+            let xbox_cmdlist_ext_slots = xbox_ext_slot_summaries_from_stats(&delta_xbox_ext_slots);
+            let dstorage = DStorageSummary::from_snapshot(&delta_dstorage);
+            let recent_calls_retained = nyxia_hle::recent_hle_calls(usize::MAX).len();
+            let summary = build_launch_probe_summary(
+                timed_out,
+                cli_state.timeout_ms,
+                elapsed_ms,
+                &runtime_state,
+                &telemetry,
+                cli_state.trace_hle,
+                recent_calls_retained,
+                win.session.frame_sink.frame_count(),
+                &nonblack_outcome,
+                &late_outcome,
+                milestones,
+                host_resources,
+                fssm,
+                upload_flush,
+                resource_memory_profile,
+                execute_indirect,
+                xbox_cmdlist_ext_slots,
+                dstorage,
+            );
+            if write_summary_json(summary_path, &summary).is_err() {
+                eprintln!("[nyxia-launch] warning: failed to write --probe-summary-json");
+            }
         }
+
+        let stderr_telemetry = Wave67StderrTelemetry {
+            upload_flush: delta_upload_flush,
+            resource_memory_profile: delta_resource_memory_profile,
+            execute_indirect: delta_execute_indirect,
+            xbox_ext_slots: delta_xbox_ext_slots,
+            dstorage: delta_dstorage,
+        };
+        emit_wave67_telemetry_stderr(&stderr_telemetry, d3d12_trace_enabled, hle_trace_enabled);
     }
 }
 
@@ -2097,6 +2149,27 @@ mod tests {
             None,
             FssmShaderCompilationSummary::default(),
             UploadFlushSummary::default(),
+            ResourceMemoryProfileSummary {
+                buffers_created: 3,
+                buffers_live_bytes: 4096,
+                ..ResourceMemoryProfileSummary::default()
+            },
+            ExecuteIndirectSummary {
+                draw_indexed: crate::boot_summary::ExecuteIndirectKindSummary {
+                    recorded: 5,
+                    rejected: 1,
+                },
+                ..ExecuteIndirectSummary::default()
+            },
+            vec![XboxExtSlotSummary {
+                slot: 75,
+                calls: 12,
+            }],
+            DStorageSummary {
+                signal_enqueued: 2,
+                signal_signaled: 2,
+                ..DStorageSummary::default()
+            },
         );
         assert_eq!(ok.stage, BootStage::Entry);
         assert_eq!(ok.status, BootProbeStatus::Exited);
@@ -2115,6 +2188,10 @@ mod tests {
         assert!(ok.last_frame_dumped);
         assert_eq!(ok.last_frame_index, Some(3));
         assert_eq!(ok.frame_at_dumps.len(), 1);
+        assert_eq!(ok.resource_memory_profile.buffers_created, 3);
+        assert_eq!(ok.execute_indirect.draw_indexed.recorded, 5);
+        assert_eq!(ok.xbox_cmdlist_ext_slots.len(), 1);
+        assert_eq!(ok.dstorage.signal_signaled, 2);
         let serialized = serde_json::to_string(&ok).unwrap();
         assert!(!serialized.contains("Secret GPU Name"));
 
@@ -2133,6 +2210,10 @@ mod tests {
             None,
             FssmShaderCompilationSummary::default(),
             UploadFlushSummary::default(),
+            ResourceMemoryProfileSummary::default(),
+            ExecuteIndirectSummary::default(),
+            Vec::new(),
+            DStorageSummary::default(),
         );
         assert_eq!(timed_out.status, BootProbeStatus::Timeout);
 
@@ -2152,6 +2233,10 @@ mod tests {
             None,
             FssmShaderCompilationSummary::default(),
             UploadFlushSummary::default(),
+            ResourceMemoryProfileSummary::default(),
+            ExecuteIndirectSummary::default(),
+            Vec::new(),
+            DStorageSummary::default(),
         );
         assert_eq!(faulted.status, BootProbeStatus::Faulted);
         assert_eq!(faulted.timeout_ms, 0);
@@ -2173,6 +2258,10 @@ mod tests {
             None,
             FssmShaderCompilationSummary::default(),
             UploadFlushSummary::default(),
+            ResourceMemoryProfileSummary::default(),
+            ExecuteIndirectSummary::default(),
+            Vec::new(),
+            DStorageSummary::default(),
         );
         assert_eq!(errored.status, BootProbeStatus::Error);
         assert_eq!(errored.gpu_runtime, GpuRuntimeKind::Unknown);
