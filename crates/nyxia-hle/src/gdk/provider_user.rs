@@ -1172,14 +1172,37 @@ pub(super) fn xuser_gamertag_provider_vtbl() -> &'static IXUserGamertagProviderV
 mod tests {
     use super::*;
     use crate::trace::{
-        HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT, clear_hle_trace, hle_trace_stderr_enabled,
-        lock_trace_for_test, recent_hle_calls, set_hle_trace_stderr,
+        HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT, HLE_TRACE_CAPACITY, clear_hle_trace,
+        hle_trace_stderr_enabled, lock_trace_for_test, recent_hle_calls, set_hle_trace_stderr,
     };
+
+    struct TraceRestoreGuard {
+        prev: bool,
+    }
+
+    impl Drop for TraceRestoreGuard {
+        fn drop(&mut self) {
+            clear_hle_trace();
+            set_hle_trace_stderr(self.prev);
+        }
+    }
+
+    fn recent_user_provider_unimpl_calls() -> Vec<String> {
+        recent_hle_calls(HLE_TRACE_CAPACITY)
+            .into_iter()
+            .filter(|line| {
+                line.contains("IXUserProvider::GetGamerPictureAsync")
+                    || line.contains("IXUserProvider::ResolveIssueWithUiResult")
+            })
+            .collect()
+    }
 
     #[test]
     fn unimpl_stubs_trace_gated_and_capped() {
         let _lock = lock_trace_for_test();
-        let prev = hle_trace_stderr_enabled();
+        let _restore = TraceRestoreGuard {
+            prev: hle_trace_stderr_enabled(),
+        };
         clear_hle_trace();
 
         set_hle_trace_stderr(false);
@@ -1195,7 +1218,7 @@ mod tests {
             },
             E_NOTIMPL
         );
-        assert!(recent_hle_calls(16).is_empty());
+        assert!(recent_user_provider_unimpl_calls().is_empty());
 
         set_hle_trace_stderr(true);
         // SAFETY: stubs ignore all pointer arguments.
@@ -1210,7 +1233,7 @@ mod tests {
             },
             E_NOTIMPL
         );
-        let entries = recent_hle_calls(16);
+        let entries = recent_user_provider_unimpl_calls();
         assert_eq!(entries.len(), 1);
         assert!(entries[0].contains("IXUserProvider::GetGamerPictureAsync() -> E_NOTIMPL"));
 
@@ -1229,11 +1252,8 @@ mod tests {
             );
         }
         assert_eq!(
-            recent_hle_calls(crate::trace::HLE_TRACE_CAPACITY).len(),
+            recent_user_provider_unimpl_calls().len(),
             HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT
         );
-
-        clear_hle_trace();
-        set_hle_trace_stderr(prev);
     }
 }
