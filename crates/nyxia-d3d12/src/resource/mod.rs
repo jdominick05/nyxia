@@ -33,6 +33,7 @@ pub use dual_depth_uav::{
 pub(crate) use upload::is_writable_page_protection;
 pub use upload::{
     ActiveHostImportRegistry, DIRTY_PAGE_WATCH_MIN_BYTES, HostImportRangeGuard,
+    LINEAR_COLD_STREAK_THRESHOLD, MAX_COLD_LINEAR_SCANS_PER_SUBMIT,
     MAX_PENDING_TILED_SCANS_PER_SUBMIT, UploadTracker, parse_force_full_flush_env,
     upload_force_full_flush,
 };
@@ -232,17 +233,22 @@ impl ResourceInner {
         Ok(())
     }
 
-    fn flush_xbox_texture_detailed(&self) -> GpuResult<UploadFlushOutcome> {
+    #[inline]
+    pub(crate) fn is_non_writable_xbox_texture(&self) -> bool {
         const GPU_WRITABLE_FLAGS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
             | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
             | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        (self.desc.flags & GPU_WRITABLE_FLAGS) == 0
+    }
+
+    fn flush_xbox_texture_detailed(&self) -> GpuResult<UploadFlushOutcome> {
         let Some(backing) = self.xbox_texture_backing.as_ref() else {
             return Ok(UploadFlushOutcome::default());
         };
         if backing.is_destroyed() {
             return Ok(UploadFlushOutcome::default());
         }
-        let is_non_writable = (self.desc.flags & GPU_WRITABLE_FLAGS) == 0;
+        let is_non_writable = self.is_non_writable_xbox_texture();
         let is_actively_mapped = backing.map_count.load(Ordering::Acquire) > 0;
         let is_ever_mapped = backing.ever_mapped.load(Ordering::Acquire);
         let is_tiled = backing.layout.is_tiled();
@@ -485,6 +491,7 @@ impl ResourceInner {
                 };
                 backing.map_count.fetch_add(1, Ordering::AcqRel);
                 backing.ever_mapped.store(true, Ordering::Release);
+                backing.record_dirty_upload();
                 if !pp_data.is_null() {
                     // SAFETY: `is_committed_readable_guest_range` verified that
                     // `[base_addr .. base_addr + total_size)` is committed and CPU-readable,
@@ -608,6 +615,7 @@ impl ResourceInner {
                 if decremented.is_err() {
                     return;
                 }
+                backing.record_dirty_upload();
                 if let Some(r) = written_range
                     && r.end <= r.begin
                 {
