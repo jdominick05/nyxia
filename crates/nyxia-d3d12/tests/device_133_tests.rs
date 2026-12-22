@@ -1821,6 +1821,7 @@ fn xbox_slot_133_texture_subpaths_return_placement_va_and_clean_up_texture_addrs
                         region_size: len,
                         committed: true,
                         protection: 0x04, // PAGE_READWRITE
+                        is_physical: false,
                     })
                 } else {
                     None

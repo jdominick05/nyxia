@@ -4081,6 +4081,7 @@ fn execute_command_lists_runs_deferred_xbox_copymem_overlap_resubmit_and_fail_cl
                 region_size: mem_len,
                 committed: true,
                 protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
             })
         } else {
             None
@@ -4468,6 +4469,7 @@ fn execute_query_resolves_mirrors_guest_va_when_host_map_fails() {
                 region_size: len,
                 committed: true,
                 protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
             })
         } else {
             None

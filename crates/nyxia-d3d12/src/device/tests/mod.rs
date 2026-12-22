@@ -2323,6 +2323,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
                 region_size: 8192,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
         } else if va == UNCOMMITTED_VA {
             Some(GuestVirtualAllocation {
@@ -2332,6 +2333,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
                 region_size: PAGE,
                 committed: false,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
         } else if va == UNREADABLE_VA {
             Some(GuestVirtualAllocation {
@@ -2341,6 +2343,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
                 region_size: PAGE,
                 committed: true,
                 protection: PAGE_NOACCESS,
+                is_physical: false,
             })
         } else if va == SMALL_UNALIGNED_VA {
             Some(GuestVirtualAllocation {
@@ -2350,6 +2353,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
                 region_size: 128,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
         } else {
             None
@@ -10935,6 +10939,7 @@ fn xbox_placed_texture_alloc_info_initial_upload_map_unmap_and_barriers() {
                 region_size: len,
                 committed: true,
                 protection: 0x04,
+                is_physical: false,
             })
         })
     });
@@ -11497,6 +11502,7 @@ fn xbox_create_placed_resource_x_imports_non_aligned_width_zero_copy_and_falls_b
             region_size: len,
             committed: true,
             protection: PAGE_READWRITE,
+            is_physical: false,
         })
     });
 
@@ -11748,6 +11754,7 @@ fn xbox_create_placed_resource_x_imports_non_aligned_width_zero_copy_and_falls_b
                 region_size: len,
                 committed: true,
                 protection: PAGE_READWRITE,
+                is_physical: false,
             })
         });
         let p: Arc<dyn GuestMemoryPinner> = Arc::new(RecordingPinner {
@@ -12311,6 +12318,7 @@ fn xbox_inline_srv_x_uploads_dirty_refreshes_and_cleans_up_on_drop() {
                 region_size: len,
                 committed: true,
                 protection: 0x04,
+                is_physical: false,
             })
         })
     });
@@ -13159,6 +13167,7 @@ fn xbox_direct_memcpy_table_bindless_uav_and_clear() {
             region_size: byte_len,
             committed: true,
             protection: 0x04, // PAGE_READWRITE
+            is_physical: false,
         })
     });
     let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(RangePinner {
@@ -13468,6 +13477,7 @@ fn xbox_placed_uncommitted_and_readonly_ranges_skip_without_fault() {
             region_size: 0x1000,
             committed: false,
             protection: 0x01, // PAGE_NOACCESS
+            is_physical: false,
         })
     });
     let dev = create_device_with_callbacks_and_origin(
@@ -13544,6 +13554,7 @@ fn xbox_placed_uncommitted_and_readonly_ranges_skip_without_fault() {
             region_size: 0x1000,
             committed: false,
             protection: 0x01,
+            is_physical: false,
         })
     });
     dev.state

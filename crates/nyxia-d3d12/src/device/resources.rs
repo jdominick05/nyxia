@@ -256,6 +256,7 @@ pub(super) fn create_committed_buffer_with_guest(
     host: &Arc<dyn HostGpu>,
     allocator: Option<&Arc<dyn GuestResourceAllocator>>,
     active_host_imports: &crate::resource::ActiveHostImportRegistry,
+    virtual_allocation_query: Option<&VirtualAllocationQueryCallback>,
     buf_desc: &BufferDesc,
     footprint: u64,
     attributes: u64,
@@ -274,33 +275,36 @@ pub(super) fn create_committed_buffer_with_guest(
             .map_err(CommittedBackingError::Host),
         GuestAllocationOutcome::Failed => Err(CommittedBackingError::OutOfMemory),
         GuestAllocationOutcome::Allocated(address) if address != 0 => {
-            let (host_result, import_range) =
-                if committed_buffer_import_eligible(host, buf_desc, address, footprint)
-                    && let Some(range_guard) = active_host_imports.try_reserve(address, size)
-                {
-                    let import_desc = BufferDesc {
-                        size: footprint,
-                        ..*buf_desc
-                    };
-                    // SAFETY: `address` was returned by the guest resource allocator for this
-                    // footprint-sized committed guest allocation and stays valid through the
-                    // paired free after `destroy_buffer` and device quiescence; `range_guard`
-                    // reserves `[address .. address + size)` against overlapping live host
-                    // imports across the device (leaked via `mem::forget` if `wait_idle()` fails),
-                    // `address` and `footprint` are multiples of the host import alignment,
-                    // host/device access is externally synchronized through the resource's
-                    // Map/submit lifecycle, and only CPU-visible Upload/Readback heaps reach this
-                    // import path (DEFAULT stays on device-local host allocations).
-                    match unsafe { host.import_host_buffer(&import_desc, address) } {
-                        Ok(id) => (Ok(id), Some(range_guard)),
-                        Err(_) => {
-                            drop(range_guard);
-                            (host.create_buffer(buf_desc), None)
-                        }
-                    }
-                } else {
-                    (host.create_buffer(buf_desc), None)
+            let touches_physical = virtual_allocation_query.is_some_and(|q| {
+                crate::resource::range_touches_physical_allocation(q, address as u64, footprint)
+            });
+            let (host_result, import_range) = if !touches_physical
+                && committed_buffer_import_eligible(host, buf_desc, address, footprint)
+                && let Some(range_guard) = active_host_imports.try_reserve(address, size)
+            {
+                let import_desc = BufferDesc {
+                    size: footprint,
+                    ..*buf_desc
                 };
+                // SAFETY: `address` was returned by the guest resource allocator for this
+                // footprint-sized committed guest allocation and stays valid through the
+                // paired free after `destroy_buffer` and device quiescence; `range_guard`
+                // reserves `[address .. address + size)` against overlapping live host
+                // imports across the device (leaked via `mem::forget` if `wait_idle()` fails),
+                // `address` and `footprint` are multiples of the host import alignment,
+                // host/device access is externally synchronized through the resource's
+                // Map/submit lifecycle, and only CPU-visible Upload/Readback heaps reach this
+                // import path (DEFAULT stays on device-local host allocations).
+                match unsafe { host.import_host_buffer(&import_desc, address) } {
+                    Ok(id) => (Ok(id), Some(range_guard)),
+                    Err(_) => {
+                        drop(range_guard);
+                        (host.create_buffer(buf_desc), None)
+                    }
+                }
+            } else {
+                (host.create_buffer(buf_desc), None)
+            };
             match host_result {
                 Ok(buf_id) => {
                     let allocation = match import_range {
@@ -373,6 +377,7 @@ pub(super) fn owned_committed_allocation_query(
             region_size: alloc_size,
             committed: true,
             protection: PAGE_READWRITE,
+            is_physical: false,
         })
     })
 }
@@ -1046,6 +1051,7 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
                 &dev.state.host,
                 allocator,
                 &dev.state.active_host_imports,
+                dev.state.virtual_allocation_query.as_ref(),
                 &buf_desc,
                 footprint,
                 attributes,
@@ -1608,6 +1614,7 @@ unsafe fn create_committed_resource_public_inner(
             &dev.state.host,
             allocator,
             &dev.state.active_host_imports,
+            dev.state.virtual_allocation_query.as_ref(),
             &buf_desc,
             footprint,
             attributes,

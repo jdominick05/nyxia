@@ -67,6 +67,7 @@ fn full_geometry() -> GuestVirtualAllocation {
         region_size: 64 * 1024,
         committed: true,
         protection: 0x04, // PAGE_READWRITE
+        is_physical: false,
     }
 }
 

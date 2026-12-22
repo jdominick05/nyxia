@@ -1401,3 +1401,228 @@ fn upload_flush_outcome_largest_single_buffer_and_submit_batch_stats() {
     assert!(delta.shadow_bytes >= 512 + 4096);
     assert!(delta.latency_buckets.iter().sum::<u64>() >= 1);
 }
+
+#[test]
+fn range_touches_physical_allocation_walks_runs_and_handles_edge_cases() {
+    use crate::exports::GuestVirtualAllocation;
+    const BASE: usize = 0x1000_0000;
+    const PAGE: usize = 65_536;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_NOACCESS: u32 = 0x01;
+
+    // Layout:
+    // [BASE .. BASE + PAGE)         : non-physical, committed RW
+    // [BASE + PAGE .. BASE + 2*PAGE): MEM_PHYSICAL, committed RW
+    // [BASE + 2*PAGE .. BASE + 3*PAGE): MEM_PHYSICAL, uncommitted NOACCESS
+    let query: VirtualAllocationQueryCallback = Arc::new(|addr: usize| {
+        if (BASE..BASE + PAGE).contains(&addr) {
+            Some(GuestVirtualAllocation {
+                allocation_base: BASE,
+                allocation_size: PAGE,
+                region_base: BASE,
+                region_size: PAGE,
+                committed: true,
+                protection: PAGE_READWRITE,
+                is_physical: false,
+            })
+        } else if (BASE + PAGE..BASE + 2 * PAGE).contains(&addr) {
+            Some(GuestVirtualAllocation {
+                allocation_base: BASE + PAGE,
+                allocation_size: 2 * PAGE,
+                region_base: BASE + PAGE,
+                region_size: PAGE,
+                committed: true,
+                protection: PAGE_READWRITE,
+                is_physical: true,
+            })
+        } else if (BASE + 2 * PAGE..BASE + 3 * PAGE).contains(&addr) {
+            Some(GuestVirtualAllocation {
+                allocation_base: BASE + PAGE,
+                allocation_size: 2 * PAGE,
+                region_base: BASE + 2 * PAGE,
+                region_size: PAGE,
+                committed: false,
+                protection: PAGE_NOACCESS,
+                is_physical: true,
+            })
+        } else {
+            None
+        }
+    });
+
+    assert!(!range_touches_physical_allocation(&query, 0, 4096));
+    assert!(!range_touches_physical_allocation(&query, BASE as u64, 0));
+    assert!(!range_touches_physical_allocation(&query, u64::MAX - 8, 16));
+    assert!(!range_touches_physical_allocation(
+        &query,
+        (BASE + 10 * PAGE) as u64,
+        4096
+    ));
+    // Wholly inside non-physical run.
+    assert!(!range_touches_physical_allocation(
+        &query,
+        BASE as u64,
+        PAGE as u64
+    ));
+    // Wholly inside committed physical run.
+    assert!(range_touches_physical_allocation(
+        &query,
+        (BASE + PAGE) as u64,
+        4096
+    ));
+    // Wholly inside uncommitted physical run.
+    assert!(range_touches_physical_allocation(
+        &query,
+        (BASE + 2 * PAGE) as u64,
+        4096
+    ));
+    // Starts in non-physical run and crosses into physical run by 1 byte.
+    assert!(range_touches_physical_allocation(
+        &query,
+        BASE as u64,
+        (PAGE + 1) as u64
+    ));
+    // Starts in non-physical run and spans across both committed and uncommitted physical runs.
+    assert!(range_touches_physical_allocation(
+        &query,
+        (BASE + PAGE - 16) as u64,
+        (PAGE + 32) as u64
+    ));
+}
+
+#[test]
+fn guest_va_sync_transient_pinner_releases_pin_before_host_upload_and_skips_unmapped() {
+    use crate::exports::{GuestMemoryPin, GuestMemoryPinner};
+    use std::sync::atomic::AtomicUsize;
+
+    struct EventPin {
+        state: Arc<Mutex<RecordingState>>,
+        active: Arc<AtomicUsize>,
+    }
+    impl GuestMemoryPin for EventPin {}
+    impl Drop for EventPin {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            self.state.lock().unwrap().events.push("pin_drop");
+        }
+    }
+
+    struct EventPinner {
+        allow: Arc<AtomicBool>,
+        state: Arc<Mutex<RecordingState>>,
+        acquires: Arc<AtomicUsize>,
+        active: Arc<AtomicUsize>,
+    }
+    impl GuestMemoryPinner for EventPinner {
+        fn pin_readable(&self, _addr: usize, _size: usize) -> Option<Box<dyn GuestMemoryPin>> {
+            if !self.allow.load(Ordering::Acquire) {
+                return None;
+            }
+            self.acquires.fetch_add(1, Ordering::AcqRel);
+            self.active.fetch_add(1, Ordering::AcqRel);
+            self.state.lock().unwrap().events.push("pin_acquire");
+            Some(Box::new(EventPin {
+                state: Arc::clone(&self.state),
+                active: Arc::clone(&self.active),
+            }))
+        }
+    }
+
+    let size = 8192usize;
+    let mut guest_mem = vec![0x11u8; size];
+    let readable = Arc::new(AtomicBool::new(true));
+    let allow_pin = Arc::new(AtomicBool::new(true));
+    let acquires = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let query = make_guest_va_sync_query(guest_mem.as_ptr() as usize, size, Arc::clone(&readable));
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host = RecordingHost::with_shared_state(Arc::clone(&state));
+    let pinner: Arc<dyn GuestMemoryPinner> = Arc::new(EventPinner {
+        allow: Arc::clone(&allow_pin),
+        state: Arc::clone(&state),
+        acquires: Arc::clone(&acquires),
+        active: Arc::clone(&active),
+    });
+
+    let tracker = UploadTracker::default();
+    let sync =
+        GuestVaSync::with_transient_pinner(guest_mem.as_ptr() as usize, size, query, Some(pinner));
+    assert!(!sync.has_lifetime_pin());
+    let (res, buf_id) = make_guest_va_sync_buffer(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        &tracker,
+        guest_mem.as_ptr() as u64,
+        size,
+        sync,
+    );
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    // 1. Initial full flush acquires transient pin and drops it BEFORE `host_map`.
+    state.lock().unwrap().events.clear();
+    let first = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(first.buffers, 1);
+    assert_eq!(first.guest_va_sync_bytes, size as u64);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    assert_eq!(
+        state.lock().unwrap().events,
+        vec!["pin_acquire", "pin_drop", "host_map"]
+    );
+    assert_eq!(read_host_bytes(&host, buf_id, 0, size), vec![0x11u8; size]);
+
+    // 2. Clean flush acquires and releases transient pin without mapping host buffer.
+    state.lock().unwrap().events.clear();
+    let clean = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(clean, UploadFlushOutcome::skipped_clean());
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    assert_eq!(
+        state.lock().unwrap().events,
+        vec!["pin_acquire", "pin_drop"]
+    );
+
+    // 3. Incremental dirty flush copies changed 4 KiB chunk and drops pin BEFORE `host_map`.
+    guest_mem[4096..4128].fill(0x55);
+    state.lock().unwrap().events.clear();
+    let dirty = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(dirty.buffers, 1);
+    assert_eq!(dirty.guest_va_sync_bytes, 4096);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    assert_eq!(
+        state.lock().unwrap().events,
+        vec!["pin_acquire", "pin_drop", "host_map"]
+    );
+    assert_eq!(read_host_bytes(&host, buf_id, 4096, 32), vec![0x55u8; 32]);
+
+    // 4. When `pin_readable` returns `None` (concurrent unmap), flush skips cleanly.
+    allow_pin.store(false, Ordering::Release);
+    guest_mem[0..16].fill(0x99);
+    state.lock().unwrap().events.clear();
+    let skipped_pin = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(skipped_pin, UploadFlushOutcome::default());
+    assert!(state.lock().unwrap().events.is_empty());
+    assert_eq!(read_host_bytes(&host, buf_id, 0, 16), vec![0x11u8; 16]);
+
+    // 5. When `query` reports uncommitted/unmapped, flush skips cleanly without faulting.
+    allow_pin.store(true, Ordering::Release);
+    readable.store(false, Ordering::Release);
+    state.lock().unwrap().events.clear();
+    let skipped_query = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(skipped_query, UploadFlushOutcome::default());
+    assert!(state.lock().unwrap().events.is_empty());
+    assert_eq!(read_host_bytes(&host, buf_id, 0, 16), vec![0x11u8; 16]);
+
+    // 6. Remapping resumes syncing updated bytes and immediately releases the transient pin.
+    readable.store(true, Ordering::Release);
+    state.lock().unwrap().events.clear();
+    let resumed = res.state.inner.flush_upload_detailed().unwrap();
+    assert_eq!(resumed.buffers, 1);
+    assert_eq!(resumed.guest_va_sync_bytes, 4096);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    assert_eq!(
+        state.lock().unwrap().events,
+        vec!["pin_acquire", "pin_drop", "host_map"]
+    );
+    assert_eq!(read_host_bytes(&host, buf_id, 0, 16), vec![0x99u8; 16]);
+    assert_eq!(acquires.load(Ordering::Acquire), 4);
+    drop(res);
+}

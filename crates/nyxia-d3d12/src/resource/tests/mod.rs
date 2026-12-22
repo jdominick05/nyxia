@@ -557,6 +557,7 @@ fn make_guest_va_sync_query(
             region_size: size,
             committed: true,
             protection: 0x04, // PAGE_READWRITE
+            is_physical: false,
         })
     })
 }
@@ -617,6 +618,7 @@ fn readable_query_for(base: usize, len: usize) -> VirtualAllocationQueryCallback
                 region_size: len,
                 committed: true,
                 protection: 0x04, // PAGE_READWRITE
+                is_physical: false,
             })
         } else {
             None

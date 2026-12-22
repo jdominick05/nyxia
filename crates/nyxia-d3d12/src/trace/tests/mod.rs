@@ -82,6 +82,7 @@ fn open_existing_heap_trace_formats_geometry_desc_and_missing_paths() {
         region_size: 0x2000,
         committed: true,
         protection: 0x04,
+        is_physical: false,
     };
     let desc = D3D12_HEAP_DESC {
         size_in_bytes: 0x1_0000,

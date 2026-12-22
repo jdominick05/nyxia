@@ -46,6 +46,8 @@ pub struct GuestVirtualAllocation {
     pub committed: bool,
     /// Win32 page protection bits of the page containing the address.
     pub protection: u32,
+    /// Whether the containing guest reservation was allocated with `MEM_PHYSICAL`.
+    pub is_physical: bool,
 }
 
 /// Optional query callback resolving a guest virtual address to its tracked allocation.

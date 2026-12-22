@@ -49,6 +49,7 @@ pub(crate) use upload::{
     GuestAllocation, GuestVaSync, UploadFlushOutcome, coalesce_dirty_pages,
     committed_readable_prefix_len, is_committed_readable_guest_range,
     is_committed_writable_guest_range, is_readable_page_protection, normalize_written_range,
+    range_touches_physical_allocation,
 };
 use upload::{ShadowBacking, ShadowBuffer, merge_spans, union_range};
 pub use vtable::{
@@ -385,50 +386,88 @@ impl ResourceInner {
             {
                 return Ok(UploadFlushOutcome::default());
             }
+            // When no permanent pin is held and a transient pinner is installed (e.g.
+            // `MEM_PHYSICAL` ranges), hold a short-lived readable pin strictly across the
+            // guest-RAM diff/staging copy and drop it BEFORE any host upload call.
+            let transient_pin = if !sync.has_lifetime_pin()
+                && let Some(pinner) = sync.transient_pinner.as_ref()
+            {
+                let Some(pin) = pinner.pin_readable(sync.addr, sync.size) else {
+                    return Ok(UploadFlushOutcome::default());
+                };
+                if !is_committed_readable_guest_range(
+                    &sync.query,
+                    sync.addr as u64,
+                    sync.size as u64,
+                ) {
+                    drop(pin);
+                    return Ok(UploadFlushOutcome::default());
+                }
+                Some(pin)
+            } else {
+                None
+            };
             let force_full = self.force_full_flush.load(Ordering::Relaxed);
-            // SAFETY: `is_committed_readable_guest_range` verified that
-            // `[sync.addr .. sync.addr + sync.size)` is committed and CPU-readable.
-            let src = unsafe { std::slice::from_raw_parts(sync.addr as *const u8, sync.size) };
             let mut guard = sync.last_flushed.lock().unwrap_or_else(|p| p.into_inner());
             if !force_full
                 && let Some(prev) = guard.as_mut()
                 && prev.len() == sync.size
             {
-                if src == prev.as_slice() {
-                    sync.record_clean_scan();
-                    return Ok(UploadFlushOutcome::skipped_clean());
-                }
-                const CHUNK: usize = 4096;
-                let mut spans: Vec<Range<usize>> = Vec::new();
-                let mut offset = 0usize;
-                while offset < sync.size {
-                    let end = offset.saturating_add(CHUNK).min(sync.size);
-                    if src[offset..end] != prev[offset..end] {
-                        if let Some(last) = spans.last_mut()
-                            && last.end == offset
-                        {
-                            last.end = end;
-                        } else {
-                            spans.push(offset..end);
-                        }
+                let (spans, staging) = {
+                    // SAFETY: `is_committed_readable_guest_range` verified that
+                    // `[sync.addr .. sync.addr + sync.size)` is committed and CPU-readable, and
+                    // either `sync._pin` or `transient_pin` (when installed) prevents unmap,
+                    // decommit, or readability revocation for the duration of this read scope.
+                    let src =
+                        unsafe { std::slice::from_raw_parts(sync.addr as *const u8, sync.size) };
+                    if src == prev.as_slice() {
+                        drop(transient_pin);
+                        sync.record_clean_scan();
+                        return Ok(UploadFlushOutcome::skipped_clean());
                     }
-                    offset = end;
-                }
+                    const CHUNK: usize = 4096;
+                    let mut spans: Vec<Range<usize>> = Vec::new();
+                    let mut offset = 0usize;
+                    let mut dirty_bytes = 0usize;
+                    while offset < sync.size {
+                        let end = offset.saturating_add(CHUNK).min(sync.size);
+                        if src[offset..end] != prev[offset..end] {
+                            dirty_bytes = dirty_bytes.saturating_add(end - offset);
+                            if let Some(last) = spans.last_mut()
+                                && last.end == offset
+                            {
+                                last.end = end;
+                            } else {
+                                spans.push(offset..end);
+                            }
+                        }
+                        offset = end;
+                    }
+                    let mut staging = Vec::with_capacity(dirty_bytes);
+                    for span in &spans {
+                        staging.extend_from_slice(&src[span.clone()]);
+                    }
+                    (spans, staging)
+                };
+                // Drop the transient pin BEFORE any host upload call (`flush_slice`) so
+                // concurrent `UpdatePageMappingsX` batches are never blocked during host I/O.
+                drop(transient_pin);
                 if spans.is_empty() {
                     sync.record_clean_scan();
                     return Ok(UploadFlushOutcome::skipped_clean());
                 }
                 sync.record_dirty_upload();
                 let mut total_written = 0u64;
-                let mut staging = Vec::new();
+                let mut staging_off = 0usize;
                 for span in spans {
-                    staging.clear();
-                    staging.extend_from_slice(&src[span.clone()]);
-                    let bytes = self.flush_slice(buf_id, span.start, &staging)?;
+                    let span_len = span.end - span.start;
+                    let chunk = &staging[staging_off..staging_off + span_len];
+                    let bytes = self.flush_slice(buf_id, span.start, chunk)?;
                     // Update snapshot from the exact bytes written to the host (TOCTOU-safe
                     // against concurrent guest CPU writes and never hides failed flushes).
-                    prev[span].copy_from_slice(&staging);
+                    prev[span].copy_from_slice(chunk);
                     total_written = total_written.saturating_add(bytes);
+                    staging_off += span_len;
                 }
                 return Ok(UploadFlushOutcome {
                     buffers: 1,
@@ -437,7 +476,16 @@ impl ResourceInner {
                     skipped_clean: 0,
                 });
             }
-            let staging = src.to_vec();
+            let staging = {
+                // SAFETY: `is_committed_readable_guest_range` verified that
+                // `[sync.addr .. sync.addr + sync.size)` is committed and CPU-readable, and
+                // either `sync._pin` or `transient_pin` (when installed) prevents unmap,
+                // decommit, or readability revocation for the duration of this copy.
+                let src = unsafe { std::slice::from_raw_parts(sync.addr as *const u8, sync.size) };
+                src.to_vec()
+            };
+            // Drop the transient pin BEFORE the host upload (`flush_slice`).
+            drop(transient_pin);
             let bytes = self.flush_slice(buf_id, 0, &staging)?;
             let new_len = staging.len() as u64;
             let old_len = guard.replace(staging).map_or(0, |prev| prev.len() as u64);
