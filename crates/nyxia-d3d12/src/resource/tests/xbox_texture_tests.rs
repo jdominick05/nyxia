@@ -2813,38 +2813,46 @@ fn cold_linear_demotes_combined_budget_round_robin_and_repromotes_on_late_write(
     }
 
     // Late writes to inline[30] (overall index 80) and inline[49] (overall index 99), both
-    // outside the first cold window 0..64.
+    // outside the first cold window 0..16.
     inline_guests[30][0..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
     inline_guests[49][0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
 
-    // Cold submit 1: combined budget scans exactly 64 (0..64: all 50 placed + first 14 inline).
-    // Neither inline[30] nor inline[49] is scanned yet.
+    // Cold submit 1: combined budget scans exactly 16 (0..16). Neither inline[30] nor inline[49]
+    // is scanned yet.
+    assert_eq!(MAX_COLD_LINEAR_SCANS_PER_SUBMIT, 16);
     let skipped_cold_1 = tracker.flush_all_mapped_skipped_clean().unwrap();
     assert_eq!(skipped_cold_1, MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64);
     assert!(state.lock().unwrap().captured_copies.is_empty());
 
-    // Cold submit 2: wraps 64..100 + 0..28 (total 64 scanned), catching both mutated inline
-    // textures (62 clean + 2 dirty uploads) and resetting their streaks to 0.
-    let skipped_cold_2 = tracker.flush_all_mapped_skipped_clean().unwrap();
-    assert_eq!(
-        skipped_cold_2,
-        (MAX_COLD_LINEAR_SCANS_PER_SUBMIT - 2) as u64
-    );
-    assert_eq!(inline_backings[30].clean_submit_streak(), 0);
-    assert_eq!(inline_backings[49].clean_submit_streak(), 0);
-    {
+    // Advance round-robin until both mutated inline textures are caught and re-promoted.
+    // With 100 entries and budget 16, index 80 hits on submit 6 and index 99 hits on submit 7.
+    let mut saw_30 = false;
+    let mut saw_49 = false;
+    for submit in 2..=8 {
+        let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+        assert!(skipped <= MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64);
         let st = state.lock().unwrap();
-        assert_eq!(st.captured_copies.len(), 2);
-        let uploaded_ids: HashSet<TextureId> = st
-            .captured_copies
-            .iter()
-            .map(|(c, _)| c.texture.texture)
-            .collect();
-        assert!(uploaded_ids.contains(&inline_backings[30].tex_id));
-        assert!(uploaded_ids.contains(&inline_backings[49].tex_id));
+        for (c, _) in &st.captured_copies {
+            if c.texture.texture == inline_backings[30].tex_id && !saw_30 {
+                saw_30 = true;
+                assert_eq!(inline_backings[30].clean_submit_streak(), 0);
+            }
+            if c.texture.texture == inline_backings[49].tex_id && !saw_49 {
+                saw_49 = true;
+                assert_eq!(inline_backings[49].clean_submit_streak(), 0);
+            }
+        }
+        if saw_30 && saw_49 {
+            assert!(
+                submit <= 7,
+                "expected both caught by submit 7, got {submit}"
+            );
+            break;
+        }
     }
+    assert!(saw_30 && saw_49, "both late writes must be detected via RR");
 
-    // Submit 3: re-promoted inline[30] and inline[49] are hot again and flush immediately even
+    // Next submit: re-promoted inline[30] and inline[49] are hot again and flush immediately even
     // when mutated every submit alongside the remaining 98 cold textures.
     state.lock().unwrap().captured_copies.clear();
     inline_guests[30][0] = 0x99;
@@ -2858,7 +2866,8 @@ fn cold_linear_demotes_combined_budget_round_robin_and_repromotes_on_late_write(
     // Late write to a placed cold texture (index 45) is also caught on its round-robin turn.
     placed_guests[45][0..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
     let mut saw_placed_45 = false;
-    for _ in 0..3 {
+    let max_rr_turns = 100usize.div_ceil(MAX_COLD_LINEAR_SCANS_PER_SUBMIT) + 1;
+    for _ in 0..max_rr_turns {
         state.lock().unwrap().captured_copies.clear();
         let _ = tracker.flush_all_mapped_skipped_clean().unwrap();
         if state
@@ -2911,7 +2920,7 @@ fn cold_linear_demotes_combined_budget_round_robin_and_repromotes_on_late_write(
 }
 
 #[test]
-fn map_unmap_excludes_linear_texture_from_cold_bucket_and_resets_streak() {
+fn map_keeps_linear_texture_hot_and_unmapped_ever_mapped_demotes_after_streak() {
     use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM};
 
     let state = Arc::new(Mutex::new(RecordingState::default()));
@@ -2927,9 +2936,10 @@ fn map_unmap_excludes_linear_texture_from_cold_bucket_and_resets_streak() {
     );
     let lin_layout = compute_xbox_texture_layout(&rd_lin).unwrap();
 
-    // Fill the cold queue past MAX_COLD_LINEAR_SCANS_PER_SUBMIT so any cold texture would miss
-    // submit 1.
-    let cold_guests: Vec<Vec<u8>> = (0..(MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 36))
+    // Fill the cold queue past MAX_COLD_LINEAR_SCANS_PER_SUBMIT so any cold texture only scans
+    // on its bounded round-robin turn.
+    let cold_count = MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 36;
+    let cold_guests: Vec<Vec<u8>> = (0..cold_count)
         .map(|_| vec![0u8; lin_layout.total_size])
         .collect();
     let cold_placed: Vec<_> = cold_guests
@@ -2972,36 +2982,82 @@ fn map_unmap_excludes_linear_texture_from_cold_bucket_and_resets_streak() {
         LINEAR_COLD_STREAK_THRESHOLD
     );
 
-    // Map() resets streak to 0 and marks ever_mapped = true; Unmap({0, 0}) keeps streak == 0.
+    // Map() resets streak to 0, marks ever_mapped = true, and keeps the texture hot while mapped.
     let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
     assert_eq!(mapped_res.state.inner.map(0, &mut ptr), S_OK);
     assert_eq!(mapped_backing.clean_submit_streak(), 0);
     assert!(mapped_backing.ever_mapped.load(Ordering::Acquire));
 
-    mapped_backing.record_clean_scan();
-    assert_eq!(mapped_backing.clean_submit_streak(), 1);
-    mapped_res
-        .state
-        .inner
-        .unmap(0, Some(D3D12_RANGE { begin: 0, end: 0 }));
-    assert_eq!(mapped_backing.clean_submit_streak(), 0);
-
-    // Run clean submits past threshold; because ever_mapped == true, mapped_res never enters cold.
     for _ in 0..(LINEAR_COLD_STREAK_THRESHOLD + 2) {
         let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
         assert_eq!(skipped, (MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 1) as u64);
     }
     assert!(mapped_backing.clean_submit_streak() >= LINEAR_COLD_STREAK_THRESHOLD);
 
-    state.lock().unwrap().captured_copies.clear();
-    mapped_guest[0..4].copy_from_slice(&[0x55, 0xAA, 0x55, 0xAA]);
-    tracker.flush_all_mapped().unwrap();
+    // Unmap({0, 0}) resets streak to 0 and keeps it hot for the next threshold submits.
+    mapped_res
+        .state
+        .inner
+        .unmap(0, Some(D3D12_RANGE { begin: 0, end: 0 }));
     assert_eq!(mapped_backing.clean_submit_streak(), 0);
-    {
-        let st = state.lock().unwrap();
-        assert_eq!(st.captured_copies.len(), 1);
-        assert_eq!(st.captured_copies[0].0.texture.texture, mapped_tex_id);
+    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+        let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+        assert_eq!(skipped, (MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 1) as u64);
     }
+    assert_eq!(
+        mapped_backing.clean_submit_streak(),
+        LINEAR_COLD_STREAK_THRESHOLD
+    );
+
+    // Once unmapped and past threshold, the ever_mapped texture demotes into the cold budget.
+    let cold_skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+    assert_eq!(cold_skipped, MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64);
+
+    // A late write while cold is still detected on its round-robin turn and resets streak to 0.
+    mapped_guest[0..4].copy_from_slice(&[0x55, 0xAA, 0x55, 0xAA]);
+    let mut saw_mapped = false;
+    let max_turns = (cold_count + 1).div_ceil(MAX_COLD_LINEAR_SCANS_PER_SUBMIT) + 1;
+    for _ in 0..max_turns {
+        state.lock().unwrap().captured_copies.clear();
+        let _ = tracker.flush_all_mapped_skipped_clean().unwrap();
+        if state
+            .lock()
+            .unwrap()
+            .captured_copies
+            .iter()
+            .any(|(c, _)| c.texture.texture == mapped_tex_id)
+        {
+            saw_mapped = true;
+            assert_eq!(mapped_backing.clean_submit_streak(), 0);
+            break;
+        }
+    }
+    assert!(
+        saw_mapped,
+        "ever_mapped cold linear texture must detect late writes on its RR turn"
+    );
+
+    // Re-demote, then verify force_full bypasses cold deferral immediately.
+    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+        tracker.flush_all_mapped().unwrap();
+    }
+    assert_eq!(
+        mapped_backing.clean_submit_streak(),
+        LINEAR_COLD_STREAK_THRESHOLD
+    );
+    mapped_guest[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    tracker.set_force_full_flush(true);
+    state.lock().unwrap().captured_copies.clear();
+    tracker.flush_all_mapped().unwrap();
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .captured_copies
+            .iter()
+            .any(|(c, _)| c.texture.texture == mapped_tex_id)
+    );
+    assert_eq!(mapped_backing.clean_submit_streak(), 0);
 
     drop(cold_placed);
     let _ = &cold_guests;
@@ -3261,4 +3317,502 @@ fn force_full_flush_bypasses_cold_linear_throttling() {
             0
         );
     }
+}
+
+#[test]
+fn covering_range_zero_precheck_2d_unpadded_mip_tail_and_3d_exact_fallback() {
+    use crate::resource::gfx10_swizzle::{
+        DetileParams2d, DetileParams3d, Gfx10SwizzleMode, covering_byte_range_2d,
+        covering_byte_range_3d, subresource_has_nonzero_2d, subresource_has_nonzero_3d,
+        swizzle_subresource_2d, swizzle_subresource_3d,
+    };
+    use crate::types::{
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S, D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_S,
+        DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let tex_id = host
+        .create_texture(&TextureDesc::texture_2d(
+            32,
+            32,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+
+    // 1. Unpadded 2D (33x17 RGBA8 SW_4KB_S, padded 64x32) covers sub.offset..sub.offset+sub.size.
+    let rd_2d = make_tex_desc(
+        33,
+        17,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+    );
+    let layout_2d = compute_xbox_texture_layout(&rd_2d).unwrap();
+    let sub0 = layout_2d.subresources[0];
+    let p_2d = DetileParams2d {
+        mode: Gfx10SwizzleMode::Sw4KBS,
+        elem_bytes: 4,
+        width_el: sub0.row_bytes / 4,
+        height_el: sub0.rows,
+        padded_width_el: sub0.padded_width,
+        base_offset: sub0.offset,
+        tail_coord_x: 0,
+        tail_coord_y: 0,
+    };
+    assert_eq!(
+        covering_byte_range_2d(p_2d, layout_2d.total_size),
+        Some(sub0.offset..sub0.offset + sub0.size)
+    );
+    assert_eq!(covering_byte_range_2d(p_2d, 100), Some(0..100));
+    let mut overflow_2d = p_2d;
+    overflow_2d.base_offset = usize::MAX - 8;
+    assert_eq!(covering_byte_range_2d(overflow_2d, usize::MAX), None);
+
+    // 2. Mip-tail covers the full 4 KiB hardware macro block (not just sub.size).
+    let rd_tail = make_tex_desc(
+        64,
+        64,
+        1,
+        5,
+        DXGI_FORMAT_BC1_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+    );
+    let tail_layout = compute_xbox_texture_layout(&rd_tail).unwrap();
+    let tail_sub = tail_layout.subresources[4];
+    assert!(tail_sub.in_mip_tail);
+    assert!(tail_sub.size < 4096);
+    let p_tail = DetileParams2d {
+        mode: Gfx10SwizzleMode::Sw4KBS,
+        elem_bytes: 8,
+        width_el: tail_sub.row_bytes / 8,
+        height_el: tail_sub.rows,
+        padded_width_el: tail_sub.padded_width,
+        base_offset: tail_sub.offset,
+        tail_coord_x: tail_sub.mip_tail_coord_x,
+        tail_coord_y: tail_sub.mip_tail_coord_y,
+    };
+    assert_eq!(
+        covering_byte_range_2d(p_tail, tail_layout.total_size),
+        Some(0..4096)
+    );
+    let mut tail_guest = vec![0u8; tail_layout.total_size];
+    let tail_backing = XboxTextureGuestBacking::new(
+        tail_guest.as_ptr() as usize,
+        tail_layout.clone(),
+        readable_query_for(tail_guest.as_ptr() as usize, tail_guest.len()),
+        rd_tail.format,
+        Format::Bc1Unorm,
+        tex_id,
+        GpuResourceState::ShaderResource,
+    );
+    for i in 0..5 {
+        assert!(!tail_backing.subresource_has_nonzero(&tail_guest, i));
+    }
+    swizzle_subresource_2d(
+        p_tail,
+        &vec![0x7Au8; tail_sub.logical_size],
+        &mut tail_guest,
+    );
+    assert!(tail_backing.subresource_has_nonzero(&tail_guest, 4));
+    for i in 0..4 {
+        assert!(!tail_backing.subresource_has_nonzero(&tail_guest, i));
+    }
+
+    // 3. Multi-mip 3D thick (depth > block_slices) spans slice groups; sibling mip nonzero
+    //    between slice groups falls through and stays exact.
+    let mut rd_3d = make_tex_desc(
+        17,
+        17,
+        17,
+        2,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+    );
+    rd_3d.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let layout_3d = compute_xbox_texture_layout(&rd_3d).unwrap();
+    let s0 = layout_3d.subresources[0];
+    let s1 = layout_3d.subresources[1];
+    assert!(s0.depth > layout_3d.block_slices);
+    let p_3d_0 = DetileParams3d {
+        mode: Gfx10SwizzleMode::Sw4KBS,
+        elem_bytes: 4,
+        width_el: s0.row_bytes / 4,
+        height_el: s0.rows,
+        depth: s0.depth,
+        padded_width_el: s0.padded_width,
+        slice_stride: s0.slice_stride,
+        macro_block_offset: s0.macro_block_offset,
+        tail_coord_x: s0.mip_tail_coord_x,
+        tail_coord_y: s0.mip_tail_coord_y,
+        tail_coord_z: s0.mip_tail_coord_z,
+    };
+    let p_3d_1 = DetileParams3d {
+        mode: Gfx10SwizzleMode::Sw4KBS,
+        elem_bytes: 4,
+        width_el: s1.row_bytes / 4,
+        height_el: s1.rows,
+        depth: s1.depth,
+        padded_width_el: s1.padded_width,
+        slice_stride: s1.slice_stride,
+        macro_block_offset: s1.macro_block_offset,
+        tail_coord_x: s1.mip_tail_coord_x,
+        tail_coord_y: s1.mip_tail_coord_y,
+        tail_coord_z: s1.mip_tail_coord_z,
+    };
+    let cover_3d = covering_byte_range_3d(p_3d_0, layout_3d.total_size).expect("3d cover");
+    assert_eq!(cover_3d.start, s0.macro_block_offset);
+    assert!(cover_3d.end > s0.slice_stride);
+    let mut guest_3d = vec![0u8; layout_3d.total_size];
+    let backing_3d = XboxTextureGuestBacking::new(
+        guest_3d.as_ptr() as usize,
+        layout_3d.clone(),
+        readable_query_for(guest_3d.as_ptr() as usize, guest_3d.len()),
+        rd_3d.format,
+        Format::R8G8B8A8Unorm,
+        tex_id,
+        GpuResourceState::ShaderResource,
+    );
+    assert!(!backing_3d.subresource_has_nonzero(&guest_3d, 0));
+    assert!(!backing_3d.subresource_has_nonzero(&guest_3d, 1));
+    // Write a single byte into mip 1 in slice group 1 (between mip 0 slice groups).
+    swizzle_subresource_3d(p_3d_1, &vec![0x5Au8; s1.logical_size], &mut guest_3d);
+    assert_eq!(
+        backing_3d.subresource_has_nonzero(&guest_3d, 0),
+        subresource_has_nonzero_3d(p_3d_0, &guest_3d)
+    );
+    assert!(!backing_3d.subresource_has_nonzero(&guest_3d, 0));
+    assert!(backing_3d.subresource_has_nonzero(&guest_3d, 1));
+
+    // 4. 1920x1080 unpadded SW_64KB_S all-zero and truncated prefix parity.
+    let rd_hd = make_tex_desc(
+        1920,
+        1080,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_64KB_S,
+    );
+    let layout_hd = compute_xbox_texture_layout(&rd_hd).unwrap();
+    let sub_hd = layout_hd.subresources[0];
+    assert!(sub_hd.rows < sub_hd.padded_height);
+    let p_hd = DetileParams2d {
+        mode: Gfx10SwizzleMode::Sw64KBS,
+        elem_bytes: 4,
+        width_el: sub_hd.row_bytes / 4,
+        height_el: sub_hd.rows,
+        padded_width_el: sub_hd.padded_width,
+        base_offset: sub_hd.offset,
+        tail_coord_x: 0,
+        tail_coord_y: 0,
+    };
+    assert_eq!(
+        covering_byte_range_2d(p_hd, layout_hd.total_size),
+        Some(sub_hd.offset..sub_hd.offset + sub_hd.size)
+    );
+    let mut guest_hd = vec![0u8; layout_hd.total_size];
+    let backing_hd = XboxTextureGuestBacking::new(
+        guest_hd.as_ptr() as usize,
+        layout_hd,
+        readable_query_for(guest_hd.as_ptr() as usize, guest_hd.len()),
+        rd_hd.format,
+        Format::R8G8B8A8Unorm,
+        tex_id,
+        GpuResourceState::ShaderResource,
+    );
+    assert!(!backing_hd.subresource_has_nonzero(&guest_hd, 0));
+    let last_row_off = sub_hd.size - 65536;
+    guest_hd[last_row_off] = 1;
+    assert_eq!(
+        backing_hd.subresource_has_nonzero(&guest_hd, 0),
+        subresource_has_nonzero_2d(p_hd, &guest_hd)
+    );
+    assert_eq!(
+        backing_hd.subresource_has_nonzero(&guest_hd[..last_row_off], 0),
+        false
+    );
+}
+
+#[test]
+fn pending_tiled_demotes_to_cold_budget_repromotes_and_respects_force_full() {
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let rd_tiled = make_tex_desc(
+        32,
+        32,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+    );
+    let tiled_layout = compute_xbox_texture_layout(&rd_tiled).unwrap();
+
+    // Unreadable pending tiled backing must NOT advance clean_submit_streak.
+    let unreadable_buf = vec![0u8; tiled_layout.total_size];
+    let unreadable_tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            32,
+            32,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+    let unreadable_backing = XboxTextureGuestBacking::new(
+        unreadable_buf.as_ptr() as usize,
+        tiled_layout.clone(),
+        Arc::new(|_| None),
+        rd_tiled.format,
+        Format::R8G8B8A8Unorm,
+        unreadable_tex,
+        GpuResourceState::ShaderResource,
+    );
+    assert_eq!(
+        unreadable_backing.upload_initial_or_mark_pending(&host, true, true),
+        0
+    );
+    assert!(unreadable_backing.has_pending_unpopulated());
+    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+        assert_eq!(
+            unreadable_backing
+                .upload_pending_subresources(&host)
+                .unwrap(),
+            0
+        );
+    }
+    assert_eq!(unreadable_backing.clean_submit_streak(), 0);
+
+    // 40 permanently-zero pending tiled placed textures (> MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT).
+    let count = MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT + 24;
+    let mut guests: Vec<Vec<u8>> = (0..count)
+        .map(|_| vec![0u8; tiled_layout.total_size])
+        .collect();
+    let mut resources = Vec::with_capacity(count);
+    for g in &guests {
+        let (res, _) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            g,
+            rd_tiled,
+            Format::R8G8B8A8Unorm,
+            GpuResourceState::ShaderResource,
+        );
+        assert_eq!(
+            res.state
+                .inner
+                .xbox_texture_backing
+                .as_ref()
+                .unwrap()
+                .upload_initial_or_mark_pending(&host, true, true),
+            0
+        );
+        resources.push(res);
+    }
+
+    // First LINEAR_COLD_STREAK_THRESHOLD submits scan all 40 in the hot pending queue.
+    for expected in 1..=LINEAR_COLD_STREAK_THRESHOLD {
+        let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+        assert_eq!(skipped, count as u64);
+        assert_eq!(
+            resources[count - 1]
+                .state
+                .inner
+                .xbox_texture_backing
+                .as_ref()
+                .unwrap()
+                .clean_submit_streak(),
+            expected
+        );
+    }
+
+    // After demotion, each submit scans at most MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT (16).
+    let cold_skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+    assert_eq!(cold_skipped, MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT as u64);
+
+    // Populate the very last cold pending texture; it is caught on its RR turn and clears pending.
+    guests[count - 1][0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let last_backing = resources[count - 1]
+        .state
+        .inner
+        .xbox_texture_backing
+        .as_ref()
+        .unwrap();
+    let mut saw_last = false;
+    let max_turns = count.div_ceil(MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT) + 1;
+    for _ in 0..max_turns {
+        tracker.flush_all_mapped().unwrap();
+        if !last_backing.has_pending_unpopulated() {
+            saw_last = true;
+            assert_eq!(last_backing.clean_submit_streak(), 0);
+            break;
+        }
+    }
+    assert!(
+        saw_last,
+        "late pending tiled population must be caught via RR"
+    );
+
+    // Map/Unmap resets streak on a cold pending tiled texture and re-promotes it.
+    let target_res = &resources[0];
+    let target_backing = target_res
+        .state
+        .inner
+        .xbox_texture_backing
+        .as_ref()
+        .unwrap();
+    assert!(target_backing.clean_submit_streak() >= LINEAR_COLD_STREAK_THRESHOLD);
+    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    assert_eq!(target_res.state.inner.map(0, &mut ptr), S_OK);
+    assert_eq!(target_backing.clean_submit_streak(), 0);
+    target_res
+        .state
+        .inner
+        .unmap(0, Some(D3D12_RANGE { begin: 0, end: 0 }));
+    assert_eq!(target_backing.clean_submit_streak(), 0);
+
+    // force_full bypasses cold pending deferral immediately.
+    guests[1][0..4].copy_from_slice(&[1, 2, 3, 4]);
+    let res1_backing = resources[1]
+        .state
+        .inner
+        .xbox_texture_backing
+        .as_ref()
+        .unwrap();
+    assert!(res1_backing.has_pending_unpopulated());
+    tracker.set_force_full_flush(true);
+    tracker.flush_all_mapped().unwrap();
+    assert!(!res1_backing.has_pending_unpopulated());
+    assert_eq!(res1_backing.clean_submit_streak(), 0);
+}
+
+#[test]
+fn ever_mapped_tiled_texture_demotes_when_unmapped_keeps_snapshot_and_repromotes() {
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host: Arc<dyn HostGpu> = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+    let rd_tiled = make_tex_desc(
+        32,
+        32,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_SW_4KB_S,
+    );
+    let tiled_layout = compute_xbox_texture_layout(&rd_tiled).unwrap();
+
+    let count = MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 20;
+    let mut guests: Vec<Vec<u8>> = (0..count)
+        .map(|_| vec![0u8; tiled_layout.total_size])
+        .collect();
+    let mut resources = Vec::with_capacity(count);
+    let mut ids = Vec::with_capacity(count);
+    for g in &guests {
+        let (res, id) = make_placed_xbox_tex(
+            Arc::clone(&host),
+            &tracker,
+            g,
+            rd_tiled,
+            Format::R8G8B8A8Unorm,
+            GpuResourceState::ShaderResource,
+        );
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(res.state.inner.map(0, &mut ptr), S_OK);
+        res.state
+            .inner
+            .unmap(0, Some(D3D12_RANGE { begin: 0, end: 0 }));
+        resources.push(res);
+        ids.push(id);
+    }
+
+    // All ever_mapped unmapped tiled textures scan hot until threshold.
+    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+        assert_eq!(
+            tracker.flush_all_mapped_skipped_clean().unwrap(),
+            count as u64
+        );
+    }
+    // After threshold, cold budget limits per-submit scans to 16.
+    assert_eq!(
+        tracker.flush_all_mapped_skipped_clean().unwrap(),
+        MAX_COLD_LINEAR_SCANS_PER_SUBMIT as u64
+    );
+
+    // Mutate the last ever_mapped tiled texture; it is caught on its RR turn with snapshot intact.
+    guests[count - 1][0..4].copy_from_slice(&[0xAB, 0xCD, 0xEF, 0x01]);
+    let mut saw_last = false;
+    let max_turns = count.div_ceil(MAX_COLD_LINEAR_SCANS_PER_SUBMIT) + 1;
+    for _ in 0..max_turns {
+        state.lock().unwrap().captured_copies.clear();
+        tracker.flush_all_mapped().unwrap();
+        if state
+            .lock()
+            .unwrap()
+            .captured_copies
+            .iter()
+            .any(|(c, _)| c.texture.texture == ids[count - 1])
+        {
+            saw_last = true;
+            let b = resources[count - 1]
+                .state
+                .inner
+                .xbox_texture_backing
+                .as_ref()
+                .unwrap();
+            assert_eq!(b.clean_submit_streak(), 0);
+            assert!(b.upload_state.lock().unwrap().last_flushed.is_some());
+            break;
+        }
+    }
+    assert!(
+        saw_last,
+        "ever_mapped cold tiled texture must detect late writes on its RR turn"
+    );
+
+    // Active map keeps it hot even past threshold.
+    // Wait out any re-promotion of resources[count - 1] first so exact cold count is stable.
+    for _ in 0..LINEAR_COLD_STREAK_THRESHOLD {
+        tracker.flush_all_mapped().unwrap();
+    }
+    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    assert_eq!(resources[0].state.inner.map(0, &mut ptr), S_OK);
+    for _ in 0..(LINEAR_COLD_STREAK_THRESHOLD + 2) {
+        assert_eq!(
+            tracker.flush_all_mapped_skipped_clean().unwrap(),
+            (MAX_COLD_LINEAR_SCANS_PER_SUBMIT + 1) as u64
+        );
+    }
+    resources[0]
+        .state
+        .inner
+        .unmap(0, Some(D3D12_RANGE { begin: 0, end: 0 }));
+    assert_eq!(
+        resources[0]
+            .state
+            .inner
+            .xbox_texture_backing
+            .as_ref()
+            .unwrap()
+            .clean_submit_streak(),
+        0
+    );
+
+    // force_full flushes all ever_mapped tiled textures immediately.
+    tracker.set_force_full_flush(true);
+    state.lock().unwrap().captured_copies.clear();
+    tracker.flush_all_mapped().unwrap();
+    assert_eq!(state.lock().unwrap().captured_copies.len(), count);
 }

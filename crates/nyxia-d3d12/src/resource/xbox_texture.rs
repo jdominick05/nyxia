@@ -14,8 +14,8 @@ use gantry_host_api::{BufferId, CommandListId, FenceId, GpuError, GpuResult, Hos
 
 use super::gfx10_swizzle::{
     DetileParams2d, DetileParams3d, Gfx10SwizzleMode, compute_gfx10_surface_layout,
-    detile_subresource_2d, detile_subresource_3d, is_xbox_tiled_layout, subresource_has_nonzero_2d,
-    subresource_has_nonzero_3d,
+    covering_byte_range_2d, covering_byte_range_3d, detile_subresource_2d, detile_subresource_3d,
+    is_xbox_tiled_layout, subresource_has_nonzero_2d, subresource_has_nonzero_3d,
 };
 use super::{committed_readable_prefix_len, is_committed_readable_guest_range};
 use crate::exports::VirtualAllocationQueryCallback;
@@ -900,36 +900,42 @@ impl XboxTextureGuestBacking {
                 return has_any_nonzero_byte(&guest_bytes[sub.offset..end]);
             }
             if self.layout.is_3d {
-                subresource_has_nonzero_3d(
-                    DetileParams3d {
-                        mode,
-                        elem_bytes: self.layout.block_bytes,
-                        width_el: sub.row_bytes / self.layout.block_bytes,
-                        height_el: sub.rows,
-                        depth: sub.depth,
-                        padded_width_el: sub.padded_width,
-                        slice_stride: sub.slice_stride,
-                        macro_block_offset: sub.macro_block_offset,
-                        tail_coord_x: sub.mip_tail_coord_x,
-                        tail_coord_y: sub.mip_tail_coord_y,
-                        tail_coord_z: sub.mip_tail_coord_z,
-                    },
-                    guest_bytes,
-                )
+                let params = DetileParams3d {
+                    mode,
+                    elem_bytes: self.layout.block_bytes,
+                    width_el,
+                    height_el: sub.rows,
+                    depth: sub.depth,
+                    padded_width_el: sub.padded_width,
+                    slice_stride: sub.slice_stride,
+                    macro_block_offset: sub.macro_block_offset,
+                    tail_coord_x: sub.mip_tail_coord_x,
+                    tail_coord_y: sub.mip_tail_coord_y,
+                    tail_coord_z: sub.mip_tail_coord_z,
+                };
+                if let Some(cover) = covering_byte_range_3d(params, guest_bytes.len())
+                    && !has_any_nonzero_byte(&guest_bytes[cover])
+                {
+                    return false;
+                }
+                subresource_has_nonzero_3d(params, guest_bytes)
             } else {
-                subresource_has_nonzero_2d(
-                    DetileParams2d {
-                        mode,
-                        elem_bytes: self.layout.block_bytes,
-                        width_el: sub.row_bytes / self.layout.block_bytes,
-                        height_el: sub.rows,
-                        padded_width_el: sub.padded_width,
-                        base_offset: sub.offset,
-                        tail_coord_x: sub.mip_tail_coord_x,
-                        tail_coord_y: sub.mip_tail_coord_y,
-                    },
-                    guest_bytes,
-                )
+                let params = DetileParams2d {
+                    mode,
+                    elem_bytes: self.layout.block_bytes,
+                    width_el,
+                    height_el: sub.rows,
+                    padded_width_el: sub.padded_width,
+                    base_offset: sub.offset,
+                    tail_coord_x: sub.mip_tail_coord_x,
+                    tail_coord_y: sub.mip_tail_coord_y,
+                };
+                if let Some(cover) = covering_byte_range_2d(params, guest_bytes.len())
+                    && !has_any_nonzero_byte(&guest_bytes[cover])
+                {
+                    return false;
+                }
+                subresource_has_nonzero_2d(params, guest_bytes)
             }
         } else {
             let end = sub.offset.saturating_add(sub.size);
@@ -1457,6 +1463,7 @@ impl XboxTextureGuestBacking {
                 .collect()
         };
         if newly_populated.is_empty() {
+            self.record_clean_scan();
             return Ok(0);
         }
         self.upload_subresources(host, &newly_populated)

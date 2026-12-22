@@ -822,3 +822,221 @@ fn aliased_host_import_resource_is_zero_copy_and_does_not_destroy_shared_buffer(
     host.destroy_buffer(slab_id);
     assert_eq!(state.lock().unwrap().destroyed_buffers, vec![slab_id]);
 }
+
+#[test]
+fn guest_va_sync_large_demotes_cold_while_small_stays_hot_and_force_full_bypasses() {
+    let state = Arc::new(Mutex::new(RecordingState::default()));
+    let host = RecordingHost::with_shared_state(Arc::clone(&state));
+    let tracker = UploadTracker::default();
+
+    // Small (< 64 KiB) GuestVaSync buffer stays hot on every submit past threshold.
+    let small_size = 4096usize;
+    let mut small_mem = vec![0x11u8; small_size];
+    let small_readable = Arc::new(AtomicBool::new(true));
+    let small_query = make_guest_va_sync_query(
+        small_mem.as_ptr() as usize,
+        small_size,
+        Arc::clone(&small_readable),
+    );
+    let small_sync = GuestVaSync::with_initial(
+        small_mem.as_ptr() as usize,
+        small_size,
+        small_query,
+        small_mem.clone(),
+    );
+    let (small_res, small_id) = make_guest_va_sync_buffer(
+        Arc::clone(&host) as Arc<dyn HostGpu>,
+        &tracker,
+        small_mem.as_ptr() as u64,
+        small_size,
+        small_sync,
+    );
+
+    // 24 large (>= 64 KiB) GuestVaSync buffers (> MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT = 16).
+    let large_count = MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT + 8;
+    let large_size = GUEST_VA_SYNC_COLD_MIN_BYTES;
+    let mut large_mems: Vec<Vec<u8>> = (0..large_count).map(|_| vec![0x22u8; large_size]).collect();
+    let large_readables: Vec<Arc<AtomicBool>> = (0..large_count)
+        .map(|_| Arc::new(AtomicBool::new(true)))
+        .collect();
+    let mut large_res = Vec::with_capacity(large_count);
+    let mut large_ids = Vec::with_capacity(large_count);
+    for (mem, readable) in large_mems.iter().zip(large_readables.iter()) {
+        let query =
+            make_guest_va_sync_query(mem.as_ptr() as usize, large_size, Arc::clone(readable));
+        let sync = GuestVaSync::with_initial(mem.as_ptr() as usize, large_size, query, mem.clone());
+        let (res, id) = make_guest_va_sync_buffer(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            &tracker,
+            mem.as_ptr() as u64,
+            large_size,
+            sync,
+        );
+        large_res.push(res);
+        large_ids.push(id);
+    }
+
+    // Unreadable large buffer does not increment clean_submit_streak.
+    large_readables[0].store(false, Ordering::Release);
+    assert_eq!(
+        large_res[0].state.inner.flush_upload_detailed().unwrap(),
+        UploadFlushOutcome::default()
+    );
+    assert_eq!(
+        large_res[0]
+            .state
+            .inner
+            .guest_va_sync
+            .as_ref()
+            .unwrap()
+            .clean_submit_streak(),
+        0
+    );
+    large_readables[0].store(true, Ordering::Release);
+
+    // Hot phase: all 1 small + 24 large scan on every submit until threshold (8).
+    for expected in 1..=GUEST_VA_SYNC_COLD_STREAK_THRESHOLD {
+        let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+        assert_eq!(skipped, (1 + large_count) as u64);
+        assert_eq!(
+            small_res
+                .state
+                .inner
+                .guest_va_sync
+                .as_ref()
+                .unwrap()
+                .clean_submit_streak(),
+            expected
+        );
+    }
+
+    // Cold phase: small stays hot (1) + exactly 16 cold large scanned per submit.
+    let cold_skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+    assert_eq!(
+        cold_skipped,
+        (1 + MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT) as u64
+    );
+
+    // Mutate small buffer: flushes immediately on the very next submit.
+    state.lock().unwrap().map_calls.clear();
+    small_mem[0] = 0x99;
+    let skipped_with_small_dirty = tracker.flush_all_mapped_skipped_clean().unwrap();
+    assert_eq!(
+        skipped_with_small_dirty,
+        MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT as u64
+    );
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .map_calls
+            .iter()
+            .any(|&(id, _, _)| id == small_id)
+    );
+    assert_eq!(
+        small_res
+            .state
+            .inner
+            .guest_va_sync
+            .as_ref()
+            .unwrap()
+            .clean_submit_streak(),
+        0
+    );
+
+    // Mutate the last large cold buffer: caught on its RR turn, resetting streak to 0.
+    large_mems[large_count - 1][0] = 0xAB;
+    let mut saw_last = false;
+    let max_turns = large_count.div_ceil(MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT) + 1;
+    for _ in 0..max_turns {
+        state.lock().unwrap().map_calls.clear();
+        tracker.flush_all_mapped().unwrap();
+        if state
+            .lock()
+            .unwrap()
+            .map_calls
+            .iter()
+            .any(|&(id, _, _)| id == large_ids[large_count - 1])
+        {
+            saw_last = true;
+            assert_eq!(
+                large_res[large_count - 1]
+                    .state
+                    .inner
+                    .guest_va_sync
+                    .as_ref()
+                    .unwrap()
+                    .clean_submit_streak(),
+                0
+            );
+            break;
+        }
+    }
+    assert!(
+        saw_last,
+        "cold large GuestVaSync buffer must detect late writes on its RR turn"
+    );
+
+    // Map() resets streak and keeps large buffer hot while mapped; Unmap() leaves streak at 0.
+    // Wait out any re-promotion of large_res[large_count - 1] first so exact cold count is stable.
+    for _ in 0..GUEST_VA_SYNC_COLD_STREAK_THRESHOLD {
+        tracker.flush_all_mapped().unwrap();
+    }
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(large_res[0].state.inner.map(0, &mut ptr), S_OK);
+    assert_eq!(
+        large_res[0]
+            .state
+            .inner
+            .guest_va_sync
+            .as_ref()
+            .unwrap()
+            .clean_submit_streak(),
+        0
+    );
+    for _ in 0..(GUEST_VA_SYNC_COLD_STREAK_THRESHOLD + 2) {
+        let skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
+        assert_eq!(
+            skipped,
+            (2 + MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT) as u64
+        );
+    }
+    large_res[0].state.inner.unmap(0, None);
+    assert_eq!(
+        large_res[0]
+            .state
+            .inner
+            .guest_va_sync
+            .as_ref()
+            .unwrap()
+            .clean_submit_streak(),
+        0
+    );
+
+    // force_full bypasses all cold GuestVaSync deferral immediately.
+    tracker.set_force_full_flush(true);
+    state.lock().unwrap().map_calls.clear();
+    tracker.flush_all_mapped().unwrap();
+    let flushed_ids: HashSet<BufferId> = state
+        .lock()
+        .unwrap()
+        .map_calls
+        .iter()
+        .map(|&(id, _, _)| id)
+        .collect();
+    assert!(flushed_ids.contains(&small_id));
+    for id in &large_ids {
+        assert!(flushed_ids.contains(id));
+    }
+    for res in &large_res {
+        assert_eq!(
+            res.state
+                .inner
+                .guest_va_sync
+                .as_ref()
+                .unwrap()
+                .clean_submit_streak(),
+            0
+        );
+    }
+}
