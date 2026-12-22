@@ -13,16 +13,22 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
-use gantry_host_api::resource::{Format, MemoryClass, ResourceState as GpuResourceState};
+use gantry_host_api::resource::{
+    Format, MemoryClass, ResourceState as GpuResourceState, TextureDesc, TextureUsage,
+};
 use gantry_host_api::{BufferId, GpuResult, HostGpu, TextureId};
 
 use crate::com::{E_FAIL, E_INVALIDARG, HRESULT, S_OK};
 use crate::exports::{DirtyPagePoll, DirtyPageTracker, GuestMemoryPin};
+pub use crate::trace::{
+    ResourceMemoryProfile, ResourceMemoryProfileSnapshot, format_resource_memory_profile_summary,
+    reset_resource_memory_profile, resource_memory_profile, resource_memory_profile_snapshot,
+};
 use crate::types::{
     D3D12_GPU_VIRTUAL_ADDRESS, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_FLAGS, is_linear_texture_layout,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS, is_linear_texture_layout,
 };
 
 pub use dual_depth_uav::{
@@ -98,6 +104,9 @@ pub struct ResourceInner {
     /// Whether this resource was created as a reserved resource (`GetHeapProperties` returns
     /// `E_INVALIDARG` for reserved resources).
     pub reserved: bool,
+    /// Logical byte count added to [`ResourceMemoryProfile`] on creation and subtracted on drop
+    /// (`0` for aliased subrange views where `owns_host_buffer == false`).
+    pub(super) tracked_live_bytes: u64,
     /// Safe heap-allocated shadow buffer for `Map`/`Unmap` (no lifetime-transmutation UB).
     shadow: Mutex<Option<ShadowBuffer>>,
     /// Active direct-map count for a zero-copy imported buffer.
@@ -136,6 +145,47 @@ pub struct ResourceInner {
     /// Optional cleanup hook invoked before the host resource handle is destroyed and before any
     /// guest allocation is freed on drop.
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+pub(super) fn estimate_d3d12_texture_bytes(desc: &D3D12_RESOURCE_DESC, format: Format) -> u64 {
+    if desc.width == 0 {
+        return 0;
+    }
+    let width = u32::try_from(desc.width).unwrap_or(u32::MAX).max(1);
+    let height = if desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+        1
+    } else {
+        desc.height.max(1)
+    };
+    let is_3d = desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let depth = if is_3d {
+        u32::from(desc.depth_or_array_size).max(1)
+    } else {
+        1
+    };
+    let array_layers = if is_3d {
+        1
+    } else {
+        u32::from(desc.depth_or_array_size).max(1)
+    };
+    let mips = if desc.mip_levels == 0 {
+        32 - width.max(height).max(depth).leading_zeros()
+    } else {
+        u32::from(desc.mip_levels)
+    };
+    let mut tex_desc = match desc.dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            TextureDesc::texture_1d(width, format, TextureUsage::NONE).with_layers(array_layers)
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            TextureDesc::texture_3d(width, height, depth, format, TextureUsage::NONE)
+        }
+        _ => TextureDesc::texture_2d(width, height, format, TextureUsage::NONE)
+            .with_layers(array_layers),
+    }
+    .with_mips(mips);
+    tex_desc.sample_count = desc.sample_desc.count.max(1);
+    crate::session_host::estimate_texture_bytes(&tex_desc)
 }
 
 impl ResourceInner {
@@ -389,7 +439,15 @@ impl ResourceInner {
             }
             let staging = src.to_vec();
             let bytes = self.flush_slice(buf_id, 0, &staging)?;
-            *guard = Some(staging);
+            let new_len = staging.len() as u64;
+            let old_len = guard.replace(staging).map_or(0, |prev| prev.len() as u64);
+            if new_len > old_len {
+                crate::trace::resource_memory_profile()
+                    .record_buffer_cpu_shadow_alloc(new_len - old_len);
+            } else if old_len > new_len {
+                crate::trace::resource_memory_profile()
+                    .record_buffer_cpu_shadow_free(old_len - new_len);
+            }
             sync.record_dirty_upload();
             return Ok(UploadFlushOutcome {
                 buffers: 1,
@@ -573,6 +631,8 @@ impl ResourceInner {
             } else {
                 ShadowBacking::Heap(vec![0u8; size_usize].into_boxed_slice())
             };
+            crate::trace::resource_memory_profile()
+                .record_buffer_cpu_shadow_alloc(backing.len() as u64);
             ShadowBuffer {
                 backing,
                 map_count: 0,
@@ -707,6 +767,7 @@ impl ResourceInner {
                     outcome.guest_va_sync_bytes,
                     elapsed_us,
                     outcome.skipped_clean,
+                    outcome.largest_single_buffer_bytes(),
                 );
                 crate::trace::trace_upload_flush(
                     "unmap",
@@ -755,6 +816,7 @@ impl ResourceInner {
                 0,
                 elapsed_us,
                 0,
+                bytes,
             );
             crate::trace::trace_upload_flush(
                 "unmap",
@@ -775,7 +837,7 @@ impl ResourceInner {
         }
         let Some(span) = shadow.pending_dirty.take() else {
             let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            crate::trace::upload_flush_stats().record_unmap_flush(0, 0, 0, elapsed_us, 1);
+            crate::trace::upload_flush_stats().record_unmap_flush(0, 0, 0, elapsed_us, 1, 0);
             crate::trace::trace_upload_flush("unmap", 0, 0, 0, 0, 1, elapsed_us);
             return;
         };
@@ -791,15 +853,27 @@ impl ResourceInner {
             .unwrap_or(0);
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let buffers = u64::from(bytes > 0);
-        crate::trace::upload_flush_stats().record_unmap_flush(buffers, bytes, 0, elapsed_us, 0);
+        crate::trace::upload_flush_stats()
+            .record_unmap_flush(buffers, bytes, 0, elapsed_us, 0, bytes);
         crate::trace::trace_upload_flush("unmap", buffers, bytes, bytes, 0, 0, elapsed_us);
     }
 }
 
 impl Drop for ResourceInner {
     fn drop(&mut self) {
+        if let Some(shadow) = self
+            .shadow
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            crate::trace::resource_memory_profile()
+                .record_buffer_cpu_shadow_free(shadow.backing.len() as u64);
+        }
         match self.handle {
             ResourceHandle::Buffer(id) => {
+                crate::trace::resource_memory_profile()
+                    .record_buffer_destroyed(self.tracked_live_bytes, self.reserved);
                 if !self.owns_host_buffer {
                     if let Some(on_drop) = self.on_drop.take() {
                         on_drop();
@@ -837,6 +911,8 @@ impl Drop for ResourceInner {
                 }
             }
             ResourceHandle::Texture { id, .. } => {
+                crate::trace::resource_memory_profile()
+                    .record_texture_destroyed(self.tracked_live_bytes, self.reserved);
                 if let Some(on_drop) = self.on_drop.take() {
                     on_drop();
                 }
