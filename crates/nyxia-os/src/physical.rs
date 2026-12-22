@@ -476,7 +476,7 @@ mod tests {
             readers.push(thread::spawn(move || {
                 started.wait();
                 let mut local_reads = 0u64;
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) || local_reads == 0 {
                     // SAFETY: pages 0, 4, and 7 are never unmapped or modified while readers run.
                     let (v0, v4, v7) = unsafe {
                         (
@@ -617,7 +617,7 @@ mod tests {
             readers.push(thread::spawn(move || {
                 started.wait();
                 let mut local_reads = 0u64;
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) || local_reads == 0 {
                     // SAFETY: page 0's mapping `(sec, 0)` stays identical across every remap.
                     let v0 = unsafe { std::ptr::read_volatile(addr0 as *const u64) };
                     assert_eq!(v0, SENTINEL_0);
@@ -870,7 +870,7 @@ mod tests {
             thread::spawn(move || {
                 started.wait();
                 let mut local = 0u64;
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) || local == 0 {
                     // SAFETY: page 0's private block must remain live and untouched while page 1
                     // is replaced with a physical section view.
                     let v = unsafe { std::ptr::read_volatile(addr0 as *const u64) };

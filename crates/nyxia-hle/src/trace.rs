@@ -31,6 +31,8 @@ pub const HLE_DSTORAGE_STATUS_ERROR_TRACE_LIMIT: usize = 32;
 pub const HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT: usize = 32;
 /// Maximum number of `xg_xs` texture-computer calls traced per [`clear_hle_trace`] epoch.
 pub const HLE_XG_TEXTURE_COMPUTER_TRACE_LIMIT: usize = 16;
+/// Maximum number of `apply_xbox_page_mappings` rejection diagnostics traced per [`clear_hle_trace`] epoch.
+pub const HLE_XBOX_PAGE_MAPPINGS_TRACE_LIMIT: usize = 16;
 
 /// Independent capped-trace category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,9 +61,11 @@ pub enum HleTraceCategory {
     GdkProviderUnimpl,
     /// `xg_xs` `XGCreateTextureComputer` and subresource copy diagnostics.
     XgTextureComputer,
+    /// `apply_xbox_page_mappings` rejection diagnostics.
+    XboxPageMappings,
 }
 
-const HLE_TRACE_CATEGORY_COUNT: usize = 12;
+const HLE_TRACE_CATEGORY_COUNT: usize = 13;
 
 static HLE_TRACE_STDERR: AtomicBool = AtomicBool::new(false);
 static HLE_CAPPED_TRACE_COUNTS: [AtomicUsize; HLE_TRACE_CATEGORY_COUNT] =
@@ -89,6 +93,7 @@ const fn trace_category_limit(category: HleTraceCategory) -> usize {
         HleTraceCategory::DStorageStatusError => HLE_DSTORAGE_STATUS_ERROR_TRACE_LIMIT,
         HleTraceCategory::GdkProviderUnimpl => HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT,
         HleTraceCategory::XgTextureComputer => HLE_XG_TEXTURE_COMPUTER_TRACE_LIMIT,
+        HleTraceCategory::XboxPageMappings => HLE_XBOX_PAGE_MAPPINGS_TRACE_LIMIT,
     }
 }
 
@@ -254,7 +259,12 @@ mod tests {
                 HleTraceCategory::XgTextureComputer,
                 HLE_XG_TEXTURE_COMPUTER_TRACE_LIMIT,
             ),
+            (
+                HleTraceCategory::XboxPageMappings,
+                HLE_XBOX_PAGE_MAPPINGS_TRACE_LIMIT,
+            ),
         ];
+        assert_eq!(cases.len(), HLE_TRACE_CATEGORY_COUNT);
 
         // Disabled tracing never grants a slot and never consumes budget.
         set_hle_trace_stderr(false);
@@ -294,6 +304,18 @@ mod tests {
         assert!(should_trace_capped(HleTraceCategory::DStorageStatusError));
         assert!(should_trace_capped(HleTraceCategory::GdkProviderUnimpl));
         assert!(should_trace_capped(HleTraceCategory::XgTextureComputer));
+        assert!(should_trace_capped(HleTraceCategory::XboxPageMappings));
+
+        // Exhausting XboxPageMappings must not starve other categories.
+        clear_hle_trace();
+        for _ in 0..HLE_XBOX_PAGE_MAPPINGS_TRACE_LIMIT {
+            assert!(should_trace_capped(HleTraceCategory::XboxPageMappings));
+        }
+        assert!(!should_trace_capped(HleTraceCategory::XboxPageMappings));
+        assert!(should_trace_capped(HleTraceCategory::HighFrequency));
+        assert!(should_trace_capped(HleTraceCategory::Xmem));
+        assert!(should_trace_capped(HleTraceCategory::XgTextureComputer));
+        assert!(should_trace_capped(HleTraceCategory::GdkProviderUnimpl));
 
         // Exhausting XgTextureComputer must not starve other categories.
         clear_hle_trace();

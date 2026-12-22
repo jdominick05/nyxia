@@ -1089,13 +1089,14 @@ impl KernelContext {
             },
         }
 
+        let op_count = ops.len();
         let mut guard = self
             .virtual_memory
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let mut prepared = Vec::with_capacity(ops.len());
+        let mut prepared = Vec::with_capacity(op_count);
 
-        for op in ops {
+        for (op_idx, op) in ops.iter().enumerate() {
             match *op {
                 PhysicalPageMappingOp::Map {
                     dest_va,
@@ -1108,6 +1109,13 @@ impl KernelContext {
                         usize::try_from(byte_len),
                     ) else {
                         set_last_error(ERROR_INVALID_PARAMETER);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "map",
+                            byte_len,
+                            "invalid_param",
+                        );
                         return false;
                     };
                     if dest == 0
@@ -1118,39 +1126,71 @@ impl KernelContext {
                         || !total_len.is_multiple_of(ALLOCATION_GRANULARITY)
                     {
                         set_last_error(ERROR_INVALID_PARAMETER);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "map",
+                            byte_len,
+                            "invalid_param",
+                        );
                         return false;
                     }
                     let (Some(dest_end), Some(_)) =
                         (dest.checked_add(total_len), backing.checked_add(total_len))
                     else {
                         set_last_error(ERROR_INVALID_PARAMETER);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "map",
+                            byte_len,
+                            "invalid_param",
+                        );
                         return false;
                     };
                     if guard.has_overlapping_pin(dest, dest_end) {
                         set_last_error(ERROR_INVALID_ADDRESS);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "map",
+                            byte_len,
+                            "overlapping_pin",
+                        );
                         return false;
                     }
-                    let Some((dest_base, reservation_base, page_size)) =
-                        guard.find_containing(dest, total_len).and_then(|a| {
-                            (a.is_physical && !a.is_placeholder).then_some((
-                                a.region.base(),
-                                a.reservation_base,
-                                a.page_size,
-                            ))
-                        })
-                    else {
+                    let (dest_base, reservation_base, page_size) =
+                        match lookup_physical_dest(&guard, dest, total_len) {
+                            Ok(info) => info,
+                            Err(reason) => {
+                                set_last_error(ERROR_INVALID_ADDRESS);
+                                trace_xbox_page_mapping_rejected(
+                                    op_idx, op_count, "map", byte_len, reason,
+                                );
+                                return false;
+                            }
+                        };
+                    let Some(src) = guard.find_containing(backing, total_len) else {
                         set_last_error(ERROR_INVALID_ADDRESS);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "map",
+                            byte_len,
+                            "backing_not_found",
+                        );
                         return false;
                     };
-                    if !guard.reservations.contains_key(&reservation_base) {
+                    let src_rel = backing - src.region.base();
+                    let Some(runs) = src.resolve_physical_subrange(src_rel, total_len) else {
                         set_last_error(ERROR_INVALID_ADDRESS);
-                        return false;
-                    }
-                    let Some(runs) = guard.find_containing(backing, total_len).and_then(|src| {
-                        let src_rel = backing - src.region.base();
-                        src.resolve_physical_subrange(src_rel, total_len)
-                    }) else {
-                        set_last_error(ERROR_INVALID_ADDRESS);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "map",
+                            byte_len,
+                            "backing_subrange_missing",
+                        );
                         return false;
                     };
                     prepared.push(PreparedOp::Map {
@@ -1167,6 +1207,13 @@ impl KernelContext {
                         (usize::try_from(dest_va), usize::try_from(byte_len))
                     else {
                         set_last_error(ERROR_INVALID_PARAMETER);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "unmap",
+                            byte_len,
+                            "invalid_param",
+                        );
                         return false;
                     };
                     if dest == 0
@@ -1175,32 +1222,48 @@ impl KernelContext {
                         || !total_len.is_multiple_of(ALLOCATION_GRANULARITY)
                     {
                         set_last_error(ERROR_INVALID_PARAMETER);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "unmap",
+                            byte_len,
+                            "invalid_param",
+                        );
                         return false;
                     }
                     let Some(dest_end) = dest.checked_add(total_len) else {
                         set_last_error(ERROR_INVALID_PARAMETER);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "unmap",
+                            byte_len,
+                            "invalid_param",
+                        );
                         return false;
                     };
                     if guard.has_overlapping_pin(dest, dest_end) {
                         set_last_error(ERROR_INVALID_ADDRESS);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "unmap",
+                            byte_len,
+                            "overlapping_pin",
+                        );
                         return false;
                     }
-                    let Some((dest_base, reservation_base, page_size)) =
-                        guard.find_containing(dest, total_len).and_then(|a| {
-                            (a.is_physical && !a.is_placeholder).then_some((
-                                a.region.base(),
-                                a.reservation_base,
-                                a.page_size,
-                            ))
-                        })
-                    else {
-                        set_last_error(ERROR_INVALID_ADDRESS);
-                        return false;
-                    };
-                    if !guard.reservations.contains_key(&reservation_base) {
-                        set_last_error(ERROR_INVALID_ADDRESS);
-                        return false;
-                    }
+                    let (dest_base, reservation_base, page_size) =
+                        match lookup_physical_dest(&guard, dest, total_len) {
+                            Ok(info) => info,
+                            Err(reason) => {
+                                set_last_error(ERROR_INVALID_ADDRESS);
+                                trace_xbox_page_mapping_rejected(
+                                    op_idx, op_count, "unmap", byte_len, reason,
+                                );
+                                return false;
+                            }
+                        };
                     prepared.push(PreparedOp::Unmap {
                         dest_base,
                         reservation_base,
@@ -1212,7 +1275,7 @@ impl KernelContext {
             }
         }
 
-        for op in prepared {
+        for (op_idx, op) in prepared.into_iter().enumerate() {
             match op {
                 PreparedOp::Map {
                     dest_base,
@@ -1224,6 +1287,13 @@ impl KernelContext {
                 } => {
                     let Some(host_region) = guard.host_region_for(reservation_base) else {
                         set_last_error(ERROR_INVALID_ADDRESS);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "map",
+                            total_len as u64,
+                            "reservation_missing",
+                        );
                         return false;
                     };
                     let host_offset = (dest_base - reservation_base) + rel_offset;
@@ -1242,10 +1312,24 @@ impl KernelContext {
                         .is_err()
                     {
                         set_last_error(ERROR_INVALID_ADDRESS);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "map",
+                            total_len as u64,
+                            "os_map_err",
+                        );
                         return false;
                     }
                     let Some(alloc) = guard.allocations.get_mut(&dest_base) else {
                         set_last_error(ERROR_INVALID_ADDRESS);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "map",
+                            total_len as u64,
+                            "dest_alloc_missing",
+                        );
                         return false;
                     };
                     let first_idx = rel_offset / page_size;
@@ -1273,6 +1357,13 @@ impl KernelContext {
                 } => {
                     let Some(host_region) = guard.host_region_for(reservation_base) else {
                         set_last_error(ERROR_INVALID_ADDRESS);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "unmap",
+                            total_len as u64,
+                            "reservation_missing",
+                        );
                         return false;
                     };
                     let host_offset = (dest_base - reservation_base) + rel_offset;
@@ -1282,10 +1373,24 @@ impl KernelContext {
                         .is_err()
                     {
                         set_last_error(ERROR_INVALID_ADDRESS);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "unmap",
+                            total_len as u64,
+                            "os_unmap_err",
+                        );
                         return false;
                     }
                     let Some(alloc) = guard.allocations.get_mut(&dest_base) else {
                         set_last_error(ERROR_INVALID_ADDRESS);
+                        trace_xbox_page_mapping_rejected(
+                            op_idx,
+                            op_count,
+                            "unmap",
+                            total_len as u64,
+                            "dest_alloc_missing",
+                        );
                         return false;
                     };
                     let first_idx = rel_offset / page_size;
@@ -1790,10 +1895,7 @@ impl KernelContext {
             let mut pieces: Vec<(usize, usize)> = Vec::new();
             let mut cursor = addr;
             let mut remaining = size;
-            loop {
-                let Some(piece) = guard.allocations.get(&cursor) else {
-                    break;
-                };
+            while let Some(piece) = guard.allocations.get(&cursor) {
                 if !piece.is_placeholder || piece.reservation_base != reservation_base {
                     break;
                 }
@@ -1911,6 +2013,40 @@ impl KernelContext {
     }
 }
 
+fn lookup_physical_dest(
+    guard: &VirtualMemoryState,
+    dest: usize,
+    total_len: usize,
+) -> Result<(usize, usize, usize), &'static str> {
+    let Some(alloc) = guard.find_containing(dest, total_len) else {
+        return Err("dest_not_found");
+    };
+    if alloc.is_placeholder {
+        return Err("dest_is_placeholder");
+    }
+    if !alloc.is_physical {
+        return Err("dest_not_physical");
+    }
+    if !guard.reservations.contains_key(&alloc.reservation_base) {
+        return Err("reservation_missing");
+    }
+    Ok((alloc.region.base(), alloc.reservation_base, alloc.page_size))
+}
+
+fn trace_xbox_page_mapping_rejected(
+    op_idx: usize,
+    op_count: usize,
+    kind: &'static str,
+    byte_len: u64,
+    reason: &'static str,
+) {
+    if crate::trace::should_trace_capped(crate::trace::HleTraceCategory::XboxPageMappings) {
+        crate::trace::record_hle_call(format!(
+            "apply_xbox_page_mappings rejected op_idx={op_idx} op_count={op_count} kind={kind} byte_len={byte_len} reason={reason}"
+        ));
+    }
+}
+
 pub(super) fn win32_to_memory_protection(prot: u32) -> Option<MemoryProtection> {
     let base = prot & !(PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE);
     match base {
@@ -1944,9 +2080,47 @@ mod physical_backing_tests {
     use nyxia_vfs::{LooseDirVfs, TitleVfs};
 
     use super::{
-        KernelContext, PAGE_NOACCESS, PAGE_READWRITE, PhysicalMapTargetOutcome,
+        ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, KernelContext, MEM_COMMIT, MEM_RELEASE,
+        MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, PhysicalMapTargetOutcome,
         PhysicalPageMappingOp,
     };
+    use crate::kernel::get_last_error;
+    use crate::trace::{
+        HLE_TRACE_CAPACITY, HLE_XBOX_PAGE_MAPPINGS_TRACE_LIMIT, clear_hle_trace,
+        hle_trace_stderr_enabled, lock_trace_for_test, recent_hle_calls, set_hle_trace_stderr,
+    };
+
+    struct TraceRestoreGuard {
+        prev: bool,
+    }
+
+    impl Drop for TraceRestoreGuard {
+        fn drop(&mut self) {
+            clear_hle_trace();
+            set_hle_trace_stderr(self.prev);
+        }
+    }
+
+    fn recent_xbox_page_mapping_traces() -> Vec<String> {
+        recent_hle_calls(HLE_TRACE_CAPACITY)
+            .into_iter()
+            .filter(|line| line.contains("apply_xbox_page_mappings rejected "))
+            .collect()
+    }
+
+    fn assert_line_has_no_hex_addr(line: &str, addrs: &[u64]) {
+        for &addr in addrs {
+            if addr == 0 {
+                continue;
+            }
+            let lower = format!("{addr:x}");
+            let upper = format!("{addr:X}");
+            assert!(
+                !line.contains(&lower) && !line.contains(&upper),
+                "trace line must not expose raw guest address ({lower}): {line}"
+            );
+        }
+    }
 
     fn test_kernel() -> Arc<KernelContext> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -2153,5 +2327,328 @@ mod physical_backing_tests {
             ctx.resolve_physical_runs(backing, ALLOCATION_GRANULARITY)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn apply_xbox_page_mappings_rejection_tracing_reason_codes_and_address_free() {
+        let _lock = lock_trace_for_test();
+        let _restore = TraceRestoreGuard {
+            prev: hle_trace_stderr_enabled(),
+        };
+        clear_hle_trace();
+
+        let ctx = test_kernel();
+        let g = ALLOCATION_GRANULARITY;
+        let g_u64 = g as u64;
+
+        // Backing physical allocation: page 0 is mapped, page 1 stays unmapped.
+        let backing = ctx.virtual_alloc_physical(0, 2 * g, 0);
+        assert_ne!(backing, 0);
+        let sec = Arc::new(PhysicalSection::allocate(g).unwrap());
+        let run = PhysicalMapping {
+            va_offset: 0,
+            len: g,
+            section: Arc::clone(&sec),
+            section_offset: 0,
+        };
+        assert_eq!(
+            ctx.map_physical_runs(backing, g, &[run]),
+            PhysicalMapTargetOutcome::Mapped
+        );
+
+        let dest_phys = ctx.virtual_alloc_physical(0, 2 * g, 0);
+        let dest_regular = ctx.virtual_alloc(0, g, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        let dest_placeholder = ctx.virtual_alloc_placeholder(0, g, 0);
+        assert_ne!(dest_phys, 0);
+        assert_ne!(dest_regular, 0);
+        assert_ne!(dest_placeholder, 0);
+
+        // Synthetic 64 KiB-aligned addresses guaranteed not to belong to any tracked allocation.
+        let unmapped_dest: u64 = 0x0000_5A5A_CAFE_0000;
+        let unmapped_backing: u64 = 0x0000_5B5B_BEEF_0000;
+        assert!(
+            ctx.query_virtual_allocation(unmapped_dest as usize)
+                .is_none()
+        );
+        assert!(
+            ctx.query_virtual_allocation(unmapped_backing as usize)
+                .is_none()
+        );
+
+        let sensitive_addrs = [
+            backing as u64,
+            (backing + g) as u64,
+            dest_phys as u64,
+            dest_regular as u64,
+            dest_placeholder as u64,
+            unmapped_dest,
+            unmapped_backing,
+        ];
+
+        // Disabled stderr tracing emits nothing and consumes no budget.
+        set_hle_trace_stderr(false);
+        assert!(!ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: unmapped_dest,
+            backing_va: backing as u64,
+            byte_len: g_u64,
+        }]));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert!(recent_xbox_page_mapping_traces().is_empty());
+
+        set_hle_trace_stderr(true);
+
+        // 1. invalid_param (misaligned byte_len on map)
+        clear_hle_trace();
+        assert!(!ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest_phys as u64,
+            backing_va: backing as u64,
+            byte_len: 4096,
+        }]));
+        assert_eq!(get_last_error(), ERROR_INVALID_PARAMETER);
+        let entries = recent_xbox_page_mapping_traces();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].contains(
+            "apply_xbox_page_mappings rejected op_idx=0 op_count=1 kind=map byte_len=4096 reason=invalid_param"
+        ));
+        assert_line_has_no_hex_addr(&entries[0], &sensitive_addrs);
+
+        // 2. invalid_param (zero dest_va on unmap)
+        clear_hle_trace();
+        assert!(
+            !ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Unmap {
+                dest_va: 0,
+                byte_len: g_u64,
+            }])
+        );
+        assert_eq!(get_last_error(), ERROR_INVALID_PARAMETER);
+        let entries = recent_xbox_page_mapping_traces();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].contains(&format!(
+            "apply_xbox_page_mappings rejected op_idx=0 op_count=1 kind=unmap byte_len={g_u64} reason=invalid_param"
+        )));
+
+        // 3. invalid_param (checked_add overflow on map)
+        clear_hle_trace();
+        let overflow_va = (usize::MAX - g + 1) as u64;
+        assert!(!ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: overflow_va,
+            backing_va: backing as u64,
+            byte_len: g_u64,
+        }]));
+        assert_eq!(get_last_error(), ERROR_INVALID_PARAMETER);
+        let entries = recent_xbox_page_mapping_traces();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].contains(&format!(
+            "apply_xbox_page_mappings rejected op_idx=0 op_count=1 kind=map byte_len={g_u64} reason=invalid_param"
+        )));
+        assert_line_has_no_hex_addr(&entries[0], &[overflow_va, backing as u64]);
+
+        // 4. dest_not_found (op_idx=1 in a 2-op batch, verifying op_idx and op_count)
+        clear_hle_trace();
+        assert!(!ctx.apply_xbox_page_mappings(&[
+            PhysicalPageMappingOp::Map {
+                dest_va: dest_phys as u64,
+                backing_va: backing as u64,
+                byte_len: g_u64,
+            },
+            PhysicalPageMappingOp::Map {
+                dest_va: unmapped_dest,
+                backing_va: backing as u64,
+                byte_len: g_u64,
+            },
+        ]));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        let entries = recent_xbox_page_mapping_traces();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].contains(&format!(
+            "apply_xbox_page_mappings rejected op_idx=1 op_count=2 kind=map byte_len={g_u64} reason=dest_not_found"
+        )));
+        assert_line_has_no_hex_addr(&entries[0], &sensitive_addrs);
+
+        // 5. dest_not_physical (map and unmap)
+        clear_hle_trace();
+        assert!(!ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest_regular as u64,
+            backing_va: backing as u64,
+            byte_len: g_u64,
+        }]));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert!(
+            !ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Unmap {
+                dest_va: dest_regular as u64,
+                byte_len: g_u64,
+            }])
+        );
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        let entries = recent_xbox_page_mapping_traces();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].contains(&format!(
+            "apply_xbox_page_mappings rejected op_idx=0 op_count=1 kind=map byte_len={g_u64} reason=dest_not_physical"
+        )));
+        assert!(entries[1].contains(&format!(
+            "apply_xbox_page_mappings rejected op_idx=0 op_count=1 kind=unmap byte_len={g_u64} reason=dest_not_physical"
+        )));
+        for line in &entries {
+            assert_line_has_no_hex_addr(line, &sensitive_addrs);
+        }
+
+        // 6. dest_is_placeholder (map and unmap)
+        clear_hle_trace();
+        assert!(!ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest_placeholder as u64,
+            backing_va: backing as u64,
+            byte_len: g_u64,
+        }]));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert!(
+            !ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Unmap {
+                dest_va: dest_placeholder as u64,
+                byte_len: g_u64,
+            }])
+        );
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        let entries = recent_xbox_page_mapping_traces();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].contains(&format!(
+            "apply_xbox_page_mappings rejected op_idx=0 op_count=1 kind=map byte_len={g_u64} reason=dest_is_placeholder"
+        )));
+        assert!(entries[1].contains(&format!(
+            "apply_xbox_page_mappings rejected op_idx=0 op_count=1 kind=unmap byte_len={g_u64} reason=dest_is_placeholder"
+        )));
+        for line in &entries {
+            assert_line_has_no_hex_addr(line, &sensitive_addrs);
+        }
+
+        // 7. backing_not_found
+        clear_hle_trace();
+        assert!(!ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest_phys as u64,
+            backing_va: unmapped_backing,
+            byte_len: g_u64,
+        }]));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        let entries = recent_xbox_page_mapping_traces();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].contains(&format!(
+            "apply_xbox_page_mappings rejected op_idx=0 op_count=1 kind=map byte_len={g_u64} reason=backing_not_found"
+        )));
+        assert_line_has_no_hex_addr(&entries[0], &sensitive_addrs);
+
+        // 8. backing_subrange_missing (page 1 of `backing` is unmapped)
+        clear_hle_trace();
+        assert!(!ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest_phys as u64,
+            backing_va: (backing + g) as u64,
+            byte_len: g_u64,
+        }]));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        let entries = recent_xbox_page_mapping_traces();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].contains(&format!(
+            "apply_xbox_page_mappings rejected op_idx=0 op_count=1 kind=map byte_len={g_u64} reason=backing_subrange_missing"
+        )));
+        assert_line_has_no_hex_addr(&entries[0], &sensitive_addrs);
+
+        // 9. overlapping_pin (map page 0 into dest_phys, pin it, reject map & unmap)
+        assert!(ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest_phys as u64,
+            backing_va: backing as u64,
+            byte_len: g_u64,
+        }]));
+        let pin = ctx
+            .pin_virtual_range(dest_phys, g)
+            .expect("mapped physical page should be pinnable");
+        clear_hle_trace();
+        assert!(!ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: dest_phys as u64,
+            backing_va: backing as u64,
+            byte_len: g_u64,
+        }]));
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        assert!(
+            !ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Unmap {
+                dest_va: dest_phys as u64,
+                byte_len: g_u64,
+            }])
+        );
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        let entries = recent_xbox_page_mapping_traces();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].contains(&format!(
+            "apply_xbox_page_mappings rejected op_idx=0 op_count=1 kind=map byte_len={g_u64} reason=overlapping_pin"
+        )));
+        assert!(entries[1].contains(&format!(
+            "apply_xbox_page_mappings rejected op_idx=0 op_count=1 kind=unmap byte_len={g_u64} reason=overlapping_pin"
+        )));
+        for line in &entries {
+            assert_line_has_no_hex_addr(line, &sensitive_addrs);
+        }
+        drop(pin);
+
+        // 10. reservation_missing (temporarily detach reservation entry, then restore cleanly)
+        clear_hle_trace();
+        let removed_res = ctx
+            .virtual_memory
+            .write()
+            .unwrap()
+            .reservations
+            .remove(&dest_phys)
+            .expect("dest_phys should have a host reservation");
+        assert!(
+            !ctx.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Unmap {
+                dest_va: dest_phys as u64,
+                byte_len: g_u64,
+            }])
+        );
+        assert_eq!(get_last_error(), ERROR_INVALID_ADDRESS);
+        ctx.virtual_memory
+            .write()
+            .unwrap()
+            .reservations
+            .insert(dest_phys, removed_res);
+        let entries = recent_xbox_page_mapping_traces();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].contains(&format!(
+            "apply_xbox_page_mappings rejected op_idx=0 op_count=1 kind=unmap byte_len={g_u64} reason=reservation_missing"
+        )));
+        assert_line_has_no_hex_addr(&entries[0], &sensitive_addrs);
+
+        assert!(ctx.virtual_free(dest_phys, 0, MEM_RELEASE));
+        assert!(ctx.virtual_free(dest_regular, 0, MEM_RELEASE));
+        assert!(ctx.virtual_free(dest_placeholder, 0, MEM_RELEASE));
+        assert!(ctx.virtual_free(backing, 0, MEM_RELEASE));
+    }
+
+    #[test]
+    fn apply_xbox_page_mappings_rejection_tracing_is_capped() {
+        let _lock = lock_trace_for_test();
+        let _restore = TraceRestoreGuard {
+            prev: hle_trace_stderr_enabled(),
+        };
+        clear_hle_trace();
+
+        let ctx = test_kernel();
+        let op = PhysicalPageMappingOp::Unmap {
+            dest_va: 0,
+            byte_len: ALLOCATION_GRANULARITY as u64,
+        };
+
+        set_hle_trace_stderr(false);
+        assert!(!ctx.apply_xbox_page_mappings(&[op]));
+        assert!(recent_xbox_page_mapping_traces().is_empty());
+
+        set_hle_trace_stderr(true);
+        for _ in 0..(HLE_XBOX_PAGE_MAPPINGS_TRACE_LIMIT + 5) {
+            assert!(!ctx.apply_xbox_page_mappings(&[op]));
+        }
+        assert_eq!(
+            recent_xbox_page_mapping_traces().len(),
+            HLE_XBOX_PAGE_MAPPINGS_TRACE_LIMIT
+        );
+
+        // clear_hle_trace resets the XboxPageMappings cap.
+        clear_hle_trace();
+        assert!(!ctx.apply_xbox_page_mappings(&[op]));
+        assert_eq!(recent_xbox_page_mapping_traces().len(), 1);
     }
 }
