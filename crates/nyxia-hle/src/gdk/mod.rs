@@ -1,6 +1,6 @@
 //! Clean-room Xbox GDK / GameCore runtime HLE (`XGameRuntime`, `XTaskQueue`,
 //! `XAsync`, `XUser`, `XSystem`, `XNetworking`, `XPersistentLocalStorage`,
-//! `XGameSave`).
+//! `XGameSave`, `XPackage`).
 //!
 //! Implemented strictly from public Microsoft GDK documentation.
 
@@ -9,6 +9,7 @@ mod common;
 mod exports;
 mod provider_async;
 mod provider_gamesave;
+mod provider_package;
 mod provider_storage;
 mod provider_user;
 mod provider_user_device;
@@ -28,20 +29,23 @@ pub use self::common::{
     E_GS_INVALID_CONTAINER_NAME, E_GS_PROVIDED_BUFFER_TOO_SMALL, E_GS_QUOTA_EXCEEDED,
     E_GS_UPDATE_TOO_BIG, E_HANDLE, E_INSUFFICIENT_BUFFER, E_INVALIDARG, E_NOINTERFACE, E_PENDING,
     E_POINTER, GdkGuid, IID_XGAME_PROVIDER, IID_XGAMESAVE_PROVIDER, IID_XNETWORKING_PROVIDER,
-    IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER, IID_XSYSTEM_PROVIDER, IID_XUSER_DEVICE,
-    IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER, LocalUserProfile, MAX_USER_GAMERTAG_BYTES,
-    PROVIDER_XASYNC, PROVIDER_XGAME, PROVIDER_XGAMESAVE, PROVIDER_XNETWORKING,
-    PROVIDER_XPERSISTENT_LOCAL_STORAGE, PROVIDER_XSYSTEM, PROVIDER_XUSER, PROVIDER_XUSER_DEVICE,
-    S_OK, SYNTHETIC_XBOX_TITLE_ID, SYNTHETIC_XUID, XAsyncCompletionRoutine, XAsyncProviderCallback,
+    IID_XPACKAGE_PROVIDER, IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER, IID_XSYSTEM_PROVIDER,
+    IID_XUSER_DEVICE, IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER, LocalUserProfile,
+    MAX_USER_GAMERTAG_BYTES, PROVIDER_XASYNC, PROVIDER_XGAME, PROVIDER_XGAMESAVE,
+    PROVIDER_XNETWORKING, PROVIDER_XPACKAGE, PROVIDER_XPERSISTENT_LOCAL_STORAGE, PROVIDER_XSYSTEM,
+    PROVIDER_XUSER, PROVIDER_XUSER_DEVICE, S_OK, SYNTHETIC_PACKAGE_IDENTIFIER,
+    SYNTHETIC_XBOX_TITLE_ID, SYNTHETIC_XUID, XAsyncCompletionRoutine, XAsyncProviderCallback,
     XAsyncProviderData, XAsyncWorkCallback, XErrorCallback, XGameRuntimeOptions,
     XNETWORKING_CONNECTIVITY_COST_UNKNOWN, XNETWORKING_CONNECTIVITY_LEVEL_NONE,
     XNETWORKING_DEFAULT_UDP_MULTIPLAYER_PORT, XNetworkingConnectivityHint,
-    XSYSTEM_DEVICE_TYPE_XBOX_SERIES_S, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XSystemAnalyticsInfo,
-    XTaskQueueCallback, XTaskQueueHandle, XTaskQueuePortHandle, XUSER_AGE_GROUP_ADULT,
-    XUSER_GAMERTAG_COMPONENT_CLASSIC, XUSER_GAMERTAG_COMPONENT_MODERN,
-    XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX, XUSER_GAMERTAG_COMPONENT_UNIQUE_MODERN,
-    XUSER_STATE_SIGNED_IN, XUserHandle, XVersion, local_user_profile, sanitize_user_gamertag,
-    set_local_user_profile,
+    XPACKAGE_IDENTIFIER_MAX_LENGTH, XPACKAGE_MOUNT_PATH, XPackageChunkAvailability,
+    XPackageChunkSelector, XPackageChunkSelectorValue, XPackageDetails, XPackageEnumerationScope,
+    XPackageInstallationProgress, XPackageKind, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_S,
+    XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XSystemAnalyticsInfo, XTaskQueueCallback, XTaskQueueHandle,
+    XTaskQueuePortHandle, XUSER_AGE_GROUP_ADULT, XUSER_GAMERTAG_COMPONENT_CLASSIC,
+    XUSER_GAMERTAG_COMPONENT_MODERN, XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX,
+    XUSER_GAMERTAG_COMPONENT_UNIQUE_MODERN, XUSER_STATE_SIGNED_IN, XUserHandle, XVersion,
+    local_user_profile, sanitize_user_gamertag, set_local_user_profile,
 };
 pub use self::exports::{register_gdk_exports, win64_query_api_impl};
 pub use self::provider_async::IXAsyncProviderVtbl;
@@ -63,6 +67,21 @@ pub use self::provider_gamesave::{
     win64_xgame_save_read_blob_data_result, win64_xgame_save_submit_blob_delete,
     win64_xgame_save_submit_blob_write, win64_xgame_save_submit_update,
     win64_xgame_save_submit_update_async, win64_xgame_save_submit_update_result,
+};
+pub use self::provider_package::{
+    IXPackageProviderVtbl, XPackageEnumerationCallback, XPackageInstallationMonitorHandle,
+    XPackageInstallationProgressCallback, XPackageMountHandle,
+    win64_xpackage_change_chunk_install_order, win64_xpackage_close_installation_monitor_handle,
+    win64_xpackage_close_mount_handle, win64_xpackage_create_installation_monitor,
+    win64_xpackage_enumerate_packages, win64_xpackage_estimate_download_size,
+    win64_xpackage_find_chunk_availability, win64_xpackage_get_current_process_package_identifier,
+    win64_xpackage_get_installation_progress, win64_xpackage_get_mount_path,
+    win64_xpackage_get_mount_path_size, win64_xpackage_install_chunks_async,
+    win64_xpackage_install_chunks_result, win64_xpackage_is_packaged_process,
+    win64_xpackage_mount_with_ui_async, win64_xpackage_mount_with_ui_result,
+    win64_xpackage_register_installation_progress_changed, win64_xpackage_uninstall_chunks,
+    win64_xpackage_unregister_installation_progress_changed,
+    win64_xpackage_unregister_package_installed, win64_xpackage_update_installation_monitor,
 };
 pub use self::provider_storage::{
     IXPersistentLocalStorageProviderVtbl, PERSISTENT_LOCAL_STORAGE_PATH,

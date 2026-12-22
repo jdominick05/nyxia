@@ -167,6 +167,111 @@ pub(super) const SYNTHETIC_APP_DEVICE_ID: &[u8] = b"NYXIA-DEVICE-0001\0";
 pub(super) const ASYNC_MAGIC: u64 = 0x4E59_5841_5359_4E43; // "NYXASYNC"
 pub(super) const INFINITE_TIMEOUT: u32 = 0xFFFF_FFFF;
 
+/// Maximum length of an `XPackage` identifier buffer including the trailing NUL (`33`).
+pub const XPACKAGE_IDENTIFIER_MAX_LENGTH: usize = 33;
+/// Synthetic offline package identifier (32 ASCII bytes + NUL = 33 bytes).
+pub const SYNTHETIC_PACKAGE_IDENTIFIER: &[u8] = b"NYXIA000-0000-0000-0000-00000001\0";
+/// Virtual mount path returned for mounted `XPackage` handles (`"G:\\\0"`, 4 bytes).
+pub const XPACKAGE_MOUNT_PATH: &[u8] = b"G:\\\0";
+
+/// `XPackageChunkAvailability` matching the public Microsoft GDK enum (`uint32_t`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XPackageChunkAvailability {
+    /// Chunk is installed and ready to read (`0`).
+    Ready = 0,
+    /// Chunk is queued for installation (`1`).
+    Pending = 1,
+    /// Chunk is not installed by default but can be downloaded on demand (`2`).
+    Installable = 2,
+    /// Chunk cannot be downloaded or accessed (`3`).
+    Unavailable = 3,
+}
+
+/// `XPackageKind` matching the public Microsoft GDK enum (`uint32_t`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XPackageKind {
+    /// Main game application package (`0`).
+    Game = 0,
+    /// Downloadable content package (`1`).
+    Content = 1,
+    /// Publisher-hosted content package (`2`).
+    PublisherContent = 2,
+}
+
+/// `XPackageEnumerationScope` matching the public Microsoft GDK enum (`uint32_t`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XPackageEnumerationScope {
+    /// Only packages associated directly with the calling process (`0`).
+    ThisOnly = 0,
+    /// Calling package and related packages (`1`).
+    ThisAndRelated = 1,
+    /// All packages from the same publisher (`2`).
+    ThisPublisher = 2,
+}
+
+/// Clean-room `XPackageInstallationProgress` matching the public Win64 GDK ABI layout (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XPackageInstallationProgress {
+    /// Total number of bytes required for the monitored package/chunk set.
+    pub total_bytes: u64,
+    /// Number of bytes installed so far.
+    pub installed_bytes: u64,
+    /// Number of bytes required before the content becomes launchable.
+    pub launch_bytes: u64,
+    /// Whether the launch threshold has been reached.
+    pub launchable: bool,
+    /// Whether installation is complete.
+    pub completed: bool,
+}
+
+/// Payload union for [`XPackageChunkSelector`] (8 bytes on x64).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union XPackageChunkSelectorValue {
+    /// Language string pointer (when selector type is `Language`).
+    pub language: *const u8,
+    /// Tag string pointer (when selector type is `Tag`).
+    pub tag: *const u8,
+    /// Feature string pointer (when selector type is `Feature`).
+    pub feature: *const u8,
+    /// Numeric chunk identifier (when selector type is `Chunk`).
+    pub chunk_id: u32,
+}
+
+/// Clean-room `XPackageChunkSelector` matching the public Win64 GDK ABI layout (16 bytes on x64).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XPackageChunkSelector {
+    /// Selector discriminant (`XPackageChunkSelectorType`).
+    pub ty: u32,
+    /// Selector value union (pointer or `chunk_id`).
+    pub value: XPackageChunkSelectorValue,
+}
+
+/// Clean-room `XPackageDetails` matching the base Win64 GDK ABI layout (56 bytes on x64).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct XPackageDetails {
+    /// NUL-terminated package identifier.
+    pub package_identifier: *const u8,
+    /// Package version.
+    pub version: XVersion,
+    /// Package kind (`XPackageKind`).
+    pub kind: u32,
+    /// NUL-terminated display name.
+    pub display_name: *const u8,
+    /// NUL-terminated description.
+    pub description: *const u8,
+    /// NUL-terminated publisher name.
+    pub publisher: *const u8,
+    /// NUL-terminated store ID.
+    pub store_id: *const u8,
+}
+
 /// Clean-room `XGameRuntimeOptions` matching the public Win64 GDK ABI layout.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -350,6 +455,16 @@ pub const PROVIDER_XGAMESAVE: [u8; 16] = [
 /// (`{1BFFF3AF-F14A-40A3-8E35-9ADA906593F9}`).
 pub const IID_XGAMESAVE_PROVIDER: [u8; 16] = [
     0xAF, 0xF3, 0xFF, 0x1B, 0x4A, 0xF1, 0xA3, 0x40, 0x8E, 0x35, 0x9A, 0xDA, 0x90, 0x65, 0x93, 0xF9,
+];
+/// Mixed-endian Win32 GUID for the `XPackage` `QueryApiImpl` provider
+/// (`{AF406016-E850-4AA8-A88D-2F3DCB9DAC7E}`).
+pub const PROVIDER_XPACKAGE: [u8; 16] = [
+    0x16, 0x60, 0x40, 0xAF, 0x50, 0xE8, 0xA8, 0x4A, 0xA8, 0x8D, 0x2F, 0x3D, 0xCB, 0x9D, 0xAC, 0x7E,
+];
+/// Mixed-endian Win32 GUID for the `XPackage` COM interface
+/// (`{0B9D556E-AB70-43F4-BAA0-9999AC4CB040}`).
+pub const IID_XPACKAGE_PROVIDER: [u8; 16] = [
+    0x6E, 0x55, 0x9D, 0x0B, 0x70, 0xAB, 0xF4, 0x43, 0xBA, 0xA0, 0x99, 0x99, 0xAC, 0x4C, 0xB0, 0x40,
 ];
 
 /// Clean-room `XAsyncProviderData` matching the public Win64 GDK ABI layout (32 bytes).
