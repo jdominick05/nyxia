@@ -697,6 +697,8 @@ fn new_command_list_with_vtbl(
         graphics_root: PhaseRootState::default(),
         compute_pso: None,
         graphics_pso: None,
+        unavailable_compute_pso: None,
+        unavailable_graphics_pso: None,
         bound_graphics_variant: None,
         topology: None,
         raw_topology: 0,
@@ -901,6 +903,8 @@ unsafe fn cmd_reset_inner(
             rec.graphics_root.clear();
             rec.compute_pso = None;
             rec.graphics_pso = None;
+            rec.unavailable_compute_pso = None;
+            rec.unavailable_graphics_pso = None;
             rec.bound_graphics_variant = None;
             rec.topology = None;
             rec.raw_topology = 0;
@@ -987,6 +991,8 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.graphics_root.clear();
         rec.compute_pso = None;
         rec.graphics_pso = None;
+        rec.unavailable_compute_pso = None;
+        rec.unavailable_graphics_pso = None;
         rec.bound_graphics_variant = None;
         rec.topology = None;
         rec.raw_topology = 0;

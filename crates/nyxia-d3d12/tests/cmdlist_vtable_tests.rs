@@ -1742,6 +1742,9 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             cmdlist_close_errors: 4,
             // null(1) + begin_failed(1) = 2
             cmdlist_reset_errors: 2,
+            unavailable_psos_created: 0,
+            unavailable_pso_draws_skipped: 0,
+            unavailable_pso_dispatches_skipped: 0,
         }
     );
 

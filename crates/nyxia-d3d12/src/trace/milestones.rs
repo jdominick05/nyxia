@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::{d3d12_trace_enabled, take_saturating_trace_budget};
 
-/// Thread-safe atomic counters for the 15 GPU execution milestones.
+/// Thread-safe atomic counters for the 18 GPU execution milestones.
 ///
 /// Always active (independent of `NYXIA_TRACE_D3D12`) so `--probe-summary-json` reports accurate
 /// counts without requiring trace stderr output.
@@ -32,6 +32,9 @@ pub struct GpuExecutionMilestones {
     pub render_target_clears: AtomicU64,
     pub cmdlist_close_errors: AtomicU64,
     pub cmdlist_reset_errors: AtomicU64,
+    pub unavailable_psos_created: AtomicU64,
+    pub unavailable_pso_draws_skipped: AtomicU64,
+    pub unavailable_pso_dispatches_skipped: AtomicU64,
 }
 
 /// Plain-data snapshot of [`GpuExecutionMilestones`].
@@ -55,6 +58,9 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub render_target_clears: u64,
     pub cmdlist_close_errors: u64,
     pub cmdlist_reset_errors: u64,
+    pub unavailable_psos_created: u64,
+    pub unavailable_pso_draws_skipped: u64,
+    pub unavailable_pso_dispatches_skipped: u64,
 }
 
 impl GpuExecutionMilestonesSnapshot {
@@ -114,6 +120,15 @@ impl GpuExecutionMilestonesSnapshot {
             cmdlist_reset_errors: self
                 .cmdlist_reset_errors
                 .saturating_sub(baseline.cmdlist_reset_errors),
+            unavailable_psos_created: self
+                .unavailable_psos_created
+                .saturating_sub(baseline.unavailable_psos_created),
+            unavailable_pso_draws_skipped: self
+                .unavailable_pso_draws_skipped
+                .saturating_sub(baseline.unavailable_pso_draws_skipped),
+            unavailable_pso_dispatches_skipped: self
+                .unavailable_pso_dispatches_skipped
+                .saturating_sub(baseline.unavailable_pso_dispatches_skipped),
         }
     }
 }
@@ -138,10 +153,13 @@ impl GpuExecutionMilestones {
             render_target_clears: AtomicU64::new(0),
             cmdlist_close_errors: AtomicU64::new(0),
             cmdlist_reset_errors: AtomicU64::new(0),
+            unavailable_psos_created: AtomicU64::new(0),
+            unavailable_pso_draws_skipped: AtomicU64::new(0),
+            unavailable_pso_dispatches_skipped: AtomicU64::new(0),
         }
     }
 
-    /// Capture a plain-data snapshot of all 15 counters.
+    /// Capture a plain-data snapshot of all 18 counters.
     #[must_use]
     pub fn snapshot(&self) -> GpuExecutionMilestonesSnapshot {
         GpuExecutionMilestonesSnapshot {
@@ -160,10 +178,17 @@ impl GpuExecutionMilestones {
             render_target_clears: self.render_target_clears.load(Ordering::Acquire),
             cmdlist_close_errors: self.cmdlist_close_errors.load(Ordering::Acquire),
             cmdlist_reset_errors: self.cmdlist_reset_errors.load(Ordering::Acquire),
+            unavailable_psos_created: self.unavailable_psos_created.load(Ordering::Acquire),
+            unavailable_pso_draws_skipped: self
+                .unavailable_pso_draws_skipped
+                .load(Ordering::Acquire),
+            unavailable_pso_dispatches_skipped: self
+                .unavailable_pso_dispatches_skipped
+                .load(Ordering::Acquire),
         }
     }
 
-    /// Reset all 15 counters to zero.
+    /// Reset all 18 counters to zero.
     pub fn reset(&self) {
         self.successful_compute_psos.store(0, Ordering::Release);
         self.successful_graphics_psos.store(0, Ordering::Release);
@@ -181,6 +206,11 @@ impl GpuExecutionMilestones {
         self.render_target_clears.store(0, Ordering::Release);
         self.cmdlist_close_errors.store(0, Ordering::Release);
         self.cmdlist_reset_errors.store(0, Ordering::Release);
+        self.unavailable_psos_created.store(0, Ordering::Release);
+        self.unavailable_pso_draws_skipped
+            .store(0, Ordering::Release);
+        self.unavailable_pso_dispatches_skipped
+            .store(0, Ordering::Release);
     }
 }
 
@@ -328,6 +358,27 @@ pub fn record_cmdlist_close_error() {
 pub fn record_cmdlist_reset_error() {
     GPU_MILESTONES
         .cmdlist_reset_errors
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `unavailable_psos_created`.
+pub fn record_unavailable_pso_created() {
+    GPU_MILESTONES
+        .unavailable_psos_created
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `unavailable_pso_draws_skipped`.
+pub fn record_unavailable_pso_draw_skipped() {
+    GPU_MILESTONES
+        .unavailable_pso_draws_skipped
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `unavailable_pso_dispatches_skipped`.
+pub fn record_unavailable_pso_dispatch_skipped() {
+    GPU_MILESTONES
+        .unavailable_pso_dispatches_skipped
         .fetch_add(1, Ordering::Relaxed);
 }
 

@@ -15,9 +15,10 @@ use crate::resource::{ID3D12Resource, ResourceHandle, ResourceInner, is_active_r
 use crate::trace::{
     ExecuteIndirectActionKind, classify_host_pipeline_error, d3d12_trace_enabled,
     record_execute_indirect_call, record_execute_indirect_recorded,
-    record_execute_indirect_rejected, trace_cmdlist_execute_indirect,
+    record_execute_indirect_rejected, record_unavailable_pso_dispatch_skipped,
+    record_unavailable_pso_draw_skipped, trace_cmdlist_execute_indirect,
     trace_cmdlist_execute_indirect_recorded, trace_cmdlist_execute_indirect_rejected,
-    trace_cmdlist_execute_indirect_xbox_ext,
+    trace_cmdlist_execute_indirect_xbox_ext, trace_unavailable_pso_skipped,
 };
 use crate::types::{
     D3D12_INDEX_BUFFER_VIEW, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_VERTEX_BUFFER_VIEW,
@@ -236,6 +237,11 @@ fn execute_single_arg_graphics(
         );
         return;
     }
+    if let Some(info) = rec.unavailable_graphics_pso {
+        record_unavailable_pso_draw_skipped();
+        trace_unavailable_pso_skipped("indirect_draw", info.ordinal, info.stage, info.reason);
+        return;
+    }
     if rec.graphics_pso.is_none() {
         reject_indirect(
             action_kind,
@@ -364,6 +370,11 @@ fn execute_single_arg_dispatch(
             max_command_count,
             has_count_buffer,
         );
+        return;
+    }
+    if let Some(info) = rec.unavailable_compute_pso {
+        record_unavailable_pso_dispatch_skipped();
+        trace_unavailable_pso_skipped("indirect_dispatch", info.ordinal, info.stage, info.reason);
         return;
     }
     if rec.compute_pso.is_none() {
@@ -610,18 +621,41 @@ fn execute_multi_arg_cpu_expanded(
             reject_indirect(action_kind, "closed_cmdlist", max_command_count, false);
             return;
         }
-        if is_compute && rec.compute_pso.is_none() {
-            reject_indirect(action_kind, "no_compute_pipeline", max_command_count, false);
-            return;
-        }
-        if !is_compute && rec.graphics_pso.is_none() {
-            reject_indirect(
-                action_kind,
-                "no_graphics_pipeline",
-                max_command_count,
-                false,
-            );
-            return;
+        if is_compute {
+            if let Some(info) = rec.unavailable_compute_pso {
+                record_unavailable_pso_dispatch_skipped();
+                trace_unavailable_pso_skipped(
+                    "indirect_dispatch",
+                    info.ordinal,
+                    info.stage,
+                    info.reason,
+                );
+                return;
+            }
+            if rec.compute_pso.is_none() {
+                reject_indirect(action_kind, "no_compute_pipeline", max_command_count, false);
+                return;
+            }
+        } else {
+            if let Some(info) = rec.unavailable_graphics_pso {
+                record_unavailable_pso_draw_skipped();
+                trace_unavailable_pso_skipped(
+                    "indirect_draw",
+                    info.ordinal,
+                    info.stage,
+                    info.reason,
+                );
+                return;
+            }
+            if rec.graphics_pso.is_none() {
+                reject_indirect(
+                    action_kind,
+                    "no_graphics_pipeline",
+                    max_command_count,
+                    false,
+                );
+                return;
+            }
         }
         rec.last_error.is_some()
     };

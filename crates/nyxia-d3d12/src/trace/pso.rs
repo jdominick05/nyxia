@@ -839,3 +839,71 @@ pub fn trace_pso_vertex_subgroup_fallback(requested_vs_sg: u32, ps_sg: Option<u3
         |line| eprintln!("{line}"),
     );
 }
+
+/// Process-wide cap for `unavailable_pso_skipped` trace lines.
+pub const UNAVAILABLE_PSO_SKIPPED_TRACE_CAP: u32 = 32;
+
+/// Pure single-line, address-free formatter for a skipped draw/dispatch under an
+/// Xbox-origin `PipelineKind::Unavailable` PSO.
+#[must_use]
+pub fn format_unavailable_pso_skipped_trace(
+    op: &'static str,
+    ordinal: Option<u64>,
+    stage: PsoTraceStage,
+    reason: &'static str,
+) -> String {
+    match ordinal {
+        Some(ord) => format!(
+            "[nyxia-d3d12] unavailable_pso_skipped op={op} ordinal={ord} stage={} reason={reason}",
+            stage.as_str(),
+        ),
+        None => format!(
+            "[nyxia-d3d12] unavailable_pso_skipped op={op} ordinal=none stage={} reason={reason}",
+            stage.as_str(),
+        ),
+    }
+}
+
+pub(crate) fn emit_unavailable_pso_skipped_with(
+    budget: &AtomicU32,
+    cap: u32,
+    op: &'static str,
+    ordinal: Option<u64>,
+    stage: PsoTraceStage,
+    reason: &'static str,
+    emit: impl FnOnce(String),
+) -> bool {
+    if !take_saturating_trace_budget(budget, cap) {
+        return false;
+    }
+    emit(format_unavailable_pso_skipped_trace(
+        op, ordinal, stage, reason,
+    ));
+    true
+}
+
+/// Emit one capped, address-free `unavailable_pso_skipped` trace line when
+/// `NYXIA_TRACE_D3D12` is enabled (first [`UNAVAILABLE_PSO_SKIPPED_TRACE_CAP`]
+/// occurrences per process).
+///
+/// The disabled path returns immediately before formatting, touching atomics, or allocating.
+pub fn trace_unavailable_pso_skipped(
+    op: &'static str,
+    ordinal: Option<u64>,
+    stage: PsoTraceStage,
+    reason: &'static str,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    let _ = emit_unavailable_pso_skipped_with(
+        &EMITTED,
+        UNAVAILABLE_PSO_SKIPPED_TRACE_CAP,
+        op,
+        ordinal,
+        stage,
+        reason,
+        |line| eprintln!("{line}"),
+    );
+}

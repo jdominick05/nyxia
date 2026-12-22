@@ -2,8 +2,9 @@
 
 use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT};
 use crate::pipeline::{
-    GraphicsPipelineTemplate, ID3D12PipelineState, OwnedAugmentedRootSignature,
+    GraphicsPipelineTemplate, ID3D12PipelineState, OwnedAugmentedRootSignature, UnavailablePsoInfo,
     create_host_graphics_pipeline, new_compute_pipeline, new_graphics_pipeline,
+    new_unavailable_pipeline,
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
 use crate::shader::{InlineStaticSampler, ShaderCompileOptions};
@@ -11,7 +12,7 @@ use crate::trace::{
     PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoStreamRejectDetail, PsoTraceStage,
     classify_host_pipeline_error, classify_shader_bridge_error, d3d12_trace_enabled,
     next_pso_ordinal, record_successful_compute_pso, record_successful_graphics_pso,
-    snapshot_gpu_execution_milestones, trace_create_pipeline_state,
+    record_unavailable_pso_created, snapshot_gpu_execution_milestones, trace_create_pipeline_state,
     trace_create_root_signature_failure, trace_device_slot, trace_pso_diag,
     trace_pso_host_err_detail, trace_pso_slow_compile, trace_pso_spirv_budget_exceeded,
     trace_pso_stream_reject,
@@ -239,6 +240,32 @@ pub(super) fn get_or_create_augmented_root_signature(
     Ok((id, Some(owned)))
 }
 
+/// On Xbox-origin devices, convert a helper `E_FAIL` shader-translation,
+/// SPIR-V word-budget, augmented-root-signature, or host-pipeline-creation
+/// failure into an observable `PipelineKind::Unavailable` COM object so guest
+/// inline `SetPipelineState` sequences never dereference `NULL`. Windows-origin
+/// devices remain strictly `E_FAIL`.
+fn xbox_unavailable_or_fail(
+    dev: &ID3D12Device,
+    stage: PsoTraceStage,
+    ordinal: Option<u64>,
+    reason: &'static str,
+) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
+    if dev.state.device_origin == DeviceOrigin::Xbox {
+        record_unavailable_pso_created();
+        Ok(new_unavailable_pipeline(
+            Arc::clone(&dev.state.host),
+            UnavailablePsoInfo {
+                stage,
+                ordinal,
+                reason,
+            },
+        ))
+    } else {
+        Err(E_FAIL)
+    }
+}
+
 pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
     dev: &ID3D12Device,
     desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
@@ -264,8 +291,8 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
         ) {
         Ok(res) => res,
         Err(err) => {
+            let (category, error) = classify_shader_bridge_error(&err);
             if let (Some(ord), Some(t0)) = (ordinal, started) {
-                let (category, error) = classify_shader_bridge_error(&err);
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                 let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                 trace_pso_diag(PsoDiagEvent {
@@ -278,7 +305,7 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
                     ok_count,
                 });
             }
-            return Err(E_FAIL);
+            return xbox_unavailable_or_fail(dev, PsoTraceStage::Compute, ordinal, error);
         }
     };
     let exceeded_words = compiled.exceeded_budget_words.or_else(|| {
@@ -316,7 +343,12 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
                 ok_count,
             });
         }
-        return Err(E_FAIL);
+        return xbox_unavailable_or_fail(
+            dev,
+            PsoTraceStage::Compute,
+            ordinal,
+            COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+        );
     }
     let (effective_root_signature, _augmented_rs) = match get_or_create_augmented_root_signature(
         dev,
@@ -326,6 +358,7 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
     ) {
         Ok(id) => id,
         Err(err) => {
+            let err_name = classify_host_pipeline_error(&err);
             if let (Some(ord), Some(t0)) = (ordinal, started) {
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                 let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -335,11 +368,11 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
                     duration_us,
                     cache_hit: compiled.cache_hit,
                     category: PsoFailureCategory::HostPipelineError,
-                    error: classify_host_pipeline_error(&err),
+                    error: err_name,
                     ok_count,
                 });
             }
-            return Err(E_FAIL);
+            return xbox_unavailable_or_fail(dev, PsoTraceStage::Compute, ordinal, err_name);
         }
     };
     let mut pipe_desc = ComputePipelineDesc::new(
@@ -356,6 +389,7 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
     let id = match dev.state.host.create_compute_pipeline(&pipe_desc) {
         Ok(id) => id,
         Err(err) => {
+            let err_name = classify_host_pipeline_error(&err);
             if let (Some(ord), Some(t0)) = (ordinal, started) {
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                 let duration_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -365,11 +399,11 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
                     duration_us,
                     cache_hit: compiled.cache_hit,
                     category: PsoFailureCategory::HostPipelineError,
-                    error: classify_host_pipeline_error(&err),
+                    error: err_name,
                     ok_count,
                 });
             }
-            return Err(E_FAIL);
+            return xbox_unavailable_or_fail(dev, PsoTraceStage::Compute, ordinal, err_name);
         }
     };
     let ok_count = record_successful_compute_pso();
@@ -754,8 +788,8 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         ) {
         Ok(res) => res,
         Err(err) => {
+            let (category, error) = classify_shader_bridge_error(&err);
             if let (Some(ord), Some(t0)) = (ordinal, ps_started) {
-                let (category, error) = classify_shader_bridge_error(&err);
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                 let ps_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                 trace_pso_diag(PsoDiagEvent {
@@ -768,7 +802,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                     ok_count,
                 });
             }
-            return Err(E_FAIL);
+            return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, error);
         }
     };
     let mut ps_duration_us =
@@ -792,7 +826,12 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                 ok_count,
             });
         }
-        return Err(E_FAIL);
+        return xbox_unavailable_or_fail(
+            dev,
+            PsoTraceStage::Pixel,
+            ordinal,
+            COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+        );
     }
 
     let ps_has_table =
@@ -803,7 +842,12 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         .checked_add(ps_compiled.inline_static_samplers.len())
         .and_then(|n| u32::try_from(n).ok())
     else {
-        return Err(E_FAIL);
+        return xbox_unavailable_or_fail(
+            dev,
+            PsoTraceStage::Vertex,
+            ordinal,
+            "inline_sampler_offset_overflow",
+        );
     };
     let vs_opts = ShaderCompileOptions {
         force_sampler_table: ps_has_table,
@@ -822,8 +866,8 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         ) {
         Ok(res) => res,
         Err(err) => {
+            let (category, error) = classify_shader_bridge_error(&err);
             if let (Some(ord), Some(ps_us), Some(t0)) = (ordinal, ps_duration_us, vs_started) {
-                let (category, error) = classify_shader_bridge_error(&err);
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                 let vs_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                 trace_pso_diag(PsoDiagEvent {
@@ -845,7 +889,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                     ok_count,
                 });
             }
-            return Err(E_FAIL);
+            return xbox_unavailable_or_fail(dev, PsoTraceStage::Vertex, ordinal, error);
         }
     };
     let vs_duration_us =
@@ -883,7 +927,12 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                 ok_count,
             });
         }
-        return Err(E_FAIL);
+        return xbox_unavailable_or_fail(
+            dev,
+            PsoTraceStage::Vertex,
+            ordinal,
+            COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+        );
     }
 
     if !ps_has_table && !vs_compiled.inline_static_samplers.is_empty() {
@@ -904,10 +953,10 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             ) {
             Ok(res) => res,
             Err(err) => {
+                let (category, error) = classify_shader_bridge_error(&err);
                 if let (Some(ord), Some(vs_us), Some(t0)) =
                     (ordinal, vs_duration_us, ps_retry_started)
                 {
-                    let (category, error) = classify_shader_bridge_error(&err);
                     let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                     let ps_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                     trace_pso_diag(PsoDiagEvent {
@@ -929,7 +978,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                         ok_count,
                     });
                 }
-                return Err(E_FAIL);
+                return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, error);
             }
         };
         ps_duration_us =
@@ -968,7 +1017,12 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                     ok_count,
                 });
             }
-            return Err(E_FAIL);
+            return xbox_unavailable_or_fail(
+                dev,
+                PsoTraceStage::Pixel,
+                ordinal,
+                COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+            );
         }
     }
 
@@ -1071,10 +1125,10 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         ) {
             Ok(id) => id,
             Err(err) => {
+                let err_name = classify_host_pipeline_error(&err);
                 if let (Some(ord), Some(vs_us), Some(ps_us)) =
                     (ordinal, vs_duration_us, ps_duration_us)
                 {
-                    let err_name = classify_host_pipeline_error(&err);
                     let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                     trace_pso_diag(PsoDiagEvent {
                         ordinal: ord,
@@ -1095,7 +1149,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                         ok_count,
                     });
                 }
-                return Err(E_FAIL);
+                return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, err_name);
             }
         };
 
@@ -1128,9 +1182,9 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     ) {
         Ok(created) => created,
         Err(err) => {
+            let err_name = classify_host_pipeline_error(&err);
             if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us)
             {
-                let err_name = classify_host_pipeline_error(&err);
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                 let mut rt_fmt_names = [""; 8];
                 let rt_len = render_targets.len().min(rt_fmt_names.len());
@@ -1167,7 +1221,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                     ok_count,
                 });
             }
-            return Err(E_FAIL);
+            return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, err_name);
         }
     };
     let ok_count = record_successful_graphics_pso();
@@ -2463,6 +2517,137 @@ mod tests {
             (pso_vt.unknown.release)(pso_ptr);
             let rs_vt = &*(*(rs_ptr as *const ID3D12RootSignature)).vtbl;
             (rs_vt.unknown.release)(rs_ptr);
+        }
+    }
+
+    #[test]
+    fn spirv_word_budget_exceeded_returns_unavailable_only_on_xbox_origin() {
+        use crate::device::create_device_with_callbacks_and_origin;
+
+        let make_spirv_bytes =
+            |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        // Minimal valid-header raw SPIR-V blob (6 words > budget of 2).
+        let spirv_bytes = make_spirv_bytes(&[0x0723_0203, 0x0001_0500, 0, 1, 0, 0x0001_0000]);
+
+        for (origin, expect_unavailable) in
+            [(DeviceOrigin::Windows, false), (DeviceOrigin::Xbox, true)]
+        {
+            let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+            let dev = create_device_with_callbacks_and_origin(
+                Arc::clone(&host),
+                None,
+                None,
+                None,
+                None,
+                None,
+                origin,
+            );
+            let dvt = unsafe { &*dev.vtbl };
+            let dp = dev.as_void_ptr();
+
+            let nyrs = NyrsRootSignature {
+                parameters: Vec::new(),
+                static_samplers: Vec::new(),
+            };
+            let encoded = nyrs.encode();
+            let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    (dvt.create_root_signature)(
+                        dp,
+                        0,
+                        encoded.as_ptr() as *const c_void,
+                        encoded.len(),
+                        &IID_ID3D12ROOT_SIGNATURE,
+                        &mut rs_ptr,
+                    )
+                },
+                S_OK
+            );
+            let rs_obj = unsafe { &*(rs_ptr as *const ID3D12RootSignature) };
+
+            let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                root_signature: rs_ptr,
+                cs: D3D12_SHADER_BYTECODE {
+                    shader_bytecode: spirv_bytes.as_ptr() as *const c_void,
+                    byte_length: spirv_bytes.len(),
+                },
+                node_mask: 0,
+                cached_pso: std::ptr::null(),
+                cached_pso_size: 0,
+                flags: 0,
+            };
+            let before = snapshot_gpu_execution_milestones();
+            let cs_res = unsafe {
+                create_compute_pipeline_state_object_with_budget(
+                    &dev,
+                    &cs_desc,
+                    rs_obj.state.id,
+                    &nyrs,
+                    2,
+                )
+            };
+
+            let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                root_signature: rs_ptr,
+                vs: D3D12_SHADER_BYTECODE {
+                    shader_bytecode: spirv_bytes.as_ptr() as *const c_void,
+                    byte_length: spirv_bytes.len(),
+                },
+                ps: D3D12_SHADER_BYTECODE {
+                    shader_bytecode: spirv_bytes.as_ptr() as *const c_void,
+                    byte_length: spirv_bytes.len(),
+                },
+                blend_state: D3D12_BLEND_DESC::default(),
+                sample_mask: u32::MAX,
+                rasterizer_state: D3D12_RASTERIZER_DESC::default(),
+                depth_stencil_state: D3D12_DEPTH_STENCIL_DESC::default(),
+                input_layout: D3D12_INPUT_LAYOUT_DESC {
+                    input_element_descs: std::ptr::null(),
+                    num_elements: 0,
+                },
+                primitive_topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                num_render_targets: 1,
+                rtv_formats: [DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 0, 0, 0, 0, 0, 0],
+                dsv_format: DXGI_FORMAT_UNKNOWN,
+                sample_desc: DXGI_SAMPLE_DESC {
+                    count: 1,
+                    quality: 0,
+                },
+                node_mask: 0,
+                flags: 0,
+            };
+            let gfx_res =
+                unsafe { create_graphics_pipeline_state_object_with_budget(&dev, &gfx_desc, 2) };
+            let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+
+            if expect_unavailable {
+                let cs_pso = cs_res.expect("Xbox compute budget overflow -> Unavailable");
+                assert!(matches!(
+                    cs_pso.state.kind,
+                    PipelineKind::Unavailable(info)
+                        if info.stage == PsoTraceStage::Compute
+                            && info.reason == COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR
+                ));
+                let gfx_pso = gfx_res.expect("Xbox graphics budget overflow -> Unavailable");
+                assert!(matches!(
+                    gfx_pso.state.kind,
+                    PipelineKind::Unavailable(info)
+                        if info.stage == PsoTraceStage::Pixel
+                            && info.reason == COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR
+                ));
+                assert!(delta.unavailable_psos_created >= 2);
+                assert_eq!(delta.total_successful_psos(), 0);
+            } else {
+                assert_eq!(cs_res.err(), Some(E_FAIL));
+                assert_eq!(gfx_res.err(), Some(E_FAIL));
+                assert_eq!(delta.total_successful_psos(), 0);
+            }
+
+            unsafe {
+                let rs_vt = &*(*(rs_ptr as *const ID3D12RootSignature)).vtbl;
+                (rs_vt.unknown.release)(rs_ptr);
+            }
         }
     }
 }
