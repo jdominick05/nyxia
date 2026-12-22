@@ -222,12 +222,13 @@ pub(crate) fn build_launch_probe_summary(
 
 /// Bounded wait for in-flight cache saves during `--launch` close/timeout teardown.
 ///
-/// `CacheSaverSlots::wait_for_active_flush` returns immediately via condvar once active flushes
-/// reach zero, so small or fast saves exit without waiting for this full budget. The larger bound
-/// allows multi-GiB `VkPipelineCache` writes to finish atomic persistence instead of abandoning
+/// `CacheSaverSlots::flush_and_wait` returns immediately via condvar once any active teardown
+/// owner and in-flight flushes complete, so small or fast saves exit without waiting for this full
+/// budget. The larger bound allows multi-GiB `VkPipelineCache` writes (including pre-flush GPU
+/// handle reclamation and atomic `sync_all()` persistence) to finish cleanly instead of abandoning
 /// them mid-write on CLI exit (at the explicit tradeoff that a stuck flush delays exit by up to
-/// 60 seconds).
-pub(crate) const CLI_LAUNCH_CACHE_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
+/// 120 seconds).
+pub(crate) const CLI_LAUNCH_CACHE_FLUSH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Idempotently stop a `--launch` session, flush caches and readbacks, finalize requested PNG
 /// dumps, and write `--probe-summary-json` when configured.

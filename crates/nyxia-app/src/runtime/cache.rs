@@ -13,13 +13,33 @@ struct CacheSaverState {
     shader: Option<ShaderCacheSaver>,
     last_shader_checkpoint: Option<Arc<Mutex<Option<nyxia_d3d12::ShaderDiskCacheSaveOutcome>>>>,
     active_flushes: usize,
+    teardown_owner_active: bool,
+}
+
+/// RAII guard marking a teardown owner (such as `nyxia-guest-reaper`) as actively performing
+/// pre-flush host resource release and cache flushing.
+///
+/// While this guard is live, [`CacheSaverSlots::flush_and_wait`] waits via condvar rather than
+/// stealing pending savers before GPU objects are released. Dropping the guard clears the active
+/// owner flag and notifies all waiters so fallback flushing proceeds safely if the owner exited
+/// without flushing.
+pub(crate) struct TeardownFlushGuard {
+    slots: Arc<CacheSaverSlots>,
+}
+
+impl Drop for TeardownFlushGuard {
+    fn drop(&mut self) {
+        let mut state = self.slots.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.teardown_owner_active = false;
+        self.slots.cv.notify_all();
+    }
 }
 
 /// Shared one-shot slots coordinating [`PipelineCacheSaver`] and [`ShaderCacheSaver`] teardown
 /// between [`super::launch::LaunchSession::stop`] (and its reaper thread) and [`SessionHostShutdownGuard`].
 ///
-/// The mutex is held only to move savers out and track `active_flushes`; disk I/O and telemetry
-/// locking always happen after releasing the mutex.
+/// The mutex is held only to move savers out and track `active_flushes`/`teardown_owner_active`;
+/// disk I/O and telemetry locking always happen after releasing the mutex.
 pub(crate) struct CacheSaverSlots {
     state: Mutex<CacheSaverState>,
     cv: Condvar,
@@ -36,6 +56,24 @@ impl CacheSaverSlots {
     pub(crate) fn is_empty(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.pipeline.is_none() && state.shader.is_none()
+    }
+
+    pub(crate) fn has_pipeline(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pipeline
+            .is_some()
+    }
+
+    /// Acquire the teardown ownership guard before spawning `nyxia-guest-reaper` so concurrent
+    /// [`Self::flush_and_wait`] callers wait for pre-flush host release and reaper flushing.
+    pub(crate) fn begin_teardown_flush(self: &Arc<Self>) -> TeardownFlushGuard {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.teardown_owner_active = true;
+        TeardownFlushGuard {
+            slots: Arc::clone(self),
+        }
     }
 
     pub(crate) fn set_pipeline(&self, saver: PipelineCacheSaver) {
@@ -63,17 +101,23 @@ impl CacheSaverSlots {
         *handle.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Take and run each pending saver at most once without holding the slot mutex across I/O.
-    pub(crate) fn flush(&self, telemetry: Option<&Arc<Mutex<LaunchSessionTelemetry>>>) {
-        let (pipeline_saver, shader_saver) = {
+    fn flush_inner(
+        &self,
+        telemetry: Option<&Arc<Mutex<LaunchSessionTelemetry>>>,
+        yield_to_owner: bool,
+    ) {
+        let (shader_saver, pipeline_saver) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let pipeline = state.pipeline.take();
+            if yield_to_owner && state.teardown_owner_active {
+                return;
+            }
             let shader = state.shader.take();
-            if pipeline.is_none() && shader.is_none() {
+            let pipeline = state.pipeline.take();
+            if shader.is_none() && pipeline.is_none() {
                 return;
             }
             state.active_flushes += 1;
-            (pipeline, shader)
+            (shader, pipeline)
         };
         struct ActiveFlushGuard<'a>(&'a CacheSaverSlots);
         impl Drop for ActiveFlushGuard<'_> {
@@ -86,9 +130,8 @@ impl CacheSaverSlots {
             }
         }
         let _active_guard = ActiveFlushGuard(self);
-        if let Some(mut saver) = pipeline_saver {
-            saver.save_once();
-        }
+        // Save the smaller SPIR-V shader cache first (populating `shader_cache_summary` and
+        // releasing its handle) before allocating the multi-GiB `VkPipelineCache` buffer.
         if let Some(mut saver) = shader_saver {
             saver.save_once();
             if let Some(telemetry) = telemetry {
@@ -97,17 +140,31 @@ impl CacheSaverSlots {
                     .unwrap_or_else(|p| p.into_inner())
                     .shader_cache_summary = Some(saver.summary());
             }
+            drop(saver);
+        }
+        if let Some(mut saver) = pipeline_saver {
+            saver.save_once();
         }
     }
 
-    /// Wait (bounded) until all in-flight [`Self::flush`] calls complete.
-    pub(crate) fn wait_for_active_flush(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+    /// Take and run each pending saver at most once without holding the slot mutex across I/O.
+    pub(crate) fn flush(&self, telemetry: Option<&Arc<Mutex<LaunchSessionTelemetry>>>) {
+        self.flush_inner(telemetry, false);
+    }
+
+    fn flush_if_unowned(&self, telemetry: Option<&Arc<Mutex<LaunchSessionTelemetry>>>) {
+        self.flush_inner(telemetry, true);
+    }
+
+    fn wait_for_active_flush_until(&self, deadline: Instant) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         while state.active_flushes > 0 {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
+            if remaining.is_zero() {
+                return false;
+            }
             let (next, res) = self
                 .cv
                 .wait_timeout(state, remaining)
@@ -120,14 +177,36 @@ impl CacheSaverSlots {
         true
     }
 
-    /// Flush any pending savers and wait (bounded) for any concurrent in-flight flush to finish.
+    /// Wait (bounded) while an active teardown owner holds a [`TeardownFlushGuard`], then flush
+    /// any remaining savers and wait (within the remaining budget) for any concurrent in-flight
+    /// flush to finish.
     pub(crate) fn flush_and_wait(
         &self,
         telemetry: Option<&Arc<Mutex<LaunchSessionTelemetry>>>,
         timeout: Duration,
     ) -> bool {
+        let deadline = Instant::now() + timeout;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            while state.teardown_owner_active {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                if remaining.is_zero() {
+                    return false;
+                }
+                let (next, res) = self
+                    .cv
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|p| p.into_inner());
+                state = next;
+                if res.timed_out() && state.teardown_owner_active {
+                    return false;
+                }
+            }
+        }
         self.flush(telemetry);
-        self.wait_for_active_flush(timeout)
+        self.wait_for_active_flush_until(deadline)
     }
 }
 
@@ -154,18 +233,310 @@ impl SessionHostShutdownGuard {
             attached.store(false, Ordering::Release);
         }
         if let Some(host) = self.host.take() {
-            host.shutdown_quiesce(quiesce);
+            if self.cache_savers.has_pipeline() {
+                host.shutdown_and_release_resources(quiesce);
+            } else {
+                host.shutdown_quiesce(quiesce);
+            }
             let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
             if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &host)) {
                 *slot = None;
             }
         }
-        self.cache_savers.flush(self.telemetry.as_ref());
+        self.cache_savers.flush_if_unowned(self.telemetry.as_ref());
     }
 }
 
 impl Drop for SessionHostShutdownGuard {
     fn drop(&mut self) {
         self.shutdown_now(self.quiesce);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicUsize;
+
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::pipeline::ShaderStage;
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, TextureDesc, TextureDimension,
+        TextureUsage,
+    };
+
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-runtime-cache-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn make_dirty_shader_saver(shader_path: &Path) -> ShaderCacheSaver {
+        let (loaded, load_outcome) = nyxia_d3d12::ShaderCache::load_from_path(shader_path);
+        let cache = Arc::new(loaded);
+        let words: [u32; 5] = [nyxia_d3d12::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0];
+        let mut blob = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            blob.extend_from_slice(&w.to_le_bytes());
+        }
+        cache
+            .get_or_compile_with_root_info(&blob, ShaderStage::Compute, None)
+            .expect("compile synthetic spirv");
+        ShaderCacheSaver::with_checkpoint_interval(
+            shader_path.to_path_buf(),
+            cache,
+            load_outcome,
+            Duration::from_secs(3600),
+            |_| {},
+        )
+    }
+
+    #[test]
+    fn teardown_flush_guard_blocks_flush_and_wait_until_reaper_flushes_and_releases() {
+        let dir = unique_temp_dir("guard-blocks");
+        let pipeline_path = dir.join("vk_pipeline_cache.bin");
+        let shader_path = dir.join("vk_pipeline_cache.spvcache");
+
+        let slots = CacheSaverSlots::new();
+        let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
+        let pipeline_fetches = Arc::new(AtomicUsize::new(0));
+        let pipeline_fetches_bg = Arc::clone(&pipeline_fetches);
+
+        slots.set_shader(make_dirty_shader_saver(&shader_path));
+        slots.set_pipeline(PipelineCacheSaver::with_fetcher(
+            pipeline_path.clone(),
+            move || {
+                pipeline_fetches_bg.fetch_add(1, Ordering::AcqRel);
+                Ok(b"GUARDED_PIPELINE".to_vec())
+            },
+            |_| {},
+        ));
+        assert!(slots.has_pipeline());
+
+        let guard = slots.begin_teardown_flush();
+
+        // Short bounded wait must time out without stealing savers from the teardown owner.
+        assert!(!slots.flush_and_wait(Some(&telemetry), Duration::from_millis(35)));
+        assert_eq!(pipeline_fetches.load(Ordering::Acquire), 0);
+        assert!(!pipeline_path.exists());
+        assert!(!shader_path.exists());
+
+        // Spawn a waiter that must stay blocked until the reaper flushes and drops `guard`.
+        let slots_waiter = Arc::clone(&slots);
+        let telemetry_waiter = Arc::clone(&telemetry);
+        let waiter_done = Arc::new(AtomicBool::new(false));
+        let waiter_done_bg = Arc::clone(&waiter_done);
+        let waiter = std::thread::spawn(move || {
+            let ok = slots_waiter.flush_and_wait(Some(&telemetry_waiter), Duration::from_secs(2));
+            waiter_done_bg.store(true, Ordering::Release);
+            ok
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(!waiter_done.load(Ordering::Acquire));
+        assert_eq!(pipeline_fetches.load(Ordering::Acquire), 0);
+
+        // Reaper completes host release, flushes caches, then drops the guard.
+        slots.flush(Some(&telemetry));
+        drop(guard);
+
+        assert!(waiter.join().unwrap());
+        assert_eq!(pipeline_fetches.load(Ordering::Acquire), 1);
+        assert_eq!(fs::read(&pipeline_path).unwrap(), b"GUARDED_PIPELINE");
+        assert!(shader_path.exists());
+        assert!(telemetry.lock().unwrap().shader_cache_summary.is_some());
+        assert!(!slots.has_pipeline());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_saves_shader_cache_before_pipeline_cache() {
+        let dir = unique_temp_dir("shader-before-pipeline");
+        let pipeline_path = dir.join("vk_pipeline_cache.bin");
+        let shader_path = dir.join("vk_pipeline_cache.spvcache");
+
+        let slots = CacheSaverSlots::new();
+        let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
+        let shader_saved_before_pipeline = Arc::new(AtomicBool::new(false));
+        let summary_populated_before_pipeline = Arc::new(AtomicBool::new(false));
+
+        let shader_path_check = shader_path.clone();
+        let telemetry_check = Arc::clone(&telemetry);
+        let shader_saved_flag = Arc::clone(&shader_saved_before_pipeline);
+        let summary_flag = Arc::clone(&summary_populated_before_pipeline);
+
+        slots.set_pipeline(PipelineCacheSaver::with_fetcher(
+            pipeline_path.clone(),
+            move || {
+                shader_saved_flag.store(shader_path_check.exists(), Ordering::Release);
+                summary_flag.store(
+                    telemetry_check
+                        .lock()
+                        .unwrap()
+                        .shader_cache_summary
+                        .is_some(),
+                    Ordering::Release,
+                );
+                Ok(b"PIPELINE_SECOND".to_vec())
+            },
+            |_| {},
+        ));
+        slots.set_shader(make_dirty_shader_saver(&shader_path));
+
+        slots.flush(Some(&telemetry));
+
+        assert!(
+            shader_saved_before_pipeline.load(Ordering::Acquire),
+            "shader cache must be persisted before pipeline cache fetcher runs"
+        );
+        assert!(
+            summary_populated_before_pipeline.load(Ordering::Acquire),
+            "shader_cache_summary must be recorded before pipeline cache fetcher runs"
+        );
+        assert_eq!(fs::read(&pipeline_path).unwrap(), b"PIPELINE_SECOND");
+        assert!(shader_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn early_teardown_guard_drop_without_flushing_allows_flush_and_wait_to_recover() {
+        let dir = unique_temp_dir("early-drop-recover");
+        let pipeline_path = dir.join("vk_pipeline_cache.bin");
+        let shader_path = dir.join("vk_pipeline_cache.spvcache");
+
+        let slots = CacheSaverSlots::new();
+        let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
+        let pipeline_fetches = Arc::new(AtomicUsize::new(0));
+        let pipeline_fetches_bg = Arc::clone(&pipeline_fetches);
+
+        slots.set_shader(make_dirty_shader_saver(&shader_path));
+        slots.set_pipeline(PipelineCacheSaver::with_fetcher(
+            pipeline_path.clone(),
+            move || {
+                pipeline_fetches_bg.fetch_add(1, Ordering::AcqRel);
+                Ok(b"RECOVERED_PIPELINE".to_vec())
+            },
+            |_| {},
+        ));
+
+        let guard = slots.begin_teardown_flush();
+        let slots_waiter = Arc::clone(&slots);
+        let telemetry_waiter = Arc::clone(&telemetry);
+        let waiter = std::thread::spawn(move || {
+            slots_waiter.flush_and_wait(Some(&telemetry_waiter), Duration::from_secs(2))
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(pipeline_fetches.load(Ordering::Acquire), 0);
+
+        // Drop the guard without calling `flush`, simulating an aborted/panicked teardown owner.
+        drop(guard);
+
+        assert!(waiter.join().unwrap());
+        assert_eq!(pipeline_fetches.load(Ordering::Acquire), 1);
+        assert_eq!(fs::read(&pipeline_path).unwrap(), b"RECOVERED_PIPELINE");
+        assert!(shader_path.exists());
+        assert!(telemetry.lock().unwrap().shader_cache_summary.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_host_shutdown_guard_releases_textures_only_when_pipeline_saver_present() {
+        let dir = unique_temp_dir("guard-release");
+        let pipeline_path = dir.join("vk_pipeline_cache.bin");
+        let tex_desc = TextureDesc {
+            dimension: TextureDimension::D2,
+            format: Format::R8G8B8A8Unorm,
+            width: 4,
+            height: 4,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            sample_count: 1,
+            usage: TextureUsage {
+                sampled: true,
+                ..TextureUsage::default()
+            },
+            memory: MemoryClass::Device,
+            initial_state: ResourceState::Common,
+        };
+        let buf_desc = BufferDesc {
+            size: 64,
+            usage: BufferUsage {
+                copy_dest: true,
+                ..BufferUsage::default()
+            },
+            memory: MemoryClass::Upload,
+            initial_state: ResourceState::Common,
+        };
+
+        // Case 1: pipeline saver present -> textures destroyed before pipeline fetch, buffers kept.
+        let raw_with_pipeline = Arc::new(MockHost::new());
+        let session_with_pipeline = Arc::new(SessionHostGpu::new(
+            Arc::clone(&raw_with_pipeline) as Arc<dyn HostGpu>
+        ));
+        let tex1 = session_with_pipeline.create_texture(&tex_desc).unwrap();
+        let buf1 = session_with_pipeline.create_buffer(&buf_desc).unwrap();
+        let stats1 = session_with_pipeline.resource_stats();
+        let slots1 = CacheSaverSlots::new();
+        let raw_check = Arc::clone(&raw_with_pipeline);
+        let texture_released_before_fetch = Arc::new(AtomicBool::new(false));
+        let released_flag = Arc::clone(&texture_released_before_fetch);
+        slots1.set_pipeline(PipelineCacheSaver::with_fetcher(
+            pipeline_path.clone(),
+            move || {
+                released_flag.store(raw_check.texture_desc(tex1).is_err(), Ordering::Release);
+                Ok(b"GUARD_PIPELINE".to_vec())
+            },
+            |_| {},
+        ));
+        let slot1 = Arc::new(Mutex::new(Some(Arc::clone(&session_with_pipeline))));
+        let mut guard1 = SessionHostShutdownGuard {
+            host: Some(Arc::clone(&session_with_pipeline)),
+            slot: Arc::clone(&slot1),
+            frame_sink: None,
+            native_attached: None,
+            cache_savers: Arc::clone(&slots1),
+            telemetry: None,
+            quiesce: true,
+        };
+        guard1.shutdown_now(true);
+        assert!(texture_released_before_fetch.load(Ordering::Acquire));
+        assert!(raw_with_pipeline.buffer_desc(buf1).is_ok());
+        assert_eq!(session_with_pipeline.resource_stats(), stats1);
+
+        // Case 2: no pipeline saver -> `shutdown_quiesce` leaves live texture handles untouched.
+        let raw_without_pipeline = Arc::new(MockHost::new());
+        let session_without_pipeline = Arc::new(SessionHostGpu::new(Arc::clone(
+            &raw_without_pipeline,
+        ) as Arc<dyn HostGpu>));
+        let tex2 = session_without_pipeline.create_texture(&tex_desc).unwrap();
+        let slot2 = Arc::new(Mutex::new(Some(Arc::clone(&session_without_pipeline))));
+        let mut guard2 = SessionHostShutdownGuard {
+            host: Some(Arc::clone(&session_without_pipeline)),
+            slot: Arc::clone(&slot2),
+            frame_sink: None,
+            native_attached: None,
+            cache_savers: CacheSaverSlots::new(),
+            telemetry: None,
+            quiesce: true,
+        };
+        guard2.shutdown_now(true);
+        assert!(raw_without_pipeline.texture_desc(tex2).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

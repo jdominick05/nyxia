@@ -93,16 +93,21 @@ pub(super) struct SessionHostShutdownGuard {
 impl SessionHostShutdownGuard {
     pub(super) fn shutdown_now(&mut self, quiesce: bool) {
         if let Some(host) = self.host.take() {
-            host.shutdown_quiesce(quiesce);
-        }
-        if let Some(mut saver) = self.pipeline_cache_saver.take() {
-            saver.save_once();
+            if self.pipeline_cache_saver.is_some() {
+                host.shutdown_and_release_resources(quiesce);
+            } else {
+                host.shutdown_quiesce(quiesce);
+            }
         }
         if let Some(mut saver) = self.shader_cache_saver.take() {
             saver.save_once();
             if let Some(slot) = &self.shader_cache_out {
                 *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(saver.summary());
             }
+            drop(saver);
+        }
+        if let Some(mut saver) = self.pipeline_cache_saver.take() {
+            saver.save_once();
         }
     }
 }
@@ -532,5 +537,133 @@ impl DStorageDeltaGuard<'_> {
 impl Drop for DStorageDeltaGuard<'_> {
     fn drop(&mut self) {
         let _ = self.finalize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use gantry_host_api::HostGpu;
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::pipeline::ShaderStage;
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, TextureDesc, TextureDimension,
+        TextureUsage,
+    };
+
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "nyxia-boot-summary-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn boot_cli_shutdown_guard_releases_textures_and_saves_shader_before_pipeline() {
+        let dir = unique_temp_dir("shutdown-order");
+        let pipeline_path = dir.join("vk_pipeline_cache.bin");
+        let shader_path = dir.join("vk_pipeline_cache.spvcache");
+
+        let raw = Arc::new(MockHost::new());
+        let host = Arc::new(SessionHostGpu::new(Arc::clone(&raw) as Arc<dyn HostGpu>));
+        let tex = host
+            .create_texture(&TextureDesc {
+                dimension: TextureDimension::D2,
+                format: Format::R8G8B8A8Unorm,
+                width: 4,
+                height: 4,
+                depth: 1,
+                mip_levels: 1,
+                array_layers: 1,
+                sample_count: 1,
+                usage: TextureUsage {
+                    sampled: true,
+                    ..TextureUsage::default()
+                },
+                memory: MemoryClass::Device,
+                initial_state: ResourceState::Common,
+            })
+            .unwrap();
+        let buf = host
+            .create_buffer(&BufferDesc {
+                size: 64,
+                usage: BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::default()
+                },
+                memory: MemoryClass::Upload,
+                initial_state: ResourceState::Common,
+            })
+            .unwrap();
+        let pre_stats = host.resource_stats();
+
+        let (loaded, load_outcome) = nyxia_d3d12::ShaderCache::load_from_path(&shader_path);
+        let shader_cache = Arc::new(loaded);
+        let words: [u32; 5] = [nyxia_d3d12::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0];
+        let mut blob = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            blob.extend_from_slice(&w.to_le_bytes());
+        }
+        shader_cache
+            .get_or_compile_with_root_info(&blob, ShaderStage::Compute, None)
+            .expect("compile synthetic spirv");
+        let shader_saver = ShaderCacheSaver::with_checkpoint_interval(
+            shader_path.clone(),
+            shader_cache,
+            load_outcome,
+            Duration::from_secs(3600),
+            |_| {},
+        );
+
+        let shader_out = Arc::new(std::sync::Mutex::new(None));
+        let shader_saved_before_pipeline = Arc::new(AtomicBool::new(false));
+        let texture_released_before_pipeline = Arc::new(AtomicBool::new(false));
+        let shader_out_check = Arc::clone(&shader_out);
+        let shader_flag = Arc::clone(&shader_saved_before_pipeline);
+        let texture_flag = Arc::clone(&texture_released_before_pipeline);
+        let raw_check = Arc::clone(&raw);
+        let shader_path_check = shader_path.clone();
+
+        let pipeline_saver = PipelineCacheSaver::with_fetcher(
+            pipeline_path.clone(),
+            move || {
+                shader_flag.store(
+                    shader_path_check.exists() && shader_out_check.lock().unwrap().is_some(),
+                    Ordering::Release,
+                );
+                texture_flag.store(raw_check.texture_desc(tex).is_err(), Ordering::Release);
+                Ok(b"BOOT_CLI_PIPELINE".to_vec())
+            },
+            |_| {},
+        );
+
+        let mut guard = SessionHostShutdownGuard {
+            host: Some(Arc::clone(&host)),
+            pipeline_cache_saver: Some(pipeline_saver),
+            shader_cache_saver: Some(shader_saver),
+            shader_cache_out: Some(Arc::clone(&shader_out)),
+            quiesce: true,
+        };
+        guard.shutdown_now(true);
+
+        assert!(shader_saved_before_pipeline.load(Ordering::Acquire));
+        assert!(texture_released_before_pipeline.load(Ordering::Acquire));
+        assert!(raw.buffer_desc(buf).is_ok());
+        assert_eq!(host.resource_stats(), pre_stats);
+        assert_eq!(fs::read(&pipeline_path).unwrap(), b"BOOT_CLI_PIPELINE");
+        assert!(shader_out.lock().unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

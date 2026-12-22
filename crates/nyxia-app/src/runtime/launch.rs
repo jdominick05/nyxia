@@ -659,10 +659,12 @@ impl LaunchSession {
     ///
     /// When a [`NativeSwapchainPresenter`] is attached, detaches it from [`FrameSink`] first and
     /// lets the reaper wait (bounded) for any in-flight `Present` clone to drop so
-    /// `destroy_swapchain` runs while [`SessionHostGpu`] is still live, then revokes the host,
-    /// flushes persistent pipeline/shader caches idempotently (even if the guest thread never
-    /// unwinds), joins the runtime thread, and flips `native_teardown_done` so the UI thread can
-    /// safely call `DestroyWindow`.
+    /// `destroy_swapchain` runs while [`SessionHostGpu`] is still live. Whenever persistent cache
+    /// savers are registered (for both native and non-native sessions), hands `session_host` to
+    /// `nyxia-guest-reaper` under a [`super::cache::TeardownFlushGuard`] so the reaper runs
+    /// [`SessionHostGpu::shutdown_and_release_resources`] off the UI thread strictly before
+    /// flushing caches, then joins the runtime thread and flips `native_teardown_done` so the UI
+    /// thread can safely call `DestroyWindow`.
     pub fn stop(&mut self) {
         if self.stop_initiated.swap(true, Ordering::AcqRel) {
             return;
@@ -684,31 +686,39 @@ impl LaunchSession {
             // Stop any new Present calls from cloning the presenter while existing clones drain.
             self.frame_sink.set_native_presenter(None);
         }
-        let session_host = self
+        let mut session_host = self
             .session_host
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        if !had_native && let Some(ref host) = session_host {
-            host.shutdown_quiesce(false);
-        }
         let audio_stream = self.audio_stream.take();
         let join_handle = self.join_handle.take();
         let cache_savers = Arc::clone(&self.cache_savers);
         let telemetry = Arc::clone(&self.telemetry);
         let has_savers = !cache_savers.is_empty();
-        let teardown_done = Arc::clone(&self.native_teardown_done);
-        if audio_stream.is_some()
-            || join_handle.is_some()
-            || (had_native && session_host.is_some())
-            || has_savers
+        if !had_native
+            && !has_savers
+            && let Some(host) = session_host.take()
         {
+            host.shutdown_quiesce(false);
+        }
+        let teardown_done = Arc::clone(&self.native_teardown_done);
+        if audio_stream.is_some() || join_handle.is_some() || session_host.is_some() || has_savers {
+            let teardown_guard_slot = Arc::new(Mutex::new(
+                has_savers.then(|| cache_savers.begin_teardown_flush()),
+            ));
+            let teardown_guard_reaper = Arc::clone(&teardown_guard_slot);
+            let session_host_fallback = session_host.clone();
             let teardown_done_fallback = Arc::clone(&teardown_done);
             let cache_savers_fallback = Arc::clone(&cache_savers);
             let telemetry_fallback = Arc::clone(&telemetry);
             let spawn_res = std::thread::Builder::new()
                 .name("nyxia-guest-reaper".to_string())
                 .spawn(move || {
+                    let teardown_guard = teardown_guard_reaper
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take();
                     if had_native {
                         // Wait until `NativeSwapchainPresenter::drop` has COMPLETELY returned
                         // (tracked via `TrackedPresenterHost::drop`, which runs strictly after
@@ -720,13 +730,18 @@ impl LaunchSession {
                         {
                             std::thread::sleep(Duration::from_millis(2));
                         }
-                        if let Some(host) = session_host {
+                    }
+                    if let Some(host) = session_host {
+                        if has_savers {
+                            host.shutdown_and_release_resources(true);
+                        } else {
                             host.shutdown_quiesce(false);
                         }
                     }
                     // Flush before `join()` so live guest loops that cannot unwind still persist
                     // `VkPipelineCache` and `ShaderCache` and populate `shader_cache_summary`.
                     cache_savers.flush(Some(&telemetry));
+                    drop(teardown_guard);
                     drop(audio_stream);
                     if let Some(handle) = join_handle {
                         let _ = handle.join();
@@ -734,6 +749,19 @@ impl LaunchSession {
                     teardown_done.store(true, Ordering::Release);
                 });
             if spawn_res.is_err() {
+                if let Some(host) = session_host_fallback {
+                    if has_savers {
+                        host.shutdown_and_release_resources(true);
+                    } else {
+                        host.shutdown_quiesce(false);
+                    }
+                }
+                drop(
+                    teardown_guard_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take(),
+                );
                 cache_savers_fallback.flush(Some(&telemetry_fallback));
                 teardown_done_fallback.store(true, Ordering::Release);
             }

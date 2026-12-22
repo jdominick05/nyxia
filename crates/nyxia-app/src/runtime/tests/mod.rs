@@ -1731,12 +1731,22 @@ fn launch_session_stop_flushes_caches_once_when_worker_stays_blocked() {
     let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
     let cache_savers = CacheSaverSlots::new();
 
-    // Populate a synthetic pipeline cache saver tracking fetch count.
+    // Populate a synthetic pipeline cache saver tracking fetch count and verifying that
+    // `nyxia-guest-reaper` revoked and quiesced the session host before fetching cache bytes.
     let pipeline_fetches = Arc::new(AtomicUsize::new(0));
     let pipeline_fetches_bg = Arc::clone(&pipeline_fetches);
+    let host_revoked_before_fetch = Arc::new(AtomicBool::new(false));
+    let host_revoked_before_fetch_bg = Arc::clone(&host_revoked_before_fetch);
+    let wait_idle_before_fetch = Arc::new(AtomicUsize::new(0));
+    let wait_idle_before_fetch_bg = Arc::clone(&wait_idle_before_fetch);
+    let session_host_check = Arc::clone(&session_host);
+    let wait_idle_check = Arc::clone(&wait_idle_calls);
     cache_savers.set_pipeline(PipelineCacheSaver::with_fetcher(
         pipeline_path.clone(),
         move || {
+            host_revoked_before_fetch_bg.store(session_host_check.is_revoked(), Ordering::Release);
+            wait_idle_before_fetch_bg
+                .store(wait_idle_check.load(Ordering::Acquire), Ordering::Release);
             pipeline_fetches_bg.fetch_add(1, Ordering::Relaxed);
             Ok(b"SYNTH_PIPELINE_CACHE".to_vec())
         },
@@ -1816,19 +1826,23 @@ fn launch_session_stop_flushes_caches_once_when_worker_stays_blocked() {
     let start = Instant::now();
     session.stop();
     assert!(start.elapsed() < Duration::from_secs(1));
-    assert!(session_host.is_revoked());
-    assert_eq!(wait_idle_calls.load(Ordering::Relaxed), 0);
 
-    // Wait for the reaper thread itself to flush both caches while the worker stays blocked.
+    // Wait for the reaper thread itself to release host resources and flush both caches while
+    // the worker stays blocked.
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         let ready = pipeline_fetches.load(Ordering::Acquire) == 1
+            && pipeline_path.exists()
             && session.telemetry_snapshot().shader_cache_summary.is_some();
         if ready {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert!(session_host.is_revoked());
+    assert!(host_revoked_before_fetch.load(Ordering::Acquire));
+    assert_eq!(wait_idle_before_fetch.load(Ordering::Acquire), 1);
+    assert_eq!(wait_idle_calls.load(Ordering::Acquire), 1);
     assert!(
         !teardown_done.load(Ordering::Acquire),
         "worker thread is still blocked so teardown_done must remain false"
@@ -1858,6 +1872,125 @@ fn launch_session_stop_flushes_caches_once_when_worker_stays_blocked() {
     // Release worker thread and confirm reaper finishes cleanly.
     let _ = release_tx.send(());
     assert!(session.wait_for_teardown(Duration::from_secs(2)));
+}
+
+#[test]
+fn launch_session_stop_native_with_savers_blocks_flush_caches_until_host_release_completes() {
+    let tmp = TempDir::new("rt-stop-native-savers").unwrap();
+    let pipeline_path = tmp.path().join("vk_pipeline_cache.bin");
+
+    let (raw_host, events) = CountingMockHost::create_with_swapchain();
+    let raw_host_check = Arc::clone(&raw_host);
+    let session_host = Arc::new(SessionHostGpu::new(raw_host));
+    let tex = session_host
+        .create_texture(&gantry_host_api::resource::TextureDesc {
+            dimension: gantry_host_api::resource::TextureDimension::D2,
+            format: gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            width: 4,
+            height: 4,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            sample_count: 1,
+            usage: gantry_host_api::resource::TextureUsage {
+                sampled: true,
+                ..gantry_host_api::resource::TextureUsage::default()
+            },
+            memory: gantry_host_api::resource::MemoryClass::Device,
+            initial_state: gantry_host_api::resource::ResourceState::Common,
+        })
+        .unwrap();
+
+    let target = NativeWindowTarget {
+        hwnd: 0x1000,
+        hinstance: 0x2000,
+        initial_width: 640,
+        initial_height: 360,
+    };
+    let presenter_dropped = Arc::new(AtomicBool::new(false));
+    let tracked_host: Arc<dyn HostGpu> = Arc::new(TrackedPresenterHost {
+        inner: Arc::clone(&session_host),
+        dropped: Arc::clone(&presenter_dropped),
+    });
+    let (presenter, _) = try_create_native_presenter(tracked_host, target, FrameCapMode::Fps60)
+        .expect("presenter created");
+    let in_flight_clone = Arc::clone(&presenter);
+    let weak = Arc::downgrade(&presenter);
+    let frame_sink = Arc::new(FrameSink::new());
+    frame_sink.set_native_presenter(Some(presenter));
+
+    let cache_savers = CacheSaverSlots::new();
+    let pipeline_fetches = Arc::new(AtomicUsize::new(0));
+    let pipeline_fetches_bg = Arc::clone(&pipeline_fetches);
+    let texture_released_before_fetch = Arc::new(AtomicBool::new(false));
+    let texture_released_bg = Arc::clone(&texture_released_before_fetch);
+    cache_savers.set_pipeline(PipelineCacheSaver::with_fetcher(
+        pipeline_path.clone(),
+        move || {
+            texture_released_bg.store(raw_host_check.texture_desc(tex).is_err(), Ordering::Release);
+            pipeline_fetches_bg.fetch_add(1, Ordering::AcqRel);
+            Ok(b"NATIVE_ORDERED_PIPELINE".to_vec())
+        },
+        |_| {},
+    ));
+
+    let slot = Arc::new(Mutex::new(Some(Arc::clone(&session_host))));
+    let teardown_done = Arc::new(AtomicBool::new(false));
+    let mut session = LaunchSession {
+        title_name: "Native With Savers Test".to_string(),
+        frame_sink: Arc::clone(&frame_sink),
+        input_target: Arc::new(Mutex::new(None)),
+        logs: Arc::new(Mutex::new(Vec::new())),
+        state: Arc::new(Mutex::new(RuntimeState::Running {
+            adapter_name: "Mock".to_string(),
+        })),
+        validation_errors: Arc::new(AtomicUsize::new(0)),
+        frame_cap: Arc::new(AtomicU8::new(frame_cap_to_u8(FrameCapMode::Fps60))),
+        demo3d_settings: None,
+        bench_settings: None,
+        bench_paused: None,
+        audio_muted: Arc::new(AtomicBool::new(false)),
+        audio_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        session_host: Arc::clone(&slot),
+        shader_cache: Arc::new(Mutex::new(None)),
+        cache_savers: Arc::clone(&cache_savers),
+        telemetry: Arc::new(Mutex::new(LaunchSessionTelemetry::default())),
+        native_presenter: Arc::new(Mutex::new(Some(weak))),
+        native_presenter_dropped: Arc::clone(&presenter_dropped),
+        native_presenter_attached: Arc::new(AtomicBool::new(true)),
+        native_present_fallback: Arc::new(Mutex::new(None)),
+        native_teardown_done: Arc::clone(&teardown_done),
+        stop_initiated: AtomicBool::new(false),
+        session_started_at: Instant::now(),
+        audio_stream: None,
+        join_handle: None,
+    };
+
+    session.stop();
+
+    // While the in-flight presenter clone prevents the reaper from finishing host release,
+    // `flush_caches` must wait boundedly and NOT steal the pipeline saver early.
+    assert!(!session.flush_caches(Duration::from_millis(40)));
+    assert_eq!(pipeline_fetches.load(Ordering::Acquire), 0);
+    assert!(!pipeline_path.exists());
+    assert!(!session_host.is_revoked());
+
+    // Dropping the in-flight presenter clone unblocks the reaper, which runs
+    // `shutdown_and_release_resources(true)` strictly before flushing the pipeline cache.
+    drop(in_flight_clone);
+    assert!(session.flush_caches(Duration::from_secs(2)));
+    assert!(session.wait_for_teardown(Duration::from_secs(2)));
+    assert!(session_host.is_revoked());
+    assert!(texture_released_before_fetch.load(Ordering::Acquire));
+    assert_eq!(pipeline_fetches.load(Ordering::Acquire), 1);
+    assert_eq!(
+        fs::read(&pipeline_path).unwrap(),
+        b"NATIVE_ORDERED_PIPELINE"
+    );
+    assert_eq!(
+        events.lock().unwrap().clone(),
+        vec!["wait_idle", "destroy_swapchain", "wait_idle"]
+    );
 }
 
 #[test]
