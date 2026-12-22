@@ -244,9 +244,14 @@ static XTASK_MONITOR_TOKENS: LazyLock<Mutex<HashSet<u64>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
 nyxia_guest_fn! {
-unsafe extern "win64" fn xasync_run_work_trampoline(context: *mut c_void, _canceled: bool) {
+unsafe extern "win64" fn xasync_run_work_trampoline(context: *mut c_void, canceled: bool) {
     let block = context as *mut XAsyncBlock;
     if block.is_null() {
+        return;
+    }
+    if canceled {
+        // SAFETY: `block` is valid and initialized; first-terminal-wins prevents overwrite.
+        unsafe { complete_async_block_with_size(block, E_ABORT, Vec::new(), 0) };
         return;
     }
     // SAFETY: `block` is the async block passed to `xasync_provider_run`.
@@ -274,9 +279,14 @@ unsafe extern "win64" fn xasync_run_work_trampoline(context: *mut c_void, _cance
 }
 
 nyxia_guest_fn! {
-unsafe extern "win64" fn xasync_schedule_work_trampoline(context: *mut c_void, _canceled: bool) {
+unsafe extern "win64" fn xasync_schedule_work_trampoline(context: *mut c_void, canceled: bool) {
     let block = context as *mut XAsyncBlock;
     if block.is_null() {
+        return;
+    }
+    if canceled {
+        // SAFETY: `block` is valid and initialized; first-terminal-wins prevents overwrite.
+        unsafe { complete_async_block_with_size(block, E_ABORT, Vec::new(), 0) };
         return;
     }
     // SAFETY: `block` is the async block passed to `xasync_provider_schedule`.

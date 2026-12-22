@@ -2314,9 +2314,33 @@ fn task_queue_composite_threadpool_survives_origin_close_and_provider_terminate_
     let vtbl = unsafe { &*(*(obj as *const ComObject<IXAsyncProviderVtbl>)).lp_vtbl };
     let rel = vtbl.release;
 
+    struct HitRecord {
+        normal: AtomicU32,
+        canceled: AtomicU32,
+    }
+
+    nyxia_guest_fn! {
+        unsafe extern "win64" fn record_hit(ctx: *mut c_void, canceled: bool) {
+            unsafe {
+                let rec = &*(ctx as *const HitRecord);
+                if canceled {
+                    rec.canceled.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    rec.normal.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+
     let tp_hits = AtomicU32::new(0);
-    let delayed_canceled_hits = AtomicU32::new(0);
-    let orig_hits = AtomicU32::new(0);
+    let delayed_rec = HitRecord {
+        normal: AtomicU32::new(0),
+        canceled: AtomicU32::new(0),
+    };
+    let orig_rec = HitRecord {
+        normal: AtomicU32::new(0),
+        canceled: AtomicU32::new(0),
+    };
     let term_fired = AtomicBool::new(false);
 
     let wait_for = |counter: &AtomicU32, target: u32| {
@@ -2378,8 +2402,8 @@ fn task_queue_composite_threadpool_survives_origin_close_and_provider_terminate_
         (vtbl.xtask_queue_close_handle)(obj, comp);
 
         // Part 2: Terminating a composite queue rejects new submissions on that queue (E_ABORT),
-        // skips its pending delayed submission, and fires its termination callback WITHOUT killing
-        // a still-live originating queue sharing the port.
+        // invokes its pending delayed submission exactly once with canceled=true, and fires its
+        // termination callback WITHOUT killing a still-live originating queue sharing the port.
         let mut live_orig: XTaskQueueHandle = std::ptr::null_mut();
         assert_eq!(
             (vtbl.xtask_queue_create)(
@@ -2411,8 +2435,8 @@ fn task_queue_composite_threadpool_survives_origin_close_and_provider_terminate_
                 doomed_comp,
                 XTaskQueuePort::Work as u32,
                 60,
-                (&delayed_canceled_hits as *const AtomicU32) as *mut c_void,
-                Some(bump_counter),
+                (&delayed_rec as *const HitRecord) as *mut c_void,
+                Some(record_hit),
             ),
             S_OK
         );
@@ -2427,6 +2451,8 @@ fn task_queue_composite_threadpool_survives_origin_close_and_provider_terminate_
             S_OK
         );
         assert!(term_fired.load(Ordering::Acquire));
+        assert_eq!(delayed_rec.normal.load(Ordering::Acquire), 0);
+        assert_eq!(delayed_rec.canceled.load(Ordering::Acquire), 1);
 
         // Future submissions on the terminated composite fail with E_ABORT.
         assert_eq!(
@@ -2446,22 +2472,24 @@ fn task_queue_composite_threadpool_survives_origin_close_and_provider_terminate_
             0
         ));
 
-        // Live originating queue sharing the port still accepts and executes callbacks.
+        // Live originating queue sharing the port still accepts and executes callbacks normally.
         assert_eq!(
             (vtbl.xtask_queue_submit_callback)(
                 obj,
                 live_orig,
                 XTaskQueuePort::Work as u32,
-                (&orig_hits as *const AtomicU32) as *mut c_void,
-                bump_counter as *const c_void,
+                (&orig_rec as *const HitRecord) as *mut c_void,
+                record_hit as *const c_void,
             ),
             S_OK
         );
-        wait_for(&orig_hits, 1);
+        wait_for(&orig_rec.normal, 1);
+        assert_eq!(orig_rec.canceled.load(Ordering::Acquire), 0);
 
-        // Allow delayed timer window to elapse and confirm terminated composite skipped it.
+        // Allow delayed timer window to elapse and confirm it never fires a second time.
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(delayed_canceled_hits.load(Ordering::Acquire), 0);
+        assert_eq!(delayed_rec.normal.load(Ordering::Acquire), 0);
+        assert_eq!(delayed_rec.canceled.load(Ordering::Acquire), 1);
 
         (vtbl.xtask_queue_close_handle)(obj, doomed_comp);
         (vtbl.xtask_queue_close_handle)(obj, live_orig);

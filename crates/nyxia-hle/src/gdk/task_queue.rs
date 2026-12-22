@@ -57,11 +57,63 @@ impl XTaskQueuePort {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct QueuedCallback {
+    owner: Arc<TaskQueueState>,
     callback: XTaskQueueCallback,
     context: usize,
     canceled: bool,
+}
+
+struct DelayedCallbackEntry {
+    id: u64,
+    callback: XTaskQueueCallback,
+    context: usize,
+    wake: (Mutex<bool>, Condvar),
+}
+
+impl DelayedCallbackEntry {
+    fn notify_cancel(&self) {
+        let mut guard = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        self.wake.1.notify_all();
+    }
+
+    fn wait_timeout(&self, delay_ms: u32) {
+        let deadline = Instant::now() + Duration::from_millis(u64::from(delay_ms));
+        let mut guard = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*guard {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let (next_guard, wait_res) = self
+                .wake
+                .1
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() {
+                return;
+            }
+        }
+    }
+}
+
+struct DelayedState {
+    terminated: bool,
+    next_id: u64,
+    entries: HashMap<u64, Arc<DelayedCallbackEntry>>,
+}
+
+impl DelayedState {
+    fn new() -> Self {
+        Self {
+            terminated: false,
+            next_id: 1,
+            entries: HashMap::new(),
+        }
+    }
 }
 
 /// Invoke an `XTaskQueueCallback` when the address is a host routine or the host is x86_64.
@@ -137,18 +189,11 @@ impl PortQueue {
         port
     }
 
-    fn push(&self, item: QueuedCallback) -> bool {
+    fn pop_wait(&self, owner: &TaskQueueState, timeout_ms: u32) -> Option<QueuedCallback> {
         let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        if self.closed.load(Ordering::Acquire) {
-            return false;
+        if owner.terminated.load(Ordering::Acquire) {
+            return None;
         }
-        guard.push_back(item);
-        self.cv.notify_one();
-        true
-    }
-
-    fn pop_wait(&self, timeout_ms: u32) -> Option<QueuedCallback> {
-        let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(item) = guard.pop_front() {
             return Some(item);
         }
@@ -157,6 +202,9 @@ impl PortQueue {
         }
         if timeout_ms == INFINITE_TIMEOUT {
             loop {
+                if owner.terminated.load(Ordering::Acquire) {
+                    return None;
+                }
                 if let Some(item) = guard.pop_front() {
                     return Some(item);
                 }
@@ -168,6 +216,9 @@ impl PortQueue {
         } else {
             let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
             loop {
+                if owner.terminated.load(Ordering::Acquire) {
+                    return None;
+                }
                 if let Some(item) = guard.pop_front() {
                     return Some(item);
                 }
@@ -184,6 +235,9 @@ impl PortQueue {
                     .unwrap_or_else(|e| e.into_inner());
                 guard = next_guard;
                 if wait_res.timed_out() {
+                    if owner.terminated.load(Ordering::Acquire) {
+                        return None;
+                    }
                     return guard.pop_front();
                 }
             }
@@ -225,6 +279,7 @@ pub(super) struct TaskQueueState {
     pub(super) work: Arc<PortQueue>,
     pub(super) completion: Arc<PortQueue>,
     terminated: AtomicBool,
+    delayed: Mutex<DelayedState>,
 }
 
 impl TaskQueueState {
@@ -233,6 +288,7 @@ impl TaskQueueState {
             work,
             completion,
             terminated: AtomicBool::new(false),
+            delayed: Mutex::new(DelayedState::new()),
         })
     }
 
@@ -242,6 +298,23 @@ impl TaskQueueState {
             XTaskQueuePort::Completion => &self.completion,
         }
     }
+}
+
+fn drain_queue_items(
+    items: &mut VecDeque<QueuedCallback>,
+    owner: &Arc<TaskQueueState>,
+) -> Vec<QueuedCallback> {
+    let mut canceled = Vec::new();
+    let mut kept = VecDeque::with_capacity(items.len());
+    while let Some(item) = items.pop_front() {
+        if Arc::ptr_eq(&item.owner, owner) {
+            canceled.push(item);
+        } else {
+            kept.push_back(item);
+        }
+    }
+    *items = kept;
+    canceled
 }
 
 struct TaskQueueEntry {
@@ -490,6 +563,11 @@ pub unsafe extern "win64" fn win64_xtask_queue_create_composite(
     let Some(completion) = guard.ports.get(&comp_key).and_then(Weak::upgrade) else {
         return E_HANDLE;
     };
+    // Reject ports that are already closed/terminating so composite creation cannot
+    // return a permanently dead zombie queue.
+    if work.closed.load(Ordering::Acquire) || completion.closed.load(Ordering::Acquire) {
+        return E_HANDLE;
+    }
     let state = TaskQueueState::new(work, completion);
     let id = guard.alloc_queue_id();
     guard.inc_port_owners(&state);
@@ -510,29 +588,61 @@ pub unsafe extern "win64" fn win64_xtask_queue_create_composite(
 }
 }
 
-/// Terminate `queue` and shut down any underlying ports that have no other live,
-/// non-terminated queue owner.
+/// Terminate `queue`, canceling all of its pending callbacks (including delayed
+/// callbacks and callbacks already queued on shared ports) with `canceled = true`,
+/// and shut down any underlying ports that have no other live, non-terminated queue owner.
 pub(super) fn terminate_queue(queue: XTaskQueueHandle, wait: bool) -> i32 {
     if queue.is_null() {
         return E_HANDLE;
     }
     let key = queue as usize;
-    let ports_to_terminate = {
+    let (state, candidate_ports) = {
         let guard = TASK_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = guard.entries.get(&key) else {
             return E_HANDLE;
         };
         let state = Arc::clone(&entry.state);
-        state.terminated.store(true, Ordering::Release);
-
         let mut candidate_ports = Vec::with_capacity(2);
         candidate_ports.push(Arc::clone(&state.work));
         if !Arc::ptr_eq(&state.work, &state.completion) {
             candidate_ports.push(Arc::clone(&state.completion));
         }
+        (state, candidate_ports)
+    };
 
+    // Acquire candidate port `items` locks in canonical pointer order, then `state.delayed`.
+    // Matches the `submit` / delayed-expiry lock order (level 2 -> level 3) so termination is
+    // atomic with enqueue and never deadlocks across queues sharing ports in reversed order.
+    let mut sorted_ports = candidate_ports.clone();
+    sorted_ports.sort_by_key(|p| Arc::as_ptr(p) as usize);
+    let (canceled_items, canceled_delayed) = {
+        let mut item_guards: Vec<_> = sorted_ports
+            .iter()
+            .map(|p| p.items.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let mut delayed_guard = state.delayed.lock().unwrap_or_else(|e| e.into_inner());
+        delayed_guard.terminated = true;
+        state.terminated.store(true, Ordering::Release);
+
+        let canceled_delayed: Vec<_> = delayed_guard.entries.drain().map(|(_, e)| e).collect();
+        for entry in &canceled_delayed {
+            entry.notify_cancel();
+        }
+
+        let mut canceled_items = Vec::new();
+        for g in &mut item_guards {
+            canceled_items.extend(drain_queue_items(g, &state));
+        }
+        (canceled_items, canceled_delayed)
+    };
+
+    // Decide which underlying ports have no other live, non-terminated owner under TASK_QUEUES,
+    // and mark those ports `closed` atomically so `XTaskQueueCreateComposite` cannot race in
+    // and attach to a port being torn down.
+    let ports_to_terminate = {
+        let guard = TASK_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
         candidate_ports
-            .into_iter()
+            .iter()
             .filter(|port| {
                 let port_ptr = Arc::as_ptr(port) as usize;
                 let has_other_live_owner = guard.entries.iter().any(|(&other_key, other_entry)| {
@@ -545,10 +655,30 @@ pub(super) fn terminate_queue(queue: XTaskQueueHandle, wait: bool) -> i32 {
                     Arc::as_ptr(&other_entry.state.work) as usize == port_ptr
                         || Arc::as_ptr(&other_entry.state.completion) as usize == port_ptr
                 });
-                !has_other_live_owner
+                if !has_other_live_owner {
+                    port.closed.store(true, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
             })
+            .cloned()
             .collect::<Vec<_>>()
     };
+
+    // Wake any waiters blocked in `XTaskQueueDispatch` on this queue even for shared ports.
+    for port in &candidate_ports {
+        port.cv.notify_all();
+    }
+
+    // Invoke all canceled callbacks for this queue exactly once with `canceled = true`,
+    // with no internal locks held.
+    for item in canceled_items {
+        invoke_xtask_queue_callback(item.callback, item.context as *mut c_void, true);
+    }
+    for entry in canceled_delayed {
+        invoke_xtask_queue_callback(entry.callback, entry.context as *mut c_void, true);
+    }
 
     for port in ports_to_terminate {
         port.terminate(wait);
@@ -744,52 +874,118 @@ pub unsafe extern "win64" fn win64_xtask_queue_submit_delayed_callback(
         return E_POINTER;
     };
 
-    let item = QueuedCallback {
-        callback: cb,
-        context: context as usize,
-        canceled: false,
-    };
-    if state.terminated.load(Ordering::Acquire) {
-        return E_ABORT;
-    }
     let target_port = Arc::clone(state.port(port_kind));
-    if target_port.closed.load(Ordering::Acquire) {
-        return E_ABORT;
-    }
 
     if delay_ms > 0 {
+        let entry = {
+            let mut delayed = state.delayed.lock().unwrap_or_else(|e| e.into_inner());
+            if delayed.terminated || target_port.closed.load(Ordering::Acquire) {
+                return E_ABORT;
+            }
+            let id = delayed.next_id;
+            delayed.next_id = delayed.next_id.wrapping_add(1).max(1);
+            let entry = Arc::new(DelayedCallbackEntry {
+                id,
+                callback: cb,
+                context: context as usize,
+                wake: (Mutex::new(false), Condvar::new()),
+            });
+            delayed.entries.insert(id, Arc::clone(&entry));
+            entry
+        };
         let parent_ctx = KernelContext::current();
         let state_ref = Arc::clone(&state);
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(u64::from(delay_ms)));
-            if state_ref.terminated.load(Ordering::Acquire)
-                || target_port.closed.load(Ordering::Acquire)
-            {
-                return;
-            }
+            entry.wait_timeout(delay_ms);
             if target_port.mode == XTaskQueueDispatchMode::Immediate {
+                let canceled = {
+                    let mut delayed = state_ref.delayed.lock().unwrap_or_else(|e| e.into_inner());
+                    if delayed.entries.remove(&entry.id).is_none() {
+                        // Already drained and canceled by `terminate_queue`.
+                        return;
+                    }
+                    if delayed.terminated {
+                        true
+                    } else if target_port.closed.load(Ordering::Acquire) {
+                        return;
+                    } else {
+                        false
+                    }
+                };
                 let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
                 invoke_xtask_queue_callback(
-                    item.callback,
-                    item.context as *mut c_void,
-                    item.canceled,
+                    entry.callback,
+                    entry.context as *mut c_void,
+                    canceled,
                 );
-            } else {
-                let _ = target_port.push(item);
+                return;
+            }
+
+            // Strict lock order: `target_port.items` (level 2) -> `state_ref.delayed` (level 3).
+            let mut invoke_canceled = false;
+            let pushed = {
+                let mut items = target_port.items.lock().unwrap_or_else(|e| e.into_inner());
+                let mut delayed = state_ref.delayed.lock().unwrap_or_else(|e| e.into_inner());
+                if delayed.entries.remove(&entry.id).is_none() {
+                    // Already drained and canceled by `terminate_queue`.
+                    return;
+                }
+                if delayed.terminated {
+                    invoke_canceled = true;
+                    false
+                } else if target_port.closed.load(Ordering::Acquire) {
+                    return;
+                } else {
+                    items.push_back(QueuedCallback {
+                        owner: Arc::clone(&state_ref),
+                        callback: entry.callback,
+                        context: entry.context,
+                        canceled: false,
+                    });
+                    true
+                }
+            };
+            if pushed {
+                target_port.cv.notify_one();
+            } else if invoke_canceled {
+                let _worker_ctx = parent_ctx.as_ref().map(WorkerContextGuard::enter);
+                invoke_xtask_queue_callback(entry.callback, entry.context as *mut c_void, true);
             }
         });
         return S_OK;
     }
 
     if target_port.mode == XTaskQueueDispatchMode::Immediate {
-        invoke_xtask_queue_callback(
-            item.callback,
-            item.context as *mut c_void,
-            item.canceled,
-        );
-    } else if !target_port.push(item) {
+        {
+            let delayed = state.delayed.lock().unwrap_or_else(|e| e.into_inner());
+            if delayed.terminated || target_port.closed.load(Ordering::Acquire) {
+                return E_ABORT;
+            }
+        }
+        invoke_xtask_queue_callback(cb, context, false);
+        return S_OK;
+    }
+
+    // Strict lock order: `target_port.items` (level 2) -> `state.delayed` (level 3).
+    let pushed = {
+        let mut items = target_port.items.lock().unwrap_or_else(|e| e.into_inner());
+        let delayed = state.delayed.lock().unwrap_or_else(|e| e.into_inner());
+        if delayed.terminated || target_port.closed.load(Ordering::Acquire) {
+            false
+        } else {
+            items.push_back(QueuedCallback {
+                owner: Arc::clone(&state),
+                callback: cb,
+                context: context as usize,
+                canceled: false,
+            });
+            true
+        }
+    };
+    if !pushed {
         return E_ABORT;
     }
+    target_port.cv.notify_one();
     S_OK
 }
 }
@@ -811,7 +1007,7 @@ pub extern "win64" fn win64_xtask_queue_dispatch(
         return false;
     };
     let target_port = state.port(port_kind);
-    if let Some(item) = target_port.pop_wait(timeout_ms) {
+    if let Some(item) = target_port.pop_wait(&state, timeout_ms) {
         invoke_xtask_queue_callback(
             item.callback,
             item.context as *mut c_void,
@@ -998,5 +1194,240 @@ mod tests {
 
         win64_xtask_queue_close_handle(q2);
         win64_xtask_queue_close_handle(q1);
+    }
+
+    #[test]
+    fn composite_creation_rejects_closed_port_after_sole_owner_terminate() {
+        let mut q: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                win64_xtask_queue_create(
+                    XTaskQueueDispatchMode::Manual as u32,
+                    XTaskQueueDispatchMode::Manual as u32,
+                    &mut q,
+                )
+            },
+            S_OK
+        );
+        let mut work_port: XTaskQueuePortHandle = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { win64_xtask_queue_get_port(q, XTaskQueuePort::Work as u32, &mut work_port) },
+            S_OK
+        );
+        assert_eq!(terminate_queue(q, true), S_OK);
+
+        let mut comp: XTaskQueueHandle = 0x1234usize as XTaskQueueHandle;
+        assert_eq!(
+            unsafe { win64_xtask_queue_create_composite(work_port, work_port, &mut comp) },
+            E_HANDLE
+        );
+        assert!(comp.is_null());
+
+        win64_xtask_queue_close_handle(q);
+    }
+
+    #[test]
+    fn terminate_shared_manual_port_cancels_only_terminated_queue_items() {
+        use std::sync::atomic::AtomicU32;
+
+        struct Record {
+            normal: AtomicU32,
+            canceled: AtomicU32,
+        }
+
+        nyxia_guest_fn! {
+            unsafe extern "win64" fn record_cb(ctx: *mut c_void, canceled: bool) {
+                unsafe {
+                    let rec = &*(ctx as *const Record);
+                    if canceled {
+                        rec.canceled.fetch_add(1, Ordering::AcqRel);
+                    } else {
+                        rec.normal.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+            }
+        }
+
+        let live_rec = Record {
+            normal: AtomicU32::new(0),
+            canceled: AtomicU32::new(0),
+        };
+        let doomed_rec = Record {
+            normal: AtomicU32::new(0),
+            canceled: AtomicU32::new(0),
+        };
+
+        let mut q1: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                win64_xtask_queue_create(
+                    XTaskQueueDispatchMode::Manual as u32,
+                    XTaskQueueDispatchMode::Manual as u32,
+                    &mut q1,
+                )
+            },
+            S_OK
+        );
+        let mut q1_work: XTaskQueuePortHandle = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { win64_xtask_queue_get_port(q1, XTaskQueuePort::Work as u32, &mut q1_work) },
+            S_OK
+        );
+        let mut q2: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { win64_xtask_queue_create_composite(q1_work, q1_work, &mut q2) },
+            S_OK
+        );
+
+        unsafe {
+            assert_eq!(
+                win64_xtask_queue_submit_callback(
+                    q1,
+                    XTaskQueuePort::Work as u32,
+                    (&live_rec as *const Record) as *mut c_void,
+                    Some(record_cb),
+                ),
+                S_OK
+            );
+            assert_eq!(
+                win64_xtask_queue_submit_callback(
+                    q2,
+                    XTaskQueuePort::Work as u32,
+                    (&doomed_rec as *const Record) as *mut c_void,
+                    Some(record_cb),
+                ),
+                S_OK
+            );
+            assert_eq!(
+                win64_xtask_queue_submit_callback(
+                    q2,
+                    XTaskQueuePort::Completion as u32,
+                    (&doomed_rec as *const Record) as *mut c_void,
+                    Some(record_cb),
+                ),
+                S_OK
+            );
+            assert_eq!(
+                win64_xtask_queue_submit_callback(
+                    q1,
+                    XTaskQueuePort::Work as u32,
+                    (&live_rec as *const Record) as *mut c_void,
+                    Some(record_cb),
+                ),
+                S_OK
+            );
+        }
+
+        // Terminate q2: both of q2's queued items must run once with canceled=true,
+        // while q1's items stay queued and untouched.
+        assert_eq!(terminate_queue(q2, true), S_OK);
+        assert_eq!(doomed_rec.normal.load(Ordering::Acquire), 0);
+        assert_eq!(doomed_rec.canceled.load(Ordering::Acquire), 2);
+        assert_eq!(live_rec.normal.load(Ordering::Acquire), 0);
+        assert_eq!(live_rec.canceled.load(Ordering::Acquire), 0);
+        assert!(!win64_xtask_queue_dispatch(
+            q2,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+
+        // q1 drains its two items normally with canceled=false and nothing left over.
+        assert!(win64_xtask_queue_dispatch(
+            q1,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+        assert!(win64_xtask_queue_dispatch(
+            q1,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+        assert!(!win64_xtask_queue_dispatch(
+            q1,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+        assert_eq!(live_rec.normal.load(Ordering::Acquire), 2);
+        assert_eq!(live_rec.canceled.load(Ordering::Acquire), 0);
+        assert_eq!(doomed_rec.normal.load(Ordering::Acquire), 0);
+        assert_eq!(doomed_rec.canceled.load(Ordering::Acquire), 2);
+
+        win64_xtask_queue_close_handle(q2);
+        win64_xtask_queue_close_handle(q1);
+    }
+
+    #[test]
+    fn terminate_sole_owner_invokes_pending_manual_callbacks_as_canceled() {
+        use std::sync::atomic::AtomicU32;
+
+        struct Record {
+            normal: AtomicU32,
+            canceled: AtomicU32,
+        }
+
+        nyxia_guest_fn! {
+            unsafe extern "win64" fn record_cb(ctx: *mut c_void, canceled: bool) {
+                unsafe {
+                    let rec = &*(ctx as *const Record);
+                    if canceled {
+                        rec.canceled.fetch_add(1, Ordering::AcqRel);
+                    } else {
+                        rec.normal.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+            }
+        }
+
+        let rec = Record {
+            normal: AtomicU32::new(0),
+            canceled: AtomicU32::new(0),
+        };
+        let mut q: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                win64_xtask_queue_create(
+                    XTaskQueueDispatchMode::Manual as u32,
+                    XTaskQueueDispatchMode::Manual as u32,
+                    &mut q,
+                )
+            },
+            S_OK
+        );
+        unsafe {
+            assert_eq!(
+                win64_xtask_queue_submit_callback(
+                    q,
+                    XTaskQueuePort::Work as u32,
+                    (&rec as *const Record) as *mut c_void,
+                    Some(record_cb),
+                ),
+                S_OK
+            );
+            assert_eq!(
+                win64_xtask_queue_submit_callback(
+                    q,
+                    XTaskQueuePort::Completion as u32,
+                    (&rec as *const Record) as *mut c_void,
+                    Some(record_cb),
+                ),
+                S_OK
+            );
+        }
+
+        assert_eq!(terminate_queue(q, true), S_OK);
+        assert_eq!(rec.normal.load(Ordering::Acquire), 0);
+        assert_eq!(rec.canceled.load(Ordering::Acquire), 2);
+        assert!(!win64_xtask_queue_dispatch(
+            q,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+        assert!(!win64_xtask_queue_dispatch(
+            q,
+            XTaskQueuePort::Completion as u32,
+            0
+        ));
+
+        win64_xtask_queue_close_handle(q);
     }
 }
