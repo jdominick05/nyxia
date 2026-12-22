@@ -938,6 +938,14 @@ fn commit_update(update_context: XGameSaveUpdateHandle) -> i32 {
     S_OK
 }
 
+#[inline]
+fn trace_gamesave_err(op: &str, hr: i32) -> i32 {
+    if hr < 0 && crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!("{op} -> {:#010x}", hr as u32));
+    }
+    hr
+}
+
 nyxia_guest_fn! {
 /// `XGameSaveInitializeProvider(requesting_user, configuration_id, sync_on_demand, provider) -> HRESULT`.
 ///
@@ -951,7 +959,7 @@ pub unsafe extern "win64" fn win64_xgame_save_initialize_provider(
     provider: *mut XGameSaveProviderHandle,
 ) -> i32 {
     if provider.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveInitializeProvider", E_POINTER);
     }
     // SAFETY: `provider` is non-null and writable.
     unsafe {
@@ -971,7 +979,7 @@ pub unsafe extern "win64" fn win64_xgame_save_initialize_provider(
             }
             S_OK
         }
-        Err(hr) => hr,
+        Err(hr) => trace_gamesave_err("XGameSaveInitializeProvider", hr),
     }
 }
 }
@@ -989,21 +997,27 @@ pub unsafe extern "win64" fn win64_xgame_save_initialize_provider_async(
     async_block: *mut XAsyncBlock,
 ) -> i32 {
     if async_block.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveInitializeProviderAsync", E_POINTER);
     }
     let handle = match alloc_provider_for_user(requesting_user, configuration_id) {
         Ok(h) => h,
-        Err(hr) => return hr,
+        Err(hr) => return trace_gamesave_err("XGameSaveInitializeProviderAsync", hr),
     };
     // SAFETY: `async_block` is non-null and writable.
     if unsafe { init_async_block(async_block) }.is_none() {
         win64_xgame_save_close_provider(handle);
-        return E_FAIL;
+        return trace_gamesave_err("XGameSaveInitializeProviderAsync", E_FAIL);
     }
     let raw = handle as usize as u64;
     // SAFETY: `async_block` was initialized above.
     unsafe {
         complete_async_block(async_block, S_OK, raw.to_le_bytes().to_vec());
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XGameSaveInitializeProviderAsync() -> S_OK (handle={:#x})",
+            handle as usize
+        ));
     }
     S_OK
 }
@@ -1020,7 +1034,7 @@ pub unsafe extern "win64" fn win64_xgame_save_initialize_provider_result(
     provider: *mut XGameSaveProviderHandle,
 ) -> i32 {
     if async_block.is_null() || provider.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveInitializeProviderResult", E_POINTER);
     }
     // SAFETY: `provider` is non-null and writable.
     unsafe {
@@ -1028,25 +1042,31 @@ pub unsafe extern "win64" fn win64_xgame_save_initialize_provider_result(
     }
     // SAFETY: caller guarantees `async_block` is valid.
     let Some(state) = (unsafe { lookup_async_block(async_block) }) else {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveInitializeProviderResult", E_INVALIDARG);
     };
     let guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
     match &*guard {
         AsyncStatus::Pending => E_PENDING,
-        AsyncStatus::Canceled => E_ABORT,
+        AsyncStatus::Canceled => trace_gamesave_err("XGameSaveInitializeProviderResult", E_ABORT),
         AsyncStatus::Completed {
             result, payload, ..
         } => {
             if *result != S_OK {
-                return *result;
+                return trace_gamesave_err("XGameSaveInitializeProviderResult", *result);
             }
             if payload.len() < 8 {
-                return E_FAIL;
+                return trace_gamesave_err("XGameSaveInitializeProviderResult", E_FAIL);
             }
             let raw = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
             // SAFETY: `provider` is non-null and writable.
             unsafe {
                 *provider = raw as usize as XGameSaveProviderHandle;
+            }
+            if crate::trace::hle_trace_stderr_enabled() {
+                crate::trace::record_hle_call(format!(
+                    "XGameSaveInitializeProviderResult() -> S_OK (handle={:#x})",
+                    raw as usize
+                ));
             }
             S_OK
         }
@@ -1079,7 +1099,7 @@ pub unsafe extern "win64" fn win64_xgame_save_get_remaining_quota(
     remaining_quota: *mut i64,
 ) -> i32 {
     if remaining_quota.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveGetRemainingQuota", E_POINTER);
     }
     match query_remaining_quota(provider) {
         Ok(rem) => {
@@ -1089,7 +1109,7 @@ pub unsafe extern "win64" fn win64_xgame_save_get_remaining_quota(
             }
             S_OK
         }
-        Err(hr) => hr,
+        Err(hr) => trace_gamesave_err("XGameSaveGetRemainingQuota", hr),
     }
 }
 }
@@ -1105,15 +1125,15 @@ pub unsafe extern "win64" fn win64_xgame_save_get_remaining_quota_async(
     async_block: *mut XAsyncBlock,
 ) -> i32 {
     if async_block.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveGetRemainingQuotaAsync", E_POINTER);
     }
     let rem = match query_remaining_quota(provider) {
         Ok(v) => v,
-        Err(hr) => return hr,
+        Err(hr) => return trace_gamesave_err("XGameSaveGetRemainingQuotaAsync", hr),
     };
     // SAFETY: `async_block` is non-null and writable.
     if unsafe { init_async_block(async_block) }.is_none() {
-        return E_FAIL;
+        return trace_gamesave_err("XGameSaveGetRemainingQuotaAsync", E_FAIL);
     }
     // SAFETY: `async_block` was initialized above.
     unsafe {
@@ -1134,24 +1154,24 @@ pub unsafe extern "win64" fn win64_xgame_save_get_remaining_quota_result(
     remaining_quota: *mut i64,
 ) -> i32 {
     if async_block.is_null() || remaining_quota.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveGetRemainingQuotaResult", E_POINTER);
     }
     // SAFETY: caller guarantees `async_block` is valid.
     let Some(state) = (unsafe { lookup_async_block(async_block) }) else {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveGetRemainingQuotaResult", E_INVALIDARG);
     };
     let guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
     match &*guard {
         AsyncStatus::Pending => E_PENDING,
-        AsyncStatus::Canceled => E_ABORT,
+        AsyncStatus::Canceled => trace_gamesave_err("XGameSaveGetRemainingQuotaResult", E_ABORT),
         AsyncStatus::Completed {
             result, payload, ..
         } => {
             if *result != S_OK {
-                return *result;
+                return trace_gamesave_err("XGameSaveGetRemainingQuotaResult", *result);
             }
             if payload.len() < 8 {
-                return E_FAIL;
+                return trace_gamesave_err("XGameSaveGetRemainingQuotaResult", E_FAIL);
             }
             let rem = i64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
             // SAFETY: `remaining_quota` is non-null and writable.
@@ -1175,16 +1195,16 @@ pub unsafe extern "win64" fn win64_xgame_save_delete_container(
     container_name: *const u8,
 ) -> i32 {
     if provider.is_null() {
-        return E_HANDLE;
+        return trace_gamesave_err("XGameSaveDeleteContainer", E_HANDLE);
     }
     // SAFETY: validates bounded container name.
     let name = match unsafe { read_container_name(container_name) } {
         Ok(n) => n,
-        Err(hr) => return hr,
+        Err(hr) => return trace_gamesave_err("XGameSaveDeleteContainer", hr),
     };
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(key) = guard.providers.get(&(provider as usize)).cloned() else {
-        return E_HANDLE;
+        return trace_gamesave_err("XGameSaveDeleteContainer", E_HANDLE);
     };
     if let Some(partition) = guard.partitions.get_mut(&key) {
         partition.containers.remove(&name);
@@ -1205,16 +1225,16 @@ pub unsafe extern "win64" fn win64_xgame_save_delete_container_async(
     async_block: *mut XAsyncBlock,
 ) -> i32 {
     if async_block.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveDeleteContainerAsync", E_POINTER);
     }
     // SAFETY: delegates validation and delete.
     let hr = unsafe { win64_xgame_save_delete_container(provider, container_name) };
     if hr != S_OK {
-        return hr;
+        return trace_gamesave_err("XGameSaveDeleteContainerAsync", hr);
     }
     // SAFETY: `async_block` is non-null and writable.
     if unsafe { init_async_block(async_block) }.is_none() {
-        return E_FAIL;
+        return trace_gamesave_err("XGameSaveDeleteContainerAsync", E_FAIL);
     }
     // SAFETY: `async_block` was initialized above.
     unsafe {
@@ -1234,10 +1254,11 @@ pub unsafe extern "win64" fn win64_xgame_save_delete_container_result(
     async_block: *mut XAsyncBlock,
 ) -> i32 {
     if async_block.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveDeleteContainerResult", E_POINTER);
     }
     // SAFETY: delegates to `win64_xasync_get_status`.
-    unsafe { win64_xasync_get_status(async_block, false) }
+    let hr = unsafe { win64_xasync_get_status(async_block, false) };
+    trace_gamesave_err("XGameSaveDeleteContainerResult", hr)
 }
 }
 
@@ -1255,16 +1276,16 @@ pub unsafe extern "win64" fn win64_xgame_save_get_container_info(
     callback: Option<XGameSaveContainerInfoCallback>,
 ) -> i32 {
     let Some(cb) = callback else {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveGetContainerInfo", E_INVALIDARG);
     };
     // SAFETY: validates bounded container name.
     let name = match unsafe { read_container_name(container_name) } {
         Ok(n) => n,
-        Err(hr) => return hr,
+        Err(hr) => return trace_gamesave_err("XGameSaveGetContainerInfo", hr),
     };
     let snapshots = match snapshot_containers(provider, Some(&name), true) {
         Ok(s) => s,
-        Err(hr) => return hr,
+        Err(hr) => return trace_gamesave_err("XGameSaveGetContainerInfo", hr),
     };
     // Lock is dropped before invoking the guest callback.
     invoke_container_callbacks(snapshots, context, cb);
@@ -1284,14 +1305,20 @@ pub unsafe extern "win64" fn win64_xgame_save_enumerate_container_info(
     callback: Option<XGameSaveContainerInfoCallback>,
 ) -> i32 {
     let Some(cb) = callback else {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveEnumerateContainerInfo", E_INVALIDARG);
     };
     let snapshots = match snapshot_containers(provider, None, false) {
         Ok(s) => s,
-        Err(hr) => return hr,
+        Err(hr) => return trace_gamesave_err("XGameSaveEnumerateContainerInfo", hr),
     };
+    let count = snapshots.len();
     // Lock is dropped before invoking the guest callback.
     invoke_container_callbacks(snapshots, context, cb);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XGameSaveEnumerateContainerInfo(count={count}) -> S_OK"
+        ));
+    }
     S_OK
 }
 }
@@ -1310,7 +1337,7 @@ pub unsafe extern "win64" fn win64_xgame_save_enumerate_container_info_by_name(
     callback: Option<XGameSaveContainerInfoCallback>,
 ) -> i32 {
     let Some(cb) = callback else {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveEnumerateContainerInfoByName", E_INVALIDARG);
     };
     let prefix = if container_name_prefix.is_null() {
         None
@@ -1319,16 +1346,26 @@ pub unsafe extern "win64" fn win64_xgame_save_enumerate_container_info_by_name(
         let Some(p) = (unsafe {
             read_cstr_bounded(container_name_prefix, XGAMESAVE_MAX_CONTAINER_NAME_LEN)
         }) else {
-            return E_GS_INVALID_CONTAINER_NAME;
+            return trace_gamesave_err(
+                "XGameSaveEnumerateContainerInfoByName",
+                E_GS_INVALID_CONTAINER_NAME,
+            );
         };
         Some(p)
     };
     let snapshots = match snapshot_containers(provider, prefix.as_deref(), false) {
         Ok(s) => s,
-        Err(hr) => return hr,
+        Err(hr) => return trace_gamesave_err("XGameSaveEnumerateContainerInfoByName", hr),
     };
+    let count = snapshots.len();
     // Lock is dropped before invoking the guest callback.
     invoke_container_callbacks(snapshots, context, cb);
+    if crate::trace::hle_trace_stderr_enabled() {
+        let prefix_len = prefix.as_ref().map_or(0, String::len);
+        crate::trace::record_hle_call(format!(
+            "XGameSaveEnumerateContainerInfoByName(prefix_len={prefix_len}, count={count}) -> S_OK"
+        ));
+    }
     S_OK
 }
 }
@@ -1345,29 +1382,35 @@ pub unsafe extern "win64" fn win64_xgame_save_create_container(
     container_context: *mut XGameSaveContainerHandle,
 ) -> i32 {
     if container_context.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveCreateContainer", E_POINTER);
     }
     // SAFETY: `container_context` is non-null and writable.
     unsafe {
         *container_context = std::ptr::null_mut();
     }
     if provider.is_null() {
-        return E_HANDLE;
+        return trace_gamesave_err("XGameSaveCreateContainer", E_HANDLE);
     }
     // SAFETY: validates bounded container name.
     let name = match unsafe { read_container_name(container_name) } {
         Ok(n) => n,
-        Err(hr) => return hr,
+        Err(hr) => return trace_gamesave_err("XGameSaveCreateContainer", hr),
     };
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(key) = guard.providers.get(&(provider as usize)).cloned() else {
-        return E_HANDLE;
+        return trace_gamesave_err("XGameSaveCreateContainer", E_HANDLE);
     };
     let id = guard.alloc_id();
+    let name_len = name.len();
     guard.containers.insert(id, ContainerState { key, name });
     // SAFETY: `container_context` is non-null and writable.
     unsafe {
         *container_context = id as XGameSaveContainerHandle;
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XGameSaveCreateContainer(name_len={name_len}) -> S_OK (handle={id:#x})"
+        ));
     }
     S_OK
 }
@@ -1399,11 +1442,11 @@ pub unsafe extern "win64" fn win64_xgame_save_enumerate_blob_info(
     callback: Option<XGameSaveBlobInfoCallback>,
 ) -> i32 {
     let Some(cb) = callback else {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveEnumerateBlobInfo", E_INVALIDARG);
     };
     let snapshots = match snapshot_blobs(container, None) {
         Ok(s) => s,
-        Err(hr) => return hr,
+        Err(hr) => return trace_gamesave_err("XGameSaveEnumerateBlobInfo", hr),
     };
     // Lock is dropped before invoking the guest callback.
     invoke_blob_callbacks(snapshots, context, cb);
@@ -1425,20 +1468,20 @@ pub unsafe extern "win64" fn win64_xgame_save_enumerate_blob_info_by_name(
     callback: Option<XGameSaveBlobInfoCallback>,
 ) -> i32 {
     let Some(cb) = callback else {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveEnumerateBlobInfoByName", E_INVALIDARG);
     };
     let prefix = if blob_name_prefix.is_null() {
         None
     } else {
         // SAFETY: scan bounded prefix string.
         let Some(p) = (unsafe { read_cstr_bounded(blob_name_prefix, MAX_BLOB_NAME_LEN) }) else {
-            return E_INVALIDARG;
+            return trace_gamesave_err("XGameSaveEnumerateBlobInfoByName", E_INVALIDARG);
         };
         Some(p)
     };
     let snapshots = match snapshot_blobs(container, prefix.as_deref()) {
         Ok(s) => s,
-        Err(hr) => return hr,
+        Err(hr) => return trace_gamesave_err("XGameSaveEnumerateBlobInfoByName", hr),
     };
     // Lock is dropped before invoking the guest callback.
     invoke_blob_callbacks(snapshots, context, cb);
@@ -1461,7 +1504,7 @@ pub unsafe extern "win64" fn win64_xgame_save_read_blob_data(
     blob_data: *mut XGameSaveBlob,
 ) -> i32 {
     if count_of_blobs.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveReadBlobData", E_POINTER);
     }
     // SAFETY: `count_of_blobs` is non-null and readable.
     let count = unsafe { std::ptr::read_unaligned(count_of_blobs) } as usize;
@@ -1480,11 +1523,19 @@ pub unsafe extern "win64" fn win64_xgame_save_read_blob_data(
             unsafe {
                 std::ptr::write_unaligned(count_of_blobs, 0);
             }
-            return hr;
+            return trace_gamesave_err("XGameSaveReadBlobData", hr);
         }
     };
     // SAFETY: packs into caller buffer only if `blobs_size >= required`.
-    unsafe { pack_blobs_into_buffer(&blobs, blobs_size, blob_data, count_of_blobs) }
+    let hr = unsafe { pack_blobs_into_buffer(&blobs, blobs_size, blob_data, count_of_blobs) };
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XGameSaveReadBlobData(count={}) -> {:#010x}",
+            blobs.len(),
+            hr as u32
+        ));
+    }
+    hr
 }
 }
 
@@ -1501,7 +1552,7 @@ pub unsafe extern "win64" fn win64_xgame_save_read_blob_data_async(
     async_block: *mut XAsyncBlock,
 ) -> i32 {
     if async_block.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveReadBlobDataAsync", E_POINTER);
     }
     // SAFETY: reads `count_of_blobs` entries from `blob_names`.
     let res =
@@ -1514,15 +1565,21 @@ pub unsafe extern "win64" fn win64_xgame_save_read_blob_data_async(
             (S_OK, encoded, required)
         }
         Err(E_GS_BLOB_NOT_FOUND) => (E_GS_BLOB_NOT_FOUND, Vec::new(), 0),
-        Err(hr) => return hr,
+        Err(hr) => return trace_gamesave_err("XGameSaveReadBlobDataAsync", hr),
     };
     // SAFETY: `async_block` is non-null and writable.
     if unsafe { init_async_block(async_block) }.is_none() {
-        return E_FAIL;
+        return trace_gamesave_err("XGameSaveReadBlobDataAsync", E_FAIL);
     }
     // SAFETY: `async_block` was initialized above.
     unsafe {
         complete_async_block_with_size(async_block, completion_hr, payload, required_size);
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XGameSaveReadBlobDataAsync(count={count_of_blobs}, completion_hr={:#010x}) -> S_OK",
+            completion_hr as u32
+        ));
     }
     S_OK
 }
@@ -1542,17 +1599,19 @@ pub unsafe extern "win64" fn win64_xgame_save_read_blob_data_result(
     count_of_blobs: *mut u32,
 ) -> i32 {
     if async_block.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveReadBlobDataResult", E_POINTER);
     }
     // SAFETY: caller guarantees `async_block` is valid.
     let Some(state) = (unsafe { lookup_async_block(async_block) }) else {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveReadBlobDataResult", E_INVALIDARG);
     };
     let (result, payload) = {
         let guard = state.status.lock().unwrap_or_else(|e| e.into_inner());
         match &*guard {
             AsyncStatus::Pending => return E_PENDING,
-            AsyncStatus::Canceled => return E_ABORT,
+            AsyncStatus::Canceled => {
+                return trace_gamesave_err("XGameSaveReadBlobDataResult", E_ABORT);
+            }
             AsyncStatus::Completed {
                 result, payload, ..
             } => (*result, payload.clone()),
@@ -1565,13 +1624,21 @@ pub unsafe extern "win64" fn win64_xgame_save_read_blob_data_result(
                 std::ptr::write_unaligned(count_of_blobs, 0);
             }
         }
-        return result;
+        return trace_gamesave_err("XGameSaveReadBlobDataResult", result);
     }
     let Some(blobs) = deserialize_blobs(&payload) else {
-        return E_FAIL;
+        return trace_gamesave_err("XGameSaveReadBlobDataResult", E_FAIL);
     };
     // SAFETY: packs into caller buffer only if `blobs_size >= required`.
-    unsafe { pack_blobs_into_buffer(&blobs, blobs_size, blob_data, count_of_blobs) }
+    let hr = unsafe { pack_blobs_into_buffer(&blobs, blobs_size, blob_data, count_of_blobs) };
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XGameSaveReadBlobDataResult(count={}) -> {:#010x}",
+            blobs.len(),
+            hr as u32
+        ));
+    }
+    hr
 }
 }
 
@@ -1587,14 +1654,14 @@ pub unsafe extern "win64" fn win64_xgame_save_create_update(
     update_context: *mut XGameSaveUpdateHandle,
 ) -> i32 {
     if update_context.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveCreateUpdate", E_POINTER);
     }
     // SAFETY: `update_context` is non-null and writable.
     unsafe {
         *update_context = std::ptr::null_mut();
     }
     if container.is_null() {
-        return E_HANDLE;
+        return trace_gamesave_err("XGameSaveCreateUpdate", E_HANDLE);
     }
     let display_name = if container_display_name.is_null() {
         None
@@ -1602,13 +1669,13 @@ pub unsafe extern "win64" fn win64_xgame_save_create_update(
         // SAFETY: scan bounded display name string.
         let Some(dn) = (unsafe { read_cstr_bounded(container_display_name, MAX_DISPLAY_NAME_LEN) })
         else {
-            return E_INVALIDARG;
+            return trace_gamesave_err("XGameSaveCreateUpdate", E_INVALIDARG);
         };
         Some(dn)
     };
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(c_state) = guard.containers.get(&(container as usize)) else {
-        return E_HANDLE;
+        return trace_gamesave_err("XGameSaveCreateUpdate", E_HANDLE);
     };
     let key = c_state.key.clone();
     let container_name = c_state.name.clone();
@@ -1660,31 +1727,31 @@ pub unsafe extern "win64" fn win64_xgame_save_submit_blob_write(
     byte_count: usize,
 ) -> i32 {
     if update_context.is_null() {
-        return E_HANDLE;
+        return trace_gamesave_err("XGameSaveSubmitBlobWrite", E_HANDLE);
     }
     if blob_name.is_null() {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveSubmitBlobWrite", E_INVALIDARG);
     }
     // SAFETY: scan bounded blob name string.
     let Some(name) = (unsafe { read_cstr_bounded(blob_name, MAX_BLOB_NAME_LEN) }) else {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveSubmitBlobWrite", E_INVALIDARG);
     };
     if name.is_empty() {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveSubmitBlobWrite", E_INVALIDARG);
     }
     if byte_count > 0 && data.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveSubmitBlobWrite", E_POINTER);
     }
     if byte_count > XGAMESAVE_MAX_UPDATE_SIZE_BYTES {
-        return E_GS_UPDATE_TOO_BIG;
+        return trace_gamesave_err("XGameSaveSubmitBlobWrite", E_GS_UPDATE_TOO_BIG);
     }
 
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(update) = guard.updates.get_mut(&(update_context as usize)) else {
-        return E_HANDLE;
+        return trace_gamesave_err("XGameSaveSubmitBlobWrite", E_HANDLE);
     };
     if update.submitted {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveSubmitBlobWrite", E_INVALIDARG);
     }
 
     let replaced_len = match update.ops.get(&name) {
@@ -1696,7 +1763,7 @@ pub unsafe extern "win64" fn win64_xgame_save_submit_blob_write(
         .saturating_sub(replaced_len)
         .saturating_add(byte_count);
     if projected > XGAMESAVE_MAX_UPDATE_SIZE_BYTES {
-        return E_GS_UPDATE_TOO_BIG;
+        return trace_gamesave_err("XGameSaveSubmitBlobWrite", E_GS_UPDATE_TOO_BIG);
     }
 
     let payload = if byte_count == 0 {
@@ -1721,24 +1788,24 @@ pub unsafe extern "win64" fn win64_xgame_save_submit_blob_delete(
     blob_name: *const u8,
 ) -> i32 {
     if update_context.is_null() {
-        return E_HANDLE;
+        return trace_gamesave_err("XGameSaveSubmitBlobDelete", E_HANDLE);
     }
     if blob_name.is_null() {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveSubmitBlobDelete", E_INVALIDARG);
     }
     // SAFETY: scan bounded blob name string.
     let Some(name) = (unsafe { read_cstr_bounded(blob_name, MAX_BLOB_NAME_LEN) }) else {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveSubmitBlobDelete", E_INVALIDARG);
     };
     if name.is_empty() {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveSubmitBlobDelete", E_INVALIDARG);
     }
     let mut guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(update) = guard.updates.get_mut(&(update_context as usize)) else {
-        return E_HANDLE;
+        return trace_gamesave_err("XGameSaveSubmitBlobDelete", E_HANDLE);
     };
     if update.submitted {
-        return E_INVALIDARG;
+        return trace_gamesave_err("XGameSaveSubmitBlobDelete", E_INVALIDARG);
     }
     update.ops.insert(name, PendingBlobOp::Delete);
     S_OK
@@ -1750,7 +1817,14 @@ nyxia_guest_fn! {
 pub extern "win64" fn win64_xgame_save_submit_update(
     update_context: XGameSaveUpdateHandle,
 ) -> i32 {
-    commit_update(update_context)
+    let hr = commit_update(update_context);
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XGameSaveSubmitUpdate(handle={:#x}) -> {:#010x}",
+            update_context as usize, hr as u32
+        ));
+    }
+    hr
 }
 }
 
@@ -1765,19 +1839,25 @@ pub unsafe extern "win64" fn win64_xgame_save_submit_update_async(
     async_block: *mut XAsyncBlock,
 ) -> i32 {
     if async_block.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveSubmitUpdateAsync", E_POINTER);
     }
     if update_context.is_null() {
-        return E_HANDLE;
+        return trace_gamesave_err("XGameSaveSubmitUpdateAsync", E_HANDLE);
     }
     // SAFETY: `async_block` is non-null and writable.
     if unsafe { init_async_block(async_block) }.is_none() {
-        return E_FAIL;
+        return trace_gamesave_err("XGameSaveSubmitUpdateAsync", E_FAIL);
     }
     let hr = commit_update(update_context);
     // SAFETY: `async_block` was initialized above.
     unsafe {
         complete_async_block(async_block, hr, Vec::new());
+    }
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XGameSaveSubmitUpdateAsync(handle={:#x}, completion_hr={:#010x}) -> S_OK",
+            update_context as usize, hr as u32
+        ));
     }
     S_OK
 }
@@ -1793,10 +1873,17 @@ pub unsafe extern "win64" fn win64_xgame_save_submit_update_result(
     async_block: *mut XAsyncBlock,
 ) -> i32 {
     if async_block.is_null() {
-        return E_POINTER;
+        return trace_gamesave_err("XGameSaveSubmitUpdateResult", E_POINTER);
     }
     // SAFETY: delegates to `win64_xasync_get_status`.
-    unsafe { win64_xasync_get_status(async_block, false) }
+    let hr = unsafe { win64_xasync_get_status(async_block, false) };
+    if crate::trace::hle_trace_stderr_enabled() {
+        crate::trace::record_hle_call(format!(
+            "XGameSaveSubmitUpdateResult() -> {:#010x}",
+            hr as u32
+        ));
+    }
+    hr
 }
 }
 
