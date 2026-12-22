@@ -6,10 +6,11 @@ use super::async_ops::{
 };
 use super::common::{
     E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_XGAME_PROVIDER, IID_XGAMESAVE_PROVIDER,
-    IID_XNETWORKING_PROVIDER, IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER, IID_XSYSTEM_PROVIDER,
-    IID_XUSER_DEVICE, IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER, PROVIDER_XASYNC, PROVIDER_XGAME,
-    PROVIDER_XGAMESAVE, PROVIDER_XNETWORKING, PROVIDER_XPERSISTENT_LOCAL_STORAGE, PROVIDER_XSYSTEM,
-    PROVIDER_XUSER, PROVIDER_XUSER_DEVICE, S_OK, format_mixed_endian_guid,
+    IID_XNETWORKING_PROVIDER, IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER, IID_XSTORE_DURABLES,
+    IID_XSTORE_PROVIDER, IID_XSYSTEM_PROVIDER, IID_XUSER_DEVICE, IID_XUSER_GAMERTAG,
+    IID_XUSER_PROVIDER, PROVIDER_XASYNC, PROVIDER_XGAME, PROVIDER_XGAMESAVE, PROVIDER_XNETWORKING,
+    PROVIDER_XPERSISTENT_LOCAL_STORAGE, PROVIDER_XSTORE, PROVIDER_XSYSTEM, PROVIDER_XUSER,
+    PROVIDER_XUSER_DEVICE, S_OK, format_mixed_endian_guid,
 };
 use super::provider_async::{XAsyncProviderObject, xasync_provider_vtbl};
 use super::provider_gamesave::{
@@ -34,6 +35,28 @@ use super::provider_storage::{
     win64_xpersistent_local_storage_prompt_user_for_space_async,
     win64_xpersistent_local_storage_prompt_user_for_space_result,
     xpersistent_local_storage_provider_vtbl,
+};
+use super::provider_store::{
+    XStoreProviderObject, win64_xstore_acquire_license_for_durables_async,
+    win64_xstore_acquire_license_for_durables_result,
+    win64_xstore_acquire_license_for_package_async,
+    win64_xstore_acquire_license_for_package_result, win64_xstore_close_context_handle,
+    win64_xstore_close_license_handle, win64_xstore_close_products_query_handle,
+    win64_xstore_create_context, win64_xstore_enumerate_products_query,
+    win64_xstore_is_license_valid, win64_xstore_products_query_has_more_pages,
+    win64_xstore_products_query_next_page_async, win64_xstore_products_query_next_page_result,
+    win64_xstore_query_addon_licenses_async, win64_xstore_query_addon_licenses_result,
+    win64_xstore_query_addon_licenses_result_count, win64_xstore_query_associated_products_async,
+    win64_xstore_query_associated_products_result, win64_xstore_query_entitled_products_async,
+    win64_xstore_query_entitled_products_result,
+    win64_xstore_query_game_and_dlc_package_updates_async,
+    win64_xstore_query_game_and_dlc_package_updates_result,
+    win64_xstore_query_game_and_dlc_package_updates_result_count,
+    win64_xstore_query_game_license_async, win64_xstore_query_game_license_result,
+    win64_xstore_query_product_for_current_game_async,
+    win64_xstore_query_product_for_current_game_result, win64_xstore_register_game_license_changed,
+    win64_xstore_register_package_license_lost, win64_xstore_unregister_game_license_changed,
+    win64_xstore_unregister_package_license_lost, xstore_provider_vtbl,
 };
 use super::provider_user::{
     XUserGamertagSubObject, XUserProviderObject, xuser_gamertag_provider_vtbl, xuser_provider_vtbl,
@@ -181,6 +204,18 @@ pub unsafe extern "win64" fn win64_query_api_impl(
         {
             let obj = Box::new(XGameSaveProviderObject {
                 lp_vtbl: xgame_save_provider_vtbl(),
+                refcount: AtomicU32::new(1),
+            });
+            Box::into_raw(obj) as *mut c_void
+        }
+        (PROVIDER_XSTORE, iid)
+            if iid == IID_XSTORE_PROVIDER
+                || iid == IID_XSTORE_DURABLES
+                || iid == PROVIDER_XSTORE
+                || iid == IID_IUNKNOWN =>
+        {
+            let obj = Box::new(XStoreProviderObject {
+                lp_vtbl: xstore_provider_vtbl(),
                 refcount: AtomicU32::new(1),
             });
             Box::into_raw(obj) as *mut c_void
@@ -577,6 +612,162 @@ pub fn register_gdk_exports(registry: &mut ExportRegistry) {
         gdk,
         "XGameSaveSubmitUpdateResult",
         win64_xgame_save_submit_update_result as *const () as usize,
+    );
+
+    registry.register_fn(
+        gdk,
+        "XStoreCreateContext",
+        win64_xstore_create_context as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreCloseContextHandle",
+        win64_xstore_close_context_handle as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryAssociatedProductsAsync",
+        win64_xstore_query_associated_products_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryAssociatedProductsResult",
+        win64_xstore_query_associated_products_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryEntitledProductsAsync",
+        win64_xstore_query_entitled_products_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryEntitledProductsResult",
+        win64_xstore_query_entitled_products_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryProductForCurrentGameAsync",
+        win64_xstore_query_product_for_current_game_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryProductForCurrentGameResult",
+        win64_xstore_query_product_for_current_game_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreEnumerateProductsQuery",
+        win64_xstore_enumerate_products_query as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreProductsQueryHasMorePages",
+        win64_xstore_products_query_has_more_pages as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreProductsQueryNextPageAsync",
+        win64_xstore_products_query_next_page_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreProductsQueryNextPageResult",
+        win64_xstore_products_query_next_page_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreCloseProductsQueryHandle",
+        win64_xstore_close_products_query_handle as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreAcquireLicenseForPackageAsync",
+        win64_xstore_acquire_license_for_package_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreAcquireLicenseForPackageResult",
+        win64_xstore_acquire_license_for_package_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreIsLicenseValid",
+        win64_xstore_is_license_valid as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreCloseLicenseHandle",
+        win64_xstore_close_license_handle as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryGameLicenseAsync",
+        win64_xstore_query_game_license_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryGameLicenseResult",
+        win64_xstore_query_game_license_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryAddOnLicensesAsync",
+        win64_xstore_query_addon_licenses_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryAddOnLicensesResultCount",
+        win64_xstore_query_addon_licenses_result_count as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryAddOnLicensesResult",
+        win64_xstore_query_addon_licenses_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryGameAndDlcPackageUpdatesAsync",
+        win64_xstore_query_game_and_dlc_package_updates_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryGameAndDlcPackageUpdatesResultCount",
+        win64_xstore_query_game_and_dlc_package_updates_result_count as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreQueryGameAndDlcPackageUpdatesResult",
+        win64_xstore_query_game_and_dlc_package_updates_result as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreRegisterGameLicenseChanged",
+        win64_xstore_register_game_license_changed as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreUnregisterGameLicenseChanged",
+        win64_xstore_unregister_game_license_changed as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreRegisterPackageLicenseLost",
+        win64_xstore_register_package_license_lost as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreUnregisterPackageLicenseLost",
+        win64_xstore_unregister_package_license_lost as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreAcquireLicenseForDurablesAsync",
+        win64_xstore_acquire_license_for_durables_async as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XStoreAcquireLicenseForDurablesResult",
+        win64_xstore_acquire_license_for_durables_result as *const () as usize,
     );
 
     crate::xaudio2::register_xaudio2_exports(registry);
