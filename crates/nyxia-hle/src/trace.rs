@@ -19,6 +19,10 @@ pub const HLE_PROCESS_EXIT_TRACE_LIMIT: usize = 16;
 pub const HLE_EXCEPTION_TRACE_LIMIT: usize = 16;
 /// Maximum number of GameCore `XMem` call traces recorded per [`clear_hle_trace`] epoch.
 pub const HLE_XMEM_TRACE_LIMIT: usize = 32;
+/// Maximum number of non-BCPack `IDStorageQueueX` request failures traced per [`clear_hle_trace`] epoch.
+pub const HLE_DSTORAGE_FAILURE_TRACE_LIMIT: usize = 64;
+/// Maximum number of `IDStorageQueueX` BCPack `E_NOTIMPL` failures traced per [`clear_hle_trace`] epoch.
+pub const HLE_DSTORAGE_BCPACK_TRACE_LIMIT: usize = 16;
 
 /// Independent capped-trace category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,9 +39,13 @@ pub enum HleTraceCategory {
     Exception,
     /// GameCore `XMem` physical/virtual memory calls.
     Xmem,
+    /// Non-BCPack `IDStorageQueueX` per-request failure diagnostics.
+    DStorageFailure,
+    /// `IDStorageQueueX` BCPack `E_NOTIMPL` per-request failure diagnostics.
+    DStorageBcpackFailure,
 }
 
-const HLE_TRACE_CATEGORY_COUNT: usize = 6;
+const HLE_TRACE_CATEGORY_COUNT: usize = 8;
 
 static HLE_TRACE_STDERR: AtomicBool = AtomicBool::new(false);
 static HLE_CAPPED_TRACE_COUNTS: [AtomicUsize; HLE_TRACE_CATEGORY_COUNT] =
@@ -53,6 +61,8 @@ const fn trace_category_limit(category: HleTraceCategory) -> usize {
         HleTraceCategory::ProcessExit => HLE_PROCESS_EXIT_TRACE_LIMIT,
         HleTraceCategory::Exception => HLE_EXCEPTION_TRACE_LIMIT,
         HleTraceCategory::Xmem => HLE_XMEM_TRACE_LIMIT,
+        HleTraceCategory::DStorageFailure => HLE_DSTORAGE_FAILURE_TRACE_LIMIT,
+        HleTraceCategory::DStorageBcpackFailure => HLE_DSTORAGE_BCPACK_TRACE_LIMIT,
     }
 }
 
@@ -200,6 +210,14 @@ mod tests {
             (HleTraceCategory::ProcessExit, HLE_PROCESS_EXIT_TRACE_LIMIT),
             (HleTraceCategory::Exception, HLE_EXCEPTION_TRACE_LIMIT),
             (HleTraceCategory::Xmem, HLE_XMEM_TRACE_LIMIT),
+            (
+                HleTraceCategory::DStorageFailure,
+                HLE_DSTORAGE_FAILURE_TRACE_LIMIT,
+            ),
+            (
+                HleTraceCategory::DStorageBcpackFailure,
+                HLE_DSTORAGE_BCPACK_TRACE_LIMIT,
+            ),
         ];
 
         // Disabled tracing never grants a slot and never consumes budget.
@@ -234,6 +252,18 @@ mod tests {
         assert!(should_trace_capped(HleTraceCategory::ProcessExit));
         assert!(should_trace_capped(HleTraceCategory::Exception));
         assert!(should_trace_capped(HleTraceCategory::Xmem));
+        assert!(should_trace_capped(HleTraceCategory::DStorageFailure));
+        assert!(should_trace_capped(HleTraceCategory::DStorageBcpackFailure));
+
+        // Exhausting BCPack failures must not starve general DirectStorage failure traces.
+        clear_hle_trace();
+        for _ in 0..HLE_DSTORAGE_BCPACK_TRACE_LIMIT {
+            assert!(should_trace_capped(HleTraceCategory::DStorageBcpackFailure));
+        }
+        assert!(!should_trace_capped(
+            HleTraceCategory::DStorageBcpackFailure
+        ));
+        assert!(should_trace_capped(HleTraceCategory::DStorageFailure));
 
         // Exhausting high-frequency does not affect the others.
         clear_hle_trace();

@@ -81,7 +81,7 @@ struct XMemAllocationRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PhysicalPageIoError {
     /// A referenced PFN was zero, never allocated, or already freed.
-    InvalidPfn,
+    InvalidPfn(u64),
     /// The PFN array was too short for `byte_offset + len` (or arithmetic overflowed).
     OutOfBounds,
     /// The host OS failed to allocate physical backing memory.
@@ -260,7 +260,7 @@ pub(crate) fn write_physical_pages(
         for &pfn in &pfns[start_page..end_page] {
             let entry = guard
                 .lookup_pfn(pfn)
-                .ok_or(PhysicalPageIoError::InvalidPfn)?;
+                .ok_or(PhysicalPageIoError::InvalidPfn(pfn))?;
             out.push(entry);
         }
         out
@@ -318,7 +318,7 @@ pub(crate) fn read_physical_pages(
         for &pfn in &pfns[start_page..end_page] {
             let entry = guard
                 .lookup_pfn(pfn)
-                .ok_or(PhysicalPageIoError::InvalidPfn)?;
+                .ok_or(PhysicalPageIoError::InvalidPfn(pfn))?;
             out.push(entry);
         }
         out
