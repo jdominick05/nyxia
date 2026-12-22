@@ -9,7 +9,8 @@ use gantry_host_api::resource::{BufferUsage, GpuAddress};
 use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu};
 
 use crate::command_signature::{
-    ID3D12CommandSignature, IndirectArgumentDesc, is_live_command_signature,
+    ID3D12CommandSignature, IndirectArgumentDesc, XBOX_EXT_105_ARGS_BYTES,
+    is_live_command_signature,
 };
 use crate::resource::{ID3D12Resource, ResourceHandle, ResourceInner, is_active_resource};
 use crate::trace::{
@@ -20,7 +21,8 @@ use crate::trace::{
     trace_cmdlist_execute_indirect_xbox_ext,
 };
 use crate::types::{
-    D3D12_INDEX_BUFFER_VIEW, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_VERTEX_BUFFER_VIEW,
+    D3D12_INDEX_BUFFER_VIEW, D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_VERTEX_BUFFER_VIEW,
 };
 
 use super::draws::{
@@ -46,6 +48,19 @@ const MAX_MULTI_ARG_EXPAND_COMMANDS: u32 = 4096;
 
 /// Defensive upper bound (16 MiB) on bytes snapshotted for CPU-expanded multi-argument signatures.
 const MAX_MULTI_ARG_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Returns `true` only for the supported 12-byte Xbox-origin extended indirect action (`0x69`),
+/// which carries a standard `(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ)` compute
+/// indirect dispatch payload. Every other extended discriminant or byte size fails closed.
+#[inline]
+const fn is_xbox_ext_compute_dispatch(desc: IndirectArgumentDesc) -> bool {
+    matches!(
+        desc,
+        IndirectArgumentDesc::XboxExtAction { ty, byte_size }
+            if ty == D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105
+                && byte_size == XBOX_EXT_105_ARGS_BYTES
+    )
+}
 
 #[inline]
 fn classify_action_kind(desc: IndirectArgumentDesc) -> ExecuteIndirectActionKind {
@@ -344,13 +359,13 @@ fn execute_single_arg_graphics(
 
 fn execute_single_arg_dispatch(
     obj: &ID3D12GraphicsCommandList,
+    action_kind: ExecuteIndirectActionKind,
     byte_stride: u32,
     max_command_count: u32,
     arg: &ResolvedIndirectBuffer<'_>,
     count: Option<&ResolvedIndirectBuffer<'_>>,
 ) {
     let has_count_buffer = count.is_some();
-    let action_kind = ExecuteIndirectActionKind::Dispatch;
     let host = &*obj.state.host;
     let mut rec = obj
         .state
@@ -565,14 +580,16 @@ fn execute_multi_arg_cpu_expanded(
     arg_host_off: u64,
     required_span: u64,
 ) {
-    let is_compute = matches!(terminal, IndirectArgumentDesc::Dispatch);
+    let is_compute = matches!(terminal, IndirectArgumentDesc::Dispatch)
+        || is_xbox_ext_compute_dispatch(terminal);
     if !matches!(
         terminal,
         IndirectArgumentDesc::Draw
             | IndirectArgumentDesc::DrawIndexed
             | IndirectArgumentDesc::Dispatch
             | IndirectArgumentDesc::DispatchMesh
-    ) {
+    ) && !is_xbox_ext_compute_dispatch(terminal)
+    {
         reject_indirect(
             action_kind,
             "unsupported_terminal",
@@ -907,7 +924,11 @@ fn execute_multi_arg_cpu_expanded(
                     }
                     cursor += 20;
                 }
-                IndirectArgumentDesc::Dispatch => {
+                IndirectArgumentDesc::Dispatch
+                | IndirectArgumentDesc::XboxExtAction {
+                    ty: D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
+                    byte_size: XBOX_EXT_105_ARGS_BYTES,
+                } => {
                     let (Some(x), Some(y), Some(z)) = (
                         read_u32_le(&snapshot, cursor),
                         read_u32_le(&snapshot, cursor + 4),
@@ -1303,7 +1324,9 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
 
     // 8. Unsupported terminal actions fail closed with bounded telemetry before any GPU/state touch.
     match terminal {
-        IndirectArgumentDesc::XboxExtAction { ty, .. } => {
+        IndirectArgumentDesc::XboxExtAction { ty, .. }
+            if !is_xbox_ext_compute_dispatch(terminal) =>
+        {
             record_execute_indirect_rejected(ExecuteIndirectActionKind::XboxExt);
             trace_cmdlist_execute_indirect_xbox_ext(ty, max_command_count, has_count_buffer);
             return;
@@ -1527,6 +1550,17 @@ pub(super) unsafe extern "win64" fn cmd_execute_indirect(
         IndirectArgumentDesc::Dispatch => {
             execute_single_arg_dispatch(
                 obj,
+                ExecuteIndirectActionKind::Dispatch,
+                sig.byte_stride,
+                max_command_count,
+                &resolved_arg,
+                resolved_count.as_ref(),
+            );
+        }
+        desc if is_xbox_ext_compute_dispatch(desc) => {
+            execute_single_arg_dispatch(
+                obj,
+                ExecuteIndirectActionKind::XboxExt,
                 sig.byte_stride,
                 max_command_count,
                 &resolved_arg,
