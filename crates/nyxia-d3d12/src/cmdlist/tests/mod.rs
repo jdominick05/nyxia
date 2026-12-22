@@ -1,4 +1,5 @@
 mod indirect_tests;
+mod xbox_slots_tests;
 
 use super::barriers::{
     cmd_resource_barrier, decode_d3d12_plane, decode_d3d12_subresource, single_texture_subresource,
@@ -845,6 +846,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         scissors: Vec::new(),
         stencil_ref: None,
         blend_factor: None,
+        depth_bounds: None,
         vertex_buffers: Vec::new(),
         guest_vertex_buffers: BTreeMap::new(),
         index_buffer: None,
@@ -1023,6 +1025,8 @@ struct ReplayTestHost {
     table_calls: Mutex<Vec<(CommandListId, u32, Vec<DescriptorRange>)>>,
     captured_copies: Mutex<Vec<(BufferTextureCopy, Vec<u8>)>>,
     captured_readbacks: Mutex<Vec<BufferTextureCopy>>,
+    captured_texture_copies: Mutex<Vec<TextureCopy>>,
+    captured_depth_bounds: Mutex<Vec<(CommandListId, f32, f32)>>,
     allow_deferred_waits: AtomicBool,
     deferred_waits: Mutex<Vec<(FenceId, u64)>>,
     import_align: Mutex<Option<u64>>,
@@ -1055,6 +1059,8 @@ impl ReplayTestHost {
             table_calls: Mutex::new(Vec::new()),
             captured_copies: Mutex::new(Vec::new()),
             captured_readbacks: Mutex::new(Vec::new()),
+            captured_texture_copies: Mutex::new(Vec::new()),
+            captured_depth_bounds: Mutex::new(Vec::new()),
             allow_deferred_waits: AtomicBool::new(false),
             deferred_waits: Mutex::new(Vec::new()),
             import_align: Mutex::new(None),
@@ -1075,6 +1081,12 @@ impl ReplayTestHost {
     fn with_dynamic_om_features(mut self) -> Self {
         self.features.blend_factor = true;
         self.features.stencil_reference = true;
+        self.features.depth_bounds = true;
+        self
+    }
+
+    fn with_depth_bounds_feature(mut self, enabled: bool) -> Self {
+        self.features.depth_bounds = enabled;
         self
     }
 
@@ -1308,6 +1320,10 @@ impl HostGpu for ReplayTestHost {
     }
     fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
         self.inner.copy_texture(list, copy)?;
+        self.captured_texture_copies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(*copy);
         self.record(list, "copy_texture");
         Ok(())
     }
@@ -1395,6 +1411,23 @@ impl HostGpu for ReplayTestHost {
             return Err(GpuError::Unsupported("stencil reference"));
         }
         self.record(list, "set_stencil_reference");
+        Ok(())
+    }
+    fn set_depth_bounds(
+        &self,
+        list: CommandListId,
+        min_depth: f32,
+        max_depth: f32,
+    ) -> GpuResult<()> {
+        if !self.features.depth_bounds {
+            return Err(GpuError::Unsupported("depth bounds"));
+        }
+        gantry_host_api::pipeline::check_depth_bounds_range(min_depth, max_depth)?;
+        self.captured_depth_bounds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((list, min_depth, max_depth));
+        self.record(list, "set_depth_bounds");
         Ok(())
     }
     fn bind_graphics_pipeline(
