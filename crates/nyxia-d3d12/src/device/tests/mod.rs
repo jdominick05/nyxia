@@ -4004,7 +4004,7 @@ fn graphics_pso_sanitizes_stencil_and_forwards_subgroup_sizes() {
     let PipelineKind::Graphics(tmpl) = &pso.state.kind else {
         panic!("expected graphics pipeline");
     };
-    assert_eq!(tmpl.vertex_subgroup_size, Some(64));
+    assert_eq!(tmpl.effective_vertex_subgroup_size(), Some(64));
     assert_eq!(tmpl.fragment_subgroup_size, Some(64));
     tmpl.get_or_create(dyn_host.as_ref(), PrimitiveTopology::TriangleStrip)
         .expect("lazy strip variant");
@@ -13934,7 +13934,7 @@ fn augmented_root_signature_ex_fallback_space_collision_and_drop_cleanup() {
         raster: gantry_host_api::pipeline::RasterState::default(),
         sample_count: 1,
         base_topology: gantry_host_api::pipeline::PrimitiveTopology::TriangleList,
-        vertex_subgroup_size: None,
+        vertex_subgroup_size: Mutex::new(None),
         fragment_subgroup_size: None,
         variants: Mutex::new(HashMap::new()),
     };

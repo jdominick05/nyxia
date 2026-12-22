@@ -762,3 +762,80 @@ pub(crate) fn trace_pso_stream_reject(detail: &PsoStreamRejectDetail) {
     let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
     emit_pso_stream_reject_with(seen, detail, |l| eprintln!("{l}"));
 }
+
+/// Process-wide cap for `pso_vertex_subgroup_fallback` trace lines.
+pub const PSO_VERTEX_SUBGROUP_FALLBACK_TRACE_CAP: u32 = 16;
+
+static VERTEX_SUBGROUP_FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Increment the process-wide counter for graphics PSOs that fell back from an
+/// unsupported explicit vertex subgroup size to host default width, returning
+/// the new cumulative count.
+pub fn record_vertex_subgroup_fallback() -> u64 {
+    VERTEX_SUBGROUP_FALLBACK_COUNT
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1)
+}
+
+/// Return the cumulative number of graphics PSOs that fell back from an
+/// unsupported explicit vertex subgroup size to host default width.
+#[must_use]
+pub fn vertex_subgroup_fallback_count() -> u64 {
+    VERTEX_SUBGROUP_FALLBACK_COUNT.load(Ordering::Relaxed)
+}
+
+/// Pure single-line, address-free formatter for a vertex subgroup-size fallback event.
+#[must_use]
+pub fn format_pso_vertex_subgroup_fallback_trace(
+    requested_vs_sg: u32,
+    ps_sg: Option<u32>,
+    count: u64,
+) -> String {
+    match ps_sg {
+        Some(ps) => format!(
+            "[nyxia-d3d12] pso_vertex_subgroup_fallback requested_vs_sg={requested_vs_sg} ps_sg={ps} count={count}"
+        ),
+        None => format!(
+            "[nyxia-d3d12] pso_vertex_subgroup_fallback requested_vs_sg={requested_vs_sg} ps_sg=none count={count}"
+        ),
+    }
+}
+
+pub(crate) fn emit_pso_vertex_subgroup_fallback_with(
+    budget: &AtomicU32,
+    cap: u32,
+    requested_vs_sg: u32,
+    ps_sg: Option<u32>,
+    count: u64,
+    emit: impl FnOnce(String),
+) -> bool {
+    if !take_saturating_trace_budget(budget, cap) {
+        return false;
+    }
+    emit(format_pso_vertex_subgroup_fallback_trace(
+        requested_vs_sg,
+        ps_sg,
+        count,
+    ));
+    true
+}
+
+/// Emit one capped, address-free `pso_vertex_subgroup_fallback` trace line when
+/// `NYXIA_TRACE_D3D12` is enabled (first [`PSO_VERTEX_SUBGROUP_FALLBACK_TRACE_CAP`]
+/// occurrences per process).
+///
+/// The disabled path returns immediately before formatting, touching atomics, or allocating.
+pub fn trace_pso_vertex_subgroup_fallback(requested_vs_sg: u32, ps_sg: Option<u32>, count: u64) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    let _ = emit_pso_vertex_subgroup_fallback_with(
+        &EMITTED,
+        PSO_VERTEX_SUBGROUP_FALLBACK_TRACE_CAP,
+        requested_vs_sg,
+        ps_sg,
+        count,
+        |line| eprintln!("{line}"),
+    );
+}

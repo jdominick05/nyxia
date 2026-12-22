@@ -46,6 +46,7 @@ pub mod session_host;
 pub mod shader;
 pub mod shader_cache;
 pub mod shader_disk_cache;
+pub(crate) mod spirv_rt_adapt;
 pub mod trace;
 pub mod types;
 pub mod xbox_device;
