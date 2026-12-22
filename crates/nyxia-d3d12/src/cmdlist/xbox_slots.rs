@@ -5,7 +5,8 @@ use crate::trace::{d3d12_trace_enabled, trace_xbox_copymem};
 use gantry_host_api::command::{Barrier, BufferCopy, BufferRange};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::barriers::{
     xbox_cmdlist_ext_slot_71, xbox_cmdlist_ext_slot_72, xbox_cmdlist_ext_slot_73,
@@ -396,6 +397,7 @@ macro_rules! xbox_cmdlist_discovery_stub {
     ($name:ident, $index:expr) => {
         nyxia_guest_fn! {
         /// Traced `E_NOTIMPL` discovery stub that never dereferences its arguments.
+        #[inline(never)]
         pub(super) unsafe extern "win64" fn $name(
             this: *mut c_void,
             arg1: usize,
@@ -1053,6 +1055,126 @@ pub(super) const fn xbox_cmdlist_tail_slots() -> XboxCmdlistTailVtbl {
     }
 }
 
+/// Minimum per-slot call count before emitting power-of-two periodic aggregate summaries.
+const XBOX_EXT_SLOT_SUMMARY_MIN_CALLS: u64 = 64;
+
+/// Maximum number of per-slot entries included in one formatted summary line.
+const XBOX_EXT_SLOT_SUMMARY_MAX_ENTRIES: usize = 24;
+
+/// Stack frames skipped by `RtlCaptureStackBackTrace` inside [`capture_caller_address`] when
+/// invoked from `trace_xbox_cmdlist_ext_slot` inside an `xbox_ext_slot_*` discovery stub so the
+/// captured return address identifies the caller outside the discovery stub:
+/// `0` = `capture_caller_address`, `1` = `trace_xbox_cmdlist_ext_slot`, `2` = `xbox_ext_slot_*`,
+/// `3` = external caller of the discovery stub.
+#[cfg(windows)]
+const STUB_CALLER_FRAMES_TO_SKIP: u32 = 3;
+
+/// Point-in-time invocation statistics for one Xbox graphics command-list discovery slot
+/// (`60..=255`).
+///
+/// # Privacy
+///
+/// `first_caller` and `first_args` carry raw in-process address and register values intended for
+/// local stderr diagnostics only. Never persist raw addresses into external compatibility reports
+/// or boot-summary JSON without sanitization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XboxExtSlotStat {
+    /// Vtable slot index in `60..=255`.
+    pub slot: u32,
+    /// Total number of discovery stub invocations recorded for this slot.
+    pub calls: u64,
+    /// First caller return address captured outside the discovery stub on Windows, or `0` on
+    /// non-Windows targets (or when stack capture fails).
+    pub first_caller: usize,
+    /// First three raw register arguments (`arg1`, `arg2`, `arg3`) observed on the first call.
+    pub first_args: [usize; 3],
+}
+
+/// Lock-free per-slot counters and first-hit metadata for discovery slots `60..=255`.
+pub(super) struct XboxExtSlotTable {
+    hit_mask: [AtomicU64; 4],
+    call_counts: [AtomicU64; XBOX_CMDLIST_EXT_SLOT_COUNT],
+    first_callers: [AtomicUsize; XBOX_CMDLIST_EXT_SLOT_COUNT],
+    first_args: [[AtomicUsize; 3]; XBOX_CMDLIST_EXT_SLOT_COUNT],
+}
+
+impl XboxExtSlotTable {
+    const fn new() -> Self {
+        Self {
+            hit_mask: [const { AtomicU64::new(0) }; 4],
+            call_counts: [const { AtomicU64::new(0) }; XBOX_CMDLIST_EXT_SLOT_COUNT],
+            first_callers: [const { AtomicUsize::new(0) }; XBOX_CMDLIST_EXT_SLOT_COUNT],
+            first_args: [const {
+                [
+                    AtomicUsize::new(0),
+                    AtomicUsize::new(0),
+                    AtomicUsize::new(0),
+                ]
+            }; XBOX_CMDLIST_EXT_SLOT_COUNT],
+        }
+    }
+}
+
+/// Process-wide lock-free counters and first-hit metadata for discovery slots `60..=255`.
+static XBOX_EXT_SLOT_TABLE: XboxExtSlotTable = XboxExtSlotTable::new();
+
+/// Trace lines produced by one discovery stub recording step (empty when tracing is disabled).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct XboxExtSlotTraceOutput {
+    pub(super) first_hit_line: Option<String>,
+    pub(super) summary_line: Option<String>,
+}
+
+/// Convert a discovery slot index (`60..=255`) into a bounded `0..196` table index.
+fn xbox_cmdlist_ext_slot_index(slot: u32) -> Option<usize> {
+    let index = slot.checked_sub(XBOX_CMDLIST_EXT_BASE_SLOT)? as usize;
+    (index < XBOX_CMDLIST_EXT_SLOT_COUNT).then_some(index)
+}
+
+/// Return `true` when `new_count` should trigger a periodic aggregate summary under
+/// `NYXIA_TRACE_D3D12` (powers of two starting at `64`: `64`, `128`, `256`, ...).
+pub(super) fn should_emit_periodic_summary(new_count: u64) -> bool {
+    new_count >= XBOX_EXT_SLOT_SUMMARY_MIN_CALLS && new_count.is_power_of_two()
+}
+
+/// Capture the return address of the caller outside an Xbox command-list discovery stub.
+///
+/// Called at most once per slot (gated behind the winning `HIT_MASK` claim), so hot-path calls
+/// `2..N` never walk the stack. Returns `0` on non-Windows targets or when capture fails.
+#[cfg(windows)]
+#[inline(never)]
+fn capture_caller_address() -> usize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn RtlCaptureStackBackTrace(
+            frames_to_skip: u32,
+            frames_to_capture: u32,
+            back_trace: *mut *mut c_void,
+            back_trace_hash: *mut u32,
+        ) -> u16;
+    }
+
+    let mut frame: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `frame` is a valid, aligned 1-element out-buffer matching
+    // `frames_to_capture = 1`, and `back_trace_hash` is optional (NULL).
+    let captured = unsafe {
+        RtlCaptureStackBackTrace(
+            STUB_CALLER_FRAMES_TO_SKIP,
+            1,
+            &mut frame,
+            std::ptr::null_mut(),
+        )
+    };
+    if captured == 1 { frame as usize } else { 0 }
+}
+
+/// Cross-platform fallback returning `0` on non-Windows targets.
+#[cfg(not(windows))]
+#[inline(never)]
+fn capture_caller_address() -> usize {
+    0
+}
+
 /// Format one bounded graphics-command-list discovery slot trace line.
 ///
 /// Pure and allocation-bounded to the returned `String`: performs no environment read, no
@@ -1067,14 +1189,103 @@ pub fn format_xbox_cmdlist_ext_slot_trace(
     arg2: usize,
     arg3: usize,
 ) -> Option<String> {
-    let index = slot.checked_sub(XBOX_CMDLIST_EXT_BASE_SLOT)?;
-    if index as usize >= XBOX_CMDLIST_EXT_SLOT_COUNT {
-        return None;
-    }
+    let _index = xbox_cmdlist_ext_slot_index(slot)?;
     Some(format!(
         "[nyxia-d3d12] ID3D12GraphicsCommandList.ext_slot[{slot}] (this={this:p}, a1={arg1:#x}, a2={arg2:#x}, a3={arg3:#x}) -> hr={}",
         crate::trace::format_hr(E_NOTIMPL)
     ))
+}
+
+/// Return a point-in-time snapshot of all invoked Xbox command-list discovery slots (`60..=255`).
+///
+/// Only slots with `calls > 0` are included. Results are sorted descending by
+/// [`XboxExtSlotStat::calls`], breaking ties ascending by [`XboxExtSlotStat::slot`].
+///
+/// # Privacy
+///
+/// Returned entries contain raw in-process `first_caller` and `first_args` values intended for
+/// local diagnostics only; do **not** persist raw addresses into external reports or boot-summary
+/// JSON without sanitization.
+#[must_use]
+pub fn snapshot_xbox_cmdlist_ext_slot_stats() -> Vec<XboxExtSlotStat> {
+    snapshot_xbox_cmdlist_ext_slot_stats_from(&XBOX_EXT_SLOT_TABLE)
+}
+
+/// Dependency-injected snapshot helper operating on `table` (used by unit tests and
+/// [`snapshot_xbox_cmdlist_ext_slot_stats`]).
+pub(super) fn snapshot_xbox_cmdlist_ext_slot_stats_from(
+    table: &XboxExtSlotTable,
+) -> Vec<XboxExtSlotStat> {
+    let mut stats = Vec::new();
+    for index in 0..XBOX_CMDLIST_EXT_SLOT_COUNT {
+        let calls = table.call_counts[index].load(Ordering::Relaxed);
+        if calls == 0 {
+            continue;
+        }
+        // Acquire pairs with the Release store written after `first_args` on first hit.
+        let first_caller = table.first_callers[index].load(Ordering::Acquire);
+        let first_args = [
+            table.first_args[index][0].load(Ordering::Relaxed),
+            table.first_args[index][1].load(Ordering::Relaxed),
+            table.first_args[index][2].load(Ordering::Relaxed),
+        ];
+        stats.push(XboxExtSlotStat {
+            slot: XBOX_CMDLIST_EXT_BASE_SLOT + index as u32,
+            calls,
+            first_caller,
+            first_args,
+        });
+    }
+    stats.sort_unstable_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.slot.cmp(&b.slot)));
+    stats
+}
+
+/// Format a concise, bounded single-line stderr diagnostic summary of discovery slot usage.
+///
+/// Pure and allocation-bounded: performs no environment read, atomic access, or I/O. Displays
+/// entries in the order provided by `stats` (typically sorted by
+/// [`snapshot_xbox_cmdlist_ext_slot_stats`]) up to a fixed display cap.
+///
+/// # Privacy
+///
+/// Output includes raw in-process caller and argument hex values for local stderr tracing only;
+/// do **not** persist this string into external compatibility reports or boot-summary JSON
+/// without sanitization.
+#[must_use]
+pub fn format_xbox_cmdlist_ext_slot_summary(stats: &[XboxExtSlotStat]) -> String {
+    let total_calls = stats
+        .iter()
+        .fold(0u64, |acc, stat| acc.saturating_add(stat.calls));
+    if stats.is_empty() {
+        return "[nyxia-d3d12] ID3D12GraphicsCommandList.ext_slot_summary total_calls=0 slots=0"
+            .to_string();
+    }
+    let mut out = format!(
+        "[nyxia-d3d12] ID3D12GraphicsCommandList.ext_slot_summary total_calls={total_calls} slots={} top=[",
+        stats.len()
+    );
+    let shown = stats.len().min(XBOX_EXT_SLOT_SUMMARY_MAX_ENTRIES);
+    for (i, stat) in stats.iter().take(shown).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(
+            out,
+            "slot[{}]={}(caller={:#x},a1={:#x},a2={:#x},a3={:#x})",
+            stat.slot,
+            stat.calls,
+            stat.first_caller,
+            stat.first_args[0],
+            stat.first_args[1],
+            stat.first_args[2],
+        );
+    }
+    let remaining = stats.len().saturating_sub(shown);
+    if remaining > 0 {
+        let _ = write!(out, ", (+{remaining} more)");
+    }
+    out.push(']');
+    out
 }
 
 /// Claim the per-slot first-hit bit in `mask`, bounds-checked before shifting.
@@ -1083,22 +1294,22 @@ pub fn format_xbox_cmdlist_ext_slot_trace(
 /// clear; returns `false` for out-of-range slots without touching `mask`. `mask` holds four
 /// 64-bit words (256 bits), covering all 196 tail slots.
 pub(super) fn claim_xbox_cmdlist_ext_slot_once(mask: &[AtomicU64; 4], slot: u32) -> bool {
-    let Some(index) = slot.checked_sub(XBOX_CMDLIST_EXT_BASE_SLOT) else {
+    let Some(index) = xbox_cmdlist_ext_slot_index(slot) else {
         return false;
     };
-    if index as usize >= XBOX_CMDLIST_EXT_SLOT_COUNT || (index as usize) >= mask.len() * 64 {
+    if index >= mask.len() * 64 {
         return false;
     }
-    let word = (index / u64::BITS) as usize;
-    let bit = 1u64 << (index % u64::BITS);
+    let word = index / (u64::BITS as usize);
+    let bit = 1u64 << (index % (u64::BITS as usize));
+    if mask[word].load(Ordering::Relaxed) & bit != 0 {
+        return false;
+    }
     mask[word].fetch_or(bit, Ordering::Relaxed) & bit == 0
 }
 
-/// Dependency-injected first-hit trace helper used by the stubs and by unit tests.
-///
-/// When `enabled` is `false`, returns `None` before any atomic RMW or formatting. When
-/// enabled, returns the formatted line only on the first hit for an in-range slot (claiming
-/// its bit in `mask`), and `None` for out-of-range slots or repeated hits.
+/// Legacy first-hit trace helper retained for existing mask-only unit tests in `cmdlist::tests`.
+#[cfg(test)]
 pub(super) fn trace_xbox_cmdlist_ext_slot_with(
     slot: u32,
     this: *mut c_void,
@@ -1117,10 +1328,101 @@ pub(super) fn trace_xbox_cmdlist_ext_slot_with(
     format_xbox_cmdlist_ext_slot_trace(slot, this, arg1, arg2, arg3)
 }
 
-/// Emit a first-hit trace line for a bounded graphics-command-list discovery slot.
+/// Step 1 of recording a discovery slot call: bounds-check, increment the per-slot counter, claim
+/// the first-hit bit, and persist `first_args` if this call won first-hit ownership.
+fn record_xbox_cmdlist_ext_slot_count_and_claim(
+    slot: u32,
+    args: [usize; 3],
+    table: &XboxExtSlotTable,
+) -> Option<(usize, u64, bool)> {
+    let index = xbox_cmdlist_ext_slot_index(slot)?;
+    let prev = table.call_counts[index].fetch_add(1, Ordering::Relaxed);
+    let new_count = prev.saturating_add(1);
+    let first_hit = claim_xbox_cmdlist_ext_slot_once(&table.hit_mask, slot);
+    if first_hit {
+        table.first_args[index][0].store(args[0], Ordering::Relaxed);
+        table.first_args[index][1].store(args[1], Ordering::Relaxed);
+        table.first_args[index][2].store(args[2], Ordering::Relaxed);
+    }
+    Some((index, new_count, first_hit))
+}
+
+/// Step 2 of recording a discovery slot call: format trace/summary lines when tracing is enabled.
+fn finish_xbox_cmdlist_ext_slot_trace(
+    slot: u32,
+    this: *mut c_void,
+    args: [usize; 3],
+    hit: (u64, bool, usize),
+    trace_enabled: bool,
+    table: &XboxExtSlotTable,
+) -> XboxExtSlotTraceOutput {
+    if !trace_enabled {
+        return XboxExtSlotTraceOutput::default();
+    }
+    let (new_count, first_hit, first_caller) = hit;
+    let first_hit_line = if first_hit {
+        format_xbox_cmdlist_ext_slot_trace(slot, this, args[0], args[1], args[2]).map(|mut line| {
+            if first_caller != 0 {
+                let _ = write!(line, " caller={first_caller:#x}");
+            }
+            line
+        })
+    } else {
+        None
+    };
+    let summary_line = should_emit_periodic_summary(new_count).then(|| {
+        format_xbox_cmdlist_ext_slot_summary(&snapshot_xbox_cmdlist_ext_slot_stats_from(table))
+    });
+    XboxExtSlotTraceOutput {
+        first_hit_line,
+        summary_line,
+    }
+}
+
+/// Dependency-injected discovery-slot counter, first-caller capture, and trace helper.
 ///
-/// The disabled fast path returns after one cached gate check with no formatting, atomic RMW,
-/// or stderr write. At most 196 lines can be emitted per process (one bit per slot).
+/// Always increments per-slot counters and captures first-caller/first-args on the winning
+/// `hit_mask` claim even when `trace_enabled` is `false`. Invokes `capture_caller` at most once
+/// per slot (never on calls `2..N`, even if `capture_caller` returns `0`). Out-of-range slots
+/// (`< 60` or `>= 256`) are ignored without invoking `capture_caller` or mutating `table`.
+#[cfg(test)]
+pub(super) fn record_xbox_cmdlist_ext_slot_with(
+    slot: u32,
+    this: *mut c_void,
+    args: [usize; 3],
+    trace_enabled: bool,
+    table: &XboxExtSlotTable,
+    capture_caller: impl FnOnce() -> usize,
+) -> XboxExtSlotTraceOutput {
+    let Some((index, new_count, first_hit)) =
+        record_xbox_cmdlist_ext_slot_count_and_claim(slot, args, table)
+    else {
+        return XboxExtSlotTraceOutput::default();
+    };
+    let first_caller = if first_hit {
+        let caller = capture_caller();
+        table.first_callers[index].store(caller, Ordering::Release);
+        caller
+    } else {
+        0
+    };
+    finish_xbox_cmdlist_ext_slot_trace(
+        slot,
+        this,
+        args,
+        (new_count, first_hit, first_caller),
+        trace_enabled,
+        table,
+    )
+}
+
+/// Record a bounded graphics-command-list discovery slot invocation and emit opt-in trace output.
+///
+/// Always increments the lock-free per-slot counter and captures first arguments + first caller
+/// return address once per slot (even when `NYXIA_TRACE_D3D12` is disabled). Calls `2..N` never
+/// walk the stack. When `NYXIA_TRACE_D3D12` is enabled, emits the first-hit trace line once per
+/// slot and a bounded aggregate summary on power-of-two call thresholds (`64`, `128`, `256`, ...).
+#[inline(never)]
 fn trace_xbox_cmdlist_ext_slot(
     slot: u32,
     this: *mut c_void,
@@ -1128,21 +1430,380 @@ fn trace_xbox_cmdlist_ext_slot(
     arg2: usize,
     arg3: usize,
 ) {
-    static HIT_MASK: [AtomicU64; 4] = [
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-    ];
-    if let Some(line) = trace_xbox_cmdlist_ext_slot_with(
+    let args = [arg1, arg2, arg3];
+    let Some((index, new_count, first_hit)) =
+        record_xbox_cmdlist_ext_slot_count_and_claim(slot, args, &XBOX_EXT_SLOT_TABLE)
+    else {
+        return;
+    };
+    let first_caller = if first_hit {
+        let caller = capture_caller_address();
+        XBOX_EXT_SLOT_TABLE.first_callers[index].store(caller, Ordering::Release);
+        caller
+    } else {
+        0
+    };
+    let out = finish_xbox_cmdlist_ext_slot_trace(
         slot,
         this,
-        arg1,
-        arg2,
-        arg3,
-        crate::trace::d3d12_trace_enabled(),
-        &HIT_MASK,
-    ) {
+        args,
+        (new_count, first_hit, first_caller),
+        d3d12_trace_enabled(),
+        &XBOX_EXT_SLOT_TABLE,
+    );
+    if let Some(line) = out.first_hit_line {
         eprintln!("{line}");
+    }
+    if let Some(line) = out.summary_line {
+        eprintln!("{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ext_slot_counting_with_tracing_disabled_and_enabled() {
+        let table = XboxExtSlotTable::new();
+        let this = 0xDEAD_BEEFusize as *mut c_void;
+
+        // Tracing disabled: counters and first-hit metadata still record, zero trace lines emitted.
+        for call in 0..70usize {
+            let out = record_xbox_cmdlist_ext_slot_with(
+                70,
+                this,
+                [0x10 + call, 0x20 + call, 0x30 + call],
+                false,
+                &table,
+                || 0x1111 + call,
+            );
+            assert_eq!(out, XboxExtSlotTraceOutput::default());
+        }
+
+        // Tracing enabled with non-zero caller: first hit emits trace with `caller=0x2222`,
+        // call 64 emits periodic summary, intermediate calls emit nothing.
+        let mut summary_calls = Vec::new();
+        for call in 1..=65usize {
+            let out = record_xbox_cmdlist_ext_slot_with(
+                75,
+                this,
+                [0xA0 + call, 0xB0 + call, 0xC0 + call],
+                true,
+                &table,
+                || 0x2222 + call,
+            );
+            if call == 1 {
+                let line = out.first_hit_line.expect("first hit trace line");
+                assert!(line.contains("ID3D12GraphicsCommandList.ext_slot[75]"));
+                assert!(line.contains("(this=0xdeadbeef, a1=0xa1, a2=0xb1, a3=0xc1)"));
+                assert!(line.contains("hr=0x80004001 (E_NOTIMPL)"));
+                assert!(line.ends_with(" caller=0x2223"));
+            } else {
+                assert!(out.first_hit_line.is_none());
+            }
+            if let Some(summary) = out.summary_line {
+                assert!(summary.contains("ID3D12GraphicsCommandList.ext_slot_summary"));
+                assert!(summary.contains("slot[70]=70"));
+                assert!(summary.contains("slot[75]=64"));
+                summary_calls.push(call);
+            }
+        }
+        assert_eq!(summary_calls, vec![64]);
+
+        // Tracing enabled with caller == 0 preserves exact `format_xbox_cmdlist_ext_slot_trace` text.
+        let zero_caller =
+            record_xbox_cmdlist_ext_slot_with(85, this, [1, 2, 3], true, &table, || 0);
+        assert_eq!(
+            zero_caller.first_hit_line,
+            format_xbox_cmdlist_ext_slot_trace(85, this, 1, 2, 3)
+        );
+        assert!(zero_caller.summary_line.is_none());
+
+        let stats = snapshot_xbox_cmdlist_ext_slot_stats_from(&table);
+        assert_eq!(
+            stats,
+            vec![
+                XboxExtSlotStat {
+                    slot: 70,
+                    calls: 70,
+                    first_caller: 0x1111,
+                    first_args: [0x10, 0x20, 0x30],
+                },
+                XboxExtSlotStat {
+                    slot: 75,
+                    calls: 65,
+                    first_caller: 0x2223,
+                    first_args: [0xA1, 0xB1, 0xC1],
+                },
+                XboxExtSlotStat {
+                    slot: 85,
+                    calls: 1,
+                    first_caller: 0,
+                    first_args: [1, 2, 3],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ext_slot_first_caller_and_args_captured_once_even_when_zero() {
+        let table = XboxExtSlotTable::new();
+        let this = 0x1000usize as *mut c_void;
+
+        // Non-zero first caller: capture closure runs once and later calls never overwrite it.
+        let non_zero_captures = AtomicUsize::new(0);
+        for i in 0..10usize {
+            let _ = record_xbox_cmdlist_ext_slot_with(
+                85,
+                this,
+                [0x100 + i, 0x200 + i, 0x300 + i],
+                false,
+                &table,
+                || {
+                    non_zero_captures.fetch_add(1, Ordering::Relaxed);
+                    0xABCD_1234 + i
+                },
+            );
+        }
+        assert_eq!(non_zero_captures.load(Ordering::Relaxed), 1);
+
+        // Zero first caller (non-Windows behavior): HIT_MASK still gates capture so calls 2..N
+        // never re-invoke the capture closure or overwrite first_args.
+        let zero_captures = AtomicUsize::new(0);
+        for i in 0..10usize {
+            let _ = record_xbox_cmdlist_ext_slot_with(
+                101,
+                this,
+                [0xAA + i, 0xBB + i, 0xCC + i],
+                false,
+                &table,
+                || {
+                    let n = zero_captures.fetch_add(1, Ordering::Relaxed);
+                    if n == 0 { 0 } else { 0x9999_9999 }
+                },
+            );
+        }
+        assert_eq!(zero_captures.load(Ordering::Relaxed), 1);
+
+        let stats = snapshot_xbox_cmdlist_ext_slot_stats_from(&table);
+        assert_eq!(
+            stats,
+            vec![
+                XboxExtSlotStat {
+                    slot: 85,
+                    calls: 10,
+                    first_caller: 0xABCD_1234,
+                    first_args: [0x100, 0x200, 0x300],
+                },
+                XboxExtSlotStat {
+                    slot: 101,
+                    calls: 10,
+                    first_caller: 0,
+                    first_args: [0xAA, 0xBB, 0xCC],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ext_slot_periodic_summary_trigger_is_power_of_two_from_64() {
+        for count in [
+            0u64,
+            1,
+            2,
+            4,
+            8,
+            16,
+            32,
+            63,
+            65,
+            127,
+            129,
+            255,
+            257,
+            u64::MAX,
+        ] {
+            assert!(
+                !should_emit_periodic_summary(count),
+                "count {count} must not trigger periodic summary"
+            );
+        }
+        for count in [64u64, 128, 256, 512, 1024, 1 << 20, 1 << 63] {
+            assert!(
+                should_emit_periodic_summary(count),
+                "count {count} must trigger periodic summary"
+            );
+        }
+
+        let table = XboxExtSlotTable::new();
+        let this = 0x2000usize as *mut c_void;
+        let mut emitted_at = Vec::new();
+        for call in 1..=130u64 {
+            let out = record_xbox_cmdlist_ext_slot_with(126, this, [1, 2, 3], true, &table, || 0);
+            if out.summary_line.is_some() {
+                emitted_at.push(call);
+            }
+        }
+        assert_eq!(emitted_at, vec![64, 128]);
+    }
+
+    #[test]
+    fn ext_slot_snapshot_sorting_and_summary_formatting() {
+        let table = XboxExtSlotTable::new();
+        let this = 0x3000usize as *mut c_void;
+
+        assert!(snapshot_xbox_cmdlist_ext_slot_stats_from(&table).is_empty());
+        assert_eq!(
+            format_xbox_cmdlist_ext_slot_summary(&[]),
+            "[nyxia-d3d12] ID3D12GraphicsCommandList.ext_slot_summary total_calls=0 slots=0"
+        );
+
+        for (slot, count, caller, args) in [
+            (142u32, 5usize, 0x4000usize, [0x4, 0x5, 0x6]),
+            (255u32, 10, 0x2000, [0x7, 0x8, 0x9]),
+            (70u32, 10, 0x1000, [0x1, 0x2, 0x3]),
+            (101u32, 5, 0x3000, [0xA, 0xB, 0xC]),
+            (60u32, 1, 0x5000, [0xD, 0xE, 0xF]),
+        ] {
+            for _ in 0..count {
+                let _ =
+                    record_xbox_cmdlist_ext_slot_with(slot, this, args, false, &table, || caller);
+            }
+        }
+
+        let stats = snapshot_xbox_cmdlist_ext_slot_stats_from(&table);
+        let order: Vec<(u32, u64)> = stats.iter().map(|s| (s.slot, s.calls)).collect();
+        assert_eq!(
+            order,
+            vec![(70, 10), (255, 10), (101, 5), (142, 5), (60, 1)]
+        );
+
+        let summary = format_xbox_cmdlist_ext_slot_summary(&stats);
+        assert!(summary.starts_with(
+            "[nyxia-d3d12] ID3D12GraphicsCommandList.ext_slot_summary total_calls=31 slots=5 top=["
+        ));
+        let idx_70 = summary
+            .find("slot[70]=10(caller=0x1000,a1=0x1,a2=0x2,a3=0x3)")
+            .expect("slot 70 entry");
+        let idx_255 = summary
+            .find("slot[255]=10(caller=0x2000,a1=0x7,a2=0x8,a3=0x9)")
+            .expect("slot 255 entry");
+        let idx_101 = summary
+            .find("slot[101]=5(caller=0x3000,a1=0xa,a2=0xb,a3=0xc)")
+            .expect("slot 101 entry");
+        let idx_142 = summary
+            .find("slot[142]=5(caller=0x4000,a1=0x4,a2=0x5,a3=0x6)")
+            .expect("slot 142 entry");
+        let idx_60 = summary
+            .find("slot[60]=1(caller=0x5000,a1=0xd,a2=0xe,a3=0xf)")
+            .expect("slot 60 entry");
+        assert!(idx_70 < idx_255 && idx_255 < idx_101 && idx_101 < idx_142 && idx_142 < idx_60);
+
+        // Verify summary display cap bounds long snapshots cleanly.
+        let many: Vec<XboxExtSlotStat> = (0..30u32)
+            .map(|i| XboxExtSlotStat {
+                slot: 60 + i,
+                calls: u64::from(30 - i),
+                first_caller: 0x1000 + i as usize,
+                first_args: [i as usize, 0, 0],
+            })
+            .collect();
+        let bounded = format_xbox_cmdlist_ext_slot_summary(&many);
+        assert!(bounded.contains("slots=30"));
+        assert!(bounded.ends_with(", (+6 more)]"));
+        assert!(!bounded.contains("slot[84]="));
+    }
+
+    #[test]
+    fn ext_slot_out_of_range_slots_safely_ignored() {
+        let table = XboxExtSlotTable::new();
+        let this = 0x4000usize as *mut c_void;
+        let captures = AtomicUsize::new(0);
+
+        for slot in [0u32, 1, 59, 256, 257, u32::MAX] {
+            let out =
+                record_xbox_cmdlist_ext_slot_with(slot, this, [1, 2, 3], true, &table, || {
+                    captures.fetch_add(1, Ordering::Relaxed);
+                    0xBEEF
+                });
+            assert_eq!(out, XboxExtSlotTraceOutput::default());
+        }
+
+        assert_eq!(captures.load(Ordering::Relaxed), 0);
+        assert!(snapshot_xbox_cmdlist_ext_slot_stats_from(&table).is_empty());
+        for word in &table.hit_mask {
+            assert_eq!(word.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ext_slot_windows_capture_caller_address_reaches_stub_caller() {
+        #[inline(never)]
+        fn capture_immediate_caller() -> usize {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn RtlCaptureStackBackTrace(
+                    frames_to_skip: u32,
+                    frames_to_capture: u32,
+                    back_trace: *mut *mut c_void,
+                    back_trace_hash: *mut u32,
+                ) -> u16;
+            }
+            let mut frame: *mut c_void = std::ptr::null_mut();
+            // SAFETY: Single-element stack out-buffer matching `frames_to_capture = 1`.
+            let n = unsafe { RtlCaptureStackBackTrace(1, 1, &mut frame, std::ptr::null_mut()) };
+            if n == 1 { frame as usize } else { 0 }
+        }
+
+        #[inline(never)]
+        fn probe_stub_caller() -> (usize, usize, usize) {
+            let baseline_before = std::hint::black_box(capture_immediate_caller());
+            // SAFETY: Discovery stub `xbox_ext_slot_194` (slot 254) never dereferences arguments.
+            let hr1 = unsafe { xbox_ext_slot_194(std::ptr::null_mut(), 0x1111, 0x2222, 0x3333) };
+            let baseline_after = std::hint::black_box(capture_immediate_caller());
+            let hr2 = unsafe { xbox_ext_slot_194(std::ptr::null_mut(), 0x4444, 0x5555, 0x6666) };
+            assert_eq!(hr1, E_NOTIMPL);
+            assert_eq!(hr2, E_NOTIMPL);
+            let direct = std::hint::black_box(capture_caller_address());
+            (baseline_before, baseline_after, direct)
+        }
+
+        let (baseline_before, baseline_after, direct) = probe_stub_caller();
+        assert_ne!(
+            direct, 0,
+            "capture_caller_address() must return non-zero on Windows"
+        );
+        assert_ne!(baseline_before, 0, "baseline_before capture must succeed");
+        assert!(
+            baseline_before < baseline_after,
+            "two sequential captures in probe_stub_caller must yield distinct ascending IPs ({baseline_before:#x} vs {baseline_after:#x})"
+        );
+
+        let stat = snapshot_xbox_cmdlist_ext_slot_stats()
+            .into_iter()
+            .find(|s| s.slot == 254)
+            .expect("slot 254 must appear in global snapshot after stub invocation");
+        assert!(stat.calls >= 2);
+        assert_eq!(stat.first_args, [0x1111, 0x2222, 0x3333]);
+        assert_ne!(
+            stat.first_caller, 0,
+            "captured first_caller must be non-zero on Windows"
+        );
+        // Proves `STUB_CALLER_FRAMES_TO_SKIP` skips `capture_caller_address`,
+        // `trace_xbox_cmdlist_ext_slot`, and `xbox_ext_slot_194` exactly, landing on the return
+        // address inside `probe_stub_caller` strictly between the two bracketing calls.
+        assert!(
+            baseline_before < stat.first_caller && stat.first_caller < baseline_after,
+            "captured first_caller {:#x} must lie strictly between probe_stub_caller IPs ({baseline_before:#x}..{baseline_after:#x})",
+            stat.first_caller
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn ext_slot_non_windows_capture_caller_address_returns_zero() {
+        assert_eq!(capture_caller_address(), 0);
     }
 }

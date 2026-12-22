@@ -101,7 +101,8 @@ pub use vtable::{
     XboxCmdlistTailVtbl, XboxGraphicsCommandListExtensionFn,
 };
 pub use xbox_slots::{
-    format_xbox_cmdlist_ext_slot_trace, format_xbox_cmdlist_pre_heaps_slot_trace,
+    XboxExtSlotStat, format_xbox_cmdlist_ext_slot_summary, format_xbox_cmdlist_ext_slot_trace,
+    format_xbox_cmdlist_pre_heaps_slot_trace, snapshot_xbox_cmdlist_ext_slot_stats,
 };
 
 /// Process-wide pointer-value-only registry of live `ID3D12GraphicsCommandList` COM objects.
