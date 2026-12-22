@@ -232,6 +232,33 @@ impl XMemState {
     }
 }
 
+/// Validate that all 64 KiB physical pages touched by `[byte_offset .. byte_offset + byte_len)`
+/// are currently live and valid PFNs without allocating backing OS sections.
+pub(crate) fn validate_physical_pages(
+    pfns: &[u64],
+    byte_offset: usize,
+    byte_len: usize,
+) -> Result<(), PhysicalPageIoError> {
+    if byte_len == 0 {
+        return Ok(());
+    }
+    let end_off = byte_offset
+        .checked_add(byte_len)
+        .ok_or(PhysicalPageIoError::OutOfBounds)?;
+    let start_page = byte_offset / XMEM_PAGE_SIZE_DEFAULT;
+    let end_page = end_off.div_ceil(XMEM_PAGE_SIZE_DEFAULT);
+    if end_page > pfns.len() {
+        return Err(PhysicalPageIoError::OutOfBounds);
+    }
+    let guard = XMEM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    for &pfn in &pfns[start_page..end_page] {
+        if guard.lookup_pfn(pfn).is_none() {
+            return Err(PhysicalPageIoError::InvalidPfn(pfn));
+        }
+    }
+    Ok(())
+}
+
 /// Write `src` across the 64 KiB physical pages listed in `pfns`, starting at `byte_offset`.
 ///
 /// Validates all touched PFNs and ensures backing sections are allocated before copying

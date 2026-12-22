@@ -22,7 +22,8 @@ pub use self::xg_types::{
     XGSubresourceTiling, XGTileShape,
 };
 pub(crate) use self::xmem::{
-    PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, read_physical_pages, write_physical_pages,
+    PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, read_physical_pages, validate_physical_pages,
+    write_physical_pages,
 };
 pub use self::xmem::{
     XMemTitleHookAllocOutcome, XMemWorkingSetStatistics, xmem_alloc_guest,
