@@ -3769,7 +3769,7 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
         );
         assert_eq!(packed.num_standard_mips, 2); // 256x256 (2x2=4 tiles) and 128x128 (1x1=1 tile)
         assert_eq!(packed.num_packed_mips, 7);
-        assert_eq!(packed.start_tile_index_in_overall_resource, 5);
+        assert_eq!(packed.start_tile_index_in_overall_resource, 0);
         assert_eq!(packed.num_tiles_for_packed_mips, 1);
         assert_eq!(num_tiles, 6);
         assert_eq!(count, 9);
@@ -3789,14 +3789,14 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
             S_OK
         );
         assert_eq!(cap, 3);
-        // Subresource 1 = mip 1 (128x128): 1x1x1 tile at offset 4.
+        // Subresource 1 = mip 1 (128x128): 1x1x1 tile at offset 1 (after 1 packed tail tile).
         assert_eq!(
             sr_tilings[0],
             XGSubresourceTiling {
                 width_in_tiles: 1,
                 height_in_tiles: 1,
                 depth_in_tiles: 1,
-                start_tile_index_in_overall_resource: 4,
+                start_tile_index_in_overall_resource: 1,
             }
         );
         // Subresource 2 = mip 2 (64x64): packed.
@@ -4235,6 +4235,448 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
         assert_eq!((uvt.get_size)(ucomp), 393_216);
         assert_eq!((uvt.release)(ucomp), 0);
     }
+}
+
+#[test]
+fn xg_get_resource_tiling_packed_tail_first_reverse_mip_order() {
+    const S_OK: i32 = 0;
+
+    let reg = make_registry();
+    let resolve = |module: &str, name: &str| -> usize {
+        reg.resolve(
+            module,
+            &ImportSymbol::Name {
+                hint: 0,
+                name: name.to_string(),
+            },
+        )
+        .unwrap_or_else(|| panic!("missing {module}!{name}"))
+    };
+
+    type CreateFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*const XGResourceDesc, *mut *mut c_void) -> i32
+    );
+    type ReleaseFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u32);
+    type GetTilingFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut u32,
+            *mut XGPackedMipInfo,
+            *mut XGTileShape,
+            *mut u32,
+            u32,
+            *mut XGSubresourceTiling,
+        ) -> i32
+    );
+
+    let xg_create: CreateFn =
+        unsafe { std::mem::transmute(resolve("xg_xs", "XGCreateTextureComputer")) };
+
+    unsafe fn query_all(
+        xg_create: CreateFn,
+        desc: &XGResourceDesc,
+    ) -> (u32, XGPackedMipInfo, XGTileShape, Vec<XGSubresourceTiling>) {
+        let mut comp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(unsafe { xg_create(desc, &mut comp) }, S_OK);
+        let vt = unsafe { *(comp as *const *const usize) };
+        let release: ReleaseFn = unsafe { std::mem::transmute(*vt.add(1)) };
+        let get_tiling: GetTilingFn = unsafe { std::mem::transmute(*vt.add(10)) };
+
+        let mut total_tiles = 0u32;
+        let mut packed = XGPackedMipInfo::default();
+        let mut shape = XGTileShape::default();
+        let mut count = 0u32;
+        assert_eq!(
+            unsafe {
+                get_tiling(
+                    comp,
+                    &mut total_tiles,
+                    &mut packed,
+                    &mut shape,
+                    &mut count,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            S_OK
+        );
+
+        let mut tilings = vec![XGSubresourceTiling::default(); count as usize];
+        let mut cap = count;
+        assert_eq!(
+            unsafe {
+                get_tiling(
+                    comp,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut cap,
+                    0,
+                    tilings.as_mut_ptr(),
+                )
+            },
+            S_OK
+        );
+        assert_eq!(cap, count);
+        assert_eq!(unsafe { release(comp) }, 0);
+        (total_tiles, packed, shape, tilings)
+    }
+
+    fn assert_slice_partition_invariant(
+        total_tiles: u32,
+        packed: &XGPackedMipInfo,
+        array_size: usize,
+        mips: usize,
+        tilings: &[XGSubresourceTiling],
+    ) {
+        assert_eq!(tilings.len(), array_size * mips);
+        assert_eq!(total_tiles as usize % array_size, 0);
+        let tiles_per_slice = total_tiles / array_size as u32;
+        assert_eq!(tiles_per_slice * array_size as u32, total_tiles);
+        let packed_per_slice = if packed.num_packed_mips > 0 {
+            assert_eq!(packed.num_tiles_for_packed_mips as usize % array_size, 0);
+            packed.num_tiles_for_packed_mips / array_size as u32
+        } else {
+            assert_eq!(packed.num_tiles_for_packed_mips, 0);
+            0
+        };
+        assert_eq!(packed.start_tile_index_in_overall_resource, 0);
+
+        let num_std = packed.num_standard_mips as usize;
+        assert_eq!(num_std + packed.num_packed_mips as usize, mips);
+
+        for s in 0..array_size {
+            let slice_base = s as u32 * tiles_per_slice;
+            let slice_end = slice_base + tiles_per_slice;
+            let mut ranges = Vec::new();
+            if packed_per_slice > 0 {
+                ranges.push((slice_base, slice_base + packed_per_slice));
+            }
+            let mut prev_start = None;
+            for mip in (0..num_std).rev() {
+                let t = tilings[s * mips + mip];
+                assert_ne!(t.start_tile_index_in_overall_resource, u32::MAX);
+                let mip_tiles =
+                    t.width_in_tiles * u32::from(t.height_in_tiles) * u32::from(t.depth_in_tiles);
+                assert!(mip_tiles > 0);
+                if let Some(prev) = prev_start {
+                    assert!(
+                        t.start_tile_index_in_overall_resource > prev,
+                        "slice {s} mip {mip} must start after coarser mip"
+                    );
+                } else {
+                    assert!(
+                        t.start_tile_index_in_overall_resource >= slice_base + packed_per_slice
+                    );
+                }
+                prev_start = Some(t.start_tile_index_in_overall_resource);
+                ranges.push((
+                    t.start_tile_index_in_overall_resource,
+                    t.start_tile_index_in_overall_resource + mip_tiles,
+                ));
+            }
+            for mip in num_std..mips {
+                assert_eq!(
+                    tilings[s * mips + mip],
+                    XGSubresourceTiling {
+                        width_in_tiles: 0,
+                        height_in_tiles: 0,
+                        depth_in_tiles: 0,
+                        start_tile_index_in_overall_resource: u32::MAX,
+                    }
+                );
+            }
+            ranges.sort_by_key(|r| r.0);
+            let mut expected = slice_base;
+            for (start, end) in ranges {
+                assert_eq!(start, expected, "gap or overlap in slice {s}");
+                expected = end;
+            }
+            assert_eq!(expected, slice_end, "slice {s} does not cover full range");
+        }
+    }
+
+    // 1. Single-slice multi-mip 2D (256x256x1, mips=9, RGBA8).
+    let tex2d_single = XGResourceDesc {
+        dimension: 3,
+        width: 256,
+        height: 256,
+        depth_or_array_size: 1,
+        mip_levels: 9,
+        format: 28,
+        sample_count: 1,
+        tile_mode: 0x102,
+        ..XGResourceDesc::default()
+    };
+    let (total, packed, shape, tilings) = unsafe { query_all(xg_create, &tex2d_single) };
+    assert_eq!(
+        shape,
+        XGTileShape {
+            width_in_texels: 128,
+            height_in_texels: 128,
+            depth_in_texels: 1,
+        }
+    );
+    assert_eq!(total, 6);
+    assert_eq!(
+        packed,
+        XGPackedMipInfo {
+            num_standard_mips: 2,
+            num_packed_mips: 7,
+            _pad: [0; 2],
+            num_tiles_for_packed_mips: 1,
+            start_tile_index_in_overall_resource: 0,
+        }
+    );
+    assert_eq!(tilings[1].start_tile_index_in_overall_resource, 1);
+    assert_eq!(tilings[0].start_tile_index_in_overall_resource, 2);
+    assert_eq!(tilings[0].width_in_tiles, 2);
+    assert_eq!(tilings[0].height_in_tiles, 2);
+    assert_slice_partition_invariant(total, &packed, 1, 9, &tilings);
+
+    // 2. Multi-slice 2D array (512x512x32, mips=10, BC7_UNORM=98).
+    let bc7_array = XGResourceDesc {
+        dimension: 3,
+        width: 512,
+        height: 512,
+        depth_or_array_size: 32,
+        mip_levels: 10,
+        format: 98,
+        sample_count: 1,
+        tile_mode: 0x102,
+        ..XGResourceDesc::default()
+    };
+    let (total, packed, shape, tilings) = unsafe { query_all(xg_create, &bc7_array) };
+    assert_eq!(
+        shape,
+        XGTileShape {
+            width_in_texels: 256,
+            height_in_texels: 256,
+            depth_in_texels: 1,
+        }
+    );
+    assert_eq!(total, 192);
+    assert_eq!(
+        packed,
+        XGPackedMipInfo {
+            num_standard_mips: 2,
+            num_packed_mips: 8,
+            _pad: [0; 2],
+            num_tiles_for_packed_mips: 32,
+            start_tile_index_in_overall_resource: 0,
+        }
+    );
+    // Slice 0: mip 1 at 1, mip 0 at 2.
+    assert_eq!(tilings[1].start_tile_index_in_overall_resource, 1);
+    assert_eq!(tilings[0].start_tile_index_in_overall_resource, 2);
+    // Slice 1: mip 1 at 7, mip 0 at 8.
+    assert_eq!(tilings[11].start_tile_index_in_overall_resource, 7);
+    assert_eq!(tilings[10].start_tile_index_in_overall_resource, 8);
+    // Slice 31: mip 1 at 187, mip 0 at 188.
+    assert_eq!(tilings[311].start_tile_index_in_overall_resource, 187);
+    assert_eq!(tilings[310].start_tile_index_in_overall_resource, 188);
+    assert_slice_partition_invariant(total, &packed, 32, 10, &tilings);
+
+    // 3. No-packed-mips multi-mip 2D (1024x1024x1, mips=3, RGBA8).
+    let no_packed = XGResourceDesc {
+        dimension: 3,
+        width: 1024,
+        height: 1024,
+        depth_or_array_size: 1,
+        mip_levels: 3,
+        format: 28,
+        sample_count: 1,
+        tile_mode: 0x102,
+        ..XGResourceDesc::default()
+    };
+    let (total, packed, _, tilings) = unsafe { query_all(xg_create, &no_packed) };
+    assert_eq!(total, 84);
+    assert_eq!(packed.num_standard_mips, 3);
+    assert_eq!(packed.num_packed_mips, 0);
+    assert_eq!(packed.num_tiles_for_packed_mips, 0);
+    assert_eq!(packed.start_tile_index_in_overall_resource, 0);
+    assert_eq!(tilings[2].start_tile_index_in_overall_resource, 0);
+    assert_eq!(tilings[1].start_tile_index_in_overall_resource, 4);
+    assert_eq!(tilings[0].start_tile_index_in_overall_resource, 20);
+    assert_slice_partition_invariant(total, &packed, 1, 3, &tilings);
+
+    // 4. All-packed textures (64x64x1 mips=7 RGBA8, and non-square 1024x128x1 mips=1 BC7).
+    let all_packed_sq = XGResourceDesc {
+        dimension: 3,
+        width: 64,
+        height: 64,
+        depth_or_array_size: 1,
+        mip_levels: 7,
+        format: 28,
+        sample_count: 1,
+        tile_mode: 0x102,
+        ..XGResourceDesc::default()
+    };
+    let (total, packed, _, tilings) = unsafe { query_all(xg_create, &all_packed_sq) };
+    assert_eq!(packed.num_standard_mips, 0);
+    assert_eq!(packed.num_packed_mips, 7);
+    assert_eq!(packed.num_tiles_for_packed_mips, 1);
+    assert_eq!(packed.start_tile_index_in_overall_resource, 0);
+    assert_eq!(total, 1);
+    assert_slice_partition_invariant(total, &packed, 1, 7, &tilings);
+
+    let all_packed_nonsq = XGResourceDesc {
+        dimension: 3,
+        width: 1024,
+        height: 128,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 98,
+        sample_count: 1,
+        tile_mode: 0x102,
+        ..XGResourceDesc::default()
+    };
+    let (total, packed, _, tilings) = unsafe { query_all(xg_create, &all_packed_nonsq) };
+    assert_eq!(packed.num_standard_mips, 0);
+    assert_eq!(packed.num_packed_mips, 1);
+    assert_eq!(packed.num_tiles_for_packed_mips, 2);
+    assert_eq!(packed.start_tile_index_in_overall_resource, 0);
+    assert_eq!(total, 2);
+    assert_slice_partition_invariant(total, &packed, 1, 1, &tilings);
+
+    // 5. 3D multi-mip texture (64x64x32, mips=6, RGBA8, tile shape 32x32x16).
+    let tex3d = XGResourceDesc {
+        dimension: 4,
+        width: 64,
+        height: 64,
+        depth_or_array_size: 32,
+        mip_levels: 6,
+        format: 28,
+        sample_count: 1,
+        tile_mode: 0x102,
+        ..XGResourceDesc::default()
+    };
+    let (total, packed, shape, tilings) = unsafe { query_all(xg_create, &tex3d) };
+    assert_eq!(
+        shape,
+        XGTileShape {
+            width_in_texels: 32,
+            height_in_texels: 32,
+            depth_in_texels: 16,
+        }
+    );
+    assert_eq!(total, 10);
+    assert_eq!(packed.num_standard_mips, 2);
+    assert_eq!(packed.num_packed_mips, 4);
+    assert_eq!(packed.num_tiles_for_packed_mips, 1);
+    assert_eq!(packed.start_tile_index_in_overall_resource, 0);
+    assert_eq!(
+        tilings[1],
+        XGSubresourceTiling {
+            width_in_tiles: 1,
+            height_in_tiles: 1,
+            depth_in_tiles: 1,
+            start_tile_index_in_overall_resource: 1,
+        }
+    );
+    assert_eq!(
+        tilings[0],
+        XGSubresourceTiling {
+            width_in_tiles: 2,
+            height_in_tiles: 2,
+            depth_in_tiles: 2,
+            start_tile_index_in_overall_resource: 2,
+        }
+    );
+    assert_slice_partition_invariant(total, &packed, 1, 6, &tilings);
+
+    // 6. Partial query across slice boundaries + null-buffer count query.
+    unsafe {
+        let mut comp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(xg_create(&bc7_array, &mut comp), S_OK);
+        let vt = *(comp as *const *const usize);
+        let release: ReleaseFn = std::mem::transmute(*vt.add(1));
+        let get_tiling: GetTilingFn = std::mem::transmute(*vt.add(10));
+
+        // Null-buffer query from subresource 9 (slice 0 mip 9) -> 320 - 9 = 311 remaining.
+        let mut remaining = 0u32;
+        assert_eq!(
+            get_tiling(
+                comp,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut remaining,
+                9,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        assert_eq!(remaining, 311);
+
+        // Read 3 entries crossing slice 0 -> slice 1 boundary (sr 9, sr 10, sr 11).
+        let mut partial = [XGSubresourceTiling::default(); 3];
+        let mut cap = 3u32;
+        assert_eq!(
+            get_tiling(
+                comp,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut cap,
+                9,
+                partial.as_mut_ptr(),
+            ),
+            S_OK
+        );
+        assert_eq!(cap, 3);
+        assert_eq!(partial[0].start_tile_index_in_overall_resource, u32::MAX);
+        assert_eq!(partial[1].start_tile_index_in_overall_resource, 8);
+        assert_eq!(partial[2].start_tile_index_in_overall_resource, 7);
+
+        // Out-of-range start returns 0.
+        let mut oob = 5u32;
+        assert_eq!(
+            get_tiling(
+                comp,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut oob,
+                320,
+                partial.as_mut_ptr(),
+            ),
+            S_OK
+        );
+        assert_eq!(oob, 0);
+        assert_eq!(release(comp), 0);
+    }
+
+    // 7. Buffer resource (dimension == 1) unchanged.
+    let buf_desc = XGResourceDesc {
+        dimension: 1,
+        width: 131_072 + 1024, // 3 tiles of 64 KiB
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        ..XGResourceDesc::default()
+    };
+    let (total, packed, _, tilings) = unsafe { query_all(xg_create, &buf_desc) };
+    assert_eq!(total, 3);
+    assert_eq!(
+        packed,
+        XGPackedMipInfo {
+            num_standard_mips: 1,
+            num_packed_mips: 0,
+            _pad: [0; 2],
+            num_tiles_for_packed_mips: 0,
+            start_tile_index_in_overall_resource: 3,
+        }
+    );
+    assert_eq!(
+        tilings,
+        vec![XGSubresourceTiling {
+            width_in_tiles: 3,
+            height_in_tiles: 1,
+            depth_in_tiles: 1,
+            start_tile_index_in_overall_resource: 0,
+        }]
+    );
 }
 
 #[test]
