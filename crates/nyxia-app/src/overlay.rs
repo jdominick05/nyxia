@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 use egui::{
     Align2, Area, Color32, CornerRadius, Margin, Order, RichText, ScrollArea, Sense, Stroke, Vec2,
 };
+use nyxia_d3d12::{
+    ShaderDiskCacheLoadOutcome, ShaderDiskCacheLoadStatus, ShaderDiskCacheSaveOutcome,
+};
 use nyxia_os::{GamepadState, MAX_GAMEPAD_SLOTS};
 
 use crate::bench::{BenchPage, BenchSuiteReport};
@@ -156,49 +159,126 @@ pub fn format_pipeline_counts(gfx_pipelines: u64, compute_pipelines: u64) -> Str
     format!("{gfx_pipelines} graphics · {compute_pipelines} compute")
 }
 
-/// Render the clean centered startup pipeline-preparation screen while `frame_count == 0`.
+/// Format a byte count for concise startup progress display.
+#[must_use]
+pub fn format_cache_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Format the optional background shader-cache checkpoint line shown during long cold rebuilds.
+#[must_use]
+pub fn format_checkpoint_line(checkpoint: Option<ShaderDiskCacheSaveOutcome>) -> Option<String> {
+    let cp = checkpoint?;
+    if cp.saved_entries == 0 {
+        return None;
+    }
+    Some(format!(
+        "Checkpoint saved: {} entries ({})",
+        cp.saved_entries,
+        format_cache_bytes(cp.saved_bytes)
+    ))
+}
+
+/// Return the headline and optional subtitle for the startup pipeline-preparation screen based on
+/// the persistent `.spvcache` load outcome.
+#[must_use]
+pub fn startup_screen_headline(
+    cache_load: Option<ShaderDiskCacheLoadOutcome>,
+) -> (&'static str, Option<String>) {
+    let Some(outcome) = cache_load else {
+        return ("Preparing graphics pipelines...", None);
+    };
+    match outcome.status {
+        ShaderDiskCacheLoadStatus::Loaded => {
+            let sub = (outcome.loaded_compiled > 0)
+                .then(|| format!("Loaded {} cached shaders", outcome.loaded_compiled));
+            ("Preparing graphics pipelines...", sub)
+        }
+        ShaderDiskCacheLoadStatus::FingerprintMismatch => (
+            "Rebuilding shader cache (translator updated)...",
+            Some(format!("Cache status: {}", outcome.status.as_str())),
+        ),
+        ShaderDiskCacheLoadStatus::Missing => (
+            "Building shader cache (first launch)...",
+            Some(format!("Cache status: {}", outcome.status.as_str())),
+        ),
+        ShaderDiskCacheLoadStatus::Corrupt
+        | ShaderDiskCacheLoadStatus::VersionMismatch
+        | ShaderDiskCacheLoadStatus::ChecksumMismatch
+        | ShaderDiskCacheLoadStatus::Oversize
+        | ShaderDiskCacheLoadStatus::ReadFailed => (
+            "Rebuilding shader cache...",
+            Some(format!("Cache status: {}", outcome.status.as_str())),
+        ),
+    }
+}
+
+/// Live progress snapshot displayed by [`render_startup_pipeline_screen`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StartupPipelineProgress {
+    pub elapsed: Duration,
+    pub gfx_pipelines: u64,
+    pub compute_pipelines: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_load: Option<ShaderDiskCacheLoadOutcome>,
+    pub checkpoint: Option<ShaderDiskCacheSaveOutcome>,
+}
+
+/// Render the clean centered startup pipeline-preparation screen until the first non-black frame.
 pub fn render_startup_pipeline_screen(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
-    elapsed: Duration,
-    gfx_pipelines: u64,
-    compute_pipelines: u64,
-    cache_hits: u64,
-    cache_misses: u64,
+    progress: &StartupPipelineProgress,
 ) {
     let card_bg = Color32::from_rgb(12, 15, 22);
     let text_dim = Color32::from_rgb(156, 168, 186);
     let text_hi = Color32::from_rgb(238, 243, 248);
+    let (headline, subtitle) = startup_screen_headline(progress.cache_load);
+    let checkpoint_line = format_checkpoint_line(progress.checkpoint);
 
     ui.vertical_centered(|ui| {
         let avail_h = ui.available_height();
-        ui.add_space((avail_h * 0.5 - 92.0).max(16.0));
+        ui.add_space((avail_h * 0.5 - 104.0).max(16.0));
         egui::Frame::NONE
             .fill(card_bg)
             .stroke(Stroke::new(1.0, palette.border_subtle))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(36, 28))
             .show(ui, |ui| {
-                ui.set_min_width(320.0);
+                ui.set_min_width(340.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("Preparing graphics pipelines")
-                            .size(19.0)
-                            .strong()
-                            .color(text_hi),
-                    );
+                    ui.label(RichText::new(headline).size(19.0).strong().color(text_hi));
+                    if let Some(sub) = subtitle {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(sub).size(12.0).monospace().color(text_dim));
+                    }
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new(format_pipeline_counts(gfx_pipelines, compute_pipelines))
-                            .size(14.0)
-                            .monospace()
-                            .color(palette.accent_bright),
+                        RichText::new(format_pipeline_counts(
+                            progress.gfx_pipelines,
+                            progress.compute_pipelines,
+                        ))
+                        .size(14.0)
+                        .monospace()
+                        .color(palette.accent_bright),
                     );
                     ui.add_space(8.0);
-                    let cache_line = if cache_misses > 0 {
-                        format!("Shader cache hits: {cache_hits} · misses: {cache_misses}")
+                    let cache_line = if progress.cache_misses > 0 {
+                        format!(
+                            "Shader cache hits: {} · new compiles: {}",
+                            progress.cache_hits, progress.cache_misses
+                        )
                     } else {
-                        format!("Shader cache hits: {cache_hits}")
+                        format!("Shader cache hits: {}", progress.cache_hits)
                     };
                     ui.label(
                         RichText::new(cache_line)
@@ -206,12 +286,24 @@ pub fn render_startup_pipeline_screen(
                             .monospace()
                             .color(text_dim),
                     );
+                    if let Some(cp_line) = checkpoint_line {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(cp_line)
+                                .size(12.0)
+                                .monospace()
+                                .color(text_dim),
+                        );
+                    }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(format!("Elapsed: {}", format_elapsed_mm_ss(elapsed)))
-                            .size(12.5)
-                            .monospace()
-                            .color(text_dim),
+                        RichText::new(format!(
+                            "Elapsed: {}",
+                            format_elapsed_mm_ss(progress.elapsed)
+                        ))
+                        .size(12.5)
+                        .monospace()
+                        .color(text_dim),
                     );
                 });
             });
@@ -931,6 +1023,152 @@ mod tests {
     fn format_pipeline_counts_matches_expected_contract() {
         assert_eq!(format_pipeline_counts(12, 4), "12 graphics · 4 compute");
         assert_eq!(format_pipeline_counts(0, 0), "0 graphics · 0 compute");
+    }
+
+    #[test]
+    fn startup_screen_headline_maps_cache_load_statuses() {
+        let load = |status, loaded_compiled| ShaderDiskCacheLoadOutcome {
+            status,
+            loaded_compiled,
+            loaded_exceeded_budget: 0,
+            loaded_failed: 0,
+            file_bytes: 0,
+        };
+
+        assert_eq!(
+            startup_screen_headline(None),
+            ("Preparing graphics pipelines...", None)
+        );
+        assert_eq!(
+            startup_screen_headline(Some(load(ShaderDiskCacheLoadStatus::Loaded, 0))),
+            ("Preparing graphics pipelines...", None)
+        );
+        assert_eq!(
+            startup_screen_headline(Some(load(ShaderDiskCacheLoadStatus::Loaded, 128))),
+            (
+                "Preparing graphics pipelines...",
+                Some("Loaded 128 cached shaders".to_string())
+            )
+        );
+        let (fp_head, fp_sub) = startup_screen_headline(Some(load(
+            ShaderDiskCacheLoadStatus::FingerprintMismatch,
+            0,
+        )));
+        assert_eq!(fp_head, "Rebuilding shader cache (translator updated)...");
+        assert_eq!(
+            fp_sub.as_deref(),
+            Some("Cache status: fingerprint_mismatch")
+        );
+
+        let (miss_head, miss_sub) =
+            startup_screen_headline(Some(load(ShaderDiskCacheLoadStatus::Missing, 0)));
+        assert_eq!(miss_head, "Building shader cache (first launch)...");
+        assert_eq!(miss_sub.as_deref(), Some("Cache status: missing"));
+
+        for status in [
+            ShaderDiskCacheLoadStatus::Corrupt,
+            ShaderDiskCacheLoadStatus::VersionMismatch,
+            ShaderDiskCacheLoadStatus::ChecksumMismatch,
+            ShaderDiskCacheLoadStatus::Oversize,
+            ShaderDiskCacheLoadStatus::ReadFailed,
+        ] {
+            let (head, sub) = startup_screen_headline(Some(load(status, 0)));
+            assert_eq!(head, "Rebuilding shader cache...", "{status:?}");
+            assert_eq!(
+                sub.as_deref(),
+                Some(format!("Cache status: {}", status.as_str()).as_str()),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_checkpoint_line_and_bytes_handle_empty_and_saved_outcomes() {
+        assert_eq!(format_cache_bytes(512), "512 B");
+        assert_eq!(format_cache_bytes(2048), "2.0 KiB");
+        assert_eq!(format_cache_bytes(3 * 1024 * 1024), "3.0 MiB");
+
+        assert_eq!(format_checkpoint_line(None), None);
+        assert_eq!(
+            format_checkpoint_line(Some(ShaderDiskCacheSaveOutcome {
+                saved: false,
+                saved_entries: 0,
+                saved_bytes: 0,
+                truncated_at_cap: false,
+            })),
+            None
+        );
+        assert_eq!(
+            format_checkpoint_line(Some(ShaderDiskCacheSaveOutcome {
+                saved: true,
+                saved_entries: 420,
+                saved_bytes: 2 * 1024 * 1024,
+                truncated_at_cap: false,
+            })),
+            Some("Checkpoint saved: 420 entries (2.0 MiB)".to_string())
+        );
+    }
+
+    #[test]
+    fn render_startup_pipeline_screen_renders_without_panic() {
+        let ctx = egui::Context::default();
+        let palette = crate::theme::ThemeId::EmeraldDark.palette();
+        let progress = StartupPipelineProgress {
+            elapsed: Duration::from_secs(75),
+            gfx_pipelines: 1200,
+            compute_pipelines: 340,
+            cache_hits: 500,
+            cache_misses: 800,
+            cache_load: Some(ShaderDiskCacheLoadOutcome {
+                status: ShaderDiskCacheLoadStatus::FingerprintMismatch,
+                loaded_compiled: 0,
+                loaded_exceeded_budget: 0,
+                loaded_failed: 0,
+                file_bytes: 4096,
+            }),
+            checkpoint: Some(ShaderDiskCacheSaveOutcome {
+                saved: true,
+                saved_entries: 300,
+                saved_bytes: 512 * 1024,
+                truncated_at_cap: false,
+            }),
+        };
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_pass(raw_input, |c| {
+            c.root_ui(|ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_startup_pipeline_screen(ui, &palette, &progress);
+                });
+            });
+        });
+        output.textures_delta.clear();
+        assert!(!output.shapes.is_empty());
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                texts.push(t.galley.job.text.clone());
+            }
+        }
+        let joined = texts.join("\n");
+        for needle in [
+            "Rebuilding shader cache (translator updated)...",
+            "Cache status: fingerprint_mismatch",
+            "1200 graphics · 340 compute",
+            "Shader cache hits: 500 · new compiles: 800",
+            "Checkpoint saved: 300 entries (512.0 KiB)",
+            "Elapsed: 01:15",
+        ] {
+            assert!(
+                joined.contains(needle),
+                "missing `{needle}` in startup screen text:\n{joined}"
+            );
+        }
     }
 
     #[test]

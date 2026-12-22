@@ -36,8 +36,8 @@ use crate::native_surface::{
     evaluate_native_present_gate,
 };
 use crate::overlay::{
-    self, OverlayParams, OverlayState, ToastNotification, render_in_game_overlay,
-    render_startup_pipeline_screen, render_toast,
+    self, OverlayParams, OverlayState, StartupPipelineProgress, ToastNotification,
+    render_in_game_overlay, render_startup_pipeline_screen, render_toast,
 };
 use crate::perf_hud::{
     FrameTimeHistory, PerfHudSnapshot, fssm_counters_delta, query_memory_snapshot, render_perf_hud,
@@ -992,6 +992,7 @@ pub fn show_launch_viewports(
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
             let frame_count = win.session.frame_sink.frame_count();
+            let first_nonblack_seen = win.session.frame_sink.has_first_nonblack_frame();
             let res_stats = win.session.resource_stats();
             let cache_stats = win.session.shader_cache_stats();
             let val_errs = win.session.validation_errors.load(Ordering::Acquire);
@@ -1096,7 +1097,7 @@ pub fn show_launch_viewports(
                             });
                         });
                     }
-                    _ if frame_count == 0 && win.texture.is_none() => {
+                    _ if should_show_startup_screen(&runtime_state, first_nonblack_seen) => {
                         let (gfx_psos, comp_psos) = res_stats.map_or_else(
                             || {
                                 let m = snapshot_gpu_execution_milestones()
@@ -1106,15 +1107,16 @@ pub fn show_launch_viewports(
                             |r| (r.graphics_pipelines.live, r.compute_pipelines.live),
                         );
                         let (hits, misses) = cache_stats.map_or((0, 0), |c| (c.hits, c.misses));
-                        render_startup_pipeline_screen(
-                            ui,
-                            palette,
-                            win.session.session_started_at().elapsed(),
-                            gfx_psos,
-                            comp_psos,
-                            hits,
-                            misses,
-                        );
+                        let progress = StartupPipelineProgress {
+                            elapsed: win.session.session_started_at().elapsed(),
+                            gfx_pipelines: gfx_psos,
+                            compute_pipelines: comp_psos,
+                            cache_hits: hits,
+                            cache_misses: misses,
+                            cache_load: win.session.shader_cache_load_outcome(),
+                            checkpoint: win.session.shader_cache_checkpoint(),
+                        };
+                        render_startup_pipeline_screen(ui, palette, &progress);
                     }
                     _ => {
                         let avail = ui.max_rect();
@@ -1315,7 +1317,7 @@ pub fn show_launch_viewports(
             let gate = evaluate_native_present_gate(&ReadbackGateInputs {
                 has_native_presenter: win.session.has_native_presenter(),
                 native_enabled_in_config: env.game_window_cfg.native_vulkan_present,
-                frame_count,
+                first_nonblack_seen,
                 runtime_is_running_or_starting: matches!(
                     runtime_state,
                     RuntimeState::Starting | RuntimeState::Running { .. }
@@ -1622,6 +1624,22 @@ fn sync_upscaler_settings(
     }
 }
 
+/// Return `true` while the startup pipeline/shader-cache progress screen should stay visible.
+///
+/// Remains active across all-black initial `Present` frames (`frame_count > 0`) until a non-black
+/// frame has been latched by [`nyxia_d3d12::FrameSink`].
+#[must_use]
+pub(crate) fn should_show_startup_screen(
+    runtime_state: &RuntimeState,
+    first_nonblack_seen: bool,
+) -> bool {
+    !first_nonblack_seen
+        && matches!(
+            runtime_state,
+            RuntimeState::Starting | RuntimeState::Running { .. }
+        )
+}
+
 #[allow(non_snake_case)]
 fn TextureOptions_nearest() -> egui::TextureOptions {
     egui::TextureOptions::NEAREST
@@ -1630,6 +1648,23 @@ fn TextureOptions_nearest() -> egui::TextureOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_screen_stays_visible_until_first_nonblack_frame_while_running() {
+        let starting = RuntimeState::Starting;
+        let running = RuntimeState::Running {
+            adapter_name: "Test GPU".to_string(),
+        };
+        assert!(should_show_startup_screen(&starting, false));
+        assert!(should_show_startup_screen(&running, false));
+        assert!(!should_show_startup_screen(&starting, true));
+        assert!(!should_show_startup_screen(&running, true));
+        assert!(!should_show_startup_screen(&RuntimeState::Stopped, false));
+        assert!(!should_show_startup_screen(
+            &RuntimeState::Failed("boom".to_string()),
+            false
+        ));
+    }
 
     #[test]
     fn aspect_letterbox_preserves_ratio_and_centers_with_black_bars() {
@@ -2020,6 +2055,7 @@ mod tests {
                 guest_breakpoints: 1,
             },
             pipeline_cache_summary: None,
+            shader_cache_load_outcome: None,
             shader_cache_summary: None,
         };
         let nonblack = FirstNonBlackFrameDumpOutcome {

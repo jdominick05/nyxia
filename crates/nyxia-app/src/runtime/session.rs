@@ -287,6 +287,10 @@ pub(super) fn run_session_thread(
     let telemetry_for_pipeline = Arc::clone(&telemetry);
     let shader_cache_setup = shader_cache_path.map(|sp| {
         let (loaded, outcome) = nyxia_d3d12::ShaderCache::load_from_path(&sp);
+        telemetry_for_pipeline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shader_cache_load_outcome = Some(outcome);
         let diag = format_shader_cache_load_diagnostic(outcome);
         if std::env::var_os("NYXIA_TRACE").is_none() {
             eprintln!("{diag}");
