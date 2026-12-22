@@ -87,9 +87,12 @@ pub type XboxGraphicsCommandListVoidHintFn =
 /// - slot `62` (`0x1f0`): `CopyMemoryToMemoryX` (5 args, `HRESULT`),
 /// - slot `70` (`0x230`): `OMSetDepthBounds` (`(this, f32, f32)` in `xmm1`/`xmm2`),
 /// - slots `75`, `101`, `126`, `142`: void console state hints,
+/// - slot `80` (`0x280`): `DispatchX` (5 args, void),
 /// - slot `85` (`0x2a8`): `CopyTextureRegionX` (8 args, stack args 5–8),
 /// - slot `86` (`0x2b0`): `CopyResourceX` (4 args, void),
-/// while preserving slots `71..=74`, `131`, `132`, `139`, `146`, and the remaining generic
+/// - slot `148` (`0x4a0`): inline command-buffer upload allocation (`(this, u64, u64) -> *mut u8`).
+///
+/// Preserves slots `71..=74`, `131`, `132`, `139`, `146`, and the remaining generic
 /// discovery stubs across `62..=255`.
 #[repr(C)]
 pub struct XboxCmdlistTailVtbl {
@@ -105,8 +108,12 @@ pub struct XboxCmdlistTailVtbl {
     pub slots_71_74: [XboxGraphicsCommandListExtensionFn; 4],
     /// Observed console-origin void state hint (slot 75, byte offset `0x258`).
     pub state_hint_75: XboxGraphicsCommandListVoidHintFn,
-    /// Tail slots `76..=84`.
-    pub slots_76_84: [XboxGraphicsCommandListExtensionFn; 9],
+    /// Tail slots `76..=79`.
+    pub slots_76_79: [XboxGraphicsCommandListExtensionFn; 4],
+    /// Xbox `ID3D12GraphicsCommandList::DispatchX` (slot 80, byte offset `0x280`).
+    pub dispatch_x: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32)),
+    /// Tail slots `81..=84`.
+    pub slots_81_84: [XboxGraphicsCommandListExtensionFn; 4],
     /// Xbox `ID3D12GraphicsCommandList::CopyTextureRegionX` (slot 85, byte offset `0x2a8`).
     pub copy_texture_region_x: nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(
@@ -135,8 +142,13 @@ pub struct XboxCmdlistTailVtbl {
     pub slots_127_141: [XboxGraphicsCommandListExtensionFn; 15],
     /// Observed console-origin void state hint (slot 142, byte offset `0x470`).
     pub state_hint_142: XboxGraphicsCommandListVoidHintFn,
-    /// Tail slots `143..=255` (includes Enhanced Barriers `Barrier` at slot `146`).
-    pub slots_143_255: [XboxGraphicsCommandListExtensionFn; 113],
+    /// Tail slots `143..=147` (includes Enhanced Barriers `Barrier` at slot `146`).
+    pub slots_143_147: [XboxGraphicsCommandListExtensionFn; 5],
+    /// Xbox inline command-buffer upload allocation (slot 148, byte offset `0x4a0`).
+    pub inline_upload_alloc:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u64, u64) -> *mut u8),
+    /// Tail slots `149..=255`.
+    pub slots_149_255: [XboxGraphicsCommandListExtensionFn; 107],
 }
 
 /// `ID3D12GraphicsCommandList` Win64 COM vtable.
@@ -672,10 +684,11 @@ pub struct ID3D12XboxGraphicsCommandListVtbl {
         unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64)
     ),
     /// Nyxia-owned tail for slots `62..=255` (offset 496 / `0x1f0`, 1552 bytes), placing
-    /// `CopyMemoryToMemoryX` at slot `62`, `OMSetDepthBounds` at slot `70`,
-    /// `CopyTextureRegionX` at slot `85`, `CopyResourceX` at slot `86`, void state hints at
-    /// `75`/`101`/`126`/`142`, and preserving observed console-origin handlers at slots `71`,
-    /// `72`, `73`, `74`, `131`, `132`, `139` (`ResetX`), and `146` (`Barrier`).
+    /// `CopyMemoryToMemoryX` at slot `62`, `OMSetDepthBounds` at slot `70`, `DispatchX` at
+    /// slot `80`, `CopyTextureRegionX` at slot `85`, `CopyResourceX` at slot `86`, inline
+    /// command-buffer upload allocation at slot `148`, void state hints at `75`/`101`/`126`/`142`,
+    /// and preserving observed console-origin handlers at slots `71`, `72`, `73`, `74`, `131`,
+    /// `132`, `139` (`ResetX`), and `146` (`Barrier`).
     pub xbox_discovery: XboxCmdlistTailVtbl,
 }
 const _: () = {
@@ -692,6 +705,10 @@ const _: () = {
     assert!(
         std::mem::offset_of!(XboxCmdlistTailVtbl, state_hint_75)
             == (75 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize) * size_of::<usize>()
+    );
+    assert!(
+        std::mem::offset_of!(XboxCmdlistTailVtbl, dispatch_x)
+            == (80 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize) * size_of::<usize>()
     );
     assert!(
         std::mem::offset_of!(XboxCmdlistTailVtbl, copy_texture_region_x)
@@ -712,6 +729,10 @@ const _: () = {
     assert!(
         std::mem::offset_of!(XboxCmdlistTailVtbl, state_hint_142)
             == (142 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize) * size_of::<usize>()
+    );
+    assert!(
+        std::mem::offset_of!(XboxCmdlistTailVtbl, inline_upload_alloc)
+            == (148 - XBOX_CMDLIST_TAIL_BASE_SLOT as usize) * size_of::<usize>()
     );
     assert!(std::mem::offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_discovery) == 0x1f0);
     assert!(

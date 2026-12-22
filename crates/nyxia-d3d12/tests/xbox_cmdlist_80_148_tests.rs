@@ -1,0 +1,848 @@
+//! Clean-room synthetic integration tests for Xbox command-list slot `80` (`DispatchX`) and
+//! slot `148` (inline command-buffer upload allocation) (#697).
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::offset_of;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use gantry_host_api::command::{
+    Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+    DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+    ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+};
+use gantry_host_api::descriptor::{
+    Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+};
+use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+use gantry_host_api::mock::MockHost;
+use gantry_host_api::pipeline::{
+    ComputePipelineDesc, GraphicsPipelineDesc, RootParameter, RootSignatureDesc, ShaderCode,
+    ShaderDesc, ShaderStage,
+};
+use gantry_host_api::resource::{
+    BufferDesc, BufferUsage, GpuAddress, MappedRange, MemoryClass, TextureDesc, TextureViewDesc,
+};
+use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+use gantry_host_api::{
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuError, GpuResult,
+    GraphicsPipelineId, HostGpu, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+};
+
+use nyxia_d3d12::cmdlist::{
+    ID3D12GraphicsCommandList, ID3D12XboxGraphicsCommandListVtbl, XboxCmdlistTailVtbl,
+    format_xbox_cmdlist_ext_slot_summary, snapshot_xbox_cmdlist_ext_slot_stats,
+};
+use nyxia_d3d12::com::{
+    GUID, HRESULT, IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE11, IID_ID3D12GRAPHICS_COMMAND_LIST,
+    S_OK,
+};
+use nyxia_d3d12::device::ID3D12Device;
+use nyxia_d3d12::pipeline::new_compute_pipeline;
+use nyxia_d3d12::queue::ID3D12CommandQueue;
+use nyxia_d3d12::root_sig::{RootParamMeta, new_root_signature};
+use nyxia_d3d12::trace::guid_to_bytes;
+use nyxia_d3d12::types::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+    d3d12_guest_committed_resource_attributes,
+};
+use nyxia_d3d12::{
+    D3D12RuntimeContext, FrameSink, GuestAllocationOutcome, GuestResourceAllocator,
+    nyxia_guest_fn_ptr, win64_d3d12_xbox_create_device,
+};
+
+type CreateCmdListXFn = nyxia_guest_fn_ptr!(
+    unsafe extern "win64" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT
+);
+type ResetXFn =
+    nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, usize, usize, usize) -> HRESULT);
+
+struct Slot80_148TestHost {
+    inner: MockHost,
+    import_align: Option<u64>,
+    root_descriptors: Mutex<Vec<RootDescriptor>>,
+    dispatches: Mutex<Vec<DispatchArgs>>,
+    buffer_copies: Mutex<Vec<BufferCopy>>,
+    created_buffers: AtomicUsize,
+    destroyed_buffers: AtomicUsize,
+    imported_buffers: AtomicUsize,
+    live_buffers: Mutex<Vec<(BufferId, u64)>>,
+    lifecycle_log: Mutex<Vec<&'static str>>,
+}
+
+impl Slot80_148TestHost {
+    fn new(import_align: Option<u64>) -> Self {
+        Self {
+            inner: MockHost::new(),
+            import_align,
+            root_descriptors: Mutex::new(Vec::new()),
+            dispatches: Mutex::new(Vec::new()),
+            buffer_copies: Mutex::new(Vec::new()),
+            created_buffers: AtomicUsize::new(0),
+            destroyed_buffers: AtomicUsize::new(0),
+            imported_buffers: AtomicUsize::new(0),
+            live_buffers: Mutex::new(Vec::new()),
+            lifecycle_log: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn live_buffer_count(&self) -> usize {
+        self.live_buffers.lock().unwrap().len()
+    }
+}
+
+impl HostGpu for Slot80_148TestHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn features(&self) -> &Features {
+        self.inner.features()
+    }
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+    fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        let id = self.inner.create_buffer(desc)?;
+        self.created_buffers.fetch_add(1, Ordering::Relaxed);
+        self.live_buffers.lock().unwrap().push((id, desc.size));
+        Ok(id)
+    }
+    fn destroy_buffer(&self, buffer: BufferId) {
+        self.destroyed_buffers.fetch_add(1, Ordering::Relaxed);
+        self.live_buffers
+            .lock()
+            .unwrap()
+            .retain(|&(id, _)| id != buffer);
+        self.lifecycle_log.lock().unwrap().push("destroy_buffer");
+        self.inner.destroy_buffer(buffer);
+    }
+    fn host_memory_import_alignment(&self) -> Option<u64> {
+        self.import_align
+    }
+    unsafe fn import_host_buffer(&self, desc: &BufferDesc, host_ptr: usize) -> GpuResult<BufferId> {
+        let Some(align) = self.import_align else {
+            return Err(GpuError::Unsupported("host import disabled"));
+        };
+        if host_ptr == 0
+            || !(host_ptr as u64).is_multiple_of(align)
+            || !desc.size.is_multiple_of(align)
+        {
+            return Err(GpuError::InvalidArgument("unaligned host import"));
+        }
+        let id = self.inner.create_buffer(desc)?;
+        self.created_buffers.fetch_add(1, Ordering::Relaxed);
+        self.imported_buffers.fetch_add(1, Ordering::Relaxed);
+        self.live_buffers.lock().unwrap().push((id, desc.size));
+        Ok(id)
+    }
+    fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+    fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+    fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+        self.inner.map_buffer(buffer, offset, size)
+    }
+    fn unmap_buffer(&self, range: MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, texture: TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+    fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, view: TextureViewId) {
+        self.inner.destroy_texture_view(view);
+    }
+    fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+    fn write_descriptors(
+        &self,
+        heap: DescriptorHeapId,
+        first_slot: u32,
+        descriptors: &[Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first_slot, descriptors)
+    }
+    fn descriptors_written(&self, range: DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn create_root_signature(&self, desc: &RootSignatureDesc<'_>) -> GpuResult<RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, signature: RootSignatureId) {
+        self.inner.destroy_root_signature(signature);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(pipeline);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> GpuResult<ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(pipeline);
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, list: CommandListId) {
+        self.inner.destroy_command_list(list);
+    }
+    fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+    fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+    fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+        self.inner.copy_buffer(list, copy)?;
+        self.buffer_copies.lock().unwrap().push(*copy);
+        Ok(())
+    }
+    fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: CommandListId,
+        copy: &BufferTextureCopy,
+    ) -> GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(&self, list: CommandListId, desc: &RenderPassDesc<'_>) -> GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: CommandListId,
+        pipeline: ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        list: CommandListId,
+        constants: RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: CommandListId,
+        descriptor: RootDescriptor,
+    ) -> GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)?;
+        self.root_descriptors.lock().unwrap().push(descriptor);
+        Ok(())
+    }
+    fn set_descriptor_table(
+        &self,
+        list: CommandListId,
+        table: DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: CommandListId,
+        first_slot: u32,
+        views: &[VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+    fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+        self.inner.dispatch(list, args)?;
+        self.dispatches.lock().unwrap().push(args);
+        Ok(())
+    }
+    fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+        self.inner.create_fence(initial_value)
+    }
+    fn destroy_fence(&self, fence: FenceId) {
+        self.inner.destroy_fence(fence);
+    }
+    fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+        self.inner.fence_value(fence)
+    }
+    fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: SwapchainId) {
+        self.inner.destroy_swapchain(swapchain);
+    }
+    fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(&self, swapchain: SwapchainId, image: AcquiredImage) -> GpuResult<PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
+
+struct TrackingGuestAllocator {
+    live: Mutex<HashMap<usize, (Vec<u8>, usize, u64)>>,
+    alloc_requests: Mutex<Vec<(usize, u64)>>,
+    free_count: AtomicUsize,
+    shared_log: Option<Arc<Slot80_148TestHost>>,
+}
+
+impl TrackingGuestAllocator {
+    fn new(shared_log: Option<Arc<Slot80_148TestHost>>) -> Self {
+        Self {
+            live: Mutex::new(HashMap::new()),
+            alloc_requests: Mutex::new(Vec::new()),
+            free_count: AtomicUsize::new(0),
+            shared_log,
+        }
+    }
+}
+
+impl GuestResourceAllocator for TrackingGuestAllocator {
+    fn allocate(&self, size: usize, attributes: u64) -> GuestAllocationOutcome {
+        self.alloc_requests.lock().unwrap().push((size, attributes));
+        let mut buf = vec![0xCCu8; size];
+        let addr = buf.as_mut_ptr() as usize;
+        self.live
+            .lock()
+            .unwrap()
+            .insert(addr, (buf, size, attributes));
+        GuestAllocationOutcome::Allocated(addr)
+    }
+
+    fn free(&self, address: usize, attributes: u64) {
+        self.free_count.fetch_add(1, Ordering::Relaxed);
+        if let Some(host) = self.shared_log.as_ref() {
+            host.lifecycle_log.lock().unwrap().push("guest_free");
+        }
+        let (_, _, expected_attrs) = self
+            .live
+            .lock()
+            .unwrap()
+            .remove(&address)
+            .expect("free must match an active allocation");
+        assert_eq!(attributes, expected_attrs);
+    }
+}
+
+#[test]
+fn xbox_slot_148_root_cbv_and_slot_80_dispatch_x_end_to_end_with_mock_readback() {
+    let host_impl = Arc::new(Slot80_148TestHost::new(None));
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
+    let _guard = ctx.enter();
+
+    let dev_riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &dev_riid,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let dev = unsafe { &*dev_ptr.cast::<ID3D12Device>() };
+    let dev_vtbl = unsafe { &*dev.vtbl };
+
+    let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        priority: 0,
+        flags: 0,
+        node_mask: 0,
+    };
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_queue)(
+                dev_ptr,
+                &queue_desc,
+                &IID_ID3D12COMMAND_QUEUE,
+                &mut queue_ptr,
+            )
+        },
+        S_OK
+    );
+    let queue_vtbl = unsafe { &*(*queue_ptr.cast::<ID3D12CommandQueue>()).vtbl };
+
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let cl = unsafe { &*cl_ptr.cast::<ID3D12GraphicsCommandList>() };
+    let xvt = unsafe { &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+
+    // Create compute root signature (1 root CBV at param 0) + compute PSO.
+    let rs_params = [RootParameter::Cbv {
+        shader_register: 0,
+        register_space: 0,
+    }];
+    let rs_id = host
+        .create_root_signature(&RootSignatureDesc::new(&rs_params))
+        .expect("root sig");
+    let rs_com = new_root_signature(
+        Arc::clone(&host),
+        rs_id,
+        vec![RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        Vec::new(),
+    );
+    let cs_id = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .expect("compute pso");
+    let pso_com = new_compute_pipeline(Arc::clone(&host), cs_id);
+
+    // Allocate two inline upload slices via slot 148, write constant data, bind CBV, and call DispatchX (slot 80).
+    let cbv0 = unsafe { (xvt.xbox_discovery.inline_upload_alloc)(cl_ptr, 64, 0) };
+    let cbv1 = unsafe { (xvt.xbox_discovery.inline_upload_alloc)(cl_ptr, 256, 256) };
+    assert!(!cbv0.is_null());
+    assert!(!cbv1.is_null());
+    assert_eq!((cbv0 as usize) % 16, 0);
+    assert_eq!((cbv1 as usize) % 256, 0);
+
+    let payload0: [u8; 16] = [
+        0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xED, 0xFA,
+        0xCE,
+    ];
+    let payload1: [u8; 16] = [
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0,
+        0x0F,
+    ];
+    unsafe {
+        std::slice::from_raw_parts_mut(cbv0, 64)[..16].copy_from_slice(&payload0);
+        std::slice::from_raw_parts_mut(cbv1, 256)[..16].copy_from_slice(&payload1);
+
+        (xvt.set_compute_root_signature)(cl_ptr, rs_com.as_void_ptr());
+        (xvt.set_pipeline_state)(cl_ptr, pso_com.as_void_ptr());
+        (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 0, cbv1 as u64);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 4, 2, 1, 0x55);
+    }
+    assert_eq!(unsafe { (xvt.close)(cl_ptr) }, S_OK);
+    assert!(cl.state.last_recorded_error_op().is_none());
+
+    // Submit via CommandQueue::ExecuteCommandLists -> flushes GuestVaSync and executes dispatch.
+    let lists = [cl_ptr];
+    unsafe { (queue_vtbl.execute_command_lists)(queue_ptr, 1, lists.as_ptr()) };
+
+    let root_descs = host_impl.root_descriptors.lock().unwrap().clone();
+    assert_eq!(root_descs.len(), 1);
+    assert_eq!(root_descs[0].parameter, 0);
+    assert_eq!(root_descs[0].address % 256, 0);
+
+    let dispatches = host_impl.dispatches.lock().unwrap().clone();
+    assert_eq!(dispatches, vec![DispatchArgs::new(4, 2, 1)]);
+
+    // Read back the host Upload buffer via MockHost and confirm CPU writes reached the host buffer.
+    let (buf_id, off0, _) = dev
+        .state
+        .buffer_addrs
+        .resolve(cbv0 as u64)
+        .expect("cbv0 registered");
+    let (buf_id1, off1, _) = dev
+        .state
+        .buffer_addrs
+        .resolve(cbv1 as u64)
+        .expect("cbv1 registered");
+    assert_eq!(buf_id, buf_id1, "small allocs should share one chunk");
+    {
+        let mut mapped = host.map_buffer(buf_id, off0, 16).expect("map off0");
+        let mut got = [0u8; 16];
+        mapped.read(0, &mut got).unwrap();
+        host.unmap_buffer(mapped);
+        assert_eq!(got, payload0);
+    }
+    {
+        let mut mapped = host.map_buffer(buf_id, off1, 16).expect("map off1");
+        let mut got = [0u8; 16];
+        mapped.read(0, &mut got).unwrap();
+        host.unmap_buffer(mapped);
+        assert_eq!(got, payload1);
+    }
+
+    // Mutate inline upload memory AFTER Close() and resubmit -> GuestVaSync flushes delta on ExecuteCommandLists.
+    let updated_payload1 = [0x77u8; 16];
+    unsafe {
+        std::slice::from_raw_parts_mut(cbv1, 16).copy_from_slice(&updated_payload1);
+        (queue_vtbl.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+    }
+    {
+        let mut mapped = host.map_buffer(buf_id, off1, 16).expect("map updated off1");
+        let mut got = [0u8; 16];
+        mapped.read(0, &mut got).unwrap();
+        host.unmap_buffer(mapped);
+        assert_eq!(
+            got, updated_payload1,
+            "UploadTracker GuestVaSync must flush post-Close CPU writes on ExecuteCommandLists"
+        );
+    }
+
+    // ResetX (slot 139) retires the completed submission's inline upload block cleanly.
+    let cl_vtbl_words = unsafe { *(cl_ptr as *const *const usize) };
+    let reset_x: ResetXFn = unsafe { std::mem::transmute(*cl_vtbl_words.add(139)) };
+    assert_eq!(unsafe { reset_x(cl_ptr, 0x1000, 0, 0) }, S_OK);
+    assert!(dev.state.buffer_addrs.resolve(cbv0 as u64).is_none());
+    assert!(dev.state.buffer_addrs.resolve(cbv1 as u64).is_none());
+    assert_eq!(
+        host_impl.live_buffer_count(),
+        0,
+        "all slot-148 host buffers must be destroyed on Reset"
+    );
+
+    unsafe {
+        (xvt.unknown.release)(cl_ptr);
+        (queue_vtbl.unknown.release)(queue_ptr);
+        (dev_vtbl.unknown.release)(dev_ptr);
+    }
+}
+
+#[test]
+fn xbox_slot_148_create_command_list_and_create_command_list_x_use_guest_allocator_and_import() {
+    let host_impl = Arc::new(Slot80_148TestHost::new(Some(4096)));
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let allocator = Arc::new(TrackingGuestAllocator::new(Some(Arc::clone(&host_impl))));
+    let ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None)
+        .with_guest_resource_allocator(allocator.clone());
+    let _guard = ctx.enter();
+
+    let dev_riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &dev_riid,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let dev = unsafe { &*dev_ptr.cast::<ID3D12Device>() };
+    let dev_vtbl = unsafe { &*dev.vtbl };
+
+    // 1. Command list created via slot 12 `CreateCommandList`.
+    let mut cl12_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl12_ptr,
+            )
+        },
+        S_OK
+    );
+
+    // 2. Command list created via Xbox slot 73 `CreateCommandListX`.
+    let dev_vtbl_words = unsafe { *(dev_ptr as *const *const usize) };
+    let create_cl_x: CreateCmdListXFn = unsafe { std::mem::transmute(*dev_vtbl_words.add(73)) };
+    let cl_x_desc = [D3D12_COMMAND_LIST_TYPE_DIRECT, 0u32, 0u32, 0u32];
+    let mut cl73_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            create_cl_x(
+                dev_ptr,
+                cl_x_desc.as_ptr().cast(),
+                0x1000usize as *const c_void,
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl73_ptr,
+            )
+        },
+        S_OK
+    );
+
+    let xvt12 = unsafe { &**(cl12_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+    let xvt73 = unsafe { &**(cl73_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+
+    let p12 = unsafe { (xvt12.xbox_discovery.inline_upload_alloc)(cl12_ptr, 128, 256) };
+    let p73 = unsafe { (xvt73.xbox_discovery.inline_upload_alloc)(cl73_ptr, 128, 256) };
+    assert!(!p12.is_null());
+    assert!(!p73.is_null());
+    assert_eq!((p12 as usize) % 4096, 0);
+    assert_eq!((p73 as usize) % 4096, 0);
+
+    // Both paths allocated >= 64 KiB via GuestResourceAllocator with D3D12 committed attributes
+    // and imported zero-copy via `import_host_buffer`.
+    let reqs = allocator.alloc_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    for (sz, attrs) in reqs {
+        assert!(sz >= 64 * 1024);
+        assert_eq!(attrs, d3d12_guest_committed_resource_attributes(sz as u64));
+    }
+    assert_eq!(host_impl.imported_buffers.load(Ordering::Relaxed), 2);
+
+    // CopyMemoryToMemoryX (slot 62) from slot-148 pointer into a registered destination buffer
+    // resolves directly to a host `BufferCopy` (zero deferred UMA copy).
+    let dst_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                4096,
+                BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Device),
+        )
+        .expect("dst buf");
+    let dst_va = 0x0000_0020_0000_0000u64;
+    dev.state.buffer_addrs.insert(dst_va, 4096, dst_buf);
+    assert_eq!(
+        unsafe {
+            (xvt73.xbox_discovery.copy_memory_to_memory_x)(cl73_ptr, dst_va, p73 as u64, 128, 0)
+        },
+        S_OK
+    );
+    let copies = host_impl.buffer_copies.lock().unwrap().clone();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].src.size, 128);
+    assert_eq!(copies[0].dst().buffer, dst_buf);
+    dev.state.buffer_addrs.remove_by_id(dst_buf);
+    host.destroy_buffer(dst_buf);
+
+    // Clear lifecycle log before teardown, then Reset cl12 and Release both lists; verify
+    // `destroy_buffer` strictly precedes `guest_free` for every imported chunk.
+    host_impl.lifecycle_log.lock().unwrap().clear();
+    assert_eq!(unsafe { (xvt12.close)(cl12_ptr) }, S_OK);
+    assert_eq!(
+        unsafe { (xvt12.reset)(cl12_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    unsafe {
+        (xvt12.unknown.release)(cl12_ptr);
+        (xvt73.unknown.release)(cl73_ptr);
+        (dev_vtbl.unknown.release)(dev_ptr);
+    }
+
+    assert_eq!(allocator.free_count.load(Ordering::Relaxed), 2);
+    assert!(allocator.live.lock().unwrap().is_empty());
+    assert_eq!(host_impl.live_buffer_count(), 0);
+    assert_eq!(
+        *host_impl.lifecycle_log.lock().unwrap(),
+        vec![
+            "destroy_buffer",
+            "guest_free",
+            "destroy_buffer",
+            "guest_free"
+        ]
+    );
+}
+
+#[test]
+fn xbox_slots_80_and_148_vtable_offsets_and_ext_slot_summary_exclusion() {
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_discovery)
+            + offset_of!(XboxCmdlistTailVtbl, dispatch_x),
+        0x280
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_discovery)
+            + offset_of!(XboxCmdlistTailVtbl, inline_upload_alloc),
+        0x4a0
+    );
+
+    let before_stats = snapshot_xbox_cmdlist_ext_slot_stats();
+    let before_80 = before_stats
+        .iter()
+        .find(|s| s.slot == 80)
+        .map_or(0, |s| s.calls);
+    let before_148 = before_stats
+        .iter()
+        .find(|s| s.slot == 148)
+        .map_or(0, |s| s.calls);
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let ctx = D3D12RuntimeContext::new(host, Arc::new(FrameSink::new()), None);
+    let _guard = ctx.enter();
+    let dev_riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &dev_riid,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let dev_vtbl = unsafe { &*(*dev_ptr.cast::<ID3D12Device>()).vtbl };
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let xvt = unsafe { &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+    let ptr = unsafe { (xvt.xbox_discovery.inline_upload_alloc)(cl_ptr, 64, 16) };
+    assert!(!ptr.is_null());
+    unsafe { (xvt.xbox_discovery.dispatch_x)(cl_ptr, 1, 1, 1, 0) };
+    unsafe {
+        (xvt.unknown.release)(cl_ptr);
+        (dev_vtbl.unknown.release)(dev_ptr);
+    }
+
+    let after_stats = snapshot_xbox_cmdlist_ext_slot_stats();
+    let after_80 = after_stats
+        .iter()
+        .find(|s| s.slot == 80)
+        .map_or(0, |s| s.calls);
+    let after_148 = after_stats
+        .iter()
+        .find(|s| s.slot == 148)
+        .map_or(0, |s| s.calls);
+    assert_eq!(after_80, before_80);
+    assert_eq!(after_148, before_148);
+    let summary = format_xbox_cmdlist_ext_slot_summary(&after_stats);
+    assert!(
+        !summary.contains("slot[80]=") && !summary.contains("slot[148]="),
+        "implemented slots 80 and 148 must not appear in ext_slot_summary: {summary}"
+    );
+}

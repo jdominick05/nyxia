@@ -79,7 +79,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use draws::cmd_set_pipeline_state;
 use readback::flush_b4g4r4a4_readbacks_for_staging;
-use recording::{PhaseRootState, Recording, ReplayOp, Segment, trace_cmdlist_resubmit};
+use recording::{
+    InlineUploadBlock, PhaseRootState, Recording, ReplayOp, Segment, trace_cmdlist_resubmit,
+};
 use vtable::{CMDLIST_VTBL, XBOX_CMDLIST_VTBL};
 
 pub(crate) use queries::PendingQueryResolve;
@@ -187,6 +189,8 @@ pub struct CommandListState {
     pub dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
     /// Shared Xbox UMA guest-VA auto-importer retaining pins past `DeviceState` drop.
     pub uma_importer: Option<Arc<UmaAutoImporter>>,
+    /// Optional guest allocator used by Xbox slot-148 inline command-buffer upload allocations.
+    pub resource_allocator: Option<Arc<dyn crate::exports::GuestResourceAllocator>>,
     /// True for Xbox-origin command lists (fail-closed guest-VA translation).
     is_xbox: bool,
     recording: Mutex<Recording>,
@@ -236,27 +240,23 @@ impl CommandListState {
         guard.submitted_since_reset = true;
     }
 
-    /// Return whether this command list holds temporary scratch buffers requiring timeline-fence
-    /// retirement after queue submission.
+    /// Return whether this command list holds temporary scratch buffers or slot-148 inline upload
+    /// blocks requiring timeline-fence retirement after queue submission.
     pub(crate) fn has_scratch_buffers(&self) -> bool {
-        !self
-            .recording
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .scratch_buffers
-            .is_empty()
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        !guard.scratch_buffers.is_empty() || !guard.inline_upload_blocks.is_empty()
     }
 
-    /// Record that this command list's current scratch buffers were submitted on `reaper`'s queue
-    /// at monotonic timeline `ticket`. Repeated submissions on the same queue advance `ticket`
-    /// in place to the latest submission.
+    /// Record that this command list's current scratch buffers or inline upload blocks were
+    /// submitted on `reaper`'s queue at monotonic timeline `ticket`. Repeated submissions on the
+    /// same queue advance `ticket` in place to the latest submission.
     pub(crate) fn record_scratch_retire(
         &self,
         reaper: Arc<crate::queue::ScratchBufferReaper>,
         ticket: u64,
     ) {
         let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.scratch_buffers.is_empty() {
+        if guard.scratch_buffers.is_empty() && guard.inline_upload_blocks.is_empty() {
             return;
         }
         if let Some((_, existing)) = guard
@@ -407,6 +407,17 @@ impl CommandListState {
             })
     }
 
+    /// Resolve the active `GuestResourceAllocator` from the command list or the current
+    /// `D3D12RuntimeContext` for Xbox slot-148 inline command-buffer upload allocations.
+    pub(crate) fn resource_allocator(
+        &self,
+    ) -> Option<Arc<dyn crate::exports::GuestResourceAllocator>> {
+        self.resource_allocator.clone().or_else(|| {
+            crate::exports::D3D12RuntimeContext::current()
+                .and_then(|ctx| ctx.resource_allocator.clone())
+        })
+    }
+
     /// Materialize fresh one-shot [`CommandListId`] segments by replaying the recorded host
     /// command stream onto newly created command lists.
     ///
@@ -527,10 +538,12 @@ impl Drop for CommandListState {
         if this != 0 {
             unregister_cmdlist(this as *mut c_void);
         }
-        let (segs, pending, was_submitted, mut retire_tickets) = {
+        let (segs, pending, inline_blocks, was_submitted, mut retire_tickets) = {
             let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
             let segs: Vec<Segment> = guard.segments.drain(..).collect();
             let pending: Vec<BufferId> = guard.scratch_buffers.drain(..).collect();
+            let inline_blocks: Vec<InlineUploadBlock> =
+                std::mem::take(&mut guard.inline_upload_blocks);
             let retire_tickets = std::mem::take(&mut guard.scratch_retire_tickets);
             guard.pending_b4g4r4a4_readbacks.clear();
             guard.pending_xbox_texture_transitions.clear();
@@ -539,12 +552,59 @@ impl Drop for CommandListState {
             guard.pending_uma_copies.clear();
             guard.pending_query_resolves.clear();
             guard.bound_table_ranges.clear();
-            (segs, pending, guard.submitted_since_reset, retire_tickets)
+            (
+                segs,
+                pending,
+                inline_blocks,
+                guard.submitted_since_reset,
+                retire_tickets,
+            )
         };
         for seg in segs {
             self.host.destroy_command_list(seg.id);
         }
-        if !pending.is_empty() {
+        if !inline_blocks.is_empty() {
+            for block in &inline_blocks {
+                self.buffer_addrs.remove_by_id(block.buf_id);
+            }
+            let quiesced = if !retire_tickets.is_empty() {
+                let mut all_ok = true;
+                for (reaper, ticket) in &retire_tickets {
+                    if reaper.wait_and_reap_ticket(*ticket).is_err() {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                all_ok
+            } else if was_submitted {
+                self.host.wait_idle().is_ok()
+            } else {
+                true
+            };
+            if quiesced {
+                for block in inline_blocks {
+                    block.destroy_after_quiesce(&*self.host);
+                }
+                if !pending.is_empty() {
+                    if let Some((last_reaper, last_ticket)) = retire_tickets.pop() {
+                        last_reaper.retire(last_ticket, pending);
+                    } else if was_submitted {
+                        flush_b4g4r4a4_readbacks_for_staging(&self.host, &pending);
+                        for buf_id in pending {
+                            self.host.destroy_buffer(buf_id);
+                        }
+                    } else {
+                        for buf_id in pending {
+                            self.host.destroy_buffer(buf_id);
+                        }
+                    }
+                }
+            } else {
+                for block in inline_blocks {
+                    block.leak_on_quiesce_failure();
+                }
+            }
+        } else if !pending.is_empty() {
             if let Some((last_reaper, last_ticket)) = retire_tickets.pop() {
                 let mut earlier_ok = true;
                 for (reaper, ticket) in retire_tickets {
@@ -648,6 +708,32 @@ pub fn new_xbox_command_list_with_uma(
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
 ) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
+    new_xbox_command_list_with_uma_and_allocator(
+        host,
+        descriptors,
+        buffer_addrs,
+        dual_depth_uav_textures,
+        uma_importer,
+        None,
+        list_type,
+        initial_pso,
+    )
+}
+
+/// Create a new Xbox-origin `ID3D12GraphicsCommandList` COM object with an optional shared
+/// [`UmaAutoImporter`] and an optional [`crate::exports::GuestResourceAllocator`] backing
+/// slot-148 inline command-buffer upload allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn new_xbox_command_list_with_uma_and_allocator(
+    host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
+    uma_importer: Option<Arc<UmaAutoImporter>>,
+    resource_allocator: Option<Arc<dyn crate::exports::GuestResourceAllocator>>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    initial_pso: *mut c_void,
+) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
     // SAFETY: `ID3D12XboxGraphicsCommandListVtbl` and `ID3D12GraphicsCommandListVtbl` are both
     // `#[repr(C)]` structs of exactly 256 non-null `extern "win64"` function pointers (verified by
     // compile-time assertions above). `ComObject::new` stores the pointer (or copies 256 `usize`
@@ -659,13 +745,14 @@ pub fn new_xbox_command_list_with_uma(
         &*(&XBOX_CMDLIST_VTBL as *const ID3D12XboxGraphicsCommandListVtbl
             as *const ID3D12GraphicsCommandListVtbl)
     };
-    new_command_list_with_vtbl(
+    new_command_list_with_vtbl_and_allocator(
         vtbl,
         host,
         descriptors,
         buffer_addrs,
         dual_depth_uav_textures,
         uma_importer,
+        resource_allocator,
         list_type,
         initial_pso,
         true,
@@ -680,6 +767,33 @@ fn new_command_list_with_vtbl(
     buffer_addrs: Arc<BufferAddressRegistry>,
     dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
     uma_importer: Option<Arc<UmaAutoImporter>>,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    initial_pso: *mut c_void,
+    is_xbox: bool,
+) -> GpuResult<ComPtr<ID3D12GraphicsCommandList>> {
+    new_command_list_with_vtbl_and_allocator(
+        vtbl,
+        host,
+        descriptors,
+        buffer_addrs,
+        dual_depth_uav_textures,
+        uma_importer,
+        None,
+        list_type,
+        initial_pso,
+        is_xbox,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn new_command_list_with_vtbl_and_allocator(
+    vtbl: &'static ID3D12GraphicsCommandListVtbl,
+    host: Arc<dyn HostGpu>,
+    descriptors: Arc<DescriptorRegistry>,
+    buffer_addrs: Arc<BufferAddressRegistry>,
+    dual_depth_uav_textures: Arc<DualDepthUavRegistry>,
+    uma_importer: Option<Arc<UmaAutoImporter>>,
+    resource_allocator: Option<Arc<dyn crate::exports::GuestResourceAllocator>>,
     list_type: D3D12_COMMAND_LIST_TYPE,
     initial_pso: *mut c_void,
     is_xbox: bool,
@@ -699,6 +813,7 @@ fn new_command_list_with_vtbl(
             replay_ops: Vec::new(),
         }],
         scratch_buffers: Vec::new(),
+        inline_upload_blocks: Vec::new(),
         scratch_retire_tickets: Vec::new(),
         pending_b4g4r4a4_readbacks: Vec::new(),
         pending_xbox_texture_transitions: Vec::new(),
@@ -750,6 +865,7 @@ fn new_command_list_with_vtbl(
             buffer_addrs,
             dual_depth_uav_textures,
             uma_importer,
+            resource_allocator,
             is_xbox,
             recording: Mutex::new(rec),
             com_this: AtomicUsize::new(0),
@@ -805,6 +921,17 @@ unsafe extern "win64" fn cmd_close(this: *mut c_void) -> HRESULT {
             rec.record_err_for("EndCommandList", r);
         }
     }
+    let mut inline_flush_err = None;
+    for block in &rec.inline_upload_blocks {
+        if let Err(e) = block.flush_on_close(&*obj.state.host)
+            && inline_flush_err.is_none()
+        {
+            inline_flush_err = Some(e);
+        }
+    }
+    if let Some(e) = inline_flush_err {
+        rec.record_err_for("FlushInlineUpload", Err(e));
+    }
     rec.closed = true;
     if let Some(err) = rec.last_error.as_ref() {
         crate::trace::record_cmdlist_close_error();
@@ -833,29 +960,38 @@ unsafe fn cmd_reset_inner(
         crate::trace::trace_cmdlist_lifecycle_error("Reset", "null_this");
         return E_INVALIDARG;
     };
-    let (has_scratch, was_submitted, earlier_tickets) = {
+    let (needs_retire_wait, was_submitted_without_tickets, tickets_to_wait) = {
         let rec = obj
             .state
             .recording
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let has_scratch = !rec.scratch_buffers.is_empty();
-        let earlier = if has_scratch && rec.scratch_retire_tickets.len() > 1 {
+        let has_inline = !rec.inline_upload_blocks.is_empty();
+        let tickets = if has_inline {
+            // Inline upload blocks own host-imported or CPU-backed buffers that cannot be pushed
+            // onto `ScratchBufferReaper`'s `Vec<BufferId>`, so confirm completion on all recorded
+            // queue timeline tickets before tearing them down.
+            rec.scratch_retire_tickets.clone()
+        } else if has_scratch && rec.scratch_retire_tickets.len() > 1 {
             rec.scratch_retire_tickets[..rec.scratch_retire_tickets.len() - 1].to_vec()
         } else {
             Vec::new()
         };
         (
-            has_scratch,
+            has_scratch || has_inline,
             rec.submitted_since_reset && rec.scratch_retire_tickets.is_empty(),
-            earlier,
+            tickets,
         )
     };
-    if has_scratch {
-        if !earlier_tickets.is_empty() {
-            // Multi-queue resubmission: wait only on earlier queues' fences before retiring
-            // scratch buffers onto the last queue's reaper. On failure, leave the list intact.
-            for (reaper, ticket) in earlier_tickets {
+    let mut waited_tickets: Vec<(Arc<crate::queue::ScratchBufferReaper>, u64)> = Vec::new();
+    let mut waited_idle = false;
+    if needs_retire_wait {
+        if !tickets_to_wait.is_empty() {
+            // Wait on recorded queue timeline fences before destroying inline upload blocks (or
+            // before retiring scratch buffers across multiple queues). On failure, leave the list
+            // intact (fail closed).
+            for (reaper, ticket) in tickets_to_wait {
                 if reaper.wait_and_reap_ticket(ticket).is_err() {
                     crate::trace::record_cmdlist_reset_error();
                     crate::trace::trace_cmdlist_lifecycle_error(
@@ -864,23 +1000,39 @@ unsafe fn cmd_reset_inner(
                     );
                     return E_FAIL;
                 }
+                waited_tickets.push((reaper, ticket));
             }
-        } else if was_submitted {
+        } else if was_submitted_without_tickets {
             // Fallback for command lists submitted directly via raw `HostGpu::submit` outside
-            // `CommandQueue`: wait for GPU quiescence before resetting/destroying scratch buffers.
+            // `CommandQueue`: wait for GPU quiescence before resetting/destroying buffers.
             if obj.state.host.wait_idle().is_err() {
                 crate::trace::record_cmdlist_reset_error();
                 crate::trace::trace_cmdlist_lifecycle_error("Reset", "wait_idle_failed");
                 return E_FAIL;
             }
+            waited_idle = true;
         }
     }
-    let (drained, retire_tickets, submitted_without_tickets, begin_err) = {
+    let (drained, drained_inline, retire_tickets, submitted_without_tickets, begin_err) = {
         let mut rec = obj
             .state
             .recording
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let has_unwaited_inline = !rec.inline_upload_blocks.is_empty()
+            && ((rec.submitted_since_reset
+                && rec.scratch_retire_tickets.is_empty()
+                && !waited_idle)
+                || rec.scratch_retire_tickets.iter().any(|(r, t)| {
+                    !waited_tickets
+                        .iter()
+                        .any(|(wr, wt)| Arc::ptr_eq(r, wr) && *wt >= *t)
+                }));
+        if has_unwaited_inline {
+            crate::trace::record_cmdlist_reset_error();
+            crate::trace::trace_cmdlist_lifecycle_error("Reset", "concurrent_submit_during_reset");
+            return E_FAIL;
+        }
         for seg in rec.segments.drain(1..) {
             obj.state.host.destroy_command_list(seg.id);
         }
@@ -905,6 +1057,7 @@ unsafe fn cmd_reset_inner(
             id
         };
         let drained: Vec<BufferId> = rec.scratch_buffers.drain(..).collect();
+        let drained_inline: Vec<InlineUploadBlock> = std::mem::take(&mut rec.inline_upload_blocks);
         let retire_tickets = std::mem::take(&mut rec.scratch_retire_tickets);
         let submitted_without_tickets = rec.submitted_since_reset && retire_tickets.is_empty();
         rec.pending_b4g4r4a4_readbacks.clear();
@@ -953,11 +1106,16 @@ unsafe fn cmd_reset_inner(
         }
         (
             drained,
+            drained_inline,
             retire_tickets,
             submitted_without_tickets,
             begin_err,
         )
     };
+    for block in drained_inline {
+        obj.state.buffer_addrs.remove_by_id(block.buf_id);
+        block.destroy_after_quiesce(&*obj.state.host);
+    }
     if !drained.is_empty() {
         let mut retire_tickets = retire_tickets;
         if let Some((last_reaper, last_ticket)) = retire_tickets.pop() {
@@ -1040,6 +1198,9 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.pending_uma_copies.clear();
         rec.pending_query_resolves.clear();
         rec.bound_table_ranges.clear();
+        // Preserve `scratch_buffers` and `inline_upload_blocks`: `ClearState` only resets
+        // recording pipeline/binding state on an open list and never invalidates already-recorded
+        // commands that reference those buffers.
         obj.state.zero_inline_header_scratch();
     }
     if !pso.is_null() {

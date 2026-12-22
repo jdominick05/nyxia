@@ -819,6 +819,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         list_type: 0,
         segments: Vec::new(),
         scratch_buffers: Vec::new(),
+        inline_upload_blocks: Vec::new(),
         scratch_retire_tickets: Vec::new(),
         pending_b4g4r4a4_readbacks: Vec::new(),
         pending_xbox_texture_transitions: Vec::new(),
