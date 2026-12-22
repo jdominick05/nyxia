@@ -4356,34 +4356,66 @@ mod uma_placed_sync_tests {
 
     #[test]
     fn create_placed_resource_x_physical_range_skips_import_and_uses_transient_pin() {
-        let guest = AlignedGuestBuf::new(16_384); // 4 pages of 4 KiB
-        let phys_addr = guest.addr();
-        let reg_addr = guest.addr() + 8192;
-        guest.write_bytes(0, &[0x3Au8; 128]);
-        guest.write_bytes(8192, &[0x7Bu8; 128]);
+        use nyxia_d3d12::com::IID_ID3D12COMMAND_QUEUE;
+        use nyxia_d3d12::exports::{XboxPageMappingOp, XboxVirtualMemoryMapper};
+        use nyxia_d3d12::queue::{
+            D3D12XboxPageMappingRange, D3D12XboxPageMappingRegion, ID3D12CommandQueue,
+            XBOX_PAGE_MAPPING_OP_UNMAP, XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX,
+        };
+        use nyxia_d3d12::types::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC};
 
-        let phys_committed = Arc::new(AtomicBool::new(true));
-        let phys_committed_q = Arc::clone(&phys_committed);
-        // Layout:
-        // [phys_addr .. phys_addr + 8192): MEM_PHYSICAL (is_physical: true)
-        // [reg_addr  .. reg_addr  + 8192): ordinary VirtualAlloc (is_physical: false)
+        struct AcceptAllMapper;
+        impl XboxVirtualMemoryMapper for AcceptAllMapper {
+            fn apply_page_mappings(&self, _ops: &[XboxPageMappingOp]) -> bool {
+                true
+            }
+        }
+
+        const ALIGN_64K: usize = 65_536;
+        // Allocate a 64 KiB-aligned backing covering:
+        // [static_phys .. static_phys + 64 KiB): static MEM_PHYSICAL (never UpdatePageMappingsX)
+        // [sparse_phys .. sparse_phys + 64 KiB): sparse MEM_PHYSICAL (targeted by UpdatePageMappingsX)
+        // [reg_addr    .. reg_addr    + 64 KiB): ordinary VirtualAlloc (is_physical: false)
+        let mut backing = vec![0u8; 4 * ALIGN_64K];
+        let static_phys = (backing.as_ptr() as usize + (ALIGN_64K - 1)) & !(ALIGN_64K - 1);
+        let static_off = static_phys - backing.as_ptr() as usize;
+        let sparse_phys = static_phys + ALIGN_64K;
+        let sparse_off = static_off + ALIGN_64K;
+        let reg_addr = sparse_phys + ALIGN_64K;
+        let reg_off = sparse_off + ALIGN_64K;
+        backing[static_off..static_off + 128].fill(0x52);
+        backing[sparse_off..sparse_off + 128].fill(0x3A);
+        backing[reg_off..reg_off + 128].fill(0x7B);
+
+        let sparse_committed = Arc::new(AtomicBool::new(true));
+        let sparse_committed_q = Arc::clone(&sparse_committed);
         let query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
-            if addr >= phys_addr && addr < phys_addr + 8192 {
+            if addr >= static_phys && addr < sparse_phys {
                 Some(GuestVirtualAllocation {
-                    allocation_base: phys_addr,
-                    allocation_size: 8192,
-                    region_base: phys_addr,
-                    region_size: 8192,
-                    committed: phys_committed_q.load(Ordering::Acquire),
+                    allocation_base: static_phys,
+                    allocation_size: ALIGN_64K,
+                    region_base: static_phys,
+                    region_size: ALIGN_64K,
+                    committed: true,
                     protection: PAGE_READWRITE,
                     is_physical: true,
                 })
-            } else if addr >= reg_addr && addr < reg_addr + 8192 {
+            } else if addr >= sparse_phys && addr < reg_addr {
+                Some(GuestVirtualAllocation {
+                    allocation_base: sparse_phys,
+                    allocation_size: ALIGN_64K,
+                    region_base: sparse_phys,
+                    region_size: ALIGN_64K,
+                    committed: sparse_committed_q.load(Ordering::Acquire),
+                    protection: PAGE_READWRITE,
+                    is_physical: true,
+                })
+            } else if addr >= reg_addr && addr < reg_addr + ALIGN_64K {
                 Some(GuestVirtualAllocation {
                     allocation_base: reg_addr,
-                    allocation_size: 8192,
+                    allocation_size: ALIGN_64K,
                     region_base: reg_addr,
-                    region_size: 8192,
+                    region_size: ALIGN_64K,
                     committed: true,
                     protection: PAGE_READWRITE,
                     is_physical: false,
@@ -4409,21 +4441,84 @@ mod uma_placed_sync_tests {
             acq - drp
         };
 
-        // 1. Placed buffer over MEM_PHYSICAL: never calls `import_host_buffer`, holds 0 permanent
-        //    pins, copies initial bytes under transient pin, syncs mutations, skips when unmapped.
+        // 1. Static MEM_PHYSICAL placed UAV buffer (NOT targeted by UpdatePageMappingsX):
+        //    bypasses UmaAutoImporter slab aliasing and uses direct exact-range `buffer-imported`
+        //    (`import_host_buffer` with exact 4096-byte footprint, NOT 64 KiB).
         let rd_phys = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        let phys_res_ptr = unsafe { call_slot133(dev_ptr, phys_addr as u64, &rd_phys) };
-        assert!(host.import_calls.lock().unwrap().is_empty());
+        let static_res_ptr = unsafe { call_slot133(dev_ptr, static_phys as u64, &rd_phys) };
+        {
+            let imports = host.import_calls.lock().unwrap();
+            assert_eq!(imports.len(), 1);
+            assert_eq!(imports[0].1, static_phys);
+            assert_eq!(imports[0].0.size, 4096);
+            assert!(imports[0].0.usage.unordered_access);
+        }
+        assert!(host.create_calls.lock().unwrap().is_empty());
+        assert_eq!(live_pins(&pin_events), 1);
+        // Releasing the direct `buffer-imported` resource immediately drops its pin (not retained
+        // by UmaAutoImporter).
+        assert_eq!(unsafe { release_com(static_res_ptr) }, 0);
+        assert_eq!(live_pins(&pin_events), 0);
+
+        // 2. Mark `sparse_phys` as sparse-remapped by running `UpdatePageMappingsX` (queue slot 31)
+        //    via an Xbox command queue created on this device.
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        let q_desc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        };
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_command_queue)(
+                    dev_ptr,
+                    &q_desc,
+                    &IID_ID3D12COMMAND_QUEUE,
+                    &mut queue_ptr,
+                )
+            },
+            S_OK
+        );
+        let queue = unsafe { &*(queue_ptr as *const ID3D12CommandQueue) };
+        queue.set_xbox_vm_mapper(Some(Arc::new(AcceptAllMapper)));
+        let slot31 = unsafe {
+            (*queue.vtbl).xbox_discovery.slots[XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX]
+                .update_page_mappings_x
+        };
+        let unmap_range = [D3D12XboxPageMappingRange {
+            op: XBOX_PAGE_MAPPING_OP_UNMAP,
+            phys_page_index: 0,
+            num_pages: 1,
+        }];
+        let unmap_region = [D3D12XboxPageMappingRegion {
+            va: sparse_phys as u64,
+            num_ranges: 1,
+            _pad: 0,
+            p_ranges: unmap_range.as_ptr(),
+        }];
+        assert_eq!(
+            unsafe { slot31(queue_ptr, 1, unmap_region.as_ptr(), 0, 0, 0) },
+            S_OK
+        );
+        assert_eq!(unsafe { release_com(queue_ptr) }, 0);
+
+        // 3. Placed buffer over the now sparse-remapped MEM_PHYSICAL reservation: never calls
+        //    `import_host_buffer`, holds 0 permanent pins, copies initial bytes under transient
+        //    pin, syncs mutations, skips when unmapped, and resumes on remap.
+        pin_events.lock().unwrap().clear();
+        let phys_res_ptr = unsafe { call_slot133(dev_ptr, sparse_phys as u64, &rd_phys) };
+        assert_eq!(host.import_calls.lock().unwrap().len(), 1);
         assert_eq!(host.create_calls.lock().unwrap().len(), 1);
         assert_eq!(
             host.create_calls.lock().unwrap()[0].memory,
             MemoryClass::Upload
         );
-        // Transient pin acquired for initial snapshot and immediately released (0 live pins).
         assert_eq!(live_pins(&pin_events), 0);
         assert_eq!(
             pin_events.lock().unwrap().as_slice(),
-            &[format!("pin:{phys_addr:#x}"), "pin_drop:4096".to_string()]
+            &[format!("pin:{sparse_phys:#x}"), "pin_drop:4096".to_string()]
         );
 
         let phys_res = unsafe { &*(phys_res_ptr as *const ID3D12Resource) };
@@ -4433,20 +4528,19 @@ mod uma_placed_sync_tests {
         assert_eq!(&host.buffer_bytes(phys_buf_id)[..128], &[0x3Au8; 128]);
 
         // Mutate guest RAM -> flush acquires transient pin, syncs bytes, releases pin immediately.
-        guest.write_bytes(0, &[0x9Cu8; 128]);
-        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+        backing[sparse_off..sparse_off + 128].fill(0x9C);
         dev.state.upload_tracker.flush_all_mapped().unwrap();
         assert_eq!(live_pins(&pin_events), 0);
         assert_eq!(&host.buffer_bytes(phys_buf_id)[..128], &[0x9Cu8; 128]);
 
         // Unmap physical range (via query or pinner rejection) -> flush skips cleanly.
-        phys_committed.store(false, Ordering::Release);
-        guest.write_bytes(0, &[0xDDu8; 128]);
+        sparse_committed.store(false, Ordering::Release);
+        backing[sparse_off..sparse_off + 128].fill(0xDD);
         dev.state.upload_tracker.flush_all_mapped().unwrap();
         assert_eq!(live_pins(&pin_events), 0);
         assert_eq!(&host.buffer_bytes(phys_buf_id)[..128], &[0x9Cu8; 128]);
 
-        phys_committed.store(true, Ordering::Release);
+        sparse_committed.store(true, Ordering::Release);
         pinner.allow.store(false, Ordering::Release);
         dev.state.upload_tracker.flush_all_mapped().unwrap();
         assert_eq!(live_pins(&pin_events), 0);
@@ -4458,12 +4552,12 @@ mod uma_placed_sync_tests {
         assert_eq!(live_pins(&pin_events), 0);
         assert_eq!(&host.buffer_bytes(phys_buf_id)[..128], &[0xDDu8; 128]);
 
-        // 2. Ordinary non-physical placed buffer on the same device still uses zero-copy
+        // 4. Ordinary non-physical placed buffer on the same device still uses zero-copy
         //    `import_host_buffer` + permanent pin unchanged.
         let rd_reg = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
         let reg_res_ptr = unsafe { call_slot133(dev_ptr, reg_addr as u64, &rd_reg) };
-        assert_eq!(host.import_calls.lock().unwrap().len(), 1);
-        assert_eq!(host.import_calls.lock().unwrap()[0].1, reg_addr);
+        assert_eq!(host.import_calls.lock().unwrap().len(), 2);
+        assert_eq!(host.import_calls.lock().unwrap()[1].1, reg_addr);
         assert_eq!(live_pins(&pin_events), 1);
 
         assert_eq!(unsafe { release_com(phys_res_ptr) }, 0);
@@ -4471,15 +4565,20 @@ mod uma_placed_sync_tests {
         assert_eq!(unsafe { release_com(dev_ptr) }, 0);
         assert_eq!(live_pins(&pin_events), 0);
 
-        // 3. Rounding-up tail guard: a non-physical buffer whose rounded `import_size` extends
-        //    into an adjacent `MEM_PHYSICAL` allocation must NOT call `import_host_buffer` or
-        //    hold a permanent pin.
-        let tail_guest = AlignedGuestBuf::new(16_384);
-        let tail_non_phys = tail_guest.addr();
-        let tail_phys = tail_guest.addr() + 4096;
-        tail_guest.write_bytes(0, &[0x44u8; 256]);
+        // 5. Rounding-up tail guards:
+        //    (a) a non-physical buffer whose rounded `import_size` extends into an adjacent
+        //        `MEM_PHYSICAL` allocation must NOT call `import_host_buffer` or hold a permanent pin;
+        //    (b) a static `MEM_PHYSICAL` buffer whose rounded `import_size` extends into a
+        //        DIFFERENT `MEM_PHYSICAL` reservation must ALSO fall back without permanent pin.
+        let mut tail_backing = vec![0u8; 32_768];
+        let tail_non_phys = (tail_backing.as_ptr() as usize + 8191) & !8191;
+        let tail_off = tail_non_phys - tail_backing.as_ptr() as usize;
+        let tail_phys_a = tail_non_phys + 4096;
+        let tail_phys_b = tail_non_phys + 12_288;
+        tail_backing[tail_off..tail_off + 256].fill(0x44);
+        tail_backing[tail_off + 8192..tail_off + 8192 + 256].fill(0x66);
         let tail_query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
-            if addr >= tail_non_phys && addr < tail_phys {
+            if addr >= tail_non_phys && addr < tail_phys_a {
                 Some(GuestVirtualAllocation {
                     allocation_base: tail_non_phys,
                     allocation_size: 4096,
@@ -4489,11 +4588,21 @@ mod uma_placed_sync_tests {
                     protection: PAGE_READWRITE,
                     is_physical: false,
                 })
-            } else if addr >= tail_phys && addr < tail_non_phys + 16_384 {
+            } else if addr >= tail_phys_a && addr < tail_phys_b {
                 Some(GuestVirtualAllocation {
-                    allocation_base: tail_phys,
+                    allocation_base: tail_phys_a,
+                    allocation_size: 8192,
+                    region_base: tail_phys_a,
+                    region_size: 8192,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                    is_physical: true,
+                })
+            } else if addr >= tail_phys_b && addr < tail_non_phys + 24_576 {
+                Some(GuestVirtualAllocation {
+                    allocation_base: tail_phys_b,
                     allocation_size: 12_288,
-                    region_base: tail_phys,
+                    region_base: tail_phys_b,
                     region_size: 12_288,
                     committed: true,
                     protection: PAGE_READWRITE,
@@ -4503,8 +4612,11 @@ mod uma_placed_sync_tests {
                 None
             }
         });
-        // Alignment 8192 forces `import_size` for a 256-byte buffer at `tail_non_phys` to round
-        // up to 8192, straddling into `tail_phys` (`is_physical: true`).
+        // Alignment 8192 forces `import_size` for:
+        // - a 256-byte buffer at `tail_non_phys` (8192-aligned) to round up to 8192, straddling
+        //   into `tail_phys_a`;
+        // - a 256-byte buffer at `tail_phys_a + 4096` (8192-aligned) to round up to 8192,
+        //   straddling across `tail_phys_b` (different `allocation_base`).
         let tail_host = Arc::new(UmaRecordingHost::new(Some(8192)));
         let tail_events = Arc::new(Mutex::new(Vec::new()));
         let tail_pinner = TestMemoryPinner::new(true, Arc::clone(&tail_events));
@@ -4518,8 +4630,268 @@ mod uma_placed_sync_tests {
         assert!(tail_host.import_calls.lock().unwrap().is_empty());
         assert_eq!(tail_host.create_calls.lock().unwrap().len(), 1);
         assert_eq!(live_pins(&tail_events), 0);
+
+        let cross_phys_va = tail_phys_a + 4096;
+        assert!(cross_phys_va.is_multiple_of(8192));
+        assert!(cross_phys_va + 8192 > tail_phys_b);
+        let cross_res = unsafe { call_slot133(tail_dev, cross_phys_va as u64, &rd_small) };
+        assert!(tail_host.import_calls.lock().unwrap().is_empty());
+        assert_eq!(tail_host.create_calls.lock().unwrap().len(), 2);
+        assert_eq!(live_pins(&tail_events), 0);
+
+        assert_eq!(unsafe { release_com(cross_res) }, 0);
         assert_eq!(unsafe { release_com(tail_res) }, 0);
         assert_eq!(unsafe { release_com(tail_dev) }, 0);
+    }
+
+    #[test]
+    fn create_command_queue_x_evicts_live_static_physical_placed_import_and_committed_skips_physical()
+     {
+        use nyxia_d3d12::com::{E_FAIL, IID_ID3D12COMMAND_QUEUE};
+        use nyxia_d3d12::exports::{
+            GuestAllocationOutcome, GuestResourceAllocator, XboxPageMappingOp,
+            XboxVirtualMemoryMapper,
+        };
+        use nyxia_d3d12::queue::{
+            D3D12XboxPageMappingRange, D3D12XboxPageMappingRegion, ID3D12CommandQueue,
+            XBOX_PAGE_MAPPING_OP_UNMAP, XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX,
+        };
+        use nyxia_d3d12::types::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_FLAG_NONE,
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+        };
+
+        struct PinCheckingMapper {
+            pin_events: Arc<Mutex<Vec<String>>>,
+            saw_zero_live_pins: Arc<AtomicBool>,
+        }
+        impl XboxVirtualMemoryMapper for PinCheckingMapper {
+            fn apply_page_mappings(&self, _ops: &[XboxPageMappingOp]) -> bool {
+                let ev = self.pin_events.lock().unwrap();
+                let acq = ev.iter().filter(|e| e.starts_with("pin:")).count() as isize;
+                let drp = ev.iter().filter(|e| e.starts_with("pin_drop:")).count() as isize;
+                let zero = acq - drp == 0;
+                self.saw_zero_live_pins.store(zero, Ordering::Release);
+                zero
+            }
+        }
+
+        struct FixedSequenceAllocator {
+            addrs: Mutex<std::collections::VecDeque<usize>>,
+        }
+        impl GuestResourceAllocator for FixedSequenceAllocator {
+            fn allocate(&self, _size: usize, _attributes: u64) -> GuestAllocationOutcome {
+                match self.addrs.lock().unwrap().pop_front() {
+                    Some(addr) => GuestAllocationOutcome::Allocated(addr),
+                    None => GuestAllocationOutcome::Failed,
+                }
+            }
+            fn free(&self, _address: usize, _attributes: u64) {}
+        }
+
+        const ALIGN_64K: usize = 65_536;
+        let backing = vec![0x42u8; 3 * ALIGN_64K];
+        let phys_base = (backing.as_ptr() as usize + (ALIGN_64K - 1)) & !(ALIGN_64K - 1);
+        let addr0 = phys_base;
+        let addr1 = phys_base + ALIGN_64K;
+
+        let query: VirtualAllocationQueryCallback = Arc::new(move |addr: usize| {
+            if (phys_base..phys_base + 2 * ALIGN_64K).contains(&addr) {
+                Some(GuestVirtualAllocation {
+                    allocation_base: phys_base,
+                    allocation_size: 2 * ALIGN_64K,
+                    region_base: phys_base,
+                    region_size: 2 * ALIGN_64K,
+                    committed: true,
+                    protection: PAGE_READWRITE,
+                    is_physical: true,
+                })
+            } else {
+                None
+            }
+        });
+
+        let host = Arc::new(UmaRecordingHost::new(Some(PAGE_ALIGN as u64)));
+        let pin_events = Arc::new(Mutex::new(Vec::new()));
+        let pinner = TestMemoryPinner::new(true, Arc::clone(&pin_events));
+        let alloc = Arc::new(FixedSequenceAllocator {
+            addrs: Mutex::new(std::collections::VecDeque::from([addr1])),
+        });
+        let ctx = D3D12RuntimeContext::new(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            Arc::new(FrameSink::new()),
+            None,
+        )
+        .with_virtual_allocation_query(query)
+        .with_guest_memory_pinner(Arc::clone(&pinner) as Arc<dyn GuestMemoryPinner>)
+        .with_guest_resource_allocator(alloc);
+        let _guard = ctx.enter();
+
+        let riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                win64_d3d12_xbox_create_device(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &riid,
+                    &mut dev_ptr,
+                )
+            },
+            S_OK
+        );
+        let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+
+        let live_pins = |events: &Arc<Mutex<Vec<String>>>| -> isize {
+            let ev = events.lock().unwrap();
+            let acq = ev.iter().filter(|e| e.starts_with("pin:")).count() as isize;
+            let drp = ev.iter().filter(|e| e.starts_with("pin_drop:")).count() as isize;
+            acq - drp
+        };
+
+        // 1. Committed UPLOAD buffer backed by `MEM_PHYSICAL` skips `import_host_buffer` even
+        //    before any `UpdatePageMappingsX` (committed allocations register no kernel pin).
+        let hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD);
+        let rd = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_NONE);
+        let mut committed_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*dev.vtbl).create_committed_resource)(
+                    dev_ptr,
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &rd,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    std::ptr::null(),
+                    &IID_ID3D12RESOURCE,
+                    &mut committed_ptr,
+                )
+            },
+            S_OK
+        );
+        assert!(host.import_calls.lock().unwrap().is_empty());
+        assert_eq!(host.create_calls.lock().unwrap().len(), 1);
+        assert_eq!(live_pins(&pin_events), 0);
+
+        // 2. Create static-physical `CreatePlacedResourceX` buffer at `addr0` -> zero-copy
+        //    `buffer-imported` holding 1 live kernel pin, and KEEP the `ID3D12Resource` LIVE!
+        let rd_uav = D3D12_RESOURCE_DESC::buffer(4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let placed_live_ptr = unsafe { call_slot133(dev_ptr, addr0 as u64, &rd_uav) };
+        let placed_live = unsafe { &*(placed_live_ptr as *const ID3D12Resource) };
+        let ResourceHandle::Buffer(placed_buf_id) = placed_live.state.inner.handle else {
+            panic!("expected buffer");
+        };
+        assert_eq!(host.import_calls.lock().unwrap().len(), 1);
+        assert_eq!(host.import_calls.lock().unwrap()[0].1, addr0);
+        assert_eq!(live_pins(&pin_events), 1);
+        assert_eq!(
+            dev.state.buffer_addrs.resolve(addr0 as u64).map(|x| x.0),
+            Some(placed_buf_id)
+        );
+        // Before eviction, `Map()` succeeds and returns `addr0`.
+        let mut mapped_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*placed_live.vtbl).map)(placed_live_ptr, 0, std::ptr::null(), &mut mapped_ptr)
+            },
+            S_OK
+        );
+        assert_eq!(mapped_ptr as usize, addr0);
+
+        // 3. Create queue via Xbox slot 48 (`CreateCommandQueueX`) and run `UpdatePageMappingsX`
+        //    over `addr0` WHILE `placed_live_ptr` IS STILL LIVE!
+        let slot48 = slot_fn!(dev_ptr, 48, crate::SlotFn);
+        let q_desc = D3D12_COMMAND_QUEUE_DESC {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        };
+        let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                slot48(
+                    dev_ptr,
+                    std::ptr::from_ref(&q_desc) as usize,
+                    std::ptr::from_ref(&IID_ID3D12COMMAND_QUEUE) as usize,
+                    std::ptr::from_mut(&mut queue_ptr) as usize,
+                )
+            },
+            S_OK
+        );
+        let queue = unsafe { &*(queue_ptr as *const ID3D12CommandQueue) };
+        let saw_zero_live_pins = Arc::new(AtomicBool::new(false));
+        queue.set_xbox_vm_mapper(Some(Arc::new(PinCheckingMapper {
+            pin_events: Arc::clone(&pin_events),
+            saw_zero_live_pins: Arc::clone(&saw_zero_live_pins),
+        })));
+        let slot31 = unsafe {
+            (*queue.vtbl).xbox_discovery.slots[XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX]
+                .update_page_mappings_x
+        };
+        let unmap_range = [D3D12XboxPageMappingRange {
+            op: XBOX_PAGE_MAPPING_OP_UNMAP,
+            phys_page_index: 0,
+            num_pages: 1,
+        }];
+        let unmap_region = [D3D12XboxPageMappingRegion {
+            va: addr0 as u64,
+            num_ranges: 1,
+            _pad: 0,
+            p_ranges: unmap_range.as_ptr(),
+        }];
+        host.clear_events();
+        assert_eq!(
+            unsafe { slot31(queue_ptr, 1, unmap_region.as_ptr(), 0, 0, 0) },
+            S_OK
+        );
+        assert!(
+            saw_zero_live_pins.load(Ordering::Acquire),
+            "placed physical import pin MUST be dropped BEFORE mapper.apply_page_mappings runs"
+        );
+        assert_eq!(live_pins(&pin_events), 0);
+        assert_eq!(dev.state.buffer_addrs.resolve(addr0 as u64), None);
+        assert_eq!(
+            host.events(),
+            vec![
+                "wait_idle".to_string(),
+                format!("destroy:{}", placed_buf_id.index()),
+            ]
+        );
+        // Evicted resource fails closed on `Map()`.
+        let mut evicted_map_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ((*placed_live.vtbl).map)(
+                    placed_live_ptr,
+                    0,
+                    std::ptr::null(),
+                    &mut evicted_map_ptr,
+                )
+            },
+            E_FAIL
+        );
+
+        // 4. Subsequent `Release()` of the already-evicted `ID3D12Resource` completes cleanly
+        //    with ZERO double-destroy and ZERO second `wait_idle()`.
+        host.clear_events();
+        assert_eq!(unsafe { release_com(placed_live_ptr) }, 0);
+        assert!(
+            host.events().is_empty(),
+            "releasing an already-evicted placed import must not call wait_idle or destroy_buffer again"
+        );
+
+        // 5. Subsequent `CreatePlacedResourceX` in the same now-sparse `MEM_PHYSICAL` reservation
+        //    skips `import_host_buffer` and falls back to transient-pinned `buffer-upload-sync`.
+        let placed_sparse_ptr = unsafe { call_slot133(dev_ptr, addr1 as u64, &rd_uav) };
+        assert_eq!(host.import_calls.lock().unwrap().len(), 1);
+        assert_eq!(host.create_calls.lock().unwrap().len(), 2);
+        assert_eq!(live_pins(&pin_events), 0);
+
+        assert_eq!(unsafe { release_com(placed_sparse_ptr) }, 0);
+        assert_eq!(unsafe { release_com(committed_ptr) }, 0);
+        assert_eq!(unsafe { release_com(queue_ptr) }, 0);
+        assert_eq!(unsafe { release_com(dev_ptr) }, 0);
     }
 }
 

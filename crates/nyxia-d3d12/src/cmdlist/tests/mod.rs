@@ -1,4 +1,5 @@
 mod indirect_tests;
+mod uma_sparse_tests;
 mod xbox_slots_tests;
 
 use super::barriers::{
@@ -7800,6 +7801,7 @@ fn cmdlist_queries_validate_bounds_types_and_record_pending_resolves() {
 
 #[test]
 fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
+    use crate::device::SparseRemappedReservations;
     use crate::exports::{GuestMemoryPin, GuestMemoryPinner, GuestVirtualAllocation};
     use crate::resource::UploadTracker;
 
@@ -7873,8 +7875,11 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
         Arc::new(host)
     };
 
-    // 1. Without UploadTracker, physical range returns distinct `"physical_range"` token with
-    //    zero `import_host_buffer` calls and zero pins.
+    // Mark `phys_va` as a sparse-remapped MEM_PHYSICAL reservation.
+    let sparse: SparseRemappedReservations = Arc::new(RwLock::new(HashSet::from([phys_va])));
+
+    // 1. Without UploadTracker, sparse-remapped physical range returns distinct `"physical_range"`
+    //    token with zero `import_host_buffer` calls and zero pins.
     let no_tracker_host = make_host(Some(ALIGN as u64));
     let no_tracker_acquires = Arc::new(AtomicUsize::new(0));
     let no_tracker_live = Arc::new(AtomicUsize::new(0));
@@ -7888,7 +7893,8 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
             live: Arc::clone(&no_tracker_live),
         })),
         true,
-    );
+    )
+    .with_sparse_reservations(Arc::clone(&sparse));
     assert_eq!(
         no_tracker_uma.resolve_or_auto_import_buffer((phys_va + 64) as u64, 128),
         Err("physical_range")
@@ -7897,8 +7903,9 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
     assert_eq!(no_tracker_acquires.load(Ordering::Acquire), 0);
     assert_eq!(no_tracker_live.load(Ordering::Acquire), 0);
 
-    // 2. With UploadTracker, physical range uses GuestVaSync with transient pinning:
-    //    zero `import_host_buffer`, zero permanent pins, syncs when mapped, skips when unmapped.
+    // 2. With UploadTracker, sparse-remapped physical range uses GuestVaSync with transient
+    //    pinning: zero `import_host_buffer`, zero permanent pins, syncs when mapped, skips when
+    //    unmapped.
     let host = make_host(Some(ALIGN as u64));
     let tracker = Arc::new(UploadTracker::default());
     let allow_pin = Arc::new(AtomicBool::new(true));
@@ -7916,7 +7923,8 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
         Some(pinner.clone()),
         true,
     )
-    .with_upload_tracker(Arc::clone(&tracker));
+    .with_upload_tracker(Arc::clone(&tracker))
+    .with_sparse_reservations(Arc::clone(&sparse));
 
     // `resolve_or_import_slab` refuses physical ranges cleanly without importing or pinning.
     assert_eq!(uma.resolve_or_import_slab((phys_va + 64) as u64, 128), None);
@@ -7926,7 +7934,7 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
 
     let (phys_buf, phys_buf_off, phys_rem) = uma
         .resolve_or_auto_import_buffer((phys_va + 64) as u64, 128)
-        .expect("physical range falls back to transient-pinned GuestVaSync");
+        .expect("sparse physical range falls back to transient-pinned GuestVaSync");
     assert_eq!(host.import_attempts.load(Ordering::Relaxed), 0);
     assert_eq!(host.created_buffers.load(Ordering::Relaxed), 1);
     assert_eq!(phys_buf_off, 64);
@@ -7965,18 +7973,22 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
     assert_eq!(live.load(Ordering::Acquire), 0);
     assert_eq!(read_host(&host, phys_buf, 64, 8), [0xEE; 8]);
 
-    // 3. Direct clamped-slab call touching physical memory returns `"physical_range"` with zero
-    //    imports or pins (guarding `[clamped_start .. clamped_end)` even when guest_va is non-physical).
+    // 3. Direct clamped-slab call touching sparse-remapped physical memory returns
+    //    `"physical_range"` with zero imports or pins (guarding `[clamped_start .. clamped_end)`
+    //    even when guest_va is non-physical). Lock order: `sparse_reservations` -> `imported_regions`.
     {
+        let sparse_guard = uma.sparse_reservations.read().unwrap();
         let mut st = uma.imported_regions.lock().unwrap();
         assert_eq!(
-            uma.try_import_clamped_slab_locked(
+            uma.try_import_clamped_slab_locked_with_sparse(
                 &mut st.slabs,
+                &sparse_guard,
                 base_va,
                 64,
                 base_va as u64,
                 (phys_va + ALIGN) as u64,
                 ALIGN as u64,
+                true,
             ),
             Err("physical_range")
         );
@@ -7995,7 +8007,8 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
     assert_eq!(live.load(Ordering::Acquire), 1);
     let _ = reg_buf;
 
-    // 5. Request straddling non-physical into physical refuses import and adds ZERO permanent pins.
+    // 5. Request straddling non-physical into sparse physical refuses import and adds ZERO
+    //    permanent pins.
     let (_straddle_buf, _, straddle_rem) = uma
         .resolve_or_auto_import_buffer((phys_va - 16) as u64, 64)
         .expect("straddling request falls back to transient-pinned GuestVaSync");
@@ -8007,7 +8020,7 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
     assert_eq!(live.load(Ordering::Acquire), 0);
 
     // 6. `no_import_align` path (`import_alignment == None`) over MEM_PHYSICAL also uses
-    //    transient pinning (zero permanent pins).
+    //    transient pinning (zero permanent pins) even when static.
     let no_align_host = make_host(None);
     let no_align_tracker = Arc::new(UploadTracker::default());
     let no_align_live = Arc::new(AtomicUsize::new(0));

@@ -58,7 +58,7 @@ pub use vtable::{
 pub(crate) use vtable::{
     new_guest_va_sync_buffer_inner, new_resource_with_aliased_host_import,
     new_resource_with_drop_hook, new_resource_with_dual_depth_uav,
-    new_resource_with_external_host_import,
+    new_resource_with_evictable_external_host_import, new_resource_with_external_host_import,
     new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
     new_resource_with_xbox_texture_backing,
 };
@@ -82,6 +82,24 @@ pub enum ResourceHandle {
         format: Format,
     },
 }
+
+/// Owned backing of an externally host-imported `MEM_PHYSICAL` placed buffer that may be torn down
+/// either on `ResourceInner::drop` or earlier on-demand by `UmaAutoImporter::evict_overlapping_slabs`
+/// when `UpdatePageMappingsX` remaps overlapping physical pages.
+pub(crate) struct ExternalHostImportBacking {
+    pub(crate) base: u64,
+    pub(crate) size: u64,
+    pub(crate) buf_id: BufferId,
+    pub(crate) pin: Box<dyn GuestMemoryPin>,
+    pub(crate) range_guard: HostImportRangeGuard,
+}
+
+/// Shared exact-once teardown slot for an evictable external host-imported placed buffer.
+///
+/// Whichever side takes `Some(ExternalHostImportBacking)` owns `wait_idle()`, `destroy_buffer()`,
+/// and dropping (or fail-closed leaking) `pin` and `range_guard`, guaranteeing zero double-destroy
+/// and zero double-unpin.
+pub(crate) type EvictableExternalHostImport = Arc<Mutex<Option<ExternalHostImportBacking>>>;
 
 /// Shared inner resource state so `ID3D12CommandQueue::ExecuteCommandLists` can
 /// flush any persistently-mapped Upload buffers before `HostGpu::submit`.
@@ -123,6 +141,10 @@ pub struct ResourceInner {
     external_host_import_pin: Option<Box<dyn GuestMemoryPin>>,
     /// Active-import non-overlap reservation for an externally host-imported placed buffer.
     external_host_import_range: Option<HostImportRangeGuard>,
+    /// Optional evictable external host-import backing for static `MEM_PHYSICAL` placed buffers,
+    /// shared via `Weak` with `UmaAutoImporter` so `UpdatePageMappingsX` can quiesce, destroy,
+    /// and unpin the import while this `ID3D12Resource` is still live.
+    evictable_external_host_import: Option<EvictableExternalHostImport>,
     /// Byte offset inside the underlying host `BufferId` (non-zero for aliased UMA slab views).
     host_buffer_offset: u64,
     /// Whether dropping this `ResourceInner` owns and destroys the underlying host `BufferId`.
@@ -621,6 +643,16 @@ impl ResourceInner {
             return E_INVALIDARG;
         }
         if self.is_imported() {
+            if let Some(evictable) = self.evictable_external_host_import.as_ref()
+                && evictable
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_none()
+            {
+                // External physical import was evicted by `UpdatePageMappingsX`; fail closed so
+                // callers never receive a pointer into potentially unmapped guest pages.
+                return E_FAIL;
+            }
             let addr = self
                 .external_host_import_addr
                 .or_else(|| self.guest_allocation.as_ref().map(|a| a.address))
@@ -928,6 +960,24 @@ impl Drop for ResourceInner {
                     }
                     // Shared host buffer is owned by `aliased_host_import_owner`, which drops
                     // after `Drop::drop` finishes so the slab strictly outlives this resource.
+                } else if let Some(evictable) = self.evictable_external_host_import.take() {
+                    if let Some(on_drop) = self.on_drop.take() {
+                        on_drop();
+                    }
+                    // Hold `evictable` across `wait_idle()` + `destroy_buffer()` + pin release so
+                    // a racing `UpdatePageMappingsX` cannot proceed into `apply_page_mappings`
+                    // before the pin is dropped (and skips teardown cleanly if already evicted).
+                    let mut slot = evictable.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(backing) = slot.take() {
+                        if self.host.wait_idle().is_ok() {
+                            self.host.destroy_buffer(backing.buf_id);
+                            drop(backing.pin);
+                            drop(backing.range_guard);
+                        } else {
+                            std::mem::forget(backing.pin);
+                            std::mem::forget(backing.range_guard);
+                        }
+                    }
                 } else if self.is_imported() {
                     // The imported host range must stay valid through `destroy_buffer` and
                     // every GPU submission that could access it; conservatively quiesce the

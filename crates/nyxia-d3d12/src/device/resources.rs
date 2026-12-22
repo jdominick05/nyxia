@@ -275,6 +275,9 @@ pub(super) fn create_committed_buffer_with_guest(
             .map_err(CommittedBackingError::Host),
         GuestAllocationOutcome::Failed => Err(CommittedBackingError::OutOfMemory),
         GuestAllocationOutcome::Allocated(address) if address != 0 => {
+            // Keep `#687`'s `!touches_physical` guard for committed buffers because
+            // `GuestAllocation` registers no kernel pin (so a subsequent remap could otherwise
+            // succeed while a zero-copy import still aliases the old VA).
             let touches_physical = virtual_allocation_query.is_some_and(|q| {
                 crate::resource::range_touches_physical_allocation(q, address as u64, footprint)
             });
