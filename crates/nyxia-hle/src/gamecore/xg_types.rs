@@ -12,6 +12,7 @@ pub(super) const XG_RESOURCE_DIMENSION_TEXTURE1D: u32 = 2;
 pub(super) const XG_RESOURCE_DIMENSION_TEXTURE3D: u32 = 4;
 
 pub(super) const XG_TEXTURE_LAYOUT_ROW_MAJOR: u32 = 1;
+pub(super) const XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE: u32 = 2;
 pub(super) const XG_TEXTURE_LAYOUT_XBOX_LINEAR: u32 = 0x100;
 pub(super) const XG_TEXTURE_LAYOUT_XBOX_SWIZZLE_2D: u32 = 0x102;
 
@@ -22,9 +23,9 @@ pub(super) const XG_STANDARD_TILE_BYTES: u64 = 65_536;
 pub(super) const XG_MAX_MIP_LEVELS: usize = 15;
 pub(super) const XG_PACKED_TILE: u32 = u32::MAX;
 
-pub(super) const XG_PLANE_USAGE_DEFAULT: u32 = 0;
-pub(super) const XG_PLANE_USAGE_DEPTH: u32 = 1;
-pub(super) const XG_PLANE_USAGE_STENCIL: u32 = 2;
+pub(super) const XG_PLANE_USAGE_DEFAULT: u32 = 1;
+pub(super) const XG_PLANE_USAGE_DEPTH: u32 = 7;
+pub(super) const XG_PLANE_USAGE_STENCIL: u32 = 8;
 
 /// Public `D3D12_RESOURCE_DESC` / `XG_RESOURCE_DESC` (`#[repr(C)]`, `0x38` bytes).
 #[repr(C)]
@@ -103,7 +104,7 @@ impl Default for XGMipLevelLayout {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct XGPlaneLayout {
-    /// Plane usage (`0` = Default, `1` = Depth, `2` = Stencil).
+    /// Plane usage (`1` = Default/Color, `7` = Depth, `8` = Stencil).
     pub usage: u32,
     /// Padding.
     pub _pad0: u32,
@@ -116,14 +117,18 @@ pub struct XGPlaneLayout {
     /// Base alignment requirement for this plane in bytes.
     pub base_alignment_bytes: u64,
     /// Bytes per texel/block element.
-    pub bytes_per_element: u64,
-    /// Reserved field (zero).
-    pub _reserved: u64,
+    pub bytes_per_element: u32,
+    /// Number of standard (unpacked) mip levels in this plane.
+    pub num_standard_mips: u32,
+    /// Number of packed tail mip levels in this plane.
+    pub num_packed_mips: u32,
+    /// Padding aligning `mip_layout` to `0x38`.
+    pub _pad1: u32,
     /// Per-mip layout descriptors.
     pub mip_layout: [XGMipLevelLayout; XG_MAX_MIP_LEVELS],
 }
 
-/// Clean-room `XG_RESOURCE_LAYOUT` (`#[repr(C)]`, `0x1B38` bytes).
+/// Clean-room `XG_RESOURCE_LAYOUT` (`#[repr(C)]`, `0x1B40` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct XGResourceLayout {
@@ -131,12 +136,16 @@ pub struct XGResourceLayout {
     pub size_bytes: u64,
     /// Base alignment in bytes.
     pub base_alignment_bytes: u64,
+    /// Number of mip levels in the resource.
+    pub mip_levels: u32,
     /// Number of active planes.
     pub planes: u32,
-    /// `D3D12_RESOURCE_DIMENSION`.
-    pub dimension: u32,
     /// Per-plane layout descriptors.
     pub plane: [XGPlaneLayout; 4],
+    /// `D3D12_RESOURCE_DIMENSION`.
+    pub dimension: u32,
+    /// Trailing alignment padding to 8-byte struct boundary (`0x1B40`).
+    pub _pad_tail: u32,
 }
 
 /// Clean-room `D3D12_PACKED_MIP_INFO` (`#[repr(C)]`, 12 bytes).
@@ -194,7 +203,7 @@ pub(super) struct IXGTextureAddressComputerVtbl {
     pub(super) get_mip_level_offset_bytes:
         nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32) -> u64),
     pub(super) get_texel_element_offset_bytes: nyxia_guest_fn_ptr!(
-        unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u64, u32, u32) -> u64
+        unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64
     ),
     pub(super) get_texel_coordinate: nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(
@@ -225,6 +234,7 @@ pub(super) struct IXGTextureAddressComputerVtbl {
             *mut c_void,
             u32,
             u32,
+            u32,
             *const c_void,
             u32,
             u32,
@@ -241,6 +251,11 @@ pub(super) struct IXGTextureAddressComputerVtbl {
             *mut XGSubresourceTiling,
         ) -> i32
     ),
+    pub(super) get_texture_view_descriptor:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32),
+    pub(super) is_tiled_resource: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> i32),
+    pub(super) get_swizzle_pattern_info:
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32),
 }
 
 const _: () = {
@@ -276,21 +291,23 @@ const _: () = {
     assert!(std::mem::offset_of!(XGPlaneLayout, base_offset_bytes) == 0x18);
     assert!(std::mem::offset_of!(XGPlaneLayout, base_alignment_bytes) == 0x20);
     assert!(std::mem::offset_of!(XGPlaneLayout, bytes_per_element) == 0x28);
-    assert!(std::mem::offset_of!(XGPlaneLayout, _reserved) == 0x30);
+    assert!(std::mem::offset_of!(XGPlaneLayout, num_standard_mips) == 0x2C);
+    assert!(std::mem::offset_of!(XGPlaneLayout, num_packed_mips) == 0x30);
     assert!(std::mem::offset_of!(XGPlaneLayout, mip_layout) == 0x38);
 
-    assert!(std::mem::size_of::<XGResourceLayout>() == 0x1B38);
+    assert!(std::mem::size_of::<XGResourceLayout>() == 0x1B40);
     assert!(std::mem::offset_of!(XGResourceLayout, size_bytes) == 0x00);
     assert!(std::mem::offset_of!(XGResourceLayout, base_alignment_bytes) == 0x08);
-    assert!(std::mem::offset_of!(XGResourceLayout, planes) == 0x10);
-    assert!(std::mem::offset_of!(XGResourceLayout, dimension) == 0x14);
+    assert!(std::mem::offset_of!(XGResourceLayout, mip_levels) == 0x10);
+    assert!(std::mem::offset_of!(XGResourceLayout, planes) == 0x14);
     assert!(std::mem::offset_of!(XGResourceLayout, plane) == 0x18);
+    assert!(std::mem::offset_of!(XGResourceLayout, dimension) == 0x1B38);
 
     assert!(std::mem::size_of::<XGPackedMipInfo>() == 12);
     assert!(std::mem::size_of::<XGTileShape>() == 12);
     assert!(std::mem::size_of::<XGSubresourceTiling>() == 12);
 
-    assert!(std::mem::size_of::<IXGTextureAddressComputerVtbl>() == 11 * 8);
+    assert!(std::mem::size_of::<IXGTextureAddressComputerVtbl>() == 14 * 8);
     assert!(std::mem::offset_of!(IXGTextureAddressComputerVtbl, add_ref) == 0x00);
     assert!(std::mem::offset_of!(IXGTextureAddressComputerVtbl, release) == 0x08);
     assert!(std::mem::offset_of!(IXGTextureAddressComputerVtbl, get_resource_layout) == 0x10);
@@ -314,6 +331,11 @@ const _: () = {
     assert!(std::mem::offset_of!(IXGTextureAddressComputerVtbl, copy_into_subresource) == 0x40);
     assert!(std::mem::offset_of!(IXGTextureAddressComputerVtbl, copy_from_subresource) == 0x48);
     assert!(std::mem::offset_of!(IXGTextureAddressComputerVtbl, get_resource_tiling) == 0x50);
+    assert!(
+        std::mem::offset_of!(IXGTextureAddressComputerVtbl, get_texture_view_descriptor) == 0x58
+    );
+    assert!(std::mem::offset_of!(IXGTextureAddressComputerVtbl, is_tiled_resource) == 0x60);
+    assert!(std::mem::offset_of!(IXGTextureAddressComputerVtbl, get_swizzle_pattern_info) == 0x68);
 };
 
 #[repr(C)]

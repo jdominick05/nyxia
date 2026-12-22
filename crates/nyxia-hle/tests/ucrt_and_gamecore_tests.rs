@@ -955,8 +955,13 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
             std::mem::transmute(*c_vtbl.add(3));
         let mut layout = XGResourceLayout::default();
         assert_eq!(get_layout(comp, &mut layout), 0);
+        assert_eq!(layout.mip_levels, 1);
         assert_eq!(layout.planes, 1);
         assert_eq!(layout.dimension, 3);
+        assert_eq!(layout.plane[0].usage, 1);
+        assert_eq!(layout.plane[0].bytes_per_element, 4);
+        assert_eq!(layout.plane[0].num_standard_mips, 1);
+        assert_eq!(layout.plane[0].num_packed_mips, 0);
         assert_eq!(layout.plane[0].mip_layout[0].pitch_bytes, 256 * 4);
         assert_eq!(layout.size_bytes, 256 * 256 * 4);
         assert_eq!(get_res_size(comp), 256 * 256 * 4);
@@ -996,10 +1001,18 @@ fn ucrt_stdio_vfs_and_gamecore_xmem_gameinput_xcrdapi_d3d12_xg_work_end_to_end()
         assert_eq!(xg_create(&desc_bc1_tiled, &mut comp_bc1_t), 0);
         let ct_vtbl = *(comp_bc1_t as *const *const usize);
         let get_texel_off: nyxia_guest_fn_ptr!(
-            unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u64, u32, u32) -> u64
+            unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64
         ) = std::mem::transmute(*ct_vtbl.add(6));
-        assert_eq!(get_texel_off(comp_bc1_t, 0, 0, 8, 0, 0, 0), 16);
-        assert_eq!(get_texel_off(comp_bc1_t, 0, 0, 32, 0, 0, 0), 64);
+        let mut bit_pos = 9u32;
+        assert_eq!(
+            get_texel_off(comp_bc1_t, 0, 0, 8, 0, 0, 0, &mut bit_pos),
+            16
+        );
+        assert_eq!(bit_pos, 0);
+        assert_eq!(
+            get_texel_off(comp_bc1_t, 0, 0, 32, 0, 0, 0, std::ptr::null_mut()),
+            64
+        );
         assert_eq!(release_c(comp_bc1_t), 0);
     }
 
@@ -3471,19 +3484,37 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
 
     const S_OK: i32 = 0;
     const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+    const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
 
     // Public struct size & offset checks.
     assert_eq!(std::mem::size_of::<XGResourceDesc>(), 0x38);
     assert_eq!(std::mem::size_of::<XGMipLevelLayout>(), 0x70);
     assert_eq!(std::mem::size_of::<XGPlaneLayout>(), 0x6C8);
+    assert_eq!(std::mem::offset_of!(XGPlaneLayout, usage), 0x00);
+    assert_eq!(std::mem::offset_of!(XGPlaneLayout, size_bytes), 0x08);
     assert_eq!(
         std::mem::offset_of!(XGPlaneLayout, array_slice_stride_bytes),
         0x10
     );
+    assert_eq!(std::mem::offset_of!(XGPlaneLayout, base_offset_bytes), 0x18);
+    assert_eq!(
+        std::mem::offset_of!(XGPlaneLayout, base_alignment_bytes),
+        0x20
+    );
+    assert_eq!(std::mem::offset_of!(XGPlaneLayout, bytes_per_element), 0x28);
+    assert_eq!(std::mem::offset_of!(XGPlaneLayout, num_standard_mips), 0x2C);
+    assert_eq!(std::mem::offset_of!(XGPlaneLayout, num_packed_mips), 0x30);
     assert_eq!(std::mem::offset_of!(XGPlaneLayout, mip_layout), 0x38);
-    assert_eq!(std::mem::size_of::<XGResourceLayout>(), 0x1B38);
-    assert_eq!(std::mem::offset_of!(XGResourceLayout, dimension), 0x14);
+    assert_eq!(std::mem::size_of::<XGResourceLayout>(), 0x1B40);
+    assert_eq!(std::mem::offset_of!(XGResourceLayout, size_bytes), 0x00);
+    assert_eq!(
+        std::mem::offset_of!(XGResourceLayout, base_alignment_bytes),
+        0x08
+    );
+    assert_eq!(std::mem::offset_of!(XGResourceLayout, mip_levels), 0x10);
+    assert_eq!(std::mem::offset_of!(XGResourceLayout, planes), 0x14);
     assert_eq!(std::mem::offset_of!(XGResourceLayout, plane), 0x18);
+    assert_eq!(std::mem::offset_of!(XGResourceLayout, dimension), 0x1B38);
     assert_eq!(std::mem::size_of::<XGPackedMipInfo>(), 12);
     assert_eq!(std::mem::size_of::<XGTileShape>(), 12);
     assert_eq!(std::mem::size_of::<XGSubresourceTiling>(), 12);
@@ -3513,7 +3544,7 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
     type GetAlignFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> u64);
     type GetMipOffFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, u32) -> u64);
     type GetTexelOffFn = nyxia_guest_fn_ptr!(
-        unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u64, u32, u32) -> u64
+        unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64
     );
     type GetTexelCoordFn = nyxia_guest_fn_ptr!(
         unsafe extern "win64" fn(
@@ -3544,6 +3575,7 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
             *mut c_void,
             u32,
             u32,
+            u32,
             *const c_void,
             u32,
             u32,
@@ -3560,6 +3592,11 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
             *mut XGSubresourceTiling,
         ) -> i32
     );
+    type GetViewDescFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32);
+    type IsTiledFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> i32);
+    type GetSwizzleInfoFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32);
 
     let xg_create: CreateFn =
         unsafe { std::mem::transmute(resolve("xg_xs", "XGCreateTextureComputer")) };
@@ -3578,23 +3615,29 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
         copy_into: CopyIntoFn,
         copy_from: CopyFromFn,
         get_tiling: GetTilingFn,
+        get_view_desc: GetViewDescFn,
+        is_tiled: IsTiledFn,
+        get_swizzle_info: GetSwizzleInfoFn,
     }
 
     unsafe fn load_vtbl(comp: *mut c_void) -> Vtbl {
         let vt = unsafe { *(comp as *const *const usize) };
         unsafe {
             Vtbl {
-                add_ref: std::mem::transmute(*vt.add(0)),
-                release: std::mem::transmute(*vt.add(1)),
-                get_layout: std::mem::transmute(*vt.add(2)),
-                get_size: std::mem::transmute(*vt.add(3)),
-                get_align: std::mem::transmute(*vt.add(4)),
-                get_mip_off: std::mem::transmute(*vt.add(5)),
-                get_texel_off: std::mem::transmute(*vt.add(6)),
-                get_texel_coord: std::mem::transmute(*vt.add(7)),
-                copy_into: std::mem::transmute(*vt.add(8)),
-                copy_from: std::mem::transmute(*vt.add(9)),
-                get_tiling: std::mem::transmute(*vt.add(10)),
+                add_ref: std::mem::transmute::<usize, AddRefFn>(*vt.add(0)),
+                release: std::mem::transmute::<usize, ReleaseFn>(*vt.add(1)),
+                get_layout: std::mem::transmute::<usize, GetLayoutFn>(*vt.add(2)),
+                get_size: std::mem::transmute::<usize, GetSizeFn>(*vt.add(3)),
+                get_align: std::mem::transmute::<usize, GetAlignFn>(*vt.add(4)),
+                get_mip_off: std::mem::transmute::<usize, GetMipOffFn>(*vt.add(5)),
+                get_texel_off: std::mem::transmute::<usize, GetTexelOffFn>(*vt.add(6)),
+                get_texel_coord: std::mem::transmute::<usize, GetTexelCoordFn>(*vt.add(7)),
+                copy_into: std::mem::transmute::<usize, CopyIntoFn>(*vt.add(8)),
+                copy_from: std::mem::transmute::<usize, CopyFromFn>(*vt.add(9)),
+                get_tiling: std::mem::transmute::<usize, GetTilingFn>(*vt.add(10)),
+                get_view_desc: std::mem::transmute::<usize, GetViewDescFn>(*vt.add(11)),
+                is_tiled: std::mem::transmute::<usize, IsTiledFn>(*vt.add(12)),
+                get_swizzle_info: std::mem::transmute::<usize, GetSwizzleInfoFn>(*vt.add(13)),
             }
         }
     }
@@ -3672,7 +3715,12 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
             E_INVALIDARG
         );
         assert_eq!(layout.dimension, 3);
+        assert_eq!(layout.mip_levels, 9);
         assert_eq!(layout.planes, 1);
+        assert_eq!(layout.plane[0].usage, 1);
+        assert_eq!(layout.plane[0].bytes_per_element, 4);
+        assert_eq!(layout.plane[0].num_standard_mips, 2);
+        assert_eq!(layout.plane[0].num_packed_mips, 7);
         assert_eq!(layout.base_alignment_bytes, 65_536);
         assert_eq!((vt.get_align)(comp), 65_536);
         // Full 256x256 RGBA8 mip chain = 349_524 bytes -> 393_216 (6 * 64 KiB) aligned.
@@ -3682,16 +3730,25 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
         assert_eq!((vt.get_mip_off)(comp, 0, 0), 0);
         assert_eq!((vt.get_mip_off)(comp, 0, 1), 256 * 256 * 4);
         assert_eq!(layout.plane[0].mip_layout[8].size_bytes, 4);
+        // Trailing slots 11..=13 safe defaults.
+        assert_eq!((vt.get_view_desc)(comp, 0, std::ptr::null_mut()), E_NOTIMPL);
+        assert_eq!((vt.is_tiled)(comp), 0);
+        assert_eq!(
+            (vt.get_swizzle_info)(comp, 0, std::ptr::null_mut()),
+            E_NOTIMPL
+        );
         // Null-this safety across slots.
         assert_eq!((vt.add_ref)(std::ptr::null_mut()), 0);
         assert_eq!((vt.release)(std::ptr::null_mut()), 0);
         assert_eq!((vt.get_size)(std::ptr::null_mut()), 0);
         assert_eq!((vt.get_align)(std::ptr::null_mut()), 0);
         assert_eq!((vt.get_mip_off)(std::ptr::null_mut(), 0, 0), 0);
+        let mut null_bit_pos = 7u32;
         assert_eq!(
-            (vt.get_texel_off)(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0),
+            (vt.get_texel_off)(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, &mut null_bit_pos,),
             0
         );
+        assert_eq!(null_bit_pos, 0);
         assert_eq!(
             (vt.get_texel_coord)(
                 std::ptr::null_mut(),
@@ -3723,6 +3780,7 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
                 std::ptr::null_mut(),
                 0,
                 0,
+                0,
                 std::ptr::null(),
                 0,
                 0,
@@ -3740,6 +3798,15 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
                 std::ptr::null_mut(),
             ),
             E_INVALIDARG
+        );
+        assert_eq!(
+            (vt.get_view_desc)(std::ptr::null_mut(), 0, std::ptr::null_mut()),
+            E_NOTIMPL
+        );
+        assert_eq!((vt.is_tiled)(std::ptr::null_mut()), 0);
+        assert_eq!(
+            (vt.get_swizzle_info)(std::ptr::null_mut(), 0, std::ptr::null_mut()),
+            E_NOTIMPL
         );
 
         // GetResourceTiling for 256x256 RGBA8 (9 mips, tile shape 128x128x1).
@@ -3812,7 +3879,12 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
         let mut blayout = XGResourceLayout::default();
         assert_eq!((bvt.get_layout)(bcomp, &mut blayout), S_OK);
         assert_eq!(blayout.dimension, 1);
+        assert_eq!(blayout.mip_levels, 1);
         assert_eq!(blayout.planes, 1);
+        assert_eq!(blayout.plane[0].usage, 1);
+        assert_eq!(blayout.plane[0].bytes_per_element, 1);
+        assert_eq!(blayout.plane[0].num_standard_mips, 1);
+        assert_eq!(blayout.plane[0].num_packed_mips, 0);
         assert_eq!(blayout.size_bytes, 65_536);
         let mut b_backing = vec![0u8; blayout.size_bytes as usize];
         let b_src: Vec<u8> = (0..1024).map(|i| (i * 7) as u8).collect();
@@ -3835,6 +3907,7 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
                 b_dst.as_mut_ptr().cast(),
                 0,
                 0,
+                0,
                 b_backing.as_ptr().cast(),
                 0,
                 0
@@ -3842,6 +3915,19 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
             S_OK
         );
         assert_eq!(b_src, b_dst);
+        assert_eq!(
+            (bvt.copy_from)(
+                bcomp,
+                b_dst.as_mut_ptr().cast(),
+                0,
+                0,
+                1,
+                b_backing.as_ptr().cast(),
+                0,
+                0
+            ),
+            E_INVALIDARG
+        );
         assert_eq!(
             (bvt.copy_into)(
                 bcomp,
@@ -3882,6 +3968,7 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
             (t1vt.copy_from)(
                 t1comp,
                 t1_dst.as_mut_ptr().cast(),
+                0,
                 0,
                 0,
                 t1_backing.as_ptr().cast(),
@@ -3977,6 +4064,7 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
                 a_dst.as_mut_ptr().cast(),
                 0,
                 5,
+                0,
                 a_backing.as_ptr().cast(),
                 row_bytes as u32,
                 0,
@@ -3990,7 +4078,9 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
             );
         }
         // Texel offset <-> coordinate round-trip on slice 2, mip 1, (x=7, y=4).
-        let off = (avt.get_texel_off)(acomp, 0, 1, 7, 4, 2, 0);
+        let mut bit_pos = 7u32;
+        let off = (avt.get_texel_off)(acomp, 0, 1, 7, 4, 2, 0, &mut bit_pos);
+        assert_eq!(bit_pos, 0);
         let (mut op, mut om, mut ox, mut oy, mut oz, mut os) = (0u32, 0u32, 0u64, 0u64, 0u32, 0u32);
         assert_eq!(
             (avt.get_texel_coord)(
@@ -4063,6 +4153,7 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
                 t3_dst.as_mut_ptr().cast(),
                 0,
                 1,
+                0,
                 t3_backing.as_ptr().cast(),
                 16,
                 48,
@@ -4070,7 +4161,9 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
             S_OK
         );
         assert_eq!(t3_src, t3_dst);
-        let off3 = (t3vt.get_texel_off)(t3comp, 0, 1, 2, 1, 1, 0);
+        let mut bit_pos3 = 7u32;
+        let off3 = (t3vt.get_texel_off)(t3comp, 0, 1, 2, 1, 1, 0, &mut bit_pos3);
+        assert_eq!(bit_pos3, 0);
         assert_eq!(
             (t3vt.get_texel_coord)(
                 t3comp, off3, &mut op, &mut om, &mut ox, &mut oy, &mut oz, &mut os
@@ -4081,7 +4174,7 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
         assert_eq!((t3vt.release)(t3comp), 0);
 
         // Dual-plane depth-stencil formats (20=D32S8, 45=D24S8, 118=D16S8) + plane 0/1 round-trip.
-        for (fmt, depth_bpe) in [(20u32, 4u64), (45, 4), (118, 2)] {
+        for (fmt, depth_bpe) in [(20u32, 4u32), (45, 4), (118, 2)] {
             let ds_desc = XGResourceDesc {
                 dimension: 3,
                 alignment: 65_536,
@@ -4099,9 +4192,16 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
             let dsvt = load_vtbl(dscomp);
             let mut dslayout = XGResourceLayout::default();
             assert_eq!((dsvt.get_layout)(dscomp, &mut dslayout), S_OK);
+            assert_eq!(dslayout.mip_levels, 1);
             assert_eq!(dslayout.planes, 2, "format {fmt} should expose 2 planes");
+            assert_eq!(dslayout.plane[0].usage, 7);
+            assert_eq!(dslayout.plane[1].usage, 8);
             assert_eq!(dslayout.plane[0].bytes_per_element, depth_bpe);
             assert_eq!(dslayout.plane[1].bytes_per_element, 1);
+            assert_eq!(dslayout.plane[0].num_standard_mips, 1);
+            assert_eq!(dslayout.plane[0].num_packed_mips, 0);
+            assert_eq!(dslayout.plane[1].num_standard_mips, 1);
+            assert_eq!(dslayout.plane[1].num_packed_mips, 0);
             assert!(
                 dslayout.plane[1].base_offset_bytes >= dslayout.plane[0].size_bytes,
                 "format {fmt} planes must not overlap"
@@ -4124,7 +4224,7 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
                     0,
                     0,
                     p0_src.as_ptr().cast(),
-                    (16 * depth_bpe) as u32,
+                    16 * depth_bpe,
                     0
                 ),
                 S_OK
@@ -4147,8 +4247,9 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
                     p0_dst.as_mut_ptr().cast(),
                     0,
                     0,
+                    0,
                     ds_backing.as_ptr().cast(),
-                    (16 * depth_bpe) as u32,
+                    16 * depth_bpe,
                     0
                 ),
                 S_OK
@@ -4158,6 +4259,7 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
                     dscomp,
                     p1_dst.as_mut_ptr().cast(),
                     1,
+                    0,
                     0,
                     ds_backing.as_ptr().cast(),
                     16,
@@ -4172,7 +4274,7 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
 
         // Format element sizes spot check (16B, 12B, 8B, 4B, 2B incl. 115, 1B, BC1, BC7).
         for (fmt, expected_bpe, expect_bc_tiling) in [
-            (2u32, 16u64, false),
+            (2u32, 16u32, false),
             (6, 12, false),
             (10, 8, false),
             (28, 4, false),
@@ -4234,6 +4336,428 @@ fn xg_xs_abi_layouts_vtable_slots_copy_tiling_and_swizzle() {
         let uvt = load_vtbl(ucomp);
         assert_eq!((uvt.get_size)(ucomp), 393_216);
         assert_eq!((uvt.release)(ucomp), 0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+unsafe fn call_win64_8_raw(fn_addr: usize, args: &[u64; 8]) -> u64 {
+    let ret: u64;
+    // SAFETY: Invokes a Win64 ABI function pointer with 8 raw 64-bit slots (4 register args
+    // in rcx/rdx/r8/r9 and 4 stack args at [rsp+0x20..0x38] above the 32-byte shadow space).
+    // Subtracting 0x40 preserves 16-byte stack alignment prior to `call`.
+    unsafe {
+        core::arch::asm!(
+            "sub rsp, 0x40",
+            "mov rax, [rsi + 0x20]",
+            "mov [rsp + 0x20], rax",
+            "mov rax, [rsi + 0x28]",
+            "mov [rsp + 0x28], rax",
+            "mov rax, [rsi + 0x30]",
+            "mov [rsp + 0x30], rax",
+            "mov rax, [rsi + 0x38]",
+            "mov [rsp + 0x38], rax",
+            "mov rcx, [rsi + 0x00]",
+            "mov rdx, [rsi + 0x08]",
+            "mov r8,  [rsi + 0x10]",
+            "mov r9,  [rsi + 0x18]",
+            "call rdi",
+            "add rsp, 0x40",
+            in("rdi") fn_addr,
+            in("rsi") args.as_ptr(),
+            lateout("rax") ret,
+            clobber_abi("win64"),
+        );
+    }
+    ret
+}
+
+#[test]
+fn xg_xs_copy_from_sample_abi_bit_position_stale_upper_bits_and_trailing_slots() {
+    const S_OK: i32 = 0;
+    const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+    const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+
+    let reg = make_registry();
+    let xg_create: XgCreateComputerFn = unsafe {
+        std::mem::transmute(
+            reg.resolve(
+                "xg_xs",
+                &ImportSymbol::Name {
+                    hint: 0,
+                    name: "XGCreateTextureComputer".to_string(),
+                },
+            )
+            .expect("missing xg_xs!XGCreateTextureComputer"),
+        )
+    };
+
+    type GetLayoutFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut XGResourceLayout) -> i32);
+    type GetTexelOffFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64
+    );
+    type CopyIntoFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            *const c_void,
+            u32,
+            u32,
+        ) -> i32
+    );
+    type CopyFromFn = nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            *const c_void,
+            u32,
+            u32,
+        ) -> i32
+    );
+    type GetViewDescFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32);
+    type IsTiledFn = nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void) -> i32);
+    type GetSwizzleInfoFn =
+        nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32);
+
+    // 1. Distinct 7-arg CopyIntoSubresource (slot 8) vs 8-arg CopyFromSubresource (slot 9)
+    //    on a 4x MSAA 2D linear texture, including sample > 0 readback and OOB sample rejection.
+    let msaa_desc = XGResourceDesc {
+        dimension: 3,
+        alignment: 65_536,
+        width: 8,
+        height: 6,
+        depth_or_array_size: 2,
+        mip_levels: 1,
+        format: 28, // RGBA8 (4 B/px), row=32 -> pitch=256
+        sample_count: 4,
+        tile_mode: 0x100, // linear
+        ..XGResourceDesc::default()
+    };
+
+    unsafe {
+        let mut comp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(xg_create(&msaa_desc, &mut comp), S_OK);
+        let vt = *(comp as *const *const usize);
+        let release: XgReleaseFn = std::mem::transmute(*vt.add(1));
+        let get_layout: GetLayoutFn = std::mem::transmute(*vt.add(2));
+        let get_texel_off: GetTexelOffFn = std::mem::transmute(*vt.add(6));
+        let copy_into: CopyIntoFn = std::mem::transmute(*vt.add(8));
+        let copy_from: CopyFromFn = std::mem::transmute(*vt.add(9));
+
+        let mut layout = XGResourceLayout::default();
+        assert_eq!(get_layout(comp, &mut layout), S_OK);
+        assert_eq!(layout.mip_levels, 1);
+        assert_eq!(layout.planes, 1);
+        assert_eq!(layout.dimension, 3);
+        assert_eq!(layout.plane[0].usage, 1);
+        assert_eq!(layout.plane[0].bytes_per_element, 4);
+
+        let ml = layout.plane[0].mip_layout[0];
+        let pitch = ml.pitch_bytes as usize;
+        let sample_stride = ml.slice_2d_size_bytes as usize;
+        assert_eq!(pitch, 256);
+        assert_eq!(sample_stride, 256 * 6);
+
+        let row_bytes = 8 * 4;
+        let mut backing = vec![0xEEu8; layout.size_bytes as usize];
+
+        // Seed all 4 samples on array slice 1 (subresource = 1) with distinct per-sample patterns.
+        let slice_base = layout.plane[0].array_slice_stride_bytes as usize;
+        let expected_samples: Vec<Vec<u8>> = (0..4usize)
+            .map(|sample| {
+                let mut buf = vec![0u8; row_bytes * 6];
+                for y in 0..6usize {
+                    for x in 0..8usize {
+                        let px = [
+                            ((sample as u8) << 4) | (y as u8),
+                            (x as u8).wrapping_mul(17).wrapping_add(sample as u8),
+                            0xA0u8.wrapping_add((sample * 13 + y) as u8),
+                            0xFFu8.wrapping_sub((x + sample * 7) as u8),
+                        ];
+                        let dst_idx = y * row_bytes + x * 4;
+                        buf[dst_idx..dst_idx + 4].copy_from_slice(&px);
+                        let off = get_texel_off(
+                            comp,
+                            0,
+                            0,
+                            x as u64,
+                            y as u32,
+                            1,
+                            sample as u32,
+                            std::ptr::null_mut(),
+                        ) as usize;
+                        assert_eq!(off, slice_base + sample * sample_stride + y * pitch + x * 4);
+                        backing[off..off + 4].copy_from_slice(&px);
+                    }
+                }
+                buf
+            })
+            .collect();
+
+        // Overwrite sample 0 via 7-arg CopyIntoSubresource and verify samples 1..=3 stay intact.
+        let sample0_override: Vec<u8> = (0..(row_bytes * 6))
+            .map(|i| ((i * 5 + 3) & 0xFF) as u8)
+            .collect();
+        assert_eq!(
+            copy_into(
+                comp,
+                backing.as_mut_ptr().cast(),
+                0,
+                1,
+                sample0_override.as_ptr().cast(),
+                row_bytes as u32,
+                0,
+            ),
+            S_OK
+        );
+
+        let mut dst = vec![0u8; row_bytes * 6];
+        assert_eq!(
+            copy_from(
+                comp,
+                dst.as_mut_ptr().cast(),
+                0,
+                1,
+                0,
+                backing.as_ptr().cast(),
+                row_bytes as u32,
+                0,
+            ),
+            S_OK
+        );
+        assert_eq!(dst, sample0_override);
+
+        for (sample, expected) in expected_samples.iter().enumerate().skip(1) {
+            dst.fill(0);
+            assert_eq!(
+                copy_from(
+                    comp,
+                    dst.as_mut_ptr().cast(),
+                    0,
+                    1,
+                    sample as u32,
+                    backing.as_ptr().cast(),
+                    row_bytes as u32,
+                    0,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                &dst, expected,
+                "MSAA sample {sample} readback mismatch via slot 9"
+            );
+        }
+
+        // Out-of-bounds sample returns E_INVALIDARG.
+        assert_eq!(
+            copy_from(
+                comp,
+                dst.as_mut_ptr().cast(),
+                0,
+                1,
+                4,
+                backing.as_ptr().cast(),
+                row_bytes as u32,
+                0,
+            ),
+            E_INVALIDARG
+        );
+
+        // 2. GetTexelElementOffsetBytes (slot 6): sentinel bit_position zeroing on valid,
+        //    null bit_position, and OOB plane/mip early-return paths.
+        let mut bit_pos = 7u32;
+        let valid_off = get_texel_off(comp, 0, 0, 5, 4, 1, 2, &mut bit_pos);
+        assert_eq!(bit_pos, 0);
+        assert_eq!(
+            valid_off,
+            (slice_base + 2 * sample_stride + 4 * pitch + 5 * 4) as u64
+        );
+        assert_eq!(
+            get_texel_off(comp, 0, 0, 5, 4, 1, 2, std::ptr::null_mut()),
+            valid_off
+        );
+
+        bit_pos = 7;
+        assert_eq!(get_texel_off(comp, 3, 0, 0, 0, 0, 0, &mut bit_pos), 0);
+        assert_eq!(bit_pos, 0, "OOB plane must still zero bit_position");
+
+        bit_pos = 7;
+        assert_eq!(get_texel_off(comp, 0, 5, 0, 0, 0, 0, &mut bit_pos), 0);
+        assert_eq!(bit_pos, 0, "OOB mip must still zero bit_position");
+
+        bit_pos = 7;
+        assert_eq!(
+            get_texel_off(std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, &mut bit_pos),
+            0
+        );
+        assert_eq!(bit_pos, 0, "null this must still zero bit_position");
+
+        // 3. Raw Win64 ABI test with simulated stale non-zero upper 32 bits in u32 slots
+        //    for both slot 9 (CopyFromSubresource) and slot 6 (GetTexelElementOffsetBytes).
+        #[cfg(target_arch = "x86_64")]
+        {
+            dst.fill(0);
+            let copy_from_addr = *vt.add(9);
+            let raw_hr = call_win64_8_raw(
+                copy_from_addr,
+                &[
+                    comp as u64,
+                    dst.as_mut_ptr() as u64,
+                    0xBAD1_0000_0000_0000u64, // plane = 0 + stale upper bits
+                    0xBAD2_0000_0000_0001u64, // subresource = 1 + stale upper bits
+                    0xDEAD_BEEF_0000_0002u64, // sample = 2 + stale upper bits
+                    backing.as_ptr() as u64,
+                    0xCAFE_0000_0000_0000u64 | (row_bytes as u64), // dst_row_pitch + stale upper bits
+                    0xBABE_0000_0000_0000u64, // dst_slice_pitch = 0 + stale upper bits
+                ],
+            ) as i32;
+            assert_eq!(raw_hr, S_OK);
+            assert_eq!(dst, expected_samples[2]);
+
+            let texel_off_addr = *vt.add(6);
+            let mut raw_bit_pos = 7u32;
+            let raw_off = call_win64_8_raw(
+                texel_off_addr,
+                &[
+                    comp as u64,
+                    0xBAD0_0000_0000_0000u64, // plane = 0 + stale upper bits
+                    0xBAD1_0000_0000_0000u64, // mip = 0 + stale upper bits
+                    5u64,                     // x = 5 (full u64)
+                    0xDEAD_BEEF_0000_0004u64, // y = 4 + stale upper bits (would overflow if read as u64!)
+                    0xCAFE_0000_0000_0001u64, // z = 1 + stale upper bits
+                    0xBABE_0000_0000_0002u64, // sample = 2 + stale upper bits
+                    (&raw mut raw_bit_pos) as u64,
+                ],
+            );
+            assert_eq!(raw_off, valid_off);
+            assert_eq!(raw_bit_pos, 0);
+        }
+
+        assert_eq!(release(comp), 0);
+
+        // 4. Trailing slots 11..=13 across tile modes (including D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE = 2).
+        for (tile_mode, expected_tiled) in [(0u32, 0i32), (1, 0), (2, 1), (0x100, 0), (0x102, 0)] {
+            let desc = XGResourceDesc {
+                dimension: 3,
+                width: 64,
+                height: 64,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 28,
+                sample_count: 1,
+                tile_mode,
+                ..XGResourceDesc::default()
+            };
+            let mut tcomp: *mut c_void = std::ptr::null_mut();
+            assert_eq!(xg_create(&desc, &mut tcomp), S_OK);
+            let tvt = *(tcomp as *const *const usize);
+            let trel: XgReleaseFn = std::mem::transmute(*tvt.add(1));
+            let get_view_desc: GetViewDescFn = std::mem::transmute(*tvt.add(11));
+            let is_tiled: IsTiledFn = std::mem::transmute(*tvt.add(12));
+            let get_swizzle_info: GetSwizzleInfoFn = std::mem::transmute(*tvt.add(13));
+
+            let mut dummy_out = [0u8; 64];
+            assert_eq!(
+                get_view_desc(tcomp, 0, dummy_out.as_mut_ptr().cast()),
+                E_NOTIMPL
+            );
+            assert_eq!(
+                is_tiled(tcomp),
+                expected_tiled,
+                "tile_mode={tile_mode:#x} is_tiled mismatch"
+            );
+            assert_eq!(
+                get_swizzle_info(tcomp, 0, dummy_out.as_mut_ptr().cast()),
+                E_NOTIMPL
+            );
+            assert_eq!(trel(tcomp), 0);
+        }
+
+        // 5. GetResourceLayout plane standard/packed mip split matches GetResourceTiling across
+        //    multi-mip 2D, 2D BC7 array, 3D, and dual-plane depth-stencil.
+        for desc in [
+            XGResourceDesc {
+                dimension: 3,
+                width: 256,
+                height: 256,
+                depth_or_array_size: 1,
+                mip_levels: 0,
+                format: 28,
+                sample_count: 1,
+                tile_mode: 0x102,
+                ..XGResourceDesc::default()
+            },
+            XGResourceDesc {
+                dimension: 3,
+                width: 512,
+                height: 512,
+                depth_or_array_size: 4,
+                mip_levels: 10,
+                format: 98,
+                sample_count: 1,
+                tile_mode: 0x102,
+                ..XGResourceDesc::default()
+            },
+            XGResourceDesc {
+                dimension: 4,
+                width: 64,
+                height: 64,
+                depth_or_array_size: 32,
+                mip_levels: 6,
+                format: 28,
+                sample_count: 1,
+                tile_mode: 0x102,
+                ..XGResourceDesc::default()
+            },
+            XGResourceDesc {
+                dimension: 3,
+                width: 256,
+                height: 256,
+                depth_or_array_size: 1,
+                mip_levels: 9,
+                format: 20, // D32_FLOAT_S8X24_UINT (depth 4B/px + stencil 1B/px)
+                sample_count: 1,
+                tile_mode: 0x102,
+                ..XGResourceDesc::default()
+            },
+        ] {
+            let (_total, packed, _shape, _tilings) = query_xg_tiling_all(xg_create, &desc);
+            let mut lcomp: *mut c_void = std::ptr::null_mut();
+            assert_eq!(xg_create(&desc, &mut lcomp), S_OK);
+            let lvt = *(lcomp as *const *const usize);
+            let lrel: XgReleaseFn = std::mem::transmute(*lvt.add(1));
+            let lget_layout: GetLayoutFn = std::mem::transmute(*lvt.add(2));
+            let mut lout = XGResourceLayout::default();
+            assert_eq!(lget_layout(lcomp, &mut lout), S_OK);
+            assert_eq!(
+                lout.plane[0].num_standard_mips,
+                u32::from(packed.num_standard_mips)
+            );
+            assert_eq!(
+                lout.plane[0].num_packed_mips,
+                u32::from(packed.num_packed_mips)
+            );
+            assert_eq!(
+                lout.plane[0].num_standard_mips + lout.plane[0].num_packed_mips,
+                lout.mip_levels
+            );
+            if desc.format == 20 {
+                assert_eq!(lout.planes, 2);
+                assert_eq!(lout.plane[0].usage, 7);
+                assert_eq!(lout.plane[1].usage, 8);
+                // 256x256 R8 stencil plane: tile 256x256 -> tail_max=(128,256) -> mip 0 standard, 8 packed.
+                assert_eq!(lout.plane[1].num_standard_mips, 1);
+                assert_eq!(lout.plane[1].num_packed_mips, 8);
+            }
+            assert_eq!(lrel(lcomp), 0);
+        }
     }
 }
 

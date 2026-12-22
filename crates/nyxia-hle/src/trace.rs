@@ -29,6 +29,8 @@ pub const HLE_XAPU_POLL_TRACE_LIMIT: usize = 16;
 pub const HLE_DSTORAGE_STATUS_ERROR_TRACE_LIMIT: usize = 32;
 /// Maximum number of GDK provider `E_NOTIMPL` stub calls traced per [`clear_hle_trace`] epoch.
 pub const HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT: usize = 32;
+/// Maximum number of `xg_xs` texture-computer calls traced per [`clear_hle_trace`] epoch.
+pub const HLE_XG_TEXTURE_COMPUTER_TRACE_LIMIT: usize = 16;
 
 /// Independent capped-trace category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,9 +57,11 @@ pub enum HleTraceCategory {
     DStorageStatusError,
     /// GDK `QueryApiImpl` provider `E_NOTIMPL` stub diagnostics.
     GdkProviderUnimpl,
+    /// `xg_xs` `XGCreateTextureComputer` and subresource copy diagnostics.
+    XgTextureComputer,
 }
 
-const HLE_TRACE_CATEGORY_COUNT: usize = 11;
+const HLE_TRACE_CATEGORY_COUNT: usize = 12;
 
 static HLE_TRACE_STDERR: AtomicBool = AtomicBool::new(false);
 static HLE_CAPPED_TRACE_COUNTS: [AtomicUsize; HLE_TRACE_CATEGORY_COUNT] =
@@ -84,6 +88,7 @@ const fn trace_category_limit(category: HleTraceCategory) -> usize {
         HleTraceCategory::XApuPoll => HLE_XAPU_POLL_TRACE_LIMIT,
         HleTraceCategory::DStorageStatusError => HLE_DSTORAGE_STATUS_ERROR_TRACE_LIMIT,
         HleTraceCategory::GdkProviderUnimpl => HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT,
+        HleTraceCategory::XgTextureComputer => HLE_XG_TEXTURE_COMPUTER_TRACE_LIMIT,
     }
 }
 
@@ -245,6 +250,10 @@ mod tests {
                 HleTraceCategory::GdkProviderUnimpl,
                 HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT,
             ),
+            (
+                HleTraceCategory::XgTextureComputer,
+                HLE_XG_TEXTURE_COMPUTER_TRACE_LIMIT,
+            ),
         ];
 
         // Disabled tracing never grants a slot and never consumes budget.
@@ -284,6 +293,17 @@ mod tests {
         assert!(should_trace_capped(HleTraceCategory::XApuPoll));
         assert!(should_trace_capped(HleTraceCategory::DStorageStatusError));
         assert!(should_trace_capped(HleTraceCategory::GdkProviderUnimpl));
+        assert!(should_trace_capped(HleTraceCategory::XgTextureComputer));
+
+        // Exhausting XgTextureComputer must not starve other categories.
+        clear_hle_trace();
+        for _ in 0..HLE_XG_TEXTURE_COMPUTER_TRACE_LIMIT {
+            assert!(should_trace_capped(HleTraceCategory::XgTextureComputer));
+        }
+        assert!(!should_trace_capped(HleTraceCategory::XgTextureComputer));
+        assert!(should_trace_capped(HleTraceCategory::HighFrequency));
+        assert!(should_trace_capped(HleTraceCategory::Xmem));
+        assert!(should_trace_capped(HleTraceCategory::GdkProviderUnimpl));
 
         // Exhausting XApuPoll must not starve DStorageStatusError or GdkProviderUnimpl.
         clear_hle_trace();
@@ -293,6 +313,7 @@ mod tests {
         assert!(!should_trace_capped(HleTraceCategory::XApuPoll));
         assert!(should_trace_capped(HleTraceCategory::DStorageStatusError));
         assert!(should_trace_capped(HleTraceCategory::GdkProviderUnimpl));
+        assert!(should_trace_capped(HleTraceCategory::XgTextureComputer));
         assert!(should_trace_capped(HleTraceCategory::HighFrequency));
 
         // Exhausting DStorageStatusError must not starve GdkProviderUnimpl or DStorageFailure.
