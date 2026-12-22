@@ -2504,7 +2504,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     .set_tracked_texture_state(tex_desc.initial_state);
                 res
             } else if let Some((query, layout)) = maybe_xbox_backing {
-                let backing = Arc::new(XboxTextureGuestBacking::new(
+                let backing = Arc::new(XboxTextureGuestBacking::new_with_reaper(
                     resource_location as usize,
                     layout,
                     query,
@@ -2512,6 +2512,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     format,
                     tex_id,
                     tex_desc.initial_state,
+                    Arc::clone(dev.state.upload_tracker.staging_reaper()),
                 ));
                 let allow_initial_upload = (rd.flags
                     & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
@@ -2844,6 +2845,7 @@ unsafe fn xbox_create_committed_resource3_inner(
                         format,
                         tex_id,
                         tex_desc.initial_state,
+                        dev.state.upload_tracker.staging_reaper(),
                     );
                     trace.backing = "texture";
                     (

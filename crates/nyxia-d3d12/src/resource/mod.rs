@@ -32,8 +32,9 @@ pub use dual_depth_uav::{
 #[allow(unused_imports)]
 pub(crate) use upload::is_writable_page_protection;
 pub use upload::{
-    ActiveHostImportRegistry, DIRTY_PAGE_WATCH_MIN_BYTES, HostImportRangeGuard, UploadTracker,
-    parse_force_full_flush_env, upload_force_full_flush,
+    ActiveHostImportRegistry, DIRTY_PAGE_WATCH_MIN_BYTES, HostImportRangeGuard,
+    MAX_PENDING_TILED_SCANS_PER_SUBMIT, UploadTracker, parse_force_full_flush_env,
+    upload_force_full_flush,
 };
 pub(crate) use upload::{
     GuestAllocation, GuestVaSync, UploadFlushOutcome, coalesce_dirty_pages,
@@ -53,7 +54,9 @@ pub(crate) use vtable::{
 };
 pub(crate) use xbox_texture::{XboxTextureGuestBacking, compute_xbox_texture_layout};
 #[allow(unused_imports)]
-pub(crate) use xbox_texture::{XboxTextureLayout, XboxTextureSubresourceLayout};
+pub(crate) use xbox_texture::{
+    XboxTextureLayout, XboxTextureStagingReaper, XboxTextureSubresourceLayout,
+};
 
 /// Underlying Gantry resource handle.
 #[derive(Clone, Copy, Debug)]

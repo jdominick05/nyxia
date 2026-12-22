@@ -394,6 +394,9 @@ impl Drop for DeviceState {
                 inline_views.clear();
             }
         }
+        self.upload_tracker
+            .staging_reaper()
+            .drain_and_destroy(&*self.host);
     }
 }
 
@@ -495,7 +498,10 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
     };
     let buffer_addrs = Arc::new(BufferAddressRegistry::default());
     let active_host_imports = Arc::new(crate::resource::ActiveHostImportRegistry::default());
-    let upload_tracker = Arc::new(UploadTracker::with_dirty_page_tracker(dirty_page_tracker));
+    let upload_tracker = Arc::new(UploadTracker::with_host_and_dirty_page_tracker(
+        &host,
+        dirty_page_tracker,
+    ));
     let uma_importer = Arc::new(
         UmaAutoImporter::new(
             Arc::clone(&host),

@@ -10,7 +10,7 @@ use crate::exports::{
 use crate::heap::{ID3D12Heap, new_memory_heap};
 use crate::resource::{
     GuestAllocation, ResourceHandle, XboxTextureGuestBacking, XboxTextureLayout,
-    compute_xbox_texture_layout, new_reserved_resource, new_resource,
+    XboxTextureStagingReaper, compute_xbox_texture_layout, new_reserved_resource, new_resource,
     new_resource_with_guest_allocation_and_xbox_texture_backing,
 };
 use crate::trace::{
@@ -379,6 +379,7 @@ pub(super) fn owned_committed_allocation_query(
 
 /// Attach an [`XboxTextureGuestBacking`] to a committed Xbox color texture backed by an owned
 /// [`GuestAllocation`] covering at least `layout.total_size` bytes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_committed_xbox_texture_backing(
     guest: Option<&GuestAllocation>,
     layout: Option<XboxTextureLayout>,
@@ -387,6 +388,7 @@ pub(super) fn build_committed_xbox_texture_backing(
     format: Format,
     tex_id: TextureId,
     initial_state: ResourceState,
+    reaper: &Arc<XboxTextureStagingReaper>,
 ) -> Option<Arc<XboxTextureGuestBacking>> {
     let guest = guest?;
     let layout = layout?;
@@ -395,7 +397,7 @@ pub(super) fn build_committed_xbox_texture_backing(
         return None;
     }
     let query = owned_committed_allocation_query(guest.address, alloc_size_usize);
-    Some(Arc::new(XboxTextureGuestBacking::new(
+    Some(Arc::new(XboxTextureGuestBacking::new_with_reaper(
         guest.address,
         layout,
         query,
@@ -403,6 +405,7 @@ pub(super) fn build_committed_xbox_texture_backing(
         format,
         tex_id,
         initial_state,
+        Arc::clone(reaper),
     )))
 }
 
@@ -1051,6 +1054,7 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
                         format,
                         tex_id,
                         tex_desc.initial_state,
+                        dev.state.upload_tracker.staging_reaper(),
                     );
                     (
                         ResourceHandle::Texture { id: tex_id, format },
@@ -1599,6 +1603,7 @@ unsafe fn create_committed_resource_public_inner(
                         format,
                         tex_id,
                         tex_desc.initial_state,
+                        dev.state.upload_tracker.staging_reaper(),
                     );
                     (
                         ResourceHandle::Texture { id: tex_id, format },
@@ -2218,7 +2223,7 @@ pub(super) fn resolve_or_create_xbox_texture(
         && !tex_desc.usage.unordered_access;
     let is_linear_layout = is_linear_texture_layout(gantry_rd.layout);
     let backing = backing_spec.map(|(base_addr, layout, query)| {
-        Arc::new(XboxTextureGuestBacking::new(
+        Arc::new(XboxTextureGuestBacking::new_with_reaper(
             base_addr,
             layout,
             query,
@@ -2226,6 +2231,7 @@ pub(super) fn resolve_or_create_xbox_texture(
             format,
             tex_id,
             tex_desc.initial_state,
+            Arc::clone(state.upload_tracker.staging_reaper()),
         ))
     });
     cache.insert(key, (entry, backing.clone()));
