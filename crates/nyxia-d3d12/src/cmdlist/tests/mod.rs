@@ -7875,8 +7875,9 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
         Arc::new(host)
     };
 
-    // Mark `phys_va` as a sparse-remapped MEM_PHYSICAL reservation.
-    let sparse: SparseRemappedReservations = Arc::new(RwLock::new(HashSet::from([phys_va])));
+    // Mark `[phys_va .. phys_va + ALIGN)` as a sparse-remapped MEM_PHYSICAL interval.
+    let sparse = SparseRemappedReservations::default();
+    sparse.record_ranges(&[(phys_va as u64, (phys_va + ALIGN) as u64)]);
 
     // 1. Without UploadTracker, sparse-remapped physical range returns distinct `"physical_range"`
     //    token with zero `import_host_buffer` calls and zero pins.
@@ -7977,7 +7978,7 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
     //    `"physical_range"` with zero imports or pins (guarding `[clamped_start .. clamped_end)`
     //    even when guest_va is non-physical). Lock order: `sparse_reservations` -> `imported_regions`.
     {
-        let sparse_guard = uma.sparse_reservations.read().unwrap();
+        let sparse_guard = uma.sparse_reservations.read();
         let mut st = uma.imported_regions.lock().unwrap();
         assert_eq!(
             uma.try_import_clamped_slab_locked_with_sparse(

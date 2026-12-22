@@ -6,7 +6,7 @@ use std::mem::{align_of, size_of};
 use std::sync::atomic::AtomicU32;
 
 use crate::com::{E_FAIL, E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
-use crate::device::{DeviceOrigin, collect_physical_allocation_bases_for_range};
+use crate::device::DeviceOrigin;
 use crate::exports::XboxPageMappingOp;
 
 use super::diag::{claim_queue_trace_slot, emit_queue_diag_line};
@@ -229,22 +229,12 @@ fn prepare_page_mapping_ops(queue: &CommandQueueState, ops: &[XboxPageMappingOp]
     if dest_ranges.is_empty() {
         return;
     }
-    // 1. Resolve targeted `MEM_PHYSICAL` reservation bases outside the write lock, then record
-    //    them in `sparse_reservations` before evicting slabs (lock order: `sparse_reservations`
-    //    before `UmaAutoImporter::imported_regions`, never held simultaneously here).
-    if let Some(sparse) = queue.resolve_sparse_reservations()
-        && let Some(query) = queue.resolve_virtual_allocation_query()
-    {
-        let mut bases: Vec<usize> = Vec::new();
-        for &(start, end) in &dest_ranges {
-            collect_physical_allocation_bases_for_range(&query, start, end - start, &mut bases);
-        }
-        if !bases.is_empty() {
-            let mut guard = sparse.write().unwrap_or_else(|p| p.into_inner());
-            for base in bases {
-                guard.insert(base);
-            }
-        }
+    // 1. Record the exact remapped `[dest_va .. dest_va + byte_len)` intervals in
+    //    `sparse_reservations` before evicting overlapping slabs (lock order:
+    //    `sparse_reservations` before `UmaAutoImporter::imported_regions`, never held
+    //    simultaneously here).
+    if let Some(sparse) = queue.resolve_sparse_reservations() {
+        sparse.record_ranges(&dest_ranges);
     }
     // 2. Evict any cached `MEM_PHYSICAL` `UmaAutoImporter` slabs overlapping the destination
     //    pages so their host buffers are quiesced/destroyed, removed from `BufferAddressRegistry`,

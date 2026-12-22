@@ -68,7 +68,7 @@ use crate::types::{
 };
 use gantry_host_api::resource::Format;
 use gantry_host_api::{HostGpu, TextureId, TextureViewId};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -289,82 +289,193 @@ pub(crate) struct InlineTextureKey {
     unordered_access: bool,
 }
 
-/// Shared device-wide set of `MEM_PHYSICAL` reservation bases (`allocation_base`) that have been
-/// targeted by `ID3D12CommandQueue::UpdatePageMappingsX`.
+/// Device-wide coalesced set of pairwise-disjoint, non-adjacent half-open `[start, end)` guest
+/// virtual-address intervals targeted by `ID3D12CommandQueue::UpdatePageMappingsX`.
 ///
-/// Once a `MEM_PHYSICAL` reservation is recorded here, `UmaAutoImporter`, `CreatePlacedResourceX`,
-/// and committed buffer imports treat it as dynamically remapped and fall back to transient-pinned
-/// `GuestVaSync` rather than permanently pinning host imports.
+/// Intervals are monotonic (never removed on `Unmap`), so once a page subrange is dynamically
+/// remapped, `UmaAutoImporter` and `CreatePlacedResourceX` keep overlapping views on
+/// transient-pinned `GuestVaSync` while leaving non-remapped portions of the same `MEM_PHYSICAL`
+/// reservation eligible for zero-copy `import_host_buffer`.
+///
+/// Invariant: every entry `(s, e)` in `intervals` satisfies `s < e`, and consecutive entries
+/// `(s1, e1)`, `(s2, e2)` satisfy `e1 < s2` (overlapping and adjacent intervals are coalesced).
 ///
 /// Lock order: acquire `SparseRemappedReservations` (read or write) BEFORE
-/// `UmaAutoImporter::imported_regions`, and never hold a write lock across guest queries or host
-/// GPU calls.
-pub(crate) type SparseRemappedReservations = Arc<RwLock<HashSet<usize>>>;
-
-/// Return `true` if any tracked guest virtual allocation overlapping `[addr .. addr + size)` is
-/// backed by a `MEM_PHYSICAL` reservation whose `allocation_base` is present in `sparse_set`.
-pub(crate) fn range_touches_sparse_remapped_set(
-    query: &crate::exports::VirtualAllocationQueryCallback,
-    sparse_set: &HashSet<usize>,
-    addr: u64,
-    size: u64,
-) -> bool {
-    if sparse_set.is_empty() || addr == 0 || size == 0 {
-        return false;
-    }
-    let Some(end) = addr.checked_add(size) else {
-        return false;
-    };
-    let mut cursor = addr;
-    while cursor < end {
-        let Ok(cursor_usize) = usize::try_from(cursor) else {
-            return false;
-        };
-        let Some(info) = query(cursor_usize) else {
-            return false;
-        };
-        if info.is_physical
-            && info.allocation_base != 0
-            && sparse_set.contains(&info.allocation_base)
-        {
-            return true;
-        }
-        let region_base = info.region_base as u64;
-        let next = match region_base.checked_add(info.region_size as u64) {
-            Some(region_end)
-                if info.region_size != 0 && cursor >= region_base && region_end > cursor =>
-            {
-                region_end
-            }
-            _ => {
-                let alloc_base = info.allocation_base as u64;
-                match alloc_base.checked_add(info.allocation_size as u64) {
-                    Some(alloc_end)
-                        if info.allocation_size != 0
-                            && cursor >= alloc_base
-                            && alloc_end > cursor =>
-                    {
-                        alloc_end
-                    }
-                    _ => return false,
-                }
-            }
-        };
-        cursor = next;
-    }
-    false
+/// `UmaAutoImporter::imported_regions` (which precedes any leaf evictable placed-import mutex),
+/// and never hold a write lock across guest queries or host GPU calls.
+#[derive(Default)]
+pub(crate) struct SparseRemappedIntervalSet {
+    intervals: RwLock<BTreeMap<u64, u64>>,
 }
 
-/// Return `true` if any tracked guest virtual allocation overlapping `[addr .. addr + size)` is
-/// backed by a `MEM_PHYSICAL` reservation currently recorded in `sparse`.
-pub(crate) fn range_touches_sparse_remapped(
-    query: &crate::exports::VirtualAllocationQueryCallback,
-    sparse: &SparseRemappedReservations,
-    addr: u64,
-    size: u64,
-) -> bool {
-    let guard = sparse.read().unwrap_or_else(|p| p.into_inner());
-    range_touches_sparse_remapped_set(query, &guard, addr, size)
+/// Shared device-wide handle to the coalesced [`SparseRemappedIntervalSet`].
+pub(crate) type SparseRemappedReservations = Arc<SparseRemappedIntervalSet>;
+
+impl SparseRemappedIntervalSet {
+    /// Acquire a read guard on the underlying interval map, recovering from lock poison.
+    pub(crate) fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<u64, u64>> {
+        self.intervals.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Insert a single half-open `[start, end)` interval into `map`, coalescing overlapping or
+    /// adjacent intervals to maintain the pairwise-disjoint non-adjacent invariant.
+    fn insert_locked(map: &mut BTreeMap<u64, u64>, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let mut merged_start = start;
+        let mut merged_end = end;
+        if let Some((&prev_start, &prev_end)) = map.range(..=start).next_back()
+            && prev_end >= start
+        {
+            if prev_end >= end {
+                return;
+            }
+            merged_start = prev_start;
+            merged_end = end;
+        }
+        let scan_end = merged_end;
+        let mut to_remove = Vec::new();
+        for (&s, &e) in map.range(merged_start..=scan_end) {
+            if e > merged_end {
+                merged_end = e;
+            }
+            to_remove.push(s);
+        }
+        for key in to_remove {
+            map.remove(&key);
+        }
+        map.insert(merged_start, merged_end);
+    }
+
+    /// Record half-open `[start, end)` intervals targeted by `UpdatePageMappingsX`, coalescing
+    /// any overlapping or adjacent ranges under a single write lock.
+    pub(crate) fn record_ranges(&self, ranges: &[(u64, u64)]) {
+        if ranges.iter().all(|&(start, end)| start >= end) {
+            return;
+        }
+        let mut guard = self.intervals.write().unwrap_or_else(|p| p.into_inner());
+        for &(start, end) in ranges {
+            Self::insert_locked(&mut guard, start, end);
+        }
+    }
+
+    /// Return `true` if `[start, start + len)` overlaps any recorded sparse-remapped interval.
+    ///
+    /// Runs in `O(log N)` using the pairwise-disjoint invariant of `map`.
+    pub(crate) fn overlaps_locked(map: &BTreeMap<u64, u64>, start: u64, len: u64) -> bool {
+        if map.is_empty() || len == 0 {
+            return false;
+        }
+        let Some(end) = start.checked_add(len) else {
+            // Fail closed on overflow: check whether any interval reaches or starts at `>= start`.
+            return map
+                .range(..=start)
+                .next_back()
+                .is_some_and(|(_, &prev_end)| prev_end > start)
+                || map.range(start..).next().is_some();
+        };
+        map.range(..end)
+            .next_back()
+            .is_some_and(|(_, &prev_end)| prev_end > start)
+    }
+
+    /// Return `true` if `[start, start + len)` overlaps any recorded sparse-remapped interval.
+    pub(crate) fn overlaps(&self, start: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let guard = self.read();
+        Self::overlaps_locked(&guard, start, len)
+    }
+
+    /// Trim a candidate `align`-aligned slab window `[win_start, win_end)` inward against the
+    /// nearest preceding and following sparse-remapped intervals in `map`.
+    ///
+    /// Each blocking sparse interval is expanded outward to `align` boundaries before clipping so
+    /// the returned `(clipped_start, clipped_end)` never shares an `align`-sized block with a
+    /// remapped page while still covering `[guest_va, guest_va + min_span.max(1))`.
+    ///
+    /// Returns `None` if `[guest_va, guest_va + min_span.max(1))` (or the minimum `align`-aligned
+    /// block containing it) overlaps any recorded sparse interval, or if inputs are invalid.
+    pub(crate) fn clip_window_locked(
+        map: &BTreeMap<u64, u64>,
+        guest_va: u64,
+        min_span: u64,
+        win_start: u64,
+        win_end: u64,
+        align: u64,
+    ) -> Option<(u64, u64)> {
+        if guest_va == 0 || align == 0 || !align.is_power_of_two() {
+            return None;
+        }
+        let req_span = min_span.max(1);
+        let req_end = guest_va.checked_add(req_span)?;
+        if win_start == 0
+            || win_start > guest_va
+            || req_end > win_end
+            || !win_start.is_multiple_of(align)
+            || !win_end.is_multiple_of(align)
+        {
+            return None;
+        }
+        if map.is_empty() {
+            return Some((win_start, win_end));
+        }
+        let align_mask = align - 1;
+        let clipped_start = if let Some((_, &prev_end)) = map.range(..=guest_va).next_back() {
+            if prev_end > guest_va {
+                return None;
+            }
+            let prev_end_aligned = prev_end.checked_next_multiple_of(align)?;
+            win_start.max(prev_end_aligned)
+        } else {
+            win_start
+        };
+        let clipped_end = if let Some((&next_start, _)) = map
+            .range((
+                std::ops::Bound::Excluded(guest_va),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+        {
+            if next_start < req_end {
+                return None;
+            }
+            let next_start_aligned = next_start & !align_mask;
+            win_end.min(next_start_aligned)
+        } else {
+            win_end
+        };
+        if clipped_start > guest_va
+            || req_end > clipped_end
+            || clipped_start >= clipped_end
+            || !clipped_start.is_multiple_of(align)
+            || !clipped_end.is_multiple_of(align)
+        {
+            return None;
+        }
+        Some((clipped_start, clipped_end))
+    }
+
+    /// Trim `[win_start, win_end)` inward against recorded sparse-remapped intervals under a read
+    /// lock.
+    pub(crate) fn clip_window(
+        &self,
+        guest_va: u64,
+        min_span: u64,
+        win_start: u64,
+        win_end: u64,
+        align: u64,
+    ) -> Option<(u64, u64)> {
+        let guard = self.read();
+        Self::clip_window_locked(&guard, guest_va, min_span, win_start, win_end, align)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> Vec<(u64, u64)> {
+        self.read().iter().map(|(&s, &e)| (s, e)).collect()
+    }
 }
 
 /// Return `true` if any tracked guest virtual allocation overlapping `[addr .. addr + size)` is a
@@ -420,64 +531,6 @@ pub(crate) fn range_touches_other_physical_allocation(
         cursor = next;
     }
     false
-}
-
-/// Collect every `MEM_PHYSICAL` reservation `allocation_base` overlapping `[addr .. addr + size)`.
-pub(crate) fn collect_physical_allocation_bases_for_range(
-    query: &crate::exports::VirtualAllocationQueryCallback,
-    addr: u64,
-    size: u64,
-    out: &mut Vec<usize>,
-) {
-    if addr == 0 || size == 0 {
-        return;
-    }
-    let Some(end) = addr.checked_add(size) else {
-        return;
-    };
-    let mut cursor = addr;
-    while cursor < end {
-        let Ok(cursor_usize) = usize::try_from(cursor) else {
-            break;
-        };
-        let Some(info) = query(cursor_usize) else {
-            break;
-        };
-        if info.is_physical && info.allocation_base != 0 {
-            out.push(info.allocation_base);
-            let alloc_base = info.allocation_base as u64;
-            if let Some(alloc_end) = alloc_base.checked_add(info.allocation_size as u64)
-                && info.allocation_size != 0
-                && cursor >= alloc_base
-                && alloc_end > cursor
-            {
-                cursor = alloc_end;
-                continue;
-            }
-        }
-        let region_base = info.region_base as u64;
-        let next = match region_base.checked_add(info.region_size as u64) {
-            Some(region_end)
-                if info.region_size != 0 && cursor >= region_base && region_end > cursor =>
-            {
-                region_end
-            }
-            _ => {
-                let alloc_base = info.allocation_base as u64;
-                match alloc_base.checked_add(info.allocation_size as u64) {
-                    Some(alloc_end)
-                        if info.allocation_size != 0
-                            && cursor >= alloc_base
-                            && alloc_end > cursor =>
-                    {
-                        alloc_end
-                    }
-                    _ => break,
-                }
-            }
-        };
-        cursor = next;
-    }
 }
 
 /// Inner state of `ID3D12Device`.
@@ -698,7 +751,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
     };
     let buffer_addrs = Arc::new(BufferAddressRegistry::default());
     let active_host_imports = Arc::new(crate::resource::ActiveHostImportRegistry::default());
-    let sparse_reservations: SparseRemappedReservations = Arc::new(RwLock::new(HashSet::new()));
+    let sparse_reservations = SparseRemappedReservations::default();
     let upload_tracker = Arc::new(UploadTracker::with_host_and_dirty_page_tracker(
         &host,
         dirty_page_tracker,

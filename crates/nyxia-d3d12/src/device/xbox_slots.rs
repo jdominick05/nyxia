@@ -79,9 +79,9 @@ use super::resources::{
     validate_resource_barrier_layout, xbox_committed_texture_layout_and_footprint,
 };
 use super::{
-    DeviceOrigin, ID3D12Device, TextureVaEntry, XboxVirtualMemoryMapping, is_active_device,
-    range_touches_other_physical_allocation, range_touches_sparse_remapped,
-    range_touches_sparse_remapped_set, return_com_interface,
+    DeviceOrigin, ID3D12Device, SparseRemappedIntervalSet, TextureVaEntry,
+    XboxVirtualMemoryMapping, is_active_device, range_touches_other_physical_allocation,
+    return_com_interface,
 };
 
 nyxia_guest_fn! {
@@ -2216,12 +2216,10 @@ unsafe fn xbox_create_placed_resource_x_inner(
                 let req_touches_physical =
                     range_touches_physical_allocation(&query, resource_location, rd.width);
                 let req_touches_sparse = req_touches_physical
-                    && range_touches_sparse_remapped(
-                        &query,
-                        &dev.state.sparse_reservations,
-                        resource_location,
-                        rd.width,
-                    );
+                    && dev
+                        .state
+                        .sparse_reservations
+                        .overlaps(resource_location, rd.width);
                 if !req_touches_physical
                     && let Some((slab_buf_id, slab_offset)) = dev
                         .state
@@ -2301,17 +2299,12 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     let imported_backing = if let Some(import_size) = import_size {
                         // Hold `sparse_reservations.read()` across the sparse check, pin,
                         // `import_host_buffer`, and `register_evictable_placed_import` so a
-                        // concurrent `UpdatePageMappingsX` cannot mark this reservation sparse
+                        // concurrent `UpdatePageMappingsX` cannot mark this interval sparse
                         // between the check and registration (lock order: `sparse_reservations` ->
                         // `imported_regions`).
-                        let sparse_guard = dev
-                            .state
-                            .sparse_reservations
-                            .read()
-                            .unwrap_or_else(|p| p.into_inner());
+                        let sparse_guard = dev.state.sparse_reservations.read();
                         let import_touches_sparse = import_touches_physical
-                            && range_touches_sparse_remapped_set(
-                                &query,
+                            && SparseRemappedIntervalSet::overlaps_locked(
                                 &sparse_guard,
                                 resource_location,
                                 import_size,

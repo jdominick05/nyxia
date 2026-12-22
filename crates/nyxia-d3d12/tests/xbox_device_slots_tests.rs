@@ -4881,13 +4881,27 @@ mod uma_placed_sync_tests {
             "releasing an already-evicted placed import must not call wait_idle or destroy_buffer again"
         );
 
-        // 5. Subsequent `CreatePlacedResourceX` in the same now-sparse `MEM_PHYSICAL` reservation
-        //    skips `import_host_buffer` and falls back to transient-pinned `buffer-upload-sync`.
-        let placed_sparse_ptr = unsafe { call_slot133(dev_ptr, addr1 as u64, &rd_uav) };
+        // 5. Subsequent `CreatePlacedResourceX` overlapping the remapped interval `addr0` skips
+        //    `import_host_buffer` and falls back to transient-pinned `buffer-upload-sync`, while a
+        //    placed buffer on untouched page `addr1` of the SAME `MEM_PHYSICAL` reservation STILL
+        //    receives zero-copy evictable `import_host_buffer`!
+        let placed_sparse_ptr = unsafe { call_slot133(dev_ptr, addr0 as u64, &rd_uav) };
         assert_eq!(host.import_calls.lock().unwrap().len(), 1);
         assert_eq!(host.create_calls.lock().unwrap().len(), 2);
         assert_eq!(live_pins(&pin_events), 0);
 
+        let placed_neighbor_ptr = unsafe { call_slot133(dev_ptr, addr1 as u64, &rd_uav) };
+        {
+            let imports = host.import_calls.lock().unwrap();
+            assert_eq!(imports.len(), 2);
+            assert_eq!(imports[1].1, addr1);
+            assert_eq!(imports[1].0.size, 4096);
+        }
+        assert_eq!(host.create_calls.lock().unwrap().len(), 2);
+        assert_eq!(live_pins(&pin_events), 1);
+
+        assert_eq!(unsafe { release_com(placed_neighbor_ptr) }, 0);
+        assert_eq!(live_pins(&pin_events), 0);
         assert_eq!(unsafe { release_com(placed_sparse_ptr) }, 0);
         assert_eq!(unsafe { release_com(committed_ptr) }, 0);
         assert_eq!(unsafe { release_com(queue_ptr) }, 0);
