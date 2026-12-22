@@ -680,12 +680,15 @@ fn query_api_impl_xgame_provider_methods_and_com_lifetime() {
         assert_ne!(title_id, 0);
 
         nyxia_hle::clear_hle_trace();
+        let prev_trace = nyxia_hle::hle_trace_stderr_enabled();
+        nyxia_hle::set_hle_trace_stderr(true);
         assert_eq!((vtbl.launch_title)(obj, 1, 2, 3), E_NOTIMPL);
         assert_eq!(
             (vtbl.launch_title)(std::ptr::null_mut(), 0, 0, 0),
             E_NOTIMPL
         );
         let launch_trace = nyxia_hle::recent_hle_calls(8);
+        nyxia_hle::set_hle_trace_stderr(prev_trace);
         assert!(launch_trace.iter().any(|line| {
             line.contains("IXGameProvider::LaunchTitle(a1=0x1, a2=0x2, a3=0x3) -> E_NOTIMPL")
         }));
@@ -931,6 +934,8 @@ fn query_api_impl_xnetworking_provider_methods_and_com_lifetime() {
 
     // Slots 4..=14: honest E_NOTIMPL (and slot 7 returns 0)
     nyxia_hle::clear_hle_trace();
+    let prev_trace = nyxia_hle::hle_trace_stderr_enabled();
+    nyxia_hle::set_hle_trace_stderr(true);
     unsafe {
         assert_eq!(
             (vtbl.query_preferred_local_udp_multiplayer_port_async)(obj, std::ptr::null_mut()),
@@ -1018,6 +1023,7 @@ fn query_api_impl_xnetworking_provider_methods_and_com_lifetime() {
         );
     }
     let unimpl_trace = nyxia_hle::recent_hle_calls(16);
+    nyxia_hle::set_hle_trace_stderr(prev_trace);
     assert!(
         unimpl_trace
             .iter()

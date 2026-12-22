@@ -1584,10 +1584,22 @@ unsafe extern "win64" fn status_get_hresult(this: *mut c_void, index: u32) -> i3
         return E_POINTER;
     }
     let obj = unsafe { &*(this as *const DStorageStatusArrayObject) };
-    let guard = obj.entries.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.hresult)
+    let hr = {
+        let guard = obj.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(index as usize)
+            .map_or(E_INVALIDARG, |e| e.hresult)
+    };
+    if hr < 0
+        && crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::DStorageStatusError)
+    {
+        crate::trace::record_hle_call(format!(
+            "IDStorageStatusArray::GetHResult(this={:#x}, index={index}) -> {hr:#x}",
+            this as usize
+        ));
+    }
+    hr
 }
 }
 
@@ -3150,5 +3162,80 @@ mod tests {
             DStorageRequestResult::err(E_HANDLE_EOF, "src_eof", 16)
         );
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn status_get_hresult_traces_failures_only_and_respects_cap() {
+        let _lock = crate::trace::lock_trace_for_test();
+        let prev = crate::trace::hle_trace_stderr_enabled();
+        crate::trace::clear_hle_trace();
+
+        let arr = Box::new(DStorageStatusArrayObject {
+            lp_vtbl: dstorage_status_array_vtbl(),
+            refcount: AtomicU32::new(1),
+            entries: Mutex::new(vec![
+                StatusEntry {
+                    complete: true,
+                    hresult: S_OK,
+                },
+                StatusEntry {
+                    complete: true,
+                    hresult: E_NOTIMPL,
+                },
+            ]),
+        });
+        let raw = Box::into_raw(arr) as *mut c_void;
+
+        // Tracing disabled: failing GetHResult stays silent and consumes no budget.
+        crate::trace::set_hle_trace_stderr(false);
+        // SAFETY: `raw` is a live `DStorageStatusArrayObject`.
+        assert_eq!(unsafe { status_get_hresult(raw, 1) }, E_NOTIMPL);
+        assert!(crate::trace::recent_hle_calls(16).is_empty());
+
+        // Tracing enabled: S_OK is silent; failing entries log (this, index, hr).
+        crate::trace::set_hle_trace_stderr(true);
+        // SAFETY: `raw` is a live `DStorageStatusArrayObject`.
+        assert_eq!(unsafe { status_get_hresult(raw, 0) }, S_OK);
+        assert!(crate::trace::recent_hle_calls(16).is_empty());
+
+        // SAFETY: `raw` is a live `DStorageStatusArrayObject`.
+        assert_eq!(unsafe { status_get_hresult(raw, 1) }, E_NOTIMPL);
+        // Out-of-range index returns E_INVALIDARG (< 0) and is traced.
+        assert_eq!(unsafe { status_get_hresult(raw, 9) }, E_INVALIDARG);
+
+        let entries = crate::trace::recent_hle_calls(16);
+        assert_eq!(entries.len(), 2);
+        let expected_this = format!("this={:#x}", raw as usize);
+        assert!(
+            entries[0].contains(&expected_this)
+                && entries[0].contains("index=1")
+                && entries[0].contains(&format!("{E_NOTIMPL:#x}")),
+            "unexpected trace line: {:?}",
+            entries[0]
+        );
+        assert!(
+            entries[1].contains(&expected_this)
+                && entries[1].contains("index=9")
+                && entries[1].contains(&format!("{E_INVALIDARG:#x}")),
+            "unexpected trace line: {:?}",
+            entries[1]
+        );
+
+        // Cap enforcement at HLE_DSTORAGE_STATUS_ERROR_TRACE_LIMIT.
+        crate::trace::clear_hle_trace();
+        for _ in 0..(crate::trace::HLE_DSTORAGE_STATUS_ERROR_TRACE_LIMIT + 5) {
+            // SAFETY: `raw` is a live `DStorageStatusArrayObject`.
+            assert_eq!(unsafe { status_get_hresult(raw, 1) }, E_NOTIMPL);
+        }
+        let capped = crate::trace::recent_hle_calls(crate::trace::HLE_TRACE_CAPACITY);
+        assert_eq!(
+            capped.len(),
+            crate::trace::HLE_DSTORAGE_STATUS_ERROR_TRACE_LIMIT
+        );
+
+        // SAFETY: `raw` was created via `Box::into_raw` with refcount 1.
+        assert_eq!(unsafe { status_release(raw) }, 0);
+        crate::trace::clear_hle_trace();
+        crate::trace::set_hle_trace_stderr(prev);
     }
 }

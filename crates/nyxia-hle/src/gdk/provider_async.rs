@@ -480,6 +480,11 @@ unsafe extern "win64" fn xasync_provider_begin_alloc(
     _provider: *const c_void,
     _context_size: usize,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call("IXAsyncProvider::XAsyncBeginAlloc() -> E_NOTIMPL");
+    }
     E_NOTIMPL
 }
 }
@@ -653,6 +658,11 @@ unsafe extern "win64" fn xasync_provider_task_queue_create_composite(
     _comp_port: *mut c_void,
     _out: *mut XTaskQueueHandle,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call("IXAsyncProvider::XTaskQueueCreateComposite() -> E_NOTIMPL");
+    }
     E_NOTIMPL
 }
 }
@@ -664,6 +674,11 @@ unsafe extern "win64" fn xasync_provider_task_queue_get_port(
     _port: u32,
     _out: *mut *mut c_void,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call("IXAsyncProvider::XTaskQueueGetPort() -> E_NOTIMPL");
+    }
     E_NOTIMPL
 }
 }
@@ -763,6 +778,13 @@ unsafe extern "win64" fn xasync_provider_task_queue_register_wait_handle(
     _cb: *const c_void,
     _token: *mut u64,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXAsyncProvider::XTaskQueueRegisterWaitHandle() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -773,6 +795,13 @@ unsafe extern "win64" fn xasync_provider_task_queue_unregister_wait_handle(
     _queue: XTaskQueueHandle,
     _token: u64,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXAsyncProvider::XTaskQueueUnregisterWaitHandle() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -904,6 +933,11 @@ unsafe extern "win64" fn xasync_provider_thread_assert_not_time_sensitive(this: 
 
 nyxia_guest_fn! {
 unsafe extern "win64" fn xasync_provider_reserved(_this: *mut c_void) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call("IXAsyncProvider::Reserved() -> E_NOTIMPL");
+    }
     E_NOTIMPL
 }
 }
@@ -950,4 +984,48 @@ pub(super) fn xasync_provider_vtbl() -> &'static IXAsyncProviderVtbl {
         v
     });
     &VTBL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::{
+        clear_hle_trace, hle_trace_stderr_enabled, lock_trace_for_test, recent_hle_calls,
+        set_hle_trace_stderr,
+    };
+
+    #[test]
+    fn unimpl_stubs_trace_when_enabled() {
+        let _lock = lock_trace_for_test();
+        let prev = hle_trace_stderr_enabled();
+        clear_hle_trace();
+
+        set_hle_trace_stderr(false);
+        // SAFETY: stubs ignore all pointer arguments.
+        assert_eq!(
+            unsafe { xasync_provider_reserved(std::ptr::null_mut()) },
+            E_NOTIMPL
+        );
+        assert!(recent_hle_calls(16).is_empty());
+
+        set_hle_trace_stderr(true);
+        // SAFETY: stubs ignore all pointer arguments.
+        assert_eq!(
+            unsafe {
+                xasync_provider_task_queue_get_port(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            E_NOTIMPL
+        );
+        let entries = recent_hle_calls(16);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].contains("IXAsyncProvider::XTaskQueueGetPort() -> E_NOTIMPL"));
+
+        clear_hle_trace();
+        set_hle_trace_stderr(prev);
+    }
 }

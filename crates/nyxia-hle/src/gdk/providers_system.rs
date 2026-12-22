@@ -380,9 +380,13 @@ unsafe extern "win64" fn xgame_provider_launch_title(
     a2: usize,
     a3: usize,
 ) -> i32 {
-    crate::trace::record_hle_call(format!(
-        "IXGameProvider::LaunchTitle(a1={a1:#x}, a2={a2:#x}, a3={a3:#x}) -> E_NOTIMPL"
-    ));
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(format!(
+            "IXGameProvider::LaunchTitle(a1={a1:#x}, a2={a2:#x}, a3={a3:#x}) -> E_NOTIMPL"
+        ));
+    }
     E_NOTIMPL
 }
 }
@@ -463,9 +467,13 @@ unsafe extern "win64" fn xnetworking_provider_query_preferred_local_udp_multipla
     _this: *mut c_void,
     _async_block: *mut c_void,
 ) -> i32 {
-    crate::trace::record_hle_call(
-        "IXNetworkingProvider::QueryPreferredLocalUdpMultiplayerPortAsync() -> E_NOTIMPL",
-    );
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXNetworkingProvider::QueryPreferredLocalUdpMultiplayerPortAsync() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -476,9 +484,13 @@ unsafe extern "win64" fn xnetworking_provider_query_preferred_local_udp_multipla
     _async_block: *mut c_void,
     _port: *mut u16,
 ) -> i32 {
-    crate::trace::record_hle_call(
-        "IXNetworkingProvider::QueryPreferredLocalUdpMultiplayerPortAsyncResult() -> E_NOTIMPL",
-    );
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXNetworkingProvider::QueryPreferredLocalUdpMultiplayerPortAsyncResult() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -491,9 +503,13 @@ unsafe extern "win64" fn xnetworking_provider_register_preferred_local_udp_multi
     _callback: *const c_void,
     _token: *mut u64,
 ) -> i32 {
-    crate::trace::record_hle_call(
-        "IXNetworkingProvider::RegisterPreferredLocalUdpMultiplayerPortChanged() -> E_NOTIMPL",
-    );
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXNetworkingProvider::RegisterPreferredLocalUdpMultiplayerPortChanged() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -517,9 +533,13 @@ unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url
     _url: *const u8,
     _async_block: *mut c_void,
 ) -> i32 {
-    crate::trace::record_hle_call(
-        "IXNetworkingProvider::QuerySecurityInformationForUrlAsync() -> E_NOTIMPL",
-    );
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXNetworkingProvider::QuerySecurityInformationForUrlAsync() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -530,9 +550,13 @@ unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url
     _async_block: *mut c_void,
     _result_size: *mut usize,
 ) -> i32 {
-    crate::trace::record_hle_call(
-        "IXNetworkingProvider::QuerySecurityInformationForUrlAsyncResultSize() -> E_NOTIMPL",
-    );
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXNetworkingProvider::QuerySecurityInformationForUrlAsyncResultSize() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -546,9 +570,13 @@ unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url
     _result: *mut u8,
     _info: *mut *mut c_void,
 ) -> i32 {
-    crate::trace::record_hle_call(
-        "IXNetworkingProvider::QuerySecurityInformationForUrlAsyncResult() -> E_NOTIMPL",
-    );
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXNetworkingProvider::QuerySecurityInformationForUrlAsyncResult() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -559,9 +587,13 @@ unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url
     _url: *const u16,
     _async_block: *mut c_void,
 ) -> i32 {
-    crate::trace::record_hle_call(
-        "IXNetworkingProvider::QuerySecurityInformationForUrlUtf16Async() -> E_NOTIMPL",
-    );
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXNetworkingProvider::QuerySecurityInformationForUrlUtf16Async() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -572,9 +604,13 @@ unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url
     _async_block: *mut c_void,
     _result_size: *mut usize,
 ) -> i32 {
-    crate::trace::record_hle_call(
-        "IXNetworkingProvider::QuerySecurityInformationForUrlUtf16AsyncResultSize() -> E_NOTIMPL",
-    );
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXNetworkingProvider::QuerySecurityInformationForUrlUtf16AsyncResultSize() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -588,9 +624,13 @@ unsafe extern "win64" fn xnetworking_provider_query_security_information_for_url
     _result: *mut u8,
     _info: *mut *mut c_void,
 ) -> i32 {
-    crate::trace::record_hle_call(
-        "IXNetworkingProvider::QuerySecurityInformationForUrlUtf16AsyncResult() -> E_NOTIMPL",
-    );
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXNetworkingProvider::QuerySecurityInformationForUrlUtf16AsyncResult() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -601,9 +641,13 @@ unsafe extern "win64" fn xnetworking_provider_query_statistics(
     stat_type: u32,
     _result: *mut c_void,
 ) -> i32 {
-    crate::trace::record_hle_call(format!(
-        "IXNetworkingProvider::QueryStatistics(stat_type={stat_type:#x}) -> E_NOTIMPL"
-    ));
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(format!(
+            "IXNetworkingProvider::QueryStatistics(stat_type={stat_type:#x}) -> E_NOTIMPL"
+        ));
+    }
     E_NOTIMPL
 }
 }
@@ -782,4 +826,60 @@ pub(super) fn xnetworking_provider_vtbl() -> &'static IXNetworkingProviderVtbl {
         v
     });
     &VTBL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::{
+        HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT, clear_hle_trace, hle_trace_stderr_enabled,
+        lock_trace_for_test, recent_hle_calls, set_hle_trace_stderr,
+    };
+
+    #[test]
+    fn unimpl_stubs_trace_gated_and_capped() {
+        let _lock = lock_trace_for_test();
+        let prev = hle_trace_stderr_enabled();
+        clear_hle_trace();
+
+        set_hle_trace_stderr(false);
+        // SAFETY: stubs ignore all pointer arguments.
+        assert_eq!(
+            unsafe { xgame_provider_launch_title(std::ptr::null_mut(), 1, 2, 3) },
+            E_NOTIMPL
+        );
+        assert!(recent_hle_calls(16).is_empty());
+
+        set_hle_trace_stderr(true);
+        // SAFETY: stubs ignore all pointer arguments.
+        assert_eq!(
+            unsafe { xgame_provider_launch_title(std::ptr::null_mut(), 1, 2, 3) },
+            E_NOTIMPL
+        );
+        let entries = recent_hle_calls(16);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].contains("IXGameProvider::LaunchTitle"));
+
+        clear_hle_trace();
+        for _ in 0..(HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT + 4) {
+            // SAFETY: stubs ignore all pointer arguments.
+            assert_eq!(
+                unsafe {
+                    xnetworking_provider_query_statistics(
+                        std::ptr::null_mut(),
+                        7,
+                        std::ptr::null_mut(),
+                    )
+                },
+                E_NOTIMPL
+            );
+        }
+        assert_eq!(
+            recent_hle_calls(crate::trace::HLE_TRACE_CAPACITY).len(),
+            HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT
+        );
+
+        clear_hle_trace();
+        set_hle_trace_stderr(prev);
+    }
 }

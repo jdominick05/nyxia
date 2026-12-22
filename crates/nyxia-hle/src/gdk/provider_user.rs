@@ -637,6 +637,11 @@ unsafe extern "win64" fn xuser_provider_get_gamer_picture_async(
     _size: u32,
     _async_block: *mut XAsyncBlock,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call("IXUserProvider::GetGamerPictureAsync() -> E_NOTIMPL");
+    }
     E_NOTIMPL
 }
 }
@@ -647,6 +652,11 @@ unsafe extern "win64" fn xuser_provider_get_gamer_picture_result_size(
     _async_block: *mut XAsyncBlock,
     _buffer_size: *mut usize,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call("IXUserProvider::GetGamerPictureResultSize() -> E_NOTIMPL");
+    }
     E_NOTIMPL
 }
 }
@@ -659,6 +669,11 @@ unsafe extern "win64" fn xuser_provider_get_gamer_picture_result(
     _buffer: *mut u8,
     _buffer_used: *mut usize,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call("IXUserProvider::GetGamerPictureResult() -> E_NOTIMPL");
+    }
     E_NOTIMPL
 }
 }
@@ -872,6 +887,13 @@ unsafe extern "win64" fn xuser_provider_get_token_and_signature_utf16_async(
     _body: *const c_void,
     _async_block: *mut XAsyncBlock,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXUserProvider::GetTokenAndSignatureUtf16Async() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -882,6 +904,13 @@ unsafe extern "win64" fn xuser_provider_get_token_and_signature_utf16_result_siz
     _async_block: *mut XAsyncBlock,
     _out_size: *mut usize,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXUserProvider::GetTokenAndSignatureUtf16ResultSize() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -895,6 +924,13 @@ unsafe extern "win64" fn xuser_provider_get_token_and_signature_utf16_result(
     _ptr_out: *mut *mut c_void,
     _used: *mut usize,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXUserProvider::GetTokenAndSignatureUtf16Result() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -906,6 +942,11 @@ unsafe extern "win64" fn xuser_provider_resolve_issue_with_ui_async(
     _url: *const u8,
     _async_block: *mut XAsyncBlock,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call("IXUserProvider::ResolveIssueWithUiAsync() -> E_NOTIMPL");
+    }
     E_NOTIMPL
 }
 }
@@ -915,6 +956,11 @@ unsafe extern "win64" fn xuser_provider_resolve_issue_with_ui_result(
     _this: *mut c_void,
     _async_block: *mut XAsyncBlock,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call("IXUserProvider::ResolveIssueWithUiResult() -> E_NOTIMPL");
+    }
     E_NOTIMPL
 }
 }
@@ -926,6 +972,13 @@ unsafe extern "win64" fn xuser_provider_resolve_issue_with_ui_utf16_async(
     _url: *const u16,
     _async_block: *mut XAsyncBlock,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXUserProvider::ResolveIssueWithUiUtf16Async() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -935,6 +988,13 @@ unsafe extern "win64" fn xuser_provider_resolve_issue_with_ui_utf16_result(
     _this: *mut c_void,
     _async_block: *mut XAsyncBlock,
 ) -> i32 {
+    if crate::trace::hle_trace_stderr_enabled()
+        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
+    {
+        crate::trace::record_hle_call(
+            "IXUserProvider::ResolveIssueWithUiUtf16Result() -> E_NOTIMPL",
+        );
+    }
     E_NOTIMPL
 }
 }
@@ -1106,4 +1166,74 @@ pub(super) fn xuser_gamertag_provider_vtbl() -> &'static IXUserGamertagProviderV
         unsafe { crate::tls_bridge::wrap_vtbl_slots(&mut v) };
         v
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::{
+        HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT, clear_hle_trace, hle_trace_stderr_enabled,
+        lock_trace_for_test, recent_hle_calls, set_hle_trace_stderr,
+    };
+
+    #[test]
+    fn unimpl_stubs_trace_gated_and_capped() {
+        let _lock = lock_trace_for_test();
+        let prev = hle_trace_stderr_enabled();
+        clear_hle_trace();
+
+        set_hle_trace_stderr(false);
+        // SAFETY: stubs ignore all pointer arguments.
+        assert_eq!(
+            unsafe {
+                xuser_provider_get_gamer_picture_async(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            E_NOTIMPL
+        );
+        assert!(recent_hle_calls(16).is_empty());
+
+        set_hle_trace_stderr(true);
+        // SAFETY: stubs ignore all pointer arguments.
+        assert_eq!(
+            unsafe {
+                xuser_provider_get_gamer_picture_async(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            E_NOTIMPL
+        );
+        let entries = recent_hle_calls(16);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].contains("IXUserProvider::GetGamerPictureAsync() -> E_NOTIMPL"));
+
+        // Verify cap enforcement.
+        clear_hle_trace();
+        for _ in 0..(HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT + 4) {
+            // SAFETY: stubs ignore all pointer arguments.
+            assert_eq!(
+                unsafe {
+                    xuser_provider_resolve_issue_with_ui_result(
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                E_NOTIMPL
+            );
+        }
+        assert_eq!(
+            recent_hle_calls(crate::trace::HLE_TRACE_CAPACITY).len(),
+            HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT
+        );
+
+        clear_hle_trace();
+        set_hle_trace_stderr(prev);
+    }
 }
