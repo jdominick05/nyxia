@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use nyxia_hle::dstorage::{E_NOTIMPL, IID_IUNKNOWN};
 use nyxia_hle::gdk::{
     DEFAULT_USER_LOCAL_ID, DEFAULT_USER_XUID, E_ABORT, E_GAMEUSER_FAILED_TO_GET_TOKEN,
-    E_GAMEUSER_USER_NOT_FOUND, E_INSUFFICIENT_BUFFER, E_INVALIDARG, E_NOINTERFACE, E_PENDING,
-    E_POINTER, IID_XGAME_PROVIDER, IID_XNETWORKING_PROVIDER, IID_XSYSTEM_PROVIDER,
+    E_GAMEUSER_USER_NOT_FOUND, E_HANDLE, E_INSUFFICIENT_BUFFER, E_INVALIDARG, E_NOINTERFACE,
+    E_PENDING, E_POINTER, IID_XGAME_PROVIDER, IID_XNETWORKING_PROVIDER, IID_XSYSTEM_PROVIDER,
     IID_XUSER_DEVICE, IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER, IXAsyncProviderVtbl,
     IXGameProviderVtbl, IXNetworkingProviderVtbl, IXSystemProviderVtbl, IXUserDeviceProviderVtbl,
     IXUserGamertagProviderVtbl, IXUserProviderVtbl, LocalUserProfile, PROVIDER_XASYNC,
@@ -15,11 +15,14 @@ use nyxia_hle::gdk::{
     S_OK, SYNTHETIC_XBOX_TITLE_ID, XAsyncBlock, XAsyncProviderData,
     XNETWORKING_CONNECTIVITY_COST_UNKNOWN, XNETWORKING_CONNECTIVITY_LEVEL_NONE,
     XNETWORKING_DEFAULT_UDP_MULTIPLAYER_PORT, XNetworkingConnectivityHint, XTaskQueueDispatchMode,
-    XTaskQueueHandle, XTaskQueuePort, XUSER_AGE_GROUP_ADULT, XUSER_GAMERTAG_COMPONENT_CLASSIC,
-    XUSER_GAMERTAG_COMPONENT_MODERN, XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX,
-    XUSER_GAMERTAG_COMPONENT_UNIQUE_MODERN, XUSER_STATE_SIGNED_IN, XUserHandle, local_user_profile,
-    set_local_user_profile, win64_query_api_impl, win64_xsystem_get_app_specific_device_id,
-    win64_xsystem_get_console_id,
+    XTaskQueueHandle, XTaskQueuePort, XTaskQueuePortHandle, XUSER_AGE_GROUP_ADULT,
+    XUSER_GAMERTAG_COMPONENT_CLASSIC, XUSER_GAMERTAG_COMPONENT_MODERN,
+    XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX, XUSER_GAMERTAG_COMPONENT_UNIQUE_MODERN,
+    XUSER_STATE_SIGNED_IN, XUserHandle, local_user_profile, set_local_user_profile,
+    win64_query_api_impl, win64_xsystem_get_app_specific_device_id, win64_xsystem_get_console_id,
+    win64_xtask_queue_close_handle, win64_xtask_queue_create, win64_xtask_queue_create_composite,
+    win64_xtask_queue_dispatch, win64_xtask_queue_duplicate_handle, win64_xtask_queue_get_port,
+    win64_xtask_queue_submit_callback, win64_xtask_queue_submit_delayed_callback,
 };
 
 #[repr(C)]
@@ -1920,19 +1923,6 @@ fn query_api_impl_xasync_provider_async_queue_and_thread() {
             E_NOTIMPL
         );
         assert_eq!(
-            (vtbl.xtask_queue_create_composite)(
-                obj,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            E_NOTIMPL
-        );
-        assert_eq!(
-            (vtbl.xtask_queue_get_port)(obj, q, 0, std::ptr::null_mut()),
-            E_NOTIMPL
-        );
-        assert_eq!(
             (vtbl.xtask_queue_register_wait_handle)(
                 obj,
                 q,
@@ -1950,8 +1940,559 @@ fn query_api_impl_xasync_provider_async_queue_and_thread() {
         );
         assert_eq!((vtbl.reserved)(obj), E_NOTIMPL);
 
+        // Slots 13 and 14 reject null `this` with E_INVALIDARG and validate args when live.
+        assert_eq!(
+            (vtbl.xtask_queue_create_composite)(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            (vtbl.xtask_queue_get_port)(std::ptr::null_mut(), q, 0, std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            (vtbl.xtask_queue_create_composite)(
+                obj,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            E_POINTER
+        );
+        assert_eq!(
+            (vtbl.xtask_queue_get_port)(obj, q, 0, std::ptr::null_mut()),
+            E_POINTER
+        );
+
         (vtbl.xtask_queue_close_handle)(obj, q_dup);
         (vtbl.xtask_queue_close_handle)(obj, q);
+        assert_eq!(rel(obj), 0);
+    }
+}
+
+#[test]
+fn task_queue_get_port_and_create_composite_exports_and_validation() {
+    use nyxia_hle::ExportRegistry;
+    use nyxia_hle::pe::ImportSymbol;
+
+    let mut reg = ExportRegistry::new();
+    nyxia_hle::register_gdk_exports(&mut reg);
+    for module in ["xgameruntime.dll", "xgameplatform.dll"] {
+        for sym in ["XTaskQueueGetPort", "XTaskQueueCreateComposite"] {
+            assert!(
+                reg.resolve(
+                    module,
+                    &ImportSymbol::Name {
+                        name: sym.into(),
+                        hint: 0,
+                    },
+                )
+                .is_some(),
+                "expected {module}!{sym} to be registered"
+            );
+        }
+    }
+
+    unsafe {
+        // XTaskQueueGetPort validation order: E_POINTER -> E_HANDLE -> E_INVALIDARG.
+        assert_eq!(
+            win64_xtask_queue_get_port(std::ptr::null_mut(), 99, std::ptr::null_mut()),
+            E_POINTER
+        );
+        let sentinel = 0xDEAD_BEEFusize as XTaskQueuePortHandle;
+        let mut out_port = sentinel;
+        assert_eq!(
+            win64_xtask_queue_get_port(std::ptr::null_mut(), 99, &mut out_port),
+            E_HANDLE
+        );
+        assert!(out_port.is_null());
+
+        out_port = sentinel;
+        assert_eq!(
+            win64_xtask_queue_get_port(0xBAD0_0001usize as XTaskQueueHandle, 99, &mut out_port),
+            E_HANDLE
+        );
+        assert!(out_port.is_null());
+
+        let mut q: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            win64_xtask_queue_create(
+                XTaskQueueDispatchMode::Manual as u32,
+                XTaskQueueDispatchMode::Manual as u32,
+                &mut q,
+            ),
+            S_OK
+        );
+
+        out_port = sentinel;
+        assert_eq!(
+            win64_xtask_queue_get_port(q, 2, &mut out_port),
+            E_INVALIDARG
+        );
+        assert!(out_port.is_null());
+
+        // Stable retrieval for both Work and Completion, including through duplicate handle.
+        let mut work_a: XTaskQueuePortHandle = std::ptr::null_mut();
+        let mut work_b: XTaskQueuePortHandle = std::ptr::null_mut();
+        let mut comp_a: XTaskQueuePortHandle = std::ptr::null_mut();
+        let mut comp_b: XTaskQueuePortHandle = std::ptr::null_mut();
+        assert_eq!(
+            win64_xtask_queue_get_port(q, XTaskQueuePort::Work as u32, &mut work_a),
+            S_OK
+        );
+        assert_eq!(
+            win64_xtask_queue_get_port(q, XTaskQueuePort::Completion as u32, &mut comp_a),
+            S_OK
+        );
+        assert!(!work_a.is_null());
+        assert!(!comp_a.is_null());
+        assert_ne!(work_a, comp_a);
+
+        let mut q_dup: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(win64_xtask_queue_duplicate_handle(q, &mut q_dup), S_OK);
+        assert_eq!(
+            win64_xtask_queue_get_port(q_dup, XTaskQueuePort::Work as u32, &mut work_b),
+            S_OK
+        );
+        assert_eq!(
+            win64_xtask_queue_get_port(q_dup, XTaskQueuePort::Completion as u32, &mut comp_b),
+            S_OK
+        );
+        assert_eq!(work_a, work_b);
+        assert_eq!(comp_a, comp_b);
+
+        // XTaskQueueCreateComposite validation: E_POINTER, null/unknown/queue handle as port.
+        assert_eq!(
+            win64_xtask_queue_create_composite(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+            E_POINTER
+        );
+        let q_sentinel = 0xCAFE_BABEusize as XTaskQueueHandle;
+        let mut out_q = q_sentinel;
+        assert_eq!(
+            win64_xtask_queue_create_composite(std::ptr::null_mut(), comp_a, &mut out_q),
+            E_HANDLE
+        );
+        assert!(out_q.is_null());
+
+        out_q = q_sentinel;
+        assert_eq!(
+            win64_xtask_queue_create_composite(work_a, std::ptr::null_mut(), &mut out_q),
+            E_HANDLE
+        );
+        assert!(out_q.is_null());
+
+        out_q = q_sentinel;
+        assert_eq!(
+            win64_xtask_queue_create_composite(
+                0xBAD1_0001usize as XTaskQueuePortHandle,
+                comp_a,
+                &mut out_q,
+            ),
+            E_HANDLE
+        );
+        assert!(out_q.is_null());
+
+        // Passing a queue handle instead of a port handle must fail with E_HANDLE.
+        out_q = q_sentinel;
+        assert_eq!(
+            win64_xtask_queue_create_composite(q, comp_a, &mut out_q),
+            E_HANDLE
+        );
+        assert!(out_q.is_null());
+
+        // Closing one duplicate handle keeps port handles live; closing the last invalidates them.
+        win64_xtask_queue_close_handle(q);
+        let mut still_valid: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            win64_xtask_queue_create_composite(work_a, work_a, &mut still_valid),
+            S_OK
+        );
+        assert!(!still_valid.is_null());
+
+        win64_xtask_queue_close_handle(q_dup);
+        out_q = q_sentinel;
+        assert_eq!(
+            win64_xtask_queue_create_composite(work_a, comp_a, &mut out_q),
+            E_HANDLE
+        );
+        assert!(out_q.is_null());
+
+        // Closed queue fails GetPort with E_HANDLE.
+        out_port = sentinel;
+        assert_eq!(
+            win64_xtask_queue_get_port(q_dup, XTaskQueuePort::Work as u32, &mut out_port),
+            E_HANDLE
+        );
+        assert!(out_port.is_null());
+
+        win64_xtask_queue_close_handle(still_valid);
+    }
+}
+
+#[test]
+fn task_queue_composite_manual_immediate_and_cross_queue_dispatch() {
+    use nyxia_hle::nyxia_guest_fn;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    nyxia_guest_fn! {
+        unsafe extern "win64" fn bump_counter(ctx: *mut c_void, _canceled: bool) {
+            unsafe {
+                let counter = &*(ctx as *const AtomicU32);
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    let work_hits = AtomicU32::new(0);
+    let comp_hits = AtomicU32::new(0);
+    let imm_hits = AtomicU32::new(0);
+
+    unsafe {
+        // q1: (Manual, Manual), q2: (Manual, Immediate)
+        let mut q1: XTaskQueueHandle = std::ptr::null_mut();
+        let mut q2: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            win64_xtask_queue_create(
+                XTaskQueueDispatchMode::Manual as u32,
+                XTaskQueueDispatchMode::Manual as u32,
+                &mut q1,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            win64_xtask_queue_create(
+                XTaskQueueDispatchMode::Manual as u32,
+                XTaskQueueDispatchMode::Immediate as u32,
+                &mut q2,
+            ),
+            S_OK
+        );
+
+        let mut q1_work: XTaskQueuePortHandle = std::ptr::null_mut();
+        let mut q2_comp: XTaskQueuePortHandle = std::ptr::null_mut();
+        assert_eq!(
+            win64_xtask_queue_get_port(q1, XTaskQueuePort::Work as u32, &mut q1_work),
+            S_OK
+        );
+        assert_eq!(
+            win64_xtask_queue_get_port(q2, XTaskQueuePort::Completion as u32, &mut q2_comp),
+            S_OK
+        );
+
+        // Same-port composite: both Work and Completion route onto q1.work.
+        let mut same_port_q: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            win64_xtask_queue_create_composite(q1_work, q1_work, &mut same_port_q),
+            S_OK
+        );
+        assert_eq!(
+            win64_xtask_queue_submit_callback(
+                same_port_q,
+                XTaskQueuePort::Work as u32,
+                (&work_hits as *const AtomicU32) as *mut c_void,
+                Some(bump_counter),
+            ),
+            S_OK
+        );
+        assert_eq!(
+            win64_xtask_queue_submit_callback(
+                same_port_q,
+                XTaskQueuePort::Completion as u32,
+                (&comp_hits as *const AtomicU32) as *mut c_void,
+                Some(bump_counter),
+            ),
+            S_OK
+        );
+        // Dispatching q1.work drains both work and completion items submitted to same_port_q.
+        assert!(win64_xtask_queue_dispatch(
+            q1,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+        assert!(win64_xtask_queue_dispatch(
+            q1,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+        assert!(!win64_xtask_queue_dispatch(
+            q1,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+        assert_eq!(work_hits.load(Ordering::Acquire), 1);
+        assert_eq!(comp_hits.load(Ordering::Acquire), 1);
+
+        // Cross-queue composite: (q1.work [Manual], q2.completion [Immediate]).
+        let mut cross_q: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            win64_xtask_queue_create_composite(q1_work, q2_comp, &mut cross_q),
+            S_OK
+        );
+        // Immediate completion executes inline on submit.
+        assert_eq!(
+            win64_xtask_queue_submit_callback(
+                cross_q,
+                XTaskQueuePort::Completion as u32,
+                (&imm_hits as *const AtomicU32) as *mut c_void,
+                Some(bump_counter),
+            ),
+            S_OK
+        );
+        assert_eq!(imm_hits.load(Ordering::Acquire), 1);
+
+        // Close originating queues BEFORE submitting/dispatching more work on cross_q.
+        win64_xtask_queue_close_handle(q1);
+        win64_xtask_queue_close_handle(q2);
+
+        assert_eq!(
+            win64_xtask_queue_submit_callback(
+                cross_q,
+                XTaskQueuePort::Work as u32,
+                (&work_hits as *const AtomicU32) as *mut c_void,
+                Some(bump_counter),
+            ),
+            S_OK
+        );
+        assert!(win64_xtask_queue_dispatch(
+            cross_q,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+        assert_eq!(work_hits.load(Ordering::Acquire), 2);
+        assert_eq!(
+            win64_xtask_queue_submit_callback(
+                cross_q,
+                XTaskQueuePort::Completion as u32,
+                (&imm_hits as *const AtomicU32) as *mut c_void,
+                Some(bump_counter),
+            ),
+            S_OK
+        );
+        assert_eq!(imm_hits.load(Ordering::Acquire), 2);
+
+        win64_xtask_queue_close_handle(same_port_q);
+        win64_xtask_queue_close_handle(cross_q);
+    }
+}
+
+#[test]
+fn task_queue_composite_threadpool_survives_origin_close_and_provider_terminate_isolation() {
+    use nyxia_hle::nyxia_guest_fn;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    nyxia_guest_fn! {
+        unsafe extern "win64" fn bump_counter(ctx: *mut c_void, _canceled: bool) {
+            unsafe {
+                let counter = &*(ctx as *const AtomicU32);
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+    nyxia_guest_fn! {
+        unsafe extern "win64" fn set_flag(ctx: *mut c_void) {
+            unsafe {
+                let flag = &*(ctx as *const AtomicBool);
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    let mut obj: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { win64_query_api_impl(&PROVIDER_XASYNC, &PROVIDER_XASYNC, &mut obj) },
+        S_OK
+    );
+    let vtbl = unsafe { &*(*(obj as *const ComObject<IXAsyncProviderVtbl>)).lp_vtbl };
+    let rel = vtbl.release;
+
+    struct HitRecord {
+        normal: AtomicU32,
+        canceled: AtomicU32,
+    }
+
+    nyxia_guest_fn! {
+        unsafe extern "win64" fn record_hit(ctx: *mut c_void, canceled: bool) {
+            unsafe {
+                let rec = &*(ctx as *const HitRecord);
+                if canceled {
+                    rec.canceled.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    rec.normal.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+
+    let tp_hits = AtomicU32::new(0);
+    let delayed_rec = HitRecord {
+        normal: AtomicU32::new(0),
+        canceled: AtomicU32::new(0),
+    };
+    let orig_rec = HitRecord {
+        normal: AtomicU32::new(0),
+        canceled: AtomicU32::new(0),
+    };
+    let term_fired = AtomicBool::new(false);
+
+    let wait_for = |counter: &AtomicU32, target: u32| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while counter.load(Ordering::Acquire) < target && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(counter.load(Ordering::Acquire), target);
+    };
+
+    unsafe {
+        // Part 1: ThreadPool composite created via IXAsyncProvider slots 14 & 13 survives
+        // closing the originating queue handle.
+        let mut orig: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            (vtbl.xtask_queue_create)(
+                obj,
+                XTaskQueueDispatchMode::ThreadPool as u32,
+                XTaskQueueDispatchMode::ThreadPool as u32,
+                &mut orig,
+            ),
+            S_OK
+        );
+        let mut orig_work: XTaskQueuePortHandle = std::ptr::null_mut();
+        assert_eq!(
+            (vtbl.xtask_queue_get_port)(obj, orig, XTaskQueuePort::Work as u32, &mut orig_work),
+            S_OK
+        );
+        let mut comp: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            (vtbl.xtask_queue_create_composite)(obj, orig_work, orig_work, &mut comp),
+            S_OK
+        );
+
+        // Close originating queue first; shared ThreadPool worker must keep serving composite.
+        (vtbl.xtask_queue_close_handle)(obj, orig);
+
+        assert_eq!(
+            (vtbl.xtask_queue_submit_callback)(
+                obj,
+                comp,
+                XTaskQueuePort::Work as u32,
+                (&tp_hits as *const AtomicU32) as *mut c_void,
+                bump_counter as *const c_void,
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (vtbl.xtask_queue_submit_callback)(
+                obj,
+                comp,
+                XTaskQueuePort::Completion as u32,
+                (&tp_hits as *const AtomicU32) as *mut c_void,
+                bump_counter as *const c_void,
+            ),
+            S_OK
+        );
+        wait_for(&tp_hits, 2);
+        (vtbl.xtask_queue_close_handle)(obj, comp);
+
+        // Part 2: Terminating a composite queue rejects new submissions on that queue (E_ABORT),
+        // invokes its pending delayed submission exactly once with canceled=true, and fires its
+        // termination callback WITHOUT killing a still-live originating queue sharing the port.
+        let mut live_orig: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            (vtbl.xtask_queue_create)(
+                obj,
+                XTaskQueueDispatchMode::ThreadPool as u32,
+                XTaskQueueDispatchMode::Manual as u32,
+                &mut live_orig,
+            ),
+            S_OK
+        );
+        let mut live_work: XTaskQueuePortHandle = std::ptr::null_mut();
+        assert_eq!(
+            (vtbl.xtask_queue_get_port)(
+                obj,
+                live_orig,
+                XTaskQueuePort::Work as u32,
+                &mut live_work
+            ),
+            S_OK
+        );
+        let mut doomed_comp: XTaskQueueHandle = std::ptr::null_mut();
+        assert_eq!(
+            (vtbl.xtask_queue_create_composite)(obj, live_work, live_work, &mut doomed_comp),
+            S_OK
+        );
+
+        assert_eq!(
+            win64_xtask_queue_submit_delayed_callback(
+                doomed_comp,
+                XTaskQueuePort::Work as u32,
+                60,
+                (&delayed_rec as *const HitRecord) as *mut c_void,
+                Some(record_hit),
+            ),
+            S_OK
+        );
+        assert_eq!(
+            (vtbl.xtask_queue_terminate)(
+                obj,
+                doomed_comp,
+                true,
+                (&term_fired as *const AtomicBool) as *mut c_void,
+                set_flag as *const c_void,
+            ),
+            S_OK
+        );
+        assert!(term_fired.load(Ordering::Acquire));
+        assert_eq!(delayed_rec.normal.load(Ordering::Acquire), 0);
+        assert_eq!(delayed_rec.canceled.load(Ordering::Acquire), 1);
+
+        // Future submissions on the terminated composite fail with E_ABORT.
+        assert_eq!(
+            (vtbl.xtask_queue_submit_callback)(
+                obj,
+                doomed_comp,
+                XTaskQueuePort::Work as u32,
+                (&tp_hits as *const AtomicU32) as *mut c_void,
+                bump_counter as *const c_void,
+            ),
+            E_ABORT
+        );
+        assert!(!(vtbl.xtask_queue_dispatch)(
+            obj,
+            doomed_comp,
+            XTaskQueuePort::Work as u32,
+            0
+        ));
+
+        // Live originating queue sharing the port still accepts and executes callbacks normally.
+        assert_eq!(
+            (vtbl.xtask_queue_submit_callback)(
+                obj,
+                live_orig,
+                XTaskQueuePort::Work as u32,
+                (&orig_rec as *const HitRecord) as *mut c_void,
+                record_hit as *const c_void,
+            ),
+            S_OK
+        );
+        wait_for(&orig_rec.normal, 1);
+        assert_eq!(orig_rec.canceled.load(Ordering::Acquire), 0);
+
+        // Allow delayed timer window to elapse and confirm it never fires a second time.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(delayed_rec.normal.load(Ordering::Acquire), 0);
+        assert_eq!(delayed_rec.canceled.load(Ordering::Acquire), 1);
+
+        (vtbl.xtask_queue_close_handle)(obj, doomed_comp);
+        (vtbl.xtask_queue_close_handle)(obj, live_orig);
         assert_eq!(rel(obj), 0);
     }
 }

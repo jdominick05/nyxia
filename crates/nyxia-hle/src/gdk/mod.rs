@@ -31,10 +31,11 @@ pub use self::common::{
     XNETWORKING_CONNECTIVITY_COST_UNKNOWN, XNETWORKING_CONNECTIVITY_LEVEL_NONE,
     XNETWORKING_DEFAULT_UDP_MULTIPLAYER_PORT, XNetworkingConnectivityHint,
     XSYSTEM_DEVICE_TYPE_XBOX_SERIES_S, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XSystemAnalyticsInfo,
-    XTaskQueueCallback, XTaskQueueHandle, XUSER_AGE_GROUP_ADULT, XUSER_GAMERTAG_COMPONENT_CLASSIC,
-    XUSER_GAMERTAG_COMPONENT_MODERN, XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX,
-    XUSER_GAMERTAG_COMPONENT_UNIQUE_MODERN, XUSER_STATE_SIGNED_IN, XUserHandle, XVersion,
-    local_user_profile, sanitize_user_gamertag, set_local_user_profile,
+    XTaskQueueCallback, XTaskQueueHandle, XTaskQueuePortHandle, XUSER_AGE_GROUP_ADULT,
+    XUSER_GAMERTAG_COMPONENT_CLASSIC, XUSER_GAMERTAG_COMPONENT_MODERN,
+    XUSER_GAMERTAG_COMPONENT_MODERN_SUFFIX, XUSER_GAMERTAG_COMPONENT_UNIQUE_MODERN,
+    XUSER_STATE_SIGNED_IN, XUserHandle, XVersion, local_user_profile, sanitize_user_gamertag,
+    set_local_user_profile,
 };
 pub use self::exports::{register_gdk_exports, win64_query_api_impl};
 pub use self::provider_async::IXAsyncProviderVtbl;
@@ -59,10 +60,10 @@ pub use self::system::{
 };
 pub use self::task_queue::{
     XTaskQueueDispatchMode, XTaskQueuePort, win64_xtask_queue_close_handle,
-    win64_xtask_queue_create, win64_xtask_queue_dispatch, win64_xtask_queue_duplicate_handle,
-    win64_xtask_queue_get_current_process_task_queue,
-    win64_xtask_queue_set_current_process_task_queue, win64_xtask_queue_submit_callback,
-    win64_xtask_queue_submit_delayed_callback,
+    win64_xtask_queue_create, win64_xtask_queue_create_composite, win64_xtask_queue_dispatch,
+    win64_xtask_queue_duplicate_handle, win64_xtask_queue_get_current_process_task_queue,
+    win64_xtask_queue_get_port, win64_xtask_queue_set_current_process_task_queue,
+    win64_xtask_queue_submit_callback, win64_xtask_queue_submit_delayed_callback,
 };
 pub use self::user::{
     win64_xuser_add_async, win64_xuser_add_result, win64_xuser_close_handle,

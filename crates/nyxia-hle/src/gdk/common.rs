@@ -215,6 +215,8 @@ pub type XErrorCallback = nyxia_guest_fn_ptr!(
 
 /// Opaque handle to an `XTaskQueue`.
 pub type XTaskQueueHandle = *mut c_void;
+/// Opaque handle to an `XTaskQueue` port.
+pub type XTaskQueuePortHandle = *mut c_void;
 /// Opaque handle to an `XUser`.
 pub type XUserHandle = *mut c_void;
 
