@@ -89,6 +89,7 @@ pub(super) enum ReplayOp {
     SetScissors(Vec<ScissorRect>),
     SetBlendFactor([f32; 4]),
     SetStencilReference(u32),
+    SetDepthBounds(f32, f32),
     SetVertexBuffers {
         first_slot: u32,
         views: Vec<VertexBufferView>,
@@ -162,6 +163,9 @@ impl ReplayOp {
             ReplayOp::SetScissors(scissors) => host.set_scissors(cmd, scissors),
             ReplayOp::SetBlendFactor(factor) => host.set_blend_factor(cmd, *factor),
             ReplayOp::SetStencilReference(reference) => host.set_stencil_reference(cmd, *reference),
+            ReplayOp::SetDepthBounds(min_depth, max_depth) => {
+                host.set_depth_bounds(cmd, *min_depth, *max_depth)
+            }
             ReplayOp::SetVertexBuffers { first_slot, views } => {
                 host.set_vertex_buffers(cmd, *first_slot, views)
             }
@@ -496,6 +500,17 @@ pub(super) struct Recording {
     pub(super) scissors: Vec<ScissorRect>,
     pub(super) stencil_ref: Option<u32>,
     pub(super) blend_factor: Option<[f32; 4]>,
+    /// Persisted dynamic depth-bounds range `[min_depth, max_depth]` set via Xbox slot 70
+    /// (`OMSetDepthBounds`). Always holds a Gantry-valid range (`0.0 <= min <= max <= 1.0`, after
+    /// D3D12 `NaN -> 0.0` conversion); inverted post-conversion ranges clear this field to `None`
+    /// so stale bounds are never replayed. Replayed on graphics-segment creation and render-pass
+    /// open when `host.features().depth_bounds` is enabled, and cleared on `Reset`/`ClearState`.
+    ///
+    /// Residual limitation: graphics PSO streams whose `DEPTH_STENCIL1` sets
+    /// `depth_bounds_test_enable != 0` are still rejected as `unsupported_depth_bounds` in
+    /// `device::pipelines`, so end-to-end depth-bounds clipping (including fail-all blanking for
+    /// inverted ranges) awaits that follow-up PSO work.
+    pub(super) depth_bounds: Option<(f32, f32)>,
     pub(super) vertex_buffers: Vec<(u32, Vec<VertexBufferView>)>,
     pub(super) guest_vertex_buffers: BTreeMap<u32, (VertexBufferView, D3D12_VERTEX_BUFFER_VIEW)>,
     pub(super) index_buffer: Option<IndexBufferView>,
@@ -621,6 +636,12 @@ impl Recording {
         {
             let r = host.set_stencil_reference(cmd, s);
             self.record_op(r, ReplayOp::SetStencilReference(s));
+        }
+        if let Some((min_depth, max_depth)) = self.depth_bounds
+            && features.depth_bounds
+        {
+            let r = host.set_depth_bounds(cmd, min_depth, max_depth);
+            self.record_op(r, ReplayOp::SetDepthBounds(min_depth, max_depth));
         }
     }
 

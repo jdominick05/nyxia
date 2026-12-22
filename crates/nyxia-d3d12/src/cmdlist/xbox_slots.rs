@@ -2,7 +2,9 @@
 
 use crate::com::{E_FAIL, E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
 use crate::trace::{d3d12_trace_enabled, trace_xbox_copymem};
-use gantry_host_api::command::{Barrier, BufferCopy, BufferRange};
+use crate::types::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
+use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind};
+use gantry_host_api::pipeline::check_depth_bounds_range;
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use std::ffi::c_void;
 use std::fmt::Write as _;
@@ -12,12 +14,12 @@ use super::barriers::{
     xbox_cmdlist_ext_slot_71, xbox_cmdlist_ext_slot_72, xbox_cmdlist_ext_slot_73,
     xbox_cmdlist_ext_slot_74, xbox_cmdlist_ext_slot_146,
 };
+use super::copy::{cmd_copy_resource, cmd_copy_texture_region};
 use super::recording::PendingGuestUmaCopy;
 use super::recording::ReplayOp;
 use super::vtable::{
     XBOX_CMDLIST_EXT_BASE_SLOT, XBOX_CMDLIST_EXT_SLOT_COUNT, XBOX_CMDLIST_PRE_HEAPS_BASE_SLOT,
-    XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT, XBOX_CMDLIST_TAIL_BASE_SLOT, XBOX_CMDLIST_TAIL_SLOT_COUNT,
-    XboxCmdlistTailVtbl, XboxGraphicsCommandListExtensionFn,
+    XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT, XboxCmdlistTailVtbl, XboxGraphicsCommandListExtensionFn,
 };
 use super::{ID3D12GraphicsCommandList, cmd_reset_inner, is_active_cmdlist};
 
@@ -404,18 +406,51 @@ macro_rules! xbox_cmdlist_discovery_stub {
             arg2: usize,
             arg3: usize,
         ) -> i32 {
-            trace_xbox_cmdlist_ext_slot(
+            trace_xbox_cmdlist_ext_slot_kind(
                 XBOX_CMDLIST_EXT_BASE_SLOT + $index,
                 this,
                 arg1,
                 arg2,
                 arg3,
+                XboxExtSlotTraceKind::DiscoveryStub,
             );
             E_NOTIMPL
         }
         }
     };
 }
+
+macro_rules! xbox_cmdlist_state_hint_stub {
+    ($name:ident, $slot:expr) => {
+        nyxia_guest_fn! {
+        /// Observed console-origin void/no-op state hint for Xbox command-list slot `$slot`.
+        ///
+        /// Never dereferences `this` or any argument word, and keeps recording into the
+        /// lock-free always-on slot counters and bounded first-hit trace.
+        #[inline(never)]
+        pub(super) unsafe extern "win64" fn $name(
+            this: *mut c_void,
+            arg1: usize,
+            arg2: usize,
+            arg3: usize,
+        ) {
+            trace_xbox_cmdlist_ext_slot_kind(
+                $slot,
+                this,
+                arg1,
+                arg2,
+                arg3,
+                XboxExtSlotTraceKind::StateHint,
+            );
+        }
+        }
+    };
+}
+
+xbox_cmdlist_state_hint_stub!(xbox_cmdlist_ext_slot_75, 75);
+xbox_cmdlist_state_hint_stub!(xbox_cmdlist_ext_slot_101, 101);
+xbox_cmdlist_state_hint_stub!(xbox_cmdlist_ext_slot_126, 126);
+xbox_cmdlist_state_hint_stub!(xbox_cmdlist_ext_slot_142, 142);
 
 macro_rules! xbox_cmdlist_pre_heaps_stub {
     ($name:ident, $slot:expr) => {
@@ -1027,31 +1062,176 @@ pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_62(
 }
 }
 
-/// Build the Xbox-origin command-list tail for slots `62..=255`.
+nyxia_guest_fn! {
+/// Xbox-origin `ID3D12GraphicsCommandList1::OMSetDepthBounds` handler (slot 70, offset `0x230`).
 ///
-/// Places the typed 5-argument [`xbox_cmdlist_ext_slot_62`] (`CopyMemoryToMemoryX`) at slot `62`
-/// (`0x1f0`), copies indices `3..` of [`xbox_discovery_slots`] verbatim for slots `63..=255`, and
-/// overrides Xbox-specific slots `71` (`Write32BitValueBottomOfPipeX`), `72`
-/// (`Write64BitValueBottomOfPipeX`), `73` (`Wait32BitValueX`), `74` (`Wait64BitValueX`), and `146`
-/// (Enhanced Barriers `Barrier`).
-pub(super) const fn xbox_cmdlist_tail_slots() -> XboxCmdlistTailVtbl {
-    const TAIL_ARRAY_LEN: usize = XBOX_CMDLIST_TAIL_SLOT_COUNT - 1;
-    let full = xbox_discovery_slots();
-    let mut slots = [xbox_ext_slot_03 as XboxGraphicsCommandListExtensionFn; TAIL_ARRAY_LEN];
+/// Exact Win64 ABI `(this, min_depth: f32, max_depth: f32)` where `min_depth`/`max_depth` arrive
+/// in `xmm1`/`xmm2`. Input mapping follows public D3D12 semantics above Gantry's narrower
+/// [`check_depth_bounds_range`] contract:
+/// - `NaN` values silently convert to `0.0` for both `min_depth` and `max_depth` before range
+///   validation (so `(NaN, 1.0)` becomes `(0.0, 1.0)` and `(NaN, NaN)` becomes `(0.0, 0.0)`).
+/// - Non-`NaN` out-of-range bounds (`< 0.0`, `> 1.0`, or `±inf`) are ignored cleanly without
+///   mutating `Recording::depth_bounds`, calling `HostGpu`, or latching `rec.last_error`.
+/// - Valid ranges (`0.0 <= min_depth <= max_depth <= 1.0`) persist on `Recording::depth_bounds`,
+///   forward immediately to `HostGpu::set_depth_bounds` when on an active graphics segment and
+///   `host.features().depth_bounds` is enabled, and replay across graphics-segment switches and
+///   render-pass opens (`Recording::replay_dynamic_om_state`), clearing on `Reset`/`ClearState`.
+/// - Inverted post-conversion ranges (`min_depth > max_depth`, including `(min > 0.0, NaN)` ->
+///   `(min, 0.0)`) cannot be forwarded through Gantry (`check_depth_bounds_range` refuses
+///   `min > max`); as an interim policy, they clear `Recording::depth_bounds = None` (preventing
+///   stale previously-persisted bounds from being retained or replayed) without calling `HostGpu`
+///   or latching `rec.last_error`.
+///
+/// Residual limitation: pipelines whose `DEPTH_STENCIL1` stream subobject sets
+/// `depth_bounds_test_enable != 0` are still rejected as `unsupported_depth_bounds` in
+/// `device::pipelines`, and Gantry's `set_depth_bounds` takes effect only when the bound pipeline
+/// enables the depth-bounds test; end-to-end depth-bounds clipping (including fail-all draw
+/// blanking for inverted ranges) awaits that follow-up PSO work.
+pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_70(
+    this: *mut c_void,
+    min_depth: f32,
+    max_depth: f32,
+) {
+    if !is_active_cmdlist(this) {
+        return;
+    }
+    // Public D3D12 `OMSetDepthBounds` converts `NaN` bounds to `0.0` for both parameters.
+    let min_depth = if min_depth.is_nan() { 0.0 } else { min_depth };
+    let max_depth = if max_depth.is_nan() { 0.0 } else { max_depth };
+    // Ignore finite/infinite out-of-range bounds cleanly without mutating state or latching errors.
+    if !(0.0..=1.0).contains(&min_depth) || !(0.0..=1.0).contains(&max_depth) {
+        return;
+    }
+    // SAFETY: `is_active_cmdlist(this)` confirmed a live registered command list pointer.
+    let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
+        return;
+    };
+    let mut rec = obj
+        .state
+        .recording
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if rec.closed {
+        return;
+    }
+    // After NaN->0 conversion and `[0.0, 1.0]` check, `check_depth_bounds_range` fails strictly
+    // for inverted ranges (`min_depth > max_depth`). Clear any stale persisted bounds rather than
+    // retaining the previous range across segments/passes.
+    if check_depth_bounds_range(min_depth, max_depth).is_err() {
+        rec.depth_bounds = None;
+        return;
+    }
+    rec.depth_bounds = Some((min_depth, max_depth));
+    if let Some(seg) = rec.active_segment()
+        && !seg.ended
+        && seg.kind == CommandListKind::Graphics
+        && obj.state.host.features().depth_bounds
+        && obj
+            .state
+            .host
+            .set_depth_bounds(seg.id, min_depth, max_depth)
+            .is_ok()
+    {
+        rec.push_replay_op(ReplayOp::SetDepthBounds(min_depth, max_depth));
+    }
+}
+}
+
+nyxia_guest_fn! {
+/// Xbox-origin `ID3D12GraphicsCommandList::CopyTextureRegionX` handler (slot 85, offset `0x2a8`).
+///
+/// Exact 8-argument Win64 ABI matching `CopyTextureRegion` plus trailing `UINT Flags` (ignored).
+/// Validates live `this` via [`is_active_cmdlist`] and forwards directly to
+/// [`cmd_copy_texture_region`].
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_85(
+    this: *mut c_void,
+    dst: *const D3D12_TEXTURE_COPY_LOCATION,
+    dst_x: u32,
+    dst_y: u32,
+    dst_z: u32,
+    src: *const D3D12_TEXTURE_COPY_LOCATION,
+    src_box: *const D3D12_BOX,
+    _flags: u32,
+) {
+    if !is_active_cmdlist(this) {
+        return;
+    }
+    // SAFETY: `is_active_cmdlist(this)` confirmed a live registered command list pointer;
+    // `cmd_copy_texture_region` null-checks `dst`, `src`, their resource pointers, and `src_box`.
+    unsafe { cmd_copy_texture_region(this, dst, dst_x, dst_y, dst_z, src, src_box) };
+}
+}
+
+nyxia_guest_fn! {
+/// Xbox-origin `ID3D12GraphicsCommandList::CopyResourceX` handler (slot 86, offset `0x2b0`).
+///
+/// Exact 4-argument Win64 ABI matching `CopyResource` plus trailing `UINT Flags` (ignored).
+/// Validates live `this` via [`is_active_cmdlist`] and forwards directly to [`cmd_copy_resource`].
+pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_86(
+    this: *mut c_void,
+    dst: *mut c_void,
+    src: *mut c_void,
+    _flags: u32,
+) {
+    if !is_active_cmdlist(this) {
+        return;
+    }
+    // SAFETY: `is_active_cmdlist(this)` confirmed a live registered command list pointer;
+    // `cmd_copy_resource` null-checks `dst` and `src`.
+    unsafe { cmd_copy_resource(this, dst, src) };
+}
+}
+
+/// Copy `N` consecutive entries from `xbox_discovery_slots()` starting at vtable slot
+/// `start_vtable_slot` (`>= XBOX_CMDLIST_EXT_BASE_SLOT`).
+const fn copy_discovery_range<const N: usize>(
+    full: &[XboxGraphicsCommandListExtensionFn; XBOX_CMDLIST_EXT_SLOT_COUNT],
+    start_vtable_slot: usize,
+) -> [XboxGraphicsCommandListExtensionFn; N] {
+    let base = start_vtable_slot - XBOX_CMDLIST_EXT_BASE_SLOT as usize;
+    let mut out = [xbox_ext_slot_00 as XboxGraphicsCommandListExtensionFn; N];
     let mut i = 0;
-    while i < TAIL_ARRAY_LEN {
-        slots[i] = full[i + 3];
+    while i < N {
+        out[i] = full[base + i];
         i += 1;
     }
-    let tail_slots_base = XBOX_CMDLIST_TAIL_BASE_SLOT as usize + 1;
-    slots[71 - tail_slots_base] = xbox_cmdlist_ext_slot_71;
-    slots[72 - tail_slots_base] = xbox_cmdlist_ext_slot_72;
-    slots[73 - tail_slots_base] = xbox_cmdlist_ext_slot_73;
-    slots[74 - tail_slots_base] = xbox_cmdlist_ext_slot_74;
-    slots[146 - tail_slots_base] = xbox_cmdlist_ext_slot_146;
+    out
+}
+
+/// Build the Xbox-origin command-list tail for slots `62..=255`.
+///
+/// Wires typed Xbox handlers at slots `62` (`CopyMemoryToMemoryX`), `70` (`OMSetDepthBounds`),
+/// `85` (`CopyTextureRegionX`), `86` (`CopyResourceX`), void counting state hints at `75`, `101`,
+/// `126`, and `142`, and overrides Xbox-specific slots `71` (`Write32BitValueBottomOfPipeX`),
+/// `72` (`Write64BitValueBottomOfPipeX`), `73` (`Wait32BitValueX`), `74` (`Wait64BitValueX`),
+/// and `146` (Enhanced Barriers `Barrier`), while preserving `131`/`132`/`139` and all remaining
+/// traced discovery stubs from [`xbox_discovery_slots`].
+pub(super) const fn xbox_cmdlist_tail_slots() -> XboxCmdlistTailVtbl {
+    let full = xbox_discovery_slots();
+    let mut slots_143_255 = copy_discovery_range::<113>(&full, 143);
+    slots_143_255[146 - 143] = xbox_cmdlist_ext_slot_146;
     XboxCmdlistTailVtbl {
         copy_memory_to_memory_x: xbox_cmdlist_ext_slot_62,
-        slots,
+        slots_63_69: copy_discovery_range::<7>(&full, 63),
+        om_set_depth_bounds: xbox_cmdlist_ext_slot_70,
+        slots_71_74: [
+            xbox_cmdlist_ext_slot_71,
+            xbox_cmdlist_ext_slot_72,
+            xbox_cmdlist_ext_slot_73,
+            xbox_cmdlist_ext_slot_74,
+        ],
+        state_hint_75: xbox_cmdlist_ext_slot_75,
+        slots_76_84: copy_discovery_range::<9>(&full, 76),
+        copy_texture_region_x: xbox_cmdlist_ext_slot_85,
+        copy_resource_x: xbox_cmdlist_ext_slot_86,
+        slots_87_100: copy_discovery_range::<14>(&full, 87),
+        state_hint_101: xbox_cmdlist_ext_slot_101,
+        slots_102_125: copy_discovery_range::<24>(&full, 102),
+        state_hint_126: xbox_cmdlist_ext_slot_126,
+        slots_127_141: copy_discovery_range::<15>(&full, 127),
+        state_hint_142: xbox_cmdlist_ext_slot_142,
+        slots_143_255,
     }
 }
 
@@ -1062,12 +1242,25 @@ const XBOX_EXT_SLOT_SUMMARY_MIN_CALLS: u64 = 64;
 const XBOX_EXT_SLOT_SUMMARY_MAX_ENTRIES: usize = 24;
 
 /// Stack frames skipped by `RtlCaptureStackBackTrace` inside [`capture_caller_address`] when
-/// invoked from `trace_xbox_cmdlist_ext_slot` inside an `xbox_ext_slot_*` discovery stub so the
-/// captured return address identifies the caller outside the discovery stub:
-/// `0` = `capture_caller_address`, `1` = `trace_xbox_cmdlist_ext_slot`, `2` = `xbox_ext_slot_*`,
-/// `3` = external caller of the discovery stub.
+/// invoked from `trace_xbox_cmdlist_ext_slot_kind` inside a discovery or state-hint stub so the
+/// captured frames start at the caller outside the stub:
+/// `0` = `capture_caller_address`, `1` = `trace_xbox_cmdlist_ext_slot_kind`,
+/// `2` = `xbox_ext_slot_*` / `xbox_cmdlist_ext_slot_*`, `3` = immediate caller.
 #[cfg(windows)]
 const STUB_CALLER_FRAMES_TO_SKIP: u32 = 3;
+
+/// Maximum number of stack return-address frames captured per first-hit caller walk.
+#[cfg(windows)]
+const MAX_CALLER_CAPTURE_FRAMES: usize = 8;
+
+/// Trace disposition for a counted Xbox command-list extension slot (`60..=255`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum XboxExtSlotTraceKind {
+    /// Generic traced discovery stub returning `E_NOTIMPL`.
+    DiscoveryStub,
+    /// Observed console-origin void/no-op state hint.
+    StateHint,
+}
 
 /// Point-in-time invocation statistics for one Xbox graphics command-list discovery slot
 /// (`60..=255`).
@@ -1137,8 +1330,120 @@ pub(super) fn should_emit_periodic_summary(new_count: u64) -> bool {
     new_count >= XBOX_EXT_SLOT_SUMMARY_MIN_CALLS && new_count.is_power_of_two()
 }
 
-/// Capture the return address of the caller outside an Xbox command-list discovery stub.
+/// Select the preferred caller return address from a captured backtrace slice.
 ///
+/// Picks the first non-null frame strictly outside the current host module image
+/// `[module_base .. module_base + module_size)` so calls routed through host COM/TLS bridge
+/// thunks report the calling guest address. If every captured non-null frame falls inside the
+/// host image (or if `module_base == 0 || module_size == 0`), falls back to the first non-null
+/// frame, returning `0` only when no non-null frame was captured.
+///
+/// # Privacy
+///
+/// Returned raw addresses are for local stderr diagnostics only; never persist them into
+/// external compatibility reports or boot-summary JSON without sanitization.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn select_external_caller_frame(
+    frames: &[usize],
+    module_base: usize,
+    module_size: usize,
+) -> usize {
+    let has_host_range = module_base != 0 && module_size != 0;
+    let mut first_non_null = 0usize;
+    for &frame in frames {
+        if frame == 0 {
+            continue;
+        }
+        if first_non_null == 0 {
+            first_non_null = frame;
+        }
+        if has_host_range {
+            let in_host = frame
+                .checked_sub(module_base)
+                .is_some_and(|offset| offset < module_size);
+            if !in_host {
+                return frame;
+            }
+        } else {
+            return frame;
+        }
+    }
+    first_non_null
+}
+
+/// Resolve and cache `(module_base, size_of_image)` for the current host module image
+/// containing [`capture_caller_address`]. Returns `(0, 0)` if module lookup fails.
+#[cfg(windows)]
+fn current_host_module_bounds() -> (usize, usize) {
+    use std::sync::OnceLock;
+    static BOUNDS: OnceLock<(usize, usize)> = OnceLock::new();
+    *BOUNDS.get_or_init(|| {
+        const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+        const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
+        #[repr(C)]
+        struct ModuleInfo {
+            lp_base_of_dll: *mut c_void,
+            size_of_image: u32,
+            entry_point: *mut c_void,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetModuleHandleExW(
+                dw_flags: u32,
+                lp_module_name: *const c_void,
+                ph_module: *mut *mut c_void,
+            ) -> i32;
+            fn K32GetModuleInformation(
+                h_process: *mut c_void,
+                h_module: *mut c_void,
+                lpmodinfo: *mut ModuleInfo,
+                cb: u32,
+            ) -> i32;
+        }
+
+        let mut module: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `capture_caller_address` is a valid code pointer inside the current host module;
+        // `FROM_ADDRESS | UNCHANGED_REFCOUNT` resolves its `HMODULE` without incrementing refcount.
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                capture_caller_address as *const () as *const c_void,
+                &mut module,
+            )
+        };
+        if ok == 0 || module.is_null() {
+            return (0, 0);
+        }
+        let mut info = ModuleInfo {
+            lp_base_of_dll: std::ptr::null_mut(),
+            size_of_image: 0,
+            entry_point: std::ptr::null_mut(),
+        };
+        // SAFETY: `module` is a live module handle in the current process and `info` is a valid
+        // writable `MODULEINFO` out-buffer matching `cb`.
+        let info_ok = unsafe {
+            K32GetModuleInformation(
+                GetCurrentProcess(),
+                module,
+                &mut info,
+                std::mem::size_of::<ModuleInfo>() as u32,
+            )
+        };
+        if info_ok == 0 || info.lp_base_of_dll.is_null() || info.size_of_image == 0 {
+            return (0, 0);
+        }
+        (info.lp_base_of_dll as usize, info.size_of_image as usize)
+    })
+}
+
+/// Capture the return address of the caller outside an Xbox command-list discovery/hint stub.
+///
+/// Walks up to [`MAX_CALLER_CAPTURE_FRAMES`] frames and prefers the first frame outside the
+/// current host module image (falling back to the first non-null frame if none is external).
 /// Called at most once per slot (gated behind the winning `HIT_MASK` claim), so hot-path calls
 /// `2..N` never walk the stack. Returns `0` on non-Windows targets or when capture fails.
 #[cfg(windows)]
@@ -1154,18 +1459,25 @@ fn capture_caller_address() -> usize {
         ) -> u16;
     }
 
-    let mut frame: *mut c_void = std::ptr::null_mut();
-    // SAFETY: `frame` is a valid, aligned 1-element out-buffer matching
-    // `frames_to_capture = 1`, and `back_trace_hash` is optional (NULL).
+    let mut raw_frames: [*mut c_void; MAX_CALLER_CAPTURE_FRAMES] =
+        [std::ptr::null_mut(); MAX_CALLER_CAPTURE_FRAMES];
+    // SAFETY: `raw_frames` is a valid, aligned out-buffer of `MAX_CALLER_CAPTURE_FRAMES`
+    // elements matching `frames_to_capture`, and `back_trace_hash` is optional (NULL).
     let captured = unsafe {
         RtlCaptureStackBackTrace(
             STUB_CALLER_FRAMES_TO_SKIP,
-            1,
-            &mut frame,
+            MAX_CALLER_CAPTURE_FRAMES as u32,
+            raw_frames.as_mut_ptr(),
             std::ptr::null_mut(),
         )
-    };
-    if captured == 1 { frame as usize } else { 0 }
+    } as usize;
+    let count = captured.min(MAX_CALLER_CAPTURE_FRAMES);
+    let mut frames = [0usize; MAX_CALLER_CAPTURE_FRAMES];
+    for i in 0..count {
+        frames[i] = raw_frames[i] as usize;
+    }
+    let (module_base, module_size) = current_host_module_bounds();
+    select_external_caller_frame(&frames[..count], module_base, module_size)
 }
 
 /// Cross-platform fallback returning `0` on non-Windows targets.
@@ -1189,11 +1501,37 @@ pub fn format_xbox_cmdlist_ext_slot_trace(
     arg2: usize,
     arg3: usize,
 ) -> Option<String> {
+    format_xbox_cmdlist_ext_slot_trace_with_kind(
+        slot,
+        this,
+        arg1,
+        arg2,
+        arg3,
+        XboxExtSlotTraceKind::DiscoveryStub,
+    )
+}
+
+/// Format one bounded trace line for a counted Xbox command-list slot (`60..=255`) according to
+/// its [`XboxExtSlotTraceKind`].
+#[must_use]
+pub(super) fn format_xbox_cmdlist_ext_slot_trace_with_kind(
+    slot: u32,
+    this: *mut c_void,
+    arg1: usize,
+    arg2: usize,
+    arg3: usize,
+    kind: XboxExtSlotTraceKind,
+) -> Option<String> {
     let _index = xbox_cmdlist_ext_slot_index(slot)?;
-    Some(format!(
-        "[nyxia-d3d12] ID3D12GraphicsCommandList.ext_slot[{slot}] (this={this:p}, a1={arg1:#x}, a2={arg2:#x}, a3={arg3:#x}) -> hr={}",
-        crate::trace::format_hr(E_NOTIMPL)
-    ))
+    match kind {
+        XboxExtSlotTraceKind::DiscoveryStub => Some(format!(
+            "[nyxia-d3d12] ID3D12GraphicsCommandList.ext_slot[{slot}] (this={this:p}, a1={arg1:#x}, a2={arg2:#x}, a3={arg3:#x}) -> hr={}",
+            crate::trace::format_hr(E_NOTIMPL)
+        )),
+        XboxExtSlotTraceKind::StateHint => Some(format!(
+            "[nyxia-d3d12] ID3D12GraphicsCommandList.ext_slot[{slot}] (this={this:p}, a1={arg1:#x}, a2={arg2:#x}, a3={arg3:#x}) -> noop (state_hint)"
+        )),
+    }
 }
 
 /// Return a point-in-time snapshot of all invoked Xbox command-list discovery slots (`60..=255`).
@@ -1347,7 +1685,8 @@ fn record_xbox_cmdlist_ext_slot_count_and_claim(
     Some((index, new_count, first_hit))
 }
 
-/// Step 2 of recording a discovery slot call: format trace/summary lines when tracing is enabled.
+/// Step 2 of recording a discovery/state-hint slot call: format trace/summary lines when tracing
+/// is enabled.
 fn finish_xbox_cmdlist_ext_slot_trace(
     slot: u32,
     this: *mut c_void,
@@ -1355,18 +1694,20 @@ fn finish_xbox_cmdlist_ext_slot_trace(
     hit: (u64, bool, usize),
     trace_enabled: bool,
     table: &XboxExtSlotTable,
+    kind: XboxExtSlotTraceKind,
 ) -> XboxExtSlotTraceOutput {
     if !trace_enabled {
         return XboxExtSlotTraceOutput::default();
     }
     let (new_count, first_hit, first_caller) = hit;
     let first_hit_line = if first_hit {
-        format_xbox_cmdlist_ext_slot_trace(slot, this, args[0], args[1], args[2]).map(|mut line| {
-            if first_caller != 0 {
-                let _ = write!(line, " caller={first_caller:#x}");
-            }
-            line
-        })
+        format_xbox_cmdlist_ext_slot_trace_with_kind(slot, this, args[0], args[1], args[2], kind)
+            .map(|mut line| {
+                if first_caller != 0 {
+                    let _ = write!(line, " caller={first_caller:#x}");
+                }
+                line
+            })
     } else {
         None
     };
@@ -1379,19 +1720,20 @@ fn finish_xbox_cmdlist_ext_slot_trace(
     }
 }
 
-/// Dependency-injected discovery-slot counter, first-caller capture, and trace helper.
+/// Dependency-injected discovery/state-hint slot counter, first-caller capture, and trace helper.
 ///
 /// Always increments per-slot counters and captures first-caller/first-args on the winning
 /// `hit_mask` claim even when `trace_enabled` is `false`. Invokes `capture_caller` at most once
 /// per slot (never on calls `2..N`, even if `capture_caller` returns `0`). Out-of-range slots
 /// (`< 60` or `>= 256`) are ignored without invoking `capture_caller` or mutating `table`.
 #[cfg(test)]
-pub(super) fn record_xbox_cmdlist_ext_slot_with(
+pub(super) fn record_xbox_cmdlist_ext_slot_kind_with(
     slot: u32,
     this: *mut c_void,
     args: [usize; 3],
     trace_enabled: bool,
     table: &XboxExtSlotTable,
+    kind: XboxExtSlotTraceKind,
     capture_caller: impl FnOnce() -> usize,
 ) -> XboxExtSlotTraceOutput {
     let Some((index, new_count, first_hit)) =
@@ -1413,22 +1755,46 @@ pub(super) fn record_xbox_cmdlist_ext_slot_with(
         (new_count, first_hit, first_caller),
         trace_enabled,
         table,
+        kind,
     )
 }
 
-/// Record a bounded graphics-command-list discovery slot invocation and emit opt-in trace output.
+/// Convenience wrapper for discovery-stub counting tests.
+#[cfg(test)]
+pub(super) fn record_xbox_cmdlist_ext_slot_with(
+    slot: u32,
+    this: *mut c_void,
+    args: [usize; 3],
+    trace_enabled: bool,
+    table: &XboxExtSlotTable,
+    capture_caller: impl FnOnce() -> usize,
+) -> XboxExtSlotTraceOutput {
+    record_xbox_cmdlist_ext_slot_kind_with(
+        slot,
+        this,
+        args,
+        trace_enabled,
+        table,
+        XboxExtSlotTraceKind::DiscoveryStub,
+        capture_caller,
+    )
+}
+
+/// Record a bounded graphics-command-list discovery or state-hint slot invocation and emit opt-in
+/// trace output.
 ///
 /// Always increments the lock-free per-slot counter and captures first arguments + first caller
 /// return address once per slot (even when `NYXIA_TRACE_D3D12` is disabled). Calls `2..N` never
 /// walk the stack. When `NYXIA_TRACE_D3D12` is enabled, emits the first-hit trace line once per
 /// slot and a bounded aggregate summary on power-of-two call thresholds (`64`, `128`, `256`, ...).
 #[inline(never)]
-fn trace_xbox_cmdlist_ext_slot(
+fn trace_xbox_cmdlist_ext_slot_kind(
     slot: u32,
     this: *mut c_void,
     arg1: usize,
     arg2: usize,
     arg3: usize,
+    kind: XboxExtSlotTraceKind,
 ) {
     let args = [arg1, arg2, arg3];
     let Some((index, new_count, first_hit)) =
@@ -1450,6 +1816,7 @@ fn trace_xbox_cmdlist_ext_slot(
         (new_count, first_hit, first_caller),
         d3d12_trace_enabled(),
         &XBOX_EXT_SLOT_TABLE,
+        kind,
     );
     if let Some(line) = out.first_hit_line {
         eprintln!("{line}");
@@ -1737,6 +2104,124 @@ mod tests {
         }
     }
 
+    #[test]
+    fn select_external_caller_frame_skips_host_image_and_falls_back_cleanly() {
+        let base = 0x0000_7FF6_1000_0000usize;
+        let size = 0x0020_0000usize;
+        let end = base + size;
+
+        // Skips frames inside `[base .. base + size)` and picks the first external frame.
+        assert_eq!(
+            select_external_caller_frame(
+                &[
+                    base + 0x100,
+                    base + 0x2000,
+                    0x0000_0001_4000_1234,
+                    0x0000_0001_4000_5678
+                ],
+                base,
+                size,
+            ),
+            0x0000_0001_4000_1234
+        );
+
+        // Inclusive start (`base`) and last byte (`end - 1`) are inside the host image;
+        // `base - 1` and `end` are outside.
+        assert_eq!(
+            select_external_caller_frame(&[base, end - 1, end], base, size),
+            end
+        );
+        assert_eq!(
+            select_external_caller_frame(&[base + 0x42, base - 1, end + 0x10], base, size),
+            base - 1
+        );
+
+        // Skips leading nulls before external or fallback frames.
+        assert_eq!(
+            select_external_caller_frame(&[0, base + 0x10, 0, 0x0000_0001_5000_0000], base, size),
+            0x0000_0001_5000_0000
+        );
+
+        // Falls back to the first non-null frame when all captured frames are inside host image.
+        assert_eq!(
+            select_external_caller_frame(&[0, base + 0x100, base + 0x200, end - 1], base, size),
+            base + 0x100
+        );
+
+        // Empty or all-zero slices return 0.
+        assert_eq!(select_external_caller_frame(&[], base, size), 0);
+        assert_eq!(select_external_caller_frame(&[0, 0, 0], base, size), 0);
+
+        // Unknown host module bounds (`base == 0` or `size == 0`) return first non-null frame.
+        assert_eq!(
+            select_external_caller_frame(&[0, base + 0x100, 0x5000], 0, size),
+            base + 0x100
+        );
+        assert_eq!(
+            select_external_caller_frame(&[0, base + 0x100, 0x5000], base, 0),
+            base + 0x100
+        );
+
+        // Overflow-safe upper bound near `usize::MAX`.
+        let near_max = usize::MAX - 0x10;
+        assert_eq!(
+            select_external_caller_frame(&[near_max, usize::MAX, 0x4000], near_max, 0x100),
+            0x4000
+        );
+        assert_eq!(
+            select_external_caller_frame(&[near_max, usize::MAX], near_max, 0x100),
+            near_max
+        );
+    }
+
+    #[test]
+    fn ext_slot_state_hint_trace_uses_hint_label_and_counts_always() {
+        let table = XboxExtSlotTable::new();
+        let this = 0xDEAD_BEEFusize as *mut c_void;
+
+        let out = record_xbox_cmdlist_ext_slot_kind_with(
+            75,
+            this,
+            [0x11, 0x22, 0x33],
+            true,
+            &table,
+            XboxExtSlotTraceKind::StateHint,
+            || 0x0000_0001_4000_2000,
+        );
+        let line = out.first_hit_line.expect("first-hit state-hint trace line");
+        assert!(line.contains("ID3D12GraphicsCommandList.ext_slot[75]"));
+        assert!(line.contains("(this=0xdeadbeef, a1=0x11, a2=0x22, a3=0x33)"));
+        assert!(line.contains("-> noop (state_hint)"));
+        assert!(!line.contains("E_NOTIMPL"));
+        assert!(line.ends_with(" caller=0x140002000"));
+        assert!(out.summary_line.is_none());
+
+        // Subsequent calls suppress first-hit line while still incrementing counters.
+        for _ in 0..5 {
+            let next = record_xbox_cmdlist_ext_slot_kind_with(
+                75,
+                this,
+                [0x99, 0x88, 0x77],
+                true,
+                &table,
+                XboxExtSlotTraceKind::StateHint,
+                || 0x9999,
+            );
+            assert!(next.first_hit_line.is_none());
+            assert!(next.summary_line.is_none());
+        }
+        let stats = snapshot_xbox_cmdlist_ext_slot_stats_from(&table);
+        assert_eq!(
+            stats,
+            vec![XboxExtSlotStat {
+                slot: 75,
+                calls: 6,
+                first_caller: 0x0000_0001_4000_2000,
+                first_args: [0x11, 0x22, 0x33],
+            }]
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn ext_slot_windows_capture_caller_address_reaches_stub_caller() {
@@ -1770,12 +2255,42 @@ mod tests {
             (baseline_before, baseline_after, direct)
         }
 
-        let (baseline_before, baseline_after, direct) = probe_stub_caller();
+        // Pad the host stack by `MAX_CALLER_CAPTURE_FRAMES` frames inside this host image so all
+        // 8 captured frames are deterministically in-host across debug and release builds,
+        // verifying both `current_host_module_bounds()` and the first-non-null fallback path.
+        #[inline(never)]
+        fn pad_host_frames(depth: usize) -> (usize, usize, usize) {
+            if depth == 0 {
+                std::hint::black_box(probe_stub_caller())
+            } else {
+                let res = std::hint::black_box(pad_host_frames(depth - 1));
+                std::hint::black_box(res)
+            }
+        }
+
+        let (host_base, host_size) = current_host_module_bounds();
+        assert_ne!(
+            host_base, 0,
+            "current_host_module_bounds base must be non-zero"
+        );
+        assert_ne!(
+            host_size, 0,
+            "current_host_module_bounds size must be non-zero"
+        );
+
+        let (baseline_before, baseline_after, direct) = pad_host_frames(MAX_CALLER_CAPTURE_FRAMES);
         assert_ne!(
             direct, 0,
             "capture_caller_address() must return non-zero on Windows"
         );
         assert_ne!(baseline_before, 0, "baseline_before capture must succeed");
+        assert!(
+            baseline_before
+                .checked_sub(host_base)
+                .is_some_and(|off| off < host_size),
+            "baseline_before {baseline_before:#x} must lie inside host module [{host_base:#x}..{:#x})",
+            host_base.saturating_add(host_size)
+        );
         assert!(
             baseline_before < baseline_after,
             "two sequential captures in probe_stub_caller must yield distinct ascending IPs ({baseline_before:#x} vs {baseline_after:#x})"
@@ -1792,8 +2307,8 @@ mod tests {
             "captured first_caller must be non-zero on Windows"
         );
         // Proves `STUB_CALLER_FRAMES_TO_SKIP` skips `capture_caller_address`,
-        // `trace_xbox_cmdlist_ext_slot`, and `xbox_ext_slot_194` exactly, landing on the return
-        // address inside `probe_stub_caller` strictly between the two bracketing calls.
+        // `trace_xbox_cmdlist_ext_slot_kind`, and `xbox_ext_slot_194` exactly, falling back to
+        // frame 0 inside `probe_stub_caller` when all 8 captured frames reside in the host image.
         assert!(
             baseline_before < stat.first_caller && stat.first_caller < baseline_after,
             "captured first_caller {:#x} must lie strictly between probe_stub_caller IPs ({baseline_before:#x}..{baseline_after:#x})",

@@ -34,7 +34,7 @@ use nyxia_d3d12::cmdlist::{
     ID3D12GraphicsCommandListVtbl, ID3D12XboxGraphicsCommandListVtbl, XBOX_CMDLIST_EXT_BASE_SLOT,
     XBOX_CMDLIST_EXT_SLOT_COUNT, XBOX_CMDLIST_PRE_HEAPS_BASE_SLOT,
     XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT, XBOX_CMDLIST_TAIL_BASE_SLOT, XBOX_CMDLIST_TAIL_SLOT_COUNT,
-    XboxGraphicsCommandListExtensionFn, format_xbox_cmdlist_ext_slot_trace,
+    XboxCmdlistTailVtbl, XboxGraphicsCommandListExtensionFn, format_xbox_cmdlist_ext_slot_trace,
     format_xbox_cmdlist_pre_heaps_slot_trace, new_command_list, new_xbox_command_list,
 };
 use nyxia_d3d12::com::{
@@ -2636,6 +2636,41 @@ fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
         offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_discovery),
         62 * 8
     );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_discovery)
+            + offset_of!(XboxCmdlistTailVtbl, om_set_depth_bounds),
+        70 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_discovery)
+            + offset_of!(XboxCmdlistTailVtbl, state_hint_75),
+        75 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_discovery)
+            + offset_of!(XboxCmdlistTailVtbl, copy_texture_region_x),
+        85 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_discovery)
+            + offset_of!(XboxCmdlistTailVtbl, copy_resource_x),
+        86 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_discovery)
+            + offset_of!(XboxCmdlistTailVtbl, state_hint_101),
+        101 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_discovery)
+            + offset_of!(XboxCmdlistTailVtbl, state_hint_126),
+        126 * 8
+    );
+    assert_eq!(
+        offset_of!(ID3D12XboxGraphicsCommandListVtbl, xbox_discovery)
+            + offset_of!(XboxCmdlistTailVtbl, state_hint_142),
+        142 * 8
+    );
 
     let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
     let desktop_cl = new_command_list(
@@ -2680,14 +2715,18 @@ fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
     // ExecuteIndirect is at Xbox slot 61 matching desktop slot 59.
     assert_eq!(unsafe { *x_vtbl.add(61) }, unsafe { *d_vtbl.add(59) });
     // Tail slots 62..=255 match desktop verbatim except Xbox-specific implemented slots
-    // 62 (`CopyMemoryToMemoryX`), 71 (`Write32BitValueBottomOfPipeX`),
-    // 72 (`Write64BitValueBottomOfPipeX`), 73 (`Wait32BitValueX`), 74 (`Wait64BitValueX`),
-    // and 146 (Enhanced Barriers `Barrier`).
+    // 62 (`CopyMemoryToMemoryX`), 70 (`OMSetDepthBounds`),
+    // 71 (`Write32BitValueBottomOfPipeX`), 72 (`Write64BitValueBottomOfPipeX`),
+    // 73 (`Wait32BitValueX`), 74 (`Wait64BitValueX`), 75/101/126/142 (void state hints),
+    // 85 (`CopyTextureRegionX`), 86 (`CopyResourceX`), and 146 (Enhanced Barriers `Barrier`).
     let mut xbox_only_ptrs = HashSet::new();
     for slot in 62..=255 {
         let x_ptr = unsafe { *x_vtbl.add(slot) };
         let d_ptr = unsafe { *d_vtbl.add(slot) };
-        if matches!(slot, 62 | 71 | 72 | 73 | 74 | 146) {
+        if matches!(
+            slot,
+            62 | 70 | 71 | 72 | 73 | 74 | 75 | 85 | 86 | 101 | 126 | 142 | 146
+        ) {
             assert_ne!(x_ptr, 0, "Xbox handler slot {slot} must be non-null");
             assert_ne!(
                 x_ptr, d_ptr,
@@ -2701,7 +2740,7 @@ fn xbox_and_desktop_vtable_offsets_and_discovery_stubs_match_contract() {
             assert_eq!(x_ptr, d_ptr, "tail slot {slot} must match");
         }
     }
-    assert_eq!(xbox_only_ptrs.len(), 6);
+    assert_eq!(xbox_only_ptrs.len(), 13);
 
     // Slots 27..=31 and 60 are distinct non-dereferencing E_NOTIMPL discovery stubs.
     type XboxStubFn =

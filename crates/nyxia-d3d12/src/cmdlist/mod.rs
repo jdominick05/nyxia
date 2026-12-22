@@ -99,7 +99,7 @@ pub use vtable::{
     ID3D12GraphicsCommandListVtbl, ID3D12XboxGraphicsCommandListVtbl, XBOX_CMDLIST_EXT_BASE_SLOT,
     XBOX_CMDLIST_EXT_SLOT_COUNT, XBOX_CMDLIST_PRE_HEAPS_BASE_SLOT,
     XBOX_CMDLIST_PRE_HEAPS_SLOT_COUNT, XBOX_CMDLIST_TAIL_BASE_SLOT, XBOX_CMDLIST_TAIL_SLOT_COUNT,
-    XboxCmdlistTailVtbl, XboxGraphicsCommandListExtensionFn,
+    XboxCmdlistTailVtbl, XboxGraphicsCommandListExtensionFn, XboxGraphicsCommandListVoidHintFn,
 };
 pub use xbox_slots::{
     XboxExtSlotStat, format_xbox_cmdlist_ext_slot_summary, format_xbox_cmdlist_ext_slot_trace,
@@ -705,6 +705,7 @@ fn new_command_list_with_vtbl(
         scissors: Vec::new(),
         stencil_ref: None,
         blend_factor: None,
+        depth_bounds: None,
         vertex_buffers: Vec::new(),
         guest_vertex_buffers: BTreeMap::new(),
         index_buffer: None,
@@ -909,6 +910,7 @@ unsafe fn cmd_reset_inner(
             rec.scissors.clear();
             rec.stencil_ref = None;
             rec.blend_factor = None;
+            rec.depth_bounds = None;
             rec.vertex_buffers.clear();
             rec.guest_vertex_buffers.clear();
             rec.index_buffer = None;
@@ -993,6 +995,7 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.descriptor_heaps.clear();
         rec.stencil_ref = None;
         rec.blend_factor = None;
+        rec.depth_bounds = None;
         rec.vertex_buffers.clear();
         rec.guest_vertex_buffers.clear();
         rec.index_buffer = None;
