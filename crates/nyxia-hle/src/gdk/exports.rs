@@ -34,8 +34,9 @@ use super::system::{
     win64_xsystem_get_xbox_live_sandbox_id,
 };
 use super::task_queue::{
-    win64_xtask_queue_close_handle, win64_xtask_queue_create, win64_xtask_queue_dispatch,
-    win64_xtask_queue_duplicate_handle, win64_xtask_queue_get_current_process_task_queue,
+    win64_xtask_queue_close_handle, win64_xtask_queue_create, win64_xtask_queue_create_composite,
+    win64_xtask_queue_dispatch, win64_xtask_queue_duplicate_handle,
+    win64_xtask_queue_get_current_process_task_queue, win64_xtask_queue_get_port,
     win64_xtask_queue_set_current_process_task_queue, win64_xtask_queue_submit_callback,
     win64_xtask_queue_submit_delayed_callback,
 };
@@ -211,6 +212,16 @@ pub fn register_gdk_exports(registry: &mut ExportRegistry) {
         gdk,
         "XTaskQueueCreate",
         win64_xtask_queue_create as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XTaskQueueCreateComposite",
+        win64_xtask_queue_create_composite as *const () as usize,
+    );
+    registry.register_fn(
+        gdk,
+        "XTaskQueueGetPort",
+        win64_xtask_queue_get_port as *const () as usize,
     );
     registry.register_fn(
         gdk,

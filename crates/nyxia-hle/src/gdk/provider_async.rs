@@ -21,11 +21,11 @@ use super::runtime::{
     win64_xthread_set_time_sensitive,
 };
 use super::task_queue::{
-    XTaskQueuePort, lookup_queue, win64_xtask_queue_close_handle, win64_xtask_queue_create,
-    win64_xtask_queue_dispatch, win64_xtask_queue_duplicate_handle,
-    win64_xtask_queue_get_current_process_task_queue,
-    win64_xtask_queue_set_current_process_task_queue, win64_xtask_queue_submit_callback,
-    win64_xtask_queue_submit_delayed_callback,
+    XTaskQueuePort, lookup_queue, terminate_queue, win64_xtask_queue_close_handle,
+    win64_xtask_queue_create, win64_xtask_queue_create_composite, win64_xtask_queue_dispatch,
+    win64_xtask_queue_duplicate_handle, win64_xtask_queue_get_current_process_task_queue,
+    win64_xtask_queue_get_port, win64_xtask_queue_set_current_process_task_queue,
+    win64_xtask_queue_submit_callback, win64_xtask_queue_submit_delayed_callback,
 };
 use crate::dstorage::E_NOTIMPL;
 
@@ -653,33 +653,31 @@ unsafe extern "win64" fn xasync_provider_task_queue_create(
 
 nyxia_guest_fn! {
 unsafe extern "win64" fn xasync_provider_task_queue_create_composite(
-    _this: *mut c_void,
-    _work_port: *mut c_void,
-    _comp_port: *mut c_void,
-    _out: *mut XTaskQueueHandle,
+    this: *mut c_void,
+    work_port: *mut c_void,
+    comp_port: *mut c_void,
+    out: *mut XTaskQueueHandle,
 ) -> i32 {
-    if crate::trace::hle_trace_stderr_enabled()
-        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
-    {
-        crate::trace::record_hle_call("IXAsyncProvider::XTaskQueueCreateComposite() -> E_NOTIMPL");
+    if this.is_null() {
+        return E_INVALIDARG;
     }
-    E_NOTIMPL
+    // SAFETY: delegates to `win64_xtask_queue_create_composite`.
+    unsafe { win64_xtask_queue_create_composite(work_port, comp_port, out) }
 }
 }
 
 nyxia_guest_fn! {
 unsafe extern "win64" fn xasync_provider_task_queue_get_port(
-    _this: *mut c_void,
-    _queue: XTaskQueueHandle,
-    _port: u32,
-    _out: *mut *mut c_void,
+    this: *mut c_void,
+    queue: XTaskQueueHandle,
+    port: u32,
+    out: *mut *mut c_void,
 ) -> i32 {
-    if crate::trace::hle_trace_stderr_enabled()
-        && crate::trace::should_trace_capped(crate::trace::HleTraceCategory::GdkProviderUnimpl)
-    {
-        crate::trace::record_hle_call("IXAsyncProvider::XTaskQueueGetPort() -> E_NOTIMPL");
+    if this.is_null() {
+        return E_INVALIDARG;
     }
-    E_NOTIMPL
+    // SAFETY: delegates to `win64_xtask_queue_get_port`.
+    unsafe { win64_xtask_queue_get_port(queue, port, out) }
 }
 }
 
@@ -817,11 +815,10 @@ unsafe extern "win64" fn xasync_provider_task_queue_terminate(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let Some(state) = lookup_queue(queue) else {
-        return E_HANDLE;
-    };
-    state.work.terminate(wait);
-    state.completion.terminate(wait);
+    let hr = terminate_queue(queue, wait);
+    if hr != S_OK {
+        return hr;
+    }
     if !cb.is_null() && crate::error::may_invoke_guest_callback(cb as usize) {
         let _exec_scope = crate::tls_bridge::GuestTlsExecScope::enter();
         let term_cb: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void)) =
@@ -1012,10 +1009,13 @@ mod tests {
         // SAFETY: stubs ignore all pointer arguments.
         assert_eq!(
             unsafe {
-                xasync_provider_task_queue_get_port(
+                xasync_provider_task_queue_register_wait_handle(
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
                     std::ptr::null_mut(),
                 )
             },
@@ -1023,7 +1023,9 @@ mod tests {
         );
         let entries = recent_hle_calls(16);
         assert_eq!(entries.len(), 1);
-        assert!(entries[0].contains("IXAsyncProvider::XTaskQueueGetPort() -> E_NOTIMPL"));
+        assert!(
+            entries[0].contains("IXAsyncProvider::XTaskQueueRegisterWaitHandle() -> E_NOTIMPL")
+        );
 
         clear_hle_trace();
         set_hle_trace_stderr(prev);
