@@ -1,6 +1,6 @@
 //! Clean-room Xbox GDK / GameCore runtime HLE (`XGameRuntime`, `XTaskQueue`,
 //! `XAsync`, `XUser`, `XSystem`, `XNetworking`, `XPersistentLocalStorage`,
-//! `XGameSave`, `XDisplay`, `XSpeechSynthesizer`).
+//! `XGameSave`, `XDisplay`, `XSpeechSynthesizer`, `XStore`).
 //!
 //! Implemented strictly from public Microsoft GDK documentation.
 
@@ -12,6 +12,7 @@ mod provider_display;
 mod provider_gamesave;
 mod provider_speech;
 mod provider_storage;
+mod provider_store;
 mod provider_user;
 mod provider_user_device;
 mod providers_system;
@@ -31,12 +32,13 @@ pub use self::common::{
     E_GS_UPDATE_TOO_BIG, E_HANDLE, E_INSUFFICIENT_BUFFER, E_INVALIDARG, E_NOINTERFACE, E_PENDING,
     E_POINTER, GdkGuid, IID_XDISPLAY_PROVIDER, IID_XGAME_PROVIDER, IID_XGAMESAVE_PROVIDER,
     IID_XNETWORKING_PROVIDER, IID_XPERSISTENT_LOCAL_STORAGE_PROVIDER, IID_XSPEECH_PROVIDER,
-    IID_XSYSTEM_PROVIDER, IID_XUSER_DEVICE, IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER,
-    LocalUserProfile, MAX_USER_GAMERTAG_BYTES, PROVIDER_XASYNC, PROVIDER_XDISPLAY, PROVIDER_XGAME,
-    PROVIDER_XGAMESAVE, PROVIDER_XNETWORKING, PROVIDER_XPERSISTENT_LOCAL_STORAGE, PROVIDER_XSPEECH,
-    PROVIDER_XSYSTEM, PROVIDER_XUSER, PROVIDER_XUSER_DEVICE, S_OK, SYNTHETIC_XBOX_TITLE_ID,
-    SYNTHETIC_XUID, XAsyncCompletionRoutine, XAsyncProviderCallback, XAsyncProviderData,
-    XAsyncWorkCallback, XErrorCallback, XGameRuntimeOptions, XNETWORKING_CONNECTIVITY_COST_UNKNOWN,
+    IID_XSTORE_DURABLES, IID_XSTORE_PROVIDER, IID_XSYSTEM_PROVIDER, IID_XUSER_DEVICE,
+    IID_XUSER_GAMERTAG, IID_XUSER_PROVIDER, LocalUserProfile, MAX_USER_GAMERTAG_BYTES,
+    PROVIDER_XASYNC, PROVIDER_XDISPLAY, PROVIDER_XGAME, PROVIDER_XGAMESAVE, PROVIDER_XNETWORKING,
+    PROVIDER_XPERSISTENT_LOCAL_STORAGE, PROVIDER_XSPEECH, PROVIDER_XSTORE, PROVIDER_XSYSTEM,
+    PROVIDER_XUSER, PROVIDER_XUSER_DEVICE, S_OK, SYNTHETIC_XBOX_TITLE_ID, SYNTHETIC_XUID,
+    XAsyncCompletionRoutine, XAsyncProviderCallback, XAsyncProviderData, XAsyncWorkCallback,
+    XErrorCallback, XGameRuntimeOptions, XNETWORKING_CONNECTIVITY_COST_UNKNOWN,
     XNETWORKING_CONNECTIVITY_LEVEL_NONE, XNETWORKING_DEFAULT_UDP_MULTIPLAYER_PORT,
     XNetworkingConnectivityHint, XSYSTEM_DEVICE_TYPE_XBOX_SERIES_S,
     XSYSTEM_DEVICE_TYPE_XBOX_SERIES_X, XSystemAnalyticsInfo, XTaskQueueCallback, XTaskQueueHandle,
@@ -91,6 +93,33 @@ pub use self::provider_storage::{
     win64_xpersistent_local_storage_get_space_info,
     win64_xpersistent_local_storage_prompt_user_for_space_async,
     win64_xpersistent_local_storage_prompt_user_for_space_result,
+};
+pub use self::provider_store::{
+    IN_APP_OFFER_TOKEN_MAX_SIZE, IXStoreProviderVtbl, SKU_ID_SIZE, STORE_SKU_ID_SIZE,
+    TRIAL_UNIQUE_ID_MAX_SIZE, XPACKAGE_IDENTIFIER_MAX_LENGTH, XSTORE_CAN_LICENSE_STATUS_LICENSABLE,
+    XSTORE_CAN_LICENSE_STATUS_NOT_APPLICABLE, XSTORE_CAN_LICENSE_STATUS_NOT_LICENSABLE_TO_USER,
+    XSTORE_OFFLINE_LICENSE_EXPIRATION, XSTORE_OFFLINE_SKU_STORE_ID, XStoreAddonLicense,
+    XStoreCanAcquireLicenseResult, XStoreContextHandle, XStoreGameLicense, XStoreLicenseHandle,
+    XStorePackageUpdate, XStoreProductQueryHandle, win64_xstore_acquire_license_for_durables_async,
+    win64_xstore_acquire_license_for_durables_result,
+    win64_xstore_acquire_license_for_package_async,
+    win64_xstore_acquire_license_for_package_result, win64_xstore_close_context_handle,
+    win64_xstore_close_license_handle, win64_xstore_close_products_query_handle,
+    win64_xstore_create_context, win64_xstore_enumerate_products_query,
+    win64_xstore_is_license_valid, win64_xstore_products_query_has_more_pages,
+    win64_xstore_products_query_next_page_async, win64_xstore_products_query_next_page_result,
+    win64_xstore_query_addon_licenses_async, win64_xstore_query_addon_licenses_result,
+    win64_xstore_query_addon_licenses_result_count, win64_xstore_query_associated_products_async,
+    win64_xstore_query_associated_products_result, win64_xstore_query_entitled_products_async,
+    win64_xstore_query_entitled_products_result,
+    win64_xstore_query_game_and_dlc_package_updates_async,
+    win64_xstore_query_game_and_dlc_package_updates_result,
+    win64_xstore_query_game_and_dlc_package_updates_result_count,
+    win64_xstore_query_game_license_async, win64_xstore_query_game_license_result,
+    win64_xstore_query_product_for_current_game_async,
+    win64_xstore_query_product_for_current_game_result, win64_xstore_register_game_license_changed,
+    win64_xstore_register_package_license_lost, win64_xstore_unregister_game_license_changed,
+    win64_xstore_unregister_package_license_lost,
 };
 pub use self::provider_user::{IXUserGamertagProviderVtbl, IXUserProviderVtbl};
 pub use self::provider_user_device::IXUserDeviceProviderVtbl;
