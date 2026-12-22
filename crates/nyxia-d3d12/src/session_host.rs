@@ -80,8 +80,10 @@ pub struct ResourceCounterSnapshot {
 ///   committed and reserved textures; placed textures record `0` dedicated bytes.
 /// - `live_heap_bytes` / `peak_heap_bytes` sum `MemoryHeapDesc::size` for explicit heaps.
 ///
-/// Remains readable after [`SessionHostGpu::shutdown`] or [`SessionHostGpu::shutdown_quiesce`]
-/// so exit summaries can report the final pre-teardown live and peak counts.
+/// Remains readable after [`SessionHostGpu::shutdown`],
+/// [`SessionHostGpu::shutdown_quiesce`], or
+/// [`SessionHostGpu::shutdown_and_release_resources`] so exit summaries can
+/// report the final pre-teardown live and peak counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionHostResourceStats {
     /// Tracked buffers (committed, imported, reserved, and placed).
@@ -337,6 +339,70 @@ impl SessionHostGpu {
         };
         if quiesce {
             let _ = inner.wait_idle();
+        }
+        drop(inner);
+        true
+    }
+
+    /// Revoke future calls, release tracked opaque GPU-only objects directly on
+    /// the inner [`HostGpu`], and drop the session's reference to `inner`.
+    ///
+    /// Used before persisting a `VkPipelineCache` while another holder still
+    /// keeps `Arc<VkHost>` alive: destroying live pipelines, texture views, and
+    /// textures reclaims driver commit memory before `vkGetPipelineCacheData`
+    /// allocates its output buffer while keeping compiled pipeline cache blobs
+    /// intact.
+    ///
+    /// - When `quiesce` is `true`, calls `inner.wait_idle()` (ignoring any
+    ///   `Err`) first so completed submissions allow immediate driver
+    ///   reclamation rather than deferred retirement.
+    /// - Drains only `graphics_pipelines`, `compute_pipelines`,
+    ///   `texture_views`, and `textures` without mutating
+    ///   [`resource_stats`](Self::resource_stats), preserving exact
+    ///   pre-teardown live, peak, and cumulative counts and byte estimates.
+    /// - Leaves `buffers` and `heaps` untouched because detached guest CPU
+    ///   threads may still hold mapped pointers.
+    /// - Destroys drained handles in strict dependency order:
+    ///   `graphics_pipelines`, `compute_pipelines`, `texture_views`, then
+    ///   `textures`.
+    ///
+    /// Returns `true` on the first call that revoked the session, `false` on
+    /// subsequent calls.
+    pub fn shutdown_and_release_resources(&self, quiesce: bool) -> bool {
+        let taken = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = guard.take();
+            if inner.is_some() {
+                self.revoked.store(true, Ordering::Release);
+            }
+            inner
+        };
+        let Some(inner) = taken else {
+            return false;
+        };
+        if quiesce {
+            let _ = inner.wait_idle();
+        }
+        let (graphics_pipelines, compute_pipelines, texture_views, textures) = {
+            let mut tracker = self.resources.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                std::mem::take(&mut tracker.graphics_pipelines),
+                std::mem::take(&mut tracker.compute_pipelines),
+                std::mem::take(&mut tracker.texture_views),
+                std::mem::take(&mut tracker.textures),
+            )
+        };
+        for pipeline in graphics_pipelines {
+            inner.destroy_graphics_pipeline(pipeline);
+        }
+        for pipeline in compute_pipelines {
+            inner.destroy_compute_pipeline(pipeline);
+        }
+        for view in texture_views {
+            inner.destroy_texture_view(view);
+        }
+        for texture in textures.into_keys() {
+            inner.destroy_texture(texture);
         }
         drop(inner);
         true
@@ -2039,6 +2105,21 @@ mod tests {
         assert!(dropped.load(Ordering::Acquire));
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TrackingHostEvent {
+        WaitIdle,
+        DestroyBuffer(BufferId),
+        DestroyTexture(TextureId),
+        DestroyTextureView(TextureViewId),
+        DestroyDescriptorHeap(DescriptorHeapId),
+        DestroyRootSignature(RootSignatureId),
+        DestroyGraphicsPipeline(GraphicsPipelineId),
+        DestroyComputePipeline(ComputePipelineId),
+        DestroyCommandList(CommandListId),
+        DestroyFence(FenceId),
+        DestroyHeap(HeapId),
+    }
+
     struct TrackingMockHost {
         adapter: AdapterInfo,
         features: Features,
@@ -2046,10 +2127,16 @@ mod tests {
         next_id: std::sync::atomic::AtomicU32,
         fail_creates: AtomicBool,
         reuse_id: std::sync::atomic::AtomicU32,
+        events: Mutex<Vec<TrackingHostEvent>>,
+        dropped: Arc<AtomicBool>,
     }
 
     impl TrackingMockHost {
         fn new() -> Self {
+            Self::with_dropped(Arc::new(AtomicBool::new(false)))
+        }
+
+        fn with_dropped(dropped: Arc<AtomicBool>) -> Self {
             Self {
                 adapter: AdapterInfo::new("Tracking Test Adapter", 0x1002, 0x73DF, Api::Vulkan),
                 features: Features::default(),
@@ -2062,7 +2149,21 @@ mod tests {
                 next_id: std::sync::atomic::AtomicU32::new(1),
                 fail_creates: AtomicBool::new(false),
                 reuse_id: std::sync::atomic::AtomicU32::new(0),
+                events: Mutex::new(Vec::new()),
+                dropped,
             }
+        }
+
+        fn record(&self, event: TrackingHostEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+
+        fn clear_events(&self) {
+            self.events.lock().unwrap().clear();
+        }
+
+        fn snapshot_events(&self) -> Vec<TrackingHostEvent> {
+            self.events.lock().unwrap().clone()
         }
 
         fn alloc_id(&self) -> GpuResult<u32> {
@@ -2074,6 +2175,12 @@ mod tests {
                 return Ok(reused);
             }
             Ok(self.next_id.fetch_add(1, Ordering::Relaxed))
+        }
+    }
+
+    impl Drop for TrackingMockHost {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
         }
     }
 
@@ -2094,7 +2201,9 @@ mod tests {
             Ok(BufferId::new(self.alloc_id()?, 0))
         }
 
-        fn destroy_buffer(&self, _buffer: BufferId) {}
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.record(TrackingHostEvent::DestroyBuffer(buffer));
+        }
 
         fn buffer_desc(&self, _buffer: BufferId) -> GpuResult<BufferDesc> {
             Err(GpuError::InvalidHandle)
@@ -2119,7 +2228,9 @@ mod tests {
             Ok(TextureId::new(self.alloc_id()?, 0))
         }
 
-        fn destroy_texture(&self, _texture: TextureId) {}
+        fn destroy_texture(&self, texture: TextureId) {
+            self.record(TrackingHostEvent::DestroyTexture(texture));
+        }
 
         fn texture_desc(&self, _texture: TextureId) -> GpuResult<TextureDesc> {
             Err(GpuError::InvalidHandle)
@@ -2129,7 +2240,9 @@ mod tests {
             Ok(TextureViewId::new(self.alloc_id()?, 0))
         }
 
-        fn destroy_texture_view(&self, _view: TextureViewId) {}
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.record(TrackingHostEvent::DestroyTextureView(view));
+        }
 
         fn create_descriptor_heap(
             &self,
@@ -2138,7 +2251,9 @@ mod tests {
             Ok(DescriptorHeapId::new(self.alloc_id()?, 0))
         }
 
-        fn destroy_descriptor_heap(&self, _heap: DescriptorHeapId) {}
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.record(TrackingHostEvent::DestroyDescriptorHeap(heap));
+        }
 
         fn write_descriptors(
             &self,
@@ -2169,7 +2284,9 @@ mod tests {
             Ok(RootSignatureId::new(self.alloc_id()?, 0))
         }
 
-        fn destroy_root_signature(&self, _signature: RootSignatureId) {}
+        fn destroy_root_signature(&self, signature: RootSignatureId) {
+            self.record(TrackingHostEvent::DestroyRootSignature(signature));
+        }
 
         fn create_graphics_pipeline(
             &self,
@@ -2199,7 +2316,9 @@ mod tests {
             Ok(GraphicsPipelineId::new(self.alloc_id()?, 0))
         }
 
-        fn destroy_graphics_pipeline(&self, _pipeline: GraphicsPipelineId) {}
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.record(TrackingHostEvent::DestroyGraphicsPipeline(pipeline));
+        }
 
         fn create_compute_pipeline(
             &self,
@@ -2208,13 +2327,17 @@ mod tests {
             Ok(ComputePipelineId::new(self.alloc_id()?, 0))
         }
 
-        fn destroy_compute_pipeline(&self, _pipeline: ComputePipelineId) {}
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.record(TrackingHostEvent::DestroyComputePipeline(pipeline));
+        }
 
         fn create_command_list(&self, _kind: CommandListKind) -> GpuResult<CommandListId> {
             Ok(CommandListId::new(self.alloc_id()?, 0))
         }
 
-        fn destroy_command_list(&self, _list: CommandListId) {}
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.record(TrackingHostEvent::DestroyCommandList(list));
+        }
 
         fn begin_command_list(&self, _list: CommandListId) -> GpuResult<()> {
             Ok(())
@@ -2364,7 +2487,9 @@ mod tests {
             Ok(FenceId::new(self.alloc_id()?, 0))
         }
 
-        fn destroy_fence(&self, _fence: FenceId) {}
+        fn destroy_fence(&self, fence: FenceId) {
+            self.record(TrackingHostEvent::DestroyFence(fence));
+        }
 
         fn fence_value(&self, _fence: FenceId) -> GpuResult<u64> {
             Ok(0)
@@ -2384,6 +2509,7 @@ mod tests {
         }
 
         fn wait_idle(&self) -> GpuResult<()> {
+            self.record(TrackingHostEvent::WaitIdle);
             Ok(())
         }
 
@@ -2437,7 +2563,9 @@ mod tests {
             Ok(HeapId::new(self.alloc_id()?, 0))
         }
 
-        fn destroy_heap(&self, _heap: HeapId) {}
+        fn destroy_heap(&self, heap: HeapId) {
+            self.record(TrackingHostEvent::DestroyHeap(heap));
+        }
 
         fn create_placed_buffer(
             &self,
@@ -2815,5 +2943,323 @@ mod tests {
         session.destroy_buffer(b3);
         session.destroy_command_list(cl2);
         assert_eq!(session.resource_stats(), dup_stats);
+    }
+
+    #[test]
+    fn shutdown_and_release_resources_quiesce_releases_in_order_and_preserves_stats() {
+        use gantry_host_api::descriptor::DescriptorKind;
+        use gantry_host_api::pipeline::{
+            DepthState, MeshPipelineDesc, PrimitiveTopology, RasterState, ShaderCode, ShaderDesc,
+            ShaderStage,
+        };
+        use gantry_host_api::resource::{Format, TextureDimension, TextureUsage};
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mock = Arc::new(TrackingMockHost::with_dropped(Arc::clone(&dropped)));
+        // Retain an external `Arc` simulating `PipelineCacheSaver` keeping `VkHost` alive
+        // past `SessionHostGpu` revocation.
+        let external_holder = Arc::clone(&mock);
+        let session = SessionHostGpu::new(Arc::clone(&mock) as Arc<dyn HostGpu>);
+
+        let buf_desc = BufferDesc {
+            size: 1024,
+            usage: BufferUsage::default(),
+            memory: MemoryClass::Device,
+            initial_state: ResourceState::Common,
+        };
+        let tex_desc = TextureDesc {
+            dimension: TextureDimension::D2,
+            format: Format::R8G8B8A8Unorm,
+            width: 8,
+            height: 8,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            sample_count: 1,
+            usage: TextureUsage::default(),
+            memory: MemoryClass::Device,
+            initial_state: ResourceState::Common,
+        };
+
+        let heap = session
+            .create_heap(&MemoryHeapDesc {
+                size: 65536,
+                memory: MemoryClass::Device,
+                alignment: 65536,
+            })
+            .unwrap();
+        let _buf_committed = session.create_buffer(&buf_desc).unwrap();
+        let _buf_placed = session.create_placed_buffer(heap, 0, &buf_desc).unwrap();
+        let _cl = session
+            .create_command_list(CommandListKind::Graphics)
+            .unwrap();
+        let _dh = session
+            .create_descriptor_heap(&DescriptorHeapDesc {
+                kind: DescriptorKind::ShaderResourceView,
+                count: 4,
+                shader_visible: true,
+            })
+            .unwrap();
+        let _fence = session.create_fence(0).unwrap();
+        let rs = session
+            .create_root_signature(&RootSignatureDesc {
+                parameters: &[],
+                static_samplers: &[],
+            })
+            .unwrap();
+
+        let tex_live_committed = session.create_texture(&tex_desc).unwrap();
+        let tex_live_placed = session.create_placed_texture(heap, 0, &tex_desc).unwrap();
+        let tex_destroyed = session.create_reserved_texture(&tex_desc).unwrap();
+        let view_live_a = session
+            .create_texture_view(&TextureViewDesc::level_zero(
+                tex_live_committed,
+                Format::R8G8B8A8Unorm,
+            ))
+            .unwrap();
+        let view_live_b = session
+            .create_texture_view(&TextureViewDesc::level_zero(
+                tex_live_placed,
+                Format::R8G8B8A8Unorm,
+            ))
+            .unwrap();
+        let view_destroyed = session
+            .create_texture_view(&TextureViewDesc::level_zero(
+                tex_destroyed,
+                Format::R8G8B8A8Unorm,
+            ))
+            .unwrap();
+
+        let vs = ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&[]), "main");
+        let ps = ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&[]), "main");
+        let ms = ShaderDesc::new(ShaderStage::Mesh, ShaderCode::Spirv(&[]), "main");
+        let cs = ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&[]), "main");
+        let gfx_desc = GraphicsPipelineDesc {
+            root_signature: rs,
+            vertex: vs,
+            fragment: ps,
+            vertices: &[],
+            topology: PrimitiveTopology::TriangleList,
+            render_targets: &[],
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+        };
+        let gp_live_a = session.create_graphics_pipeline(&gfx_desc).unwrap();
+        let gp_live_b = session
+            .create_mesh_pipeline(&MeshPipelineDesc {
+                root_signature: rs,
+                task: None,
+                mesh: ms,
+                fragment: ps,
+                render_targets: &[],
+                depth_format: None,
+                depth: DepthState::default(),
+                raster: RasterState::default(),
+                sample_count: 1,
+            })
+            .unwrap();
+        let gp_destroyed = session
+            .create_graphics_pipeline_ex(&GraphicsPipelineDescEx::new(gfx_desc))
+            .unwrap();
+        let cp_live = session
+            .create_compute_pipeline(&ComputePipelineDesc {
+                root_signature: rs,
+                shader: cs,
+                subgroup_size: None,
+            })
+            .unwrap();
+        let cp_destroyed = session
+            .create_compute_pipeline(&ComputePipelineDesc {
+                root_signature: rs,
+                shader: cs,
+                subgroup_size: None,
+            })
+            .unwrap();
+
+        // Pre-destroy one handle of each release kind to ensure already-destroyed handles are not
+        // re-destroyed during teardown.
+        session.destroy_graphics_pipeline(gp_destroyed);
+        session.destroy_compute_pipeline(cp_destroyed);
+        session.destroy_texture_view(view_destroyed);
+        session.destroy_texture(tex_destroyed);
+
+        let pre_stats = session.resource_stats();
+        assert_eq!(pre_stats.graphics_pipelines.live, 2);
+        assert_eq!(pre_stats.compute_pipelines.live, 1);
+        assert_eq!(pre_stats.texture_views.live, 2);
+        assert_eq!(pre_stats.textures.live, 2);
+        assert_eq!(pre_stats.buffers.live, 2);
+        assert_eq!(pre_stats.heaps.live, 1);
+        assert!(pre_stats.live_texture_estimated_bytes > 0);
+        mock.clear_events();
+
+        assert!(session.shutdown_and_release_resources(true));
+        assert!(session.is_revoked());
+        // External holder still keeps inner host alive, yet live pipelines/views/textures are
+        // already destroyed on inner.
+        assert!(!dropped.load(Ordering::Acquire));
+
+        let events = mock.snapshot_events();
+        assert_eq!(events.first(), Some(&TrackingHostEvent::WaitIdle));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, TrackingHostEvent::WaitIdle))
+                .count(),
+            1
+        );
+
+        let mut destroyed_gfx = HashSet::new();
+        let mut destroyed_comp = HashSet::new();
+        let mut destroyed_views = HashSet::new();
+        let mut destroyed_tex = HashSet::new();
+        let mut max_gfx_idx = 0usize;
+        let mut min_comp_idx = usize::MAX;
+        let mut max_comp_idx = 0usize;
+        let mut min_view_idx = usize::MAX;
+        let mut max_view_idx = 0usize;
+        let mut min_tex_idx = usize::MAX;
+
+        for (idx, event) in events.iter().enumerate() {
+            match *event {
+                TrackingHostEvent::WaitIdle => assert_eq!(idx, 0),
+                TrackingHostEvent::DestroyGraphicsPipeline(id) => {
+                    assert!(destroyed_gfx.insert(id), "duplicate destroy for {id:?}");
+                    max_gfx_idx = max_gfx_idx.max(idx);
+                }
+                TrackingHostEvent::DestroyComputePipeline(id) => {
+                    assert!(destroyed_comp.insert(id), "duplicate destroy for {id:?}");
+                    min_comp_idx = min_comp_idx.min(idx);
+                    max_comp_idx = max_comp_idx.max(idx);
+                }
+                TrackingHostEvent::DestroyTextureView(id) => {
+                    assert!(destroyed_views.insert(id), "duplicate destroy for {id:?}");
+                    min_view_idx = min_view_idx.min(idx);
+                    max_view_idx = max_view_idx.max(idx);
+                }
+                TrackingHostEvent::DestroyTexture(id) => {
+                    assert!(destroyed_tex.insert(id), "duplicate destroy for {id:?}");
+                    min_tex_idx = min_tex_idx.min(idx);
+                }
+                other => panic!("unexpected destroy event during resource release: {other:?}"),
+            }
+        }
+
+        assert_eq!(destroyed_gfx, HashSet::from([gp_live_a, gp_live_b]));
+        assert_eq!(destroyed_comp, HashSet::from([cp_live]));
+        assert_eq!(destroyed_views, HashSet::from([view_live_a, view_live_b]));
+        assert_eq!(
+            destroyed_tex,
+            HashSet::from([tex_live_committed, tex_live_placed])
+        );
+        // Strict dependency ordering: graphics -> compute -> texture views -> textures.
+        assert!(max_gfx_idx < min_comp_idx);
+        assert!(max_comp_idx < min_view_idx);
+        assert!(max_view_idx < min_tex_idx);
+
+        // Pre-teardown resource stats remain completely unchanged.
+        assert_eq!(session.resource_stats(), pre_stats);
+
+        // Repeated calls are idempotent no-ops.
+        assert!(!session.shutdown_and_release_resources(true));
+        assert!(!session.shutdown_and_release_resources(false));
+        assert!(!session.shutdown());
+        assert!(!session.shutdown_quiesce(true));
+        assert_eq!(mock.snapshot_events(), events);
+        assert_eq!(session.resource_stats(), pre_stats);
+
+        drop(mock);
+        drop(external_holder);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn shutdown_and_release_resources_no_quiesce_skips_wait_idle_and_still_releases() {
+        use gantry_host_api::pipeline::{
+            DepthState, PrimitiveTopology, RasterState, ShaderCode, ShaderDesc, ShaderStage,
+        };
+        use gantry_host_api::resource::{Format, TextureDimension, TextureUsage};
+
+        let mock = Arc::new(TrackingMockHost::new());
+        let session = SessionHostGpu::new(Arc::clone(&mock) as Arc<dyn HostGpu>);
+
+        let heap = session
+            .create_heap(&MemoryHeapDesc {
+                size: 4096,
+                memory: MemoryClass::Device,
+                alignment: 4096,
+            })
+            .unwrap();
+        let _buf = session.create_buffer(&test_buffer_desc()).unwrap();
+        let tex = session
+            .create_texture(&TextureDesc {
+                dimension: TextureDimension::D2,
+                format: Format::R8G8B8A8Unorm,
+                width: 4,
+                height: 4,
+                depth: 1,
+                mip_levels: 1,
+                array_layers: 1,
+                sample_count: 1,
+                usage: TextureUsage::default(),
+                memory: MemoryClass::Device,
+                initial_state: ResourceState::Common,
+            })
+            .unwrap();
+        let view = session
+            .create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+            .unwrap();
+        let rs = session
+            .create_root_signature(&RootSignatureDesc {
+                parameters: &[],
+                static_samplers: &[],
+            })
+            .unwrap();
+        let vs = ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&[]), "main");
+        let ps = ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&[]), "main");
+        let cs = ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&[]), "main");
+        let gp = session
+            .create_graphics_pipeline(&GraphicsPipelineDesc {
+                root_signature: rs,
+                vertex: vs,
+                fragment: ps,
+                vertices: &[],
+                topology: PrimitiveTopology::TriangleList,
+                render_targets: &[],
+                depth_format: None,
+                depth: DepthState::default(),
+                raster: RasterState::default(),
+                sample_count: 1,
+            })
+            .unwrap();
+        let cp = session
+            .create_compute_pipeline(&ComputePipelineDesc {
+                root_signature: rs,
+                shader: cs,
+                subgroup_size: None,
+            })
+            .unwrap();
+        let _ = heap;
+
+        let pre_stats = session.resource_stats();
+        mock.clear_events();
+
+        assert!(session.shutdown_and_release_resources(false));
+        assert!(session.is_revoked());
+        assert_eq!(
+            mock.snapshot_events(),
+            vec![
+                TrackingHostEvent::DestroyGraphicsPipeline(gp),
+                TrackingHostEvent::DestroyComputePipeline(cp),
+                TrackingHostEvent::DestroyTextureView(view),
+                TrackingHostEvent::DestroyTexture(tex),
+            ]
+        );
+        assert_eq!(session.resource_stats(), pre_stats);
+
+        assert!(!session.shutdown_and_release_resources(false));
+        assert_eq!(mock.snapshot_events().len(), 4);
     }
 }

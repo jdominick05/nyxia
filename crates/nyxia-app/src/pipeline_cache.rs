@@ -92,8 +92,8 @@ pub(crate) fn format_pipeline_cache_init_diagnostic(summary: &PipelineCacheSumma
     line
 }
 
-/// Target maximum serialized `VkPipelineCache` size in bytes (4 GiB).
-const MAX_PIPELINE_CACHE_BYTES_U64: u64 = 4 * 1024 * 1024 * 1024;
+/// Target maximum serialized `VkPipelineCache` size in bytes (8 GiB).
+const MAX_PIPELINE_CACHE_BYTES_U64: u64 = 8 * 1024 * 1024 * 1024;
 
 /// Maximum scratch buffer size used when reading a serialized `VkPipelineCache` in chunks.
 const READ_CHUNK_BYTES: usize = 1024 * 1024;
@@ -109,7 +109,7 @@ const fn max_pipeline_cache_bytes_usize() -> usize {
     }
 }
 
-/// Maximum serialized `VkPipelineCache` size accepted on load and save (4 GiB on 64-bit targets,
+/// Maximum serialized `VkPipelineCache` size accepted on load and save (8 GiB on 64-bit targets,
 /// clamped to `usize::MAX` on narrower pointer widths).
 pub(crate) const MAX_PIPELINE_CACHE_BYTES: usize = max_pipeline_cache_bytes_usize();
 
@@ -948,17 +948,17 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_cache_cap_is_four_gib() {
+    fn pipeline_cache_cap_is_eight_gib() {
         #[cfg(target_pointer_width = "64")]
         {
-            assert_eq!(MAX_PIPELINE_CACHE_BYTES, 4 * 1024 * 1024 * 1024);
+            assert_eq!(MAX_PIPELINE_CACHE_BYTES, 8 * 1024 * 1024 * 1024);
             assert_eq!(
                 oversize_warning(MAX_PIPELINE_CACHE_BYTES),
-                "pipeline cache exceeds 4 GiB limit; starting empty"
+                "pipeline cache exceeds 8 GiB limit; starting empty"
             );
             assert_eq!(
                 oversize_save_warning(MAX_PIPELINE_CACHE_BYTES),
-                "pipeline cache exceeds 4 GiB limit; skipping save"
+                "pipeline cache exceeds 8 GiB limit; skipping save"
             );
         }
         #[cfg(not(target_pointer_width = "64"))]
