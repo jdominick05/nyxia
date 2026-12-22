@@ -9376,3 +9376,631 @@ fn xbox_heap_cbv_indexed_and_scalar_loads_e2e() {
     );
     assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
 }
+
+fn encode_spirv_inst(out: &mut Vec<u32>, opcode: u32, operands: &[u32]) {
+    out.push((((operands.len() + 1) as u32) << 16) | (opcode & 0xFFFF));
+    out.extend_from_slice(operands);
+}
+
+fn encode_spirv_str(s: &str) -> Vec<u32> {
+    let mut bytes = s.as_bytes().to_vec();
+    bytes.push(0);
+    while !bytes.len().is_multiple_of(4) {
+        bytes.push(0);
+    }
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect()
+}
+
+/// Build a self-contained Vulkan 1.3 SPIR-V full-screen triangle vertex shader using
+/// `BuiltIn VertexIndex` (no vertex buffers required), declaring Gantry's 1-`u32`
+/// `PushConstant` block matching an empty root signature (RFC 0008 section 6.3).
+fn build_fullscreen_triangle_vs_spirv() -> Vec<u8> {
+    // IDs:
+    // 1: void, 2: fn() -> void, 3: main, 4: f32, 5: v4f32, 6: *Output v4f32, 7: gl_Position
+    // 8: i32, 9: *Input i32, 10: gl_VertexIndex, 11: bool
+    // 12: c_i1, 13: c_i2, 14: c_neg1, 15: c_3, 16: c_0, 17: c_1
+    // 18: label, 19: idx, 20: is1, 21: is2, 22: x, 23: y, 24: pos
+    // 25: u32, 26: push-constant Block struct { u32 }, 27: *PushConstant struct, 28: pc var
+    let mut w = vec![0x0723_0203u32, 0x0001_0300, 0, 29, 0];
+    encode_spirv_inst(&mut w, 17 /* OpCapability */, &[1]); // Shader
+    encode_spirv_inst(&mut w, 14 /* OpMemoryModel */, &[0, 1]); // Logical GLSL450
+    let mut ep = vec![0 /* Vertex */, 3];
+    ep.extend(encode_spirv_str("main"));
+    ep.extend_from_slice(&[7, 10]);
+    encode_spirv_inst(&mut w, 15 /* OpEntryPoint */, &ep);
+    encode_spirv_inst(
+        &mut w,
+        71, /* OpDecorate */
+        &[7, 11 /* BuiltIn */, 0 /* Position */],
+    );
+    encode_spirv_inst(
+        &mut w,
+        71, /* OpDecorate */
+        &[10, 11 /* BuiltIn */, 42 /* VertexIndex */],
+    );
+    encode_spirv_inst(&mut w, 71 /* OpDecorate */, &[26, 2 /* Block */]);
+    encode_spirv_inst(
+        &mut w,
+        72, /* OpMemberDecorate */
+        &[26, 0, 35 /* Offset */, 0],
+    );
+    encode_spirv_inst(&mut w, 19 /* OpTypeVoid */, &[1]);
+    encode_spirv_inst(&mut w, 33 /* OpTypeFunction */, &[2, 1]);
+    encode_spirv_inst(&mut w, 22 /* OpTypeFloat */, &[4, 32]);
+    encode_spirv_inst(&mut w, 23 /* OpTypeVector */, &[5, 4, 4]);
+    encode_spirv_inst(&mut w, 32 /* OpTypePointer */, &[6, 3 /* Output */, 5]);
+    encode_spirv_inst(&mut w, 59 /* OpVariable */, &[6, 7, 3 /* Output */]);
+    encode_spirv_inst(&mut w, 21 /* OpTypeInt */, &[8, 32, 1]);
+    encode_spirv_inst(&mut w, 32 /* OpTypePointer */, &[9, 1 /* Input */, 8]);
+    encode_spirv_inst(&mut w, 59 /* OpVariable */, &[9, 10, 1 /* Input */]);
+    encode_spirv_inst(&mut w, 20 /* OpTypeBool */, &[11]);
+    encode_spirv_inst(&mut w, 21 /* OpTypeInt */, &[25, 32, 0]);
+    encode_spirv_inst(&mut w, 30 /* OpTypeStruct */, &[26, 25]);
+    encode_spirv_inst(
+        &mut w,
+        32, /* OpTypePointer */
+        &[27, 9 /* PushConstant */, 26],
+    );
+    encode_spirv_inst(
+        &mut w,
+        59, /* OpVariable */
+        &[27, 28, 9 /* PushConstant */],
+    );
+    encode_spirv_inst(&mut w, 43 /* OpConstant */, &[8, 12, 1]);
+    encode_spirv_inst(&mut w, 43 /* OpConstant */, &[8, 13, 2]);
+    encode_spirv_inst(
+        &mut w,
+        43, /* OpConstant */
+        &[4, 14, (-1.0f32).to_bits()],
+    );
+    encode_spirv_inst(&mut w, 43 /* OpConstant */, &[4, 15, 3.0f32.to_bits()]);
+    encode_spirv_inst(&mut w, 43 /* OpConstant */, &[4, 16, 0.0f32.to_bits()]);
+    encode_spirv_inst(&mut w, 43 /* OpConstant */, &[4, 17, 1.0f32.to_bits()]);
+    encode_spirv_inst(&mut w, 54 /* OpFunction */, &[1, 3, 0, 2]);
+    encode_spirv_inst(&mut w, 248 /* OpLabel */, &[18]);
+    encode_spirv_inst(&mut w, 61 /* OpLoad */, &[8, 19, 10]);
+    encode_spirv_inst(&mut w, 170 /* OpIEqual */, &[11, 20, 19, 12]);
+    encode_spirv_inst(&mut w, 170 /* OpIEqual */, &[11, 21, 19, 13]);
+    encode_spirv_inst(&mut w, 169 /* OpSelect */, &[4, 22, 20, 15, 14]);
+    encode_spirv_inst(&mut w, 169 /* OpSelect */, &[4, 23, 21, 15, 14]);
+    encode_spirv_inst(
+        &mut w,
+        80, /* OpCompositeConstruct */
+        &[5, 24, 22, 23, 16, 17],
+    );
+    encode_spirv_inst(&mut w, 62 /* OpStore */, &[7, 24]);
+    encode_spirv_inst(&mut w, 253 /* OpReturn */, &[]);
+    encode_spirv_inst(&mut w, 56 /* OpFunctionEnd */, &[]);
+    w.into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+/// Build a Vulkan 1.3 SPIR-V fragment shader that intentionally exports `vec4<f32>` at each
+/// `Location 0..outputs.len()` using raw 32-bit float bit patterns (matching `gfx10-spv`
+/// `exp mrtN` emission before per-PSO integer render-target adaptation), plus Gantry's 1-`u32`
+/// `PushConstant` block matching an empty root signature.
+fn build_float_export_frag_spirv(outputs: &[[u32; 4]]) -> Vec<u8> {
+    let mut next_id = 1u32;
+    let mut alloc = || {
+        let id = next_id;
+        next_id += 1;
+        id
+    };
+    let void_ty = alloc();
+    let fn_ty = alloc();
+    let main_fn = alloc();
+    let f32_ty = alloc();
+    let v4f32_ty = alloc();
+    let ptr_out_v4f32 = alloc();
+    let u32_ty = alloc();
+    let pc_struct_ty = alloc();
+    let ptr_pc_struct = alloc();
+    let pc_var = alloc();
+    let label = alloc();
+
+    let mut var_ids = Vec::with_capacity(outputs.len());
+    let mut const_groups = Vec::with_capacity(outputs.len());
+    for &bits in outputs {
+        let var_id = alloc();
+        let c0 = alloc();
+        let c1 = alloc();
+        let c2 = alloc();
+        let c3 = alloc();
+        let cv4 = alloc();
+        var_ids.push(var_id);
+        const_groups.push((var_id, [c0, c1, c2, c3], cv4, bits));
+    }
+
+    let mut w = vec![0x0723_0203u32, 0x0001_0300, 0, next_id, 0];
+    encode_spirv_inst(&mut w, 17 /* OpCapability */, &[1]); // Shader
+    encode_spirv_inst(&mut w, 14 /* OpMemoryModel */, &[0, 1]); // Logical GLSL450
+    let mut ep = vec![4 /* Fragment */, main_fn];
+    ep.extend(encode_spirv_str("main"));
+    ep.extend_from_slice(&var_ids);
+    encode_spirv_inst(&mut w, 15 /* OpEntryPoint */, &ep);
+    encode_spirv_inst(
+        &mut w,
+        16, /* OpExecutionMode */
+        &[main_fn, 7 /* OriginUpperLeft */],
+    );
+    encode_spirv_inst(
+        &mut w,
+        71, /* OpDecorate */
+        &[pc_struct_ty, 2 /* Block */],
+    );
+    encode_spirv_inst(
+        &mut w,
+        72, /* OpMemberDecorate */
+        &[pc_struct_ty, 0, 35 /* Offset */, 0],
+    );
+    for (loc, &var_id) in var_ids.iter().enumerate() {
+        encode_spirv_inst(
+            &mut w,
+            71, /* OpDecorate */
+            &[var_id, 30 /* Location */, loc as u32],
+        );
+    }
+    encode_spirv_inst(&mut w, 19 /* OpTypeVoid */, &[void_ty]);
+    encode_spirv_inst(&mut w, 33 /* OpTypeFunction */, &[fn_ty, void_ty]);
+    encode_spirv_inst(&mut w, 22 /* OpTypeFloat */, &[f32_ty, 32]);
+    encode_spirv_inst(&mut w, 23 /* OpTypeVector */, &[v4f32_ty, f32_ty, 4]);
+    encode_spirv_inst(
+        &mut w,
+        32, /* OpTypePointer */
+        &[ptr_out_v4f32, 3 /* Output */, v4f32_ty],
+    );
+    encode_spirv_inst(&mut w, 21 /* OpTypeInt */, &[u32_ty, 32, 0]);
+    encode_spirv_inst(&mut w, 30 /* OpTypeStruct */, &[pc_struct_ty, u32_ty]);
+    encode_spirv_inst(
+        &mut w,
+        32, /* OpTypePointer */
+        &[ptr_pc_struct, 9 /* PushConstant */, pc_struct_ty],
+    );
+    encode_spirv_inst(
+        &mut w,
+        59, /* OpVariable */
+        &[ptr_pc_struct, pc_var, 9 /* PushConstant */],
+    );
+    for &(var_id, cs, cv4, bits) in &const_groups {
+        for i in 0..4 {
+            encode_spirv_inst(&mut w, 43 /* OpConstant */, &[f32_ty, cs[i], bits[i]]);
+        }
+        encode_spirv_inst(
+            &mut w,
+            44, /* OpConstantComposite */
+            &[v4f32_ty, cv4, cs[0], cs[1], cs[2], cs[3]],
+        );
+        encode_spirv_inst(
+            &mut w,
+            59, /* OpVariable */
+            &[ptr_out_v4f32, var_id, 3 /* Output */],
+        );
+    }
+    encode_spirv_inst(
+        &mut w,
+        54, /* OpFunction */
+        &[void_ty, main_fn, 0, fn_ty],
+    );
+    encode_spirv_inst(&mut w, 248 /* OpLabel */, &[label]);
+    for &(var_id, _, cv4, _) in &const_groups {
+        encode_spirv_inst(&mut w, 62 /* OpStore */, &[var_id, cv4]);
+    }
+    encode_spirv_inst(&mut w, 253 /* OpReturn */, &[]);
+    encode_spirv_inst(&mut w, 56 /* OpFunctionEnd */, &[]);
+    w.into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.3 ICD (run via ci linux-lavapipe or local GPU with --ignored)"]
+fn vk_bridge_integer_rt_fragment_output_adapt_e2e_zero_validation_errors() {
+    use nyxia_d3d12::types::{
+        D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_ROOT_SIGNATURE_VERSION_1_0,
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_INPUT_LAYOUT_DESC,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RECT, D3D12_ROOT_SIGNATURE_DESC,
+        D3D12_VIEWPORT, DXGI_FORMAT, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R32_SINT,
+        DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
+    };
+    use nyxia_d3d12::{ID3DBlob, win64_d3d12_serialize_root_signature};
+
+    let baseline = validation_errors();
+    let ctx = Context::new(true, None, None).expect("Vulkan context with validation");
+    let host: Arc<dyn HostGpu> = Arc::new(VkHost::new(ctx).expect("VkHost"));
+    let adapter_name = host.adapter_info().name.clone();
+    let dev = create_device(Arc::clone(&host));
+
+    const W: u32 = 16;
+    const H: u32 = 16;
+    const ROW_PITCH: u32 = 256; // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
+    const RB_BYTES: u64 = (ROW_PITCH as u64) * (H as u64);
+
+    let vs_spv = build_fullscreen_triangle_vs_spirv();
+
+    // Helper: create PSO with float-exporting fragment SPIR-V, draw full-screen triangle into
+    // `formats`, and read back each render target's raw bytes (`H * ROW_PITCH` per target).
+    let run_case = |formats: &[DXGI_FORMAT], frag_outputs: &[[u32; 4]]| -> Vec<Vec<u8>> {
+        let ps_spv = build_float_export_frag_spirv(frag_outputs);
+        unsafe {
+            let dvt = &*dev.vtbl;
+            let dp = dev.as_void_ptr();
+
+            let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+                num_parameters: 0,
+                p_parameters: std::ptr::null(),
+                num_static_samplers: 0,
+                p_static_samplers: std::ptr::null(),
+                flags: 0,
+            };
+            let mut rs_blob: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                win64_d3d12_serialize_root_signature(
+                    &rs_desc,
+                    D3D_ROOT_SIGNATURE_VERSION_1_0,
+                    &mut rs_blob,
+                    std::ptr::null_mut()
+                ),
+                S_OK
+            );
+            let blob_vt = &*(*(rs_blob as *const ID3DBlob)).vtbl;
+            let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (dvt.create_root_signature)(
+                    dp,
+                    0,
+                    (blob_vt.get_buffer_pointer)(rs_blob),
+                    (blob_vt.get_buffer_size)(rs_blob),
+                    &IID_ID3D12ROOT_SIGNATURE,
+                    &mut rs_ptr
+                ),
+                S_OK
+            );
+            com_release(rs_blob);
+
+            let mut rtv_formats = [0u32; 8];
+            for (i, &fmt) in formats.iter().enumerate() {
+                rtv_formats[i] = fmt;
+            }
+            let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                root_signature: rs_ptr,
+                vs: D3D12_SHADER_BYTECODE {
+                    shader_bytecode: vs_spv.as_ptr() as *const c_void,
+                    byte_length: vs_spv.len(),
+                },
+                ps: D3D12_SHADER_BYTECODE {
+                    shader_bytecode: ps_spv.as_ptr() as *const c_void,
+                    byte_length: ps_spv.len(),
+                },
+                blend_state: Default::default(),
+                sample_mask: u32::MAX,
+                rasterizer_state: Default::default(),
+                depth_stencil_state: Default::default(),
+                input_layout: D3D12_INPUT_LAYOUT_DESC {
+                    input_element_descs: std::ptr::null(),
+                    num_elements: 0,
+                },
+                primitive_topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                num_render_targets: formats.len() as u32,
+                rtv_formats,
+                dsv_format: 0,
+                sample_desc: DXGI_SAMPLE_DESC {
+                    count: 1,
+                    quality: 0,
+                },
+                node_mask: 0,
+                flags: 0,
+            };
+            pso_desc.blend_state.render_target[0].render_target_write_mask = 0xF;
+            pso_desc.rasterizer_state.cull_mode = 1; // D3D12_CULL_MODE_NONE
+
+            let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+            let hr = (dvt.create_graphics_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            );
+            assert_eq!(
+                hr, S_OK,
+                "CreateGraphicsPipelineState failed for formats={formats:?} with hr={hr:#x}"
+            );
+
+            let default_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT);
+            let readback_hp = D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK);
+
+            let mut rtv_heap: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (dvt.create_descriptor_heap)(
+                    dp,
+                    &D3D12_DESCRIPTOR_HEAP_DESC {
+                        ty: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                        num_descriptors: formats.len() as u32,
+                        flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                        node_mask: 0,
+                    },
+                    &IID_ID3D12DESCRIPTOR_HEAP,
+                    &mut rtv_heap
+                ),
+                S_OK
+            );
+            let rtv_vt = &*(*(rtv_heap as *const nyxia_d3d12::heap::ID3D12DescriptorHeap)).vtbl;
+            let rtv_base = (rtv_vt.get_cpu_handle)(rtv_heap);
+            let rtv_inc =
+                (dvt.get_descriptor_handle_increment_size)(dp, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+
+            let mut rt_texs = Vec::with_capacity(formats.len());
+            let mut rb_bufs = Vec::with_capacity(formats.len());
+            let mut rtv_handles = Vec::with_capacity(formats.len());
+
+            for (i, &fmt) in formats.iter().enumerate() {
+                let mut rt_tex: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    (dvt.create_committed_resource)(
+                        dp,
+                        &default_hp,
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC::texture_2d(
+                            fmt,
+                            u64::from(W),
+                            H,
+                            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        ),
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        std::ptr::null(),
+                        &IID_ID3D12RESOURCE,
+                        &mut rt_tex
+                    ),
+                    S_OK
+                );
+                let mut rb_buf: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    (dvt.create_committed_resource)(
+                        dp,
+                        &readback_hp,
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC::buffer(RB_BYTES, 0),
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        std::ptr::null(),
+                        &IID_ID3D12RESOURCE,
+                        &mut rb_buf
+                    ),
+                    S_OK
+                );
+                let mut h = rtv_base;
+                h.ptr = h.ptr.wrapping_add(i * (rtv_inc as usize));
+                (dvt.create_render_target_view)(dp, rt_tex, std::ptr::null(), h);
+                rt_texs.push(rt_tex);
+                rb_bufs.push(rb_buf);
+                rtv_handles.push(h);
+            }
+
+            let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (dvt.create_command_queue)(
+                    dp,
+                    &D3D12_COMMAND_QUEUE_DESC {
+                        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    },
+                    &IID_ID3D12COMMAND_QUEUE,
+                    &mut queue_ptr
+                ),
+                S_OK
+            );
+            let mut alloc_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (dvt.create_command_allocator)(
+                    dp,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &IID_ID3D12COMMAND_ALLOCATOR,
+                    &mut alloc_ptr
+                ),
+                S_OK
+            );
+            let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (dvt.create_command_list)(
+                    dp,
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    alloc_ptr,
+                    pso_ptr,
+                    &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                    &mut cl_ptr
+                ),
+                S_OK
+            );
+            let mut fence_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (dvt.create_fence)(
+                    dp,
+                    0,
+                    D3D12_FENCE_FLAG_NONE,
+                    &IID_ID3D12FENCE,
+                    &mut fence_ptr
+                ),
+                S_OK
+            );
+
+            let cl_vt =
+                &*(*(cl_ptr as *const nyxia_d3d12::cmdlist::ID3D12GraphicsCommandList)).vtbl;
+            let vp = D3D12_VIEWPORT {
+                top_left_x: 0.0,
+                top_left_y: 0.0,
+                width: W as f32,
+                height: H as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let sc = D3D12_RECT {
+                left: 0,
+                top: 0,
+                right: W as i32,
+                bottom: H as i32,
+            };
+            (cl_vt.rs_set_viewports)(cl_ptr, 1, &vp);
+            (cl_vt.rs_set_scissor_rects)(cl_ptr, 1, &sc);
+            (cl_vt.set_graphics_root_signature)(cl_ptr, rs_ptr);
+            (cl_vt.om_set_render_targets)(
+                cl_ptr,
+                rtv_handles.len() as u32,
+                rtv_handles.as_ptr(),
+                0,
+                std::ptr::null(),
+            );
+            let zero_clear = [0.0f32; 4];
+            for &h in &rtv_handles {
+                (cl_vt.clear_render_target_view)(cl_ptr, h, &zero_clear, 0, std::ptr::null());
+            }
+            (cl_vt.ia_set_primitive_topology)(cl_ptr, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            (cl_vt.draw_instanced)(cl_ptr, 3, 1, 0, 0);
+
+            for (i, (&rt_tex, &rb_buf)) in rt_texs.iter().zip(&rb_bufs).enumerate() {
+                let barrier = D3D12_RESOURCE_BARRIER::transition(
+                    rt_tex,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                );
+                (cl_vt.resource_barrier)(cl_ptr, 1, &barrier);
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION::subresource(rt_tex, 0);
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION::placed_footprint(
+                    rb_buf,
+                    D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        offset: 0,
+                        format: formats[i],
+                        width: W,
+                        height: H,
+                        depth: 1,
+                        row_pitch: ROW_PITCH,
+                    },
+                );
+                (cl_vt.copy_texture_region)(cl_ptr, &dst_loc, 0, 0, 0, &src_loc, std::ptr::null());
+            }
+            assert_eq!((cl_vt.close)(cl_ptr), S_OK);
+
+            let q_vt = &*(*(queue_ptr as *const nyxia_d3d12::queue::ID3D12CommandQueue)).vtbl;
+            let lists = [cl_ptr];
+            (q_vt.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+            assert_eq!((q_vt.signal)(queue_ptr, fence_ptr, 1), S_OK);
+            let f_vt = &*(*(fence_ptr as *const nyxia_d3d12::fence::ID3D12Fence)).vtbl;
+            assert_eq!(
+                (f_vt.set_event_on_completion)(fence_ptr, 1, std::ptr::null_mut()),
+                S_OK
+            );
+
+            let mut results = Vec::with_capacity(rb_bufs.len());
+            for &rb_buf in &rb_bufs {
+                let rb_vt = &*(*(rb_buf as *const nyxia_d3d12::resource::ID3D12Resource)).vtbl;
+                let mut mapped: *mut c_void = std::ptr::null_mut();
+                assert_eq!((rb_vt.map)(rb_buf, 0, std::ptr::null(), &mut mapped), S_OK);
+                let mut bytes = vec![0u8; RB_BYTES as usize];
+                std::ptr::copy_nonoverlapping(
+                    mapped as *const u8,
+                    bytes.as_mut_ptr(),
+                    RB_BYTES as usize,
+                );
+                (rb_vt.unmap)(rb_buf, 0, std::ptr::null());
+                results.push(bytes);
+            }
+
+            com_release(fence_ptr);
+            com_release(cl_ptr);
+            com_release(alloc_ptr);
+            com_release(queue_ptr);
+            for p in rb_bufs {
+                com_release(p);
+            }
+            for p in rt_texs {
+                com_release(p);
+            }
+            com_release(rtv_heap);
+            com_release(pso_ptr);
+            com_release(rs_ptr);
+            results
+        }
+    };
+
+    // 1. Single R32Uint target: exact 32-bit bitcasted pattern preserved.
+    const EXPECTED_U32: u32 = 0x4123_4567;
+    let r32u = run_case(&[DXGI_FORMAT_R32_UINT], &[[EXPECTED_U32, 0, 0, 0]]);
+    for y in 0..H as usize {
+        for x in 0..W as usize {
+            let off = y * ROW_PITCH as usize + x * 4;
+            let got = u32::from_le_bytes(r32u[0][off..off + 4].try_into().unwrap());
+            assert_eq!(got, EXPECTED_U32, "R32Uint pixel ({x},{y}) mismatch");
+        }
+    }
+
+    // 2. Single R32Sint target: negative 32-bit signed bit pattern preserved.
+    const EXPECTED_I32_BITS: u32 = 0xC123_4567;
+    let r32s = run_case(&[DXGI_FORMAT_R32_SINT], &[[EXPECTED_I32_BITS, 0, 0, 0]]);
+    for y in 0..H as usize {
+        for x in 0..W as usize {
+            let off = y * ROW_PITCH as usize + x * 4;
+            let got = i32::from_le_bytes(r32s[0][off..off + 4].try_into().unwrap());
+            assert_eq!(
+                got, EXPECTED_I32_BITS as i32,
+                "R32Sint pixel ({x},{y}) mismatch"
+            );
+        }
+    }
+
+    // 3. Single R8Uint target: in-range integer bit pattern `0x0000_00A5` (165) exported
+    //    through `vec4<f32>` and bitcasted to 32-bit `uvec4` preserves the exact 8-bit value
+    //    `0xA5` across hardware and software Vulkan implementations (values > 255 are
+    //    implementation-defined in Vulkan, e.g. clamped to 255 on AMD hardware).
+    const EXPECTED_R8_BITS: u32 = 0x0000_00A5;
+    let r8u = run_case(&[DXGI_FORMAT_R8_UINT], &[[EXPECTED_R8_BITS, 0, 0, 0]]);
+    for y in 0..H as usize {
+        for x in 0..W as usize {
+            let off = y * ROW_PITCH as usize + x;
+            assert_eq!(
+                r8u[0][off], 0xA5,
+                "R8Uint pixel ({x},{y}) expected exact bitcasted u8 value 0xA5"
+            );
+        }
+    }
+
+    // 4. Mixed MRT `[R8G8B8A8Unorm, R32Uint]`: slot 0 stays float (green), slot 1 bitcasts.
+    const EXPECTED_MRT_U32: u32 = 0x4155_AA33;
+    let mrt = run_case(
+        &[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT],
+        &[
+            [
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+            ],
+            [EXPECTED_MRT_U32, 0, 0, 0],
+        ],
+    );
+    for y in 0..H as usize {
+        for x in 0..W as usize {
+            let off = y * ROW_PITCH as usize + x * 4;
+            let got_rgba = &mrt[0][off..off + 4];
+            assert_eq!(
+                got_rgba,
+                &[0u8, 255, 0, 255],
+                "MRT RT0 R8G8B8A8Unorm pixel ({x},{y}) mismatch"
+            );
+            let got_u32 = u32::from_le_bytes(mrt[1][off..off + 4].try_into().unwrap());
+            assert_eq!(
+                got_u32, EXPECTED_MRT_U32,
+                "MRT RT1 R32Uint pixel ({x},{y}) mismatch"
+            );
+        }
+    }
+
+    drop(dev);
+    drop(host);
+    let errs = validation_errors().saturating_sub(baseline);
+    println!(
+        "vk_bridge_integer_rt_fragment_output_adapt_e2e PASS: adapter={adapter_name} | validation_errors={errs}"
+    );
+    assert_eq!(errs, 0, "expected 0 Vulkan validation errors, got {errs}");
+}

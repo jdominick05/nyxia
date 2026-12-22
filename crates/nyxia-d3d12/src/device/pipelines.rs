@@ -1099,6 +1099,14 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             }
         };
 
+    let ps_words = match crate::spirv_rt_adapt::adapt_fragment_outputs_for_render_targets(
+        &ps_words,
+        &render_targets,
+    ) {
+        std::borrow::Cow::Borrowed(_) => ps_words,
+        std::borrow::Cow::Owned(adapted) => Arc::new(adapted),
+    };
+
     let pipe_desc = GraphicsPipelineDesc {
         root_signature: effective_root_signature,
         vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&vs_words), "main"),
@@ -1112,13 +1120,13 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         sample_count,
     };
 
-    let id = match create_host_graphics_pipeline(
+    let created = match create_host_graphics_pipeline(
         dev.state.host.as_ref(),
         &pipe_desc,
         vs_subgroup_size,
         ps_subgroup_size,
     ) {
-        Ok(id) => id,
+        Ok(created) => created,
         Err(err) => {
             if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us)
             {
@@ -1184,7 +1192,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         });
     }
     let mut variants = HashMap::new();
-    variants.insert(base_topology, id);
+    variants.insert(base_topology, created.id);
     let template = GraphicsPipelineTemplate {
         root_signature: effective_root_signature,
         augmented_root_signature,
@@ -1198,7 +1206,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         raster,
         sample_count,
         base_topology,
-        vertex_subgroup_size: vs_subgroup_size,
+        vertex_subgroup_size: Mutex::new(created.effective_vertex_subgroup_size),
         fragment_subgroup_size: ps_subgroup_size,
         variants: Mutex::new(variants),
     };
@@ -1853,4 +1861,608 @@ pub(crate) unsafe extern "win64" fn dev_create_pipeline_state(
     );
     hr
 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::com::{IID_ID3D12PIPELINE_STATE, IID_ID3D12ROOT_SIGNATURE, S_OK};
+    use crate::create_device;
+    use crate::pipeline::PipelineKind;
+    use crate::shader::{NyxsExport, NyxsExportTarget, NyxsShaderPackage};
+    use crate::types::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_UINT};
+    use gantry_host_api::command::{
+        Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+        DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+        ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    };
+    use gantry_host_api::descriptor::{
+        Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+    };
+    use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::pipeline::{GraphicsPipelineDescEx, PrimitiveTopology, RootSignatureDesc};
+    use gantry_host_api::resource::{
+        BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, TextureDesc, TextureViewDesc,
+    };
+    use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+    use gantry_host_api::{
+        BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuError, GpuResult,
+        GraphicsPipelineId, HeapId, HostGpu, SwapchainId, TextureId, TextureViewId,
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedGfxCall {
+        is_ex: bool,
+        topology: PrimitiveTopology,
+        vertex_subgroup_size: Option<u32>,
+        fragment_subgroup_size: Option<u32>,
+        ps_words: Vec<u32>,
+    }
+
+    struct PipelineRecordingHost {
+        inner: MockHost,
+        reject_vs_subgroup: bool,
+        calls: Mutex<Vec<RecordedGfxCall>>,
+    }
+
+    impl PipelineRecordingHost {
+        fn new(reject_vs_subgroup: bool) -> Self {
+            Self {
+                inner: MockHost::new(),
+                reject_vs_subgroup,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_calls(&self) -> Vec<RecordedGfxCall> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+    }
+
+    fn extract_spirv_words(code: ShaderCode<'_>) -> Vec<u32> {
+        match code {
+            ShaderCode::Spirv(w) => w.to_vec(),
+            ShaderCode::Dxil(_) => Vec::new(),
+        }
+    }
+
+    impl HostGpu for PipelineRecordingHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, root: RootSignatureId) {
+            self.inner.destroy_root_signature(root);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.calls.lock().unwrap().push(RecordedGfxCall {
+                is_ex: false,
+                topology: desc.topology,
+                vertex_subgroup_size: None,
+                fragment_subgroup_size: None,
+                ps_words: extract_spirv_words(desc.fragment.code),
+            });
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn create_graphics_pipeline_ex(
+            &self,
+            desc: &GraphicsPipelineDescEx<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.calls.lock().unwrap().push(RecordedGfxCall {
+                is_ex: true,
+                topology: desc.base.topology,
+                vertex_subgroup_size: desc.vertex_subgroup_size,
+                fragment_subgroup_size: desc.fragment_subgroup_size,
+                ps_words: extract_spirv_words(desc.base.fragment.code),
+            });
+            if self.reject_vs_subgroup && desc.vertex_subgroup_size.is_some() {
+                return Err(GpuError::Unsupported("subgroup size"));
+            }
+            self.inner.create_graphics_pipeline(&desc.base)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(
+            &self,
+            list: CommandListId,
+            constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_root_constants(list, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            list: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+        fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+            self.inner.create_heap(desc)
+        }
+        fn destroy_heap(&self, heap: HeapId) {
+            self.inner.destroy_heap(heap);
+        }
+        fn create_placed_buffer(
+            &self,
+            heap: HeapId,
+            offset: u64,
+            desc: &BufferDesc,
+        ) -> GpuResult<BufferId> {
+            self.inner.create_placed_buffer(heap, offset, desc)
+        }
+        fn create_placed_texture(
+            &self,
+            heap: HeapId,
+            offset: u64,
+            desc: &TextureDesc,
+        ) -> GpuResult<TextureId> {
+            self.inner.create_placed_texture(heap, offset, desc)
+        }
+    }
+
+    #[test]
+    fn create_graphics_pso_adapts_int_rt_and_persists_vs_subgroup_fallback_on_template() {
+        let host = Arc::new(PipelineRecordingHost::new(true));
+        let dyn_host: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let dev = create_device(Arc::clone(&dyn_host));
+        let dvt = unsafe { &*dev.vtbl };
+        let dp = dev.as_void_ptr();
+
+        let nyrs = NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+        }
+        .encode();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_root_signature)(
+                    dp,
+                    0,
+                    nyrs.as_ptr() as *const c_void,
+                    nyrs.len(),
+                    &IID_ID3D12ROOT_SIGNATURE,
+                    &mut rs_ptr,
+                )
+            },
+            S_OK
+        );
+
+        let wave64_vs_words: [u32; 7] = [
+            0x7D88_0084, // v_cmp_gt_u32 vcc, 4, v0
+            0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+            0x8A82_6A00, // s_andn2_b64 s[2:3], s[0:1], vcc
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0x7E04_0281, // v_mov_b32 v2, 1
+            0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+            0xBF81_0000, // s_endpgm
+        ];
+        // Wave64 PS ISA with real GFX10 `exp mrt0` (float RT0) and `exp mrt1` (uint RT1).
+        let wave64_ps_words: [u32; 12] = [
+            0x7D88_0084, // v_cmp_gt_u32 vcc, 4, v0
+            0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+            0x8A82_6A00, // s_andn2_b64 s[2:3], s[0:1], vcc
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0x7E04_0281, // v_mov_b32 v2, 1
+            0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
+            0xF800_000F, // exp mrt0 v0, v0, v0, v0 (target=0, en=0xF)
+            0x0000_0000,
+            0xF800_081F, // exp mrt1 v2, v0, v0, v0 done (target=1, en=0xF, done=1)
+            0x0000_0002,
+            0xBF81_0000, // s_endpgm
+        ];
+        let vs_code: Vec<u8> = wave64_vs_words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let ps_code: Vec<u8> = wave64_ps_words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let vs_nyxs = NyxsShaderPackage {
+            stage: ShaderStage::Vertex,
+            workgroup: [1, 1, 1],
+            code: vs_code,
+            inputs: Vec::new(),
+            exports: vec![NyxsExport {
+                block: 0,
+                inst: 0,
+                target: NyxsExportTarget::Position(0),
+                vgprs: [0, 0, 0, 0],
+                done: true,
+                compressed: false,
+            }],
+            root_shapes: Vec::new(),
+            sgpr_bindings: Vec::new(),
+            initialized_sgprs: None,
+            lds_dwords: 0,
+            wave64: true,
+            has_static_samplers: false,
+        }
+        .encode();
+        let ps_nyxs = NyxsShaderPackage {
+            stage: ShaderStage::Fragment,
+            workgroup: [1, 1, 1],
+            code: ps_code,
+            inputs: Vec::new(),
+            exports: vec![
+                NyxsExport {
+                    block: 0,
+                    inst: 0,
+                    target: NyxsExportTarget::Color(0),
+                    vgprs: [0, 0, 0, 0],
+                    done: false,
+                    compressed: false,
+                },
+                NyxsExport {
+                    block: 0,
+                    inst: 0,
+                    target: NyxsExportTarget::Color(1),
+                    vgprs: [2, 0, 0, 0],
+                    done: true,
+                    compressed: false,
+                },
+            ],
+            root_shapes: Vec::new(),
+            sgpr_bindings: Vec::new(),
+            initialized_sgprs: None,
+            lds_dwords: 0,
+            wave64: true,
+            has_static_samplers: false,
+        }
+        .encode();
+
+        let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            vs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: vs_nyxs.as_ptr() as *const c_void,
+                byte_length: vs_nyxs.len(),
+            },
+            ps: D3D12_SHADER_BYTECODE {
+                shader_bytecode: ps_nyxs.as_ptr() as *const c_void,
+                byte_length: ps_nyxs.len(),
+            },
+            blend_state: D3D12_BLEND_DESC::default(),
+            sample_mask: u32::MAX,
+            rasterizer_state: D3D12_RASTERIZER_DESC::default(),
+            depth_stencil_state: D3D12_DEPTH_STENCIL_DESC::default(),
+            input_layout: D3D12_INPUT_LAYOUT_DESC {
+                input_element_descs: std::ptr::null(),
+                num_elements: 0,
+            },
+            primitive_topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            num_render_targets: 2,
+            rtv_formats: [
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_FORMAT_R32_UINT,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            dsv_format: DXGI_FORMAT_UNKNOWN,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            node_mask: 0,
+            flags: 0,
+        };
+
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            (dvt.create_graphics_pipeline_state)(
+                dp,
+                &pso_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut pso_ptr,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert!(!pso_ptr.is_null());
+
+        // Initial creation tried (Some(64), Some(64)), hit Unsupported("subgroup size"),
+        // and retried once with (None, Some(64)).
+        let calls = host.take_calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].is_ex);
+        assert_eq!(calls[0].vertex_subgroup_size, Some(64));
+        assert_eq!(calls[0].fragment_subgroup_size, Some(64));
+        assert!(calls[1].is_ex);
+        assert_eq!(calls[1].vertex_subgroup_size, None);
+        assert_eq!(calls[1].fragment_subgroup_size, Some(64));
+
+        // Verify the PS SPIR-V passed to the host was adapted (contains OpBitcast for RT1)
+        // and cached identically on GraphicsPipelineTemplate for lazy topology variants.
+        let has_op_bitcast = |words: &[u32]| {
+            let mut at = 5usize;
+            while at < words.len() {
+                let wc = (words[at] >> 16) as usize;
+                let op = words[at] & 0xFFFF;
+                if op == 124 {
+                    return true;
+                }
+                at += wc.max(1);
+            }
+            false
+        };
+        assert!(
+            has_op_bitcast(&calls[1].ps_words),
+            "expected adapted PS SPIR-V to contain OpBitcast for RT1 R32Uint"
+        );
+
+        let pso_obj = unsafe { &*(pso_ptr as *const ID3D12PipelineState) };
+        let PipelineKind::Graphics(tmpl) = &pso_obj.state.kind else {
+            panic!("expected graphics pipeline");
+        };
+        assert_eq!(tmpl.effective_vertex_subgroup_size(), None);
+        assert_eq!(tmpl.fragment_subgroup_size, Some(64));
+        assert_eq!(tmpl.ps_words.as_slice(), calls[1].ps_words.as_slice());
+
+        // Lazy topology variant must reuse BOTH the adapted PS words and persisted `None`
+        // vertex subgroup size (1 host call, no repeated failing attempt).
+        tmpl.get_or_create(dyn_host.as_ref(), PrimitiveTopology::TriangleStrip)
+            .expect("lazy strip variant");
+        let lazy_calls = host.take_calls();
+        assert_eq!(lazy_calls.len(), 1);
+        assert!(lazy_calls[0].is_ex);
+        assert_eq!(lazy_calls[0].topology, PrimitiveTopology::TriangleStrip);
+        assert_eq!(lazy_calls[0].vertex_subgroup_size, None);
+        assert_eq!(lazy_calls[0].fragment_subgroup_size, Some(64));
+        assert_eq!(lazy_calls[0].ps_words, calls[1].ps_words);
+
+        unsafe {
+            let pso_vt = &*(*(pso_ptr as *const ID3D12PipelineState)).vtbl;
+            (pso_vt.unknown.release)(pso_ptr);
+            let rs_vt = &*(*(rs_ptr as *const ID3D12RootSignature)).vtbl;
+            (rs_vt.unknown.release)(rs_ptr);
+        }
+    }
 }

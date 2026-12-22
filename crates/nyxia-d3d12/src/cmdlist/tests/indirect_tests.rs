@@ -629,7 +629,7 @@ fn make_mock_graphics_pso(
         depth_format: None,
         sample_count: 1,
         base_topology: PrimitiveTopology::TriangleList,
-        vertex_subgroup_size: None,
+        vertex_subgroup_size: Mutex::new(None),
         fragment_subgroup_size: None,
         variants: Mutex::new(std::collections::HashMap::new()),
     };

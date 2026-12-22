@@ -9,12 +9,15 @@ use gantry_host_api::pipeline::{
     RenderTargetState, ShaderCode, ShaderDesc, ShaderStage, VertexElement,
 };
 use gantry_host_api::resource::Format;
-use gantry_host_api::{ComputePipelineId, GpuResult, GraphicsPipelineId, HostGpu, RootSignatureId};
+use gantry_host_api::{
+    ComputePipelineId, GpuError, GpuResult, GraphicsPipelineId, HostGpu, RootSignatureId,
+};
 
 use crate::com::{
     ComImpl, ComObject, ComPtr, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT,
     IID_ID3D12PAGEABLE, IID_ID3D12PIPELINE_STATE, IUnknownVtbl, S_OK, unknown_vtbl,
 };
+use crate::trace::{record_vertex_subgroup_fallback, trace_pso_vertex_subgroup_fallback};
 
 /// `ID3D12PipelineState` Win64 COM vtable.
 #[repr(C)]
@@ -102,36 +105,101 @@ pub struct GraphicsPipelineTemplate {
     pub sample_count: u32,
     /// Default topology from `PrimitiveTopologyType`.
     pub base_topology: PrimitiveTopology,
-    /// Required subgroup size for the vertex stage, if any.
-    pub vertex_subgroup_size: Option<u32>,
+    /// Effective required subgroup size for the vertex stage, if any.
+    ///
+    /// Stored behind a [`Mutex`] so lazy topology variants in
+    /// [`GraphicsPipelineTemplate::get_or_create`] persist a fallback to `None`
+    /// without repeatedly retrying an unsupported vertex subgroup-size request.
+    pub vertex_subgroup_size: Mutex<Option<u32>>,
     /// Required subgroup size for the fragment stage, if any.
     pub fragment_subgroup_size: Option<u32>,
     /// Cached per-topology Gantry `GraphicsPipelineId`s.
     pub variants: Mutex<HashMap<PrimitiveTopology, GraphicsPipelineId>>,
 }
 
+/// Outcome of [`create_host_graphics_pipeline`], carrying the effective vertex
+/// subgroup size accepted by the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CreatedGraphicsPipeline {
+    /// Newly created host graphics pipeline handle.
+    pub(crate) id: GraphicsPipelineId,
+    /// Effective vertex-stage subgroup size accepted by the host (`None` when
+    /// none was requested or when the unsupported-subgroup-size fallback dropped it).
+    pub(crate) effective_vertex_subgroup_size: Option<u32>,
+    /// `true` when the initial extended creation returned
+    /// `GpuError::Unsupported("subgroup size")` and succeeded on retry without
+    /// `vertex_subgroup_size`.
+    pub(crate) vertex_subgroup_fallback_used: bool,
+}
+
 /// Create a host graphics pipeline, using [`HostGpu::create_graphics_pipeline_ex`]
 /// only when at least one stage requests an explicit subgroup size.
+///
+/// When `vertex_subgroup_size` is `Some(req)` and the host returns
+/// `GpuError::Unsupported("subgroup size")` (for example, Vulkan drivers whose
+/// `requiredSubgroupSizeStages` omits `VK_SHADER_STAGE_VERTEX_BIT`), this retries
+/// once with `vertex_subgroup_size = None` while keeping `fragment_subgroup_size`
+/// untouched. Other error strings and fragment-only subgroup requests never fall
+/// back.
+///
+/// Semantic tradeoff: dropping `vertex_subgroup_size` allows Wave32-compiled
+/// vertex shaders to run at the host's default subgroup width. This is safe for
+/// wave-width-independent vertex work; fallback occurrences are counted via
+/// [`record_vertex_subgroup_fallback`] and trace-logged (capped, address-free)
+/// so regressions in wave-width detection remain observable.
 pub(crate) fn create_host_graphics_pipeline(
     host: &dyn HostGpu,
     desc: &GraphicsPipelineDesc<'_>,
     vertex_subgroup_size: Option<u32>,
     fragment_subgroup_size: Option<u32>,
-) -> GpuResult<GraphicsPipelineId> {
-    if vertex_subgroup_size.is_none() && fragment_subgroup_size.is_none() {
-        return host.create_graphics_pipeline(desc);
+) -> GpuResult<CreatedGraphicsPipeline> {
+    let attempt = |vs_sg: Option<u32>, ps_sg: Option<u32>| -> GpuResult<GraphicsPipelineId> {
+        if vs_sg.is_none() && ps_sg.is_none() {
+            return host.create_graphics_pipeline(desc);
+        }
+        let mut ex = GraphicsPipelineDescEx::new(*desc);
+        if let Some(size) = vs_sg {
+            ex = ex.with_vertex_subgroup_size(size);
+        }
+        if let Some(size) = ps_sg {
+            ex = ex.with_fragment_subgroup_size(size);
+        }
+        host.create_graphics_pipeline_ex(&ex)
+    };
+
+    match attempt(vertex_subgroup_size, fragment_subgroup_size) {
+        Ok(id) => Ok(CreatedGraphicsPipeline {
+            id,
+            effective_vertex_subgroup_size: vertex_subgroup_size,
+            vertex_subgroup_fallback_used: false,
+        }),
+        Err(GpuError::Unsupported("subgroup size")) if vertex_subgroup_size.is_some() => {
+            // Retry once with `vertex_subgroup_size = None`, preserving
+            // `fragment_subgroup_size` untouched.
+            let requested_vs_sg = vertex_subgroup_size.unwrap_or(0);
+            let id = attempt(None, fragment_subgroup_size)?;
+            let count = record_vertex_subgroup_fallback();
+            trace_pso_vertex_subgroup_fallback(requested_vs_sg, fragment_subgroup_size, count);
+            Ok(CreatedGraphicsPipeline {
+                id,
+                effective_vertex_subgroup_size: None,
+                vertex_subgroup_fallback_used: true,
+            })
+        }
+        Err(err) => Err(err),
     }
-    let mut ex = GraphicsPipelineDescEx::new(*desc);
-    if let Some(size) = vertex_subgroup_size {
-        ex = ex.with_vertex_subgroup_size(size);
-    }
-    if let Some(size) = fragment_subgroup_size {
-        ex = ex.with_fragment_subgroup_size(size);
-    }
-    host.create_graphics_pipeline_ex(&ex)
 }
 
 impl GraphicsPipelineTemplate {
+    /// Return the currently effective vertex-stage subgroup size for this template.
+    #[must_use]
+    pub fn effective_vertex_subgroup_size(&self) -> Option<u32> {
+        *self
+            .vertex_subgroup_size
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Resolve or lazily compile a `GraphicsPipelineId` for `topology`.
     pub fn get_or_create(
         &self,
@@ -142,6 +210,10 @@ impl GraphicsPipelineTemplate {
         if let Some(&id) = guard.get(&topology) {
             return Ok(id);
         }
+        let vs_sg = *self
+            .vertex_subgroup_size
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let desc = GraphicsPipelineDesc {
             root_signature: self.root_signature,
             vertex: ShaderDesc::new(
@@ -162,14 +234,16 @@ impl GraphicsPipelineTemplate {
             raster: self.raster,
             sample_count: self.sample_count,
         };
-        let id = create_host_graphics_pipeline(
-            host,
-            &desc,
-            self.vertex_subgroup_size,
-            self.fragment_subgroup_size,
-        )?;
-        guard.insert(topology, id);
-        Ok(id)
+        let created =
+            create_host_graphics_pipeline(host, &desc, vs_sg, self.fragment_subgroup_size)?;
+        if created.effective_vertex_subgroup_size != vs_sg {
+            *self
+                .vertex_subgroup_size
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = created.effective_vertex_subgroup_size;
+        }
+        guard.insert(topology, created.id);
+        Ok(created.id)
     }
 }
 
@@ -354,9 +428,12 @@ mod tests {
         },
     }
 
+    type ExPipelineRule = Box<dyn Fn(&GraphicsPipelineDescEx<'_>) -> Option<GpuError> + Send>;
+
     struct RecordingPipelineHost {
         inner: MockHost,
         calls: Mutex<Vec<RecordedCreateCall>>,
+        fail_ex_with: Mutex<Option<ExPipelineRule>>,
     }
 
     impl RecordingPipelineHost {
@@ -364,6 +441,17 @@ mod tests {
             Self {
                 inner: MockHost::new(),
                 calls: Mutex::new(Vec::new()),
+                fail_ex_with: Mutex::new(None),
+            }
+        }
+
+        fn with_ex_rule(
+            rule: impl Fn(&GraphicsPipelineDescEx<'_>) -> Option<GpuError> + Send + 'static,
+        ) -> Self {
+            Self {
+                inner: MockHost::new(),
+                calls: Mutex::new(Vec::new()),
+                fail_ex_with: Mutex::new(Some(Box::new(rule))),
             }
         }
 
@@ -467,6 +555,11 @@ mod tests {
                 vertex_subgroup_size: desc.vertex_subgroup_size,
                 fragment_subgroup_size: desc.fragment_subgroup_size,
             });
+            if let Some(rule) = self.fail_ex_with.lock().unwrap().as_ref()
+                && let Some(err) = rule(desc)
+            {
+                return Err(err);
+            }
             self.inner.create_graphics_pipeline(&desc.base)
         }
         fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
@@ -701,10 +794,19 @@ mod tests {
             sample_count: 1,
         };
 
-        create_host_graphics_pipeline(&host, &base, None, None).expect("plain");
-        create_host_graphics_pipeline(&host, &base, Some(64), None).expect("vs only");
-        create_host_graphics_pipeline(&host, &base, None, Some(32)).expect("ps only");
-        create_host_graphics_pipeline(&host, &base, Some(64), Some(64)).expect("both");
+        let c0 = create_host_graphics_pipeline(&host, &base, None, None).expect("plain");
+        let c1 = create_host_graphics_pipeline(&host, &base, Some(64), None).expect("vs only");
+        let c2 = create_host_graphics_pipeline(&host, &base, None, Some(32)).expect("ps only");
+        let c3 = create_host_graphics_pipeline(&host, &base, Some(64), Some(64)).expect("both");
+
+        assert_eq!(c0.effective_vertex_subgroup_size, None);
+        assert!(!c0.vertex_subgroup_fallback_used);
+        assert_eq!(c1.effective_vertex_subgroup_size, Some(64));
+        assert!(!c1.vertex_subgroup_fallback_used);
+        assert_eq!(c2.effective_vertex_subgroup_size, None);
+        assert!(!c2.vertex_subgroup_fallback_used);
+        assert_eq!(c3.effective_vertex_subgroup_size, Some(64));
+        assert!(!c3.vertex_subgroup_fallback_used);
 
         assert_eq!(
             host.take_calls(),
@@ -749,7 +851,7 @@ mod tests {
             raster: RasterState::default(),
             sample_count: 1,
             base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: Some(64),
+            vertex_subgroup_size: Mutex::new(Some(64)),
             fragment_subgroup_size: Some(32),
             augmented_root_signature: None,
             variants: Mutex::new(HashMap::new()),
@@ -762,6 +864,7 @@ mod tests {
             .get_or_create(&host, PrimitiveTopology::TriangleStrip)
             .expect("cached strip variant");
         assert_eq!(strip_id, strip_id_cached);
+        assert_eq!(tmpl.effective_vertex_subgroup_size(), Some(64));
         assert_eq!(
             host.take_calls(),
             vec![RecordedCreateCall::Ex {
@@ -783,7 +886,7 @@ mod tests {
             raster: RasterState::default(),
             sample_count: 1,
             base_topology: PrimitiveTopology::TriangleList,
-            vertex_subgroup_size: None,
+            vertex_subgroup_size: Mutex::new(None),
             fragment_subgroup_size: None,
             augmented_root_signature: None,
             variants: Mutex::new(HashMap::new()),
@@ -797,5 +900,266 @@ mod tests {
                 topology: PrimitiveTopology::LineList,
             }]
         );
+    }
+
+    #[test]
+    fn vertex_subgroup_fallback_retries_once_preserves_fragment_sg_and_persists_on_template() {
+        use crate::trace::vertex_subgroup_fallback_count;
+
+        // Host rejects any vertex_subgroup_size with Unsupported("subgroup size"), but
+        // accepts fragment_subgroup_size and plain pipelines.
+        let host = RecordingPipelineHost::with_ex_rule(|desc| {
+            if desc.vertex_subgroup_size.is_some() {
+                Some(GpuError::Unsupported("subgroup size"))
+            } else {
+                None
+            }
+        });
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let words = [0x0723_0203u32];
+        let rts = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
+        let base = GraphicsPipelineDesc {
+            root_signature: rs_id,
+            vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&words), "main"),
+            fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&words), "main"),
+            vertices: &[],
+            topology: PrimitiveTopology::TriangleList,
+            render_targets: &rts,
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+        };
+
+        // 1. vs_sg=Some(32), ps_sg=None -> fails Ex, retries Plain, increments counter.
+        let count_before = vertex_subgroup_fallback_count();
+        let created = create_host_graphics_pipeline(&host, &base, Some(32), None)
+            .expect("vs fallback to plain");
+        assert_eq!(created.effective_vertex_subgroup_size, None);
+        assert!(created.vertex_subgroup_fallback_used);
+        assert!(vertex_subgroup_fallback_count() > count_before);
+        assert_eq!(
+            host.take_calls(),
+            vec![
+                RecordedCreateCall::Ex {
+                    topology: PrimitiveTopology::TriangleList,
+                    vertex_subgroup_size: Some(32),
+                    fragment_subgroup_size: None,
+                },
+                RecordedCreateCall::Plain {
+                    topology: PrimitiveTopology::TriangleList,
+                },
+            ]
+        );
+
+        // 2. vs_sg=Some(32), ps_sg=Some(64) -> fails Ex, retries Ex with (None, Some(64)).
+        let created_mixed = create_host_graphics_pipeline(&host, &base, Some(32), Some(64))
+            .expect("vs fallback keeping ps_sg");
+        assert_eq!(created_mixed.effective_vertex_subgroup_size, None);
+        assert!(created_mixed.vertex_subgroup_fallback_used);
+        assert_eq!(
+            host.take_calls(),
+            vec![
+                RecordedCreateCall::Ex {
+                    topology: PrimitiveTopology::TriangleList,
+                    vertex_subgroup_size: Some(32),
+                    fragment_subgroup_size: Some(64),
+                },
+                RecordedCreateCall::Ex {
+                    topology: PrimitiveTopology::TriangleList,
+                    vertex_subgroup_size: None,
+                    fragment_subgroup_size: Some(64),
+                },
+            ]
+        );
+
+        // 3. GraphicsPipelineTemplate::get_or_create persists the fallen-back `None` across
+        //    subsequent topology variants so the failed `Some(32)` request is not repeated.
+        let tmpl = GraphicsPipelineTemplate {
+            root_signature: rs_id,
+            vs_words: Arc::new(vec![0x0723_0203u32]),
+            ps_words: Arc::new(vec![0x0723_0203u32]),
+            vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
+            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: Mutex::new(Some(32)),
+            fragment_subgroup_size: Some(64),
+            augmented_root_signature: None,
+            variants: Mutex::new(HashMap::new()),
+        };
+
+        tmpl.get_or_create(&host, PrimitiveTopology::TriangleStrip)
+            .expect("first lazy variant falls back");
+        assert_eq!(tmpl.effective_vertex_subgroup_size(), None);
+        assert_eq!(
+            host.take_calls(),
+            vec![
+                RecordedCreateCall::Ex {
+                    topology: PrimitiveTopology::TriangleStrip,
+                    vertex_subgroup_size: Some(32),
+                    fragment_subgroup_size: Some(64),
+                },
+                RecordedCreateCall::Ex {
+                    topology: PrimitiveTopology::TriangleStrip,
+                    vertex_subgroup_size: None,
+                    fragment_subgroup_size: Some(64),
+                },
+            ]
+        );
+
+        // Second topology variant must go directly to (None, Some(64)) without retrying Some(32).
+        tmpl.get_or_create(&host, PrimitiveTopology::LineList)
+            .expect("second lazy variant reuses persisted None");
+        assert_eq!(
+            host.take_calls(),
+            vec![RecordedCreateCall::Ex {
+                topology: PrimitiveTopology::LineList,
+                vertex_subgroup_size: None,
+                fragment_subgroup_size: Some(64),
+            }]
+        );
+    }
+
+    #[test]
+    fn vertex_subgroup_fallback_does_not_drop_fragment_sg_or_mask_other_errors() {
+        let words = [0x0723_0203u32];
+        let rts = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
+
+        // A. Host rejects ALL subgroup sizes (including fragment) -> never drops fragment_sg.
+        let reject_all_sg =
+            RecordingPipelineHost::with_ex_rule(|_| Some(GpuError::Unsupported("subgroup size")));
+        let rs_a = reject_all_sg
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let desc_a = GraphicsPipelineDesc {
+            root_signature: rs_a,
+            vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&words), "main"),
+            fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&words), "main"),
+            vertices: &[],
+            topology: PrimitiveTopology::TriangleList,
+            render_targets: &rts,
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+        };
+
+        // Fragment-only subgroup request fails immediately without retry.
+        assert_eq!(
+            create_host_graphics_pipeline(&reject_all_sg, &desc_a, None, Some(32)),
+            Err(GpuError::Unsupported("subgroup size"))
+        );
+        assert_eq!(
+            reject_all_sg.take_calls(),
+            vec![RecordedCreateCall::Ex {
+                topology: PrimitiveTopology::TriangleList,
+                vertex_subgroup_size: None,
+                fragment_subgroup_size: Some(32),
+            }]
+        );
+
+        // Both requested: retries once dropping VS only, still fails and never drops PS.
+        assert_eq!(
+            create_host_graphics_pipeline(&reject_all_sg, &desc_a, Some(32), Some(64)),
+            Err(GpuError::Unsupported("subgroup size"))
+        );
+        assert_eq!(
+            reject_all_sg.take_calls(),
+            vec![
+                RecordedCreateCall::Ex {
+                    topology: PrimitiveTopology::TriangleList,
+                    vertex_subgroup_size: Some(32),
+                    fragment_subgroup_size: Some(64),
+                },
+                RecordedCreateCall::Ex {
+                    topology: PrimitiveTopology::TriangleList,
+                    vertex_subgroup_size: None,
+                    fragment_subgroup_size: Some(64),
+                },
+            ]
+        );
+
+        // B. Unrelated errors never trigger fallback.
+        let other_err_host = RecordingPipelineHost::with_ex_rule(|_| {
+            Some(GpuError::Unsupported("render target output"))
+        });
+        let rs_b = other_err_host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let desc_b = GraphicsPipelineDesc {
+            root_signature: rs_b,
+            ..desc_a
+        };
+        assert_eq!(
+            create_host_graphics_pipeline(&other_err_host, &desc_b, Some(32), None),
+            Err(GpuError::Unsupported("render target output"))
+        );
+        assert_eq!(
+            other_err_host.take_calls(),
+            vec![RecordedCreateCall::Ex {
+                topology: PrimitiveTopology::TriangleList,
+                vertex_subgroup_size: Some(32),
+                fragment_subgroup_size: None,
+            }]
+        );
+
+        let invalid_arg_host = RecordingPipelineHost::with_ex_rule(|_| {
+            Some(GpuError::InvalidArgument("malformed spir-v"))
+        });
+        let rs_c = invalid_arg_host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let desc_c = GraphicsPipelineDesc {
+            root_signature: rs_c,
+            ..desc_a
+        };
+        assert_eq!(
+            create_host_graphics_pipeline(&invalid_arg_host, &desc_c, Some(32), None),
+            Err(GpuError::InvalidArgument("malformed spir-v"))
+        );
+        assert_eq!(invalid_arg_host.take_calls().len(), 1);
+    }
+
+    #[test]
+    fn vertex_subgroup_fallback_trace_is_address_free_and_capped() {
+        use crate::trace::{
+            PSO_VERTEX_SUBGROUP_FALLBACK_TRACE_CAP, emit_pso_vertex_subgroup_fallback_with,
+            format_pso_vertex_subgroup_fallback_trace,
+        };
+        use std::sync::atomic::AtomicU32;
+
+        assert_eq!(
+            format_pso_vertex_subgroup_fallback_trace(32, None, 1),
+            "[nyxia-d3d12] pso_vertex_subgroup_fallback requested_vs_sg=32 ps_sg=none count=1"
+        );
+        assert_eq!(
+            format_pso_vertex_subgroup_fallback_trace(32, Some(64), 7),
+            "[nyxia-d3d12] pso_vertex_subgroup_fallback requested_vs_sg=32 ps_sg=64 count=7"
+        );
+
+        let budget = AtomicU32::new(0);
+        let mut emitted = Vec::new();
+        for i in 1..=(u64::from(PSO_VERTEX_SUBGROUP_FALLBACK_TRACE_CAP) + 5) {
+            let _ = emit_pso_vertex_subgroup_fallback_with(
+                &budget,
+                PSO_VERTEX_SUBGROUP_FALLBACK_TRACE_CAP,
+                32,
+                Some(64),
+                i,
+                |line| emitted.push(line),
+            );
+        }
+        assert_eq!(
+            emitted.len(),
+            PSO_VERTEX_SUBGROUP_FALLBACK_TRACE_CAP as usize
+        );
+        assert!(emitted.iter().all(|l| !l.contains("0x")));
     }
 }
