@@ -429,13 +429,9 @@ pub struct CommandQueueState {
     /// Optional shared Xbox UMA auto-importer used by `UpdatePageMappingsX` to evict
     /// overlapping host-imported slabs before remapping physical pages.
     uma_importer: Option<Arc<UmaAutoImporter>>,
-    /// Optional shared sparse-remapped `MEM_PHYSICAL` reservation set updated by
+    /// Optional shared sparse-remapped `MEM_PHYSICAL` interval set updated by
     /// `UpdatePageMappingsX` before remapping physical pages.
     sparse_reservations: Option<SparseRemappedReservations>,
-    /// Optional guest virtual-allocation query used by `UpdatePageMappingsX` to resolve
-    /// destination `allocation_base`s (falls back to `uma_importer` and
-    /// `D3D12RuntimeContext::current()`).
-    virtual_allocation_query: Option<VirtualAllocationQueryCallback>,
     /// Lazily initialized synchronous texture readback context.
     sync_readback: Mutex<Option<StagingReadback>>,
     /// Lazily initialized async 2-slot readback ring shared weakly with the sink flusher.
@@ -690,22 +686,6 @@ impl CommandQueueState {
             return per_queue;
         }
         D3D12RuntimeContext::current().and_then(|ctx| ctx.xbox_vm_mapper.clone())
-    }
-
-    pub(super) fn resolve_virtual_allocation_query(
-        &self,
-    ) -> Option<VirtualAllocationQueryCallback> {
-        if let Some(query) = self.virtual_allocation_query.as_ref() {
-            return Some(Arc::clone(query));
-        }
-        if let Some(query) = self
-            .uma_importer
-            .as_ref()
-            .and_then(|uma| uma.virtual_allocation_query())
-        {
-            return Some(Arc::clone(query));
-        }
-        D3D12RuntimeContext::current().and_then(|ctx| ctx.virtual_allocation_query.clone())
     }
 
     pub(super) fn resolve_sparse_reservations(&self) -> Option<&SparseRemappedReservations> {
@@ -1137,7 +1117,7 @@ pub(crate) fn new_command_queue_for_device(
     origin: DeviceOrigin,
     uma_importer: Option<Arc<UmaAutoImporter>>,
     sparse_reservations: Option<SparseRemappedReservations>,
-    virtual_allocation_query: Option<VirtualAllocationQueryCallback>,
+    _virtual_allocation_query: Option<VirtualAllocationQueryCallback>,
 ) -> ComPtr<ID3D12CommandQueue> {
     let vtbl = match origin {
         DeviceOrigin::Windows => &QUEUE_VTBL,
@@ -1155,7 +1135,6 @@ pub(crate) fn new_command_queue_for_device(
             xbox_vm_mapper: Mutex::new(None),
             uma_importer,
             sparse_reservations,
-            virtual_allocation_query,
             sync_readback: Mutex::new(None),
             ring_readback: Arc::new(Mutex::new(None)),
             readback_flusher: Mutex::new(None),

@@ -2798,27 +2798,416 @@ fn xbox_queue_slot31_aliases_cpu_gpu_backing_partial_unmap_and_deferred_texture_
     assert_eq!(unsafe { free_phys(PAGES, pfns.as_ptr()) }, 1);
 }
 
+struct ImportSpyHost {
+    inner: gantry_host_api::mock::MockHost,
+    imports: Mutex<Vec<(usize, u64)>>,
+    destroyed: Mutex<Vec<gantry_host_api::BufferId>>,
+    created_buffers: std::sync::atomic::AtomicUsize,
+    wait_idle_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ImportSpyHost {
+    fn new() -> Self {
+        Self {
+            inner: gantry_host_api::mock::MockHost::new(),
+            imports: Mutex::new(Vec::new()),
+            destroyed: Mutex::new(Vec::new()),
+            created_buffers: std::sync::atomic::AtomicUsize::new(0),
+            wait_idle_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl gantry_host_api::HostGpu for ImportSpyHost {
+    fn adapter_info(&self) -> &gantry_host_api::device::AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> gantry_host_api::device::DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &gantry_host_api::device::Features {
+        self.inner.features()
+    }
+    fn host_memory_import_alignment(&self) -> Option<u64> {
+        Some(4096)
+    }
+    unsafe fn import_host_buffer(
+        &self,
+        desc: &gantry_host_api::resource::BufferDesc,
+        host_ptr: usize,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::BufferId> {
+        self.imports.lock().unwrap().push((host_ptr, desc.size));
+        self.inner.create_buffer(desc)
+    }
+    fn create_buffer(
+        &self,
+        desc: &gantry_host_api::resource::BufferDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::BufferId> {
+        self.created_buffers
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, buffer: gantry_host_api::BufferId) {
+        self.destroyed.lock().unwrap().push(buffer);
+        self.inner.destroy_buffer(buffer);
+    }
+    fn buffer_desc(
+        &self,
+        buffer: gantry_host_api::BufferId,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::BufferDesc> {
+        self.inner.buffer_desc(buffer)
+    }
+    fn buffer_address(
+        &self,
+        buffer: gantry_host_api::BufferId,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::GpuAddress> {
+        self.inner.buffer_address(buffer)
+    }
+    fn map_buffer(
+        &self,
+        buffer: gantry_host_api::BufferId,
+        offset: u64,
+        size: u64,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+        self.inner.map_buffer(buffer, offset, size)
+    }
+    fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+        self.inner.unmap_buffer(range);
+    }
+    fn create_texture(
+        &self,
+        desc: &gantry_host_api::resource::TextureDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, texture: gantry_host_api::TextureId) {
+        self.inner.destroy_texture(texture);
+    }
+    fn texture_desc(
+        &self,
+        texture: gantry_host_api::TextureId,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::resource::TextureDesc> {
+        self.inner.texture_desc(texture)
+    }
+    fn create_texture_view(
+        &self,
+        desc: &gantry_host_api::resource::TextureViewDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, view: gantry_host_api::TextureViewId) {
+        self.inner.destroy_texture_view(view);
+    }
+    fn create_descriptor_heap(
+        &self,
+        desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, heap: gantry_host_api::DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(heap);
+    }
+    fn write_descriptors(
+        &self,
+        heap: gantry_host_api::DescriptorHeapId,
+        first: u32,
+        descriptors: &[gantry_host_api::descriptor::Descriptor],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.write_descriptors(heap, first, descriptors)
+    }
+    fn copy_descriptors(
+        &self,
+        copies: &[gantry_host_api::descriptor::DescriptorCopy],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn descriptors_written(&self, range: gantry_host_api::descriptor::DescriptorRange) {
+        self.inner.descriptors_written(range);
+    }
+    fn create_root_signature(
+        &self,
+        desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, signature: gantry_host_api::RootSignatureId) {
+        self.inner.destroy_root_signature(signature);
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, pipeline: gantry_host_api::GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(pipeline);
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, pipeline: gantry_host_api::ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(pipeline);
+    }
+    fn create_command_list(
+        &self,
+        kind: gantry_host_api::command::CommandListKind,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, list: gantry_host_api::CommandListId) {
+        self.inner.destroy_command_list(list);
+    }
+    fn begin_command_list(
+        &self,
+        list: gantry_host_api::CommandListId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.begin_command_list(list)
+    }
+    fn end_command_list(
+        &self,
+        list: gantry_host_api::CommandListId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.end_command_list(list)
+    }
+    fn reset_command_list(
+        &self,
+        list: gantry_host_api::CommandListId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.reset_command_list(list)
+    }
+    fn barriers(
+        &self,
+        list: gantry_host_api::CommandListId,
+        barriers: &[gantry_host_api::command::Barrier],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.barriers(list, barriers)
+    }
+    fn copy_buffer(
+        &self,
+        list: gantry_host_api::CommandListId,
+        copy: &gantry_host_api::command::BufferCopy,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_buffer(list, copy)
+    }
+    fn fill_buffer(
+        &self,
+        list: gantry_host_api::CommandListId,
+        fill: &gantry_host_api::command::BufferFill,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.fill_buffer(list, fill)
+    }
+    fn copy_texture(
+        &self,
+        list: gantry_host_api::CommandListId,
+        copy: &gantry_host_api::command::TextureCopy,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_texture(list, copy)
+    }
+    fn copy_buffer_to_texture(
+        &self,
+        list: gantry_host_api::CommandListId,
+        copy: &gantry_host_api::command::BufferTextureCopy,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_buffer_to_texture(list, copy)
+    }
+    fn copy_texture_to_buffer(
+        &self,
+        list: gantry_host_api::CommandListId,
+        copy: &gantry_host_api::command::BufferTextureCopy,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.copy_texture_to_buffer(list, copy)
+    }
+    fn clear_render_target(
+        &self,
+        list: gantry_host_api::CommandListId,
+        view: gantry_host_api::TextureViewId,
+        color: [f32; 4],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.clear_render_target(list, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        list: gantry_host_api::CommandListId,
+        view: gantry_host_api::TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.clear_depth_stencil(list, view, depth, stencil)
+    }
+    fn begin_render_pass(
+        &self,
+        list: gantry_host_api::CommandListId,
+        desc: &gantry_host_api::command::RenderPassDesc<'_>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.begin_render_pass(list, desc)
+    }
+    fn end_render_pass(
+        &self,
+        list: gantry_host_api::CommandListId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.end_render_pass(list)
+    }
+    fn set_viewports(
+        &self,
+        list: gantry_host_api::CommandListId,
+        viewports: &[gantry_host_api::command::Viewport],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_viewports(list, viewports)
+    }
+    fn set_scissors(
+        &self,
+        list: gantry_host_api::CommandListId,
+        scissors: &[gantry_host_api::command::ScissorRect],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_scissors(list, scissors)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        list: gantry_host_api::CommandListId,
+        pipeline: gantry_host_api::GraphicsPipelineId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.bind_graphics_pipeline(list, pipeline)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        list: gantry_host_api::CommandListId,
+        pipeline: gantry_host_api::ComputePipelineId,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.bind_compute_pipeline(list, pipeline)
+    }
+    fn set_root_constants(
+        &self,
+        list: gantry_host_api::CommandListId,
+        constants: gantry_host_api::command::RootConstants<'_>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_root_constants(list, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        list: gantry_host_api::CommandListId,
+        descriptor: gantry_host_api::command::RootDescriptor,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_root_descriptor(list, descriptor)
+    }
+    fn set_descriptor_table(
+        &self,
+        list: gantry_host_api::CommandListId,
+        table: gantry_host_api::command::DescriptorTable<'_>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_descriptor_table(list, table)
+    }
+    fn set_vertex_buffers(
+        &self,
+        list: gantry_host_api::CommandListId,
+        first_slot: u32,
+        views: &[gantry_host_api::command::VertexBufferView],
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_vertex_buffers(list, first_slot, views)
+    }
+    fn set_index_buffer(
+        &self,
+        list: gantry_host_api::CommandListId,
+        view: gantry_host_api::command::IndexBufferView,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.set_index_buffer(list, view)
+    }
+    fn draw(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::DrawArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.draw(list, args)
+    }
+    fn draw_indexed(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::DrawIndexedArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.draw_indexed(list, args)
+    }
+    fn dispatch(
+        &self,
+        list: gantry_host_api::CommandListId,
+        args: gantry_host_api::command::DispatchArgs,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.dispatch(list, args)
+    }
+    fn create_fence(
+        &self,
+        initial_value: u64,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::FenceId> {
+        self.inner.create_fence(initial_value)
+    }
+    fn destroy_fence(&self, fence: gantry_host_api::FenceId) {
+        self.inner.destroy_fence(fence);
+    }
+    fn fence_value(&self, fence: gantry_host_api::FenceId) -> gantry_host_api::GpuResult<u64> {
+        self.inner.fence_value(fence)
+    }
+    fn submit(
+        &self,
+        desc: &gantry_host_api::command::SubmitDesc<'_>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_fence(
+        &self,
+        fence: gantry_host_api::FenceId,
+        value: u64,
+        timeout_ns: Option<u64>,
+    ) -> gantry_host_api::GpuResult<()> {
+        self.inner.wait_fence(fence, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> gantry_host_api::GpuResult<()> {
+        self.wait_idle_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(
+        &self,
+        desc: &gantry_host_api::swapchain::SwapchainDesc,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: gantry_host_api::SwapchainId) {
+        self.inner.destroy_swapchain(swapchain);
+    }
+    fn swapchain_info(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        image: gantry_host_api::swapchain::AcquiredImage,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: gantry_host_api::SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> gantry_host_api::GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
+
 #[test]
 fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mappings_x() {
-    use gantry_host_api::command::{
-        Barrier, BufferCopy, BufferFill, BufferTextureCopy, CommandListKind, DescriptorTable,
-        DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants,
-        RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
-    };
-    use gantry_host_api::descriptor::{
-        Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
-    };
-    use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
-    use gantry_host_api::mock::MockHost;
-    use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
-    use gantry_host_api::resource::{
-        BufferDesc, GpuAddress, MappedRange, TextureDesc, TextureViewDesc,
-    };
-    use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
-    use gantry_host_api::{
-        BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuResult,
-        GraphicsPipelineId, HostGpu, RootSignatureId, SwapchainId, TextureId, TextureViewId,
-    };
+    use gantry_host_api::BufferId;
     use nyxia_d3d12::cmdlist::ID3D12XboxGraphicsCommandListVtbl;
     use nyxia_d3d12::com::{
         E_FAIL, GUID, IID_ID3D12COMMAND_QUEUE, IID_ID3D12GRAPHICS_COMMAND_LIST, S_OK,
@@ -2843,302 +3232,6 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
     use nyxia_hle::pe::ImportSymbol;
     use nyxia_hle::{ExportRegistry, register_gamecore_exports};
     use nyxia_os::ALLOCATION_GRANULARITY;
-
-    struct ImportSpyHost {
-        inner: MockHost,
-        imports: Mutex<Vec<(usize, u64)>>,
-        destroyed: Mutex<Vec<BufferId>>,
-        wait_idle_calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl HostGpu for ImportSpyHost {
-        fn adapter_info(&self) -> &AdapterInfo {
-            self.inner.adapter_info()
-        }
-        fn device_info(&self) -> DeviceInfo {
-            self.inner.device_info()
-        }
-        fn features(&self) -> &Features {
-            self.inner.features()
-        }
-        fn host_memory_import_alignment(&self) -> Option<u64> {
-            Some(4096)
-        }
-        unsafe fn import_host_buffer(
-            &self,
-            desc: &BufferDesc,
-            host_ptr: usize,
-        ) -> GpuResult<BufferId> {
-            self.imports.lock().unwrap().push((host_ptr, desc.size));
-            self.inner.create_buffer(desc)
-        }
-        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
-            self.inner.create_buffer(desc)
-        }
-        fn destroy_buffer(&self, buffer: BufferId) {
-            self.destroyed.lock().unwrap().push(buffer);
-            self.inner.destroy_buffer(buffer);
-        }
-        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
-            self.inner.buffer_desc(buffer)
-        }
-        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
-            self.inner.buffer_address(buffer)
-        }
-        fn map_buffer(
-            &self,
-            buffer: BufferId,
-            offset: u64,
-            size: u64,
-        ) -> GpuResult<MappedRange<'_>> {
-            self.inner.map_buffer(buffer, offset, size)
-        }
-        fn unmap_buffer(&self, range: MappedRange<'_>) {
-            self.inner.unmap_buffer(range);
-        }
-        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
-            self.inner.create_texture(desc)
-        }
-        fn destroy_texture(&self, texture: TextureId) {
-            self.inner.destroy_texture(texture);
-        }
-        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
-            self.inner.texture_desc(texture)
-        }
-        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
-            self.inner.create_texture_view(desc)
-        }
-        fn destroy_texture_view(&self, view: TextureViewId) {
-            self.inner.destroy_texture_view(view);
-        }
-        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
-            self.inner.create_descriptor_heap(desc)
-        }
-        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
-            self.inner.destroy_descriptor_heap(heap);
-        }
-        fn write_descriptors(
-            &self,
-            heap: DescriptorHeapId,
-            first: u32,
-            descriptors: &[Descriptor],
-        ) -> GpuResult<()> {
-            self.inner.write_descriptors(heap, first, descriptors)
-        }
-        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
-            self.inner.copy_descriptors(copies)
-        }
-        fn descriptors_written(&self, range: DescriptorRange) {
-            self.inner.descriptors_written(range);
-        }
-        fn create_root_signature(
-            &self,
-            desc: &RootSignatureDesc<'_>,
-        ) -> GpuResult<RootSignatureId> {
-            self.inner.create_root_signature(desc)
-        }
-        fn destroy_root_signature(&self, signature: RootSignatureId) {
-            self.inner.destroy_root_signature(signature);
-        }
-        fn create_graphics_pipeline(
-            &self,
-            desc: &GraphicsPipelineDesc<'_>,
-        ) -> GpuResult<GraphicsPipelineId> {
-            self.inner.create_graphics_pipeline(desc)
-        }
-        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
-            self.inner.destroy_graphics_pipeline(pipeline);
-        }
-        fn create_compute_pipeline(
-            &self,
-            desc: &ComputePipelineDesc<'_>,
-        ) -> GpuResult<ComputePipelineId> {
-            self.inner.create_compute_pipeline(desc)
-        }
-        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
-            self.inner.destroy_compute_pipeline(pipeline);
-        }
-        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
-            self.inner.create_command_list(kind)
-        }
-        fn destroy_command_list(&self, list: CommandListId) {
-            self.inner.destroy_command_list(list);
-        }
-        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
-            self.inner.begin_command_list(list)
-        }
-        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
-            self.inner.end_command_list(list)
-        }
-        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
-            self.inner.reset_command_list(list)
-        }
-        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
-            self.inner.barriers(list, barriers)
-        }
-        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
-            self.inner.copy_buffer(list, copy)
-        }
-        fn fill_buffer(&self, list: CommandListId, fill: &BufferFill) -> GpuResult<()> {
-            self.inner.fill_buffer(list, fill)
-        }
-        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
-            self.inner.copy_texture(list, copy)
-        }
-        fn copy_buffer_to_texture(
-            &self,
-            list: CommandListId,
-            copy: &BufferTextureCopy,
-        ) -> GpuResult<()> {
-            self.inner.copy_buffer_to_texture(list, copy)
-        }
-        fn copy_texture_to_buffer(
-            &self,
-            list: CommandListId,
-            copy: &BufferTextureCopy,
-        ) -> GpuResult<()> {
-            self.inner.copy_texture_to_buffer(list, copy)
-        }
-        fn clear_render_target(
-            &self,
-            list: CommandListId,
-            view: TextureViewId,
-            color: [f32; 4],
-        ) -> GpuResult<()> {
-            self.inner.clear_render_target(list, view, color)
-        }
-        fn clear_depth_stencil(
-            &self,
-            list: CommandListId,
-            view: TextureViewId,
-            depth: f32,
-            stencil: u8,
-        ) -> GpuResult<()> {
-            self.inner.clear_depth_stencil(list, view, depth, stencil)
-        }
-        fn begin_render_pass(
-            &self,
-            list: CommandListId,
-            desc: &RenderPassDesc<'_>,
-        ) -> GpuResult<()> {
-            self.inner.begin_render_pass(list, desc)
-        }
-        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
-            self.inner.end_render_pass(list)
-        }
-        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
-            self.inner.set_viewports(list, viewports)
-        }
-        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
-            self.inner.set_scissors(list, scissors)
-        }
-        fn bind_graphics_pipeline(
-            &self,
-            list: CommandListId,
-            pipeline: GraphicsPipelineId,
-        ) -> GpuResult<()> {
-            self.inner.bind_graphics_pipeline(list, pipeline)
-        }
-        fn bind_compute_pipeline(
-            &self,
-            list: CommandListId,
-            pipeline: ComputePipelineId,
-        ) -> GpuResult<()> {
-            self.inner.bind_compute_pipeline(list, pipeline)
-        }
-        fn set_root_constants(
-            &self,
-            list: CommandListId,
-            constants: RootConstants<'_>,
-        ) -> GpuResult<()> {
-            self.inner.set_root_constants(list, constants)
-        }
-        fn set_root_descriptor(
-            &self,
-            list: CommandListId,
-            descriptor: RootDescriptor,
-        ) -> GpuResult<()> {
-            self.inner.set_root_descriptor(list, descriptor)
-        }
-        fn set_descriptor_table(
-            &self,
-            list: CommandListId,
-            table: DescriptorTable<'_>,
-        ) -> GpuResult<()> {
-            self.inner.set_descriptor_table(list, table)
-        }
-        fn set_vertex_buffers(
-            &self,
-            list: CommandListId,
-            first_slot: u32,
-            views: &[VertexBufferView],
-        ) -> GpuResult<()> {
-            self.inner.set_vertex_buffers(list, first_slot, views)
-        }
-        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
-            self.inner.set_index_buffer(list, view)
-        }
-        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
-            self.inner.draw(list, args)
-        }
-        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
-            self.inner.draw_indexed(list, args)
-        }
-        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
-            self.inner.dispatch(list, args)
-        }
-        fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
-            self.inner.create_fence(initial_value)
-        }
-        fn destroy_fence(&self, fence: FenceId) {
-            self.inner.destroy_fence(fence);
-        }
-        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
-            self.inner.fence_value(fence)
-        }
-        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
-            self.inner.submit(desc)
-        }
-        fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
-            self.inner.wait_fence(fence, value, timeout_ns)
-        }
-        fn wait_idle(&self) -> GpuResult<()> {
-            self.wait_idle_calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.inner.wait_idle()
-        }
-        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
-            self.inner.create_swapchain(desc)
-        }
-        fn destroy_swapchain(&self, swapchain: SwapchainId) {
-            self.inner.destroy_swapchain(swapchain);
-        }
-        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
-            self.inner.swapchain_info(swapchain)
-        }
-        fn acquire_next_image(
-            &self,
-            swapchain: SwapchainId,
-            timeout_ns: Option<u64>,
-        ) -> GpuResult<AcquiredImage> {
-            self.inner.acquire_next_image(swapchain, timeout_ns)
-        }
-        fn present(
-            &self,
-            swapchain: SwapchainId,
-            image: AcquiredImage,
-        ) -> GpuResult<PresentResult> {
-            self.inner.present(swapchain, image)
-        }
-        fn resize_swapchain(
-            &self,
-            swapchain: SwapchainId,
-            width: u32,
-            height: u32,
-        ) -> GpuResult<SwapchainInfo> {
-            self.inner.resize_swapchain(swapchain, width, height)
-        }
-    }
 
     const PAGES: usize = 5; // 2 initial + 2 replacement backing pages + 1 static MEM_PHYSICAL page
     let total = PAGES * ALLOCATION_GRANULARITY;
@@ -3231,12 +3324,7 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         }])
     );
 
-    let spy_host = Arc::new(ImportSpyHost {
-        inner: MockHost::new(),
-        imports: Mutex::new(Vec::new()),
-        destroyed: Mutex::new(Vec::new()),
-        wait_idle_calls: std::sync::atomic::AtomicUsize::new(0),
-    });
+    let spy_host = Arc::new(ImportSpyHost::new());
     let d3d_ctx = build_d3d12_runtime_context(
         Arc::clone(&spy_host) as Arc<dyn HostGpu>,
         Arc::new(FrameSink::new()),
@@ -3322,7 +3410,8 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
 
     // 2. Pre-remap static-physical placed buffer on page 0 of `gpu_va` (kept LIVE across
     //    `UpdatePageMappingsX`) AND pre-remap UmaAutoImporter hit on page 1 of `gpu_va`:
-    //    both import tight 4 KiB windows before `gpu_va` is ever targeted by `UpdatePageMappingsX`.
+    //    the UMA slab coalesces the remaining non-overlapping part of `gpu_va` (clamped past the
+    //    placed buffer's 4 KiB reservation) before `gpu_va` is targeted by `UpdatePageMappingsX`.
     let mut pre_remap_placed_ptr: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe {
@@ -3379,12 +3468,13 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         .buffer_addrs
         .resolve((gpu_va + ALLOCATION_GRANULARITY) as u64)
         .expect("pre-remap UMA auto-import registered tight MEM_PHYSICAL slab");
+    let expected_pre_remap_uma = (gpu_va + 4096, (2 * ALLOCATION_GRANULARITY - 4096) as u64);
     assert_eq!(
         spy_host.imports.lock().unwrap().as_slice(),
         &[
             (static_phys_va, 4096),
             (gpu_va, 4096),
-            (gpu_va + ALLOCATION_GRANULARITY, 4096),
+            expected_pre_remap_uma,
         ]
     );
 
@@ -3617,7 +3707,7 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
         &[
             (static_phys_va, 4096),
             (gpu_va, 4096),
-            (gpu_va + ALLOCATION_GRANULARITY, 4096),
+            expected_pre_remap_uma,
             (regular_va, ALLOCATION_GRANULARITY as u64),
         ]
     );
@@ -3649,6 +3739,310 @@ fn xbox_mem_physical_placed_buffer_and_uma_auto_import_allow_update_page_mapping
     assert!(kernel.virtual_free(regular_va, 0, MEM_RELEASE));
     assert!(kernel.virtual_free(gpu_va, 0, MEM_RELEASE));
     assert!(kernel.virtual_free(static_phys_va, 0, MEM_RELEASE));
+    assert!(kernel.virtual_free(backing_va, 0, MEM_RELEASE));
+    assert_eq!(unsafe { free_phys(PAGES, pfns.as_ptr()) }, 1);
+}
+
+#[test]
+fn xbox_mem_physical_exact_sparse_intervals_preserve_zero_copy_neighbors() {
+    use nyxia_d3d12::cmdlist::ID3D12XboxGraphicsCommandListVtbl;
+    use nyxia_d3d12::com::{GUID, IID_ID3D12COMMAND_QUEUE, IID_ID3D12GRAPHICS_COMMAND_LIST, S_OK};
+    use nyxia_d3d12::device::ID3D12Device;
+    use nyxia_d3d12::queue::{
+        D3D12XboxPageMappingRange, D3D12XboxPageMappingRegion, ID3D12CommandQueue,
+        XBOX_PAGE_MAPPING_OP_MAP, XBOX_PAGE_MAPPING_OP_UNMAP,
+        XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX,
+    };
+    use nyxia_d3d12::types::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_VERTEX_BUFFER_VIEW,
+    };
+    use nyxia_d3d12::win64_d3d12_xbox_create_device;
+    use nyxia_hle::kernel::{MEM_PHYSICAL, MEM_RELEASE, PhysicalPageMappingOp};
+    use nyxia_hle::pe::ImportSymbol;
+    use nyxia_hle::{ExportRegistry, register_gamecore_exports};
+    use nyxia_os::ALLOCATION_GRANULARITY;
+
+    // Single 4-page (256 KiB) MEM_PHYSICAL reservation simulating a large shared arena holding
+    // BOTH a sparse-remapped tile on page 0 AND static CBVs/VBs on pages 1..4.
+    const PAGES: usize = 5; // 4 arena pages + 1 replacement page for page 0
+    let dir = TempDir::new("phys-exact-intervals").unwrap();
+    let vfs: Arc<dyn TitleVfs> = Arc::new(LooseDirVfs::open(dir.path()).unwrap());
+    let kernel = KernelContext::new(vfs, Arc::from(default_memory()), Arc::from(default_clock()));
+    let _kg = KernelContext::enter(&kernel);
+
+    let mut reg = ExportRegistry::new();
+    register_gamecore_exports(&mut reg);
+    let resolve_xmem = |name: &str| -> usize {
+        reg.resolve(
+            "xmem.dll",
+            &ImportSymbol::Name {
+                hint: 0,
+                name: name.to_owned(),
+            },
+        )
+        .unwrap_or_else(|| panic!("missing xmem export {name}"))
+    };
+    let alloc_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(u32, *mut u64, *mut u64) -> i32) =
+        unsafe { std::mem::transmute(resolve_xmem("XMemAllocatePhysicalPages")) };
+    let map_phys: nyxia_guest_fn_ptr!(
+        unsafe extern "win64" fn(*mut c_void, usize, *const u64) -> *mut c_void
+    ) = unsafe { std::mem::transmute(resolve_xmem("XMemMapPhysicalPages")) };
+    let free_phys: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, *const u64) -> i32) =
+        unsafe { std::mem::transmute(resolve_xmem("XMemFreePhysicalPages")) };
+
+    let mut num_pages = PAGES as u64;
+    let mut pfns = [0u64; PAGES];
+    assert_eq!(
+        unsafe { alloc_phys(0, &mut num_pages, pfns.as_mut_ptr()) },
+        1
+    );
+
+    let backing_va =
+        kernel.virtual_alloc_physical(0, PAGES * ALLOCATION_GRANULARITY, MEM_PHYSICAL as u64);
+    let arena_va =
+        kernel.virtual_alloc_physical(0, 4 * ALLOCATION_GRANULARITY, MEM_PHYSICAL as u64);
+    assert!(backing_va != 0 && arena_va != 0);
+    assert_eq!(
+        unsafe { map_phys(backing_va as *mut c_void, PAGES, pfns.as_ptr()) } as usize,
+        backing_va
+    );
+    assert!(
+        kernel.apply_xbox_page_mappings(&[PhysicalPageMappingOp::Map {
+            dest_va: arena_va as u64,
+            backing_va: backing_va as u64,
+            byte_len: (4 * ALLOCATION_GRANULARITY) as u64,
+        }])
+    );
+
+    let spy_host = Arc::new(ImportSpyHost::new());
+    let d3d_ctx = build_d3d12_runtime_context(
+        Arc::clone(&spy_host) as Arc<dyn HostGpu>,
+        Arc::new(FrameSink::new()),
+        None,
+        &kernel,
+    );
+    let _d3d_guard = d3d_ctx.enter();
+
+    let dev_iid_bytes: [u8; 16] = unsafe {
+        std::ptr::read(std::ptr::from_ref::<GUID>(&nyxia_d3d12::com::IID_ID3D12DEVICE).cast())
+    };
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &dev_iid_bytes,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let dev = unsafe { &*(dev_ptr as *const ID3D12Device) };
+
+    let q_desc = D3D12_COMMAND_QUEUE_DESC {
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        priority: 0,
+        flags: 0,
+        node_mask: 0,
+    };
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_command_queue)(
+                dev_ptr,
+                &q_desc,
+                &IID_ID3D12COMMAND_QUEUE,
+                &mut queue_ptr,
+            )
+        },
+        S_OK
+    );
+    let queue = unsafe { &*(queue_ptr as *const ID3D12CommandQueue) };
+    let slot31 = unsafe {
+        (*queue.vtbl).xbox_discovery.slots[XBOX_QUEUE_UPDATE_PAGE_MAPPINGS_X_DISCOVERY_INDEX]
+            .update_page_mappings_x
+    };
+
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ((*dev.vtbl).create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+
+    // 1. Remap ONLY page 0 `[arena_va .. arena_va + 64 KiB)` via real `UpdatePageMappingsX`.
+    let remap_p0 = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_MAP,
+        phys_page_index: 4,
+        num_pages: 1,
+    }];
+    let region_p0 = [D3D12XboxPageMappingRegion {
+        va: arena_va as u64,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: remap_p0.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe {
+            slot31(
+                queue_ptr,
+                1,
+                region_p0.as_ptr(),
+                backing_va as u64,
+                PAGES as u32,
+                0,
+            )
+        },
+        S_OK
+    );
+
+    // 2. Bind multiple small views on pages 1..3 of THAT SAME `MEM_PHYSICAL` reservation
+    //    (including views sharing the SAME 4 KiB page): they MUST coalesce into ONE clipped
+    //    zero-copy slab `[arena_va + 64 KiB .. arena_va + 256 KiB)` with ZERO GuestVaSync
+    //    fallbacks and NEVER pinning page 0!
+    let views = [
+        D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: (arena_va + ALLOCATION_GRANULARITY + 0x00) as u64,
+            size_in_bytes: 112,
+            stride_in_bytes: 16,
+        },
+        D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: (arena_va + ALLOCATION_GRANULARITY + 0x100) as u64,
+            size_in_bytes: 256,
+            stride_in_bytes: 16,
+        },
+        D3D12_VERTEX_BUFFER_VIEW {
+            buffer_location: (arena_va + 2 * ALLOCATION_GRANULARITY + 0x400) as u64,
+            size_in_bytes: 4096,
+            stride_in_bytes: 16,
+        },
+    ];
+    unsafe {
+        let xvt = &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl);
+        for v in &views {
+            (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, v);
+        }
+    }
+    assert_eq!(
+        spy_host.imports.lock().unwrap().as_slice(),
+        &[(
+            arena_va + ALLOCATION_GRANULARITY,
+            (3 * ALLOCATION_GRANULARITY) as u64
+        )]
+    );
+    assert_eq!(
+        spy_host
+            .created_buffers
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "non-remapped pages of the same MEM_PHYSICAL reservation must use 0 GuestVaSync fallbacks"
+    );
+
+    // 3. Subsequent `UpdatePageMappingsX` unmapping page 0 succeeds with S_OK (0 overlapping_pin)
+    //    AND does NOT evict the non-overlapping `[page 1..4)` slab (`wait_idle` NOT called)!
+    let unmap_p0 = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_UNMAP,
+        phys_page_index: 0,
+        num_pages: 1,
+    }];
+    let region_unmap_p0 = [D3D12XboxPageMappingRegion {
+        va: arena_va as u64,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: unmap_p0.as_ptr(),
+    }];
+    let waits_before = spy_host
+        .wait_idle_calls
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        unsafe { slot31(queue_ptr, 1, region_unmap_p0.as_ptr(), 0, 0, 0) },
+        S_OK
+    );
+    assert_eq!(
+        spy_host
+            .wait_idle_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        waits_before,
+        "remapping page 0 must not evict the cleanly clipped [page 1..4) slab"
+    );
+    assert!(
+        dev.state
+            .buffer_addrs
+            .resolve((arena_va + ALLOCATION_GRANULARITY + 0x100) as u64)
+            .is_some()
+    );
+
+    // 4. A new `UpdatePageMappingsX` targeting page 2 evicts the overlapping `[page 1..4)` slab
+    //    cleanly (`S_OK`, 0 `overlapping_pin`), after which page 1 re-imports clipped to
+    //    `[page 1 .. page 2)`!
+    let unmap_p2 = [D3D12XboxPageMappingRange {
+        op: XBOX_PAGE_MAPPING_OP_UNMAP,
+        phys_page_index: 0,
+        num_pages: 1,
+    }];
+    let region_unmap_p2 = [D3D12XboxPageMappingRegion {
+        va: (arena_va + 2 * ALLOCATION_GRANULARITY) as u64,
+        num_ranges: 1,
+        _pad: 0,
+        p_ranges: unmap_p2.as_ptr(),
+    }];
+    assert_eq!(
+        unsafe { slot31(queue_ptr, 1, region_unmap_p2.as_ptr(), 0, 0, 0) },
+        S_OK
+    );
+    assert_eq!(
+        spy_host
+            .wait_idle_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        waits_before + 1
+    );
+    assert!(
+        dev.state
+            .buffer_addrs
+            .resolve((arena_va + ALLOCATION_GRANULARITY + 0x100) as u64)
+            .is_none()
+    );
+    unsafe {
+        let xvt = &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl);
+        (xvt.ia_set_vertex_buffers)(cl_ptr, 0, 1, &views[0]);
+    }
+    assert_eq!(
+        spy_host.imports.lock().unwrap().last().copied(),
+        Some((
+            arena_va + ALLOCATION_GRANULARITY,
+            ALLOCATION_GRANULARITY as u64
+        ))
+    );
+    assert_eq!(
+        spy_host
+            .created_buffers
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+
+    unsafe {
+        let cl_rel = (*(*(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl)))
+            .unknown
+            .release;
+        let q_rel = (*(*queue_ptr.cast::<ID3D12CommandQueue>()).vtbl)
+            .unknown
+            .release;
+        let dev_rel = (*(*dev_ptr.cast::<ID3D12Device>()).vtbl).unknown.release;
+        cl_rel(cl_ptr);
+        q_rel(queue_ptr);
+        dev_rel(dev_ptr);
+    }
+    assert!(kernel.virtual_free(arena_va, 0, MEM_RELEASE));
     assert!(kernel.virtual_free(backing_va, 0, MEM_RELEASE));
     assert_eq!(unsafe { free_phys(PAGES, pfns.as_ptr()) }, 1);
 }

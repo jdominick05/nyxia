@@ -2365,7 +2365,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
                       pinner: Option<Arc<dyn GuestMemoryPinner>>| {
         let buffer_addrs = Arc::new(BufferAddressRegistry::default());
         let active_host_imports = Arc::new(crate::resource::ActiveHostImportRegistry::default());
-        let sparse_reservations = Arc::new(RwLock::new(HashSet::new()));
+        let sparse_reservations = SparseRemappedReservations::default();
         let uma_importer = Arc::new(
             UmaAutoImporter::new(
                 Arc::clone(&host),
