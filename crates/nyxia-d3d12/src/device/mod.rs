@@ -20,7 +20,7 @@ use crate::com::{
 use crate::device_registry;
 use crate::exports::{GuestMemoryPinner, GuestResourceAllocator};
 use crate::fence::FenceEventSignaler;
-use crate::heap::DescriptorRegistry;
+use crate::heap::{DeferredTextureViewReaper, DescriptorRegistry};
 use crate::pipeline::OwnedAugmentedRootSignature;
 use crate::resource::{DualDepthUavRegistry, UploadTracker, XboxTextureGuestBacking};
 use crate::shader::{InlineStaticSampler, ShaderCache};
@@ -502,6 +502,9 @@ pub struct DeviceState {
         Mutex<HashMap<InlineTextureKey, (TextureVaEntry, Option<Arc<XboxTextureGuestBacking>>)>>,
     /// Device-owned texture views created over `xbox_inline_textures`, destroyed before them on drop.
     pub(crate) xbox_inline_texture_views: Mutex<Vec<TextureViewId>>,
+    /// Deferred destruction queue for previously-exposed RTV/DSV texture views overwritten or
+    /// released while open or in-flight command lists may still reference them.
+    pub deferred_view_reaper: Arc<DeferredTextureViewReaper>,
     /// Optional host event signaler for `ID3D12Fence::SetEventOnCompletion`.
     pub event_signaler: Option<FenceEventSignaler>,
     /// Optional guest virtual-allocation query for `ID3D12Device3::OpenExistingHeapFromAddress`.
@@ -559,6 +562,7 @@ impl Drop for DeviceState {
         // live PSO/template still references it, or defers destruction until the
         // last referencing `GraphicsPipelineTemplate` drops.
         inline_root_sigs.clear();
+        let deferred_views = self.deferred_view_reaper.take_for_device_drop();
         let inline_views = self
             .xbox_inline_texture_views
             .get_mut()
@@ -567,8 +571,11 @@ impl Drop for DeviceState {
             .xbox_inline_textures
             .get_mut()
             .unwrap_or_else(|p| p.into_inner());
-        if !inline_views.is_empty() || !inline_textures.is_empty() {
+        if !deferred_views.is_empty() || !inline_views.is_empty() || !inline_textures.is_empty() {
             if self.host.wait_idle().is_ok() {
+                for view in deferred_views {
+                    self.host.destroy_texture_view(view);
+                }
                 for view in inline_views.drain(..) {
                     self.host.destroy_texture_view(view);
                 }
@@ -581,6 +588,7 @@ impl Drop for DeviceState {
                     }
                 }
             } else {
+                self.deferred_view_reaper.mark_quiesce_failed();
                 for (_, (_, backing)) in inline_textures.drain() {
                     if let Some(b) = backing.as_ref() {
                         b.mark_destroyed();
@@ -731,6 +739,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             dual_depth_uav_textures: Arc::new(RwLock::new(HashMap::new())),
             xbox_inline_textures: Mutex::new(HashMap::new()),
             xbox_inline_texture_views: Mutex::new(Vec::new()),
+            deferred_view_reaper: Arc::new(DeferredTextureViewReaper::new()),
             event_signaler,
             virtual_allocation_query,
             resource_allocator,

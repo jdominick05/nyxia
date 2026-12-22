@@ -2,9 +2,9 @@
 
 use crate::com::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, GUID, HRESULT, S_FALSE, S_OK};
 use crate::heap::{
-    CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, HeapCpuBacking, HeapEntry,
-    MAX_DESCRIPTOR_HEAP_DESCRIPTORS, RegistryInsertError, ResolvedCpuDescriptor,
-    UavTextureSubresource, new_descriptor_heap_with_last_synced,
+    CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DeferredTextureViewReaper, DescriptorRegistry,
+    HeapCpuBacking, HeapEntry, MAX_DESCRIPTOR_HEAP_DESCRIPTORS, RegistryInsertError,
+    ResolvedCpuDescriptor, UavTextureSubresource, new_descriptor_heap_with_last_synced,
     try_alloc_descriptor_heap_backing_or_release, try_alloc_descriptor_heap_last_synced,
     try_alloc_descriptor_heap_mirror, try_alloc_descriptor_heap_storage,
 };
@@ -299,6 +299,7 @@ where
     let heap = match new_descriptor_heap_with_last_synced(
         Arc::clone(&dev.state.host),
         Arc::clone(&dev.state.descriptors),
+        Arc::clone(&dev.state.deferred_view_reaper),
         d,
         host_heap,
         cpu_backing,
@@ -1300,10 +1301,10 @@ pub(super) unsafe extern "win64" fn dev_create_render_target_view(
         };
         old
     };
-    if let Some(old) = old_view {
-        if old != view_id {
-            dev.state.host.destroy_texture_view(old);
-        }
+    if let Some(old) = old_view
+        && old != view_id
+    {
+        dev.state.deferred_view_reaper.retire(old);
     }
     crate::resource::register_trace_rtv_resource(&dev.state.host, id, &res.state.inner);
     trace_rtv_dsv_create("RTV", "ok", tex_fmt, view_fmt_name, dim, base_mip);
@@ -1615,10 +1616,10 @@ pub(super) unsafe extern "win64" fn dev_create_depth_stencil_view(
         };
         old
     };
-    if let Some(old) = old_view {
-        if old != view_id {
-            dev.state.host.destroy_texture_view(old);
-        }
+    if let Some(old) = old_view
+        && old != view_id
+    {
+        dev.state.deferred_view_reaper.retire(old);
     }
     trace_rtv_dsv_create("DSV", "ok", tex_fmt, view_fmt_name, dim, base_mip);
     if should_trace {
@@ -2062,6 +2063,7 @@ fn destroy_texture_views(host: &dyn HostGpu, views: &[TextureViewId]) {
 
 fn copy_cpu_view_descriptor_chunks(
     host: &dyn HostGpu,
+    reaper: &DeferredTextureViewReaper,
     chunks: &[DescriptorCopyChunk],
     heaps_type: u32,
     total: u64,
@@ -2212,9 +2214,7 @@ fn copy_cpu_view_descriptor_chunks(
             old_views.push(old);
         }
     }
-    for old in old_views {
-        host.destroy_texture_view(old);
-    }
+    reaper.retire_batch(&old_views);
     true
 }
 
@@ -2245,7 +2245,13 @@ fn copy_descriptor_ranges(
             );
         }
         D3D12_DESCRIPTOR_HEAP_TYPE_RTV | D3D12_DESCRIPTOR_HEAP_TYPE_DSV => {
-            let _ = copy_cpu_view_descriptor_chunks(&*dev.state.host, &chunks, heaps_type, total);
+            let _ = copy_cpu_view_descriptor_chunks(
+                &*dev.state.host,
+                &dev.state.deferred_view_reaper,
+                &chunks,
+                heaps_type,
+                total,
+            );
         }
         _ => {}
     }

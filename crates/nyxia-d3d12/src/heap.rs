@@ -1497,6 +1497,183 @@ impl DescriptorRegistry {
     }
 }
 
+#[derive(Debug)]
+struct DeferredTextureViewReaperInner {
+    retired: Vec<TextureViewId>,
+    seen: HashSet<TextureViewId>,
+    closed: bool,
+    quiesce_failed: bool,
+}
+
+/// Device-owned deferral queue for previously-exposed host [`TextureViewId`] handles.
+///
+/// In D3D12, CPU RTV/DSV descriptor handles passed to `OMSetRenderTargets`,
+/// `ClearRenderTargetView`, `ClearDepthStencilView`, and descriptor copies are consumed
+/// synchronously at recording time; titles legally overwrite or release CPU descriptor
+/// slots while open, closed-unsubmitted, or in-flight command lists still reference the
+/// prior host view. Destroying the view immediately on overwrite or heap drop would
+/// poison open Gantry command lists with `GpuError::InvalidHandle`.
+///
+/// Views retired here remain live until `DeviceState::drop` quiesces the host via
+/// [`HostGpu::wait_idle`] and destroys every retired handle once (or abandons them
+/// fail-closed if `wait_idle` fails). If an `ID3D12DescriptorHeap` outlives its device,
+/// its drop path observes the closed reaper and quiesces before destroying its remaining
+/// live views once (still failing closed if `wait_idle` fails or previously failed).
+#[derive(Debug)]
+pub struct DeferredTextureViewReaper {
+    inner: Mutex<DeferredTextureViewReaperInner>,
+}
+
+impl Default for DeferredTextureViewReaper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DeferredTextureViewReaper {
+    /// Create a new device-scoped deferred texture-view reaper.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(DeferredTextureViewReaperInner {
+                retired: Vec::new(),
+                seen: HashSet::new(),
+                closed: false,
+                quiesce_failed: false,
+            }),
+        }
+    }
+
+    /// Create an already-closed reaper for standalone test descriptor heaps constructed
+    /// without a parent `DeviceState`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_detached() -> Self {
+        Self {
+            inner: Mutex::new(DeferredTextureViewReaperInner {
+                retired: Vec::new(),
+                seen: HashSet::new(),
+                closed: true,
+                quiesce_failed: false,
+            }),
+        }
+    }
+
+    /// Number of retired texture views currently awaiting quiescent destruction.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retired
+            .len()
+    }
+
+    /// Record a previously-exposed [`TextureViewId`] for deferred destruction without
+    /// invoking [`HostGpu::destroy_texture_view`] immediately.
+    ///
+    /// Deduplicates by handle so duplicate retirement never double-destroys a view.
+    pub fn retire(&self, view: TextureViewId) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.seen.insert(view) {
+            inner.retired.push(view);
+        }
+    }
+
+    /// Record a batch of previously-exposed [`TextureViewId`] handles under one lock
+    /// acquisition without invoking [`HostGpu::destroy_texture_view`] immediately.
+    pub fn retire_batch(&self, views: &[TextureViewId]) {
+        if views.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for &view in views {
+            if inner.seen.insert(view) {
+                inner.retired.push(view);
+            }
+        }
+    }
+
+    /// Take all pending retired views for device teardown and mark this reaper closed.
+    ///
+    /// The caller must quiesce the host via [`HostGpu::wait_idle`] before destroying the
+    /// returned views, and call [`Self::mark_quiesce_failed`] if `wait_idle` fails.
+    pub(crate) fn take_for_device_drop(&self) -> Vec<TextureViewId> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.closed = true;
+        if inner.quiesce_failed {
+            inner.retired.clear();
+            return Vec::new();
+        }
+        std::mem::take(&mut inner.retired)
+    }
+
+    /// Record that [`HostGpu::wait_idle`] failed during teardown so any surviving heaps
+    /// fail closed rather than destroying potentially in-flight views.
+    pub(crate) fn mark_quiesce_failed(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.quiesce_failed = true;
+        inner.retired.clear();
+    }
+
+    /// Quiesce `host` via [`HostGpu::wait_idle`] and destroy all pending retired views,
+    /// marking this reaper closed. Fails closed without destroying views if `wait_idle`
+    /// returns an error.
+    pub fn drain_after_quiesce(&self, host: &dyn HostGpu) {
+        let views = self.take_for_device_drop();
+        if views.is_empty() {
+            return;
+        }
+        if host.wait_idle().is_ok() {
+            for view in views {
+                host.destroy_texture_view(view);
+            }
+        } else {
+            self.mark_quiesce_failed();
+        }
+    }
+
+    /// Retire live RTV/DSV views from a dropping descriptor heap while its parent device
+    /// is still live, or quiesce-and-destroy them if the device has already dropped.
+    pub(crate) fn retire_or_drain_on_heap_drop(&self, host: &dyn HostGpu, views: &[TextureViewId]) {
+        if views.is_empty() {
+            return;
+        }
+        let to_destroy = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.quiesce_failed {
+                inner.retired.clear();
+                return;
+            }
+            if !inner.closed {
+                for &view in views {
+                    if inner.seen.insert(view) {
+                        inner.retired.push(view);
+                    }
+                }
+                return;
+            }
+            let mut out = std::mem::take(&mut inner.retired);
+            for &view in views {
+                if inner.seen.insert(view) {
+                    out.push(view);
+                }
+            }
+            out
+        };
+        if to_destroy.is_empty() {
+            return;
+        }
+        if host.wait_idle().is_ok() {
+            for view in to_destroy {
+                host.destroy_texture_view(view);
+            }
+        } else {
+            self.mark_quiesce_failed();
+        }
+    }
+}
+
 /// `ID3D12DescriptorHeap` Win64 COM vtable.
 #[repr(C)]
 pub struct ID3D12DescriptorHeapVtbl {
@@ -1541,6 +1718,8 @@ pub struct DescriptorHeapState {
     pub host: Arc<dyn HostGpu>,
     /// Device descriptor registry.
     pub registry: Arc<DescriptorRegistry>,
+    /// Device-owned deferred texture-view reaper for exposed RTV/DSV views on drop.
+    pub deferred_view_reaper: Arc<DeferredTextureViewReaper>,
     /// Numeric heap ID in `registry`.
     pub heap_id: u32,
     /// Heap entry.
@@ -1568,8 +1747,9 @@ impl Drop for DescriptorHeapState {
                 })
                 .collect()
         };
-        for view in views {
-            self.host.destroy_texture_view(view);
+        if !views.is_empty() {
+            self.deferred_view_reaper
+                .retire_or_drain_on_heap_drop(&*self.host, &views);
         }
         if let Some(host_heap) = self.entry.host_heap {
             self.host.destroy_descriptor_heap(host_heap);
@@ -1722,6 +1902,7 @@ pub(crate) fn new_descriptor_heap(
     new_descriptor_heap_with_last_synced(
         host,
         registry,
+        Arc::new(DeferredTextureViewReaper::new_detached()),
         desc,
         host_heap,
         cpu_backing,
@@ -1730,9 +1911,11 @@ pub(crate) fn new_descriptor_heap(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn new_descriptor_heap_with_last_synced(
     host: Arc<dyn HostGpu>,
     registry: Arc<DescriptorRegistry>,
+    deferred_view_reaper: Arc<DeferredTextureViewReaper>,
     desc: D3D12_DESCRIPTOR_HEAP_DESC,
     host_heap: Option<DescriptorHeapId>,
     cpu_backing: HeapCpuBacking,
@@ -1762,6 +1945,7 @@ pub(crate) fn new_descriptor_heap_with_last_synced(
         DescriptorHeapState {
             host,
             registry,
+            deferred_view_reaper,
             heap_id,
             entry: Arc::clone(&entry),
             com_this: AtomicUsize::new(0),
