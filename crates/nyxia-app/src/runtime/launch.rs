@@ -62,6 +62,7 @@ pub(crate) struct LaunchSessionTelemetry {
     pub(crate) gpu_initialized: bool,
     pub(crate) faults: BootFaultSummary,
     pub(crate) pipeline_cache_summary: Option<PipelineCacheSummary>,
+    pub(crate) shader_cache_load_outcome: Option<nyxia_d3d12::ShaderDiskCacheLoadOutcome>,
     pub(crate) shader_cache_summary: Option<ShaderCacheSummary>,
 }
 
@@ -129,6 +130,7 @@ impl LaunchSession {
         settings: Arc<Mutex<Demo3dSettings>>,
     ) -> Self {
         let frame_sink = Arc::new(FrameSink::new());
+        frame_sink.enable_first_nonblack_frame_capture();
         let input_target = Arc::new(Mutex::new(None));
         let logs = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(Mutex::new(RuntimeState::Starting));
@@ -199,6 +201,7 @@ impl LaunchSession {
         settings: Arc<Mutex<BenchSessionSettings>>,
     ) -> Self {
         let frame_sink = Arc::new(FrameSink::new());
+        frame_sink.enable_first_nonblack_frame_capture();
         let input_target = Arc::new(Mutex::new(None));
         let logs = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(Mutex::new(RuntimeState::Starting));
@@ -416,6 +419,23 @@ impl LaunchSession {
             .map(|sc| sc.stats())
     }
 
+    /// Return the persistent `.spvcache` load outcome recorded when this session initialized,
+    /// or `None` when persistent shader caching is disabled or not applicable to the session.
+    #[must_use]
+    pub fn shader_cache_load_outcome(&self) -> Option<nyxia_d3d12::ShaderDiskCacheLoadOutcome> {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shader_cache_load_outcome
+    }
+
+    /// Return the latest background checkpoint (or teardown save) outcome for the persistent
+    /// `.spvcache`, if a checkpoint has completed during this session.
+    #[must_use]
+    pub fn shader_cache_checkpoint(&self) -> Option<nyxia_d3d12::ShaderDiskCacheSaveOutcome> {
+        self.cache_savers.last_shader_checkpoint()
+    }
+
     /// Return `true` while a GPU-resident [`NativeSwapchainPresenter`] is attached.
     #[must_use]
     pub fn has_native_presenter(&self) -> bool {
@@ -525,6 +545,9 @@ impl LaunchSession {
             shader_cache_override,
         );
         let frame_sink = Arc::new(FrameSink::new());
+        // Latch the first non-black frame before the guest thread starts presenting so
+        // `advance_without_readback` can never bypass the one-shot startup latch.
+        frame_sink.enable_first_nonblack_frame_capture();
         let input_target = Arc::new(Mutex::new(None));
         let logs = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(Mutex::new(RuntimeState::Starting));

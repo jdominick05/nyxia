@@ -11,6 +11,7 @@ use super::launch::LaunchSessionTelemetry;
 struct CacheSaverState {
     pipeline: Option<PipelineCacheSaver>,
     shader: Option<ShaderCacheSaver>,
+    last_shader_checkpoint: Option<Arc<Mutex<Option<nyxia_d3d12::ShaderDiskCacheSaveOutcome>>>>,
     active_flushes: usize,
 }
 
@@ -45,7 +46,21 @@ impl CacheSaverSlots {
     }
 
     pub(crate) fn set_shader(&self, saver: ShaderCacheSaver) {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).shader = Some(saver);
+        let checkpoint_handle = saver.last_saved_outcome_handle();
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.last_shader_checkpoint = Some(checkpoint_handle);
+        state.shader = Some(saver);
+    }
+
+    /// Snapshot the most recent background checkpoint (or teardown save) outcome for the shader cache.
+    pub(crate) fn last_shader_checkpoint(&self) -> Option<nyxia_d3d12::ShaderDiskCacheSaveOutcome> {
+        let handle = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_shader_checkpoint
+            .clone()?;
+        *handle.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Take and run each pending saver at most once without holding the slot mutex across I/O.

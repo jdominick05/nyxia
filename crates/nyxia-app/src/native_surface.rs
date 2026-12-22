@@ -68,7 +68,7 @@ pub enum NativePresentStatus {
     ReadbackOverlay,
     /// Presenter is attached, temporarily hidden while the `F3` performance HUD is active.
     ReadbackPerfHud,
-    /// Presenter is attached, waiting for the first guest frame (`frame_count == 0`).
+    /// Presenter is attached, waiting for the first non-black guest frame.
     ReadbackStartup,
     /// Presenter is attached, temporarily hidden while a corner toast notification is visible.
     ReadbackToast,
@@ -113,7 +113,7 @@ impl NativePresentStatus {
 pub struct ReadbackGateInputs {
     pub has_native_presenter: bool,
     pub native_enabled_in_config: bool,
-    pub frame_count: u64,
+    pub first_nonblack_seen: bool,
     pub runtime_is_running_or_starting: bool,
     pub overlay_open: bool,
     pub perf_hud_visible: bool,
@@ -159,7 +159,7 @@ pub const fn evaluate_native_present_gate(inputs: &ReadbackGateInputs) -> Native
             status: NativePresentStatus::ReadbackRuntimeState,
         };
     }
-    if inputs.frame_count == 0 {
+    if !inputs.first_nonblack_seen {
         return NativePresentDecision {
             show_native_surface: false,
             hold_readback_guard: true,
@@ -898,7 +898,7 @@ mod tests {
         ReadbackGateInputs {
             has_native_presenter: true,
             native_enabled_in_config: true,
-            frame_count: 10,
+            first_nonblack_seen: true,
             runtime_is_running_or_starting: true,
             overlay_open: false,
             perf_hud_visible: false,
@@ -941,7 +941,7 @@ mod tests {
             ),
             (
                 ReadbackGateInputs {
-                    frame_count: 0,
+                    first_nonblack_seen: false,
                     ..active_inputs()
                 },
                 false,

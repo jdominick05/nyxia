@@ -258,6 +258,17 @@ impl FrameSink {
             .clone()
     }
 
+    /// Return `true` once a non-black published frame has been latched (with
+    /// [`Self::enable_first_nonblack_frame_capture`] enabled), without cloning the retained frame.
+    #[must_use]
+    pub fn has_first_nonblack_frame(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .first_nonblack_frame
+            .is_some()
+    }
+
     /// Block until a non-black frame has been latched (with
     /// [`Self::enable_first_nonblack_frame_capture`] enabled), `request_stop` is called, or
     /// `timeout` expires.

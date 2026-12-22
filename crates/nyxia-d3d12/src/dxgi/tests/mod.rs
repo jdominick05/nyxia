@@ -131,6 +131,7 @@ fn frame_sink_readback_demand_sync_mask_covers_first_frame_only() {
 
     // FIRST_NONBLACK alone uses the async ring (needs_readback == true, needs_sync_readback == false).
     sink.enable_first_nonblack_frame_capture();
+    assert!(!sink.has_first_nonblack_frame());
     assert!(sink.needs_readback());
     assert!(!sink.needs_sync_readback());
 
@@ -143,11 +144,13 @@ fn frame_sink_readback_demand_sync_mask_covers_first_frame_only() {
     sink.publish(sample_frame(0, [0, 0, 0, 255]));
     assert!(sink.first_frame().is_some());
     assert!(sink.first_nonblack_frame().is_none());
+    assert!(!sink.has_first_nonblack_frame());
     assert!(sink.needs_readback());
     assert!(!sink.needs_sync_readback());
 
     // Non-black frame 1 latches first_nonblack_frame and clears remaining demand.
     sink.publish(sample_frame(1, [4, 0, 0, 255]));
+    assert!(sink.has_first_nonblack_frame());
     assert_eq!(sink.first_nonblack_frame().expect("non-black latched").0, 1);
     assert!(!sink.needs_readback());
     assert!(!sink.needs_sync_readback());

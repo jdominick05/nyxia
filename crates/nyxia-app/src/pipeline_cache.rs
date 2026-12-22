@@ -811,6 +811,13 @@ impl ShaderCacheSaver {
         }
     }
 
+    /// Clone the shared handle updated whenever a background checkpoint or teardown save completes.
+    pub(crate) fn last_saved_outcome_handle(
+        &self,
+    ) -> Arc<Mutex<Option<nyxia_d3d12::ShaderDiskCacheSaveOutcome>>> {
+        Arc::clone(&self.last_saved_outcome)
+    }
+
     /// Build a privacy-safe [`crate::boot_summary::ShaderCacheSummary`] reflecting current stats
     /// and the latest successful checkpoint or teardown save outcome.
     pub(crate) fn summary(&self) -> crate::boot_summary::ShaderCacheSummary {
