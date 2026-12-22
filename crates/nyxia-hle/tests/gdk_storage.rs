@@ -600,6 +600,76 @@ fn gamesave_container_name_validation_and_invalid_handles() {
 }
 
 #[test]
+fn gamesave_read_blob_data_caps_absurd_count_and_checks_handle_first() {
+    let user = new_signed_in_user();
+    let scid = unique_scid("read_cap");
+    let provider = init_provider(user, &scid);
+    let c_name = CString::new("cap_slot").unwrap();
+    let mut container: XGameSaveContainerHandle = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            win64_xgame_save_create_container(
+                provider,
+                c_name.as_ptr() as *const u8,
+                &mut container,
+            ),
+            S_OK
+        );
+    }
+
+    // Absurd count fails closed with E_INVALIDARG before allocating (sync and async).
+    let mut count = u32::MAX;
+    let mut block = XAsyncBlock::default();
+    unsafe {
+        assert_eq!(
+            win64_xgame_save_read_blob_data(
+                container,
+                std::ptr::null(),
+                &mut count,
+                0,
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(count, 0);
+        assert_eq!(
+            win64_xgame_save_read_blob_data_async(
+                container,
+                std::ptr::null(),
+                u32::MAX,
+                &mut block
+            ),
+            E_INVALIDARG
+        );
+    }
+
+    // Closed container fails with E_HANDLE before dereferencing blob_names.
+    win64_xgame_save_close_container(container);
+    count = 1;
+    let invalid_names_ptr = 0x10usize as *const *const u8;
+    unsafe {
+        assert_eq!(
+            win64_xgame_save_read_blob_data(
+                container,
+                invalid_names_ptr,
+                &mut count,
+                0,
+                std::ptr::null_mut(),
+            ),
+            E_HANDLE
+        );
+        assert_eq!(count, 0);
+        assert_eq!(
+            win64_xgame_save_read_blob_data_async(container, invalid_names_ptr, 1, &mut block),
+            E_HANDLE
+        );
+    }
+
+    win64_xgame_save_close_provider(provider);
+    win64_xuser_close_handle(user);
+}
+
+#[test]
 fn gamesave_full_lifecycle_atomicity_and_async_reads() {
     let user = new_signed_in_user();
     let scid = unique_scid("lifecycle");

@@ -41,6 +41,7 @@ pub const XGAMESAVE_DEFAULT_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SCID_LEN: usize = 256;
 const MAX_BLOB_NAME_LEN: usize = 256;
 const MAX_DISPLAY_NAME_LEN: usize = 512;
+const MAX_READ_BLOBS_PER_CALL: usize = 1024;
 
 /// Clean-room `XGameSaveContainerInfo` matching the public Win64 GDK ABI layout (48 bytes on x64).
 #[repr(C)]
@@ -749,15 +750,21 @@ unsafe fn resolve_requested_blobs(
     container: XGameSaveContainerHandle,
     blob_names: *const *const u8,
     count: usize,
+    sync_buf: Option<(usize, bool)>,
 ) -> Result<Vec<(String, Vec<u8>)>, i32> {
     if container.is_null() {
         return Err(E_HANDLE);
     }
-    if count == 0 {
+    if count > MAX_READ_BLOBS_PER_CALL {
+        return Err(E_INVALIDARG);
+    }
+    {
         let guard = GAMESAVE.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.containers.contains_key(&(container as usize)) {
             return Err(E_HANDLE);
         }
+    }
+    if count == 0 {
         return Ok(Vec::new());
     }
     if blob_names.is_null() {
@@ -788,6 +795,20 @@ unsafe fn resolve_requested_blobs(
     else {
         return Err(E_GS_BLOB_NOT_FOUND);
     };
+    let mut required = names.len().saturating_mul(size_of::<XGameSaveBlob>());
+    for name in &names {
+        let Some(data) = entry.blobs.get(name) else {
+            return Err(E_GS_BLOB_NOT_FOUND);
+        };
+        required = required
+            .saturating_add(name.len().saturating_add(1))
+            .saturating_add(data.len());
+    }
+    if let Some((buf_size, non_null)) = sync_buf
+        && (!non_null || buf_size < required)
+    {
+        return Err(E_GS_PROVIDED_BUFFER_TOO_SMALL);
+    }
     let mut out = Vec::with_capacity(names.len());
     for name in names {
         let Some(data) = entry.blobs.get(&name) else {
@@ -1445,7 +1466,14 @@ pub unsafe extern "win64" fn win64_xgame_save_read_blob_data(
     // SAFETY: `count_of_blobs` is non-null and readable.
     let count = unsafe { std::ptr::read_unaligned(count_of_blobs) } as usize;
     // SAFETY: reads `count` entries from `blob_names`.
-    let blobs = match unsafe { resolve_requested_blobs(container, blob_names, count) } {
+    let blobs = match unsafe {
+        resolve_requested_blobs(
+            container,
+            blob_names,
+            count,
+            Some((blobs_size, !blob_data.is_null())),
+        )
+    } {
         Ok(b) => b,
         Err(hr) => {
             // SAFETY: `count_of_blobs` is non-null and writable.
@@ -1476,7 +1504,8 @@ pub unsafe extern "win64" fn win64_xgame_save_read_blob_data_async(
         return E_POINTER;
     }
     // SAFETY: reads `count_of_blobs` entries from `blob_names`.
-    let res = unsafe { resolve_requested_blobs(container, blob_names, count_of_blobs as usize) };
+    let res =
+        unsafe { resolve_requested_blobs(container, blob_names, count_of_blobs as usize, None) };
     // Immediate argument/handle errors fail synchronously; missing blobs complete asynchronously.
     let (completion_hr, payload, required_size) = match res {
         Ok(blobs) => {
