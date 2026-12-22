@@ -2812,9 +2812,8 @@ fn cold_linear_demotes_combined_budget_round_robin_and_repromotes_on_late_write(
         assert_eq!(skipped, 100);
     }
 
-    // Late write to placed index 45 (overall 45) -> wait, pick index 80 (inline 30) and
-    // index 99 (inline 49) so both are outside the first cold window 0..64.
-    // Also mutate placed index 0 so we prove wrap + immediate promotion!
+    // Late writes to inline[30] (overall index 80) and inline[49] (overall index 99), both
+    // outside the first cold window 0..64.
     inline_guests[30][0..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
     inline_guests[49][0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
 
