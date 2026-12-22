@@ -874,11 +874,25 @@ unsafe extern "win64" fn xg_get_resource_tiling(
             0
         };
 
-        let mut tilings = Vec::with_capacity(norm.mips.saturating_mul(norm.array_size as usize));
+        let total_subresources = norm.mips.saturating_mul(norm.array_size as usize);
+        let mut tilings = vec![
+            XGSubresourceTiling {
+                width_in_tiles: 0,
+                height_in_tiles: 0,
+                depth_in_tiles: 0,
+                start_tile_index_in_overall_resource: XG_PACKED_TILE,
+            };
+            total_subresources
+        ];
         let mut running_tiles = 0u64;
-        let mut first_packed_tile = 0u64;
         for slice in 0..norm.array_size {
-            for mip in 0..num_standard_mips {
+            let slice_base = running_tiles;
+            let mut cursor = slice_base.saturating_add(packed_tiles_per_slice);
+            let sr_base = (slice as usize).saturating_mul(norm.mips);
+            // Per-slice layout places the packed mip tail first, followed by
+            // standard mips coarsest-to-finest, while keeping output entries in
+            // D3D12 subresource order (`slice * mips + mip`).
+            for mip in (0..num_standard_mips).rev() {
                 let mw = (norm.width >> mip).max(1);
                 let mh = (norm.height >> mip).max(1);
                 let md = if norm.is_3d {
@@ -892,26 +906,15 @@ unsafe extern "win64" fn xg_get_resource_tiling(
                 let ht = elem_h.div_ceil(th_elem);
                 let dt = md.div_ceil(td_elem);
                 let mip_tiles = wt.saturating_mul(ht).saturating_mul(dt);
-                tilings.push(XGSubresourceTiling {
+                tilings[sr_base + mip] = XGSubresourceTiling {
                     width_in_tiles: wt.min(u32::MAX as u64) as u32,
                     height_in_tiles: ht.min(u16::MAX as u64) as u16,
                     depth_in_tiles: dt.min(u16::MAX as u64) as u16,
-                    start_tile_index_in_overall_resource: running_tiles.min(u32::MAX as u64) as u32,
-                });
-                running_tiles = running_tiles.saturating_add(mip_tiles);
+                    start_tile_index_in_overall_resource: cursor.min(u32::MAX as u64) as u32,
+                };
+                cursor = cursor.saturating_add(mip_tiles);
             }
-            if slice == 0 {
-                first_packed_tile = running_tiles;
-            }
-            for _ in num_standard_mips..norm.mips {
-                tilings.push(XGSubresourceTiling {
-                    width_in_tiles: 0,
-                    height_in_tiles: 0,
-                    depth_in_tiles: 0,
-                    start_tile_index_in_overall_resource: XG_PACKED_TILE,
-                });
-            }
-            running_tiles = running_tiles.saturating_add(packed_tiles_per_slice);
+            running_tiles = cursor;
         }
         let packed_info = XGPackedMipInfo {
             num_standard_mips: num_standard_mips.min(u8::MAX as usize) as u8,
@@ -920,7 +923,7 @@ unsafe extern "win64" fn xg_get_resource_tiling(
             num_tiles_for_packed_mips: packed_tiles_per_slice
                 .saturating_mul(norm.array_size)
                 .min(u32::MAX as u64) as u32,
-            start_tile_index_in_overall_resource: first_packed_tile.min(u32::MAX as u64) as u32,
+            start_tile_index_in_overall_resource: 0,
         };
         (
             running_tiles.min(u32::MAX as u64) as u32,
