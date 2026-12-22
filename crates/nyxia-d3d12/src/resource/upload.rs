@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
@@ -11,7 +11,7 @@ use gantry_host_api::resource::MemoryClass;
 use gantry_host_api::{GpuError, GpuResult, HostGpu};
 
 use super::ResourceInner;
-use super::xbox_texture::XboxTextureGuestBacking;
+use super::xbox_texture::{XboxTextureGuestBacking, XboxTextureStagingReaper};
 use crate::exports::{
     DirtyPageTracker, GuestMemoryPin, GuestResourceAllocator, VirtualAllocationQueryCallback,
     WatchedBufferMemory,
@@ -20,6 +20,10 @@ use crate::types::D3D12_RANGE;
 
 /// Minimum shadow-buffer size (16 KiB) eligible for OS dirty-page write watching.
 pub const DIRTY_PAGE_WATCH_MIN_BYTES: usize = 16 * 1024;
+
+/// Maximum number of unmapped tiled textures with pending unpopulated subresources scanned per
+/// [`UploadTracker::flush_all_mapped`] submission when total pending exceeds this budget.
+pub const MAX_PENDING_TILED_SCANS_PER_SUBMIT: usize = 256;
 
 /// Parse the `NYXIA_UPLOAD_FORCE_FULL_FLUSH` kill-switch value (`"1"` enables full-range flushes).
 #[must_use]
@@ -573,6 +577,8 @@ impl GuestVaSync {
 pub struct UploadTracker {
     pub(super) uploads: Mutex<Vec<Weak<ResourceInner>>>,
     inline_xbox_textures: Mutex<Vec<(Weak<XboxTextureGuestBacking>, Weak<dyn HostGpu>)>>,
+    staging_reaper: Arc<XboxTextureStagingReaper>,
+    pending_tiled_cursor: AtomicUsize,
     dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
     force_full_flush: Arc<AtomicBool>,
 }
@@ -590,9 +596,48 @@ impl UploadTracker {
         Self {
             uploads: Mutex::new(Vec::new()),
             inline_xbox_textures: Mutex::new(Vec::new()),
+            staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(None)),
+            pending_tiled_cursor: AtomicUsize::new(0),
             dirty_page_tracker,
             force_full_flush: Arc::new(AtomicBool::new(upload_force_full_flush())),
         }
+    }
+
+    /// Construct an [`UploadTracker`] bound to a device [`HostGpu`] for its shared Xbox texture
+    /// staging reaper and an optional OS dirty-page tracker factory.
+    pub(crate) fn with_host_and_dirty_page_tracker(
+        host: &Arc<dyn HostGpu>,
+        dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
+    ) -> Self {
+        Self {
+            uploads: Mutex::new(Vec::new()),
+            inline_xbox_textures: Mutex::new(Vec::new()),
+            staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(Some(Arc::downgrade(
+                host,
+            )))),
+            pending_tiled_cursor: AtomicUsize::new(0),
+            dirty_page_tracker,
+            force_full_flush: Arc::new(AtomicBool::new(upload_force_full_flush())),
+        }
+    }
+
+    /// Return the shared device-wide Xbox texture staging reaper.
+    #[inline]
+    pub(crate) fn staging_reaper(&self) -> &Arc<XboxTextureStagingReaper> {
+        &self.staging_reaper
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_upload_count(&self) -> usize {
+        self.uploads.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_inline_count(&self) -> usize {
+        self.inline_xbox_textures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     pub(crate) fn dirty_page_tracker(&self) -> Option<Arc<dyn DirtyPageTracker>> {
@@ -637,11 +682,45 @@ impl UploadTracker {
     /// lock and a flush `Err` never discards remaining live entries.
     pub fn flush_all_mapped(&self) -> GpuResult<()> {
         let started = Instant::now();
+        // Reap completed staging buffers from prior one-shot static uploads even when no new
+        // textures upload during this submission.
+        self.staging_reaper.reap_completed();
+
+        let force_full = self.force_full_flush.load(Ordering::Relaxed);
+        enum PendingTiledEntry {
+            Placed(Arc<ResourceInner>),
+            Inline(Arc<XboxTextureGuestBacking>, Arc<dyn HostGpu>),
+        }
+
+        let is_static_unmapped_tiled = |b: &XboxTextureGuestBacking| {
+            b.layout.is_tiled()
+                && !b.ever_mapped.load(Ordering::Acquire)
+                && b.map_count.load(Ordering::Acquire) == 0
+        };
+
+        let mut pending_tiled: Vec<PendingTiledEntry> = Vec::new();
         let snapshot: Vec<Arc<ResourceInner>> = {
             let mut guard = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
             let mut alive = Vec::with_capacity(guard.len());
             guard.retain(|weak| {
                 if let Some(res) = weak.upgrade() {
+                    if let Some(backing) = res.xbox_texture_backing.as_ref() {
+                        if backing.is_destroyed() {
+                            return false;
+                        }
+                        if is_static_unmapped_tiled(backing) {
+                            if !backing.has_pending_unpopulated() {
+                                // Keep the Weak handle so a later Map() (which sets ever_mapped
+                                // without re-registering) resumes flushing automatically, while
+                                // skipping the per-submit flush snapshot while static.
+                                return true;
+                            }
+                            if !force_full {
+                                pending_tiled.push(PendingTiledEntry::Placed(res));
+                                return true;
+                            }
+                        }
+                    }
                     alive.push(res);
                     true
                 } else {
@@ -660,12 +739,13 @@ impl UploadTracker {
                 if let (Some(backing), Some(host)) = (weak_backing.upgrade(), weak_host.upgrade()) {
                     if backing.is_destroyed() {
                         false
-                    } else if backing.layout.is_tiled()
-                        && !backing.has_pending_unpopulated()
-                        && !backing.ever_mapped.load(Ordering::Acquire)
-                        && backing.map_count.load(Ordering::Acquire) == 0
-                    {
-                        false
+                    } else if is_static_unmapped_tiled(&backing) {
+                        if !backing.has_pending_unpopulated() {
+                            false
+                        } else {
+                            pending_tiled.push(PendingTiledEntry::Inline(backing, host));
+                            true
+                        }
                     } else {
                         alive.push((backing, host));
                         true
@@ -697,28 +777,62 @@ impl UploadTracker {
                 }
             }
         }
-        for (backing, host) in inline_snapshot {
-            match backing.upload_pending_subresources(&host) {
-                Ok(uploaded_bytes) => {
-                    if uploaded_bytes > 0 {
-                        buffers = buffers.saturating_add(1);
-                        guest_va_sync_bytes = guest_va_sync_bytes.saturating_add(uploaded_bytes);
-                        let (w, h) = backing.trace_dims();
-                        crate::trace::trace_xbox_uma_tex_flush(
-                            crate::trace::opaque_texture_id(backing.tex_id),
-                            w,
-                            h,
-                            backing.guest_dxgi_format,
-                            uploaded_bytes,
-                            true,
-                        );
-                    } else {
-                        skipped_clean = skipped_clean.saturating_add(1);
-                    }
+        let flush_inline = |backing: &XboxTextureGuestBacking,
+                            host: &Arc<dyn HostGpu>|
+         -> GpuResult<UploadFlushOutcome> {
+            let uploaded_bytes = backing.upload_pending_subresources(host)?;
+            if uploaded_bytes > 0 {
+                let (w, h) = backing.trace_dims();
+                crate::trace::trace_xbox_uma_tex_flush(
+                    crate::trace::opaque_texture_id(backing.tex_id),
+                    w,
+                    h,
+                    backing.guest_dxgi_format,
+                    uploaded_bytes,
+                    true,
+                );
+                Ok(UploadFlushOutcome {
+                    buffers: 1,
+                    shadow_bytes: 0,
+                    guest_va_sync_bytes: uploaded_bytes,
+                    skipped_clean: 0,
+                })
+            } else {
+                Ok(UploadFlushOutcome::skipped_clean())
+            }
+        };
+        let mut record_outcome = |res: GpuResult<UploadFlushOutcome>| match res {
+            Ok(outcome) => {
+                buffers = buffers.saturating_add(outcome.buffers);
+                shadow_bytes = shadow_bytes.saturating_add(outcome.shadow_bytes);
+                guest_va_sync_bytes =
+                    guest_va_sync_bytes.saturating_add(outcome.guest_va_sync_bytes);
+                skipped_clean = skipped_clean.saturating_add(outcome.skipped_clean);
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
                 }
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
+            }
+        };
+        for (backing, host) in inline_snapshot {
+            record_outcome(flush_inline(&backing, &host));
+        }
+        let total_pending = pending_tiled.len();
+        if total_pending > 0 {
+            let (start, count) = if total_pending <= MAX_PENDING_TILED_SCANS_PER_SUBMIT {
+                (0, total_pending)
+            } else {
+                let raw = self
+                    .pending_tiled_cursor
+                    .fetch_add(MAX_PENDING_TILED_SCANS_PER_SUBMIT, Ordering::Relaxed);
+                (raw % total_pending, MAX_PENDING_TILED_SCANS_PER_SUBMIT)
+            };
+            for offset in 0..count {
+                match &pending_tiled[(start + offset) % total_pending] {
+                    PendingTiledEntry::Placed(res) => record_outcome(res.flush_upload_detailed()),
+                    PendingTiledEntry::Inline(backing, host) => {
+                        record_outcome(flush_inline(backing, host));
                     }
                 }
             }

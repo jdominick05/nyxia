@@ -1,7 +1,7 @@
 //! Guest UMA backing metadata and asynchronous staging-upload helpers for Xbox placed textures.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use gantry_host_api::command::{
     Barrier, BufferTextureCopy, CommandListKind, Extent3, Offset3, SubmitDesc, TextureSubresource,
@@ -10,7 +10,7 @@ use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState as GpuResourceState,
     SubresourceRange, TextureAspect,
 };
-use gantry_host_api::{BufferId, FenceId, GpuError, GpuResult, HostGpu, TextureId};
+use gantry_host_api::{BufferId, CommandListId, FenceId, GpuError, GpuResult, HostGpu, TextureId};
 
 use super::gfx10_swizzle::{
     DetileParams2d, DetileParams3d, Gfx10SwizzleMode, compute_gfx10_surface_layout,
@@ -357,11 +357,341 @@ pub(crate) fn compute_xbox_texture_layout(rd: &D3D12_RESOURCE_DESC) -> Option<Xb
     })
 }
 
-pub(super) struct XboxTextureUploadState {
+struct ReaperState {
+    host: Option<Weak<dyn HostGpu>>,
     fence: Option<FenceId>,
     next_fence_value: u64,
     last_submitted_value: u64,
+    completed_value: u64,
     pending_staging: Vec<(u64, BufferId)>,
+    closed: bool,
+    is_drained: bool,
+    wait_failed: bool,
+}
+
+impl Default for ReaperState {
+    fn default() -> Self {
+        Self {
+            host: None,
+            fence: None,
+            next_fence_value: 1,
+            last_submitted_value: 0,
+            completed_value: 0,
+            pending_staging: Vec::new(),
+            closed: false,
+            is_drained: false,
+            wait_failed: false,
+        }
+    }
+}
+
+/// Shared (per-device) or standalone (per-backing unit test) timeline-fence reaper for Xbox
+/// texture staging buffers.
+///
+/// Lazily allocates a single timeline [`FenceId`] across all attached
+/// [`XboxTextureGuestBacking`] instances so one-shot static texture uploads never leak one fence
+/// per texture, and reaps completed staging buffers non-blockingly on subsequent uploads and on
+/// every [`super::UploadTracker::flush_all_mapped`].
+pub(crate) struct XboxTextureStagingReaper {
+    shared: bool,
+    state: Mutex<ReaperState>,
+}
+
+impl XboxTextureStagingReaper {
+    /// Create a shared device-wide reaper optionally bound to `host` (held weakly to avoid `Arc`
+    /// cycles).
+    pub(crate) fn new_shared(host: Option<Weak<dyn HostGpu>>) -> Self {
+        Self {
+            shared: true,
+            state: Mutex::new(ReaperState {
+                host: host.filter(|w| w.strong_count() > 0),
+                ..ReaperState::default()
+            }),
+        }
+    }
+
+    /// Create a standalone single-backing reaper for unit tests calling
+    /// [`XboxTextureGuestBacking::new`]. Destroys its fence when the backing is destroyed.
+    #[cfg(test)]
+    pub(crate) fn new_standalone() -> Self {
+        Self {
+            shared: false,
+            state: Mutex::new(ReaperState::default()),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_staging_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending_staging
+            .len()
+    }
+
+    /// Non-blockingly destroy any staging buffers whose timeline fence ticket has completed.
+    pub(crate) fn reap_completed(&self) {
+        let (host, fence) = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closed || st.is_drained || st.pending_staging.is_empty() {
+                return;
+            }
+            let Some(fence) = st.fence else {
+                return;
+            };
+            let Some(host) = st.host.as_ref().and_then(Weak::upgrade) else {
+                return;
+            };
+            (host, fence)
+        };
+        if let Ok(cur_val) = host.fence_value(fence) {
+            self.reap_up_to(host.as_ref(), cur_val);
+        }
+    }
+
+    fn reap_up_to(&self, host: &dyn HostGpu, completed: u64) {
+        let to_destroy: Vec<BufferId> = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.completed_value = st.completed_value.max(completed);
+            let done_val = st.completed_value;
+            let mut drained = Vec::new();
+            let mut i = 0;
+            while i < st.pending_staging.len() {
+                if done_val >= st.pending_staging[i].0 {
+                    drained.push(st.pending_staging.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+            drained
+        };
+        for buf_id in to_destroy {
+            host.destroy_buffer(buf_id);
+        }
+    }
+
+    fn ensure_fence_and_reap(&self, host: &Arc<dyn HostGpu>) -> GpuResult<Option<FenceId>> {
+        let (fence_opt, has_pending) = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closed || st.is_drained {
+                return Ok(None);
+            }
+            if st.host.is_none() {
+                st.host = Some(Arc::downgrade(host));
+            }
+            (st.fence, !st.pending_staging.is_empty())
+        };
+        if let Some(fence) = fence_opt {
+            if has_pending && let Ok(cur_val) = host.fence_value(fence) {
+                self.reap_up_to(host.as_ref(), cur_val);
+            }
+            return Ok(Some(fence));
+        }
+        let created = host.create_fence(0)?;
+        let result = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closed || st.is_drained {
+                Err(None)
+            } else if let Some(existing) = st.fence {
+                Err(Some(existing))
+            } else {
+                st.fence = Some(created);
+                Ok(created)
+            }
+        };
+        match result {
+            Ok(fence) => Ok(Some(fence)),
+            Err(existing_opt) => {
+                host.destroy_fence(created);
+                Ok(existing_opt)
+            }
+        }
+    }
+
+    fn submit_staging(
+        &self,
+        host: &dyn HostGpu,
+        fence: FenceId,
+        cmd: CommandListId,
+        staging_id: BufferId,
+    ) -> GpuResult<Option<u64>> {
+        let submit_outcome = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closed || st.is_drained || st.fence != Some(fence) {
+                None
+            } else {
+                let ticket = st.next_fence_value;
+                let res = host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, ticket));
+                if res.is_ok() {
+                    st.next_fence_value = ticket.saturating_add(1);
+                    st.last_submitted_value = ticket;
+                    st.pending_staging.push((ticket, staging_id));
+                }
+                Some(res.map(|()| ticket))
+            }
+        };
+        // VkHost timeline-retires command lists automatically; destroy immediately after submit.
+        host.destroy_command_list(cmd);
+        match submit_outcome {
+            None => {
+                host.destroy_buffer(staging_id);
+                Ok(None)
+            }
+            Some(Ok(ticket)) => Ok(Some(ticket)),
+            Some(Err(err)) => {
+                host.destroy_buffer(staging_id);
+                Err(err)
+            }
+        }
+    }
+
+    fn wait_for_ticket(&self, host: &dyn HostGpu, ticket: u64) -> bool {
+        if ticket == 0 {
+            return true;
+        }
+        let fence = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.wait_failed {
+                return false;
+            }
+            if st.is_drained {
+                return ticket <= st.last_submitted_value;
+            }
+            if st.completed_value >= ticket {
+                drop(st);
+                self.reap_up_to(host, ticket);
+                return true;
+            }
+            let Some(fence) = st.fence else {
+                return false;
+            };
+            fence
+        };
+        if let Ok(cur_val) = host.fence_value(fence)
+            && cur_val >= ticket
+        {
+            self.reap_up_to(host, cur_val);
+            return true;
+        }
+        if host.wait_fence(fence, ticket, None).is_err() {
+            return false;
+        }
+        self.reap_up_to(host, ticket);
+        true
+    }
+
+    /// Wait for all currently submitted staging buffers to complete and destroy them without
+    /// closing the reaper or destroying the shared fence (used when other `Arc` holders survive
+    /// `DeviceState::drop`). Fails closed (leaving in-flight buffers and fence alive) on wait
+    /// failure.
+    pub(crate) fn reap_and_wait_all(&self, host: &dyn HostGpu) -> bool {
+        let (fence, target, already_done) = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.is_drained {
+                return true;
+            }
+            if st.wait_failed {
+                return false;
+            }
+            let Some(fence) = st.fence else {
+                return st.last_submitted_value == 0;
+            };
+            let target = st.last_submitted_value;
+            let already_done = st.completed_value >= target;
+            (fence, target, already_done)
+        };
+        if target > 0 && !already_done && host.wait_fence(fence, target, None).is_err() {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.wait_failed = true;
+            return false;
+        }
+        self.reap_up_to(host, target);
+        true
+    }
+
+    /// Wait for all submitted staging buffers to complete, destroy them, and destroy the single
+    /// shared fence. Fails closed (leaving in-flight buffers and fence alive) if waiting fails.
+    pub(crate) fn drain_and_destroy(&self, host: &dyn HostGpu) -> bool {
+        let (fence, target, already_done) = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.closed = true;
+            if st.is_drained {
+                return true;
+            }
+            if st.wait_failed {
+                return false;
+            }
+            let Some(fence) = st.fence else {
+                if st.last_submitted_value == 0 {
+                    let to_destroy: Vec<BufferId> =
+                        st.pending_staging.drain(..).map(|(_, id)| id).collect();
+                    st.is_drained = true;
+                    drop(st);
+                    for buf_id in to_destroy {
+                        host.destroy_buffer(buf_id);
+                    }
+                    return true;
+                }
+                st.wait_failed = true;
+                return false;
+            };
+            let target = st.last_submitted_value;
+            let already_done = st.completed_value >= target;
+            (fence, target, already_done)
+        };
+        if target > 0 && !already_done && host.wait_fence(fence, target, None).is_err() {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.wait_failed = true;
+            return false;
+        }
+        let (to_destroy, fence_to_destroy) = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.completed_value = st.completed_value.max(target);
+            let drained: Vec<BufferId> = st.pending_staging.drain(..).map(|(_, id)| id).collect();
+            let fence_id = st.fence.take();
+            st.is_drained = true;
+            (drained, fence_id)
+        };
+        for buf_id in to_destroy {
+            host.destroy_buffer(buf_id);
+        }
+        if let Some(f) = fence_to_destroy {
+            host.destroy_fence(f);
+        }
+        true
+    }
+}
+
+impl Drop for XboxTextureStagingReaper {
+    fn drop(&mut self) {
+        let (host, has_fence, target, skip) = {
+            let st = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
+            (
+                st.host.as_ref().and_then(Weak::upgrade),
+                st.fence.is_some(),
+                st.last_submitted_value,
+                st.is_drained || st.wait_failed,
+            )
+        };
+        if skip {
+            return;
+        }
+        let Some(host) = host else {
+            return;
+        };
+        if has_fence || target == 0 {
+            let _ = self.drain_and_destroy(host.as_ref());
+        }
+    }
+}
+
+pub(super) struct XboxTextureUploadState {
+    last_submitted_value: u64,
     pub(super) last_flushed: Option<Vec<u8>>,
     /// Subresource indices of a tiled texture that were all-zero (or unreadable) at creation time
     /// and await async population (e.g. DirectStorage streaming).
@@ -371,10 +701,7 @@ pub(super) struct XboxTextureUploadState {
 impl Default for XboxTextureUploadState {
     fn default() -> Self {
         Self {
-            fence: None,
-            next_fence_value: 1,
             last_submitted_value: 0,
-            pending_staging: Vec::new(),
             last_flushed: None,
             pending_unpopulated: Vec::new(),
         }
@@ -395,10 +722,12 @@ pub(crate) struct XboxTextureGuestBacking {
     has_pending: AtomicBool,
     destroyed: AtomicBool,
     tracked_states: Mutex<Vec<GpuResourceState>>,
+    reaper: Arc<XboxTextureStagingReaper>,
     pub(super) upload_state: Mutex<XboxTextureUploadState>,
 }
 
 impl XboxTextureGuestBacking {
+    #[cfg(test)]
     pub(crate) fn new(
         base_addr: usize,
         layout: XboxTextureLayout,
@@ -407,6 +736,29 @@ impl XboxTextureGuestBacking {
         host_format: Format,
         tex_id: TextureId,
         initial_state: GpuResourceState,
+    ) -> Self {
+        Self::new_with_reaper(
+            base_addr,
+            layout,
+            query,
+            guest_dxgi_format,
+            host_format,
+            tex_id,
+            initial_state,
+            Arc::new(XboxTextureStagingReaper::new_standalone()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_reaper(
+        base_addr: usize,
+        layout: XboxTextureLayout,
+        query: VirtualAllocationQueryCallback,
+        guest_dxgi_format: DXGI_FORMAT,
+        host_format: Format,
+        tex_id: TextureId,
+        initial_state: GpuResourceState,
+        reaper: Arc<XboxTextureStagingReaper>,
     ) -> Self {
         let count = layout.subresources.len();
         Self {
@@ -421,6 +773,7 @@ impl XboxTextureGuestBacking {
             has_pending: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
             tracked_states: Mutex::new(vec![initial_state; count]),
+            reaper,
             upload_state: Mutex::new(XboxTextureUploadState::default()),
         }
     }
@@ -506,11 +859,21 @@ impl XboxTextureGuestBacking {
         }
     }
 
-    fn subresource_has_nonzero(&self, guest_bytes: &[u8], sub_idx: usize) -> bool {
+    pub(super) fn subresource_has_nonzero(&self, guest_bytes: &[u8], sub_idx: usize) -> bool {
         let Some(sub) = self.layout.subresources.get(sub_idx) else {
             return false;
         };
         if let Some(mode) = self.layout.swizzle_mode {
+            let width_el = sub.row_bytes / self.layout.block_bytes;
+            if !self.layout.is_3d
+                && !sub.in_mip_tail
+                && width_el == sub.padded_width
+                && sub.rows == sub.padded_height
+                && let Some(end) = sub.offset.checked_add(sub.size)
+                && end <= guest_bytes.len()
+            {
+                return has_any_nonzero_byte(&guest_bytes[sub.offset..end]);
+            }
             if self.layout.is_3d {
                 subresource_has_nonzero_3d(
                     DetileParams3d {
@@ -769,29 +1132,9 @@ impl XboxTextureGuestBacking {
         if self.destroyed.load(Ordering::Acquire) {
             return Ok(0);
         }
-        let fence = match st.fence {
-            Some(f) => f,
-            None => {
-                let f = host.create_fence(0)?;
-                st.fence = Some(f);
-                f
-            }
+        let Some(fence) = self.reaper.ensure_fence_and_reap(host)? else {
+            return Ok(0);
         };
-
-        // Reap any previously submitted staging buffers whose fence value has completed.
-        if !st.pending_staging.is_empty()
-            && let Ok(cur_val) = host.fence_value(fence)
-        {
-            let mut i = 0;
-            while i < st.pending_staging.len() {
-                if cur_val >= st.pending_staging[i].0 {
-                    let (_, buf_id) = st.pending_staging.swap_remove(i);
-                    host.destroy_buffer(buf_id);
-                } else {
-                    i += 1;
-                }
-            }
-        }
 
         let staging_desc = BufferDesc::new(
             staging_total,
@@ -985,18 +1328,13 @@ impl XboxTextureGuestBacking {
             return Err(e);
         }
 
-        let next_val = st.next_fence_value;
-        let submit_res = host.submit(&SubmitDesc::new(&[cmd]).signalling(fence, next_val));
-        // VkHost timeline-retires command lists automatically; destroy immediately after submit.
-        host.destroy_command_list(cmd);
-        if let Err(e) = submit_res {
-            host.destroy_buffer(staging_id);
-            return Err(e);
-        }
-
-        st.next_fence_value = next_val.saturating_add(1);
-        st.last_submitted_value = next_val;
-        st.pending_staging.push((next_val, staging_id));
+        let Some(ticket) = self
+            .reaper
+            .submit_staging(host.as_ref(), fence, cmd, staging_id)?
+        else {
+            return Ok(0);
+        };
+        st.last_submitted_value = ticket;
 
         if !undefined_indices.is_empty() {
             let mut states = self
@@ -1012,25 +1350,35 @@ impl XboxTextureGuestBacking {
             }
         }
 
-        let snap_len = if is_tiled {
-            self.layout.logical_total_size
-        } else {
-            self.layout.total_size
-        };
-        let prev = st.last_flushed.get_or_insert_with(|| vec![0u8; snap_len]);
-        if prev.len() != snap_len {
-            *prev = vec![0u8; snap_len];
-        }
+        let keep_last_flushed = !is_tiled
+            || self.ever_mapped.load(Ordering::Acquire)
+            || self.map_count.load(Ordering::Acquire) > 0;
         let mut total_guest_bytes = 0u64;
-        for (sub_idx, snap) in snapshots {
-            let sub = &self.layout.subresources[sub_idx];
-            let (dst_off, dst_size) = if is_tiled {
-                (sub.logical_offset, sub.logical_size)
+        if keep_last_flushed {
+            let snap_len = if is_tiled {
+                self.layout.logical_total_size
             } else {
-                (sub.offset, sub.size)
+                self.layout.total_size
             };
-            prev[dst_off..dst_off + dst_size].copy_from_slice(&snap);
-            total_guest_bytes = total_guest_bytes.saturating_add(dst_size as u64);
+            let prev = st.last_flushed.get_or_insert_with(|| vec![0u8; snap_len]);
+            if prev.len() != snap_len {
+                *prev = vec![0u8; snap_len];
+            }
+            for (sub_idx, snap) in snapshots {
+                let sub = &self.layout.subresources[sub_idx];
+                let (dst_off, dst_size) = if is_tiled {
+                    (sub.logical_offset, sub.logical_size)
+                } else {
+                    (sub.offset, sub.size)
+                };
+                prev[dst_off..dst_off + dst_size].copy_from_slice(&snap);
+                total_guest_bytes = total_guest_bytes.saturating_add(dst_size as u64);
+            }
+        } else {
+            for (sub_idx, _) in snapshots {
+                let sub = &self.layout.subresources[sub_idx];
+                total_guest_bytes = total_guest_bytes.saturating_add(sub.logical_size as u64);
+            }
         }
         if !st.pending_unpopulated.is_empty() {
             st.pending_unpopulated
@@ -1142,45 +1490,27 @@ impl XboxTextureGuestBacking {
         self.upload_subresources(host, &dirty_subs)
     }
 
-    /// Wait for any pending upload submissions and destroy staging buffers and the lazy timeline
-    /// fence.
+    /// Wait for any pending upload submissions owned by this backing and destroy staging buffers.
     ///
-    /// Returns `true` when all host upload resources were destroyed and the owning texture may be
-    /// safely destroyed, or `false` if waiting failed so the caller must leave the texture alive.
+    /// For a shared device-wide reaper, waits only up to this backing's `last_submitted_value`
+    /// without destroying the shared fence (`DeviceState::drop` drains and destroys it). For a
+    /// standalone test reaper, drains and destroys its fence as well.
+    ///
+    /// Returns `true` when the owning texture may be safely destroyed, or `false` if waiting
+    /// failed so the caller must leave the texture alive.
     pub(crate) fn destroy_host_resources(&self, host: &dyn HostGpu) -> bool {
-        let (fence, last_val, pending) = {
-            let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+        let last_val = {
+            let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
             self.destroyed.store(true, Ordering::Release);
             self.has_pending.store(false, Ordering::Release);
-            (
-                st.fence.take(),
-                st.last_submitted_value,
-                std::mem::take(&mut st.pending_staging),
-            )
+            st.last_submitted_value
         };
-        if let Some(fence_id) = fence {
-            let can_destroy = if last_val > 0 {
-                host.wait_fence(fence_id, last_val, None).is_ok()
-            } else {
-                true
-            };
-            if can_destroy {
-                for (_, buf_id) in pending {
-                    host.destroy_buffer(buf_id);
-                }
-                host.destroy_fence(fence_id);
-                true
-            } else {
-                // If waiting failed, leave in-flight staging buffers, fence, and texture alive.
-                false
-            }
+        if !self.reaper.is_shared() {
+            self.reaper.drain_and_destroy(host)
         } else if last_val == 0 {
-            for (_, buf_id) in pending {
-                host.destroy_buffer(buf_id);
-            }
             true
         } else {
-            false
+            self.reaper.wait_for_ticket(host, last_val)
         }
     }
 }
