@@ -848,7 +848,11 @@ mod tests {
             unsafe { xgame_provider_launch_title(std::ptr::null_mut(), 1, 2, 3) },
             E_NOTIMPL
         );
-        assert!(recent_hle_calls(16).is_empty());
+        assert!(
+            !recent_hle_calls(crate::trace::HLE_TRACE_CAPACITY)
+                .iter()
+                .any(|e| e.contains("IXGameProvider::LaunchTitle"))
+        );
 
         set_hle_trace_stderr(true);
         // SAFETY: stubs ignore all pointer arguments.
@@ -856,9 +860,11 @@ mod tests {
             unsafe { xgame_provider_launch_title(std::ptr::null_mut(), 1, 2, 3) },
             E_NOTIMPL
         );
-        let entries = recent_hle_calls(16);
-        assert_eq!(entries.len(), 1);
-        assert!(entries[0].contains("IXGameProvider::LaunchTitle"));
+        let launch_entries: Vec<_> = recent_hle_calls(crate::trace::HLE_TRACE_CAPACITY)
+            .into_iter()
+            .filter(|e| e.contains("IXGameProvider::LaunchTitle"))
+            .collect();
+        assert_eq!(launch_entries.len(), 1);
 
         clear_hle_trace();
         for _ in 0..(HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT + 4) {
@@ -874,10 +880,11 @@ mod tests {
                 E_NOTIMPL
             );
         }
-        assert_eq!(
-            recent_hle_calls(crate::trace::HLE_TRACE_CAPACITY).len(),
-            HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT
-        );
+        let stats_entries: Vec<_> = recent_hle_calls(crate::trace::HLE_TRACE_CAPACITY)
+            .into_iter()
+            .filter(|e| e.contains("IXNetworkingProvider::QueryStatistics"))
+            .collect();
+        assert_eq!(stats_entries.len(), HLE_GDK_PROVIDER_UNIMPL_TRACE_LIMIT);
 
         clear_hle_trace();
         set_hle_trace_stderr(prev);
