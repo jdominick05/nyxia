@@ -276,6 +276,213 @@ pub enum PipelineKind {
     Unavailable(UnavailablePsoInfo),
 }
 
+/// Parsed compute-pipeline metadata scanned directly from compiled SPIR-V words.
+///
+/// Scanning lives in `pipeline.rs` (outside `TRANSLATOR_FILES`) so persistent
+/// shader-cache fingerprints remain unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputeSpirvMeta {
+    /// Declared compute workgroup dimensions (`LocalSize` / resolved `LocalSizeId`),
+    /// guaranteed non-zero per axis (`[1, 1, 1]` when absent, unresolvable, or invalid).
+    pub workgroup_size: [u32; 3],
+    /// `true` when the SPIR-V module declares a `PhysicalStorageBuffer` (storage class `5349`)
+    /// pointer type (including forward pointers).
+    pub uses_physical_storage_buffer: bool,
+}
+
+impl Default for ComputeSpirvMeta {
+    fn default() -> Self {
+        Self {
+            workgroup_size: [1, 1, 1],
+            uses_physical_storage_buffer: false,
+        }
+    }
+}
+
+/// Normalize a workgroup size triple, falling back to `[1, 1, 1]` if any axis is zero.
+#[inline]
+#[must_use]
+pub(crate) const fn sanitize_workgroup_size(size: [u32; 3]) -> [u32; 3] {
+    if size[0] == 0 || size[1] == 0 || size[2] == 0 {
+        [1, 1, 1]
+    } else {
+        size
+    }
+}
+
+/// Compare a SPIR-V NUL-terminated UTF-8 literal string packed in little-endian `u32` words
+/// against `expected` without allocating. Returns `None` if no NUL terminator exists in `words`.
+fn spirv_literal_string_eq(words: &[u32], expected: &str) -> Option<bool> {
+    let expected = expected.as_bytes();
+    let mut pos = 0usize;
+    let mut matched = true;
+    for &word in words {
+        for byte in word.to_le_bytes() {
+            if byte == 0 {
+                return Some(matched && pos == expected.len());
+            }
+            if pos >= expected.len() || expected[pos] != byte {
+                matched = false;
+            }
+            pos += 1;
+        }
+    }
+    None
+}
+
+fn resolve_local_size_id(
+    ids: [u32; 3],
+    int32_types: &HashMap<u32, u32>,
+    const_u32_words: &HashMap<u32, (u32, u32)>,
+) -> Option<[u32; 3]> {
+    let mut out = [0u32; 3];
+    for (slot, id) in out.iter_mut().zip(ids) {
+        let &(ty_id, raw) = const_u32_words.get(&id)?;
+        let &signedness = int32_types.get(&ty_id)?;
+        let val = match signedness {
+            0 => raw,
+            1 => u32::try_from(raw as i32).ok()?,
+            _ => return None,
+        };
+        if val == 0 {
+            return None;
+        }
+        *slot = val;
+    }
+    Some(out)
+}
+
+/// Scan compiled compute SPIR-V `words` for the `"main"` `GLCompute` entry point's
+/// workgroup size (`OpExecutionMode LocalSize` or constant-resolved
+/// `OpExecutionModeId LocalSizeId`) and `PhysicalStorageBuffer` (`5349`) pointer usage.
+///
+/// Fails closed to [`ComputeSpirvMeta::default`] (`workgroup_size = [1, 1, 1]`,
+/// `uses_physical_storage_buffer = false`) on malformed or truncated SPIR-V.
+#[must_use]
+pub fn parse_compute_spirv_meta(words: &[u32]) -> ComputeSpirvMeta {
+    const SPIRV_MAGIC: u32 = 0x0723_0203;
+    const SPIRV_HEADER_WORDS: usize = 5;
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_TYPE_FORWARD_POINTER: u32 = 39;
+    const OP_CONSTANT: u32 = 43;
+    const OP_FUNCTION: u32 = 54;
+    const OP_EXECUTION_MODE_ID: u32 = 331;
+    const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+    const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+    const EXEC_MODE_LOCAL_SIZE_ID: u32 = 38;
+    const STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+
+    if words.len() < SPIRV_HEADER_WORDS || words[0] != SPIRV_MAGIC {
+        return ComputeSpirvMeta::default();
+    }
+
+    let mut in_functions = false;
+    let mut main_entry_id: Option<u32> = None;
+    let mut local_sizes: Vec<(u32, [u32; 3])> = Vec::new();
+    let mut local_size_ids: Vec<(u32, [u32; 3])> = Vec::new();
+    let mut int32_types: HashMap<u32, u32> = HashMap::new();
+    let mut const_u32_words: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut uses_physical_storage_buffer = false;
+
+    let mut at = SPIRV_HEADER_WORDS;
+    while at < words.len() {
+        let header = words[at];
+        let wc = (header >> 16) as usize;
+        let opcode = header & 0xFFFF;
+        let Some(end) = at.checked_add(wc) else {
+            return ComputeSpirvMeta::default();
+        };
+        if wc == 0 || end > words.len() {
+            return ComputeSpirvMeta::default();
+        }
+        let ops = &words[at + 1..end];
+        if opcode == OP_FUNCTION {
+            in_functions = true;
+        }
+        if !in_functions {
+            match opcode {
+                OP_ENTRY_POINT => {
+                    if ops.len() < 3 {
+                        return ComputeSpirvMeta::default();
+                    }
+                    let Some(is_main) = spirv_literal_string_eq(&ops[2..], "main") else {
+                        return ComputeSpirvMeta::default();
+                    };
+                    if ops[0] == EXEC_MODEL_GL_COMPUTE && is_main && main_entry_id.is_none() {
+                        main_entry_id = Some(ops[1]);
+                    }
+                }
+                OP_EXECUTION_MODE => {
+                    if ops.len() < 2 {
+                        return ComputeSpirvMeta::default();
+                    }
+                    if ops[1] == EXEC_MODE_LOCAL_SIZE {
+                        if ops.len() != 5 {
+                            return ComputeSpirvMeta::default();
+                        }
+                        local_sizes.push((ops[0], [ops[2], ops[3], ops[4]]));
+                    }
+                }
+                OP_EXECUTION_MODE_ID => {
+                    if ops.len() < 2 {
+                        return ComputeSpirvMeta::default();
+                    }
+                    if ops[1] == EXEC_MODE_LOCAL_SIZE_ID {
+                        if ops.len() != 5 {
+                            return ComputeSpirvMeta::default();
+                        }
+                        local_size_ids.push((ops[0], [ops[2], ops[3], ops[4]]));
+                    }
+                }
+                OP_TYPE_INT => {
+                    if ops.len() == 3 && ops[1] == 32 && (ops[2] == 0 || ops[2] == 1) {
+                        int32_types.insert(ops[0], ops[2]);
+                    }
+                }
+                OP_CONSTANT => {
+                    if ops.len() == 3 {
+                        const_u32_words.insert(ops[1], (ops[0], ops[2]));
+                    }
+                }
+                OP_TYPE_POINTER => {
+                    if ops.len() == 3 && ops[1] == STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER {
+                        uses_physical_storage_buffer = true;
+                    }
+                }
+                OP_TYPE_FORWARD_POINTER => {
+                    if ops.len() == 2 && ops[1] == STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER {
+                        uses_physical_storage_buffer = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        at = end;
+    }
+
+    let workgroup_size = if let Some(entry_id) = main_entry_id {
+        if let Some(&(_, dims)) = local_sizes.iter().find(|&&(id, _)| id == entry_id) {
+            sanitize_workgroup_size(dims)
+        } else if let Some(&(_, id_dims)) = local_size_ids.iter().find(|&&(id, _)| id == entry_id) {
+            resolve_local_size_id(id_dims, &int32_types, &const_u32_words)
+                .map(sanitize_workgroup_size)
+                .unwrap_or([1, 1, 1])
+        } else {
+            [1, 1, 1]
+        }
+    } else {
+        [1, 1, 1]
+    };
+
+    ComputeSpirvMeta {
+        workgroup_size,
+        uses_physical_storage_buffer,
+    }
+}
+
 /// Inner state of `ID3D12PipelineState`.
 #[repr(C, align(16))]
 pub struct PipelineState {
@@ -293,6 +500,10 @@ pub struct PipelineState {
     /// Retained so deferred descriptor-table flushes stay aligned with the bound pipeline's
     /// declared table layout and can report scalar mismatch diagnostics.
     pub(crate) root_params: Option<Arc<Vec<RootParamMeta>>>,
+    /// Compute workgroup size (`LocalSize` / resolved `LocalSizeId`), defaulting to `[1, 1, 1]`.
+    pub(crate) workgroup_size: [u32; 3],
+    /// Whether the compute pipeline's SPIR-V declares a `PhysicalStorageBuffer` (`5349`) pointer.
+    pub(crate) uses_physical_storage_buffer: bool,
 }
 
 impl Drop for PipelineState {
@@ -346,6 +557,16 @@ pub fn new_compute_pipeline(
     host: Arc<dyn HostGpu>,
     id: ComputePipelineId,
 ) -> ComPtr<ID3D12PipelineState> {
+    new_compute_pipeline_with_meta(host, id, ComputeSpirvMeta::default())
+}
+
+/// Wrap a [`ComputePipelineId`] together with parsed SPIR-V compute metadata in an
+/// `ID3D12PipelineState` COM object.
+pub fn new_compute_pipeline_with_meta(
+    host: Arc<dyn HostGpu>,
+    id: ComputePipelineId,
+    meta: ComputeSpirvMeta,
+) -> ComPtr<ID3D12PipelineState> {
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
@@ -353,6 +574,8 @@ pub fn new_compute_pipeline(
             host,
             kind: PipelineKind::Compute(id),
             root_params: None,
+            workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
+            uses_physical_storage_buffer: meta.uses_physical_storage_buffer,
         },
     )
 }
@@ -364,6 +587,22 @@ pub fn new_compute_pipeline_with_root_params(
     id: ComputePipelineId,
     root_params: Vec<RootParamMeta>,
 ) -> ComPtr<ID3D12PipelineState> {
+    new_compute_pipeline_with_root_params_and_meta(
+        host,
+        id,
+        root_params,
+        ComputeSpirvMeta::default(),
+    )
+}
+
+/// Wrap a [`ComputePipelineId`] together with its root-signature parameter metadata and parsed
+/// SPIR-V compute metadata in an `ID3D12PipelineState` COM object.
+pub fn new_compute_pipeline_with_root_params_and_meta(
+    host: Arc<dyn HostGpu>,
+    id: ComputePipelineId,
+    root_params: Vec<RootParamMeta>,
+    meta: ComputeSpirvMeta,
+) -> ComPtr<ID3D12PipelineState> {
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
@@ -371,6 +610,8 @@ pub fn new_compute_pipeline_with_root_params(
             host,
             kind: PipelineKind::Compute(id),
             root_params: Some(Arc::new(root_params)),
+            workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
+            uses_physical_storage_buffer: meta.uses_physical_storage_buffer,
         },
     )
 }
@@ -387,6 +628,8 @@ pub fn new_graphics_pipeline(
             host,
             kind: PipelineKind::Graphics(Arc::new(template)),
             root_params: None,
+            workgroup_size: [1, 1, 1],
+            uses_physical_storage_buffer: false,
         },
     )
 }
@@ -405,6 +648,8 @@ pub fn new_graphics_pipeline_with_root_params(
             host,
             kind: PipelineKind::Graphics(Arc::new(template)),
             root_params: Some(Arc::new(root_params)),
+            workgroup_size: [1, 1, 1],
+            uses_physical_storage_buffer: false,
         },
     )
 }
@@ -421,6 +666,8 @@ pub fn new_unavailable_pipeline(
             host,
             kind: PipelineKind::Unavailable(info),
             root_params: None,
+            workgroup_size: [1, 1, 1],
+            uses_physical_storage_buffer: false,
         },
     )
 }
@@ -1330,5 +1577,227 @@ mod tests {
         drop(unavail_pso);
         drop(gfx_pso);
         drop(cs_pso);
+    }
+
+    fn spv_inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+        let wc = (operands.len() + 1) as u32;
+        let mut out = Vec::with_capacity(operands.len() + 1);
+        out.push((wc << 16) | (opcode & 0xFFFF));
+        out.extend_from_slice(operands);
+        out
+    }
+
+    fn spv_string(s: &str) -> Vec<u32> {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn spv_module(insts: &[Vec<u32>]) -> Vec<u32> {
+        let mut words = vec![0x0723_0203, 0x0001_0600, 0, 64, 0];
+        for inst in insts {
+            words.extend_from_slice(inst);
+        }
+        words
+    }
+
+    fn spv_entry(model: u32, id: u32, name: &str, iface: &[u32]) -> Vec<u32> {
+        let mut ops = vec![model, id];
+        ops.extend(spv_string(name));
+        ops.extend_from_slice(iface);
+        spv_inst(15, &ops)
+    }
+
+    #[test]
+    fn parse_compute_spirv_meta_extracts_local_size_and_psb_pointer() {
+        // Standard GLCompute "main" with LocalSize (64, 1, 1) and PhysicalStorageBuffer pointer.
+        let words = spv_module(&[
+            spv_entry(5, 1, "main", &[9]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),   // OpTypeInt %2 32 0
+            spv_inst(32, &[3, 5349, 2]), // OpTypePointer %3 PhysicalStorageBuffer %2
+            spv_inst(54, &[4, 1, 0, 5]), // OpFunction (terminator for declaration scan)
+            spv_inst(56, &[]),           // OpFunctionEnd
+        ]);
+        assert_eq!(
+            parse_compute_spirv_meta(&words),
+            ComputeSpirvMeta {
+                workgroup_size: [64, 1, 1],
+                uses_physical_storage_buffer: true,
+            }
+        );
+
+        // Non-power-of-two LocalSize without PhysicalStorageBuffer pointer.
+        let non_pow2 = spv_module(&[
+            spv_entry(5, 7, "main", &[]),
+            spv_inst(16, &[7, 17, 24, 3, 5]),
+            spv_inst(21, &[2, 32, 0]),
+            spv_inst(32, &[3, 12, 2]), // StorageBuffer (12), not PhysicalStorageBuffer (5349)
+        ]);
+        assert_eq!(
+            parse_compute_spirv_meta(&non_pow2),
+            ComputeSpirvMeta {
+                workgroup_size: [24, 3, 5],
+                uses_physical_storage_buffer: false,
+            }
+        );
+
+        // OpTypeForwardPointer with PhysicalStorageBuffer (5349) also marks BDA usage.
+        let fwd_ptr = spv_module(&[
+            spv_entry(5, 1, "main", &[]),
+            spv_inst(16, &[1, 17, 8, 8, 1]),
+            spv_inst(39, &[10, 5349]), // OpTypeForwardPointer %10 PhysicalStorageBuffer
+        ]);
+        assert_eq!(
+            parse_compute_spirv_meta(&fwd_ptr),
+            ComputeSpirvMeta {
+                workgroup_size: [8, 8, 1],
+                uses_physical_storage_buffer: true,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_compute_spirv_meta_handles_local_size_id_and_fallbacks() {
+        // Resolved LocalSizeId using unsigned and signed 32-bit OpConstants.
+        let resolved_u32 = spv_module(&[
+            spv_entry(5, 1, "main", &[]),
+            spv_inst(331, &[1, 38, 10, 11, 12]), // OpExecutionModeId %1 LocalSizeId %10 %11 %12
+            spv_inst(21, &[2, 32, 0]),           // u32
+            spv_inst(21, &[3, 32, 1]),           // i32
+            spv_inst(43, &[2, 10, 32]),          // OpConstant u32 = 32
+            spv_inst(43, &[3, 11, 4]),           // OpConstant i32 = 4
+            spv_inst(43, &[2, 12, 2]),           // OpConstant u32 = 2
+        ]);
+        assert_eq!(
+            parse_compute_spirv_meta(&resolved_u32),
+            ComputeSpirvMeta {
+                workgroup_size: [32, 4, 2],
+                uses_physical_storage_buffer: false,
+            }
+        );
+
+        // Unresolved LocalSizeId (e.g. OpSpecConstant 50 or missing ID) falls back to [1, 1, 1].
+        let spec_const = spv_module(&[
+            spv_entry(5, 1, "main", &[]),
+            spv_inst(331, &[1, 38, 10, 11, 12]),
+            spv_inst(21, &[2, 32, 0]),
+            spv_inst(50, &[2, 10, 64]), // OpSpecConstant (not OpConstant)
+            spv_inst(43, &[2, 11, 1]),
+            spv_inst(43, &[2, 12, 1]),
+        ]);
+        assert_eq!(
+            parse_compute_spirv_meta(&spec_const).workgroup_size,
+            [1, 1, 1]
+        );
+
+        // Signed negative or zero LocalSizeId constant falls back to [1, 1, 1].
+        let neg_signed = spv_module(&[
+            spv_entry(5, 1, "main", &[]),
+            spv_inst(331, &[1, 38, 10, 11, 12]),
+            spv_inst(21, &[3, 32, 1]),
+            spv_inst(43, &[3, 10, (-8i32) as u32]),
+            spv_inst(43, &[3, 11, 1]),
+            spv_inst(43, &[3, 12, 1]),
+        ]);
+        assert_eq!(
+            parse_compute_spirv_meta(&neg_signed).workgroup_size,
+            [1, 1, 1]
+        );
+
+        // Zero component in LocalSize falls back to [1, 1, 1].
+        let zero_comp = spv_module(&[
+            spv_entry(5, 1, "main", &[]),
+            spv_inst(16, &[1, 17, 64, 0, 1]),
+        ]);
+        assert_eq!(
+            parse_compute_spirv_meta(&zero_comp).workgroup_size,
+            [1, 1, 1]
+        );
+
+        // Missing LocalSize falls back to [1, 1, 1].
+        let missing_mode = spv_module(&[spv_entry(5, 1, "main", &[])]);
+        assert_eq!(
+            parse_compute_spirv_meta(&missing_mode).workgroup_size,
+            [1, 1, 1]
+        );
+    }
+
+    #[test]
+    fn parse_compute_spirv_meta_selects_main_compute_entry_and_guards_malformed_input() {
+        // Multiple entry points: only GLCompute "main" is selected.
+        let multi = spv_module(&[
+            spv_entry(5, 1, "other", &[]),
+            spv_entry(4, 2, "main", &[]), // Fragment "main", not GLCompute
+            spv_entry(5, 3, "main", &[]), // GLCompute "main"
+            spv_inst(16, &[1, 17, 16, 1, 1]),
+            spv_inst(16, &[2, 17, 32, 1, 1]),
+            spv_inst(16, &[3, 17, 128, 2, 1]),
+        ]);
+        assert_eq!(parse_compute_spirv_meta(&multi).workgroup_size, [128, 2, 1]);
+
+        // Wrong entry point only -> [1, 1, 1].
+        let wrong_entry = spv_module(&[
+            spv_entry(5, 1, "not_main", &[]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+        ]);
+        assert_eq!(
+            parse_compute_spirv_meta(&wrong_entry).workgroup_size,
+            [1, 1, 1]
+        );
+
+        // Mode attached to unrelated ID -> [1, 1, 1].
+        let wrong_target = spv_module(&[
+            spv_entry(5, 1, "main", &[]),
+            spv_inst(16, &[99, 17, 64, 1, 1]),
+        ]);
+        assert_eq!(
+            parse_compute_spirv_meta(&wrong_target).workgroup_size,
+            [1, 1, 1]
+        );
+
+        // Empty, truncated header, bad magic, zero word count, truncated instruction, unterminated string.
+        assert_eq!(parse_compute_spirv_meta(&[]), ComputeSpirvMeta::default());
+        assert_eq!(
+            parse_compute_spirv_meta(&[0x0723_0203, 0x0001_0600]),
+            ComputeSpirvMeta::default()
+        );
+        assert_eq!(
+            parse_compute_spirv_meta(&[0xDEAD_BEEF, 0x0001_0600, 0, 1, 0]),
+            ComputeSpirvMeta::default()
+        );
+        let zero_wc = vec![0x0723_0203, 0x0001_0600, 0, 10, 0, 0x0000_0010];
+        assert_eq!(
+            parse_compute_spirv_meta(&zero_wc),
+            ComputeSpirvMeta::default()
+        );
+        let truncated_inst = vec![
+            0x0723_0203,
+            0x0001_0600,
+            0,
+            10,
+            0,
+            (6u32 << 16) | 16, // claims 6 words, only 3 present
+            1,
+            17,
+        ];
+        assert_eq!(
+            parse_compute_spirv_meta(&truncated_inst),
+            ComputeSpirvMeta::default()
+        );
+        let unterminated_name = spv_module(&[spv_inst(
+            15,
+            &[5, 1, u32::from_le_bytes(*b"main")], // missing NUL terminator word
+        )]);
+        assert_eq!(
+            parse_compute_spirv_meta(&unterminated_name),
+            ComputeSpirvMeta::default()
+        );
     }
 }

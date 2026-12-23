@@ -24,7 +24,7 @@ use super::barriers::{
     xbox_cmdlist_ext_slot_74, xbox_cmdlist_ext_slot_146,
 };
 use super::copy::{align_up_u64, cmd_copy_resource, cmd_copy_texture_region};
-use super::draws::cmd_dispatch;
+use super::draws::cmd_dispatch_with_flags;
 use super::recording::{
     AlignedHeapBlock, InlineUploadBacking, InlineUploadBlock, InlineUploadCpuBacking,
     PendingGuestUmaCopy, ReplayOp,
@@ -1152,23 +1152,25 @@ pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_70(
 nyxia_guest_fn! {
 /// Xbox-origin `ID3D12GraphicsCommandList::DispatchX` handler (slot 80, offset `0x280`).
 ///
-/// Exact 5-argument Win64 ABI matching `Dispatch(x, y, z)` plus trailing wave-scheduling
-/// `UINT Flags` on the stack (ignored). Validates live `this` via [`is_active_cmdlist`] and
-/// delegates `(this, x, y, z)` directly to [`cmd_dispatch`], preserving closed-list rejection,
-/// `PipelineKind::Unavailable` skip, no-PSO rejection, compute-segment switching, and compute
-/// root flushing.
+/// Exact 5-argument Win64 ABI matching `Dispatch(x, y, z)` plus trailing `UINT Flags` on the
+/// stack. When `flags & 0x20 != 0` (`THREAD_DIMENSIONS`), `(x, y, z)` are thread dimensions and
+/// are divided by the active compute pipeline's SPIR-V `LocalSize` via `div_ceil` (preserving `0`
+/// as `0`). Otherwise `(x, y, z)` are forwarded as threadgroup dimensions. Validates live `this`
+/// via [`is_active_cmdlist`] and delegates to [`cmd_dispatch_with_flags`], preserving closed-list
+/// rejection, `PipelineKind::Unavailable` skip, no-PSO rejection, inline-upload raw-VA guarding,
+/// compute-segment switching, and compute root flushing.
 pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_80(
     this: *mut c_void,
     x: u32,
     y: u32,
     z: u32,
-    _flags: u32,
+    flags: u32,
 ) {
     if !is_active_cmdlist(this) {
         return;
     }
     // SAFETY: `is_active_cmdlist(this)` confirmed a live registered command list pointer.
-    unsafe { cmd_dispatch(this, x, y, z) };
+    unsafe { cmd_dispatch_with_flags(this, x, y, z, flags) };
 }
 }
 

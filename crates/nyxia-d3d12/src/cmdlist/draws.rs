@@ -576,8 +576,43 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
 }
 }
 
-nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+/// Xbox `DispatchX` flag bit 5 (`0x20`): `(x, y, z)` specify thread dimensions rather than
+/// threadgroup counts and must be converted with ceiling division by the bound compute pipeline's
+/// `LocalSize` (preserving `0` as `0`).
+pub(crate) const XBOX_DISPATCH_FLAG_THREAD_DIMENSIONS: u32 = 0x20;
+
+/// Convert `DispatchX` `(x, y, z)` arguments into threadgroup counts according to `flags`.
+///
+/// When `flags & XBOX_DISPATCH_FLAG_THREAD_DIMENSIONS != 0`, each non-zero axis is divided by the
+/// corresponding `workgroup_size` axis with `div_ceil`, while `0` stays `0`. Otherwise `(x, y, z)`
+/// are returned unchanged.
+#[inline]
+pub(super) fn convert_dispatch_dimensions(
+    x: u32,
+    y: u32,
+    z: u32,
+    flags: u32,
+    workgroup_size: [u32; 3],
+) -> (u32, u32, u32) {
+    if (flags & XBOX_DISPATCH_FLAG_THREAD_DIMENSIONS) == 0 {
+        return (x, y, z);
+    }
+    let [lx, ly, lz] = workgroup_size;
+    let gx = if x == 0 { 0 } else { x.div_ceil(lx.max(1)) };
+    let gy = if y == 0 { 0 } else { y.div_ceil(ly.max(1)) };
+    let gz = if z == 0 { 0 } else { z.div_ceil(lz.max(1)) };
+    (gx, gy, gz)
+}
+
+/// Shared compute-dispatch implementation for `ID3D12GraphicsCommandList::Dispatch` (slot 14) and
+/// Xbox `ID3D12GraphicsCommandList::DispatchX` (slot 80).
+pub(super) unsafe fn cmd_dispatch_inner(
+    this: *mut c_void,
+    x: u32,
+    y: u32,
+    z: u32,
+    dispatch_x_flags: Option<u32>,
+) {
     crate::trace::record_compute_dispatch_attempted();
     // SAFETY: Valid command list pointer.
     let Some(obj) = (unsafe { ID3D12GraphicsCommandList::from_raw(this) }) else {
@@ -610,6 +645,28 @@ pub(super) unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u
         crate::trace::trace_cmdlist_dispatch_rejected("no_compute_pipeline");
         return;
     }
+    let (gx, gy, gz) = match dispatch_x_flags {
+        Some(flags) => convert_dispatch_dimensions(x, y, z, flags, rec.compute_workgroup_size),
+        None => (x, y, z),
+    };
+    if gx == 0 || gy == 0 || gz == 0 {
+        return;
+    }
+    if !rec.inline_upload_blocks.is_empty()
+        && rec.compute_root.tables.is_empty()
+        && rec.compute_pso_uses_psb
+    {
+        crate::trace::record_inline_va_dispatch_skipped();
+        crate::trace::trace_inline_va_dispatch_skipped(
+            gx,
+            gy,
+            gz,
+            u32::try_from(rec.inline_upload_blocks.len()).unwrap_or(u32::MAX),
+            u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
+            u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
+        );
+        return;
+    }
     rec.end_pass_if_active(&*obj.state.host);
     let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Compute) else {
         crate::trace::record_compute_dispatch_rejected();
@@ -621,14 +678,14 @@ pub(super) unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u
         crate::trace::trace_cmdlist_dispatch_rejected(reason);
         return;
     }
-    let args = DispatchArgs::new(x, y, z);
+    let args = DispatchArgs::new(gx, gy, gz);
     let r = obj.state.host.dispatch(cmd, args);
     match &r {
         Ok(()) => {
             rec.push_replay_op(ReplayOp::Dispatch(args));
             let ordinal = crate::trace::record_compute_dispatch_with_ordinal();
             if crate::trace::d3d12_trace_enabled() {
-                let info = rec.dispatch_diag_info(ordinal, x, y, z);
+                let info = rec.dispatch_diag_info(ordinal, gx, gy, gz);
                 crate::trace::trace_cmdlist_dispatch_diag(&info);
             }
         }
@@ -640,6 +697,24 @@ pub(super) unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u
         }
     }
     rec.record_err_for("Dispatch", r);
+}
+
+/// Dispatch helper for Xbox `DispatchX` (slot 80) carrying the caller's `flags` word.
+pub(super) unsafe fn cmd_dispatch_with_flags(
+    this: *mut c_void,
+    x: u32,
+    y: u32,
+    z: u32,
+    flags: u32,
+) {
+    // SAFETY: Caller passes a validated live command-list pointer.
+    unsafe { cmd_dispatch_inner(this, x, y, z, Some(flags)) };
+}
+
+nyxia_guest_fn! {
+pub(super) unsafe extern "win64" fn cmd_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+    // SAFETY: Caller passes a valid command-list pointer or null (handled in `cmd_dispatch_inner`).
+    unsafe { cmd_dispatch_inner(this, x, y, z, None) };
 }
 }
 nyxia_guest_fn! {
@@ -833,6 +908,8 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             let id = *id;
             rec.unavailable_compute_pso = None;
             rec.compute_root.pso_params = pso.state.root_params.clone();
+            rec.compute_workgroup_size = pso.state.workgroup_size;
+            rec.compute_pso_uses_psb = pso.state.uses_physical_storage_buffer;
             if rec.compute_pso != Some(id) {
                 rec.compute_pso = Some(id);
                 rec.compute_root.dirty = true;
@@ -862,6 +939,8 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             PsoTraceStage::Compute => {
                 rec.unavailable_compute_pso = Some(*info);
                 rec.compute_pso = None;
+                rec.compute_workgroup_size = [1, 1, 1];
+                rec.compute_pso_uses_psb = false;
                 rec.compute_root.pso_params = None;
             }
             PsoTraceStage::Vertex | PsoTraceStage::Pixel => {

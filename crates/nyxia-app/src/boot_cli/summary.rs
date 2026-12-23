@@ -320,6 +320,7 @@ pub(crate) fn milestones_summary_from_snapshot(
         unavailable_psos_created: snapshot.unavailable_psos_created,
         unavailable_pso_draws_skipped: snapshot.unavailable_pso_draws_skipped,
         unavailable_pso_dispatches_skipped: snapshot.unavailable_pso_dispatches_skipped,
+        inline_va_dispatches_skipped: snapshot.inline_va_dispatches_skipped,
     }
 }
 

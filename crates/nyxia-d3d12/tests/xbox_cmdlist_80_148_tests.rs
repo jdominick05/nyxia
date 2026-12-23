@@ -36,16 +36,16 @@ use nyxia_d3d12::cmdlist::{
 };
 use nyxia_d3d12::com::{
     GUID, HRESULT, IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE11, IID_ID3D12GRAPHICS_COMMAND_LIST,
-    S_OK,
+    IID_ID3D12PIPELINE_STATE, IID_ID3D12ROOT_SIGNATURE, S_OK,
 };
 use nyxia_d3d12::device::ID3D12Device;
 use nyxia_d3d12::pipeline::new_compute_pipeline;
 use nyxia_d3d12::queue::ID3D12CommandQueue;
-use nyxia_d3d12::root_sig::{RootParamMeta, new_root_signature};
-use nyxia_d3d12::trace::guid_to_bytes;
+use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta, new_root_signature};
+use nyxia_d3d12::trace::{guid_to_bytes, snapshot_gpu_execution_milestones};
 use nyxia_d3d12::types::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
-    d3d12_guest_committed_resource_attributes,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    D3D12_SHADER_BYTECODE, d3d12_guest_committed_resource_attributes,
 };
 use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, GuestAllocationOutcome, GuestResourceAllocator,
@@ -845,4 +845,258 @@ fn xbox_slots_80_and_148_vtable_offsets_and_ext_slot_summary_exclusion() {
         !summary.contains("slot[80]=") && !summary.contains("slot[148]="),
         "implemented slots 80 and 148 must not appear in ext_slot_summary: {summary}"
     );
+}
+
+fn spirv_words_to_bytes(words: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn encode_spv_inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+    let wc = (operands.len() + 1) as u32;
+    let mut out = Vec::with_capacity(operands.len() + 1);
+    out.push((wc << 16) | (opcode & 0xFFFF));
+    out.extend_from_slice(operands);
+    out
+}
+
+#[test]
+fn xbox_create_compute_pso_parses_spirv_local_size_and_psb_for_dispatch_x_and_guard() {
+    let host_impl = Arc::new(Slot80_148TestHost::new(None));
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
+    let _guard = ctx.enter();
+
+    let dev_riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &dev_riid,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let dev = unsafe { &*dev_ptr.cast::<ID3D12Device>() };
+    let dev_vtbl = unsafe { &*dev.vtbl };
+
+    let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        priority: 0,
+        flags: 0,
+        node_mask: 0,
+    };
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_queue)(
+                dev_ptr,
+                &queue_desc,
+                &IID_ID3D12COMMAND_QUEUE,
+                &mut queue_ptr,
+            )
+        },
+        S_OK
+    );
+    let queue_vtbl = unsafe { &*(*queue_ptr.cast::<ID3D12CommandQueue>()).vtbl };
+
+    // Create a compute root signature (1 root CBV at b0) via CreateRootSignature.
+    let rs_blob = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    }
+    .encode();
+    let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_root_signature)(
+                dev_ptr,
+                0,
+                rs_blob.as_ptr().cast(),
+                rs_blob.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            )
+        },
+        S_OK
+    );
+
+    // 1. BDA compute SPIR-V: GLCompute "main", LocalSize (64, 4, 1), PhysicalStorageBuffer ptr.
+    let mut bda_words = vec![0x0723_0203, 0x0001_0600, 0, 32, 0];
+    bda_words.extend(encode_spv_inst(
+        15,
+        &[5, 1, u32::from_le_bytes(*b"main"), 0],
+    ));
+    bda_words.extend(encode_spv_inst(16, &[1, 17, 64, 4, 1]));
+    bda_words.extend(encode_spv_inst(21, &[2, 32, 0]));
+    bda_words.extend(encode_spv_inst(32, &[3, 5349, 2]));
+    let bda_bytes = spirv_words_to_bytes(&bda_words);
+
+    let bda_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        root_signature: rs_ptr,
+        cs: D3D12_SHADER_BYTECODE {
+            shader_bytecode: bda_bytes.as_ptr().cast(),
+            byte_length: bda_bytes.len(),
+        },
+        node_mask: 0,
+        cached_pso: std::ptr::null(),
+        cached_pso_size: 0,
+        flags: 0,
+    };
+    let mut bda_pso_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_compute_pipeline_state)(
+                dev_ptr,
+                &bda_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut bda_pso_ptr,
+            )
+        },
+        S_OK
+    );
+
+    // 2. Non-BDA compute SPIR-V: GLCompute "main", LocalSizeId (32, 2, 1), StorageBuffer ptr only.
+    let mut non_bda_words = vec![0x0723_0203, 0x0001_0600, 0, 32, 0];
+    non_bda_words.extend(encode_spv_inst(
+        15,
+        &[5, 1, u32::from_le_bytes(*b"main"), 0],
+    ));
+    non_bda_words.extend(encode_spv_inst(331, &[1, 38, 10, 11, 12]));
+    non_bda_words.extend(encode_spv_inst(21, &[2, 32, 0]));
+    non_bda_words.extend(encode_spv_inst(43, &[2, 10, 32]));
+    non_bda_words.extend(encode_spv_inst(43, &[2, 11, 2]));
+    non_bda_words.extend(encode_spv_inst(43, &[2, 12, 1]));
+    non_bda_words.extend(encode_spv_inst(32, &[3, 12, 2]));
+    let non_bda_bytes = spirv_words_to_bytes(&non_bda_words);
+
+    let non_bda_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        root_signature: rs_ptr,
+        cs: D3D12_SHADER_BYTECODE {
+            shader_bytecode: non_bda_bytes.as_ptr().cast(),
+            byte_length: non_bda_bytes.len(),
+        },
+        node_mask: 0,
+        cached_pso: std::ptr::null(),
+        cached_pso_size: 0,
+        flags: 0,
+    };
+    let mut non_bda_pso_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_compute_pipeline_state)(
+                dev_ptr,
+                &non_bda_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut non_bda_pso_ptr,
+            )
+        },
+        S_OK
+    );
+
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let cl = unsafe { &*cl_ptr.cast::<ID3D12GraphicsCommandList>() };
+    let xvt = unsafe { &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+
+    // Register a regular CBV buffer for the pre-slot-148 BDA dispatch.
+    let regular_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                1024,
+                BufferUsage {
+                    constant: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("regular cbv");
+    let regular_va = 0x0000_0030_0000_0000u64;
+    dev.state.buffer_addrs.insert(regular_va, 1024, regular_buf);
+
+    let before = snapshot_gpu_execution_milestones();
+
+    unsafe {
+        (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        // Pre-slot-148 BDA dispatch with THREAD_DIMENSIONS (0x8020): (96, 5, 1) / [64, 4, 1] -> (2, 2, 1).
+        (xvt.set_pipeline_state)(cl_ptr, bda_pso_ptr);
+        (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 0, regular_va);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 96, 5, 1, 0x8020);
+
+        // Slot-148 allocation + BDA dispatch with empty tables -> cleanly guarded and counted.
+        let inline_cbv = (xvt.xbox_discovery.inline_upload_alloc)(cl_ptr, 128, 256);
+        assert!(!inline_cbv.is_null());
+        (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 0, inline_cbv as u64);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 128, 4, 1, 0x20);
+
+        // Non-BDA compute PSO with LocalSizeId [32, 2, 1] still executes after slot 148:
+        // (65, 3, 1) / [32, 2, 1] -> (3, 2, 1).
+        (xvt.set_pipeline_state)(cl_ptr, non_bda_pso_ptr);
+        (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 0, inline_cbv as u64);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 65, 3, 1, 0x20);
+
+        // Zero-axis THREAD_DIMENSIONS call is a clean no-op without poisoning Close.
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 0, 64, 1, 0x20);
+    }
+    assert_eq!(unsafe { (xvt.close)(cl_ptr) }, S_OK);
+    assert!(cl.state.last_recorded_error_op().is_none());
+
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(delta.inline_va_dispatches_skipped, 1);
+
+    let expected = vec![DispatchArgs::new(2, 2, 1), DispatchArgs::new(3, 2, 1)];
+    assert_eq!(*host_impl.dispatches.lock().unwrap(), expected);
+
+    // Submit twice: resubmission replays converted group counts without double division or skipped work.
+    let lists = [cl_ptr];
+    unsafe {
+        (queue_vtbl.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        (queue_vtbl.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+    }
+    let all_dispatches = host_impl.dispatches.lock().unwrap().clone();
+    assert_eq!(
+        all_dispatches,
+        vec![
+            DispatchArgs::new(2, 2, 1),
+            DispatchArgs::new(3, 2, 1),
+            DispatchArgs::new(2, 2, 1),
+            DispatchArgs::new(3, 2, 1),
+        ]
+    );
+
+    dev.state.buffer_addrs.remove_by_id(regular_buf);
+    host.destroy_buffer(regular_buf);
+    unsafe {
+        let pso_vtbl = &*(*bda_pso_ptr.cast::<nyxia_d3d12::pipeline::ID3D12PipelineState>()).vtbl;
+        (pso_vtbl.unknown.release)(bda_pso_ptr);
+        (pso_vtbl.unknown.release)(non_bda_pso_ptr);
+        let rs_vtbl = &*(*rs_ptr.cast::<nyxia_d3d12::root_sig::ID3D12RootSignature>()).vtbl;
+        (rs_vtbl.unknown.release)(rs_ptr);
+        (xvt.unknown.release)(cl_ptr);
+        (queue_vtbl.unknown.release)(queue_ptr);
+        (dev_vtbl.unknown.release)(dev_ptr);
+    }
 }

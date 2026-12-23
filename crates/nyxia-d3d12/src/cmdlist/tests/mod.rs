@@ -839,6 +839,8 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         compute_root: PhaseRootState::default(),
         graphics_root: PhaseRootState::default(),
         compute_pso: None,
+        compute_workgroup_size: [1, 1, 1],
+        compute_pso_uses_psb: false,
         graphics_pso: None,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
@@ -1032,6 +1034,7 @@ struct ReplayTestHost {
     captured_readbacks: Mutex<Vec<BufferTextureCopy>>,
     captured_texture_copies: Mutex<Vec<TextureCopy>>,
     captured_depth_bounds: Mutex<Vec<(CommandListId, f32, f32)>>,
+    captured_dispatches: Mutex<Vec<(CommandListId, DispatchArgs)>>,
     allow_deferred_waits: AtomicBool,
     deferred_waits: Mutex<Vec<(FenceId, u64)>>,
     import_align: Mutex<Option<u64>>,
@@ -1066,6 +1069,7 @@ impl ReplayTestHost {
             captured_readbacks: Mutex::new(Vec::new()),
             captured_texture_copies: Mutex::new(Vec::new()),
             captured_depth_bounds: Mutex::new(Vec::new()),
+            captured_dispatches: Mutex::new(Vec::new()),
             allow_deferred_waits: AtomicBool::new(false),
             deferred_waits: Mutex::new(Vec::new()),
             import_align: Mutex::new(None),
@@ -1519,6 +1523,7 @@ impl HostGpu for ReplayTestHost {
     }
     fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
         self.inner.dispatch(list, args)?;
+        self.captured_dispatches.lock().unwrap().push((list, args));
         self.record(list, "dispatch");
         Ok(())
     }
