@@ -979,7 +979,19 @@ fn detect_unrooted_bda_in_entries(
                             next_val = Some((ops[1], origin_of(&origins, ops[2])));
                         }
                         OP_BITCAST if ops.len() == 3 => {
-                            let src_o = if psb_ptr_vals.contains(&ops[2]) {
+                            let src_is_vec4 = val_types
+                                .get(&ops[2])
+                                .and_then(|ty| vec_types.get(ty))
+                                .is_some_and(|&(_, count)| count == 4);
+                            let dst_is_vec4 =
+                                vec_types.get(&ops[0]).is_some_and(|&(_, count)| count == 4);
+                            let src_o = if src_is_vec4 && !dst_is_vec4 {
+                                // Reinterpreting a 4-lane vector (whose lanes 2..=3 hold unrooted
+                                // metadata) into a non-vec4 shape breaks the `lane <= 1` guard in
+                                // `OpCompositeExtract` / `OpVectorShuffle` (e.g. `uvec4 -> u64vec2`
+                                // lane 1). Fail closed to `UNROOTED`.
+                                AddrOrigin::UNROOTED
+                            } else if psb_ptr_vals.contains(&ops[2]) {
                                 origin_of(&psb_ptr_origins, ops[2])
                             } else {
                                 origin_of(&origins, ops[2])
@@ -3639,5 +3651,73 @@ mod tests {
             root_params,
         );
         assert!(gfx_ps_bad.state.uses_unrooted_bda);
+    }
+
+    #[test]
+    fn width_changing_vec4_bitcast_cannot_escape_lane_guard() {
+        // Construct uvec4(rooted_lo, rooted_hi, unrooted_lo, unrooted_hi), bitcast uvec4 -> u64vec2,
+        // extract lane 1 (= lanes 2..=3, unrooted!), and convert to PSB pointer -> MUST be unrooted!
+        let vec4_to_vec2u64_escape = spv_module(&[
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),    // u32
+            spv_inst(21, &[3, 64, 0]),    // u64
+            spv_inst(23, &[4, 2, 4]),     // uvec4
+            spv_inst(23, &[5, 3, 2]),     // u64vec2
+            spv_inst(30, &[6, 4, 2, 2]),  // struct { uvec4 root_cbv, u32 c0, u32 c1 }
+            spv_inst(32, &[7, 9, 6]),     // ptr PushConstant struct
+            spv_inst(32, &[8, 9, 4]),     // ptr PushConstant uvec4
+            spv_inst(32, &[9, 9, 2]),     // ptr PushConstant u32
+            spv_inst(32, &[10, 5349, 2]), // ptr PSB u32
+            spv_inst(43, &[2, 11, 0]),    // member 0 (uvec4)
+            spv_inst(43, &[2, 12, 1]),    // member 1 (u32 c0)
+            spv_inst(43, &[2, 13, 2]),    // member 2 (u32 c1)
+            spv_inst(59, &[7, 20, 9]),    // PushConstant var
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[8, 30, 20, 11]),
+            spv_inst(61, &[4, 31, 30]),    // rooted uvec4
+            spv_inst(81, &[2, 32, 31, 0]), // rooted lo
+            spv_inst(81, &[2, 33, 31, 1]), // rooted hi
+            spv_inst(65, &[9, 34, 20, 12]),
+            spv_inst(61, &[2, 35, 34]), // unrooted c0
+            spv_inst(65, &[9, 36, 20, 13]),
+            spv_inst(61, &[2, 37, 36]),             // unrooted c1
+            spv_inst(80, &[4, 38, 32, 33, 35, 37]), // uvec4(rooted_lo, rooted_hi, c0, c1)
+            spv_inst(124, &[5, 39, 38]),            // OpBitcast uvec4 -> u64vec2 (width-changing!)
+            spv_inst(81, &[3, 40, 39, 1]),          // lane 1 = (c0, c1) (UNROOTED!)
+            spv_inst(120, &[10, 41, 40]),           // OpConvertUToPtr -> MUST flag unrooted!
+            spv_inst(61, &[2, 42, 41, 2, 4]),
+            spv_inst(56, &[]),
+        ]);
+        assert!(parse_compute_spirv_meta(&vec4_to_vec2u64_escape).uses_unrooted_bda);
+
+        // Same-lane-count bitcast (uvec4 -> ivec4) preserves lane 0..=1 rooting and still rejects
+        // lane 2..=3.
+        let uvec4_to_ivec4_lanes01 = spv_module(&[
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),    // u32
+            spv_inst(21, &[3, 32, 1]),    // i32
+            spv_inst(23, &[4, 2, 4]),     // uvec4
+            spv_inst(23, &[5, 3, 4]),     // ivec4
+            spv_inst(23, &[6, 3, 2]),     // ivec2
+            spv_inst(30, &[7, 4]),        // struct { uvec4 root_cbv }
+            spv_inst(32, &[8, 9, 7]),     // ptr PushConstant struct
+            spv_inst(32, &[9, 9, 4]),     // ptr PushConstant uvec4
+            spv_inst(32, &[10, 5349, 2]), // ptr PSB u32
+            spv_inst(43, &[2, 11, 0]),
+            spv_inst(59, &[8, 20, 9]),
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[9, 30, 20, 11]),
+            spv_inst(61, &[4, 31, 30]),
+            spv_inst(124, &[5, 32, 31]), // OpBitcast uvec4 -> ivec4 (still vec4)
+            spv_inst(81, &[3, 33, 32, 0]), // lane 0 (BufferRooted)
+            spv_inst(81, &[3, 34, 32, 1]), // lane 1 (BufferRooted)
+            spv_inst(80, &[6, 35, 33, 34]),
+            spv_inst(124, &[10, 36, 35]), // OpBitcast ivec2 -> PSB u32* (SAFE!)
+            spv_inst(61, &[2, 37, 36, 2, 4]),
+            spv_inst(56, &[]),
+        ]);
+        assert!(!parse_compute_spirv_meta(&uvec4_to_ivec4_lanes01).uses_unrooted_bda);
     }
 }
