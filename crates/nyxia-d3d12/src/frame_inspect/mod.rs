@@ -65,7 +65,7 @@ const MAX_CAPTURED_SKIP_EVENTS: usize = 4096;
 const MAX_RETAINED_TEXTURES: usize = 512;
 
 /// Maximum entries retained in each weak metadata registry while `Armed` or `Capturing`.
-const MAX_METADATA_REGISTRY_ENTRIES: usize = 4096;
+const MAX_METADATA_REGISTRY_ENTRIES: usize = 131_072;
 
 const PHASE_OFF: u8 = 0;
 const PHASE_ARMED: u8 = 1;
@@ -351,6 +351,40 @@ fn host_key(host: &Arc<dyn HostGpu>) -> usize {
     Arc::as_ptr(host) as *const () as usize
 }
 
+fn insert_texture_entry_with_cap(
+    map: &mut HashMap<(usize, TextureId), Weak<ResourceInner>>,
+    key: (usize, TextureId),
+    inner: &Arc<ResourceInner>,
+    cap: usize,
+    priority: bool,
+) {
+    if map.len() >= cap {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    if priority || map.len() < cap || map.contains_key(&key) {
+        map.insert(key, Arc::downgrade(inner));
+    }
+}
+
+fn insert_texture_entry(
+    host: &Arc<dyn HostGpu>,
+    tex_id: TextureId,
+    inner: &Arc<ResourceInner>,
+    priority: bool,
+) {
+    let mut map = registries()
+        .textures
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    insert_texture_entry_with_cap(
+        &mut map,
+        (host_key(host), tex_id),
+        inner,
+        MAX_METADATA_REGISTRY_ENTRIES,
+        priority,
+    );
+}
+
 /// Register a live texture `Weak<ResourceInner>` while the inspector is `Armed` or `Capturing`.
 pub(crate) fn register_texture_if_enabled(
     host: &Arc<dyn HostGpu>,
@@ -360,16 +394,7 @@ pub(crate) fn register_texture_if_enabled(
     if !is_enabled() {
         return;
     }
-    let mut map = registries()
-        .textures
-        .write()
-        .unwrap_or_else(|p| p.into_inner());
-    if map.len() >= MAX_METADATA_REGISTRY_ENTRIES {
-        map.retain(|_, w| w.strong_count() > 0);
-    }
-    if map.len() < MAX_METADATA_REGISTRY_ENTRIES {
-        map.insert((host_key(host), tex_id), Arc::downgrade(inner));
-    }
+    insert_texture_entry(host, tex_id, inner, false);
 }
 
 /// Register a live RTV or DSV view's backing texture metadata while `Armed` or `Capturing`.
@@ -387,7 +412,8 @@ pub(crate) fn register_texture_view_if_enabled(
     if !is_enabled() {
         return;
     }
-    register_texture_if_enabled(host, tex_id, inner);
+    // Always retain RTV/DSV backing textures even if the non-priority cap is reached.
+    insert_texture_entry(host, tex_id, inner, true);
     let width = u32::try_from(inner.desc.width).unwrap_or(u32::MAX).max(1);
     let height = inner.desc.height.max(1);
     let mut map = registries()
@@ -1717,8 +1743,19 @@ fn on_frame_presented(
         })
     };
     match action {
-        MachineAction::None => {}
+        MachineAction::None => {
+            if let Some(inner) = presented_tex
+                && let ResourceHandle::Texture { id, .. } = inner.handle
+            {
+                insert_texture_entry(host, id, inner, true);
+            }
+        }
         MachineAction::Start { frame_index } => {
+            if let Some(inner) = presented_tex
+                && let ResourceHandle::Texture { id, .. } = inner.handle
+            {
+                insert_texture_entry(host, id, inner, true);
+            }
             let baseline = crate::trace::snapshot_gpu_execution_milestones();
             *ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some(ActiveCapture::new(frame_index.saturating_add(1), baseline));

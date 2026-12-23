@@ -1499,3 +1499,74 @@ fn harvest_attributes_pass_ordinal_and_local_skips() {
 
     registries().clear();
 }
+
+#[test]
+fn metadata_registry_cap_prunes_dead_weaks_and_admits_priority_textures() {
+    assert_eq!(super::MAX_METADATA_REGISTRY_ENTRIES, 131_072);
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let tracker = UploadTracker::default();
+    let make_tex = || {
+        let id = host
+            .create_texture(
+                &TextureDesc::texture_2d(
+                    4,
+                    4,
+                    Format::R8G8B8A8Unorm,
+                    TextureUsage {
+                        render_target: true,
+                        copy_source: true,
+                        ..TextureUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Device),
+            )
+            .expect("tex");
+        let res = new_resource(
+            Arc::clone(&host),
+            ResourceHandle::Texture {
+                id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            D3D12_RESOURCE_DESC::texture_2d(
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                4,
+                4,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ),
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Device,
+            0,
+            &tracker,
+        );
+        (id, res)
+    };
+
+    let (id1, live1) = make_tex();
+    let (id2, dead2) = make_tex();
+    let (id3, live3) = make_tex();
+    let (id4, live4) = make_tex();
+    let (id_prio, prio) = make_tex();
+
+    let hkey = super::host_key(&host);
+    let mut map = HashMap::new();
+    super::insert_texture_entry_with_cap(&mut map, (hkey, id1), &live1.state.inner, 2, false);
+    super::insert_texture_entry_with_cap(&mut map, (hkey, id2), &dead2.state.inner, 2, false);
+    assert_eq!(map.len(), 2);
+
+    // Dead entry is pruned, making room for a new non-priority texture.
+    drop(dead2);
+    super::insert_texture_entry_with_cap(&mut map, (hkey, id3), &live3.state.inner, 2, false);
+    assert_eq!(map.len(), 2);
+    assert!(map.contains_key(&(hkey, id1)));
+    assert!(!map.contains_key(&(hkey, id2)));
+    assert!(map.contains_key(&(hkey, id3)));
+
+    // Full of live entries: non-priority insert is dropped, priority insert is admitted.
+    super::insert_texture_entry_with_cap(&mut map, (hkey, id4), &live4.state.inner, 2, false);
+    assert!(!map.contains_key(&(hkey, id4)));
+    super::insert_texture_entry_with_cap(&mut map, (hkey, id_prio), &prio.state.inner, 2, true);
+    assert!(map.contains_key(&(hkey, id_prio)));
+    assert_eq!(map.len(), 3);
+}
