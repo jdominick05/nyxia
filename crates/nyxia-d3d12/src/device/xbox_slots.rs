@@ -442,13 +442,12 @@ unsafe fn xbox_schedule_frame_event_x_inner(
     if dev.state.device_origin != DeviceOrigin::Xbox {
         return E_INVALIDARG;
     }
-    let _ = event;
     dev.state
         .xbox_frame_event_count
         .fetch_add(1, Ordering::Relaxed);
     dev.state
         .frame_pacer
-        .schedule_frame_event(delay_us, h_event);
+        .schedule_frame_event_for(event, delay_us, h_event);
     S_OK
 }
 
@@ -523,7 +522,8 @@ pub(crate) unsafe extern "win64" fn dev_xbox_wait_frame_event_x(
     let token_out_present = p_out_token != 0;
     // SAFETY: Caller follows the Win64 `XboxDeviceExtensionFn` ABI; `p_out_token` is only
     // written after checking non-null and 8-byte alignment.
-    let (hr, token) = unsafe { xbox_wait_frame_event_x_inner(this, timeout_u32, p_out_token) };
+    let (hr, token) =
+        unsafe { xbox_wait_frame_event_x_inner(this, event_u32, timeout_u32, p_out_token) };
     trace_xbox_wait_frame_event_x(
         event_u32,
         timeout_u32,
@@ -538,6 +538,7 @@ pub(crate) unsafe extern "win64" fn dev_xbox_wait_frame_event_x(
 
 unsafe fn xbox_wait_frame_event_x_inner(
     this: *mut c_void,
+    event: u32,
     timeout_ms: u32,
     p_out_token: usize,
 ) -> (HRESULT, Option<u64>) {
@@ -557,7 +558,7 @@ unsafe fn xbox_wait_frame_event_x_inner(
     let outcome = dev
         .state
         .frame_pacer
-        .wait_frame_event_opt_token(timeout_ms, p_out_token != 0);
+        .wait_frame_event_for(event, timeout_ms, p_out_token != 0);
     let token = if p_out_token != 0 {
         let allocated = outcome.token;
         dev.state

@@ -1,6 +1,6 @@
 //! Persistent Vulkan `VkPipelineCache` loading, atomic saving, and teardown guard helper.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -114,6 +114,45 @@ const fn max_pipeline_cache_bytes_usize() -> usize {
 /// clamped to `usize::MAX` on narrower pointer widths).
 pub(crate) const MAX_PIPELINE_CACHE_BYTES: usize = max_pipeline_cache_bytes_usize();
 
+/// Safe default save threshold protecting existing `<= 4 GiB` caches on drivers with a 32-bit
+/// `VkPipelineCache` initial-data size limit (`u32::MAX` bytes).
+pub(crate) const MAX_PORTABLE_PIPELINE_CACHE_SAVE_BYTES: usize = u32::MAX as usize;
+
+/// Environment variable opting in to overwriting a working `<= 4 GiB` cache with a `> 4 GiB` blob.
+pub(crate) const PIPELINE_CACHE_ALLOW_OVER_4GIB_ENV: &str = "NYXIA_PIPELINE_CACHE_ALLOW_OVER_4GIB";
+
+/// Parse an override value for [`PIPELINE_CACHE_ALLOW_OVER_4GIB_ENV`].
+///
+/// Accepts `"1"`, `"true"`, or `"yes"` (ASCII case-insensitive, whitespace trimmed).
+pub(crate) fn parse_allow_over_4gib_override(raw: Option<&OsStr>) -> bool {
+    let Some(text) = raw.and_then(OsStr::to_str) else {
+        return false;
+    };
+    matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+/// Subset of [`PipelineCacheSummary`] threaded into [`PipelineCacheSaver`] for safe teardown saves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PipelineCacheInitInfo {
+    pub(crate) supplied_bytes: u64,
+    pub(crate) post_init_bytes: Option<u64>,
+    pub(crate) driver_retained_data: Option<bool>,
+}
+
+impl PipelineCacheInitInfo {
+    /// Extract teardown guard metadata from a [`PipelineCacheSummary`].
+    pub(crate) const fn from_summary(summary: &PipelineCacheSummary) -> Self {
+        Self {
+            supplied_bytes: summary.supplied_bytes,
+            post_init_bytes: summary.post_init_bytes,
+            driver_retained_data: summary.driver_retained_data,
+        }
+    }
+}
+
 /// Environment variable overriding (or disabling) the default GUI pipeline cache path.
 pub(crate) const PIPELINE_CACHE_ENV: &str = "NYXIA_PIPELINE_CACHE";
 
@@ -123,6 +162,7 @@ const CACHE_FILE_NAME: &str = "vk_pipeline_cache.bin";
 
 type PipelineCacheFetchFn = Box<dyn FnOnce() -> GpuResult<Vec<u8>> + Send>;
 type PipelineCacheWarnFn = Box<dyn FnMut(&str) + Send>;
+type PipelineCacheDiagFn = Box<dyn FnMut(&str) + Send>;
 
 /// Load serialized `VkPipelineCache` bytes from `path`, capped at [`MAX_PIPELINE_CACHE_BYTES`],
 /// and report whether the file was loaded, missing, or failed to read.
@@ -478,9 +518,13 @@ fn default_platform_cache_path(
 pub(crate) struct PipelineCacheSaver {
     path: PathBuf,
     max_bytes: usize,
+    safe_save_limit_bytes: usize,
+    allow_over_safe_limit: bool,
+    init_info: PipelineCacheInitInfo,
     pipeline_creations: Option<Arc<AtomicU64>>,
     fetch_fn: Option<PipelineCacheFetchFn>,
     warn_fn: PipelineCacheWarnFn,
+    diag_fn: PipelineCacheDiagFn,
 }
 
 impl PipelineCacheSaver {
@@ -498,12 +542,19 @@ impl PipelineCacheSaver {
     where
         W: FnMut(&str) + Send + 'static,
     {
+        let allow_over_safe_limit = parse_allow_over_4gib_override(
+            std::env::var_os(PIPELINE_CACHE_ALLOW_OVER_4GIB_ENV).as_deref(),
+        );
         Self {
             path,
             max_bytes: MAX_PIPELINE_CACHE_BYTES,
+            safe_save_limit_bytes: MAX_PORTABLE_PIPELINE_CACHE_SAVE_BYTES,
+            allow_over_safe_limit,
+            init_info: PipelineCacheInitInfo::default(),
             pipeline_creations: None,
             fetch_fn: Some(Box::new(move || vk_host.pipeline_cache_data())),
             warn_fn: Box::new(warn),
+            diag_fn: Box::new(|msg| eprintln!("{msg}")),
         }
     }
 
@@ -511,6 +562,12 @@ impl PipelineCacheSaver {
     /// skip `vkGetPipelineCacheData` and disk rewrite entirely.
     pub(crate) fn set_pipeline_creations(&mut self, counter: Arc<AtomicU64>) {
         self.pipeline_creations = Some(counter);
+    }
+
+    /// Record cache initialization metadata used to guard against overwriting working `<= 4 GiB`
+    /// caches and to skip rewriting an unchanged warm cache file.
+    pub(crate) fn set_init_info(&mut self, info: PipelineCacheInitInfo) {
+        self.init_info = info;
     }
 
     #[cfg(test)]
@@ -531,16 +588,37 @@ impl PipelineCacheSaver {
         Self {
             path,
             max_bytes,
+            safe_save_limit_bytes: MAX_PORTABLE_PIPELINE_CACHE_SAVE_BYTES,
+            allow_over_safe_limit: false,
+            init_info: PipelineCacheInitInfo::default(),
             pipeline_creations: None,
             fetch_fn: Some(Box::new(fetch)),
             warn_fn: Box::new(warn),
+            diag_fn: Box::new(|msg| eprintln!("{msg}")),
         }
+    }
+
+    #[cfg(test)]
+    fn set_safe_save_limit(&mut self, limit_bytes: usize, allow_over_safe_limit: bool) {
+        self.safe_save_limit_bytes = limit_bytes;
+        self.allow_over_safe_limit = allow_over_safe_limit;
+    }
+
+    #[cfg(test)]
+    fn set_diag_fn<D>(&mut self, diag: D)
+    where
+        D: FnMut(&str) + Send + 'static,
+    {
+        self.diag_fn = Box::new(diag);
     }
 
     /// Persist the cache at most once, releasing the captured `Arc<VkHost>` immediately after.
     ///
     /// When a pipeline-creation counter is attached and still `0`, skips fetching and writing
     /// (the existing on-disk seed remains a valid superset for the next run).
+    /// Also skips overwriting a working `<= 4 GiB` cache with a `> 4 GiB` blob unless
+    /// `NYXIA_PIPELINE_CACHE_ALLOW_OVER_4GIB=1` is set, and skips rewriting an identical-size
+    /// warm cache when `driver_retained_data == Some(true)`.
     /// Never panics or propagates errors; failures emit a privacy-safe warning via the configured
     /// callback.
     pub(crate) fn save_once(&mut self) {
@@ -566,6 +644,42 @@ impl PipelineCacheSaver {
         if bytes.len() > self.max_bytes {
             (self.warn_fn)(&oversize_save_warning(self.max_bytes));
             return;
+        }
+        let existing_len = std::fs::metadata(&self.path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
+        let safe_limit_u64 = self.safe_save_limit_bytes as u64;
+        if bytes.len() > self.safe_save_limit_bytes && !self.allow_over_safe_limit {
+            let has_working_file_under_limit =
+                existing_len.is_some_and(|len| len > 0 && len <= safe_limit_u64);
+            let warm_retained_under_limit = self.init_info.supplied_bytes > 0
+                && self.init_info.supplied_bytes <= safe_limit_u64
+                && self.init_info.driver_retained_data == Some(true);
+            if has_working_file_under_limit || warm_retained_under_limit {
+                let diag = format!(
+                    "[nyxia-app] pipeline_cache save skipped=exceeds_safe_limit bytes={} existing_bytes={}",
+                    bytes.len(),
+                    existing_len.unwrap_or(0)
+                );
+                (self.diag_fn)(&diag);
+                (self.warn_fn)(&diag);
+                return;
+            }
+        }
+        if self.init_info.driver_retained_data == Some(true) && self.init_info.supplied_bytes > 0 {
+            let baseline_bytes = self
+                .init_info
+                .post_init_bytes
+                .unwrap_or(self.init_info.supplied_bytes);
+            let new_bytes = bytes.len() as u64;
+            if new_bytes == baseline_bytes && existing_len == Some(new_bytes) {
+                let diag = format!(
+                    "[nyxia-app] pipeline_cache save skipped=unchanged_size bytes={new_bytes}"
+                );
+                (self.diag_fn)(&diag);
+                return;
+            }
         }
         let save_res = if self.max_bytes == MAX_PIPELINE_CACHE_BYTES {
             save_pipeline_cache_atomic(&self.path, &bytes)
@@ -1923,6 +2037,197 @@ mod shader_cache_helper_tests {
         save_saver.save_once();
         assert_eq!(nonzero_calls.load(Ordering::Relaxed), 1);
         assert_eq!(fs::read(&path).unwrap(), b"updated-bytes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_allow_over_4gib_override_accepts_truthy_values_only() {
+        assert_eq!(MAX_PORTABLE_PIPELINE_CACHE_SAVE_BYTES, u32::MAX as usize);
+        assert!(!parse_allow_over_4gib_override(None));
+        for falsy in ["", "   ", "0", "false", "no", "off", "maybe"] {
+            assert!(
+                !parse_allow_over_4gib_override(Some(OsStr::new(falsy))),
+                "falsy={falsy:?}"
+            );
+        }
+        for truthy in ["1", " 1 ", "true", "TRUE", "yes", "Yes"] {
+            assert!(
+                parse_allow_over_4gib_override(Some(OsStr::new(truthy))),
+                "truthy={truthy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn saver_refuses_overwrite_over_safe_limit_unless_overridden_or_no_working_file() {
+        let dir = unique_temp_dir("safe-limit-guard");
+        let path = dir.join("vk_cache.bin");
+        save_pipeline_cache_atomic_with_cap(&path, &[0x11u8; 32], 128).unwrap();
+
+        // Refuses to overwrite existing <= limit file when new blob exceeds safe limit.
+        let diags = Arc::new(Mutex::new(Vec::<String>::new()));
+        let warns = Arc::new(Mutex::new(Vec::<String>::new()));
+        let diags_bg = Arc::clone(&diags);
+        let warns_bg = Arc::clone(&warns);
+        let mut saver = PipelineCacheSaver::with_fetcher_and_cap(
+            path.clone(),
+            128,
+            || Ok(vec![0x22u8; 80]),
+            move |msg| {
+                warns_bg.lock().unwrap().push(msg.to_string());
+            },
+        );
+        saver.set_safe_save_limit(64, false);
+        saver.set_diag_fn(move |msg| diags_bg.lock().unwrap().push(msg.to_string()));
+        saver.save_once();
+        assert_eq!(fs::read(&path).unwrap(), vec![0x11u8; 32]);
+        assert_eq!(
+            diags.lock().unwrap().as_slice(),
+            &[
+                "[nyxia-app] pipeline_cache save skipped=exceeds_safe_limit bytes=80 existing_bytes=32"
+            ]
+        );
+        assert_eq!(warns.lock().unwrap().len(), 1);
+        assert!(!diags.lock().unwrap()[0].contains(&dir.to_string_lossy().to_string()));
+
+        // Refuses even if on-disk file disappeared when warm data <= limit was supplied & retained.
+        let missing_after_load = dir.join("removed_cache.bin");
+        let diags_warm = Arc::new(Mutex::new(Vec::<String>::new()));
+        let diags_warm_bg = Arc::clone(&diags_warm);
+        let mut warm_guard = PipelineCacheSaver::with_fetcher_and_cap(
+            missing_after_load.clone(),
+            128,
+            || Ok(vec![0x33u8; 80]),
+            |_| {},
+        );
+        warm_guard.set_safe_save_limit(64, false);
+        warm_guard.set_init_info(PipelineCacheInitInfo {
+            supplied_bytes: 48,
+            post_init_bytes: Some(48),
+            driver_retained_data: Some(true),
+        });
+        warm_guard.set_diag_fn(move |msg| diags_warm_bg.lock().unwrap().push(msg.to_string()));
+        warm_guard.save_once();
+        assert!(!missing_after_load.exists());
+        assert_eq!(
+            diags_warm.lock().unwrap().as_slice(),
+            &[
+                "[nyxia-app] pipeline_cache save skipped=exceeds_safe_limit bytes=80 existing_bytes=0"
+            ]
+        );
+
+        // Opt-in override allows overwriting the existing <= limit file (still capped by max_bytes).
+        let mut override_saver = PipelineCacheSaver::with_fetcher_and_cap(
+            path.clone(),
+            128,
+            || Ok(vec![0x44u8; 80]),
+            |_| {},
+        );
+        override_saver.set_safe_save_limit(64, true);
+        override_saver.save_once();
+        assert_eq!(fs::read(&path).unwrap(), vec![0x44u8; 80]);
+
+        // No existing working <= limit file and no retained warm data -> saving > safe limit allowed.
+        let fresh_path = dir.join("fresh_large.bin");
+        let mut fresh_saver = PipelineCacheSaver::with_fetcher_and_cap(
+            fresh_path.clone(),
+            128,
+            || Ok(vec![0x55u8; 80]),
+            |_| {},
+        );
+        fresh_saver.set_safe_save_limit(64, false);
+        fresh_saver.save_once();
+        assert_eq!(fs::read(&fresh_path).unwrap(), vec![0x55u8; 80]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saver_skips_rewrite_when_warm_cache_size_unchanged() {
+        let dir = unique_temp_dir("unchanged-warm-skip");
+        let path = dir.join("vk_cache.bin");
+        save_pipeline_cache_atomic_with_cap(&path, &[0xAAu8; 40], 128).unwrap();
+
+        let diags = Arc::new(Mutex::new(Vec::<String>::new()));
+        let warns = Arc::new(Mutex::new(Vec::<String>::new()));
+        let diags_bg = Arc::clone(&diags);
+        let warns_bg = Arc::clone(&warns);
+        let mut skip_saver = PipelineCacheSaver::with_fetcher_and_cap(
+            path.clone(),
+            128,
+            || Ok(vec![0xBBu8; 40]),
+            move |msg| {
+                warns_bg.lock().unwrap().push(msg.to_string());
+            },
+        );
+        skip_saver.set_pipeline_creations(Arc::new(AtomicU64::new(500)));
+        skip_saver.set_init_info(PipelineCacheInitInfo {
+            supplied_bytes: 40,
+            post_init_bytes: Some(40),
+            driver_retained_data: Some(true),
+        });
+        skip_saver.set_diag_fn(move |msg| diags_bg.lock().unwrap().push(msg.to_string()));
+        skip_saver.save_once();
+        // Existing bytes remain untouched (rewrite skipped).
+        assert_eq!(fs::read(&path).unwrap(), vec![0xAAu8; 40]);
+        assert!(warns.lock().unwrap().is_empty());
+        assert_eq!(
+            diags.lock().unwrap().as_slice(),
+            &["[nyxia-app] pipeline_cache save skipped=unchanged_size bytes=40"]
+        );
+
+        // Falls back to supplied_bytes when post_init_bytes is None.
+        let diags_fb = Arc::new(Mutex::new(Vec::<String>::new()));
+        let diags_fb_bg = Arc::clone(&diags_fb);
+        let mut fallback_skip = PipelineCacheSaver::with_fetcher_and_cap(
+            path.clone(),
+            128,
+            || Ok(vec![0xCCu8; 40]),
+            |_| {},
+        );
+        fallback_skip.set_init_info(PipelineCacheInitInfo {
+            supplied_bytes: 40,
+            post_init_bytes: None,
+            driver_retained_data: Some(true),
+        });
+        fallback_skip.set_diag_fn(move |msg| diags_fb_bg.lock().unwrap().push(msg.to_string()));
+        fallback_skip.save_once();
+        assert_eq!(fs::read(&path).unwrap(), vec![0xAAu8; 40]);
+        assert_eq!(
+            diags_fb.lock().unwrap().as_slice(),
+            &["[nyxia-app] pipeline_cache save skipped=unchanged_size bytes=40"]
+        );
+
+        // Growing cache size DOES write to disk.
+        let mut grow_saver = PipelineCacheSaver::with_fetcher_and_cap(
+            path.clone(),
+            128,
+            || Ok(vec![0xDDu8; 48]),
+            |_| {},
+        );
+        grow_saver.set_init_info(PipelineCacheInitInfo {
+            supplied_bytes: 40,
+            post_init_bytes: Some(40),
+            driver_retained_data: Some(true),
+        });
+        grow_saver.save_once();
+        assert_eq!(fs::read(&path).unwrap(), vec![0xDDu8; 48]);
+
+        // Unretained warm cache DOES write even at matching size.
+        let mut unretained_saver = PipelineCacheSaver::with_fetcher_and_cap(
+            path.clone(),
+            128,
+            || Ok(vec![0xEEu8; 48]),
+            |_| {},
+        );
+        unretained_saver.set_init_info(PipelineCacheInitInfo {
+            supplied_bytes: 48,
+            post_init_bytes: Some(48),
+            driver_retained_data: Some(false),
+        });
+        unretained_saver.save_once();
+        assert_eq!(fs::read(&path).unwrap(), vec![0xEEu8; 48]);
 
         let _ = fs::remove_dir_all(&dir);
     }

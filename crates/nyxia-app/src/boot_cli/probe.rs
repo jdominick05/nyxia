@@ -12,7 +12,7 @@ use crate::boot_summary::{
     emit_wave67_telemetry_stderr, render_boot_probe_stdout, write_summary_json,
 };
 use crate::pipeline_cache::{
-    PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
+    PipelineCacheInitInfo, PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
     format_pipeline_cache_init_diagnostic, format_shader_cache_load_diagnostic,
     load_pipeline_cache_bytes_with_outcome, resolve_shader_cache_path,
 };
@@ -1480,9 +1480,11 @@ fn init_d3d12_runtime(
                 let cache_init_status = vk_host.pipeline_cache_init_status();
                 let cache_summary =
                     PipelineCacheSummary::from_init_status(cache_init_status, load_outcome);
+                let cache_init_info = PipelineCacheInitInfo::from_summary(&cache_summary);
                 eprintln!("{}", format_pipeline_cache_init_diagnostic(&cache_summary));
-                let saver =
+                let mut saver =
                     PipelineCacheSaver::for_vk_host(cache_path.to_path_buf(), Arc::clone(&vk_host));
+                saver.set_init_info(cache_init_info);
                 Ok((
                     vk_host as Arc<dyn HostGpu>,
                     Some(saver),

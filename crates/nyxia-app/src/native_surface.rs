@@ -70,6 +70,8 @@ pub enum NativePresentStatus {
     ReadbackPerfHud,
     /// Presenter is attached, waiting for the first non-black guest frame.
     ReadbackStartup,
+    /// Presenter is attached, displaying the zero-readback startup pipeline-preparation screen.
+    NativeStartup,
     /// Presenter is attached, temporarily hidden while a corner toast notification is visible.
     ReadbackToast,
     /// Presenter is attached and visible; continuous readback temporarily armed for `F12` capture.
@@ -93,6 +95,7 @@ impl NativePresentStatus {
             Self::ReadbackOverlay => "Readback (overlay open)",
             Self::ReadbackPerfHud => "Readback (F3 HUD visible)",
             Self::ReadbackStartup => "Readback (preparing pipelines)",
+            Self::NativeStartup => "Native Vulkan (preparing pipelines)",
             Self::ReadbackToast => "Readback (toast active)",
             Self::ReadbackScreenshot => "Native + one-shot readback (F12)",
             Self::ReadbackUpscaler => "Readback (software upscaler)",
@@ -115,6 +118,8 @@ pub struct ReadbackGateInputs {
     pub native_enabled_in_config: bool,
     pub capture_first_nonblack: bool,
     pub first_nonblack_seen: bool,
+    pub frames_presented: u64,
+    pub startup_compiling_pipelines: bool,
     pub runtime_is_running_or_starting: bool,
     pub overlay_open: bool,
     pub perf_hud_visible: bool,
@@ -200,6 +205,16 @@ pub const fn evaluate_native_present_gate(inputs: &ReadbackGateInputs) -> Native
             show_native_surface: true,
             hold_readback_guard: true,
             status: NativePresentStatus::ReadbackScreenshot,
+        };
+    }
+    if !inputs.capture_first_nonblack
+        && (inputs.frames_presented == 0
+            || (inputs.frames_presented == 1 && inputs.startup_compiling_pipelines))
+    {
+        return NativePresentDecision {
+            show_native_surface: false,
+            hold_readback_guard: false,
+            status: NativePresentStatus::NativeStartup,
         };
     }
     NativePresentDecision {
@@ -901,6 +916,8 @@ mod tests {
             native_enabled_in_config: true,
             capture_first_nonblack: false,
             first_nonblack_seen: true,
+            frames_presented: 2,
+            startup_compiling_pipelines: false,
             runtime_is_running_or_starting: true,
             overlay_open: false,
             perf_hud_visible: false,
@@ -1004,12 +1021,98 @@ mod tests {
         let d = evaluate_native_present_gate(&ReadbackGateInputs {
             capture_first_nonblack: false,
             first_nonblack_seen: false,
+            frames_presented: 2,
+            startup_compiling_pipelines: false,
             ..active_inputs()
         });
         assert!(d.show_native_surface);
         assert!(!d.hold_readback_guard);
         assert_eq!(d.status, NativePresentStatus::Active);
         assert!(d.status.is_native_active());
+    }
+
+    #[test]
+    fn gate_uses_zero_readback_native_startup_until_frames_and_psos_settle() {
+        assert_eq!(
+            NativePresentStatus::NativeStartup.label(),
+            "Native Vulkan (preparing pipelines)"
+        );
+
+        // Frame 0 with capture off -> NativeStartup, zero readback guard.
+        let frame0 = evaluate_native_present_gate(&ReadbackGateInputs {
+            frames_presented: 0,
+            startup_compiling_pipelines: false,
+            first_nonblack_seen: false,
+            ..active_inputs()
+        });
+        assert!(!frame0.show_native_surface);
+        assert!(!frame0.hold_readback_guard);
+        assert_eq!(frame0.status, NativePresentStatus::NativeStartup);
+        assert!(!frame0.status.is_native_active());
+
+        // Frame 1 while compiling pipelines -> stays NativeStartup with zero readback guard.
+        let frame1_compiling = evaluate_native_present_gate(&ReadbackGateInputs {
+            frames_presented: 1,
+            startup_compiling_pipelines: true,
+            first_nonblack_seen: false,
+            ..active_inputs()
+        });
+        assert!(!frame1_compiling.show_native_surface);
+        assert!(!frame1_compiling.hold_readback_guard);
+        assert_eq!(frame1_compiling.status, NativePresentStatus::NativeStartup);
+
+        // Frame 1 after compilation settles -> flips directly to Active.
+        let frame1_settled = evaluate_native_present_gate(&ReadbackGateInputs {
+            frames_presented: 1,
+            startup_compiling_pipelines: false,
+            first_nonblack_seen: false,
+            ..active_inputs()
+        });
+        assert!(frame1_settled.show_native_surface);
+        assert!(!frame1_settled.hold_readback_guard);
+        assert_eq!(frame1_settled.status, NativePresentStatus::Active);
+
+        // Frame >= 2 flips immediately to Active even if compiling flag is true.
+        let frame2 = evaluate_native_present_gate(&ReadbackGateInputs {
+            frames_presented: 2,
+            startup_compiling_pipelines: true,
+            first_nonblack_seen: false,
+            ..active_inputs()
+        });
+        assert!(frame2.show_native_surface);
+        assert!(!frame2.hold_readback_guard);
+        assert_eq!(frame2.status, NativePresentStatus::Active);
+
+        // Opening overlay or F3 HUD during startup still takes precedence cleanly.
+        let overlay = evaluate_native_present_gate(&ReadbackGateInputs {
+            frames_presented: 0,
+            overlay_open: true,
+            ..active_inputs()
+        });
+        assert!(!overlay.show_native_surface);
+        assert!(overlay.hold_readback_guard);
+        assert_eq!(overlay.status, NativePresentStatus::ReadbackOverlay);
+
+        let hud = evaluate_native_present_gate(&ReadbackGateInputs {
+            frames_presented: 0,
+            perf_hud_visible: true,
+            ..active_inputs()
+        });
+        assert!(!hud.show_native_surface);
+        assert!(hud.hold_readback_guard);
+        assert_eq!(hud.status, NativePresentStatus::ReadbackPerfHud);
+
+        // Capture enabled keeps ReadbackStartup with readback guard held until non-black latched.
+        let capture = evaluate_native_present_gate(&ReadbackGateInputs {
+            capture_first_nonblack: true,
+            first_nonblack_seen: false,
+            frames_presented: 0,
+            startup_compiling_pipelines: true,
+            ..active_inputs()
+        });
+        assert!(!capture.show_native_surface);
+        assert!(capture.hold_readback_guard);
+        assert_eq!(capture.status, NativePresentStatus::ReadbackStartup);
     }
 
     #[test]

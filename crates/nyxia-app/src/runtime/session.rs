@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::boot_summary::{BootFaultSummary, PipelineCacheSummary};
 use crate::native_surface::{NativePresentStatus, present_mode_label};
 use crate::pipeline_cache::{
-    PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
+    PipelineCacheInitInfo, PipelineCacheLoadOutcome, PipelineCacheSaver, ShaderCacheSaver,
     format_pipeline_cache_init_diagnostic, format_shader_cache_load_diagnostic,
     load_pipeline_cache_bytes_with_outcome,
 };
@@ -376,6 +376,7 @@ pub(super) fn run_session_thread(
                         let cache_init_status = vk_host.pipeline_cache_init_status();
                         let cache_summary =
                             PipelineCacheSummary::from_init_status(cache_init_status, load_outcome);
+                        let cache_init_info = PipelineCacheInitInfo::from_summary(&cache_summary);
                         let diag = format_pipeline_cache_init_diagnostic(&cache_summary);
                         telemetry_for_pipeline
                             .lock()
@@ -386,13 +387,14 @@ pub(super) fn run_session_thread(
                         }
                         push_log(&logs_for_cache, diag);
                         let logs_for_saver = Arc::clone(&logs_for_cache);
-                        let saver = PipelineCacheSaver::for_vk_host_with_warn(
+                        let mut saver = PipelineCacheSaver::for_vk_host_with_warn(
                             cache_path,
                             Arc::clone(&vk_host),
                             move |msg| {
                                 push_log(&logs_for_saver, format!("Pipeline cache warning: {msg}"));
                             },
                         );
+                        saver.set_init_info(cache_init_info);
                         Ok((
                             vk_host as Arc<dyn HostGpu>,
                             Some(saver),

@@ -421,6 +421,18 @@ impl LaunchSession {
             .map(|h| h.resource_stats())
     }
 
+    /// Return total graphics and compute pipelines created through this session's host proxy.
+    #[must_use]
+    pub fn pipeline_creations_count(&self) -> u64 {
+        self.session_host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map_or(0, |h| {
+                h.pipeline_creations_counter().load(Ordering::Acquire)
+            })
+    }
+
     /// Snapshot live [`nyxia_d3d12::ShaderCacheStats`] if the session's shader cache is attached.
     #[must_use]
     pub fn shader_cache_stats(&self) -> Option<nyxia_d3d12::ShaderCacheStats> {
