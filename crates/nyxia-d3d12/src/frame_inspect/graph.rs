@@ -1,0 +1,551 @@
+//! Frame timeline representation, explicit replay-op producer/consumer graph v1 builder,
+//! and hand-emitted RFC 8259 JSON serializer (zero external dependencies).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use gantry_host_api::resource::{Format, ResourceState};
+
+use super::decode::{ColorStats, DecodedStats, DepthStats, format_token};
+
+/// Global skip-counter deltas across the captured single-frame window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SkipCounterDeltas {
+    pub(crate) unavailable_pso_draws: u64,
+    pub(crate) unavailable_pso_dispatches: u64,
+    pub(crate) inline_va_draws: u64,
+    pub(crate) inline_va_dispatches: u64,
+    pub(crate) unbounded_psb_bitcast_draws: u64,
+    pub(crate) unbounded_psb_bitcast_dispatches: u64,
+}
+
+/// Inspector-local per-draw/dispatch skip event recorded while `Capturing`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CapturedSkipEvent {
+    pub(crate) class: &'static str,
+    pub(crate) pso_ordinal: Option<u64>,
+    pub(crate) reason: &'static str,
+    pub(crate) enclosing_pass_ordinal: Option<u32>,
+}
+
+/// Summary of one texture attachment or target reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TargetRef {
+    pub(crate) tex_id: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: Format,
+    pub(crate) state: ResourceState,
+    pub(crate) mip_level: u32,
+    pub(crate) array_layer: u32,
+}
+
+/// Viewport summary recorded for a pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ViewportSummary {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) min_depth: f32,
+    pub(crate) max_depth: f32,
+}
+
+/// Scissor rectangle summary recorded for a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScissorSummary {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+/// Captured metadata for one timeline pass/action.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PassRecord {
+    pub(crate) pass_ordinal: u32,
+    pub(crate) kind: &'static str,
+    pub(crate) submission_index: u32,
+    pub(crate) rtvs: Vec<TargetRef>,
+    pub(crate) dsv: Option<TargetRef>,
+    pub(crate) writes: Vec<u64>,
+    pub(crate) reads: Vec<u64>,
+    pub(crate) viewport: Option<ViewportSummary>,
+    pub(crate) scissor: Option<ScissorSummary>,
+    pub(crate) depth_test: Option<bool>,
+    pub(crate) depth_write: Option<bool>,
+    pub(crate) blend0_enabled: Option<bool>,
+    pub(crate) write_mask0: Option<u8>,
+    pub(crate) pso_ordinal: Option<u64>,
+    pub(crate) pso_stage: Option<&'static str>,
+    pub(crate) draw_count: u32,
+    pub(crate) indirect_count: u32,
+    pub(crate) dispatch_count: u32,
+}
+
+/// Producer/consumer edges for one `TextureId` touched during the frame (v1: explicit replay ops).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextureGraphNode {
+    pub(crate) tex_id: u64,
+    pub(crate) producers: Vec<u32>,
+    pub(crate) consumers: Vec<u32>,
+}
+
+/// Build the explicit replay-op producer/consumer graph v1 from harvested timeline passes.
+///
+/// For each `TextureId` touched by any pass:
+/// - `producers` lists pass ordinals writing via RTV, DSV, Clear, or CopyDest (deduplicated, sorted).
+/// - `consumers` lists pass ordinals reading via CopySource or Present (deduplicated, sorted).
+#[must_use]
+pub(crate) fn build_producer_consumer_graph(passes: &[PassRecord]) -> Vec<TextureGraphNode> {
+    let mut nodes: BTreeMap<u64, TextureGraphNode> = BTreeMap::new();
+    for pass in passes {
+        for &tex_id in &pass.writes {
+            let entry = nodes.entry(tex_id).or_insert_with(|| TextureGraphNode {
+                tex_id,
+                producers: Vec::new(),
+                consumers: Vec::new(),
+            });
+            if entry.producers.last().copied() != Some(pass.pass_ordinal) {
+                entry.producers.push(pass.pass_ordinal);
+            }
+        }
+        for &tex_id in &pass.reads {
+            let entry = nodes.entry(tex_id).or_insert_with(|| TextureGraphNode {
+                tex_id,
+                producers: Vec::new(),
+                consumers: Vec::new(),
+            });
+            if entry.consumers.last().copied() != Some(pass.pass_ordinal) {
+                entry.consumers.push(pass.pass_ordinal);
+            }
+        }
+    }
+    nodes.into_values().collect()
+}
+
+/// Decoded patch entry attached to a captured target report.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PatchSampleReport {
+    pub(crate) name: &'static str,
+    pub(crate) offset: [u32; 2],
+    pub(crate) extent: [u32; 2],
+    pub(crate) stats: Option<DecodedStats>,
+    pub(crate) skip_reason: Option<&'static str>,
+}
+
+/// Full report for one target texture sampled at end of frame.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TargetReport {
+    pub(crate) tex_id: u64,
+    pub(crate) role: &'static str,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) sample_count: u32,
+    pub(crate) format: Format,
+    pub(crate) tracked_state: ResourceState,
+    pub(crate) skip_reason: Option<&'static str>,
+    pub(crate) patches: Vec<PatchSampleReport>,
+    pub(crate) depth_summary: Option<DepthStats>,
+    pub(crate) png_file: Option<String>,
+    pub(crate) png_skip_reason: Option<&'static str>,
+}
+
+/// Top-level JSON report emitted to `<out_dir>/frame_inspect.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FrameInspectReport {
+    pub(crate) start_frame: u64,
+    pub(crate) end_frame: u64,
+    pub(crate) truncated: bool,
+    pub(crate) bytes_used: u64,
+    pub(crate) max_bytes: u64,
+    pub(crate) png_targets_limit: usize,
+    pub(crate) png_exports_written: usize,
+    pub(crate) skip_deltas: SkipCounterDeltas,
+    pub(crate) skip_events: Vec<CapturedSkipEvent>,
+    pub(crate) passes: Vec<PassRecord>,
+    pub(crate) graph: Vec<TextureGraphNode>,
+    pub(crate) targets: Vec<TargetReport>,
+}
+
+fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_json_f32(out: &mut String, v: f32) {
+    if v.is_finite() {
+        let _ = write!(out, "{v}");
+    } else {
+        // RFC 8259 forbids NaN/Infinity tokens in JSON.
+        out.push_str("null");
+    }
+}
+
+fn push_json_f64(out: &mut String, v: f64) {
+    if v.is_finite() {
+        let _ = write!(out, "{v:.4}");
+    } else {
+        out.push_str("null");
+    }
+}
+
+fn push_json_f32_arr4(out: &mut String, vals: [f32; 4]) {
+    out.push('[');
+    for (i, v) in vals.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_f32(out, v);
+    }
+    out.push(']');
+}
+
+fn push_json_opt_str(out: &mut String, s: Option<&str>) {
+    match s {
+        Some(v) => push_json_escaped(out, v),
+        None => out.push_str("null"),
+    }
+}
+
+fn push_json_opt_u64(out: &mut String, v: Option<u64>) {
+    match v {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+fn push_json_opt_u32(out: &mut String, v: Option<u32>) {
+    match v {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+fn push_json_opt_bool(out: &mut String, v: Option<bool>) {
+    match v {
+        Some(b) => out.push_str(if b { "true" } else { "false" }),
+        None => out.push_str("null"),
+    }
+}
+
+fn push_json_u32_slice(out: &mut String, vals: &[u32]) {
+    out.push('[');
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+}
+
+fn push_json_u64_slice(out: &mut String, vals: &[u64]) {
+    out.push('[');
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+}
+
+fn resource_state_token(state: ResourceState) -> String {
+    format!("{state:?}")
+}
+
+fn push_target_ref(out: &mut String, t: &TargetRef) {
+    out.push_str("{\"tex_id\":");
+    let _ = write!(out, "{}", t.tex_id);
+    out.push_str(",\"width\":");
+    let _ = write!(out, "{}", t.width);
+    out.push_str(",\"height\":");
+    let _ = write!(out, "{}", t.height);
+    out.push_str(",\"format\":");
+    push_json_escaped(out, format_token(t.format));
+    out.push_str(",\"state\":");
+    push_json_escaped(out, &resource_state_token(t.state));
+    let _ = write!(
+        out,
+        ",\"mip_level\":{},\"array_layer\":{}",
+        t.mip_level, t.array_layer
+    );
+    out.push('}');
+}
+
+fn push_color_stats(out: &mut String, s: &ColorStats) {
+    out.push_str("{\"kind\":\"color\",\"pixel_count\":");
+    let _ = write!(out, "{}", s.pixel_count);
+    out.push_str(",\"min\":");
+    push_json_f32_arr4(out, s.min);
+    out.push_str(",\"max\":");
+    push_json_f32_arr4(out, s.max);
+    out.push_str(",\"mean\":");
+    push_json_f32_arr4(out, s.mean);
+    out.push_str(",\"center_px\":");
+    push_json_f32_arr4(out, s.center_px);
+    out.push_str(",\"nonzero_pct\":");
+    push_json_f64(out, s.nonzero_pct);
+    out.push_str(",\"nan_count\":");
+    let _ = write!(out, "{}", s.nan_count);
+    out.push_str(",\"inf_count\":");
+    let _ = write!(out, "{}", s.inf_count);
+    out.push('}');
+}
+
+fn push_depth_stats(out: &mut String, s: &DepthStats) {
+    out.push_str("{\"kind\":\"depth\",\"pixel_count\":");
+    let _ = write!(out, "{}", s.pixel_count);
+    out.push_str(",\"min_depth\":");
+    push_json_f32(out, s.min_depth);
+    out.push_str(",\"max_depth\":");
+    push_json_f32(out, s.max_depth);
+    out.push_str(",\"center_depth\":");
+    push_json_f32(out, s.center_depth);
+    out.push_str(",\"non_clear_vs_0_pct\":");
+    push_json_f64(out, s.non_clear_vs_0_pct);
+    out.push_str(",\"non_clear_vs_1_pct\":");
+    push_json_f64(out, s.non_clear_vs_1_pct);
+    out.push_str(",\"nan_count\":");
+    let _ = write!(out, "{}", s.nan_count);
+    out.push_str(",\"inf_count\":");
+    let _ = write!(out, "{}", s.inf_count);
+    out.push('}');
+}
+
+/// Serialize a [`FrameInspectReport`] into valid, privacy-safe RFC 8259 JSON.
+#[must_use]
+pub(crate) fn serialize_report_json(report: &FrameInspectReport) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str("{\n");
+    out.push_str("  \"schema_version\": 1,\n");
+    out.push_str("  \"sample_timing\": \"end_of_frame\",\n");
+    let _ = writeln!(out, "  \"start_frame\": {},", report.start_frame);
+    let _ = writeln!(out, "  \"end_frame\": {},", report.end_frame);
+    let _ = writeln!(out, "  \"truncated\": {},", report.truncated);
+    let _ = writeln!(out, "  \"bytes_used\": {},", report.bytes_used);
+    let _ = writeln!(out, "  \"max_bytes\": {},", report.max_bytes);
+    let _ = writeln!(
+        out,
+        "  \"png_targets_limit\": {},",
+        report.png_targets_limit
+    );
+    let _ = writeln!(
+        out,
+        "  \"png_exports_written\": {},",
+        report.png_exports_written
+    );
+
+    // Frame-level skip counter deltas.
+    out.push_str("  \"skip_counter_deltas\": {");
+    let d = report.skip_deltas;
+    let _ = write!(
+        out,
+        "\"unavailable_pso_draws\":{},\"unavailable_pso_dispatches\":{},\"inline_va_draws\":{},\"inline_va_dispatches\":{},\"unbounded_psb_bitcast_draws\":{},\"unbounded_psb_bitcast_dispatches\":{}",
+        d.unavailable_pso_draws,
+        d.unavailable_pso_dispatches,
+        d.inline_va_draws,
+        d.inline_va_dispatches,
+        d.unbounded_psb_bitcast_draws,
+        d.unbounded_psb_bitcast_dispatches,
+    );
+    out.push_str("},\n");
+
+    // Inspector-local skip events.
+    out.push_str("  \"skip_events\": [");
+    for (i, ev) in report.skip_events.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("\n    {\"class\":");
+        push_json_escaped(&mut out, ev.class);
+        out.push_str(",\"pso_ordinal\":");
+        push_json_opt_u64(&mut out, ev.pso_ordinal);
+        out.push_str(",\"reason\":");
+        push_json_escaped(&mut out, ev.reason);
+        out.push_str(",\"enclosing_pass_ordinal\":");
+        push_json_opt_u32(&mut out, ev.enclosing_pass_ordinal);
+        out.push('}');
+    }
+    if !report.skip_events.is_empty() {
+        out.push_str("\n  ");
+    }
+    out.push_str("],\n");
+
+    // Timeline passes.
+    out.push_str("  \"passes\": [");
+    for (i, p) in report.passes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("\n    {\"pass_ordinal\":");
+        let _ = write!(out, "{}", p.pass_ordinal);
+        out.push_str(",\"kind\":");
+        push_json_escaped(&mut out, p.kind);
+        out.push_str(",\"submission_index\":");
+        let _ = write!(out, "{}", p.submission_index);
+        out.push_str(",\"rtvs\":[");
+        for (ri, rtv) in p.rtvs.iter().enumerate() {
+            if ri > 0 {
+                out.push(',');
+            }
+            push_target_ref(&mut out, rtv);
+        }
+        out.push_str("],\"dsv\":");
+        match &p.dsv {
+            Some(dsv) => push_target_ref(&mut out, dsv),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"writes\":");
+        push_json_u64_slice(&mut out, &p.writes);
+        out.push_str(",\"reads\":");
+        push_json_u64_slice(&mut out, &p.reads);
+        out.push_str(",\"viewport\":");
+        match p.viewport {
+            Some(vp) => {
+                out.push_str("{\"x\":");
+                push_json_f32(&mut out, vp.x);
+                out.push_str(",\"y\":");
+                push_json_f32(&mut out, vp.y);
+                out.push_str(",\"width\":");
+                push_json_f32(&mut out, vp.width);
+                out.push_str(",\"height\":");
+                push_json_f32(&mut out, vp.height);
+                out.push_str(",\"min_depth\":");
+                push_json_f32(&mut out, vp.min_depth);
+                out.push_str(",\"max_depth\":");
+                push_json_f32(&mut out, vp.max_depth);
+                out.push('}');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"scissor\":");
+        match p.scissor {
+            Some(sc) => {
+                let _ = write!(
+                    out,
+                    "{{\"x\":{},\"y\":{},\"width\":{},\"height\":{}}}",
+                    sc.x, sc.y, sc.width, sc.height
+                );
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"depth_test\":");
+        push_json_opt_bool(&mut out, p.depth_test);
+        out.push_str(",\"depth_write\":");
+        push_json_opt_bool(&mut out, p.depth_write);
+        out.push_str(",\"blend0_enabled\":");
+        push_json_opt_bool(&mut out, p.blend0_enabled);
+        out.push_str(",\"write_mask0\":");
+        push_json_opt_u32(&mut out, p.write_mask0.map(u32::from));
+        out.push_str(",\"pso_ordinal\":");
+        push_json_opt_u64(&mut out, p.pso_ordinal);
+        out.push_str(",\"pso_stage\":");
+        push_json_opt_str(&mut out, p.pso_stage);
+        let _ = write!(
+            out,
+            ",\"draw_count\":{},\"indirect_count\":{},\"dispatch_count\":{}}}",
+            p.draw_count, p.indirect_count, p.dispatch_count
+        );
+    }
+    if !report.passes.is_empty() {
+        out.push_str("\n  ");
+    }
+    out.push_str("],\n");
+
+    // Producer/consumer graph v1.
+    out.push_str("  \"graph\": [");
+    for (i, node) in report.graph.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("\n    {\"tex_id\":");
+        let _ = write!(out, "{}", node.tex_id);
+        out.push_str(",\"producers\":");
+        push_json_u32_slice(&mut out, &node.producers);
+        out.push_str(",\"consumers\":");
+        push_json_u32_slice(&mut out, &node.consumers);
+        out.push('}');
+    }
+    if !report.graph.is_empty() {
+        out.push_str("\n  ");
+    }
+    out.push_str("],\n");
+
+    // Sampled target reports.
+    out.push_str("  \"targets\": [");
+    for (i, t) in report.targets.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("\n    {\"tex_id\":");
+        let _ = write!(out, "{}", t.tex_id);
+        out.push_str(",\"role\":");
+        push_json_escaped(&mut out, t.role);
+        let _ = write!(
+            out,
+            ",\"width\":{},\"height\":{},\"sample_count\":{}",
+            t.width, t.height, t.sample_count
+        );
+        out.push_str(",\"format\":");
+        push_json_escaped(&mut out, format_token(t.format));
+        out.push_str(",\"tracked_state\":");
+        push_json_escaped(&mut out, &resource_state_token(t.tracked_state));
+        out.push_str(",\"skip_reason\":");
+        push_json_opt_str(&mut out, t.skip_reason);
+        out.push_str(",\"patches\":[");
+        for (pi, patch) in t.patches.iter().enumerate() {
+            if pi > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":");
+            push_json_escaped(&mut out, patch.name);
+            let _ = write!(
+                out,
+                ",\"offset\":[{},{}],\"extent\":[{},{}],\"stats\":",
+                patch.offset[0], patch.offset[1], patch.extent[0], patch.extent[1]
+            );
+            match &patch.stats {
+                Some(DecodedStats::Color(c)) => push_color_stats(&mut out, c),
+                Some(DecodedStats::Depth(d)) => push_depth_stats(&mut out, d),
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"skip_reason\":");
+            push_json_opt_str(&mut out, patch.skip_reason);
+            out.push('}');
+        }
+        out.push_str("],\"depth_summary\":");
+        match &t.depth_summary {
+            Some(d) => push_depth_stats(&mut out, d),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"png_file\":");
+        push_json_opt_str(&mut out, t.png_file.as_deref());
+        out.push_str(",\"png_skip_reason\":");
+        push_json_opt_str(&mut out, t.png_skip_reason);
+        out.push('}');
+    }
+    if !report.targets.is_empty() {
+        out.push_str("\n  ");
+    }
+    out.push_str("]\n}\n");
+    out
+}

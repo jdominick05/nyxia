@@ -80,9 +80,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use draws::cmd_set_pipeline_state;
 use readback::flush_b4g4r4a4_readbacks_for_staging;
-use recording::{
-    InlineUploadBlock, PhaseRootState, Recording, ReplayOp, Segment, trace_cmdlist_resubmit,
-};
+use recording::{InlineUploadBlock, PhaseRootState, Recording, Segment, trace_cmdlist_resubmit};
 use vtable::{CMDLIST_VTBL, XBOX_CMDLIST_VTBL};
 
 pub(crate) use queries::PendingQueryResolve;
@@ -94,7 +92,7 @@ pub(crate) use readback::{
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use recording::COMPUTE_SEGMENT_MAX_DISPATCHES;
-pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy};
+pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy, ReplayOp};
 #[cfg(test)]
 pub(crate) use uma::compute_uma_auto_import_window;
 pub use uma::{BufferAddressRegistry, UmaAutoImporter};
@@ -544,6 +542,22 @@ impl CommandListState {
             .as_ref()
             .map(crate::trace::classify_host_pipeline_error)
     }
+
+    /// Snapshot recorded replay operations and local skip events for the opt-in frame inspector.
+    ///
+    /// Callers must guard this behind [`crate::frame_inspect::is_capturing`].
+    pub(crate) fn snapshot_for_frame_inspect(
+        &self,
+    ) -> (Vec<ReplayOp>, Vec<crate::frame_inspect::LocalSkipEvent>) {
+        let guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        let ops: Vec<ReplayOp> = guard
+            .segments
+            .iter()
+            .flat_map(|s| s.replay_ops.iter().cloned())
+            .collect();
+        let skips = guard.local_skip_events.clone();
+        (ops, skips)
+    }
 }
 
 impl Drop for CommandListState {
@@ -932,6 +946,7 @@ fn new_command_list_with_vtbl_and_allocator(
         ext_slot_132: None,
         ext_slot_131_accepted: 0,
         ext_slot_132_accepted: 0,
+        local_skip_events: Vec::new(),
     };
     let ptr = ComObject::new(
         vtbl,
@@ -1192,6 +1207,7 @@ unsafe fn cmd_reset_inner(
             rec.ext_slot_132 = None;
             rec.ext_slot_131_accepted = 0;
             rec.ext_slot_132_accepted = 0;
+            rec.local_skip_events.clear();
             obj.state.zero_inline_header_scratch();
         }
         (

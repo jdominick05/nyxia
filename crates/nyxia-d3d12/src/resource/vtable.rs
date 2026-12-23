@@ -804,9 +804,10 @@ fn new_resource_inner(
             crate::trace::resource_memory_profile()
                 .record_buffer_created(tracked_live_bytes, reserved);
         }
-        ResourceHandle::Texture { .. } => {
+        ResourceHandle::Texture { id, .. } => {
             crate::trace::resource_memory_profile()
                 .record_texture_created(tracked_live_bytes, reserved);
+            crate::frame_inspect::register_texture_if_enabled(&inner.host, id, &inner);
         }
     }
     if register_upload {

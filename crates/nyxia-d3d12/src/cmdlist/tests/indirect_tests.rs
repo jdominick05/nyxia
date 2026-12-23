@@ -4856,3 +4856,289 @@ fn xbox_indirect_skips_unbounded_psb_bitcast_with_distinct_counter_and_passes_de
     host.destroy_texture_view(rtv_view);
     host.destroy_texture(rtv_tex);
 }
+
+#[test]
+fn multi_arg_execute_indirect_records_local_skip_events() {
+    use crate::cmdlist::indirect::cmd_execute_indirect;
+    use crate::pipeline::{
+        ComputeSpirvMeta, UnavailablePsoInfo, new_compute_pipeline_with_meta,
+        new_unavailable_pipeline,
+    };
+    use crate::trace::PsoTraceStage;
+
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _telemetry_guard = INDIRECT_TELEMETRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let host_impl = Arc::new(IndirectRecordingHost::new());
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let descriptors = Arc::new(DescriptorRegistry::default());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let tracker = UploadTracker::default();
+    let sig_dev = create_device(Arc::clone(&host));
+
+    let rs_id = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let cs_id = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            gantry_host_api::pipeline::ShaderDesc::new(
+                ShaderStage::Compute,
+                gantry_host_api::pipeline::ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .expect("cs pipe");
+    let gfx_pso = make_mock_graphics_pso(&host, rs_id);
+    let cs_pso = new_compute_pipeline_with_meta(
+        Arc::clone(&host),
+        cs_id,
+        ComputeSpirvMeta {
+            workgroup_size: [1, 1, 1],
+            uses_unrooted_bda: true,
+            uses_unbounded_psb_bitcast: false,
+        },
+    );
+    let unavail_cs = new_unavailable_pipeline(
+        Arc::clone(&host),
+        UnavailablePsoInfo {
+            stage: PsoTraceStage::Compute,
+            ordinal: Some(41),
+            reason: "unsupported_shader",
+        },
+    );
+    let unavail_gfx = new_unavailable_pipeline(
+        Arc::clone(&host),
+        UnavailablePsoInfo {
+            stage: PsoTraceStage::Vertex,
+            ordinal: Some(42),
+            reason: "unsupported_dxil",
+        },
+    );
+
+    let arg_buf_id = host
+        .create_buffer(
+            &BufferDesc::new(
+                128,
+                BufferUsage {
+                    indirect: true,
+                    shader_read: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("arg buf");
+    let arg_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(arg_buf_id),
+        D3D12_RESOURCE_DESC {
+            dimension: crate::types::D3D12_RESOURCE_DIMENSION_BUFFER,
+            alignment: 0,
+            width: 128,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: crate::types::DXGI_FORMAT_UNKNOWN,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: crate::types::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            flags: 0,
+        },
+        D3D12_HEAP_PROPERTIES {
+            ty: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        },
+        0,
+        MemoryClass::Upload,
+        0,
+        &tracker,
+    );
+
+    let sig_multi_compute = new_command_signature(
+        sig_dev.clone(),
+        ValidatedCommandSignature {
+            byte_stride: 16,
+            node_mask: 0,
+            arguments: vec![
+                IndirectArgumentDesc::Constant {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 0,
+                    num_32bit_values_to_set: 1,
+                },
+                IndirectArgumentDesc::Dispatch,
+            ],
+            root_signature: None,
+        },
+    );
+    let sig_multi_draw = new_command_signature(
+        sig_dev,
+        ValidatedCommandSignature {
+            byte_stride: 20,
+            node_mask: 0,
+            arguments: vec![
+                IndirectArgumentDesc::Constant {
+                    root_parameter_index: 0,
+                    dest_offset_in_32bit_values: 0,
+                    num_32bit_values_to_set: 1,
+                },
+                IndirectArgumentDesc::Draw,
+            ],
+            root_signature: None,
+        },
+    );
+
+    let cl = new_xbox_command_list(
+        Arc::clone(&host),
+        descriptors,
+        buffer_addrs,
+        Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+        0,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cl");
+
+    let (_, skips) = crate::frame_inspect::with_capturing_phase_for_test(|| {
+        // 1. unavailable_pso_dispatches
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            rec.unavailable_compute_pso = match unavail_cs.state.kind {
+                crate::pipeline::PipelineKind::Unavailable(info) => Some(info),
+                _ => None,
+            };
+        }
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                sig_multi_compute.as_void_ptr(),
+                1,
+                arg_res.as_void_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+
+        // 2. inline_va_dispatches
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            rec.unavailable_compute_pso = None;
+            rec.compute_pso = cs_pso.state.owned_compute_pipeline.clone();
+            rec.compute_pso_uses_unrooted_bda = true;
+            rec.compute_pso_uses_unbounded_psb_bitcast = false;
+        }
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                sig_multi_compute.as_void_ptr(),
+                1,
+                arg_res.as_void_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+
+        // 3. unbounded_psb_bitcast_dispatches
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            rec.compute_pso_uses_unrooted_bda = false;
+            rec.compute_pso_uses_unbounded_psb_bitcast = true;
+        }
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                sig_multi_compute.as_void_ptr(),
+                1,
+                arg_res.as_void_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+
+        // 4. unavailable_pso_draws
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            rec.unavailable_graphics_pso = match unavail_gfx.state.kind {
+                crate::pipeline::PipelineKind::Unavailable(info) => Some(info),
+                _ => None,
+            };
+        }
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                sig_multi_draw.as_void_ptr(),
+                1,
+                arg_res.as_void_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+
+        // 5. inline_va_draws
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            rec.unavailable_graphics_pso = None;
+            if let crate::pipeline::PipelineKind::Graphics(ref tmpl) = gfx_pso.state.kind {
+                rec.graphics_pso = Some(Arc::clone(tmpl));
+            }
+            rec.graphics_pso_uses_unrooted_bda = true;
+            rec.graphics_pso_uses_unbounded_psb_bitcast = false;
+        }
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                sig_multi_draw.as_void_ptr(),
+                1,
+                arg_res.as_void_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+
+        // 6. unbounded_psb_bitcast_draws
+        {
+            let mut rec = cl.state.recording.lock().unwrap();
+            rec.graphics_pso_uses_unrooted_bda = false;
+            rec.graphics_pso_uses_unbounded_psb_bitcast = true;
+        }
+        unsafe {
+            cmd_execute_indirect(
+                cl.as_void_ptr(),
+                sig_multi_draw.as_void_ptr(),
+                1,
+                arg_res.as_void_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+
+        cl.state.snapshot_for_frame_inspect()
+    });
+
+    assert_eq!(skips.len(), 6);
+    assert_eq!(skips[0].class, "unavailable_pso_dispatches");
+    assert_eq!(skips[0].pso_ordinal, Some(41));
+    assert_eq!(skips[0].reason, "unsupported_shader");
+    assert_eq!(skips[1].class, "inline_va_dispatches");
+    assert_eq!(skips[1].reason, "unrooted_bda");
+    assert_eq!(skips[2].class, "unbounded_psb_bitcast_dispatches");
+    assert_eq!(skips[2].reason, "unbounded_psb_bitcast");
+    assert_eq!(skips[3].class, "unavailable_pso_draws");
+    assert_eq!(skips[3].pso_ordinal, Some(42));
+    assert_eq!(skips[3].reason, "unsupported_dxil");
+    assert_eq!(skips[4].class, "inline_va_draws");
+    assert_eq!(skips[4].reason, "unrooted_bda");
+    assert_eq!(skips[5].class, "unbounded_psb_bitcast_draws");
+    assert_eq!(skips[5].reason, "unbounded_psb_bitcast");
+}

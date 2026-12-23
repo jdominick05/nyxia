@@ -1,0 +1,1572 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use gantry_host_api::command::{
+    Barrier, BarrierTarget, BufferTextureCopy, ColorAttachment, CommandListKind, DepthAttachment,
+    Extent3, LoadOp, Offset3, StoreOp, SubmitDesc, TextureCopy,
+};
+use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+use gantry_host_api::mock::MockHost;
+use gantry_host_api::resource::{
+    Format, MemoryClass, ResourceState, TextureAspect, TextureDesc, TextureUsage, TextureViewDesc,
+    TextureViewDimension,
+};
+use gantry_host_api::{
+    CommandListId, FenceId, GpuResult, HostGpu, SwapchainId, TextureId, TextureViewId,
+};
+
+use super::decode::{
+    DecodedStats, FormatClass, clamp_patch_region, convert_raw_to_export_rgba8,
+    decode_region_stats, inspect_format_spec, sample_patch_regions,
+};
+use super::graph::{
+    CapturedSkipEvent, PassRecord, SkipCounterDeltas, build_producer_consumer_graph,
+    serialize_report_json,
+};
+use super::png::{encode_rgba_png, estimate_rgba_png_bytes};
+use super::{
+    ActiveCapture, DEFAULT_MAX_BYTES, DEFAULT_PNG_TARGETS, FrameInspectConfig, InspectStateMachine,
+    LocalSkipEvent, MachineAction, PsoInspectMeta, compute_skip_counter_deltas,
+    consume_trigger_file, finalize_capture, harvest_into_capture, parse_frame_inspect_config,
+    registries,
+};
+use crate::cmdlist::ReplayOp;
+use crate::resource::{ResourceHandle, UploadTracker, new_resource};
+use crate::trace::GpuExecutionMilestonesSnapshot;
+use crate::types::{
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+};
+
+fn env_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    let map: HashMap<&'a str, &'a str> = pairs.iter().copied().collect();
+    move |key| map.get(key).map(|v| (*v).to_string())
+}
+
+fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "nyxia_frame_inspect_test_{}_{}_{}",
+        std::process::id(),
+        tag,
+        id
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let raw_exp = (bits >> 23) & 0xFF;
+    let mant = bits & 0x007F_FFFF;
+    if raw_exp == 0xFF {
+        return if mant != 0 {
+            sign | 0x7E00
+        } else {
+            sign | 0x7C00
+        };
+    }
+    let exp = raw_exp as i32 - 127 + 15;
+    if exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if exp <= 0 {
+        return sign;
+    }
+    sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+}
+
+fn encode_r11g11b10_bits(
+    r_exp: u32,
+    r_mant: u32,
+    g_exp: u32,
+    g_mant: u32,
+    b_exp: u32,
+    b_mant: u32,
+) -> u32 {
+    ((r_exp & 0x1F) << 6)
+        | (r_mant & 0x3F)
+        | (((g_exp & 0x1F) << 6) | (g_mant & 0x3F)) << 11
+        | (((b_exp & 0x1F) << 5) | (b_mant & 0x1F)) << 22
+}
+
+#[test]
+fn env_config_parser_validates_required_and_optional_fields() {
+    assert!(parse_frame_inspect_config(env_from(&[])).is_none());
+    assert!(parse_frame_inspect_config(env_from(&[("NYXIA_FRAME_INSPECT_FRAME", "10")])).is_none());
+    assert!(
+        parse_frame_inspect_config(env_from(&[("NYXIA_FRAME_INSPECT_OUT", "inspect_out")]))
+            .is_none()
+    );
+    assert!(
+        parse_frame_inspect_config(env_from(&[
+            ("NYXIA_FRAME_INSPECT_OUT", "   "),
+            ("NYXIA_FRAME_INSPECT_FRAME", "5"),
+        ]))
+        .is_none()
+    );
+    assert!(
+        parse_frame_inspect_config(env_from(&[
+            ("NYXIA_FRAME_INSPECT_OUT", "bad\0dir"),
+            ("NYXIA_FRAME_INSPECT_FRAME", "5"),
+        ]))
+        .is_none()
+    );
+
+    let defaults = parse_frame_inspect_config(env_from(&[
+        ("NYXIA_FRAME_INSPECT_OUT", "out_dir"),
+        ("NYXIA_FRAME_INSPECT_FRAME", "42"),
+    ]))
+    .expect("defaults parse");
+    assert_eq!(defaults.out_dir, "out_dir");
+    assert_eq!(defaults.trigger_frame, Some(42));
+    assert_eq!(defaults.trigger_file, None);
+    assert_eq!(defaults.max_bytes, DEFAULT_MAX_BYTES);
+    assert_eq!(defaults.png_targets, DEFAULT_PNG_TARGETS);
+    assert!(!defaults.exit_after_capture);
+
+    let custom = parse_frame_inspect_config(env_from(&[
+        ("NYXIA_FRAME_INSPECT_OUT", " out2 "),
+        ("NYXIA_FRAME_INSPECT_TRIGGER_FILE", " go.flag "),
+        ("NYXIA_FRAME_INSPECT_MAX_BYTES", "12345"),
+        ("NYXIA_FRAME_INSPECT_PNG_TARGETS", "3"),
+        ("NYXIA_FRAME_INSPECT_EXIT_AFTER_CAPTURE", "true"),
+    ]))
+    .expect("custom parse");
+    assert_eq!(custom.out_dir, "out2");
+    assert_eq!(custom.trigger_file.as_deref(), Some("go.flag"));
+    assert_eq!(custom.trigger_frame, None);
+    assert_eq!(custom.max_bytes, 12_345);
+    assert_eq!(custom.png_targets, 3);
+    assert!(custom.exit_after_capture);
+}
+
+#[test]
+fn trigger_file_requires_regular_file_and_successful_removal() {
+    let dir = unique_temp_dir("trigger");
+    let missing = dir.join("missing.flag");
+    assert!(!consume_trigger_file(&missing.to_string_lossy()));
+
+    let subdir = dir.join("is_a_dir");
+    std::fs::create_dir(&subdir).expect("create subdir");
+    assert!(!consume_trigger_file(&subdir.to_string_lossy()));
+    assert!(subdir.exists(), "directory trigger must not be removed");
+
+    let file = dir.join("ready.flag");
+    std::fs::write(&file, b"1").expect("write trigger file");
+    assert!(consume_trigger_file(&file.to_string_lossy()));
+    assert!(!file.exists(), "trigger file must be deleted on consume");
+    assert!(!consume_trigger_file(&file.to_string_lossy()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn state_machine_runs_single_frame_window_and_stops_polling_after_armed() {
+    let cfg = FrameInspectConfig {
+        out_dir: "out".to_string(),
+        trigger_file: Some("sentinel".to_string()),
+        trigger_frame: None,
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets: DEFAULT_PNG_TARGETS,
+        exit_after_capture: false,
+    };
+    let mut sm = InspectStateMachine::new();
+    let mut polls = 0usize;
+
+    assert_eq!(
+        sm.step(0, &cfg, || {
+            polls += 1;
+            false
+        }),
+        MachineAction::None
+    );
+    assert_eq!(polls, 1);
+
+    assert_eq!(
+        sm.step(1, &cfg, || {
+            polls += 1;
+            true
+        }),
+        MachineAction::Start { frame_index: 1 }
+    );
+    assert_eq!(polls, 2);
+
+    assert_eq!(
+        sm.step(2, &cfg, || {
+            polls += 1;
+            true
+        }),
+        MachineAction::Finish {
+            start_frame: 2,
+            end_frame: 2
+        }
+    );
+    assert_eq!(polls, 2, "must not poll trigger file while Capturing");
+
+    assert_eq!(
+        sm.step(3, &cfg, || {
+            polls += 1;
+            true
+        }),
+        MachineAction::None
+    );
+    assert_eq!(polls, 2, "must not poll trigger file once Done");
+}
+
+#[test]
+fn state_machine_triggers_on_frame_threshold() {
+    let cfg = FrameInspectConfig {
+        out_dir: "out".to_string(),
+        trigger_file: None,
+        trigger_frame: Some(5),
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets: DEFAULT_PNG_TARGETS,
+        exit_after_capture: true,
+    };
+    let mut sm = InspectStateMachine::new();
+    assert_eq!(sm.step(4, &cfg, || true), MachineAction::None);
+    assert_eq!(
+        sm.step(5, &cfg, || false),
+        MachineAction::Start { frame_index: 5 }
+    );
+    assert_eq!(
+        sm.step(6, &cfg, || false),
+        MachineAction::Finish {
+            start_frame: 6,
+            end_frame: 6
+        }
+    );
+    assert_eq!(sm.step(7, &cfg, || false), MachineAction::None);
+}
+
+#[test]
+fn clamped_patch_regions_stay_in_bounds_for_large_and_tiny_textures() {
+    let large = sample_patch_regions(1920, 1080);
+    assert_eq!(large[0].name, "center");
+    assert_eq!(large[1].name, "intermediate");
+    assert_eq!(large[2].name, "outer_top");
+    assert_eq!(large[3].name, "outer_left");
+    for r in large {
+        assert_eq!(r.extent.width, 16);
+        assert_eq!(r.extent.height, 16);
+        assert!(r.offset.x + r.extent.width <= 1920);
+        assert!(r.offset.y + r.extent.height <= 1080);
+    }
+
+    for (w, h) in [(1, 1), (4, 4), (8, 32), (32, 5)] {
+        for r in sample_patch_regions(w, h) {
+            assert!(r.extent.width >= 1 && r.extent.width <= w);
+            assert!(r.extent.height >= 1 && r.extent.height <= h);
+            assert!(r.offset.x + r.extent.width <= w);
+            assert!(r.offset.y + r.extent.height <= h);
+        }
+    }
+    let edge = clamp_patch_region("edge", 10, 10, 99, 99);
+    assert_eq!(edge.offset, Offset3::new(0, 0, 0));
+    assert_eq!(edge.extent, Extent3::new(10, 10, 1));
+}
+
+#[test]
+fn decoders_handle_ldr_formats_with_row_padding() {
+    // 2x2 RGBA8 with 256-byte row pitch.
+    let mut raw_rgba = vec![0u8; 512];
+    raw_rgba[0..4].copy_from_slice(&[0, 0, 0, 0]);
+    raw_rgba[4..8].copy_from_slice(&[255, 0, 0, 255]);
+    raw_rgba[256..260].copy_from_slice(&[0, 255, 0, 255]);
+    raw_rgba[260..264].copy_from_slice(&[0, 0, 255, 255]); // center (1, 1)
+
+    let DecodedStats::Color(stats) =
+        decode_region_stats(&raw_rgba, 2, 2, 256, Format::R8G8B8A8Unorm).expect("decode rgba8")
+    else {
+        panic!("expected color stats");
+    };
+    assert_eq!(stats.pixel_count, 4);
+    assert_eq!(stats.center_px, [0.0, 0.0, 1.0, 1.0]);
+    assert!((stats.nonzero_pct - 75.0).abs() < 1e-4);
+    assert_eq!(stats.nan_count, 0);
+    assert_eq!(stats.inf_count, 0);
+
+    // BGRA8 swaps R and B.
+    let mut raw_bgra = vec![0u8; 256];
+    raw_bgra[0..4].copy_from_slice(&[10, 20, 200, 255]); // B=10, G=20, R=200
+    let DecodedStats::Color(bstats) =
+        decode_region_stats(&raw_bgra, 1, 1, 256, Format::B8G8R8A8Unorm).expect("decode bgra8")
+    else {
+        panic!("expected color stats");
+    };
+    assert!((bstats.center_px[0] - 200.0 / 255.0).abs() < 1e-5);
+    assert!((bstats.center_px[2] - 10.0 / 255.0).abs() < 1e-5);
+
+    // R10G10B10A2Unorm.
+    let packed = 1023u32 | (512u32 << 10) | (256u32 << 20) | (3u32 << 30);
+    let mut raw_10 = vec![0u8; 256];
+    raw_10[0..4].copy_from_slice(&packed.to_le_bytes());
+    let DecodedStats::Color(s10) =
+        decode_region_stats(&raw_10, 1, 1, 256, Format::R10G10B10A2Unorm).expect("decode rgb10a2")
+    else {
+        panic!("expected color stats");
+    };
+    assert!((s10.center_px[0] - 1.0).abs() < 1e-5);
+    assert!((s10.center_px[1] - 512.0 / 1023.0).abs() < 1e-5);
+    assert!((s10.center_px[3] - 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn decoders_handle_hdr_f16_nan_inf_r11g11b10f_and_f32() {
+    // 2x1 RGBA16F: pixel 0 has finite HDR (4.0, 2.0, 0.5, 1.0); pixel 1 has NaN, +Inf, -Inf, 1.0.
+    let mut raw_f16 = vec![0u8; 256];
+    let p0 = [
+        f32_to_f16_bits(4.0),
+        f32_to_f16_bits(2.0),
+        f32_to_f16_bits(0.5),
+        f32_to_f16_bits(1.0),
+    ];
+    let p1 = [0x7E00u16, 0x7C00u16, 0xFC00u16, f32_to_f16_bits(1.0)];
+    for (i, w) in p0.iter().chain(p1.iter()).enumerate() {
+        raw_f16[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+    }
+    let DecodedStats::Color(h16) =
+        decode_region_stats(&raw_f16, 2, 1, 256, Format::R16G16B16A16Float)
+            .expect("decode rgba16f")
+    else {
+        panic!("expected color stats");
+    };
+    assert_eq!(h16.nan_count, 1);
+    assert_eq!(h16.inf_count, 2);
+    assert!((h16.min[0] - 4.0).abs() < 1e-4);
+    assert!((h16.max[0] - 4.0).abs() < 1e-4);
+    assert!((h16.nonzero_pct - 100.0).abs() < 1e-4);
+
+    // R11G11B10F: pixel 0 = (1.0, 2.0, 0.5), pixel 1 = (NaN, +Inf, subnormal).
+    let mut raw_11 = vec![0u8; 256];
+    let w0 = encode_r11g11b10_bits(15, 0, 16, 0, 14, 0);
+    let w1 = encode_r11g11b10_bits(31, 1, 31, 0, 0, 1);
+    raw_11[0..4].copy_from_slice(&w0.to_le_bytes());
+    raw_11[4..8].copy_from_slice(&w1.to_le_bytes());
+    let DecodedStats::Color(h11) =
+        decode_region_stats(&raw_11, 2, 1, 256, Format::R11G11B10Float).expect("decode r11g11b10f")
+    else {
+        panic!("expected color stats");
+    };
+    assert_eq!(h11.nan_count, 1);
+    assert_eq!(h11.inf_count, 1);
+    assert!((h11.min[0] - 1.0).abs() < 1e-4);
+    assert!((h11.min[1] - 2.0).abs() < 1e-4);
+    assert!(h11.min[2] > 0.0 && h11.min[2] < 0.01);
+
+    // R32G32B32A32Float.
+    let mut raw_f32 = vec![0u8; 256];
+    let vals = [12.5f32, 0.25, 3.0, 1.0];
+    for (i, v) in vals.iter().enumerate() {
+        raw_f32[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let DecodedStats::Color(h32) =
+        decode_region_stats(&raw_f32, 1, 1, 256, Format::R32G32B32A32Float)
+            .expect("decode rgba32f")
+    else {
+        panic!("expected color stats");
+    };
+    assert_eq!(h32.center_px, vals);
+    assert_eq!(h32.nan_count, 0);
+    assert_eq!(h32.inf_count, 0);
+
+    // Ensure HDR tonemapping produces valid opaque RGBA8 without panicking on NaN/Inf.
+    let tm = convert_raw_to_export_rgba8(&raw_f16, 2, 1, 256, Format::R16G16B16A16Float, None)
+        .expect("tonemap rgba16f");
+    assert_eq!(tm.len(), 8);
+    assert_eq!(tm[3], 255);
+    assert_eq!(tm[7], 255);
+}
+
+#[test]
+fn decoders_handle_depth_formats_against_zero_and_one_clears() {
+    // 4x1 D32Float: [0.0, 1.0, 0.5, 0.25] -> 75% non-clear vs 0, 75% non-clear vs 1.
+    let mut raw_d32 = vec![0u8; 256];
+    for (i, d) in [0.0f32, 1.0, 0.5, 0.25].iter().enumerate() {
+        raw_d32[i * 4..i * 4 + 4].copy_from_slice(&d.to_le_bytes());
+    }
+    let DecodedStats::Depth(ds32) =
+        decode_region_stats(&raw_d32, 4, 1, 256, Format::D32Float).expect("decode d32f")
+    else {
+        panic!("expected depth stats");
+    };
+    assert!((ds32.min_depth - 0.0).abs() < 1e-6);
+    assert!((ds32.max_depth - 1.0).abs() < 1e-6);
+    assert!((ds32.center_depth - 0.5).abs() < 1e-6);
+    assert!((ds32.non_clear_vs_0_pct - 75.0).abs() < 1e-4);
+    assert!((ds32.non_clear_vs_1_pct - 75.0).abs() < 1e-4);
+
+    // 2x1 D16Unorm: [0, 65535] -> reverse-Z/standard-Z clears.
+    let mut raw_d16 = vec![0u8; 256];
+    raw_d16[0..2].copy_from_slice(&0u16.to_le_bytes());
+    raw_d16[2..4].copy_from_slice(&65_535u16.to_le_bytes());
+    let DecodedStats::Depth(ds16) =
+        decode_region_stats(&raw_d16, 2, 1, 256, Format::D16Unorm).expect("decode d16")
+    else {
+        panic!("expected depth stats");
+    };
+    assert!((ds16.min_depth - 0.0).abs() < 1e-6);
+    assert!((ds16.max_depth - 1.0).abs() < 1e-6);
+    assert!((ds16.non_clear_vs_0_pct - 50.0).abs() < 1e-4);
+    assert!((ds16.non_clear_vs_1_pct - 50.0).abs() < 1e-4);
+
+    // 2x1 D24UnormS8Uint: high stencil byte ignored when decoding 24-bit depth plane.
+    let mut raw_d24 = vec![0u8; 256];
+    let p0 = 0xAA00_0000u32; // depth = 0.0, stencil = 0xAA
+    let p1 = 0x55FF_FFFFu32; // depth = 1.0, stencil = 0x55
+    raw_d24[0..4].copy_from_slice(&p0.to_le_bytes());
+    raw_d24[4..8].copy_from_slice(&p1.to_le_bytes());
+    let DecodedStats::Depth(ds24) =
+        decode_region_stats(&raw_d24, 2, 1, 256, Format::D24UnormS8Uint).expect("decode d24s8")
+    else {
+        panic!("expected depth stats");
+    };
+    assert!((ds24.min_depth - 0.0).abs() < 1e-6);
+    assert!((ds24.max_depth - 1.0).abs() < 1e-6);
+    assert!((ds24.non_clear_vs_0_pct - 50.0).abs() < 1e-4);
+    assert!((ds24.non_clear_vs_1_pct - 50.0).abs() < 1e-4);
+
+    // Spec confirms combined depth-stencil uses single-aspect Depth copy with 4 bytes/texel.
+    let spec = inspect_format_spec(Format::D32FloatS8Uint).expect("d32s8 spec");
+    assert_eq!(spec.class, FormatClass::Depth);
+    assert_eq!(spec.aspect, TextureAspect::Depth);
+    assert_eq!(spec.bytes_per_texel, 4);
+}
+
+#[test]
+fn png_encoder_produces_valid_ihdr_idat_iend_and_matches_estimate() {
+    let rgba = vec![
+        255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let png = encode_rgba_png(2, 2, &rgba).expect("encode 2x2 png");
+    let est = estimate_rgba_png_bytes(2, 2).expect("estimate png bytes");
+    assert_eq!(png.len() as u64, est);
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(&png[12..16], b"IHDR");
+    assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 2);
+    assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 2);
+    assert_eq!(png[24], 8); // bit depth
+    assert_eq!(png[25], 6); // RGBA
+    assert_eq!(&png[37..41], b"IDAT");
+    assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+}
+
+#[test]
+fn producer_consumer_graph_and_json_escape_non_finite_floats() {
+    let passes = vec![
+        PassRecord {
+            pass_ordinal: 0,
+            kind: "graphics_pass",
+            submission_index: 0,
+            rtvs: Vec::new(),
+            dsv: None,
+            writes: vec![10, 20],
+            reads: Vec::new(),
+            viewport: None,
+            scissor: None,
+            depth_test: Some(true),
+            depth_write: Some(true),
+            blend0_enabled: Some(false),
+            write_mask0: Some(0xF),
+            pso_ordinal: Some(7),
+            pso_stage: Some("graphics"),
+            draw_count: 3,
+            indirect_count: 1,
+            dispatch_count: 0,
+        },
+        PassRecord {
+            pass_ordinal: 1,
+            kind: "copy",
+            submission_index: 0,
+            rtvs: Vec::new(),
+            dsv: None,
+            writes: vec![30],
+            reads: vec![10],
+            viewport: None,
+            scissor: None,
+            depth_test: None,
+            depth_write: None,
+            blend0_enabled: None,
+            write_mask0: None,
+            pso_ordinal: None,
+            pso_stage: None,
+            draw_count: 0,
+            indirect_count: 0,
+            dispatch_count: 0,
+        },
+        PassRecord {
+            pass_ordinal: 2,
+            kind: "present",
+            submission_index: 1,
+            rtvs: Vec::new(),
+            dsv: None,
+            writes: Vec::new(),
+            reads: vec![30],
+            viewport: None,
+            scissor: None,
+            depth_test: None,
+            depth_write: None,
+            blend0_enabled: None,
+            write_mask0: None,
+            pso_ordinal: None,
+            pso_stage: None,
+            draw_count: 0,
+            indirect_count: 0,
+            dispatch_count: 0,
+        },
+    ];
+    let graph = build_producer_consumer_graph(&passes);
+    assert_eq!(graph.len(), 3);
+    assert_eq!(graph[0].tex_id, 10);
+    assert_eq!(graph[0].producers, vec![0]);
+    assert_eq!(graph[0].consumers, vec![1]);
+    assert_eq!(graph[1].tex_id, 20);
+    assert_eq!(graph[1].producers, vec![0]);
+    assert!(graph[1].consumers.is_empty());
+    assert_eq!(graph[2].tex_id, 30);
+    assert_eq!(graph[2].producers, vec![1]);
+    assert_eq!(graph[2].consumers, vec![2]);
+
+    let report = super::graph::FrameInspectReport {
+        start_frame: 10,
+        end_frame: 10,
+        truncated: false,
+        bytes_used: 4096,
+        max_bytes: 8192,
+        png_targets_limit: 2,
+        png_exports_written: 0,
+        skip_deltas: SkipCounterDeltas {
+            unavailable_pso_draws: 1,
+            unavailable_pso_dispatches: 2,
+            inline_va_draws: 3,
+            inline_va_dispatches: 4,
+            unbounded_psb_bitcast_draws: 5,
+            unbounded_psb_bitcast_dispatches: 6,
+        },
+        skip_events: vec![CapturedSkipEvent {
+            class: "inline_va_draws",
+            pso_ordinal: Some(7),
+            reason: "unrooted_bda",
+            enclosing_pass_ordinal: Some(0),
+        }],
+        passes,
+        graph,
+        targets: vec![super::graph::TargetReport {
+            tex_id: 10,
+            role: "hdr_color",
+            width: 1,
+            height: 1,
+            sample_count: 1,
+            format: Format::R16G16B16A16Float,
+            tracked_state: ResourceState::Common,
+            skip_reason: None,
+            patches: vec![super::graph::PatchSampleReport {
+                name: "center",
+                offset: [0, 0],
+                extent: [1, 1],
+                stats: Some(DecodedStats::Color(super::decode::ColorStats {
+                    pixel_count: 1,
+                    min: [f32::NAN, f32::INFINITY, 0.0, 1.0],
+                    max: [f32::NAN, f32::NEG_INFINITY, 0.0, 1.0],
+                    mean: [f32::NAN, 0.0, 0.0, 1.0],
+                    center_px: [f32::NAN, f32::INFINITY, 0.0, 1.0],
+                    nonzero_pct: 100.0,
+                    nan_count: 1,
+                    inf_count: 1,
+                })),
+                skip_reason: None,
+            }],
+            depth_summary: None,
+            png_file: None,
+            png_skip_reason: Some("budget_exceeded"),
+        }],
+    };
+    let json = serialize_report_json(&report);
+    assert!(json.contains("\"sample_timing\": \"end_of_frame\""));
+    assert!(json.contains("\"inline_va_draws\":3"));
+    assert!(json.contains("\"enclosing_pass_ordinal\":0"));
+    assert!(!json.contains("NaN"), "JSON must never contain literal NaN");
+    assert!(
+        !json.contains("Infinity"),
+        "JSON must never contain literal Infinity"
+    );
+}
+
+#[test]
+fn skip_counter_deltas_use_saturating_sub() {
+    let start = GpuExecutionMilestonesSnapshot {
+        unavailable_pso_draws_skipped: 5,
+        inline_va_dispatches_skipped: 10,
+        ..Default::default()
+    };
+    let end = GpuExecutionMilestonesSnapshot {
+        unavailable_pso_draws_skipped: 8,
+        unavailable_pso_dispatches_skipped: 2,
+        inline_va_draws_skipped: 3,
+        inline_va_dispatches_skipped: 7, // smaller than start -> saturates to 0
+        unbounded_psb_bitcast_draws_skipped: 4,
+        unbounded_psb_bitcast_dispatches_skipped: 6,
+        ..start
+    };
+    let d = compute_skip_counter_deltas(start, end);
+    assert_eq!(d.unavailable_pso_draws, 3);
+    assert_eq!(d.unavailable_pso_dispatches, 2);
+    assert_eq!(d.inline_va_draws, 3);
+    assert_eq!(d.inline_va_dispatches, 0);
+    assert_eq!(d.unbounded_psb_bitcast_draws, 4);
+    assert_eq!(d.unbounded_psb_bitcast_dispatches, 6);
+}
+
+/// Recording wrapper around `MockHost` that asserts zero transfers inside render passes and logs
+/// texture barriers and fence waits.
+struct TrackingMockHost {
+    inner: MockHost,
+    in_pass: AtomicBool,
+    transfers_in_pass: AtomicUsize,
+    fence_waits: AtomicUsize,
+    barriers: Mutex<Vec<(TextureId, TextureAspect, ResourceState, ResourceState)>>,
+    copy_aspects: Mutex<Vec<(TextureId, TextureAspect, Offset3, Extent3)>>,
+}
+
+impl TrackingMockHost {
+    fn new() -> Self {
+        Self {
+            inner: MockHost::new(),
+            in_pass: AtomicBool::new(false),
+            transfers_in_pass: AtomicUsize::new(0),
+            fence_waits: AtomicUsize::new(0),
+            barriers: Mutex::new(Vec::new()),
+            copy_aspects: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl HostGpu for TrackingMockHost {
+    fn adapter_info(&self) -> &AdapterInfo {
+        self.inner.adapter_info()
+    }
+    fn device_info(&self) -> DeviceInfo {
+        self.inner.device_info()
+    }
+    fn features(&self) -> &Features {
+        self.inner.features()
+    }
+    fn create_buffer(
+        &self,
+        desc: &gantry_host_api::resource::BufferDesc,
+    ) -> GpuResult<gantry_host_api::BufferId> {
+        self.inner.create_buffer(desc)
+    }
+    fn destroy_buffer(&self, id: gantry_host_api::BufferId) {
+        self.inner.destroy_buffer(id)
+    }
+    fn buffer_desc(
+        &self,
+        id: gantry_host_api::BufferId,
+    ) -> GpuResult<gantry_host_api::resource::BufferDesc> {
+        self.inner.buffer_desc(id)
+    }
+    fn buffer_address(
+        &self,
+        id: gantry_host_api::BufferId,
+    ) -> GpuResult<gantry_host_api::resource::GpuAddress> {
+        self.inner.buffer_address(id)
+    }
+    fn map_buffer(
+        &self,
+        id: gantry_host_api::BufferId,
+        offset: u64,
+        size: u64,
+    ) -> GpuResult<gantry_host_api::resource::MappedRange<'_>> {
+        self.inner.map_buffer(id, offset, size)
+    }
+    fn unmap_buffer(&self, range: gantry_host_api::resource::MappedRange<'_>) {
+        self.inner.unmap_buffer(range)
+    }
+    fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.inner.create_texture(desc)
+    }
+    fn destroy_texture(&self, id: TextureId) {
+        self.inner.destroy_texture(id)
+    }
+    fn texture_desc(&self, id: TextureId) -> GpuResult<TextureDesc> {
+        self.inner.texture_desc(id)
+    }
+    fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+        self.inner.create_texture_view(desc)
+    }
+    fn destroy_texture_view(&self, id: TextureViewId) {
+        self.inner.destroy_texture_view(id)
+    }
+    fn create_descriptor_heap(
+        &self,
+        desc: &gantry_host_api::descriptor::DescriptorHeapDesc,
+    ) -> GpuResult<gantry_host_api::DescriptorHeapId> {
+        self.inner.create_descriptor_heap(desc)
+    }
+    fn destroy_descriptor_heap(&self, id: gantry_host_api::DescriptorHeapId) {
+        self.inner.destroy_descriptor_heap(id)
+    }
+    fn write_descriptors(
+        &self,
+        heap: gantry_host_api::DescriptorHeapId,
+        first: u32,
+        descs: &[gantry_host_api::descriptor::Descriptor],
+    ) -> GpuResult<()> {
+        self.inner.write_descriptors(heap, first, descs)
+    }
+    fn copy_descriptors(
+        &self,
+        copies: &[gantry_host_api::descriptor::DescriptorCopy],
+    ) -> GpuResult<()> {
+        self.inner.copy_descriptors(copies)
+    }
+    fn descriptors_written(&self, range: gantry_host_api::descriptor::DescriptorRange) {
+        self.inner.descriptors_written(range)
+    }
+    fn create_root_signature(
+        &self,
+        desc: &gantry_host_api::pipeline::RootSignatureDesc<'_>,
+    ) -> GpuResult<gantry_host_api::RootSignatureId> {
+        self.inner.create_root_signature(desc)
+    }
+    fn destroy_root_signature(&self, id: gantry_host_api::RootSignatureId) {
+        self.inner.destroy_root_signature(id)
+    }
+    fn create_graphics_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::GraphicsPipelineDesc<'_>,
+    ) -> GpuResult<gantry_host_api::GraphicsPipelineId> {
+        self.inner.create_graphics_pipeline(desc)
+    }
+    fn destroy_graphics_pipeline(&self, id: gantry_host_api::GraphicsPipelineId) {
+        self.inner.destroy_graphics_pipeline(id)
+    }
+    fn create_compute_pipeline(
+        &self,
+        desc: &gantry_host_api::pipeline::ComputePipelineDesc<'_>,
+    ) -> GpuResult<gantry_host_api::ComputePipelineId> {
+        self.inner.create_compute_pipeline(desc)
+    }
+    fn destroy_compute_pipeline(&self, id: gantry_host_api::ComputePipelineId) {
+        self.inner.destroy_compute_pipeline(id)
+    }
+    fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+        self.inner.create_command_list(kind)
+    }
+    fn destroy_command_list(&self, id: CommandListId) {
+        self.inner.destroy_command_list(id)
+    }
+    fn begin_command_list(&self, id: CommandListId) -> GpuResult<()> {
+        self.inner.begin_command_list(id)
+    }
+    fn end_command_list(&self, id: CommandListId) -> GpuResult<()> {
+        self.inner.end_command_list(id)
+    }
+    fn reset_command_list(&self, id: CommandListId) -> GpuResult<()> {
+        self.inner.reset_command_list(id)
+    }
+    fn barriers(&self, id: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+        for b in barriers {
+            if let BarrierTarget::Texture {
+                texture,
+                subresource,
+            } = b.target
+            {
+                self.barriers.lock().unwrap().push((
+                    texture,
+                    subresource.aspect,
+                    b.before,
+                    b.after,
+                ));
+            }
+        }
+        self.inner.barriers(id, barriers)
+    }
+    fn copy_buffer(
+        &self,
+        id: CommandListId,
+        copy: &gantry_host_api::command::BufferCopy,
+    ) -> GpuResult<()> {
+        if self.in_pass.load(Ordering::Relaxed) {
+            self.transfers_in_pass.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.copy_buffer(id, copy)
+    }
+    fn copy_texture(&self, id: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+        if self.in_pass.load(Ordering::Relaxed) {
+            self.transfers_in_pass.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.copy_texture(id, copy)
+    }
+    fn copy_buffer_to_texture(&self, id: CommandListId, copy: &BufferTextureCopy) -> GpuResult<()> {
+        if self.in_pass.load(Ordering::Relaxed) {
+            self.transfers_in_pass.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.copy_buffer_to_texture(id, copy)
+    }
+    fn copy_texture_to_buffer(&self, id: CommandListId, copy: &BufferTextureCopy) -> GpuResult<()> {
+        if self.in_pass.load(Ordering::Relaxed) {
+            self.transfers_in_pass.fetch_add(1, Ordering::Relaxed);
+        }
+        self.copy_aspects.lock().unwrap().push((
+            copy.texture.texture,
+            copy.texture.subresource.aspect,
+            copy.texture.offset,
+            copy.extent,
+        ));
+        self.inner.copy_texture_to_buffer(id, copy)
+    }
+    fn clear_render_target(
+        &self,
+        id: CommandListId,
+        view: TextureViewId,
+        color: [f32; 4],
+    ) -> GpuResult<()> {
+        self.inner.clear_render_target(id, view, color)
+    }
+    fn clear_depth_stencil(
+        &self,
+        id: CommandListId,
+        view: TextureViewId,
+        depth: f32,
+        stencil: u8,
+    ) -> GpuResult<()> {
+        self.inner.clear_depth_stencil(id, view, depth, stencil)
+    }
+    fn begin_render_pass(
+        &self,
+        id: CommandListId,
+        desc: &gantry_host_api::command::RenderPassDesc<'_>,
+    ) -> GpuResult<()> {
+        self.in_pass.store(true, Ordering::Relaxed);
+        self.inner.begin_render_pass(id, desc)
+    }
+    fn end_render_pass(&self, id: CommandListId) -> GpuResult<()> {
+        self.in_pass.store(false, Ordering::Relaxed);
+        self.inner.end_render_pass(id)
+    }
+    fn set_descriptor_heaps(
+        &self,
+        id: CommandListId,
+        heaps: &[gantry_host_api::DescriptorHeapId],
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_heaps(id, heaps)
+    }
+    fn bind_graphics_pipeline(
+        &self,
+        id: CommandListId,
+        pipe: gantry_host_api::GraphicsPipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_graphics_pipeline(id, pipe)
+    }
+    fn bind_compute_pipeline(
+        &self,
+        id: CommandListId,
+        pipe: gantry_host_api::ComputePipelineId,
+    ) -> GpuResult<()> {
+        self.inner.bind_compute_pipeline(id, pipe)
+    }
+    fn set_root_constants(
+        &self,
+        id: CommandListId,
+        constants: gantry_host_api::command::RootConstants<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_root_constants(id, constants)
+    }
+    fn set_root_descriptor(
+        &self,
+        id: CommandListId,
+        desc: gantry_host_api::command::RootDescriptor,
+    ) -> GpuResult<()> {
+        self.inner.set_root_descriptor(id, desc)
+    }
+    fn set_descriptor_table(
+        &self,
+        id: CommandListId,
+        table: gantry_host_api::command::DescriptorTable<'_>,
+    ) -> GpuResult<()> {
+        self.inner.set_descriptor_table(id, table)
+    }
+    fn set_viewports(
+        &self,
+        id: CommandListId,
+        viewports: &[gantry_host_api::command::Viewport],
+    ) -> GpuResult<()> {
+        self.inner.set_viewports(id, viewports)
+    }
+    fn set_scissors(
+        &self,
+        id: CommandListId,
+        scissors: &[gantry_host_api::command::ScissorRect],
+    ) -> GpuResult<()> {
+        self.inner.set_scissors(id, scissors)
+    }
+    fn set_vertex_buffers(
+        &self,
+        id: CommandListId,
+        first: u32,
+        views: &[gantry_host_api::command::VertexBufferView],
+    ) -> GpuResult<()> {
+        self.inner.set_vertex_buffers(id, first, views)
+    }
+    fn set_index_buffer(
+        &self,
+        id: CommandListId,
+        view: gantry_host_api::command::IndexBufferView,
+    ) -> GpuResult<()> {
+        self.inner.set_index_buffer(id, view)
+    }
+    fn draw(&self, id: CommandListId, args: gantry_host_api::command::DrawArgs) -> GpuResult<()> {
+        self.inner.draw(id, args)
+    }
+    fn draw_indexed(
+        &self,
+        id: CommandListId,
+        args: gantry_host_api::command::DrawIndexedArgs,
+    ) -> GpuResult<()> {
+        self.inner.draw_indexed(id, args)
+    }
+    fn dispatch(
+        &self,
+        id: CommandListId,
+        args: gantry_host_api::command::DispatchArgs,
+    ) -> GpuResult<()> {
+        self.inner.dispatch(id, args)
+    }
+    fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+        self.inner.create_fence(initial)
+    }
+    fn destroy_fence(&self, id: FenceId) {
+        self.inner.destroy_fence(id)
+    }
+    fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+        self.inner.fence_value(id)
+    }
+    fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+        self.inner.submit(desc)
+    }
+    fn wait_fence(&self, id: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+        self.fence_waits.fetch_add(1, Ordering::Relaxed);
+        self.inner.wait_fence(id, value, timeout_ns)
+    }
+    fn wait_idle(&self) -> GpuResult<()> {
+        self.inner.wait_idle()
+    }
+    fn create_swapchain(
+        &self,
+        desc: &gantry_host_api::swapchain::SwapchainDesc,
+    ) -> GpuResult<SwapchainId> {
+        self.inner.create_swapchain(desc)
+    }
+    fn destroy_swapchain(&self, swapchain: SwapchainId) {
+        self.inner.destroy_swapchain(swapchain)
+    }
+    fn swapchain_info(
+        &self,
+        swapchain: SwapchainId,
+    ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.swapchain_info(swapchain)
+    }
+    fn acquire_next_image(
+        &self,
+        swapchain: SwapchainId,
+        timeout_ns: Option<u64>,
+    ) -> GpuResult<gantry_host_api::swapchain::AcquiredImage> {
+        self.inner.acquire_next_image(swapchain, timeout_ns)
+    }
+    fn present(
+        &self,
+        swapchain: SwapchainId,
+        image: gantry_host_api::swapchain::AcquiredImage,
+    ) -> GpuResult<gantry_host_api::swapchain::PresentResult> {
+        self.inner.present(swapchain, image)
+    }
+    fn resize_swapchain(
+        &self,
+        swapchain: SwapchainId,
+        width: u32,
+        height: u32,
+    ) -> GpuResult<gantry_host_api::swapchain::SwapchainInfo> {
+        self.inner.resize_swapchain(swapchain, width, height)
+    }
+}
+
+#[test]
+fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
+    let tracking = Arc::new(TrackingMockHost::new());
+    let host: Arc<dyn HostGpu> = tracking.clone();
+    let tracker = UploadTracker::default();
+
+    let color_desc = TextureDesc::texture_2d(
+        32,
+        32,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            render_target: true,
+            copy_source: true,
+            copy_dest: true,
+            ..TextureUsage::NONE
+        },
+    )
+    .in_memory(MemoryClass::Device)
+    .starting_in(ResourceState::Undefined);
+    let color_tex = host.create_texture(&color_desc).expect("color tex");
+    let color_view = host
+        .create_texture_view(&TextureViewDesc {
+            texture: color_tex,
+            format: Format::R8G8B8A8Unorm,
+            dimension: TextureViewDimension::D2,
+            aspect: TextureAspect::Color,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        })
+        .expect("color view");
+    let color_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id: color_tex,
+            format: Format::R8G8B8A8Unorm,
+        },
+        D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            32,
+            32,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &tracker,
+    );
+    color_res
+        .state
+        .inner
+        .set_tracked_texture_state(ResourceState::Undefined);
+
+    let d24_desc = TextureDesc::texture_2d(
+        16,
+        16,
+        Format::D24UnormS8Uint,
+        TextureUsage {
+            depth_stencil: true,
+            copy_source: true,
+            ..TextureUsage::NONE
+        },
+    )
+    .in_memory(MemoryClass::Device)
+    .starting_in(ResourceState::DepthStencilWrite);
+    let d24_tex = host.create_texture(&d24_desc).expect("d24 tex");
+    let d24_view = host
+        .create_texture_view(&TextureViewDesc {
+            texture: d24_tex,
+            format: Format::D24UnormS8Uint,
+            dimension: TextureViewDimension::D2,
+            aspect: TextureAspect::DepthStencil,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        })
+        .expect("d24 view");
+    let d24_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id: d24_tex,
+            format: Format::D24UnormS8Uint,
+        },
+        D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_D24_UNORM_S8_UINT,
+            16,
+            16,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        ),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &tracker,
+    );
+    d24_res
+        .state
+        .inner
+        .set_tracked_texture_state(ResourceState::DepthStencilWrite);
+
+    let nocopy_tex = host
+        .create_texture(
+            &TextureDesc::texture_2d(
+                16,
+                16,
+                Format::D32Float,
+                TextureUsage {
+                    depth_stencil: true,
+                    copy_source: false,
+                    ..TextureUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Device),
+        )
+        .expect("nocopy tex");
+    let nocopy_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id: nocopy_tex,
+            format: Format::D32Float,
+        },
+        D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_D32_FLOAT,
+            16,
+            16,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        ),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &tracker,
+    );
+
+    let msaa_tex = host
+        .create_texture(&{
+            let mut d = TextureDesc::texture_2d(
+                16,
+                16,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    render_target: true,
+                    copy_source: true,
+                    ..TextureUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Device);
+            d.sample_count = 4;
+            d
+        })
+        .expect("msaa tex");
+    let mut msaa_d3d = D3D12_RESOURCE_DESC::texture_2d(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        16,
+        16,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    );
+    msaa_d3d.sample_desc.count = 4;
+    let msaa_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Texture {
+            id: msaa_tex,
+            format: Format::R8G8B8A8Unorm,
+        },
+        msaa_d3d,
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &tracker,
+    );
+
+    // Populate a synthetic capture directly (avoids touching global OnceLock PHASE).
+    let hkey = super::host_key(&host);
+    let foreign_mock: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let foreign_tex = foreign_mock
+        .create_texture(
+            &TextureDesc::texture_2d(
+                8,
+                8,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    render_target: true,
+                    copy_source: true,
+                    ..TextureUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Device),
+        )
+        .expect("foreign tex");
+    let foreign_res = new_resource(
+        Arc::clone(&foreign_mock),
+        ResourceHandle::Texture {
+            id: foreign_tex,
+            format: Format::R8G8B8A8Unorm,
+        },
+        D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            8,
+            8,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &tracker,
+    );
+    let foreign_hkey = super::host_key(&foreign_mock);
+
+    let mut cap = ActiveCapture::new(3, GpuExecutionMilestonesSnapshot::default());
+    cap.retain_texture_inner(hkey, color_tex, &color_res.state.inner, true, false);
+    cap.retain_texture_inner(hkey, d24_tex, &d24_res.state.inner, false, true);
+    cap.retain_texture_inner(hkey, nocopy_tex, &nocopy_res.state.inner, false, true);
+    cap.retain_texture_inner(hkey, msaa_tex, &msaa_res.state.inner, false, false);
+    // Foreign-host texture with overlapping numeric TextureId must stay isolated and skipped
+    // during finalization for `host`.
+    cap.retain_texture_inner(
+        foreign_hkey,
+        foreign_tex,
+        &foreign_res.state.inner,
+        false,
+        false,
+    );
+    cap.passes.push(PassRecord {
+        pass_ordinal: 0,
+        kind: "graphics_pass",
+        submission_index: 0,
+        rtvs: Vec::new(),
+        dsv: None,
+        writes: vec![crate::trace::opaque_texture_id(color_tex)],
+        reads: Vec::new(),
+        viewport: None,
+        scissor: None,
+        depth_test: Some(true),
+        depth_write: Some(true),
+        blend0_enabled: Some(false),
+        write_mask0: Some(0xF),
+        pso_ordinal: Some(1),
+        pso_stage: Some("graphics"),
+        draw_count: 1,
+        indirect_count: 0,
+        dispatch_count: 0,
+    });
+    let _ = (color_view, d24_view);
+    // Simulate mid-frame release of `color_res` COM object while capture retains `Arc<ResourceInner>`.
+    drop(color_res);
+
+    let dir = unique_temp_dir("mock_e2e");
+    let cfg = FrameInspectConfig {
+        out_dir: dir.to_string_lossy().into_owned(),
+        trigger_file: None,
+        trigger_frame: Some(2),
+        max_bytes: DEFAULT_MAX_BYTES,
+        png_targets: 4,
+        exit_after_capture: false,
+    };
+    let report = finalize_capture(&host, &cfg, cap, 3, None);
+
+    assert_eq!(
+        report.targets.len(),
+        4,
+        "foreign-host texture must not be read back by finalizing host"
+    );
+
+    assert_eq!(tracking.transfers_in_pass.load(Ordering::Relaxed), 0);
+    assert!(tracking.fence_waits.load(Ordering::Relaxed) >= 4);
+    assert!(report.bytes_used <= cfg.max_bytes);
+    assert!(
+        report.png_exports_written >= 2,
+        "expected >= 2 PNGs, got {}: {:?}",
+        report.png_exports_written,
+        report.targets
+    );
+    assert!(dir.join("frame_inspect.json").exists());
+
+    // Verify barrier save/restore and Undefined -> Common promotion + DepthStencil barrier on D24S8.
+    let barriers = tracking.barriers.lock().unwrap();
+    assert!(barriers.iter().any(|&(t, a, before, after)| {
+        t == color_tex
+            && a == TextureAspect::Color
+            && before == ResourceState::Undefined
+            && after == ResourceState::CopySource
+    }));
+    assert!(barriers.iter().any(|&(t, a, before, after)| {
+        t == color_tex
+            && a == TextureAspect::Color
+            && before == ResourceState::CopySource
+            && after == ResourceState::Common
+    }));
+    assert!(barriers.iter().any(|&(t, a, before, after)| {
+        t == d24_tex
+            && a == TextureAspect::DepthStencil
+            && before == ResourceState::DepthStencilWrite
+            && after == ResourceState::CopySource
+    }));
+    assert!(barriers.iter().any(|&(t, a, before, after)| {
+        t == d24_tex
+            && a == TextureAspect::DepthStencil
+            && before == ResourceState::CopySource
+            && after == ResourceState::DepthStencilWrite
+    }));
+    assert_eq!(
+        d24_res.state.inner.current_texture_state(),
+        ResourceState::DepthStencilWrite
+    );
+
+    // Depth copy used single-aspect TextureAspect::Depth.
+    let copies = tracking.copy_aspects.lock().unwrap();
+    assert!(
+        copies
+            .iter()
+            .any(|&(t, aspect, _, _)| t == d24_tex && aspect == TextureAspect::Depth)
+    );
+    drop(copies);
+    drop(barriers);
+
+    let nocopy_rep = report
+        .targets
+        .iter()
+        .find(|t| t.tex_id == crate::trace::opaque_texture_id(nocopy_tex))
+        .expect("nocopy report");
+    assert_eq!(nocopy_rep.skip_reason, Some("not_copy_source"));
+
+    let msaa_rep = report
+        .targets
+        .iter()
+        .find(|t| t.tex_id == crate::trace::opaque_texture_id(msaa_tex))
+        .expect("msaa report");
+    assert_eq!(msaa_rep.skip_reason, Some("msaa"));
+
+    // Hard budget ceiling test: max_bytes = 5000 allows at most 1 patch (4096B) and 0 PNGs.
+    let mut cap_small = ActiveCapture::new(3, GpuExecutionMilestonesSnapshot::default());
+    cap_small.retain_texture_inner(hkey, d24_tex, &d24_res.state.inner, false, true);
+    let cfg_small = FrameInspectConfig {
+        out_dir: dir.to_string_lossy().into_owned(),
+        trigger_file: None,
+        trigger_frame: Some(2),
+        max_bytes: 5000,
+        png_targets: 4,
+        exit_after_capture: false,
+    };
+    let report_small = finalize_capture(&host, &cfg_small, cap_small, 3, None);
+    assert!(report_small.bytes_used <= 5000);
+    assert_eq!(report_small.png_exports_written, 0);
+    assert_eq!(
+        report_small.targets[0].png_skip_reason,
+        Some("budget_exceeded")
+    );
+    assert!(
+        report_small.targets[0]
+            .patches
+            .iter()
+            .any(|p| p.skip_reason == Some("budget_exceeded"))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn harvest_attributes_pass_ordinal_and_local_skips() {
+    // Exercise `harvest_submitted_command_list` directly through `ActiveCapture` logic
+    // without touching process-global `PHASE`.
+    let mock = Arc::new(MockHost::new());
+    let host: Arc<dyn HostGpu> = mock.clone();
+    let tex = host
+        .create_texture(
+            &TextureDesc::texture_2d(
+                8,
+                8,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    render_target: true,
+                    copy_source: true,
+                    ..TextureUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Device),
+        )
+        .expect("tex");
+    let view = host
+        .create_texture_view(&TextureViewDesc {
+            texture: tex,
+            format: Format::R8G8B8A8Unorm,
+            dimension: TextureViewDimension::D2,
+            aspect: TextureAspect::Color,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        })
+        .expect("view");
+    let hkey = super::host_key(&host);
+    registries().views.write().unwrap().insert(
+        (hkey, view),
+        super::TextureViewMeta {
+            tex_id: tex,
+            width: 8,
+            height: 8,
+            format: Format::R8G8B8A8Unorm,
+            base_mip: 2,
+            base_layer: 1,
+            is_depth: false,
+        },
+    );
+    let rs = host
+        .create_root_signature(&gantry_host_api::pipeline::RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let vs_code = gantry_host_api::pipeline::ShaderCode::Spirv(&[0x0723_0203]);
+    let ps_code = gantry_host_api::pipeline::ShaderCode::Spirv(&[0x0723_0203]);
+    let pipe_id = host
+        .create_graphics_pipeline(&gantry_host_api::pipeline::GraphicsPipelineDesc {
+            root_signature: rs,
+            vertex: gantry_host_api::pipeline::ShaderDesc {
+                stage: gantry_host_api::pipeline::ShaderStage::Vertex,
+                code: vs_code,
+                entry_point: "main",
+            },
+            fragment: gantry_host_api::pipeline::ShaderDesc {
+                stage: gantry_host_api::pipeline::ShaderStage::Fragment,
+                code: ps_code,
+                entry_point: "main",
+            },
+            vertices: &[],
+            topology: gantry_host_api::pipeline::PrimitiveTopology::TriangleList,
+            render_targets: &[gantry_host_api::pipeline::RenderTargetState {
+                format: Format::R8G8B8A8Unorm,
+                blend: gantry_host_api::pipeline::BlendState::default(),
+                write_mask: gantry_host_api::pipeline::ColorWriteMask::ALL,
+            }],
+            depth_format: None,
+            depth: gantry_host_api::pipeline::DepthState::default(),
+            raster: gantry_host_api::pipeline::RasterState::default(),
+            sample_count: 1,
+        })
+        .expect("gfx pipe");
+    registries().gfx_psos.write().unwrap().insert(
+        (hkey, pipe_id),
+        PsoInspectMeta {
+            ordinal: Some(12),
+            stage: "graphics",
+            depth_test: Some(true),
+            depth_write: Some(false),
+            blend0_enabled: Some(true),
+            write_mask0: Some(0xF),
+        },
+    );
+
+    let ops = [
+        ReplayOp::BindGraphicsPipeline(pipe_id),
+        ReplayOp::BeginRenderPass {
+            colors: vec![ColorAttachment {
+                view,
+                load: LoadOp::Load,
+                store: StoreOp::Store,
+                clear: [0.0; 4],
+            }],
+            depth: Option::<DepthAttachment>::None,
+            area: None,
+        },
+        ReplayOp::Draw(gantry_host_api::command::DrawArgs {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        }),
+        ReplayOp::EndRenderPass,
+    ];
+    let skips = [LocalSkipEvent {
+        class: "unavailable_pso_draws",
+        pso_ordinal: Some(12),
+        reason: "unsupported_shader",
+        local_pass_index: Some(0),
+    }];
+
+    // Guarded directly via `harvest_into_capture` so parallel tests never fight over global PHASE.
+    let mut cap = ActiveCapture::new(0, GpuExecutionMilestonesSnapshot::default());
+    harvest_into_capture(&mut cap, &host, &ops, &skips);
+    assert_eq!(cap.passes.len(), 1);
+    assert_eq!(cap.passes[0].kind, "graphics_pass");
+    assert_eq!(cap.passes[0].pso_ordinal, Some(12));
+    assert_eq!(cap.passes[0].pso_stage, Some("graphics"));
+    assert_eq!(cap.passes[0].rtvs.len(), 1);
+    assert_eq!(cap.passes[0].rtvs[0].mip_level, 2);
+    assert_eq!(cap.passes[0].rtvs[0].array_layer, 1);
+    assert_eq!(cap.passes[0].draw_count, 1);
+    assert_eq!(cap.passes[0].depth_test, Some(true));
+    assert_eq!(cap.passes[0].depth_write, Some(false));
+    assert_eq!(cap.passes[0].blend0_enabled, Some(true));
+    assert_eq!(cap.passes[0].write_mask0, Some(0xF));
+    assert_eq!(cap.skip_events.len(), 1);
+    assert_eq!(cap.skip_events[0].class, "unavailable_pso_draws");
+    assert_eq!(cap.skip_events[0].pso_ordinal, Some(12));
+    assert_eq!(cap.skip_events[0].reason, "unsupported_shader");
+    assert_eq!(cap.skip_events[0].enclosing_pass_ordinal, Some(0));
+
+    registries().clear();
+}
+
+#[test]
+fn metadata_registry_cap_prunes_dead_weaks_and_admits_priority_textures() {
+    assert_eq!(super::MAX_METADATA_REGISTRY_ENTRIES, 131_072);
+
+    let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let tracker = UploadTracker::default();
+    let make_tex = || {
+        let id = host
+            .create_texture(
+                &TextureDesc::texture_2d(
+                    4,
+                    4,
+                    Format::R8G8B8A8Unorm,
+                    TextureUsage {
+                        render_target: true,
+                        copy_source: true,
+                        ..TextureUsage::NONE
+                    },
+                )
+                .in_memory(MemoryClass::Device),
+            )
+            .expect("tex");
+        let res = new_resource(
+            Arc::clone(&host),
+            ResourceHandle::Texture {
+                id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            D3D12_RESOURCE_DESC::texture_2d(
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                4,
+                4,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ),
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Device,
+            0,
+            &tracker,
+        );
+        (id, res)
+    };
+
+    let (id1, live1) = make_tex();
+    let (id2, dead2) = make_tex();
+    let (id3, live3) = make_tex();
+    let (id4, live4) = make_tex();
+    let (id_prio, prio) = make_tex();
+
+    let hkey = super::host_key(&host);
+    let mut map = HashMap::new();
+    super::insert_texture_entry_with_cap(&mut map, (hkey, id1), &live1.state.inner, 2, false);
+    super::insert_texture_entry_with_cap(&mut map, (hkey, id2), &dead2.state.inner, 2, false);
+    assert_eq!(map.len(), 2);
+
+    // Dead entry is pruned, making room for a new non-priority texture.
+    drop(dead2);
+    super::insert_texture_entry_with_cap(&mut map, (hkey, id3), &live3.state.inner, 2, false);
+    assert_eq!(map.len(), 2);
+    assert!(map.contains_key(&(hkey, id1)));
+    assert!(!map.contains_key(&(hkey, id2)));
+    assert!(map.contains_key(&(hkey, id3)));
+
+    // Full of live entries: non-priority insert is dropped, priority insert is admitted.
+    super::insert_texture_entry_with_cap(&mut map, (hkey, id4), &live4.state.inner, 2, false);
+    assert!(!map.contains_key(&(hkey, id4)));
+    super::insert_texture_entry_with_cap(&mut map, (hkey, id_prio), &prio.state.inner, 2, true);
+    assert!(map.contains_key(&(hkey, id_prio)));
+    assert_eq!(map.len(), 3);
+}

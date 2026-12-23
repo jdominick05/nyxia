@@ -871,6 +871,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         ext_slot_132: None,
         ext_slot_131_accepted: 0,
         ext_slot_132_accepted: 0,
+        local_skip_events: Vec::new(),
     };
 
     // Initially empty.

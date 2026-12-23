@@ -307,7 +307,7 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
         std::slice::from_raw_parts(desc.cs.shader_bytecode as *const u8, desc.cs.byte_length)
     };
     let trace_on = d3d12_trace_enabled();
-    let ordinal = trace_on.then(next_pso_ordinal);
+    let ordinal = (trace_on || crate::frame_inspect::is_enabled()).then(next_pso_ordinal);
     let started = trace_on.then(std::time::Instant::now);
     let compiled = match dev
         .state
@@ -455,6 +455,7 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
         id,
         Arc::clone(&dev.state.deferred_host_handle_reaper),
     ));
+    crate::frame_inspect::register_compute_pso_if_enabled(&dev.state.host, id, ordinal);
     let compute_meta =
         parse_compute_spirv_meta_with_roots(&compiled.words, Some(&rs_meta.parameters));
     Ok(new_compute_pipeline_with_owner(
@@ -814,7 +815,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         static_samplers: rs.state.static_samplers.clone(),
     };
     let trace_on = d3d12_trace_enabled();
-    let ordinal = trace_on.then(next_pso_ordinal);
+    let ordinal = (trace_on || crate::frame_inspect::is_enabled()).then(next_pso_ordinal);
     // Compile PS first so VS receives exact `force_sampler_table` and a
     // non-overlapping `inline_sampler_base_offset`; if PS had no sampler table
     // and VS discovers inline samplers, recompile PS with `force_sampler_table = true`
@@ -1299,6 +1300,21 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             created.id,
             Arc::clone(&dev.state.deferred_host_handle_reaper),
         )),
+    );
+    let (blend0_enabled, write_mask0) = render_targets.first().map_or((None, None), |rt| {
+        (Some(rt.blend.enabled), Some(rt.write_mask.bits()))
+    });
+    crate::frame_inspect::register_graphics_pso_if_enabled(
+        &dev.state.host,
+        created.id,
+        crate::frame_inspect::PsoInspectMeta {
+            ordinal,
+            stage: "graphics",
+            depth_test: Some(depth.test),
+            depth_write: Some(depth.write),
+            blend0_enabled,
+            write_mask0,
+        },
     );
     let template = GraphicsPipelineTemplate {
         root_signature: effective_root_signature,

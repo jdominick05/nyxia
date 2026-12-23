@@ -743,6 +743,12 @@ impl CommandQueueState {
             crate::trace::record_presented_frame();
             self.maybe_probe_offscreen_rtv(frame_index, tex_id);
             crate::renderdoc::notify_frame_presented(self.host.as_ref(), frame_index, None);
+            crate::frame_inspect::notify_frame_presented(
+                &self.host,
+                frame_index,
+                Some(&resource.state.inner),
+                None,
+            );
             return S_OK;
         };
 
@@ -792,6 +798,12 @@ impl CommandQueueState {
             self.maybe_probe_offscreen_rtv(frame_index, tex_id);
             sink.advance_without_readback();
             crate::renderdoc::notify_frame_presented(self.host.as_ref(), frame_index, Some(&sink));
+            crate::frame_inspect::notify_frame_presented(
+                &self.host,
+                frame_index,
+                Some(&resource.state.inner),
+                Some(&sink),
+            );
             return S_OK;
         }
 
@@ -857,6 +869,12 @@ impl CommandQueueState {
                 Some(tex_state),
             );
             crate::renderdoc::notify_frame_presented(self.host.as_ref(), frame_index, Some(&sink));
+            crate::frame_inspect::notify_frame_presented(
+                &self.host,
+                frame_index,
+                Some(&resource.state.inner),
+                Some(&sink),
+            );
             return S_OK;
         }
 
@@ -924,6 +942,12 @@ impl CommandQueueState {
             sink.publish_with_meta(h.frame, Some(h.tex_id), Some(h.tex_state));
         }
         crate::renderdoc::notify_frame_presented(self.host.as_ref(), submitted_frame, Some(&sink));
+        crate::frame_inspect::notify_frame_presented(
+            &self.host,
+            submitted_frame,
+            Some(&resource.state.inner),
+            Some(&sink),
+        );
         S_OK
     }
 
