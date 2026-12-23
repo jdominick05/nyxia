@@ -419,6 +419,11 @@ pub(super) struct RealSourceReads {
 /// Compute the exclusive upper bound of the hardware-initialized GP SGPR
 /// prefix (`s0..init`) from covered user-data/Table 1 SGPRs and, for compute,
 /// `meta.system_sgpr_end`. Returns `None` when neither source declares a prefix.
+///
+/// Using one past the highest covered/system SGPR is intentionally conservative
+/// for non-contiguous coverage: any uncovered gap below that upper bound has
+/// `c < init`, so both this scratch proof and `gfx10-spv` keep it fail-closed
+/// instead of treating a potentially hardware-initialized slot as `OpUndef`.
 pub(super) fn compute_initialized_sgprs(
     covered_sgprs: &[bool; FIRST_SPECIAL_SGPR as usize],
     compute_system_sgpr_end: Option<u8>,

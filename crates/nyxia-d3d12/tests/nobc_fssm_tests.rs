@@ -5437,8 +5437,17 @@ fn fragment_sv_position_fails_closed_for_missing_unsupported_or_unmapped() {
         ))
     ));
 
-    // 2. Unsupported SV_IsFrontFace / SV_SampleIndex in ISG1.
-    for (name, sv) in [("SV_IsFrontFace", 9u32), ("SV_SampleIndex", 10u32)] {
+    // 2. SV_IsFrontFace is supported; genuinely unsupported fragment system values fail closed.
+    let isg_ff = build_sig1_chunk_rw(&[("SV_IsFrontFace", 0, 9u32, 1, 0, 0x1, 0x1)]);
+    let mut isa_ff = vec![vop1(1, 4, 0x100 + 2)];
+    isa_ff.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    isa_ff.push(S_ENDPGM);
+    assert!(
+        compile_ps_with_isg(&isg_ff, &isa_ff).is_ok(),
+        "SV_IsFrontFace should map to Input::FrontFace and compile"
+    );
+
+    for (name, sv) in [("SV_SampleIndex", 10u32), ("SV_Coverage", 14u32)] {
         let isg_sv = build_sig1_chunk_rw(&[(name, 0, sv, 1, 0, 0x1, 0x1)]);
         let mut isa_sv = vec![vop1(1, 4, 0x100 + 2)];
         isa_sv.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));

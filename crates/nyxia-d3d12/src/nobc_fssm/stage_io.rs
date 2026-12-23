@@ -85,6 +85,7 @@ fn compute_proven_scratch_vgprs(
     }
 
     let mut local_written_vgprs: HashSet<u8> = HashSet::new();
+    let mut phi_local_written_vgprs: HashSet<u8> = HashSet::new();
     let mut movrel_write_bases: Vec<((usize, usize), u8)> = Vec::new();
     let mut has_local_def: HashSet<(Reg, Value)> = HashSet::new();
     for (block_idx, block) in program.blocks.iter().enumerate() {
@@ -101,12 +102,17 @@ fn compute_proven_scratch_vgprs(
                 movrel_write_bases.push(((block_idx, inst_idx), base_d));
             }
             // Indirect `v_movreld*` / `v_swaprel_b32` writes only touch `v[base + m0]`,
-            // not unconditionally `base`; track them solely in `movrel_write_bases`.
-            if name != "v_swap_b32" && !is_movrel_write {
+            // not unconditionally `base`; exclude them from `local_written_vgprs` so
+            // `movrel_window_has_write` cannot self-prove an uninitialized window,
+            // while still seeding their SSA writes as local defs for the phi path.
+            if name != "v_swap_b32" {
                 for &(wreg, wval) in &inst.writes {
                     if let Reg::V(r) = wreg {
-                        local_written_vgprs.insert(r);
+                        phi_local_written_vgprs.insert(r);
                         has_local_def.insert((wreg, wval));
+                        if !is_movrel_write {
+                            local_written_vgprs.insert(r);
+                        }
                     }
                 }
             }
@@ -268,7 +274,7 @@ fn compute_proven_scratch_vgprs(
             continue;
         }
         if let Some(val) = entry_val_by_reg.get(&reg) {
-            let phi_ok = saw_valid_phi_use.contains(val) && local_written_vgprs.contains(&reg);
+            let phi_ok = saw_valid_phi_use.contains(val) && phi_local_written_vgprs.contains(&reg);
             let movrel_ok = saw_valid_movrel_use.contains(val);
             if (phi_ok || movrel_ok) && !has_disallowed_use.contains(val) {
                 proven.insert(reg);
