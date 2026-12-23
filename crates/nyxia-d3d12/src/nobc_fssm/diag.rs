@@ -969,11 +969,16 @@ pub(super) fn is_recognized_preamble_hdr(pre_hdr: [u32; 4], stage: Option<Shader
     if matches!(pre_hdr, [0, 0, 0, 0] | [1, 1, 0, 0]) {
         return true;
     }
-    matches!(stage, Some(ShaderStage::Compute | ShaderStage::Mesh))
+    (matches!(stage, Some(ShaderStage::Compute | ShaderStage::Mesh))
         && (1..=MAX_COMPUTE_WORKGROUP_THREADS).contains(&pre_hdr[0])
         && (1..=MAX_COMPUTE_WORKGROUP_THREADS).contains(&pre_hdr[1])
         && pre_hdr[2] <= MAX_COMPUTE_PREAMBLE_DW2
-        && pre_hdr[3] == 0
+        && pre_hdr[3] == 0)
+        || (stage == Some(ShaderStage::Mesh)
+            && (1..=256).contains(&(pre_hdr[0] & 0xFFFF))
+            && pre_hdr[1] <= MAX_COMPUTE_PREAMBLE_DW2
+            && pre_hdr[2] == 0
+            && pre_hdr[3] == 0)
 }
 
 fn inspect_fssm_code_preamble<'a>(

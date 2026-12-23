@@ -3310,3 +3310,108 @@ fn nobc_fssm_mesh_reads_v5_mesh_group_input() {
         "expected BuiltIn WorkgroupId (26) for v5 -> Input::MeshGroup"
     );
 }
+
+#[test]
+fn nobc_fssm_mesh_packed_preamble_strips_and_compiles_to_mesh_ext() {
+    let with_preamble = |pre_hdr: [u32; 4]| -> Vec<u32> {
+        let mut words = vec![
+            pre_hdr[0],
+            pre_hdr[1],
+            pre_hdr[2],
+            pre_hdr[3],
+            (FSSM_PREAMBLE_RECORD_TAG << 16) | 0x0001,
+            0,
+            0,
+            (FSSM_PREAMBLE_RECORD_TAG << 16) | 0x0002,
+            0,
+            0,
+        ];
+        words.extend(minimal_mesh_triangle_isa());
+        words
+    };
+
+    let psv0 = make_synthetic_psv0_mesh(0, 3, 1, [32, 1, 1]);
+    let plain_isa = minimal_mesh_triangle_isa();
+    let plain_dxbc = build_synthetic_mesh_nobc_dxbc(&plain_isa, Some(&psv0), &[]);
+    let plain_container = crate::dxbc::parse_dxbc_container(&plain_dxbc).expect("parse plain");
+    let plain_compiled = compile_nobc_fssm_to_spirv_with_meta(
+        &plain_container,
+        plain_container.dxil_bytes.expect("dxil"),
+        ShaderStage::Mesh,
+        None,
+    )
+    .expect("compile plain mesh");
+
+    let packed_hdr = [0x0211_0080, 0x0000_0008, 0, 0];
+    let packed_words = with_preamble(packed_hdr);
+    let dxbc = build_synthetic_mesh_nobc_dxbc(&packed_words, Some(&psv0), &[]);
+    let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse packed mesh dxbc");
+    let dxil = container.dxil_bytes.expect("dxil chunk");
+
+    let unpacked = unpack_nobc_fssm(dxil).expect("unpack packed mesh");
+    assert_eq!(unpacked.isa, words_to_bytes(&plain_isa));
+
+    let compiled = compile_nobc_fssm_to_spirv_with_meta(&container, dxil, ShaderStage::Mesh, None)
+        .expect("compile synthetic mesh shader with packed preamble");
+    assert_eq!(compiled.words[0], crate::SPIRV_MAGIC);
+    assert!(
+        spirv_has_exec_model(&compiled.words, 5365),
+        "expected OpEntryPoint MeshEXT (5365)"
+    );
+    assert_eq!(compiled.words, plain_compiled.words);
+
+    // Boundary values accepted for Mesh packed preambles.
+    for ok_hdr in [
+        [0x0211_0001, 0, 0, 0],
+        [0x0211_0100, MAX_COMPUTE_PREAMBLE_DW2, 0, 0],
+    ] {
+        assert!(
+            is_recognized_preamble_hdr(ok_hdr, Some(ShaderStage::Mesh)),
+            "expected Mesh to accept {ok_hdr:#x?}"
+        );
+    }
+
+    // Fail-closed rejection for malformed packed mesh preamble headers.
+    for bad_hdr in [
+        [0x0211_0000, 0x0000_0008, 0, 0],                  // low16 == 0
+        [0x0211_0101, 0x0000_0008, 0, 0],                  // low16 > 256
+        [0x0211_0080, MAX_COMPUTE_PREAMBLE_DW2 + 1, 0, 0], // dw1 > MAX_COMPUTE_PREAMBLE_DW2
+        [0x0211_0080, 0x0000_0008, 1, 0],                  // dw2 != 0
+        [0x0211_0080, 0x0000_0008, 0, 1],                  // dw3 != 0
+    ] {
+        assert!(
+            !is_recognized_preamble_hdr(bad_hdr, Some(ShaderStage::Mesh)),
+            "expected Mesh to reject {bad_hdr:#x?}"
+        );
+        let bad_words = with_preamble(bad_hdr);
+        let bad_dxbc = build_synthetic_mesh_nobc_dxbc(&bad_words, Some(&psv0), &[]);
+        let bad_container = crate::dxbc::parse_dxbc_container(&bad_dxbc).expect("parse bad mesh");
+        assert!(
+            matches!(
+                compile_nobc_fssm_to_spirv_with_meta(
+                    &bad_container,
+                    bad_container.dxil_bytes.expect("dxil"),
+                    ShaderStage::Mesh,
+                    None,
+                ),
+                Err(ShaderBridgeError::Malformed(
+                    "NOBC FSSM mesh preamble header unrecognized"
+                ))
+            ),
+            "expected Malformed for bad packed mesh header {bad_hdr:#x?}"
+        );
+    }
+
+    // Packed header pattern remains rejected for non-Mesh stages.
+    for stage in [
+        Some(ShaderStage::Compute),
+        Some(ShaderStage::Vertex),
+        Some(ShaderStage::Fragment),
+        None,
+    ] {
+        assert!(
+            !is_recognized_preamble_hdr(packed_hdr, stage),
+            "expected {stage:?} to reject packed mesh preamble header"
+        );
+    }
+}
