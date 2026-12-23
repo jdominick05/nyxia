@@ -47,9 +47,9 @@ use gfx10_spv::gfx10::{self, Fields, Operand};
 use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
 use gfx10_spv::spirv::{
-    BvhMode, EmitOptions, HeapBinding, HeapKind, HelperLanePolicy, ParamWidths, RootBlock,
-    RootField, RootShape, SgprBinding, SpirvModule, StaticSamplerSite, VertexOptions,
-    emit_compute_root_with, emit_fragment_root_with_options, emit_vertex_root_with_options,
+    BvhMode, EmitOptions, HeapBinding, HeapKind, HelperLanePolicy, RootBlock, RootField, RootShape,
+    SgprBinding, SpirvModule, StaticSamplerSite, VertexOptions, emit_compute_root_with,
+    emit_fragment_root_with_options, emit_vertex_root_with_options,
 };
 
 use crate::dxbc::{DxbcContainer, DxbcSignatureElement};
@@ -60,6 +60,7 @@ use crate::shader::{CompiledSpirv, InlineStaticSampler, ShaderBridgeError, Shade
 mod diag;
 mod inline_samplers;
 mod isa_patch;
+mod param_widths;
 mod root_layout;
 mod stage_io;
 mod unpack;
@@ -73,11 +74,17 @@ pub use diag::{
     normalize_spv_err_for_dedup,
 };
 pub use isa_patch::detect_wave64;
+pub(crate) use param_widths::infer_nobc_fssm_param_widths;
+#[cfg(test)]
+use param_widths::infer_param_widths_from_decoded;
+use param_widths::infer_param_widths_from_fields;
 pub use unpack::{
     FssmTable1Entry, FssmUserDataEntry, UnpackedFssm, has_xbch_tail, is_nobc_dxil,
     unpack_nobc_fssm, unpack_nobc_fssm_with_limit, unpack_xbch_zlib,
 };
 
+#[cfg(test)]
+use crate::shader::ParamWidthsSpec;
 #[cfg(test)]
 use diag::{
     DiagDeduper, FSSM_T1_SAMPLE_MAX_DWORDS, MAX_FSSM_DIAG_ERR_CHARS, MAX_FSSM_DIAG_INSTS,
@@ -90,6 +97,8 @@ use diag::{
     maybe_emit_fssm_compute_hdr_diag, maybe_emit_fssm_hdr_diag, maybe_emit_fssm_sgpr_diag,
     maybe_emit_fssm_spv_err_diag, maybe_emit_fssm_vgpr_diag, record_fssm_emit_success,
 };
+#[cfg(test)]
+use gfx10_spv::spirv::ParamWidths;
 use inline_samplers::resolve_inline_static_samplers;
 #[cfg(test)]
 use inline_samplers::{fold_s_bfe, fold_s_bfm_b32, fold_scalar_bitwise_u32};
@@ -455,9 +464,22 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
         root_block
     };
 
+    let own_param_widths = infer_param_widths_from_fields(
+        program
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .map(|inst| (inst.name(), &inst.fields)),
+        expected_stage,
+    )?;
+    let effective_param_widths = match options.param_widths {
+        Some(paired) => paired.canonicalized().merge(own_param_widths),
+        None => own_param_widths,
+    };
+    let base_widths = effective_param_widths.to_gfx10_param_widths()?;
     let widths = match hw_vgprs {
-        Some(n) => ParamWidths::default().with_hardware_vgprs(n),
-        None => ParamWidths::default(),
+        Some(n) => base_widths.clone().with_hardware_vgprs(n),
+        None => base_widths.clone(),
     };
 
     let module = match expected_stage {
@@ -494,7 +516,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                     )
                 })
             });
-            let mut frag_widths = ParamWidths::default().with_raw_barycentrics(true);
+            let mut frag_widths = base_widths.with_raw_barycentrics(true);
             if let Some(n) = hw_vgprs {
                 frag_widths = frag_widths.with_hardware_vgprs(n);
             }
@@ -593,6 +615,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
         words: module.words,
         required_subgroup_size: module.required_subgroup_size,
         inline_static_samplers,
+        param_widths: Some(effective_param_widths),
     })
 }
 

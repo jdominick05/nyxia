@@ -2456,3 +2456,331 @@ fn proven_scratch_sgpr_fixpoint_accepts_phi_scratch_and_rejects_uncovered() {
         "table1 root layout must reject genuinely uncovered s20"
     );
 }
+
+fn enc_interp_p1ll_f16(dst: u32, i_reg: u32, row: u32, chan: u32) -> [u32; 2] {
+    [
+        0xD742_0000 | dst,
+        (row | (chan << 6)) | ((256 + i_reg) << 9),
+    ]
+}
+
+fn enc_interp_p1lv_f16(
+    dst: u32,
+    i_reg: u32,
+    row: u32,
+    chan: u32,
+    s2_reg: u32,
+    hi: u32,
+) -> [u32; 2] {
+    [
+        0xD743_0000 | dst,
+        (row | (chan << 6) | (hi << 8)) | ((256 + i_reg) << 9) | ((256 + s2_reg) << 18),
+    ]
+}
+
+fn enc_interp_p2_f16(dst: u32, j_reg: u32, row: u32, chan: u32, p1_reg: u32) -> [u32; 2] {
+    [
+        0xD75A_0000 | dst,
+        (row | (chan << 6)) | ((256 + j_reg) << 9) | ((256 + p1_reg) << 18),
+    ]
+}
+
+fn enc_interp_p1_f32(dst: u32, i_reg: u32, row: u32, chan: u32) -> u32 {
+    0xC800_0000 | (dst << 18) | (row << 10) | (chan << 8) | i_reg
+}
+
+fn enc_interp_p2_f32(dst: u32, j_reg: u32, row: u32, chan: u32) -> u32 {
+    0xC801_0000 | (dst << 18) | (row << 10) | (chan << 8) | j_reg
+}
+
+fn enc_interp_mov_f32(dst: u32, row: u32, chan: u32) -> u32 {
+    0xC802_0000 | (dst << 18) | (row << 10) | (chan << 8) | 2
+}
+
+fn enc_exp(target: u32, en: u32, compr: bool, done: bool, v: [u32; 4]) -> [u32; 2] {
+    [
+        0xF800_0000 | (u32::from(done) << 11) | (u32::from(compr) << 10) | (target << 4) | en,
+        v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24),
+    ]
+}
+
+fn collect_spirv_io_locations(words: &[u32], storage_class: u32) -> Vec<u32> {
+    let mut vars = HashSet::new();
+    let mut locs = Vec::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if op == 59 && wc >= 4 && words[i + 3] == storage_class {
+            vars.insert(words[i + 2]);
+        }
+        i += wc.max(1);
+    }
+    i = 5;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        // OpDecorate %target Location <loc>
+        if op == 71 && wc >= 4 && words[i + 2] == 30 && vars.contains(&words[i + 1]) {
+            locs.push(words[i + 3]);
+        }
+        i += wc.max(1);
+    }
+    locs.sort_unstable();
+    locs.dedup();
+    locs
+}
+
+#[test]
+fn param_widths_inference_covers_f16_split_mixed_conflict_and_limits() {
+    use gfx10_spv::spirv::check_param_link;
+
+    let infer = |words: &[u32], stage: ShaderStage| {
+        let bytes = words_to_bytes(words);
+        let decoded = gfx10::decode(&bytes).expect("decode synthetic isa");
+        infer_param_widths_from_decoded(&decoded, false, stage)
+    };
+
+    // 1. Non-split f16 channels 0..=1.
+    let mut non_split = Vec::new();
+    non_split.extend_from_slice(&enc_interp_p1ll_f16(4, 0, 0, 0));
+    non_split.extend_from_slice(&enc_interp_p2_f16(4, 1, 0, 0, 4));
+    non_split.extend_from_slice(&enc_interp_p1ll_f16(5, 0, 0, 1));
+    non_split.extend_from_slice(&enc_interp_p2_f16(5, 1, 0, 1, 5));
+    non_split.push(S_ENDPGM);
+    let spec_ns = infer(&non_split, ShaderStage::Fragment).expect("non-split f16");
+    assert!(spec_ns.has_half());
+    assert_eq!(spec_ns.half_mask(0), 0x3);
+    assert_eq!(spec_ns.used_dwords_mask(0), 0x3);
+    let w_ns = spec_ns.to_gfx10_param_widths().expect("pack non-split");
+    assert_eq!(w_ns.primary_location(0), 0);
+    assert!(!w_ns.is_split_half(0));
+
+    // 2. Split f16 channels 2..=3.
+    let mut split = Vec::new();
+    split.extend_from_slice(&enc_interp_p1ll_f16(4, 0, 0, 2));
+    split.extend_from_slice(&enc_interp_p2_f16(4, 1, 0, 2, 4));
+    split.extend_from_slice(&enc_interp_p1ll_f16(5, 0, 0, 3));
+    split.extend_from_slice(&enc_interp_p2_f16(5, 1, 0, 3, 5));
+    split.push(S_ENDPGM);
+    let spec_sp = infer(&split, ShaderStage::Fragment).expect("split f16");
+    assert_eq!(spec_sp.half_mask(0), 0xC);
+    assert_eq!(spec_sp.used_dwords_mask(0), 0xC);
+    let w_sp = spec_sp.to_gfx10_param_widths().expect("pack split");
+    assert_eq!(w_sp.primary_location(0), 0);
+    assert_eq!(w_sp.split_location(0), Some(1));
+
+    // 3. Mixed f16/f32 in the same row (ch0 f16, ch1 f32, ch2 f16) splits cleanly.
+    let mut mixed = Vec::new();
+    mixed.extend_from_slice(&enc_interp_p1ll_f16(4, 0, 0, 0));
+    mixed.extend_from_slice(&enc_interp_p2_f16(4, 1, 0, 0, 4));
+    mixed.push(enc_interp_p1_f32(5, 0, 0, 1));
+    mixed.push(enc_interp_p2_f32(5, 1, 0, 1));
+    mixed.extend_from_slice(&enc_interp_p1ll_f16(6, 0, 0, 2));
+    mixed.extend_from_slice(&enc_interp_p2_f16(6, 1, 0, 2, 6));
+    mixed.push(S_ENDPGM);
+    let spec_mix = infer(&mixed, ShaderStage::Fragment).expect("mixed f16/f32 row");
+    assert_eq!(spec_mix.half_mask(0), 0x5);
+    assert_eq!(spec_mix.used_dwords_mask(0), 0x7);
+    let w_mix = spec_mix.to_gfx10_param_widths().expect("pack mixed");
+    assert_eq!(w_mix.primary_location(0), 0);
+    assert_eq!(w_mix.split_location(0), Some(1));
+    assert!(check_param_link(&w_mix, &w_mix, &[0]).is_ok());
+
+    // 4. v_interp_p1lv_f16 marks channel half, and v_interp_mov_f32 on same channel does NOT conflict.
+    let mut mov_ok = Vec::new();
+    mov_ok.extend_from_slice(&enc_interp_p1lv_f16(4, 0, 1, 0, 2, 0));
+    mov_ok.push(enc_interp_mov_f32(5, 1, 0));
+    mov_ok.push(S_ENDPGM);
+    let spec_mov = infer(&mov_ok, ShaderStage::Fragment).expect("p1lv + mov same channel");
+    assert_eq!(spec_mov.half_mask(1), 0x1);
+    assert_eq!(spec_mov.used_dwords_mask(1), 0x1);
+
+    // 5. Same-channel f16/f32 conflict fails closed in both orders.
+    let mut conflict_a = Vec::new();
+    conflict_a.extend_from_slice(&enc_interp_p1ll_f16(4, 0, 0, 1));
+    conflict_a.push(enc_interp_p1_f32(5, 0, 0, 1));
+    conflict_a.push(S_ENDPGM);
+    assert!(matches!(
+        infer(&conflict_a, ShaderStage::Fragment),
+        Err(ShaderBridgeError::Unsupported(_))
+    ));
+    let mut conflict_b = Vec::new();
+    conflict_b.push(enc_interp_p2_f32(5, 1, 0, 1));
+    conflict_b.extend_from_slice(&enc_interp_p2_f16(4, 1, 0, 1, 4));
+    conflict_b.push(S_ENDPGM);
+    assert!(matches!(
+        infer(&conflict_b, ShaderStage::Fragment),
+        Err(ShaderBridgeError::Unsupported(_))
+    ));
+
+    // 6. All-f32 shaders stay on ParamWidths::default().
+    let all_f32 = [
+        enc_interp_p1_f32(4, 0, 0, 0),
+        enc_interp_p2_f32(4, 1, 0, 0),
+        enc_interp_mov_f32(5, 3, 2),
+        S_ENDPGM,
+    ];
+    let spec_f32 = infer(&all_f32, ShaderStage::Fragment).expect("all f32");
+    assert!(!spec_f32.has_half());
+    assert_eq!(
+        spec_f32.to_gfx10_param_widths().expect("default widths"),
+        ParamWidths::default()
+    );
+
+    // 7. >32 Vulkan locations fails closed cleanly.
+    let mut rows: Vec<(u8, u8, u8)> = (0..32u8).map(|r| (r, 0, 0x1)).collect();
+    rows[0] = (0, 0xF, 0xF); // split -> 33 total locations
+    let over_limit = ParamWidthsSpec::from_rows(rows).expect("valid row masks");
+    assert!(matches!(
+        over_limit.to_gfx10_param_widths(),
+        Err(ShaderBridgeError::Gfx10Spv(_))
+    ));
+}
+
+#[test]
+fn param_widths_vs_ps_pairing_end_to_end_and_cache_isolation() {
+    use crate::dxbc::parse_dxbc_container;
+    use crate::shader::ShaderCache;
+    use gfx10_spv::spirv::check_param_link;
+
+    let v_mov_imm = |dst: u32, imm: u32| -> u32 { 0x7E00_0200 | (dst << 17) | (128 + imm) };
+
+    // VS: exports pos0, compr param0 (dword 0 half), and plain f32 param2 (after gap row 1).
+    let mut vs_isa = vec![v_mov_imm(4, 0), v_mov_imm(5, 1)];
+    vs_isa.extend_from_slice(&enc_exp(32 + 0, 0b0011, true, false, [4, 4, 0, 0]));
+    vs_isa.extend_from_slice(&enc_exp(32 + 2, 0b0001, false, false, [5, 0, 0, 0]));
+    vs_isa.extend_from_slice(&enc_exp(12, 0xF, false, true, [4, 4, 4, 4]));
+    vs_isa.push(S_ENDPGM);
+    let (vs_dxbc, _) = build_synthetic_nobc_dxbc(ShaderStage::Vertex, &vs_isa, &[], &[]);
+
+    // PS: reads attr0.x (f16) and attr2.x (f32).
+    let mut ps_isa = Vec::new();
+    ps_isa.extend_from_slice(&enc_interp_p1ll_f16(4, 0, 0, 0));
+    ps_isa.extend_from_slice(&enc_interp_p2_f16(4, 1, 0, 0, 4));
+    ps_isa.push(enc_interp_p1_f32(5, 0, 2, 0));
+    ps_isa.push(enc_interp_p2_f32(5, 1, 2, 0));
+    ps_isa.extend_from_slice(&enc_exp(0, 0xF, false, true, [4, 5, 5, 5]));
+    ps_isa.push(S_ENDPGM);
+    let (ps_dxbc, _) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &ps_isa,
+        &[],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+
+    let ps_c = parse_dxbc_container(&ps_dxbc).expect("parse ps");
+    let ps_res = compile_nobc_fssm_to_spirv_with_options_meta(
+        &ps_c,
+        ps_c.dxil_bytes.unwrap(),
+        ShaderStage::Fragment,
+        None,
+        ShaderCompileOptions::default(),
+    )
+    .expect("compile f16 ps");
+    validate_spirv_if_available(&ps_res.words);
+    let ps_pw = ps_res.param_widths.expect("ps param widths known");
+    assert_eq!(ps_pw.half_mask(0), 0x1);
+    assert_eq!(ps_pw.half_mask(2), 0x0);
+
+    let vs_c = parse_dxbc_container(&vs_dxbc).expect("parse vs");
+    let vs_res = compile_nobc_fssm_to_spirv_with_options_meta(
+        &vs_c,
+        vs_c.dxil_bytes.unwrap(),
+        ShaderStage::Vertex,
+        None,
+        ShaderCompileOptions {
+            param_widths: Some(ps_pw),
+            ..ShaderCompileOptions::default()
+        },
+    )
+    .expect("compile paired vs");
+    validate_spirv_if_available(&vs_res.words);
+    let vs_pw = vs_res.param_widths.expect("vs param widths known");
+    let ps_gfx = ps_pw.to_gfx10_param_widths().expect("ps gfx widths");
+    let vs_gfx = vs_pw.to_gfx10_param_widths().expect("vs gfx widths");
+    assert_eq!(ps_gfx, vs_gfx);
+    assert!(check_param_link(&vs_gfx, &ps_gfx, &[0, 2]).is_ok());
+    // StorageClass Output = 3, Input = 1.
+    assert_eq!(collect_spirv_io_locations(&vs_res.words, 3), vec![0, 1]);
+    assert_eq!(collect_spirv_io_locations(&ps_res.words, 1), vec![0, 1]);
+
+    // Cache-key isolation: differing ParamWidthsSpec values on identical VS bytecode
+    // create distinct entries, while default/all-f32 specs share the legacy key.
+    let cache = ShaderCache::new();
+    let k_none = cache
+        .get_or_compile_with_root_options_and_budget(
+            &vs_dxbc,
+            ShaderStage::Vertex,
+            None,
+            ShaderCompileOptions::default(),
+            0,
+        )
+        .expect("vs none");
+    assert!(!k_none.cache_hit);
+    let all_f32_spec = ParamWidthsSpec::from_rows([(0, 0, 0xF)]).unwrap();
+    let k_f32 = cache
+        .get_or_compile_with_root_options_and_budget(
+            &vs_dxbc,
+            ShaderStage::Vertex,
+            None,
+            ShaderCompileOptions {
+                param_widths: Some(all_f32_spec),
+                ..ShaderCompileOptions::default()
+            },
+            0,
+        )
+        .expect("vs all-f32 hits legacy key");
+    assert!(
+        k_f32.cache_hit,
+        "all-f32 spec must preserve legacy cache key"
+    );
+
+    let spec_a = ParamWidthsSpec::from_rows([(0, 0x1, 0x1), (2, 0x0, 0x1)]).unwrap();
+    let spec_b = ParamWidthsSpec::from_rows([(0, 0x1, 0x1), (1, 0x0, 0x1), (2, 0x0, 0x1)]).unwrap(); // shifts row 2 to loc 2!
+    let mut spec_a_dirty = spec_a;
+    spec_a_dirty.rows[10] = 0xFF; // unused row byte ignored by canonicalized()
+
+    let res_a = cache
+        .get_or_compile_with_root_options_and_budget(
+            &vs_dxbc,
+            ShaderStage::Vertex,
+            None,
+            ShaderCompileOptions {
+                param_widths: Some(spec_a),
+                ..ShaderCompileOptions::default()
+            },
+            0,
+        )
+        .expect("vs spec_a");
+    let res_a_dirty = cache
+        .get_or_compile_with_root_options_and_budget(
+            &vs_dxbc,
+            ShaderStage::Vertex,
+            None,
+            ShaderCompileOptions {
+                param_widths: Some(spec_a_dirty),
+                ..ShaderCompileOptions::default()
+            },
+            0,
+        )
+        .expect("vs spec_a_dirty hits canonical key");
+    let res_b = cache
+        .get_or_compile_with_root_options_and_budget(
+            &vs_dxbc,
+            ShaderStage::Vertex,
+            None,
+            ShaderCompileOptions {
+                param_widths: Some(spec_b),
+                ..ShaderCompileOptions::default()
+            },
+            0,
+        )
+        .expect("vs spec_b");
+    assert!(!res_a.cache_hit);
+    assert!(res_a_dirty.cache_hit);
+    assert!(!res_b.cache_hit);
+    assert_eq!(cache.len(), 3);
+    assert_eq!(collect_spirv_io_locations(&res_a.words, 3), vec![0, 1]);
+    assert_eq!(collect_spirv_io_locations(&res_b.words, 3), vec![0, 2]);
+}

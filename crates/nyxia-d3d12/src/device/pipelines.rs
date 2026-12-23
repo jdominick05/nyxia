@@ -11,7 +11,7 @@ use crate::pipeline::{
     parse_compute_spirv_meta_with_roots,
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, RootParamMeta, new_root_signature};
-use crate::shader::{InlineStaticSampler, ShaderCompileOptions};
+use crate::shader::{InlineStaticSampler, ParamWidthsSpec, ShaderCompileOptions};
 use crate::trace::{
     PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoStreamRejectDetail, PsoTraceStage,
     classify_host_pipeline_error, classify_shader_bridge_error, d3d12_trace_enabled,
@@ -1082,9 +1082,24 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             "inline_sampler_offset_overflow",
         );
     };
+    let ps_pw = match (&ps_compiled, ps_bytes) {
+        (Some(c), Some(bytes)) => match c.param_widths {
+            Some(pw) => pw,
+            None => match crate::dxbc::infer_dxbc_param_widths(bytes, ShaderStage::Fragment) {
+                Ok(pw) => pw,
+                Err(err) => {
+                    let (_, error) = classify_shader_bridge_error(&err);
+                    return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, error);
+                }
+            },
+        },
+        _ => ParamWidthsSpec::default(),
+    };
+    let ps_for_vs_pw = ps_pw.has_half().then_some(ps_pw);
     let vs_opts = ShaderCompileOptions {
         force_sampler_table: ps_has_table,
         inline_sampler_base_offset: Some(vs_base_offset),
+        param_widths: ps_for_vs_pw,
     };
     let vs_started = trace_on.then(std::time::Instant::now);
     let vs_compiled = match dev
@@ -1172,14 +1187,38 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         );
     }
 
+    let vs_effective_pw = match vs_compiled.param_widths {
+        Some(pw) => pw,
+        None => match crate::dxbc::infer_dxbc_param_widths(vs_bytes, ShaderStage::Vertex) {
+            Ok(vs_own) => ps_for_vs_pw.map_or(vs_own, |paired| paired.merge(vs_own)),
+            Err(err) => {
+                let (_, error) = classify_shader_bridge_error(&err);
+                return xbox_unavailable_or_fail(dev, PsoTraceStage::Vertex, ordinal, error);
+            }
+        },
+    };
+    let retry_force_sampler = !ps_has_table && !vs_compiled.inline_static_samplers.is_empty();
+    let retry_param_widths = if ps_bytes.is_some() && vs_effective_pw.has_half() {
+        let merged_pw = ps_pw.merge(vs_effective_pw);
+        let ps_gfx_pw = ps_pw.to_gfx10_param_widths();
+        let merged_gfx_pw = merged_pw.to_gfx10_param_widths();
+        match (ps_gfx_pw, merged_gfx_pw) {
+            (Ok(a), Ok(b)) if a != b => Some(merged_pw),
+            (Err(_), _) | (_, Err(_)) => Some(merged_pw),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     if let Some(ps_bytes) = ps_bytes
-        && !ps_has_table
-        && !vs_compiled.inline_static_samplers.is_empty()
+        && (retry_force_sampler || retry_param_widths.is_some())
     {
         let ps_retry_started = trace_on.then(std::time::Instant::now);
         let ps_retry_opts = ShaderCompileOptions {
-            force_sampler_table: true,
+            force_sampler_table: ps_has_table || retry_force_sampler,
             inline_sampler_base_offset: None,
+            param_widths: retry_param_widths,
         };
         let compiled = match dev
             .state
@@ -3065,5 +3104,422 @@ mod tests {
         // dword 0 (u32), align->4 dword 4 (uvec4), dword 8 (one coalesced uvec2 for non-empty
         // table; empty table emits none), dword 10 (sampler table uvec2).
         assert_eq!(offsets, vec![(0, 0), (1, 16), (2, 32), (3, 40)]);
+    }
+
+    #[test]
+    fn param_widths_pipeline_pairing_via_mock_host_and_depth_only() {
+        use crate::device::create_device_with_callbacks_and_origin;
+        use crate::nobc_fssm::{
+            FSSM_MAGIC, FSSM_MIN_HEADER_BYTES, FSSM_VERSION, NOBC_MAGIC, S_ENDPGM, XBCH_MAGIC,
+            XBCH_VERSION,
+        };
+        use crate::types::DXGI_FORMAT_D32_FLOAT;
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write as _;
+
+        let build_sig = |elems: &[(&str, u32, u32, u32, u8, u8)]| -> Vec<u8> {
+            let header_size = 8 + elems.len() * 24;
+            let mut strings = Vec::new();
+            let mut entries = Vec::with_capacity(elems.len() * 24);
+            for &(name, sem_idx, sv_type, reg, mask, rw_mask) in elems {
+                let name_off = (header_size + strings.len()) as u32;
+                strings.extend_from_slice(name.as_bytes());
+                strings.push(0);
+                entries.extend_from_slice(&name_off.to_le_bytes());
+                entries.extend_from_slice(&sem_idx.to_le_bytes());
+                entries.extend_from_slice(&sv_type.to_le_bytes());
+                entries.extend_from_slice(&0u32.to_le_bytes());
+                entries.extend_from_slice(&reg.to_le_bytes());
+                entries.push(mask);
+                entries.push(rw_mask);
+                entries.extend_from_slice(&[0u8; 2]);
+            }
+            let mut chunk = Vec::with_capacity(header_size + strings.len());
+            chunk.extend_from_slice(&(elems.len() as u32).to_le_bytes());
+            chunk.extend_from_slice(&8u32.to_le_bytes());
+            chunk.extend_from_slice(&entries);
+            chunk.extend_from_slice(&strings);
+            chunk
+        };
+
+        let build_dxbc = |stage: ShaderStage,
+                          isa_words: &[u32],
+                          osg1: &[(&str, u32, u32, u32, u8, u8)]|
+         -> Vec<u8> {
+            let isa: Vec<u8> = isa_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let code_off = FSSM_MIN_HEADER_BYTES;
+            let code_end = code_off + isa.len();
+            let mut fssm = vec![0u8; code_end];
+            fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+            fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+            fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
+            fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+            fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+            fssm[0xC8..0xCC].copy_from_slice(&(isa.len() as u32).to_le_bytes());
+            fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+            fssm[code_off..code_end].copy_from_slice(&isa);
+
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&fssm).expect("zlib write");
+            let zlib = enc.finish().expect("zlib finish");
+            let mut dxil = Vec::new();
+            let stage_type: u32 = match stage {
+                ShaderStage::Vertex => 1,
+                ShaderStage::Fragment => 0,
+                _ => 5,
+            };
+            let program_version = (stage_type << 16) | (6u32 << 4);
+            let total_dxil_len = 24 + NOBC_MAGIC.len() + 0x18 + zlib.len();
+            dxil.extend_from_slice(&program_version.to_le_bytes());
+            dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+            dxil.extend_from_slice(b"DXIL");
+            dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+            dxil.extend_from_slice(&16u32.to_le_bytes());
+            dxil.extend_from_slice(&(NOBC_MAGIC.len() as u32).to_le_bytes());
+            dxil.extend_from_slice(&NOBC_MAGIC);
+            dxil.extend_from_slice(&XBCH_MAGIC);
+            dxil.extend_from_slice(&XBCH_VERSION.to_le_bytes());
+            dxil.extend_from_slice(&(zlib.len() as u32).to_le_bytes());
+            dxil.extend_from_slice(&0u32.to_le_bytes());
+            dxil.extend_from_slice(&(fssm.len() as u32).to_le_bytes());
+            dxil.extend_from_slice(&0u32.to_le_bytes());
+            dxil.extend_from_slice(&zlib);
+            dxil.resize(total_dxil_len.div_ceil(4) * 4, 0);
+
+            let osgn = build_sig(osg1);
+            let mut owned_chunks: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
+            if !osg1.is_empty() {
+                owned_chunks.push((b"OSG1", osgn));
+            }
+            owned_chunks.push((b"DXIL", dxil));
+            let hdr_size = 32 + owned_chunks.len() * 4;
+            let mut body = Vec::new();
+            let mut offsets = Vec::new();
+            for (tag, data) in &owned_chunks {
+                offsets.push((hdr_size + body.len()) as u32);
+                body.extend_from_slice(*tag);
+                body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                body.extend_from_slice(data);
+            }
+            let mut dxbc = Vec::with_capacity(hdr_size + body.len());
+            dxbc.extend_from_slice(b"DXBC");
+            dxbc.extend_from_slice(&[0u8; 16]);
+            dxbc.extend_from_slice(&1u32.to_le_bytes());
+            dxbc.extend_from_slice(&((hdr_size + body.len()) as u32).to_le_bytes());
+            dxbc.extend_from_slice(&(owned_chunks.len() as u32).to_le_bytes());
+            for off in offsets {
+                dxbc.extend_from_slice(&off.to_le_bytes());
+            }
+            dxbc.extend_from_slice(&body);
+            dxbc
+        };
+
+        let collect_locs = |words: &[u32], storage_class: u32| -> Vec<u32> {
+            let mut vars = HashSet::new();
+            let mut locs = Vec::new();
+            let mut i = 5usize;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = words[i] & 0xFFFF;
+                if op == 59 && wc >= 4 && words[i + 3] == storage_class {
+                    vars.insert(words[i + 2]);
+                }
+                i += wc.max(1);
+            }
+            i = 5;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = words[i] & 0xFFFF;
+                if op == 71 && wc >= 4 && words[i + 2] == 30 && vars.contains(&words[i + 1]) {
+                    locs.push(words[i + 3]);
+                }
+                i += wc.max(1);
+            }
+            locs.sort_unstable();
+            locs.dedup();
+            locs
+        };
+
+        let enc_p1ll_f16 = |dst: u32, i_reg: u32, row: u32, chan: u32| -> [u32; 2] {
+            [
+                0xD742_0000 | dst,
+                (row | (chan << 6)) | ((256 + i_reg) << 9),
+            ]
+        };
+        let enc_p2_f16 = |dst: u32, j_reg: u32, row: u32, chan: u32, p1: u32| -> [u32; 2] {
+            [
+                0xD75A_0000 | dst,
+                (row | (chan << 6)) | ((256 + j_reg) << 9) | ((256 + p1) << 18),
+            ]
+        };
+        let enc_p1_f32 = |dst: u32, i_reg: u32, row: u32, chan: u32| -> u32 {
+            0xC800_0000 | (dst << 18) | (row << 10) | (chan << 8) | i_reg
+        };
+        let enc_p2_f32 = |dst: u32, j_reg: u32, row: u32, chan: u32| -> u32 {
+            0xC801_0000 | (dst << 18) | (row << 10) | (chan << 8) | j_reg
+        };
+        let enc_mov_f32 = |dst: u32, row: u32, chan: u32| -> u32 {
+            0xC802_0000 | (dst << 18) | (row << 10) | (chan << 8) | 2
+        };
+        let enc_exp = |target: u32, en: u32, compr: bool, done: bool, v: [u32; 4]| -> [u32; 2] {
+            [
+                0xF800_0000
+                    | (u32::from(done) << 11)
+                    | (u32::from(compr) << 10)
+                    | (target << 4)
+                    | en,
+                v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24),
+            ]
+        };
+        let v_mov_imm = |dst: u32, imm: u32| -> u32 { 0x7E00_0200 | (dst << 17) | (128 + imm) };
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let dev = create_device_with_callbacks_and_origin(
+            host,
+            None,
+            None,
+            None,
+            None,
+            None,
+            DeviceOrigin::Windows,
+        );
+        let dvt = unsafe { &*dev.vtbl };
+        let nyrs = NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+        };
+        let encoded_rs = nyrs.encode();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_root_signature)(
+                    dev.as_void_ptr(),
+                    0,
+                    encoded_rs.as_ptr() as *const c_void,
+                    encoded_rs.len(),
+                    &IID_ID3D12ROOT_SIGNATURE,
+                    &mut rs_ptr,
+                )
+            },
+            S_OK
+        );
+        let make_gfx_desc = |rs: *mut c_void, vs: &[u8], ps: Option<&[u8]>, depth_only: bool| {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                root_signature: rs,
+                vs: D3D12_SHADER_BYTECODE {
+                    shader_bytecode: vs.as_ptr() as *const c_void,
+                    byte_length: vs.len(),
+                },
+                ps: match ps {
+                    Some(b) => D3D12_SHADER_BYTECODE {
+                        shader_bytecode: b.as_ptr() as *const c_void,
+                        byte_length: b.len(),
+                    },
+                    None => D3D12_SHADER_BYTECODE {
+                        shader_bytecode: std::ptr::null(),
+                        byte_length: 0,
+                    },
+                },
+                blend_state: D3D12_BLEND_DESC::default(),
+                sample_mask: u32::MAX,
+                rasterizer_state: D3D12_RASTERIZER_DESC::default(),
+                depth_stencil_state: D3D12_DEPTH_STENCIL_DESC::default(),
+                input_layout: D3D12_INPUT_LAYOUT_DESC {
+                    input_element_descs: std::ptr::null(),
+                    num_elements: 0,
+                },
+                primitive_topology_type: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                num_render_targets: u32::from(!depth_only),
+                rtv_formats: if depth_only {
+                    [DXGI_FORMAT_UNKNOWN; 8]
+                } else {
+                    [DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 0, 0, 0, 0, 0, 0]
+                },
+                dsv_format: if depth_only {
+                    DXGI_FORMAT_D32_FLOAT
+                } else {
+                    DXGI_FORMAT_UNKNOWN
+                },
+                sample_desc: DXGI_SAMPLE_DESC {
+                    count: 1,
+                    quality: 0,
+                },
+                node_mask: 0,
+                flags: 0,
+            }
+        };
+
+        // Case A: PS reads attr0.x (f16) and attr2.x (f32), while VS exports all 4 dwords of param0
+        // (splitting param0 across loc 0 & loc 1) and param2 (shifting it to loc 2).
+        let mut vs_split_isa = vec![v_mov_imm(4, 0), v_mov_imm(5, 1)];
+        vs_split_isa.extend_from_slice(&enc_exp(32 + 0, 0xF, false, false, [4, 4, 4, 4]));
+        vs_split_isa.extend_from_slice(&enc_exp(32 + 2, 0x1, false, false, [5, 0, 0, 0]));
+        vs_split_isa.extend_from_slice(&enc_exp(12, 0xF, false, true, [4, 4, 4, 4]));
+        vs_split_isa.push(S_ENDPGM);
+        let vs_split_dxbc = build_dxbc(ShaderStage::Vertex, &vs_split_isa, &[]);
+
+        let mut ps_split_isa = Vec::new();
+        ps_split_isa.extend_from_slice(&enc_p1ll_f16(4, 0, 0, 0));
+        ps_split_isa.extend_from_slice(&enc_p2_f16(4, 1, 0, 0, 4));
+        ps_split_isa.push(enc_p1_f32(5, 0, 2, 0));
+        ps_split_isa.push(enc_p2_f32(5, 1, 2, 0));
+        ps_split_isa.extend_from_slice(&enc_exp(0, 0xF, false, true, [4, 5, 5, 5]));
+        ps_split_isa.push(S_ENDPGM);
+        let ps_split_dxbc = build_dxbc(
+            ShaderStage::Fragment,
+            &ps_split_isa,
+            &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+        );
+
+        let desc_a = make_gfx_desc(rs_ptr, &vs_split_dxbc, Some(&ps_split_dxbc), false);
+        let pso_a = unsafe { create_graphics_pipeline_state_object_with_budget(&dev, &desc_a, 0) }
+            .expect("paired split PSO succeeds");
+        let PipelineKind::Graphics(tmpl_a) = &pso_a.state.kind else {
+            panic!("expected graphics pipeline");
+        };
+        assert_eq!(collect_locs(&tmpl_a.vs_words, 3), vec![0, 1, 2]);
+        assert_eq!(collect_locs(&tmpl_a.ps_words, 1), vec![0, 2]);
+
+        // Case B: PS uses flat v_interp_mov_f32 on attr0.x (looks all-f32 standalone),
+        // while VS exports param0 with `compr` (half). Pairing retries PS with half_mask = 0x1.
+        let mut vs_compr_isa = vec![v_mov_imm(4, 0)];
+        vs_compr_isa.extend_from_slice(&enc_exp(32 + 0, 0b0011, true, false, [4, 4, 0, 0]));
+        vs_compr_isa.extend_from_slice(&enc_exp(12, 0xF, false, true, [4, 4, 4, 4]));
+        vs_compr_isa.push(S_ENDPGM);
+        let vs_compr_dxbc = build_dxbc(ShaderStage::Vertex, &vs_compr_isa, &[]);
+
+        let mut ps_mov_isa = vec![enc_mov_f32(4, 0, 0)];
+        ps_mov_isa.extend_from_slice(&enc_exp(0, 0xF, false, true, [4, 4, 4, 4]));
+        ps_mov_isa.push(S_ENDPGM);
+        let ps_mov_dxbc = build_dxbc(
+            ShaderStage::Fragment,
+            &ps_mov_isa,
+            &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+        );
+
+        let desc_b = make_gfx_desc(rs_ptr, &vs_compr_dxbc, Some(&ps_mov_dxbc), false);
+        let pso_b = unsafe { create_graphics_pipeline_state_object_with_budget(&dev, &desc_b, 0) }
+            .expect("compr VS + flat mov PS PSO succeeds");
+        let PipelineKind::Graphics(tmpl_b) = &pso_b.state.kind else {
+            panic!("expected graphics pipeline");
+        };
+        assert_eq!(collect_locs(&tmpl_b.vs_words, 3), vec![0]);
+        assert_eq!(collect_locs(&tmpl_b.ps_words, 1), vec![0]);
+        let ps_mov_standalone = dev
+            .state
+            .shader_cache
+            .get_or_compile_with_root_options_and_budget(
+                &ps_mov_dxbc,
+                ShaderStage::Fragment,
+                Some(&nyrs),
+                ShaderCompileOptions::default(),
+                0,
+            )
+            .expect("standalone mov ps");
+        assert_ne!(
+            tmpl_b.ps_words.as_slice(),
+            ps_mov_standalone.words.as_slice()
+        );
+
+        // Case C: VS compr export + PS v_interp_p1_f32/p2_f32 on same channel fails closed.
+        let mut ps_f32_conflict_isa = vec![enc_p1_f32(4, 0, 0, 0), enc_p2_f32(4, 1, 0, 0)];
+        ps_f32_conflict_isa.extend_from_slice(&enc_exp(0, 0xF, false, true, [4, 4, 4, 4]));
+        ps_f32_conflict_isa.push(S_ENDPGM);
+        let ps_f32_conflict_dxbc = build_dxbc(
+            ShaderStage::Fragment,
+            &ps_f32_conflict_isa,
+            &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+        );
+        let desc_conflict =
+            make_gfx_desc(rs_ptr, &vs_compr_dxbc, Some(&ps_f32_conflict_dxbc), false);
+        assert!(
+            unsafe { create_graphics_pipeline_state_object_with_budget(&dev, &desc_conflict, 0) }
+                .is_err(),
+            "VS compr export + PS f32 interp on same channel must fail closed"
+        );
+
+        // Case D: Depth-only PSO (`ps == None`) with VS compr export stays unaffected.
+        let desc_depth = make_gfx_desc(rs_ptr, &vs_compr_dxbc, None, true);
+        let pso_depth =
+            unsafe { create_graphics_pipeline_state_object_with_budget(&dev, &desc_depth, 0) }
+                .expect("depth-only PSO with compr VS succeeds");
+        assert!(matches!(pso_depth.state.kind, PipelineKind::Graphics(_)));
+
+        // Case E: Disk-cache reload simulation (`param_widths: None` under default key)
+        // still triggers infer_dxbc_param_widths fallback and pairs VS/PS identically.
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&ps_split_dxbc);
+        hasher.update(&nyrs.encode());
+        let ps_key = (*hasher.finalize().as_bytes(), 1u8);
+        let ps_initial = dev
+            .state
+            .shader_cache
+            .get_or_compile_with_root_options_and_budget(
+                &ps_split_dxbc,
+                ShaderStage::Fragment,
+                Some(&nyrs),
+                ShaderCompileOptions::default(),
+                0,
+            )
+            .expect("prime ps");
+        let reloaded_cache = crate::shader::ShaderCache::from_loaded_entries(
+            std::iter::once((
+                ps_key,
+                crate::shader::CachedShaderEntry::Compiled {
+                    words: ps_initial.words,
+                    required_subgroup_size: ps_initial.required_subgroup_size,
+                    inline_static_samplers: ps_initial.inline_static_samplers,
+                    param_widths: None,
+                },
+            ))
+            .collect(),
+            1,
+            0,
+            0,
+        );
+        let reloaded_dev = crate::device::create_device_with_callbacks_and_origin_and_shader_cache(
+            Arc::new(MockHost::new()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Arc::new(reloaded_cache)),
+            None,
+            DeviceOrigin::Windows,
+        );
+        let r_dvt = unsafe { &*reloaded_dev.vtbl };
+        let mut r_rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (r_dvt.create_root_signature)(
+                    reloaded_dev.as_void_ptr(),
+                    0,
+                    encoded_rs.as_ptr() as *const c_void,
+                    encoded_rs.len(),
+                    &IID_ID3D12ROOT_SIGNATURE,
+                    &mut r_rs_ptr,
+                )
+            },
+            S_OK
+        );
+        let desc_reloaded = make_gfx_desc(r_rs_ptr, &vs_split_dxbc, Some(&ps_split_dxbc), false);
+        let pso_reloaded = unsafe {
+            create_graphics_pipeline_state_object_with_budget(&reloaded_dev, &desc_reloaded, 0)
+        }
+        .expect("reloaded v3 disk-cache PSO pairs cleanly");
+        let PipelineKind::Graphics(tmpl_r) = &pso_reloaded.state.kind else {
+            panic!("expected graphics pipeline");
+        };
+        assert_eq!(collect_locs(&tmpl_r.vs_words, 3), vec![0, 1, 2]);
+        assert_eq!(collect_locs(&tmpl_r.ps_words, 1), vec![0, 2]);
+
+        unsafe {
+            let rs_vt = &*(*(rs_ptr as *const ID3D12RootSignature)).vtbl;
+            (rs_vt.unknown.release)(rs_ptr);
+            let rrs_vt = &*(*(r_rs_ptr as *const ID3D12RootSignature)).vtbl;
+            (rrs_vt.unknown.release)(r_rs_ptr);
+        }
     }
 }

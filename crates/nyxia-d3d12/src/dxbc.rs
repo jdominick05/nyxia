@@ -845,6 +845,25 @@ pub fn compile_dxbc_to_spirv_with_root_meta(
     )
 }
 
+/// Infer the canonical [`crate::shader::ParamWidthsSpec`] for a DXBC shader
+/// container carrying an `NOBC`/`FSSM` payload without running IR build or
+/// SPIR-V emission. Non-`NOBC` containers return `ParamWidthsSpec::default()`.
+pub(crate) fn infer_dxbc_param_widths(
+    bytes: &[u8],
+    expected_stage: ShaderStage,
+) -> Result<crate::shader::ParamWidthsSpec, ShaderBridgeError> {
+    if bytes.len() < 4 || bytes[..4] != DXBC_MAGIC {
+        return Ok(crate::shader::ParamWidthsSpec::default());
+    }
+    let container = parse_dxbc_container(bytes)?;
+    if let Some(dxil_bytes) = container.dxil_bytes
+        && crate::nobc_fssm::is_nobc_dxil(dxil_bytes)
+    {
+        return crate::nobc_fssm::infer_nobc_fssm_param_widths(dxil_bytes, expected_stage);
+    }
+    Ok(crate::shader::ParamWidthsSpec::default())
+}
+
 /// Compile a DXBC (`b"DXBC"`) shader container into Vulkan 1.3 SPIR-V 1.6 words
 /// and optional required subgroup size / inline static sampler metadata using an
 /// explicit [`NyrsRootSignature`] and [`crate::shader::ShaderCompileOptions`].
