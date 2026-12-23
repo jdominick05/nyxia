@@ -1395,8 +1395,9 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
 
     // Compile all five real-translator compute shaders through `CreateComputePipelineState`:
     // 1. Real DXIL rooted UAV compute shader (`fill_cs_6_0.dxil`, LocalSize [8, 8, 1]):
-    //    `uses_unrooted_bda == false` (host-rooted root UAV), `uses_unbounded_psb_bitcast == true`
-    //    (until #713 adds `vsharp[2]` bounds checks to `src/dxil/emit/`).
+    //    `uses_unrooted_bda == false` (host-rooted root UAV), and since #715/#725 every
+    //    `OpBitcast -> PhysicalStorageBuffer` is guarded by an exact `vsharp[2]` bounds check,
+    //    so `uses_unbounded_psb_bitcast == false` and it executes on Xbox command lists.
     let dxil_non_bda_pso = create_pso(FILL_CS_DXIL);
     // 2. Real SM5-DXBC non-BDA compute shader (LocalSize [8, 8, 1])
     let sm5_bytes = build_sm5_non_bda_compute_dxbc();
@@ -1463,9 +1464,8 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
         (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 1, inline_cbv as u64);
 
         // 1. Real DXIL (`fill_cs_6_0.dxil`, LocalSize [8, 8, 1]) is rooted (`!uses_unrooted_bda`)
-        //    but emits unbounds-checked `OpBitcast -> PhysicalStorageBuffer` until #713 adds
-        //    `vsharp[2]` bounds checks in `src/dxil/emit/`, so Xbox guards it under the distinct
-        //    `unbounded_psb_bitcast_dispatches_skipped` counter (never `inline_va_dispatches_skipped`).
+        //    and all `OpBitcast -> PhysicalStorageBuffer` sites are `#715`-bounds-checked
+        //    (`!uses_unbounded_psb_bitcast` per #725): (24, 9, 1) -> (3, 2, 1) executes on Xbox.
         (xvt.set_pipeline_state)(cl_ptr, dxil_non_bda_pso);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 24, 9, 1, 0x8020);
 
@@ -1496,12 +1496,13 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
         "all three genuine unrooted-BDA dispatches must be skipped under inline_va_dispatches_skipped"
     );
     assert_eq!(
-        delta.unbounded_psb_bitcast_dispatches_skipped, 1,
-        "rooted DXIL shader with unbounds-checked OpBitcast -> PSB must be skipped under unbounded_psb_bitcast_dispatches_skipped on Xbox"
+        delta.unbounded_psb_bitcast_dispatches_skipped, 0,
+        "rooted #715-bounds-checked DXIL shader must clear uses_unbounded_psb_bitcast and execute on Xbox"
     );
     assert_eq!(
         *host_impl.dispatches.lock().unwrap(),
         vec![
+            DispatchArgs::new(3, 2, 1), // post-slot-148 DXIL #715-bounds-checked (Xbox)
             DispatchArgs::new(2, 2, 1), // post-slot-148 SM5-DXBC non-BDA
             DispatchArgs::new(3, 1, 1), // post-slot-148 gfx10-spv non-BDA
         ]
@@ -1541,11 +1542,12 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
     assert_eq!(delta_after_desktop.inline_va_dispatches_skipped, 3);
     assert_eq!(
         delta_after_desktop.unbounded_psb_bitcast_dispatches_skipped,
-        1
+        0
     );
     assert_eq!(
         *host_impl.dispatches.lock().unwrap(),
         vec![
+            DispatchArgs::new(3, 2, 1), // post-slot-148 DXIL #715-bounds-checked (Xbox)
             DispatchArgs::new(2, 2, 1), // post-slot-148 SM5-DXBC non-BDA (Xbox)
             DispatchArgs::new(3, 1, 1), // post-slot-148 gfx10-spv non-BDA (Xbox)
             DispatchArgs::new(3, 2, 1), // DXIL compute pass-through (Desktop)
