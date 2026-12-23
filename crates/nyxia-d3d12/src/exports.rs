@@ -457,7 +457,7 @@ fn create_runtime_device(
             })
         });
 
-    create_device_with_callbacks_and_origin_and_shader_cache(
+    let dev = create_device_with_callbacks_and_origin_and_shader_cache(
         Arc::clone(&ctx.host),
         fence_signaler,
         ctx.virtual_allocation_query.clone(),
@@ -467,7 +467,20 @@ fn create_runtime_device(
         ctx.shader_cache.clone(),
         ctx.backing_alias_resolver.clone(),
         device_origin,
-    )
+    );
+    let pacer_weak = Arc::downgrade(&dev.state.frame_pacer);
+    let stop_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let Some(pacer) = pacer_weak.upgrade() {
+            pacer.request_stop();
+        }
+    });
+    ctx.frame_sink
+        .register_stop_listener(Arc::downgrade(&stop_hook));
+    *dev.state
+        .frame_pacer_stop_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(stop_hook);
+    dev
 }
 
 nyxia_guest_fn! {

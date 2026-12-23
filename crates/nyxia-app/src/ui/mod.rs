@@ -80,6 +80,7 @@ pub struct TitleWindowSession {
     pub readback_guard: Option<nyxia_d3d12::dxgi::FrameSinkReadbackGuard>,
     pub native_surface: Option<NativePresentationSurface>,
     pub native_present_status: NativePresentStatus,
+    pub(crate) startup_pipeline_tracker: crate::game_window::StartupPipelineTracker,
     pub pending_screenshot: Option<PendingScreenshot>,
     pub last_surface_extent: Option<(u32, u32)>,
     pub last_surface_visible: Option<bool>,
@@ -118,7 +119,7 @@ impl TitleWindowSession {
                 .unwrap_or(if capture_first_nonblack {
                     NativePresentStatus::ReadbackStartup
                 } else {
-                    NativePresentStatus::Active
+                    NativePresentStatus::NativeStartup
                 });
         Self {
             session_id,
@@ -130,6 +131,7 @@ impl TitleWindowSession {
             readback_guard,
             native_surface,
             native_present_status: initial_status,
+            startup_pipeline_tracker: crate::game_window::StartupPipelineTracker::new(),
             pending_screenshot: None,
             last_surface_extent: None,
             last_surface_visible: None,

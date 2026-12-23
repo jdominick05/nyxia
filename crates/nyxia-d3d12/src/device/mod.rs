@@ -419,6 +419,8 @@ pub struct DeviceState {
     pub(crate) frame_pipeline_token: AtomicU64,
     /// Clock-injected console frame pacer backing slots 78/79/80 and `PresentX`.
     pub frame_pacer: Arc<crate::frame_pacer::FramePacer>,
+    /// Strong owner keeping the `FrameSink::request_stop` hook alive for this device's lifetime.
+    pub(crate) frame_pacer_stop_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Virtual memory ranges registered via Xbox-origin slot 74.
     pub xbox_virtual_mappings: Mutex<Vec<XboxVirtualMemoryMapping>>,
     /// Shared Xbox UMA guest-VA auto-importer retaining pins until after `wait_idle()` and
@@ -707,6 +709,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             xbox_frame_event_count: AtomicU32::new(0),
             frame_pipeline_token: AtomicU64::new(0),
             frame_pacer: Arc::new(crate::frame_pacer::FramePacer::new(event_signaler)),
+            frame_pacer_stop_hook: Mutex::new(None),
             xbox_virtual_mappings: Mutex::new(Vec::new()),
             uma_importer,
             backing_alias_resolver,

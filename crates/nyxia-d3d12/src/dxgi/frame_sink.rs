@@ -76,6 +76,7 @@ pub(super) struct FrameSinkInner {
     first_nonblack_frame: Option<(u64, Arc<PresentedFrame>)>,
     continuous_readers: usize,
     pub(super) readback_flushers: Vec<Weak<dyn Fn() + Send + Sync>>,
+    stop_listeners: Vec<Weak<dyn Fn() + Send + Sync>>,
 }
 
 /// Thread-safe cross-platform frame sink receiving presented swapchain frames.
@@ -108,6 +109,7 @@ impl FrameSink {
                 first_nonblack_frame: None,
                 continuous_readers: 0,
                 readback_flushers: Vec::new(),
+                stop_listeners: Vec::new(),
             }),
             native_presenter: Mutex::new(None),
             has_native_presenter: AtomicBool::new(false),
@@ -332,10 +334,46 @@ impl FrameSink {
         }
     }
 
-    /// Signal the swapchain to stop presenting (`Present` returns `DXGI_ERROR_DEVICE_REMOVED`).
+    /// Register a non-owning stop listener invoked by [`Self::request_stop`].
+    ///
+    /// If [`Self::request_stop`] has already been called, the listener is invoked immediately
+    /// after releasing the sink lock. Dead weak entries are pruned on registration and stop.
+    pub fn register_stop_listener(&self, listener: Weak<dyn Fn() + Send + Sync>) {
+        let call_now = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.stop_listeners.retain(|w| w.strong_count() > 0);
+            if listener.strong_count() > 0
+                && !guard.stop_listeners.iter().any(|w| w.ptr_eq(&listener))
+            {
+                guard.stop_listeners.push(listener.clone());
+            }
+            self.stop_requested.load(Ordering::Acquire)
+        };
+        if call_now && let Some(cb) = listener.upgrade() {
+            cb();
+        }
+    }
+
+    /// Signal the swapchain to stop presenting (`Present` returns `DXGI_ERROR_DEVICE_REMOVED`)
+    /// and notify any registered stop listeners (such as [`crate::frame_pacer::FramePacer`]).
     pub fn request_stop(&self) {
-        self.stop_requested.store(true, Ordering::Release);
-        self.cv.notify_all();
+        let listeners: Vec<Arc<dyn Fn() + Send + Sync>> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            self.stop_requested.store(true, Ordering::Release);
+            self.cv.notify_all();
+            let mut live = Vec::with_capacity(guard.stop_listeners.len());
+            guard.stop_listeners.retain(|w| match w.upgrade() {
+                Some(cb) => {
+                    live.push(cb);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for cb in listeners {
+            cb();
+        }
     }
 
     /// Returns `true` if [`FrameSink::request_stop`] has been called.

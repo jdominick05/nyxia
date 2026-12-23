@@ -1046,6 +1046,11 @@ pub fn show_launch_viewports(
                 .clone();
             let frame_count = win.session.frame_sink.frame_count();
             let first_nonblack_seen = win.session.frame_sink.has_first_nonblack_frame();
+            let startup_compiling_pipelines = win.startup_pipeline_tracker.update(
+                frame_count,
+                win.session.pipeline_creations_count(),
+                Instant::now(),
+            );
             let res_stats = win.session.resource_stats();
             let cache_stats = win.session.shader_cache_stats();
             let val_errs = win.session.validation_errors.load(Ordering::Acquire);
@@ -1154,6 +1159,8 @@ pub fn show_launch_viewports(
                         &runtime_state,
                         first_nonblack_seen,
                         win.session.captures_first_nonblack(),
+                        frame_count,
+                        startup_compiling_pipelines,
                     ) => {
                         let (gfx_psos, comp_psos) = res_stats.map_or_else(
                             || {
@@ -1376,6 +1383,8 @@ pub fn show_launch_viewports(
                 native_enabled_in_config: env.game_window_cfg.native_vulkan_present,
                 capture_first_nonblack: win.session.captures_first_nonblack(),
                 first_nonblack_seen,
+                frames_presented: frame_count,
+                startup_compiling_pipelines,
                 runtime_is_running_or_starting: matches!(
                     runtime_state,
                     RuntimeState::Starting | RuntimeState::Running { .. }
@@ -1682,22 +1691,88 @@ fn sync_upscaler_settings(
     }
 }
 
+/// Grace window for startup PSO compilation activity before transitioning away from the
+/// zero-readback startup progress screen when `frames_presented == 1`.
+pub(crate) const STARTUP_PIPELINE_ACTIVITY_WINDOW: Duration = Duration::from_secs(2);
+
+/// Tracks whether startup shader/PSO creation is still actively advancing while
+/// `frames_presented <= 1`.
+#[derive(Debug, Clone)]
+pub(crate) struct StartupPipelineTracker {
+    last_pipeline_count: u64,
+    last_activity_at: Option<Instant>,
+    frame_one_seen_at: Option<Instant>,
+}
+
+impl Default for StartupPipelineTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StartupPipelineTracker {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            last_pipeline_count: 0,
+            last_activity_at: None,
+            frame_one_seen_at: None,
+        }
+    }
+
+    /// Update compilation activity from `(frames_presented, pipeline_count)` and return `true`
+    /// while startup pipeline compilation should keep the progress screen visible.
+    pub(crate) fn update(
+        &mut self,
+        frames_presented: u64,
+        pipeline_count: u64,
+        now: Instant,
+    ) -> bool {
+        if frames_presented >= 2 {
+            return false;
+        }
+        if pipeline_count > self.last_pipeline_count {
+            self.last_pipeline_count = pipeline_count;
+            self.last_activity_at = Some(now);
+        }
+        if frames_presented == 0 {
+            return true;
+        }
+        let grace_start = *self.frame_one_seen_at.get_or_insert(now);
+        let recent_pso = self
+            .last_activity_at
+            .is_some_and(|t| now.saturating_duration_since(t) < STARTUP_PIPELINE_ACTIVITY_WINDOW);
+        let in_initial_grace = self.last_pipeline_count == 0
+            && now.saturating_duration_since(grace_start) < STARTUP_PIPELINE_ACTIVITY_WINDOW;
+        recent_pso || in_initial_grace
+    }
+}
+
 /// Return `true` while the startup pipeline/shader-cache progress screen should stay visible.
 ///
-/// Remains active across all-black initial `Present` frames (`frame_count > 0`) until a non-black
-/// frame has been latched by [`nyxia_d3d12::FrameSink`].
+/// - When `capture_first_nonblack` is `true`, stays visible across all-black initial `Present`
+///   frames until a non-black frame has been latched by [`nyxia_d3d12::FrameSink`].
+/// - Otherwise (zero-readback native startup), stays visible while `frames_presented == 0` or
+///   while `frames_presented == 1` and startup pipeline compilation is still advancing.
 #[must_use]
 pub(crate) fn should_show_startup_screen(
     runtime_state: &RuntimeState,
     first_nonblack_seen: bool,
     capture_first_nonblack: bool,
+    frames_presented: u64,
+    startup_compiling_pipelines: bool,
 ) -> bool {
-    capture_first_nonblack
-        && !first_nonblack_seen
-        && matches!(
-            runtime_state,
-            RuntimeState::Starting | RuntimeState::Running { .. }
-        )
+    if !matches!(
+        runtime_state,
+        RuntimeState::Starting | RuntimeState::Running { .. }
+    ) {
+        return false;
+    }
+    if capture_first_nonblack {
+        !first_nonblack_seen
+    } else {
+        frames_presented == 0 || (frames_presented == 1 && startup_compiling_pipelines)
+    }
 }
 
 #[allow(non_snake_case)]
@@ -1715,22 +1790,76 @@ mod tests {
         let running = RuntimeState::Running {
             adapter_name: "Test GPU".to_string(),
         };
-        assert!(should_show_startup_screen(&starting, false, true));
-        assert!(should_show_startup_screen(&running, false, true));
-        assert!(!should_show_startup_screen(&starting, true, true));
-        assert!(!should_show_startup_screen(&running, true, true));
-        assert!(!should_show_startup_screen(&starting, false, false));
-        assert!(!should_show_startup_screen(&running, false, false));
+        // Capture-enabled mode preserves ReadbackStartup until first non-black latched.
+        assert!(should_show_startup_screen(&starting, false, true, 0, false));
+        assert!(should_show_startup_screen(&running, false, true, 5, false));
+        assert!(!should_show_startup_screen(&starting, true, true, 1, true));
+        assert!(!should_show_startup_screen(&running, true, true, 1, true));
+        // Zero-readback mode shows NativeStartup on frame 0 and frame 1 while compiling.
+        assert!(should_show_startup_screen(
+            &starting, false, false, 0, false
+        ));
+        assert!(should_show_startup_screen(&running, false, false, 0, false));
+        assert!(should_show_startup_screen(&running, false, false, 1, true));
+        assert!(!should_show_startup_screen(
+            &running, false, false, 1, false
+        ));
+        assert!(!should_show_startup_screen(&running, false, false, 2, true));
+        assert!(!should_show_startup_screen(
+            &running, false, false, 2, false
+        ));
         assert!(!should_show_startup_screen(
             &RuntimeState::Stopped,
             false,
+            true,
+            0,
+            true
+        ));
+        assert!(!should_show_startup_screen(
+            &RuntimeState::Stopped,
+            false,
+            false,
+            0,
             true
         ));
         assert!(!should_show_startup_screen(
             &RuntimeState::Failed("boom".to_string()),
             false,
+            true,
+            0,
             true
         ));
+        assert!(!should_show_startup_screen(
+            &RuntimeState::Failed("boom".to_string()),
+            false,
+            false,
+            0,
+            true
+        ));
+    }
+
+    #[test]
+    fn startup_pipeline_tracker_tolerates_frame_zero_present_and_clears_after_settle_or_frame_two()
+    {
+        let t0 = Instant::now();
+        let mut tracker = StartupPipelineTracker::new();
+
+        // Frame 0 always reports compiling.
+        assert!(tracker.update(0, 0, t0));
+        // Frame 1 with zero PSOs stays true during the initial 2s grace window.
+        assert!(tracker.update(1, 0, t0 + Duration::from_millis(500)));
+        // Advancing PSO count refreshes the 2s activity window.
+        assert!(tracker.update(1, 42, t0 + Duration::from_millis(1800)));
+        assert!(tracker.update(1, 42, t0 + Duration::from_millis(3700)));
+        // Once idle for >= 2s, clears cleanly.
+        assert!(!tracker.update(1, 42, t0 + Duration::from_millis(3800)));
+        // Frame >= 2 always clears immediately even when PSO count is advancing.
+        assert!(!tracker.update(2, 100, t0 + Duration::from_millis(3900)));
+
+        // Frame 1 with no PSOs ever also clears after the 2s grace window.
+        let mut idle_tracker = StartupPipelineTracker::new();
+        assert!(idle_tracker.update(1, 0, t0));
+        assert!(!idle_tracker.update(1, 0, t0 + STARTUP_PIPELINE_ACTIVITY_WINDOW));
     }
 
     #[test]
