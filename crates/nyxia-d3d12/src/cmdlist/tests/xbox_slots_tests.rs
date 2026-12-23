@@ -1,4 +1,5 @@
 use super::*;
+use crate::cmdlist::draws::{XBOX_DISPATCH_FLAG_THREAD_DIMENSIONS, convert_dispatch_dimensions};
 use crate::cmdlist::xbox_slots::{
     DEFAULT_INLINE_UPLOAD_CHUNK_BYTES, MAX_INLINE_UPLOAD_ALIGNMENT, MAX_INLINE_UPLOAD_ALLOC_BYTES,
     xbox_cmdlist_ext_slot_70, xbox_cmdlist_ext_slot_75, xbox_cmdlist_ext_slot_80,
@@ -6,10 +7,13 @@ use crate::cmdlist::xbox_slots::{
     xbox_cmdlist_ext_slot_126, xbox_cmdlist_ext_slot_142, xbox_cmdlist_ext_slot_148,
 };
 use crate::exports::{GuestAllocationOutcome, GuestResourceAllocator};
-use crate::pipeline::{UnavailablePsoInfo, new_compute_pipeline, new_unavailable_pipeline};
+use crate::pipeline::{
+    ComputeSpirvMeta, UnavailablePsoInfo, new_compute_pipeline, new_compute_pipeline_with_meta,
+    new_unavailable_pipeline,
+};
 use crate::resource::{UploadTracker, new_resource};
 use crate::root_sig::new_root_signature;
-use crate::trace::PsoTraceStage;
+use crate::trace::{PsoTraceStage, snapshot_gpu_execution_milestones};
 use crate::types::{
     D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -1321,4 +1325,504 @@ fn xbox_slot_148_guest_allocator_misaligned_dirty_imported_and_fail_closed_lifec
         "failed Drop quiesce must leak guest allocation (fail-closed)"
     );
     assert!(buffer_addrs.resolve(ptr2 as u64).is_none());
+}
+
+#[test]
+fn xbox_slot_80_dispatch_x_flag_matrix_div_ceil_zero_axes_no_pso_and_replay() {
+    // 1. Pure dimension-conversion helper edge cases.
+    assert_eq!(
+        convert_dispatch_dimensions(45, 51, 96, 0, [64, 8, 16]),
+        (45, 51, 96)
+    );
+    assert_eq!(
+        convert_dispatch_dimensions(45, 51, 96, 0x8000, [64, 8, 16]),
+        (45, 51, 96)
+    );
+    assert_eq!(
+        convert_dispatch_dimensions(
+            45,
+            51,
+            96,
+            XBOX_DISPATCH_FLAG_THREAD_DIMENSIONS,
+            [64, 8, 16]
+        ),
+        (1, 7, 6)
+    );
+    assert_eq!(
+        convert_dispatch_dimensions(65, 17, 33, 0x8020, [64, 8, 16]),
+        (2, 3, 3)
+    );
+    assert_eq!(
+        convert_dispatch_dimensions(0, 64, 16, 0x20, [64, 8, 16]),
+        (0, 8, 1)
+    );
+    assert_eq!(
+        convert_dispatch_dimensions(64, 0, 16, 0x20, [64, 8, 16]),
+        (1, 0, 1)
+    );
+    assert_eq!(
+        convert_dispatch_dimensions(64, 64, 0, 0x20, [64, 8, 16]),
+        (1, 8, 0)
+    );
+    assert_eq!(
+        convert_dispatch_dimensions(u32::MAX, u32::MAX, u32::MAX, 0x20, [64, 1, 3]),
+        (u32::MAX.div_ceil(64), u32::MAX, u32::MAX.div_ceil(3))
+    );
+    // Defensive zero workgroup component never panics.
+    assert_eq!(
+        convert_dispatch_dimensions(7, 9, 11, 0x20, [0, 0, 0]),
+        (7, 9, 11)
+    );
+
+    // 2. Live DispatchX execution against MockHost/ReplayTestHost.
+    let host = Arc::new(ReplayTestHost::new());
+    let dyn_host: Arc<dyn HostGpu> = host.clone();
+    let cl = new_xbox_command_list(
+        Arc::clone(&dyn_host),
+        Arc::new(DescriptorRegistry::default()),
+        Arc::new(BufferAddressRegistry::default()),
+        Arc::new(RwLock::new(HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox direct cmdlist");
+    let cl_ptr = cl.as_void_ptr();
+    let vtbl_words = unsafe { *(cl_ptr as *const *const usize) };
+    let slot80: DispatchXFn = unsafe { std::mem::transmute(*vtbl_words.add(80)) };
+
+    // No compute PSO bound with THREAD_DIMENSIONS: rejected cleanly without poisoning Close.
+    let before_no_pso = snapshot_gpu_execution_milestones();
+    unsafe {
+        slot80(cl_ptr, 64, 8, 4, 0x8020);
+    }
+    let after_no_pso = snapshot_gpu_execution_milestones().saturating_sub(before_no_pso);
+    assert!(after_no_pso.compute_dispatches_rejected >= 1);
+    assert!(host.captured_dispatches.lock().unwrap().is_empty());
+    assert!(cl.state.last_recorded_error_op().is_none());
+
+    let rs_id = dyn_host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("empty root sig");
+    let rs_com = new_root_signature(Arc::clone(&dyn_host), rs_id, Vec::new(), Vec::new());
+    let cs_id = dyn_host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .expect("compute pso");
+    let pso_com = new_compute_pipeline_with_meta(
+        Arc::clone(&dyn_host),
+        cs_id,
+        ComputeSpirvMeta {
+            workgroup_size: [64, 8, 4],
+            uses_unrooted_bda: false,
+        },
+    );
+
+    let before_zero = snapshot_gpu_execution_milestones();
+    unsafe {
+        super::roots::cmd_set_compute_root_signature(cl_ptr, rs_com.as_void_ptr());
+        cmd_set_pipeline_state(cl_ptr, pso_com.as_void_ptr());
+        // Group counts unchanged when bit 0x20 is clear (0 and 0x8000).
+        slot80(cl_ptr, 45, 51, 96, 0x0);
+        slot80(cl_ptr, 3, 2, 1, 0x8000);
+        // Thread dimensions converted via div_ceil when bit 0x20 is set (0x20 and 0x8020).
+        slot80(cl_ptr, 45, 51, 96, 0x20);
+        slot80(cl_ptr, 65, 16, 5, 0x8020);
+        // Zero axes with THREAD_DIMENSIONS stay zero (rejected cleanly without poisoning Close,
+        // preserving attempted == succeeded + rejected + skipped).
+        slot80(cl_ptr, 0, 64, 4, 0x20);
+        slot80(cl_ptr, 64, 0, 4, 0x8020);
+        slot80(cl_ptr, 64, 8, 0, 0x20);
+        // Plain Dispatch is unaffected by workgroup_size.
+        super::draws::cmd_dispatch(cl_ptr, 45, 51, 96);
+    }
+    let after_zero = snapshot_gpu_execution_milestones().saturating_sub(before_zero);
+    assert!(
+        after_zero.compute_dispatches_rejected >= 3,
+        "zero-axis THREAD_DIMENSIONS calls must be accounted in compute_dispatches_rejected"
+    );
+
+    let compute_cmd = cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .active_segment()
+        .expect("compute segment")
+        .id;
+    let recorded: Vec<DispatchArgs> = host
+        .captured_dispatches
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(cmd, _)| *cmd == compute_cmd)
+        .map(|(_, args)| *args)
+        .collect();
+    let expected = vec![
+        DispatchArgs::new(45, 51, 96),
+        DispatchArgs::new(3, 2, 1),
+        DispatchArgs::new(1, 7, 24),
+        DispatchArgs::new(2, 2, 2),
+        DispatchArgs::new(45, 51, 96),
+    ];
+    assert_eq!(recorded, expected);
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
+    assert!(cl.state.last_recorded_error_op().is_none());
+
+    // Closed resubmission replays the converted group counts with zero double division.
+    let replayed = cl
+        .state
+        .materialize_replay_segments()
+        .expect("materialize replay segments");
+    assert_eq!(replayed.len(), 1);
+    let replay_cmd = replayed[0];
+    let replayed_args: Vec<DispatchArgs> = host
+        .captured_dispatches
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(cmd, _)| *cmd == replay_cmd)
+        .map(|(_, args)| *args)
+        .collect();
+    assert_eq!(replayed_args, expected);
+    for id in replayed {
+        dyn_host.destroy_command_list(id);
+    }
+
+    // Reset and ClearState clear compute_workgroup_size and compute_pso_uses_unrooted_bda back to defaults.
+    assert_eq!(
+        unsafe { cmd_reset_inner(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert_eq!(rec.compute_workgroup_size, [1, 1, 1]);
+        assert!(!rec.compute_pso_uses_unrooted_bda);
+    }
+    unsafe {
+        cmd_set_pipeline_state(cl_ptr, pso_com.as_void_ptr());
+        assert_eq!(
+            cl.state.recording.lock().unwrap().compute_workgroup_size,
+            [64, 8, 4]
+        );
+        cmd_clear_state(cl_ptr, std::ptr::null_mut());
+    }
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert_eq!(rec.compute_workgroup_size, [1, 1, 1]);
+        assert!(!rec.compute_pso_uses_unrooted_bda);
+    }
+
+    // Plain Dispatch(0, ..) and flag-less DispatchX(0, .., 0) still reach the host (preserving
+    // prior host zero-dispatch rejection, rejected milestone accounting, and E_FAIL on Close).
+    unsafe {
+        super::roots::cmd_set_compute_root_signature(cl_ptr, rs_com.as_void_ptr());
+        cmd_set_pipeline_state(cl_ptr, pso_com.as_void_ptr());
+    }
+    let before_plain_zero = snapshot_gpu_execution_milestones();
+    unsafe {
+        super::draws::cmd_dispatch(cl_ptr, 0, 1, 1);
+        slot80(cl_ptr, 0, 1, 1, 0);
+    }
+    let plain_zero_delta = snapshot_gpu_execution_milestones().saturating_sub(before_plain_zero);
+    assert!(plain_zero_delta.compute_dispatches_rejected >= 2);
+    assert_eq!(cl.state.last_recorded_error_op(), Some("Dispatch"));
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, E_FAIL);
+}
+
+#[test]
+fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
+    use crate::heap::{
+        CpuDescriptorSlot, HeapCpuBacking, encode_gpu_handle, new_descriptor_heap,
+        try_alloc_descriptor_heap_storage,
+    };
+    use crate::root_sig::NyrsRootSignature;
+    use crate::types::{
+        D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    };
+    use gantry_host_api::descriptor::{DescriptorHeapDesc, DescriptorKind};
+    use gantry_host_api::pipeline::TableRange;
+
+    let host = Arc::new(ReplayTestHost::new());
+    let dyn_host: Arc<dyn HostGpu> = host.clone();
+    let descriptors = Arc::new(DescriptorRegistry::default());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+
+    let cl = new_xbox_command_list(
+        Arc::clone(&dyn_host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox direct cmdlist");
+    let cl_ptr = cl.as_void_ptr();
+    let vtbl_words = unsafe { *(cl_ptr as *const *const usize) };
+    let slot80: DispatchXFn = unsafe { std::mem::transmute(*vtbl_words.add(80)) };
+    let slot148: InlineUploadAllocFn = unsafe { std::mem::transmute(*vtbl_words.add(148)) };
+
+    // Root signature: param 0 = root CBV (b0), param 1 = descriptor table (1 SRV at t0).
+    let rs_meta = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Cbv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: vec![TableRange::new(DescriptorKind::ShaderResourceView, 1)],
+            },
+        ],
+        static_samplers: Vec::new(),
+    };
+    let rs_id = rs_meta.create_on_host(&*dyn_host).expect("root sig");
+    let rs_com = new_root_signature(
+        Arc::clone(&dyn_host),
+        rs_id,
+        rs_meta.parameters,
+        rs_meta.static_samplers,
+    );
+
+    let bda_cs_id = dyn_host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .expect("bda cs");
+    let bda_pso = new_compute_pipeline_with_meta(
+        Arc::clone(&dyn_host),
+        bda_cs_id,
+        ComputeSpirvMeta {
+            workgroup_size: [64, 1, 1],
+            uses_unrooted_bda: true,
+        },
+    );
+    let non_bda_cs_id = dyn_host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .expect("non-bda cs");
+    let non_bda_pso = new_compute_pipeline_with_meta(
+        Arc::clone(&dyn_host),
+        non_bda_cs_id,
+        ComputeSpirvMeta {
+            workgroup_size: [64, 1, 1],
+            uses_unrooted_bda: false,
+        },
+    );
+
+    // Pre-existing regular buffer for pre-slot-148 CBV binding.
+    let regular_buf = dyn_host
+        .create_buffer(
+            &BufferDesc::new(
+                1024,
+                BufferUsage {
+                    constant: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("regular cbv buf");
+    let regular_va = 0x0000_0010_0000_0000u64;
+    buffer_addrs.insert(regular_va, 1024, regular_buf);
+
+    // Shader-visible CBV_SRV_UAV descriptor heap for the descriptor-table case.
+    let host_heap = dyn_host
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            4,
+        ))
+        .expect("host heap");
+    let (heap_storage, _) = try_alloc_descriptor_heap_storage(4).expect("heap storage");
+    let heap_com = new_descriptor_heap(
+        Arc::clone(&dyn_host),
+        Arc::clone(&descriptors),
+        D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 4,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        Some(host_heap),
+        HeapCpuBacking::Owned(heap_storage),
+        vec![CpuDescriptorSlot::Empty; 4],
+    )
+    .expect("cbv_srv_uav heap");
+    let heap_gpu_handle = encode_gpu_handle(heap_com.state.heap_id, 0);
+
+    let before_milestones = snapshot_gpu_execution_milestones();
+
+    // Case 1: BDA dispatch BEFORE slot 148 executes normally (even with empty descriptor tables).
+    unsafe {
+        super::roots::cmd_set_compute_root_signature(cl_ptr, rs_com.as_void_ptr());
+        cmd_set_pipeline_state(cl_ptr, bda_pso.as_void_ptr());
+        super::roots::cmd_set_compute_root_constant_buffer_view(cl_ptr, 0, regular_va);
+        slot80(cl_ptr, 128, 1, 1, 0x8020);
+    }
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
+    assert_eq!(
+        host.captured_dispatches.lock().unwrap()[0].1,
+        DispatchArgs::new(2, 1, 1)
+    );
+    assert_eq!(host.root_descriptor_calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        snapshot_gpu_execution_milestones()
+            .saturating_sub(before_milestones)
+            .inline_va_dispatches_skipped,
+        0
+    );
+
+    // Case 2: Allocate slot-148 inline upload block, bind as root CBV with empty tables,
+    // dispatch BDA pipeline via both DispatchX and plain Dispatch -> BOTH cleanly skipped.
+    let inline_ptr = unsafe { slot148(cl_ptr, 128, 256) };
+    assert!(!inline_ptr.is_null());
+    let root_descs_before_skip = host.root_descriptor_calls.lock().unwrap().len();
+    unsafe {
+        super::roots::cmd_set_compute_root_constant_buffer_view(cl_ptr, 0, inline_ptr as u64);
+        slot80(cl_ptr, 192, 1, 1, 0x8020);
+        super::draws::cmd_dispatch(cl_ptr, 3, 1, 1);
+    }
+    assert_eq!(
+        host.captured_dispatches.lock().unwrap().len(),
+        1,
+        "guarded BDA dispatches after slot 148 must not reach HostGpu::dispatch"
+    );
+    assert_eq!(
+        host.root_descriptor_calls.lock().unwrap().len(),
+        root_descs_before_skip,
+        "guard must skip before flush_compute_root so no root descriptor ops are emitted"
+    );
+    assert_eq!(
+        snapshot_gpu_execution_milestones()
+            .saturating_sub(before_milestones)
+            .inline_va_dispatches_skipped,
+        2
+    );
+    assert!(cl.state.last_recorded_error_op().is_none());
+
+    // Case 3: Non-BDA compute pipeline after slot 148 with empty tables still executes (#697 contract).
+    unsafe {
+        cmd_set_pipeline_state(cl_ptr, non_bda_pso.as_void_ptr());
+        super::roots::cmd_set_compute_root_constant_buffer_view(cl_ptr, 0, inline_ptr as u64);
+        slot80(cl_ptr, 256, 1, 1, 0x20);
+    }
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 2);
+    assert_eq!(
+        host.captured_dispatches.lock().unwrap()[1].1,
+        DispatchArgs::new(4, 1, 1)
+    );
+
+    // Case 4: BDA compute pipeline after slot 148 WITH a bound descriptor table executes normally.
+    let heaps = [heap_com.as_void_ptr()];
+    unsafe {
+        super::roots::cmd_set_descriptor_heaps(cl_ptr, 1, heaps.as_ptr());
+        cmd_set_pipeline_state(cl_ptr, bda_pso.as_void_ptr());
+        super::roots::cmd_set_compute_root_constant_buffer_view(cl_ptr, 0, inline_ptr as u64);
+        super::roots::cmd_set_compute_root_descriptor_table(cl_ptr, 1, heap_gpu_handle);
+        slot80(cl_ptr, 320, 1, 1, 0x20);
+    }
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 3);
+    assert_eq!(
+        host.captured_dispatches.lock().unwrap()[2].1,
+        DispatchArgs::new(5, 1, 1)
+    );
+    assert_eq!(
+        snapshot_gpu_execution_milestones()
+            .saturating_sub(before_milestones)
+            .inline_va_dispatches_skipped,
+        2
+    );
+
+    // Close is not poisoned and resubmission replays only the 3 executed dispatches.
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
+    let replayed = cl
+        .state
+        .materialize_replay_segments()
+        .expect("materialize replay segments");
+    assert_eq!(replayed.len(), 1);
+    let replay_cmd = replayed[0];
+    let replayed_dispatches: Vec<DispatchArgs> = host
+        .captured_dispatches
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(cmd, _)| *cmd == replay_cmd)
+        .map(|(_, args)| *args)
+        .collect();
+    assert_eq!(
+        replayed_dispatches,
+        vec![
+            DispatchArgs::new(2, 1, 1),
+            DispatchArgs::new(4, 1, 1),
+            DispatchArgs::new(5, 1, 1),
+        ]
+    );
+    for id in replayed {
+        dyn_host.destroy_command_list(id);
+    }
+
+    // Case 5: After Reset drains inline_upload_blocks, BDA dispatch with empty tables executes again.
+    assert_eq!(
+        unsafe { cmd_reset_inner(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    host.captured_dispatches.lock().unwrap().clear();
+    unsafe {
+        super::roots::cmd_set_compute_root_signature(cl_ptr, rs_com.as_void_ptr());
+        cmd_set_pipeline_state(cl_ptr, bda_pso.as_void_ptr());
+        super::roots::cmd_set_compute_root_constant_buffer_view(cl_ptr, 0, regular_va);
+        slot80(cl_ptr, 64, 1, 1, 0x20);
+    }
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
+    assert_eq!(
+        host.captured_dispatches.lock().unwrap()[0].1,
+        DispatchArgs::new(1, 1, 1)
+    );
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
+
+    // Case 6: Separate command list without slot-148 blocks is unaffected.
+    let cl2 = new_xbox_command_list(
+        Arc::clone(&dyn_host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox direct cmdlist 2");
+    let cl2_ptr = cl2.as_void_ptr();
+    host.captured_dispatches.lock().unwrap().clear();
+    unsafe {
+        super::roots::cmd_set_compute_root_signature(cl2_ptr, rs_com.as_void_ptr());
+        cmd_set_pipeline_state(cl2_ptr, bda_pso.as_void_ptr());
+        super::roots::cmd_set_compute_root_constant_buffer_view(cl2_ptr, 0, regular_va);
+        slot80(cl2_ptr, 128, 1, 1, 0x20);
+    }
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
+    assert_eq!(
+        host.captured_dispatches.lock().unwrap()[0].1,
+        DispatchArgs::new(2, 1, 1)
+    );
+    assert_eq!(unsafe { cmd_close(cl2_ptr) }, S_OK);
+
+    buffer_addrs.remove_by_id(regular_buf);
+    dyn_host.destroy_buffer(regular_buf);
 }

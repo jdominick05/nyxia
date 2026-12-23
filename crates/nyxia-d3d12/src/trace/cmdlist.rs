@@ -54,6 +54,84 @@ pub fn trace_cmdlist_dispatch_rejected(reason: &'static str) {
     eprintln!("{}", format_cmdlist_dispatch_rejected_trace(reason));
 }
 
+/// Process-wide cap for `inline_va_dispatch_skipped` trace lines.
+pub const INLINE_VA_DISPATCH_SKIPPED_TRACE_CAP: u32 = 32;
+
+/// Pure single-line, address-free formatter for a compute dispatch skipped by the
+/// inline-upload raw-VA compute guard.
+///
+/// Emits only scalar counts and group dimensions; never formats guest addresses,
+/// pointers, or host paths.
+#[must_use]
+pub fn format_inline_va_dispatch_skipped_trace(
+    groups_x: u32,
+    groups_y: u32,
+    groups_z: u32,
+    inline_blocks: u32,
+    root_descriptors: u8,
+    root_constants: u8,
+) -> String {
+    format!(
+        "[nyxia-d3d12] inline_va_dispatch_skipped groups={groups_x}x{groups_y}x{groups_z} inline_blocks={inline_blocks} root_descs={root_descriptors} root_consts={root_constants}"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_inline_va_dispatch_skipped_with(
+    budget: &AtomicU32,
+    cap: u32,
+    groups_x: u32,
+    groups_y: u32,
+    groups_z: u32,
+    inline_blocks: u32,
+    root_descriptors: u8,
+    root_constants: u8,
+    emit: impl FnOnce(String),
+) -> bool {
+    if !take_saturating_trace_budget(budget, cap) {
+        return false;
+    }
+    emit(format_inline_va_dispatch_skipped_trace(
+        groups_x,
+        groups_y,
+        groups_z,
+        inline_blocks,
+        root_descriptors,
+        root_constants,
+    ));
+    true
+}
+
+/// Emit one capped, address-free `inline_va_dispatch_skipped` trace line when
+/// `NYXIA_TRACE_D3D12` is enabled (first [`INLINE_VA_DISPATCH_SKIPPED_TRACE_CAP`]
+/// occurrences per process).
+///
+/// The disabled path returns immediately before formatting, touching atomics, or allocating.
+pub fn trace_inline_va_dispatch_skipped(
+    groups_x: u32,
+    groups_y: u32,
+    groups_z: u32,
+    inline_blocks: u32,
+    root_descriptors: u8,
+    root_constants: u8,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    let _ = emit_inline_va_dispatch_skipped_with(
+        &EMITTED,
+        INLINE_VA_DISPATCH_SKIPPED_TRACE_CAP,
+        groups_x,
+        groups_y,
+        groups_z,
+        inline_blocks,
+        root_descriptors,
+        root_constants,
+        |line| eprintln!("{line}"),
+    );
+}
+
 /// Pure formatter for an `ExecuteIndirect` call trace line.
 #[must_use]
 pub fn format_cmdlist_execute_indirect_trace(

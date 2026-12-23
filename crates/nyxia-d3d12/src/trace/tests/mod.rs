@@ -1028,6 +1028,8 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
         .fetch_add(17, Ordering::Relaxed);
     m.unavailable_pso_dispatches_skipped
         .fetch_add(18, Ordering::Relaxed);
+    m.inline_va_dispatches_skipped
+        .fetch_add(19, Ordering::Relaxed);
 
     let base = m.snapshot();
     assert_eq!(base.total_successful_psos(), 3);
@@ -1049,6 +1051,7 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
     assert_eq!(base.unavailable_psos_created, 16);
     assert_eq!(base.unavailable_pso_draws_skipped, 17);
     assert_eq!(base.unavailable_pso_dispatches_skipped, 18);
+    assert_eq!(base.inline_va_dispatches_skipped, 19);
 
     m.successful_compute_psos.fetch_add(10, Ordering::Relaxed);
     m.successful_graphics_psos.fetch_add(20, Ordering::Relaxed);
@@ -1072,6 +1075,8 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
         .fetch_add(170, Ordering::Relaxed);
     m.unavailable_pso_dispatches_skipped
         .fetch_add(180, Ordering::Relaxed);
+    m.inline_va_dispatches_skipped
+        .fetch_add(190, Ordering::Relaxed);
 
     let delta = m.snapshot().saturating_sub(base);
     assert_eq!(
@@ -1095,6 +1100,7 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
             unavailable_psos_created: 160,
             unavailable_pso_draws_skipped: 170,
             unavailable_pso_dispatches_skipped: 180,
+            inline_va_dispatches_skipped: 190,
         }
     );
     assert_eq!(delta.total_successful_psos(), 30);
@@ -1173,6 +1179,37 @@ fn unavailable_pso_skipped_trace_formats_cleanly_and_caps_at_32() {
     assert_eq!(emitted.len(), UNAVAILABLE_PSO_SKIPPED_TRACE_CAP as usize);
     assert_eq!(emitted.len(), 32);
     assert!(emitted.iter().all(|line| !line.contains("0x")));
+}
+
+#[test]
+fn inline_va_dispatch_skipped_trace_formats_cleanly_and_caps_at_32() {
+    assert_eq!(
+        format_inline_va_dispatch_skipped_trace(4, 2, 1, 1, 2, 1),
+        "[nyxia-d3d12] inline_va_dispatch_skipped groups=4x2x1 inline_blocks=1 root_descs=2 root_consts=1"
+    );
+
+    let budget = AtomicU32::new(0);
+    let mut emitted = Vec::new();
+    for i in 1..=(INLINE_VA_DISPATCH_SKIPPED_TRACE_CAP + 10) {
+        let _ = emit_inline_va_dispatch_skipped_with(
+            &budget,
+            INLINE_VA_DISPATCH_SKIPPED_TRACE_CAP,
+            i,
+            1,
+            1,
+            1,
+            1,
+            0,
+            |line| emitted.push(line),
+        );
+    }
+    assert_eq!(emitted.len(), INLINE_VA_DISPATCH_SKIPPED_TRACE_CAP as usize);
+    assert_eq!(emitted.len(), 32);
+    assert!(
+        emitted
+            .iter()
+            .all(|line| !line.contains(" 0x") && !line.contains("=0x"))
+    );
 }
 
 #[test]

@@ -833,6 +833,8 @@ fn new_command_list_with_vtbl_and_allocator(
         compute_root: PhaseRootState::default(),
         graphics_root: PhaseRootState::default(),
         compute_pso: None,
+        compute_workgroup_size: [1, 1, 1],
+        compute_pso_uses_unrooted_bda: false,
         graphics_pso: None,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
@@ -1080,6 +1082,8 @@ unsafe fn cmd_reset_inner(
             rec.compute_root.clear_all();
             rec.graphics_root.clear_all();
             rec.compute_pso = None;
+            rec.compute_workgroup_size = [1, 1, 1];
+            rec.compute_pso_uses_unrooted_bda = false;
             rec.graphics_pso = None;
             rec.unavailable_compute_pso = None;
             rec.unavailable_graphics_pso = None;
@@ -1175,6 +1179,8 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.compute_root.clear_all();
         rec.graphics_root.clear_all();
         rec.compute_pso = None;
+        rec.compute_workgroup_size = [1, 1, 1];
+        rec.compute_pso_uses_unrooted_bda = false;
         rec.graphics_pso = None;
         rec.unavailable_compute_pso = None;
         rec.unavailable_graphics_pso = None;

@@ -36,16 +36,20 @@ use nyxia_d3d12::cmdlist::{
 };
 use nyxia_d3d12::com::{
     GUID, HRESULT, IID_ID3D12COMMAND_QUEUE, IID_ID3D12DEVICE11, IID_ID3D12GRAPHICS_COMMAND_LIST,
-    S_OK,
+    IID_ID3D12PIPELINE_STATE, IID_ID3D12ROOT_SIGNATURE, S_OK,
 };
 use nyxia_d3d12::device::ID3D12Device;
+use nyxia_d3d12::dxbc::DXBC_MAGIC;
 use nyxia_d3d12::pipeline::new_compute_pipeline;
 use nyxia_d3d12::queue::ID3D12CommandQueue;
-use nyxia_d3d12::root_sig::{RootParamMeta, new_root_signature};
-use nyxia_d3d12::trace::guid_to_bytes;
+use nyxia_d3d12::root_sig::{NyrsRootSignature, RootParamMeta, new_root_signature};
+use nyxia_d3d12::shader::{
+    NyxsInput, NyxsInputKind, NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage,
+};
+use nyxia_d3d12::trace::{guid_to_bytes, snapshot_gpu_execution_milestones};
 use nyxia_d3d12::types::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
-    d3d12_guest_committed_resource_attributes,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    D3D12_SHADER_BYTECODE, d3d12_guest_committed_resource_attributes,
 };
 use nyxia_d3d12::{
     D3D12RuntimeContext, FrameSink, GuestAllocationOutcome, GuestResourceAllocator,
@@ -845,4 +849,664 @@ fn xbox_slots_80_and_148_vtable_offsets_and_ext_slot_summary_exclusion() {
         !summary.contains("slot[80]=") && !summary.contains("slot[148]="),
         "implemented slots 80 and 148 must not appear in ext_slot_summary: {summary}"
     );
+}
+
+fn spirv_words_to_bytes(words: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn encode_spv_inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+    let wc = (operands.len() + 1) as u32;
+    let mut out = Vec::with_capacity(operands.len() + 1);
+    out.push((wc << 16) | (opcode & 0xFFFF));
+    out.extend_from_slice(operands);
+    out
+}
+
+#[test]
+fn xbox_create_compute_pso_parses_spirv_local_size_and_psb_for_dispatch_x_and_guard() {
+    let host_impl = Arc::new(Slot80_148TestHost::new(None));
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
+    let _guard = ctx.enter();
+
+    let dev_riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &dev_riid,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let dev = unsafe { &*dev_ptr.cast::<ID3D12Device>() };
+    let dev_vtbl = unsafe { &*dev.vtbl };
+
+    let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+        ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        priority: 0,
+        flags: 0,
+        node_mask: 0,
+    };
+    let mut queue_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_queue)(
+                dev_ptr,
+                &queue_desc,
+                &IID_ID3D12COMMAND_QUEUE,
+                &mut queue_ptr,
+            )
+        },
+        S_OK
+    );
+    let queue_vtbl = unsafe { &*(*queue_ptr.cast::<ID3D12CommandQueue>()).vtbl };
+
+    // Create a compute root signature (1 root CBV at b0) via CreateRootSignature.
+    let rs_blob = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Cbv {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    }
+    .encode();
+    let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_root_signature)(
+                dev_ptr,
+                0,
+                rs_blob.as_ptr().cast(),
+                rs_blob.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            )
+        },
+        S_OK
+    );
+
+    // 1. BDA compute SPIR-V: GLCompute "main", LocalSize (64, 4, 1), unrooted OpConvertUToPtr
+    //    to PhysicalStorageBuffer inside `main`.
+    let mut bda_words = vec![0x0723_0203, 0x0001_0600, 0, 32, 0];
+    bda_words.extend(encode_spv_inst(
+        15,
+        &[5, 1, u32::from_le_bytes(*b"main"), 0],
+    ));
+    bda_words.extend(encode_spv_inst(16, &[1, 17, 64, 4, 1]));
+    bda_words.extend(encode_spv_inst(19, &[4])); // OpTypeVoid
+    bda_words.extend(encode_spv_inst(33, &[5, 4])); // OpTypeFunction void()
+    bda_words.extend(encode_spv_inst(21, &[2, 32, 0])); // u32
+    bda_words.extend(encode_spv_inst(21, &[6, 64, 0])); // u64
+    bda_words.extend(encode_spv_inst(32, &[3, 5349, 2])); // PSB u32*
+    bda_words.extend(encode_spv_inst(43, &[6, 7, 0x1000, 0])); // unrooted raw u64
+    bda_words.extend(encode_spv_inst(54, &[4, 1, 0, 5])); // OpFunction main
+    bda_words.extend(encode_spv_inst(248, &[8])); // OpLabel
+    bda_words.extend(encode_spv_inst(120, &[3, 9, 7])); // OpConvertUToPtr -> unrooted PSB!
+    bda_words.extend(encode_spv_inst(61, &[2, 10, 9, 2, 4])); // OpLoad
+    bda_words.extend(encode_spv_inst(253, &[])); // OpReturn
+    bda_words.extend(encode_spv_inst(56, &[])); // OpFunctionEnd
+    let bda_bytes = spirv_words_to_bytes(&bda_words);
+
+    let bda_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        root_signature: rs_ptr,
+        cs: D3D12_SHADER_BYTECODE {
+            shader_bytecode: bda_bytes.as_ptr().cast(),
+            byte_length: bda_bytes.len(),
+        },
+        node_mask: 0,
+        cached_pso: std::ptr::null(),
+        cached_pso_size: 0,
+        flags: 0,
+    };
+    let mut bda_pso_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_compute_pipeline_state)(
+                dev_ptr,
+                &bda_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut bda_pso_ptr,
+            )
+        },
+        S_OK
+    );
+
+    // 2. Non-BDA compute SPIR-V: GLCompute "main", LocalSizeId (32, 2, 1), StorageBuffer ptr only.
+    let mut non_bda_words = vec![0x0723_0203, 0x0001_0600, 0, 32, 0];
+    non_bda_words.extend(encode_spv_inst(
+        15,
+        &[5, 1, u32::from_le_bytes(*b"main"), 0],
+    ));
+    non_bda_words.extend(encode_spv_inst(331, &[1, 38, 10, 11, 12]));
+    non_bda_words.extend(encode_spv_inst(21, &[2, 32, 0]));
+    non_bda_words.extend(encode_spv_inst(43, &[2, 10, 32]));
+    non_bda_words.extend(encode_spv_inst(43, &[2, 11, 2]));
+    non_bda_words.extend(encode_spv_inst(43, &[2, 12, 1]));
+    non_bda_words.extend(encode_spv_inst(32, &[3, 12, 2]));
+    let non_bda_bytes = spirv_words_to_bytes(&non_bda_words);
+
+    let non_bda_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        root_signature: rs_ptr,
+        cs: D3D12_SHADER_BYTECODE {
+            shader_bytecode: non_bda_bytes.as_ptr().cast(),
+            byte_length: non_bda_bytes.len(),
+        },
+        node_mask: 0,
+        cached_pso: std::ptr::null(),
+        cached_pso_size: 0,
+        flags: 0,
+    };
+    let mut non_bda_pso_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_compute_pipeline_state)(
+                dev_ptr,
+                &non_bda_desc,
+                &IID_ID3D12PIPELINE_STATE,
+                &mut non_bda_pso_ptr,
+            )
+        },
+        S_OK
+    );
+
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let cl = unsafe { &*cl_ptr.cast::<ID3D12GraphicsCommandList>() };
+    let xvt = unsafe { &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+
+    // Register a regular CBV buffer for the pre-slot-148 BDA dispatch.
+    let regular_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                1024,
+                BufferUsage {
+                    constant: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("regular cbv");
+    let regular_va = 0x0000_0030_0000_0000u64;
+    dev.state.buffer_addrs.insert(regular_va, 1024, regular_buf);
+
+    let before = snapshot_gpu_execution_milestones();
+
+    unsafe {
+        (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        // Pre-slot-148 BDA dispatch with THREAD_DIMENSIONS (0x8020): (96, 5, 1) / [64, 4, 1] -> (2, 2, 1).
+        (xvt.set_pipeline_state)(cl_ptr, bda_pso_ptr);
+        (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 0, regular_va);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 96, 5, 1, 0x8020);
+
+        // Slot-148 allocation + BDA dispatch with empty tables -> cleanly guarded and counted.
+        let inline_cbv = (xvt.xbox_discovery.inline_upload_alloc)(cl_ptr, 128, 256);
+        assert!(!inline_cbv.is_null());
+        (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 0, inline_cbv as u64);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 128, 4, 1, 0x20);
+
+        // Non-BDA compute PSO with LocalSizeId [32, 2, 1] still executes after slot 148:
+        // (65, 3, 1) / [32, 2, 1] -> (3, 2, 1).
+        (xvt.set_pipeline_state)(cl_ptr, non_bda_pso_ptr);
+        (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 0, inline_cbv as u64);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 65, 3, 1, 0x20);
+
+        // Zero-axis THREAD_DIMENSIONS call is a clean no-op without poisoning Close.
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 0, 64, 1, 0x20);
+    }
+    assert_eq!(unsafe { (xvt.close)(cl_ptr) }, S_OK);
+    assert!(cl.state.last_recorded_error_op().is_none());
+
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(delta.inline_va_dispatches_skipped, 1);
+
+    let expected = vec![DispatchArgs::new(2, 2, 1), DispatchArgs::new(3, 2, 1)];
+    assert_eq!(*host_impl.dispatches.lock().unwrap(), expected);
+
+    // Submit twice: resubmission replays converted group counts without double division or skipped work.
+    let lists = [cl_ptr];
+    unsafe {
+        (queue_vtbl.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+        (queue_vtbl.execute_command_lists)(queue_ptr, 1, lists.as_ptr());
+    }
+    let all_dispatches = host_impl.dispatches.lock().unwrap().clone();
+    assert_eq!(
+        all_dispatches,
+        vec![
+            DispatchArgs::new(2, 2, 1),
+            DispatchArgs::new(3, 2, 1),
+            DispatchArgs::new(2, 2, 1),
+            DispatchArgs::new(3, 2, 1),
+        ]
+    );
+
+    dev.state.buffer_addrs.remove_by_id(regular_buf);
+    host.destroy_buffer(regular_buf);
+    unsafe {
+        let pso_vtbl = &*(*bda_pso_ptr.cast::<nyxia_d3d12::pipeline::ID3D12PipelineState>()).vtbl;
+        (pso_vtbl.unknown.release)(bda_pso_ptr);
+        (pso_vtbl.unknown.release)(non_bda_pso_ptr);
+        let rs_vtbl = &*(*rs_ptr.cast::<nyxia_d3d12::root_sig::ID3D12RootSignature>()).vtbl;
+        (rs_vtbl.unknown.release)(rs_ptr);
+        (xvt.unknown.release)(cl_ptr);
+        (queue_vtbl.unknown.release)(queue_ptr);
+        (dev_vtbl.unknown.release)(dev_ptr);
+    }
+}
+
+const FILL_CS_DXIL: &[u8] = include_bytes!("fixtures/fill_cs_6_0.dxil");
+
+fn encode_mubuf(
+    opcode: u32,
+    vdata: u32,
+    vaddr: u32,
+    srsrc_base: u32,
+    offset: u16,
+    offen: bool,
+) -> [u32; 2] {
+    let null_soffset = 0x7Du32;
+    let w0 = 0xE000_0000 | (opcode << 18) | u32::from(offset) | if offen { 1 << 12 } else { 0 };
+    let w1 = (null_soffset << 24) | ((srsrc_base / 4) << 16) | (vdata << 8) | vaddr;
+    [w0, w1]
+}
+
+fn build_sm5_non_bda_compute_dxbc() -> Vec<u8> {
+    // Minimal clean-room SM5 compute shader (`cs_5_0`): dcl_thread_group 8, 8, 1; ret
+    let mut body = Vec::new();
+    body.push(0x9Bu32 | (4u32 << 24)); // dcl_thread_group
+    body.extend_from_slice(&[8, 8, 1]);
+    body.push(0x3Eu32 | (1u32 << 24)); // ret
+    let ver = (5u32 << 16) | (5u32 << 4);
+    let total_dwords = (2 + body.len()) as u32;
+    let mut shex = Vec::with_capacity(total_dwords as usize * 4);
+    shex.extend_from_slice(&ver.to_le_bytes());
+    shex.extend_from_slice(&total_dwords.to_le_bytes());
+    for w in body {
+        shex.extend_from_slice(&w.to_le_bytes());
+    }
+    let header_size = 36u32;
+    let total_size = header_size + 8 + shex.len() as u32;
+    let mut out = Vec::with_capacity(total_size as usize);
+    out.extend_from_slice(&DXBC_MAGIC);
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&header_size.to_le_bytes());
+    out.extend_from_slice(b"SHEX");
+    out.extend_from_slice(&(shex.len() as u32).to_le_bytes());
+    out.extend_from_slice(&shex);
+    out
+}
+
+fn build_nyxs_non_bda_root_desc_compute() -> Vec<u8> {
+    // Clean-room GFX10 compute shader reading a root CBV/SRV (s[4:7]) and writing a root UAV
+    // (s[8:11]) with zero raw-VA / second-order BDA dereferences.
+    let mut words = Vec::new();
+    words.push(0x3404_0082); // v_lshlrev_b32 v2, 2, v0
+    words.extend(encode_mubuf(0x0C, 1, 2, 4, 0, true)); // buffer_load_dword v1, v2, s[4:7] offen
+    words.push(0x4A02_0200); // v_add_nc_u32 v1, s0, v1
+    words.push(0x4A02_0201); // v_add_nc_u32 v1, s1, v1
+    words.extend(encode_mubuf(0x1C, 1, 2, 8, 0, true)); // buffer_store_dword v1, v2, s[8:11] offen
+    words.push(0xBF81_0000); // s_endpgm
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    NyxsShaderPackage {
+        stage: ShaderStage::Compute,
+        workgroup: [64, 1, 1],
+        code,
+        inputs: vec![NyxsInput {
+            is_sgpr: false,
+            reg: 0,
+            kind: NyxsInputKind::ThreadIdInGroup(0),
+        }],
+        exports: Vec::new(),
+        root_shapes: vec![
+            NyxsRootShape::Constants(2),
+            NyxsRootShape::Descriptor,
+            NyxsRootShape::Descriptor,
+        ],
+        sgpr_bindings: vec![
+            (0, NyxsSgprBinding::Constant { field: 0, dword: 0 }),
+            (1, NyxsSgprBinding::Constant { field: 0, dword: 1 }),
+            (4, NyxsSgprBinding::Descriptor { field: 1, dword: 0 }),
+            (5, NyxsSgprBinding::Descriptor { field: 1, dword: 1 }),
+            (6, NyxsSgprBinding::Descriptor { field: 1, dword: 2 }),
+            (7, NyxsSgprBinding::Descriptor { field: 1, dword: 3 }),
+            (8, NyxsSgprBinding::Descriptor { field: 2, dword: 0 }),
+            (9, NyxsSgprBinding::Descriptor { field: 2, dword: 1 }),
+            (10, NyxsSgprBinding::Descriptor { field: 2, dword: 2 }),
+            (11, NyxsSgprBinding::Descriptor { field: 2, dword: 3 }),
+        ],
+        initialized_sgprs: None,
+        lds_dwords: 0,
+        wave64: false,
+        has_static_samplers: false,
+    }
+    .encode()
+}
+
+fn build_nyxs_raw_va_root_const_bda_compute() -> Vec<u8> {
+    // Clean-room GFX10 compute shader dereferencing a raw 64-bit guest VA passed in root
+    // constants s[0:1] via `global_load_dword`.
+    let mut words = Vec::new();
+    words.push(0x3404_0082); // v_lshlrev_b32 v2, 2, v0
+    words.extend_from_slice(&[0xDC30_8000, 0x0100_0002]); // global_load_dword v1, v2, s[0:1]
+    words.extend(encode_mubuf(0x1C, 1, 2, 8, 0, true)); // buffer_store_dword v1, v2, s[8:11] offen
+    words.push(0xBF81_0000); // s_endpgm
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    NyxsShaderPackage {
+        stage: ShaderStage::Compute,
+        workgroup: [64, 1, 1],
+        code,
+        inputs: vec![NyxsInput {
+            is_sgpr: false,
+            reg: 0,
+            kind: NyxsInputKind::ThreadIdInGroup(0),
+        }],
+        exports: Vec::new(),
+        root_shapes: vec![
+            NyxsRootShape::Constants(2),
+            NyxsRootShape::Descriptor,
+            NyxsRootShape::Descriptor,
+        ],
+        sgpr_bindings: vec![
+            (0, NyxsSgprBinding::Constant { field: 0, dword: 0 }),
+            (1, NyxsSgprBinding::Constant { field: 0, dword: 1 }),
+            (4, NyxsSgprBinding::Descriptor { field: 1, dword: 0 }),
+            (5, NyxsSgprBinding::Descriptor { field: 1, dword: 1 }),
+            (6, NyxsSgprBinding::Descriptor { field: 1, dword: 2 }),
+            (7, NyxsSgprBinding::Descriptor { field: 1, dword: 3 }),
+            (8, NyxsSgprBinding::Descriptor { field: 2, dword: 0 }),
+            (9, NyxsSgprBinding::Descriptor { field: 2, dword: 1 }),
+            (10, NyxsSgprBinding::Descriptor { field: 2, dword: 2 }),
+            (11, NyxsSgprBinding::Descriptor { field: 2, dword: 3 }),
+        ],
+        initialized_sgprs: None,
+        lds_dwords: 0,
+        wave64: false,
+        has_static_samplers: false,
+    }
+    .encode()
+}
+
+fn build_nyxs_second_order_inline_cbv_bda_compute() -> Vec<u8> {
+    // Clean-room GFX10 compute shader modeling the BVH-builder pattern: loads a raw 64-bit guest
+    // VA (v1=lo, v2=hi) out of the root CBV s[4:7], then executes `global_load_dword v3, v[1:2], off`.
+    let mut words = Vec::new();
+    words.push(0x3408_0082); // v_lshlrev_b32 v4, 2, v0
+    words.extend(encode_mubuf(0x0C, 1, 4, 4, 0, true)); // buffer_load_dword v1, v4, s[4:7] offen offset:0
+    words.extend(encode_mubuf(0x0C, 2, 4, 4, 4, true)); // buffer_load_dword v2, v4, s[4:7] offen offset:4
+    words.extend_from_slice(&[0xDC30_8000, 0x037D_0001]); // global_load_dword v3, v[1:2], off
+    words.extend(encode_mubuf(0x1C, 3, 4, 8, 0, true)); // buffer_store_dword v3, v4, s[8:11] offen
+    words.push(0xBF81_0000); // s_endpgm
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    NyxsShaderPackage {
+        stage: ShaderStage::Compute,
+        workgroup: [64, 1, 1],
+        code,
+        inputs: vec![NyxsInput {
+            is_sgpr: false,
+            reg: 0,
+            kind: NyxsInputKind::ThreadIdInGroup(0),
+        }],
+        exports: Vec::new(),
+        root_shapes: vec![
+            NyxsRootShape::Constants(2),
+            NyxsRootShape::Descriptor,
+            NyxsRootShape::Descriptor,
+        ],
+        sgpr_bindings: vec![
+            (0, NyxsSgprBinding::Constant { field: 0, dword: 0 }),
+            (1, NyxsSgprBinding::Constant { field: 0, dword: 1 }),
+            (4, NyxsSgprBinding::Descriptor { field: 1, dword: 0 }),
+            (5, NyxsSgprBinding::Descriptor { field: 1, dword: 1 }),
+            (6, NyxsSgprBinding::Descriptor { field: 1, dword: 2 }),
+            (7, NyxsSgprBinding::Descriptor { field: 1, dword: 3 }),
+            (8, NyxsSgprBinding::Descriptor { field: 2, dword: 0 }),
+            (9, NyxsSgprBinding::Descriptor { field: 2, dword: 1 }),
+            (10, NyxsSgprBinding::Descriptor { field: 2, dword: 2 }),
+            (11, NyxsSgprBinding::Descriptor { field: 2, dword: 3 }),
+        ],
+        initialized_sgprs: None,
+        lds_dwords: 0,
+        wave64: false,
+        has_static_samplers: false,
+    }
+    .encode()
+}
+
+#[test]
+fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
+    let host_impl = Arc::new(Slot80_148TestHost::new(None));
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
+    let _guard = ctx.enter();
+
+    let dev_riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &dev_riid,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let dev = unsafe { &*dev_ptr.cast::<ID3D12Device>() };
+    let dev_vtbl = unsafe { &*dev.vtbl };
+
+    // Root signature shared across all real-translator PSOs:
+    // param 0 = 2 root constants (b0), param 1 = root CBV (b1), param 2 = root UAV (u0).
+    let rs_blob = NyrsRootSignature {
+        parameters: vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+            RootParamMeta::Cbv {
+                shader_register: 1,
+                register_space: 0,
+            },
+            RootParamMeta::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ],
+        static_samplers: Vec::new(),
+    }
+    .encode();
+    let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_root_signature)(
+                dev_ptr,
+                0,
+                rs_blob.as_ptr().cast(),
+                rs_blob.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            )
+        },
+        S_OK
+    );
+
+    let create_pso = |bytecode: &[u8]| -> *mut c_void {
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: bytecode.as_ptr().cast(),
+                byte_length: bytecode.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dev_vtbl.create_compute_pipeline_state)(
+                    dev_ptr,
+                    &desc,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut pso_ptr,
+                )
+            },
+            S_OK
+        );
+        pso_ptr
+    };
+
+    // Compile all five real-translator compute shaders through `CreateComputePipelineState`:
+    // 1. Real DXIL non-BDA compute shader (`fill_cs_6_0.dxil`, LocalSize [8, 8, 1])
+    let dxil_non_bda_pso = create_pso(FILL_CS_DXIL);
+    // 2. Real SM5-DXBC non-BDA compute shader (LocalSize [8, 8, 1])
+    let sm5_bytes = build_sm5_non_bda_compute_dxbc();
+    let sm5_non_bda_pso = create_pso(&sm5_bytes);
+    // 3. Real `gfx10-spv` (`NYXS`) non-BDA root-descriptor compute shader (LocalSize [64, 1, 1])
+    let nyxs_non_bda_bytes = build_nyxs_non_bda_root_desc_compute();
+    let nyxs_non_bda_pso = create_pso(&nyxs_non_bda_bytes);
+    // 4. Real `gfx10-spv` (`NYXS`) raw-VA BDA via root constants (`global_load_dword`)
+    let nyxs_rc_bda_bytes = build_nyxs_raw_va_root_const_bda_compute();
+    let nyxs_rc_bda_pso = create_pso(&nyxs_rc_bda_bytes);
+    // 5. Real `gfx10-spv` (`NYXS`) second-order raw-VA BDA loaded out of inline CBV
+    let nyxs_cbv_bda_bytes = build_nyxs_second_order_inline_cbv_bda_compute();
+    let nyxs_cbv_bda_pso = create_pso(&nyxs_cbv_bda_bytes);
+
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let cl = unsafe { &*cl_ptr.cast::<ID3D12GraphicsCommandList>() };
+    let xvt = unsafe { &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+
+    let uav_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                4096,
+                BufferUsage {
+                    unordered_access: true,
+                    constant: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("uav buf");
+    let uav_va = 0x0000_0040_0000_0000u64;
+    dev.state.buffer_addrs.insert(uav_va, 4096, uav_buf);
+
+    let before = snapshot_gpu_execution_milestones();
+
+    unsafe {
+        (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 1, uav_va);
+        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 2, uav_va);
+
+        // Pre-slot-148: even the second-order BDA shader executes normally.
+        (xvt.set_pipeline_state)(cl_ptr, nyxs_cbv_bda_pso);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 64, 1, 1, 0x8020);
+
+        // Allocate a slot-148 inline upload block and bind it as root CBV with empty tables.
+        let inline_cbv = (xvt.xbox_discovery.inline_upload_alloc)(cl_ptr, 128, 256);
+        assert!(!inline_cbv.is_null());
+        (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 1, inline_cbv as u64);
+
+        // Non-BDA shaders from ALL THREE translators MUST execute after slot 148 despite
+        // unconditional `OpTypePointer PhysicalStorageBuffer` declarations in their SPIR-V:
+        // 1. DXIL (`LocalSize [8, 8, 1]`): (24, 9, 1) -> (3, 2, 1)
+        (xvt.set_pipeline_state)(cl_ptr, dxil_non_bda_pso);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 24, 9, 1, 0x8020);
+
+        // 2. SM5-DXBC (`LocalSize [8, 8, 1]`): (16, 16, 1) -> (2, 2, 1)
+        (xvt.set_pipeline_state)(cl_ptr, sm5_non_bda_pso);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 16, 16, 1, 0x20);
+
+        // 3. `gfx10-spv` (`NYXS`) root-descriptor compute (`LocalSize [64, 1, 1]`): (130, 1, 1) -> (3, 1, 1)
+        (xvt.set_pipeline_state)(cl_ptr, nyxs_non_bda_pso);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 130, 1, 1, 0x20);
+
+        // 4 & 5. Real `gfx10-spv` BDA shaders (both root-constant raw VA and second-order inline
+        // CBV raw VA) MUST be cleanly guarded after slot 148 with empty tables!
+        (xvt.set_pipeline_state)(cl_ptr, nyxs_rc_bda_pso);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 64, 1, 1, 0x8020);
+
+        (xvt.set_pipeline_state)(cl_ptr, nyxs_cbv_bda_pso);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 128, 1, 1, 0x8020);
+    }
+
+    assert_eq!(unsafe { (xvt.close)(cl_ptr) }, S_OK);
+    assert!(cl.state.last_recorded_error_op().is_none());
+
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(
+        delta.inline_va_dispatches_skipped, 2,
+        "only the two genuine unrooted-BDA shaders must be skipped"
+    );
+    assert_eq!(
+        *host_impl.dispatches.lock().unwrap(),
+        vec![
+            DispatchArgs::new(1, 1, 1), // pre-slot-148 BDA
+            DispatchArgs::new(3, 2, 1), // post-slot-148 DXIL non-BDA
+            DispatchArgs::new(2, 2, 1), // post-slot-148 SM5-DXBC non-BDA
+            DispatchArgs::new(3, 1, 1), // post-slot-148 gfx10-spv non-BDA
+        ]
+    );
+
+    dev.state.buffer_addrs.remove_by_id(uav_buf);
+    host.destroy_buffer(uav_buf);
+    unsafe {
+        let pso_vtbl =
+            &*(*dxil_non_bda_pso.cast::<nyxia_d3d12::pipeline::ID3D12PipelineState>()).vtbl;
+        for p in [
+            dxil_non_bda_pso,
+            sm5_non_bda_pso,
+            nyxs_non_bda_pso,
+            nyxs_rc_bda_pso,
+            nyxs_cbv_bda_pso,
+        ] {
+            (pso_vtbl.unknown.release)(p);
+        }
+        let rs_vtbl = &*(*rs_ptr.cast::<nyxia_d3d12::root_sig::ID3D12RootSignature>()).vtbl;
+        (rs_vtbl.unknown.release)(rs_ptr);
+        (xvt.unknown.release)(cl_ptr);
+        (dev_vtbl.unknown.release)(dev_ptr);
+    }
 }
