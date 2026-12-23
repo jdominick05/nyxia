@@ -1358,6 +1358,8 @@ struct FenceTrackState {
     wait_fence_calls: Vec<(FenceId, u64)>,
     override_fence_value: Option<u64>,
     fail_wait_fence: bool,
+    on_fence_value: Option<Arc<dyn Fn(FenceId) + Send + Sync>>,
+    on_wait_fence: Option<Arc<dyn Fn(FenceId, u64) + Send + Sync>>,
 }
 
 struct FenceTrackHost {
@@ -1600,6 +1602,10 @@ impl HostGpu for FenceTrackHost {
         self.inner.destroy_fence(fence);
     }
     fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+        let hook = self.state.lock().unwrap().on_fence_value.clone();
+        if let Some(cb) = hook {
+            cb(fence);
+        }
         if let Some(val) = self.state.lock().unwrap().override_fence_value {
             return Ok(val);
         }
@@ -1609,10 +1615,14 @@ impl HostGpu for FenceTrackHost {
         self.inner.submit(desc)
     }
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
-        let mut st = self.state.lock().unwrap();
-        st.wait_fence_calls.push((fence, value));
-        let fail = st.fail_wait_fence;
-        drop(st);
+        let (fail, hook) = {
+            let mut st = self.state.lock().unwrap();
+            st.wait_fence_calls.push((fence, value));
+            (st.fail_wait_fence, st.on_wait_fence.clone())
+        };
+        if let Some(cb) = hook {
+            cb(fence, value);
+        }
         if fail {
             return Err(GpuError::DeviceLost);
         }
@@ -4294,4 +4304,563 @@ fn in_place_linear_upload_exactness_error_invalidation_and_b4g4r4a4_parity() {
             .as_deref(),
         Some(b4_guest.as_slice())
     );
+}
+
+#[test]
+fn staging_backpressure_count_watermark_reaps_older_half_and_bounds_allocations() {
+    use crate::resource::xbox_texture::{MAX_INFLIGHT_STAGING_BUFFERS, MAX_INFLIGHT_STAGING_BYTES};
+
+    assert_eq!(MAX_INFLIGHT_STAGING_BUFFERS, 64);
+    assert_eq!(MAX_INFLIGHT_STAGING_BYTES, 128 * 1024 * 1024);
+
+    let (concrete_host, track) = FenceTrackHost::new();
+    track.lock().unwrap().override_fence_value = Some(0);
+    let host: Arc<dyn HostGpu> = concrete_host;
+    let max_buffers = 4usize;
+    let reaper = Arc::new(XboxTextureStagingReaper::new_shared_with_limits(
+        Some(Arc::downgrade(&host)),
+        max_buffers,
+        MAX_INFLIGHT_STAGING_BYTES,
+    ));
+
+    let submit_one = |size: u64| -> u64 {
+        let fence = reaper.ensure_fence_and_reap(&host).unwrap().unwrap();
+        let (buf_id, cap) = reaper.acquire_staging_buffer(host.as_ref(), size).unwrap();
+        let cmd = host.create_command_list(CommandListKind::Graphics).unwrap();
+        host.begin_command_list(cmd).unwrap();
+        host.end_command_list(cmd).unwrap();
+        reaper
+            .submit_staging(host.as_ref(), fence, cmd, buf_id, cap)
+            .unwrap()
+            .unwrap()
+    };
+
+    // Fill up to max_buffers (4) without waiting.
+    for i in 1..=max_buffers {
+        let t = submit_one(4096);
+        assert_eq!(t, i as u64);
+        assert_eq!(reaper.pending_staging_count(), i);
+        assert_eq!(reaper.pending_staging_bytes(), (i as u64) * 4096);
+    }
+    assert!(track.lock().unwrap().wait_fence_calls.is_empty());
+    assert_eq!(track.lock().unwrap().created_buffers.len(), max_buffers);
+
+    // Next ensure_fence_and_reap hits count watermark (4 >= 4): waits on midpoint (len-1)/2 = 1
+    // (ticket 2), reaps older half [1, 2] into pool, leaves newer half [3, 4] pipelined.
+    let _fence = reaper.ensure_fence_and_reap(&host).unwrap().unwrap();
+    {
+        let st = track.lock().unwrap();
+        assert_eq!(st.wait_fence_calls.len(), 1);
+        assert_eq!(st.wait_fence_calls[0].1, 2);
+    }
+    assert_eq!(reaper.pending_staging_count(), 2);
+    assert_eq!(reaper.pending_staging_bytes(), 2 * 4096);
+    assert_eq!(reaper.pending_staging_tickets(), vec![3, 4]);
+    assert_eq!(reaper.pooled_staging_count(), 2);
+    assert_eq!(reaper.pooled_staging_bytes(), 2 * 4096);
+
+    // Run 16 more uploads: pool reuse keeps total created_buffers strictly bounded at max_buffers
+    // and pending_staging_count() <= max_buffers throughout.
+    for _ in 0..16 {
+        let _ = submit_one(4096);
+        assert!(reaper.pending_staging_count() <= max_buffers);
+        assert!(reaper.pending_staging_bytes() <= (max_buffers as u64) * 4096);
+    }
+    {
+        let st = track.lock().unwrap();
+        assert_eq!(st.created_buffers.len(), max_buffers);
+        assert!(st.wait_fence_calls.len() >= 8);
+        assert!(st.wait_fence_calls.windows(2).all(|w| w[0].1 < w[1].1));
+    }
+
+    assert!(reaper.drain_and_destroy(host.as_ref()));
+    assert_eq!(reaper.pending_staging_count(), 0);
+    assert_eq!(reaper.pending_staging_bytes(), 0);
+    assert_eq!(reaper.pooled_staging_count(), 0);
+    assert_eq!(reaper.pooled_staging_bytes(), 0);
+    let st = track.lock().unwrap();
+    assert_eq!(st.destroyed_buffers.len(), st.created_buffers.len());
+    assert_eq!(st.destroyed_fences.len(), 1);
+}
+
+#[test]
+fn staging_backpressure_byte_watermark_and_upload_subresources_integration() {
+    use crate::types::{D3D12_TEXTURE_LAYOUT_XBOX_LINEAR, DXGI_FORMAT_R8G8B8A8_UNORM};
+
+    let (concrete_host, track) = FenceTrackHost::new();
+    track.lock().unwrap().override_fence_value = Some(0);
+    let host: Arc<dyn HostGpu> = concrete_host;
+
+    // 4x16 RGBA8 linear texture -> 256B row pitch * 16 rows = 4096B staging buffer per upload.
+    let rd = make_tex_desc(
+        4,
+        16,
+        1,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_TEXTURE_LAYOUT_XBOX_LINEAR,
+    );
+    let layout = compute_xbox_texture_layout(&rd).unwrap();
+    assert_eq!(layout.total_size, 4096);
+    let guest = vec![0x5Au8; layout.total_size];
+    let tex_id = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            16,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                copy_dest: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+
+    // High buffer count cap (64), tight byte cap (16 KiB = 4 * 4096B).
+    let max_bytes = 16 * 1024u64;
+    let reaper = Arc::new(XboxTextureStagingReaper::new_shared_with_limits(
+        Some(Arc::downgrade(&host)),
+        64,
+        max_bytes,
+    ));
+    let backing = Arc::new(XboxTextureGuestBacking::new_with_reaper(
+        guest.as_ptr() as usize,
+        layout,
+        readable_query_for(guest.as_ptr() as usize, guest.len()),
+        rd.format,
+        Format::R8G8B8A8Unorm,
+        tex_id,
+        GpuResourceState::Common,
+        Arc::clone(&reaper),
+    ));
+
+    // First 4 uploads reach exactly 16 KiB without triggering wait_fence.
+    for i in 1..=4 {
+        assert_eq!(backing.upload_subresources(&host, &[0]).unwrap(), 4096);
+        assert_eq!(reaper.pending_staging_count(), i);
+        assert_eq!(reaper.pending_staging_bytes(), (i as u64) * 4096);
+    }
+    assert!(track.lock().unwrap().wait_fence_calls.is_empty());
+
+    // 5th upload triggers byte watermark -> waits on midpoint ticket 2, reaps 1 & 2 into pool,
+    // reuses one pooled buffer for ticket 5 -> pending_staging = [3, 4, 5] (12 KiB).
+    assert_eq!(backing.upload_subresources(&host, &[0]).unwrap(), 4096);
+    {
+        let st = track.lock().unwrap();
+        assert_eq!(st.wait_fence_calls.len(), 1);
+        assert_eq!(st.wait_fence_calls[0].1, 2);
+        assert_eq!(st.created_buffers.len(), 4);
+    }
+    assert_eq!(reaper.pending_staging_count(), 3);
+    assert_eq!(reaper.pending_staging_bytes(), 12 * 1024);
+    assert_eq!(reaper.pooled_staging_count(), 1);
+
+    // 12 more uploads stay strictly bounded <= 16 KiB and <= 4 created buffers.
+    for _ in 0..12 {
+        assert_eq!(backing.upload_subresources(&host, &[0]).unwrap(), 4096);
+        assert!(reaper.pending_staging_bytes() <= max_bytes);
+        assert!(reaper.pending_staging_count() <= 4);
+    }
+    assert_eq!(track.lock().unwrap().created_buffers.len(), 4);
+
+    // reap_and_wait_all clears pending_bytes and pooled_bytes cleanly.
+    assert!(reaper.reap_and_wait_all(host.as_ref()));
+    assert_eq!(reaper.pending_staging_count(), 0);
+    assert_eq!(reaper.pending_staging_bytes(), 0);
+    assert_eq!(reaper.pooled_staging_count(), 0);
+    assert_eq!(reaper.pooled_staging_bytes(), 0);
+
+    assert!(reaper.drain_and_destroy(host.as_ref()));
+}
+
+#[test]
+fn staging_backpressure_single_oversized_buffer_serializes_without_spinning() {
+    let (concrete_host, track) = FenceTrackHost::new();
+    track.lock().unwrap().override_fence_value = Some(0);
+    let host: Arc<dyn HostGpu> = concrete_host;
+
+    // Tight 8 KiB byte watermark; oversized uploads are 32 KiB (> max_inflight_bytes).
+    let max_bytes = 8 * 1024u64;
+    let oversized = 32 * 1024u64;
+    let reaper = Arc::new(XboxTextureStagingReaper::new_shared_with_limits(
+        Some(Arc::downgrade(&host)),
+        8,
+        max_bytes,
+    ));
+
+    let submit_one = |size: u64| -> u64 {
+        let fence = reaper.ensure_fence_and_reap(&host).unwrap().unwrap();
+        let (buf_id, cap) = reaper.acquire_staging_buffer(host.as_ref(), size).unwrap();
+        let cmd = host.create_command_list(CommandListKind::Graphics).unwrap();
+        host.begin_command_list(cmd).unwrap();
+        host.end_command_list(cmd).unwrap();
+        reaper
+            .submit_staging(host.as_ref(), fence, cmd, buf_id, cap)
+            .unwrap()
+            .unwrap()
+    };
+
+    // First oversized upload proceeds immediately on empty queue (existing pending only).
+    assert_eq!(submit_one(oversized), 1);
+    assert!(track.lock().unwrap().wait_fence_calls.is_empty());
+    assert_eq!(reaper.pending_staging_count(), 1);
+    assert_eq!(reaper.pending_staging_bytes(), oversized);
+
+    // Second oversized upload drains ticket 1 cleanly via index 0 and proceeds without spinning.
+    assert_eq!(submit_one(oversized), 2);
+    {
+        let st = track.lock().unwrap();
+        assert_eq!(st.wait_fence_calls.len(), 1);
+        assert_eq!(st.wait_fence_calls[0].1, 1);
+        // Ticket 1 was pooled and reused for ticket 2!
+        assert_eq!(st.created_buffers.len(), 1);
+    }
+    assert_eq!(reaper.pending_staging_count(), 1);
+    assert_eq!(reaper.pending_staging_bytes(), oversized);
+
+    // Drain ticket 2 first, then queue two small buffers (2 KiB each = 4 KiB < 8 KiB) followed by
+    // an oversized 32 KiB buffer (total = 36 KiB >= 8 KiB). The subsequent upload must loop twice:
+    // first reaping the older half [t3, t4], then draining the oversized t5, before proceeding.
+    track.lock().unwrap().override_fence_value = Some(2);
+    reaper.reap_completed();
+    track.lock().unwrap().override_fence_value = Some(0);
+    assert_eq!(reaper.pending_staging_count(), 0);
+    assert_eq!(reaper.pending_staging_bytes(), 0);
+
+    let t3 = submit_one(2048);
+    let t4 = submit_one(2048);
+    let t5 = submit_one(oversized);
+    assert_eq!((t3, t4, t5), (3, 4, 5));
+    assert_eq!(reaper.pending_staging_bytes(), 4096 + oversized);
+
+    let waits_before = track.lock().unwrap().wait_fence_calls.len();
+    let t6 = submit_one(2048);
+    assert_eq!(t6, 6);
+    {
+        let st = track.lock().unwrap();
+        let new_waits: Vec<u64> = st.wait_fence_calls[waits_before..]
+            .iter()
+            .map(|(_, v)| *v)
+            .collect();
+        assert_eq!(new_waits, vec![4, 5]);
+    }
+    assert_eq!(reaper.pending_staging_tickets(), vec![6]);
+    assert_eq!(reaper.pending_staging_bytes(), 2048);
+
+    assert!(reaper.drain_and_destroy(host.as_ref()));
+}
+
+#[test]
+fn staging_backpressure_drops_lock_before_wait_fence_reentrant() {
+    use crate::resource::xbox_texture::MAX_INFLIGHT_STAGING_BYTES;
+
+    let (concrete_host, track) = FenceTrackHost::new();
+    track.lock().unwrap().override_fence_value = Some(0);
+    let host: Arc<dyn HostGpu> = concrete_host;
+    let reaper = Arc::new(XboxTextureStagingReaper::new_shared_with_limits(
+        Some(Arc::downgrade(&host)),
+        2,
+        MAX_INFLIGHT_STAGING_BYTES,
+    ));
+
+    let submit_one = |size: u64| -> u64 {
+        let fence = reaper.ensure_fence_and_reap(&host).unwrap().unwrap();
+        let (buf_id, cap) = reaper.acquire_staging_buffer(host.as_ref(), size).unwrap();
+        let cmd = host.create_command_list(CommandListKind::Graphics).unwrap();
+        host.begin_command_list(cmd).unwrap();
+        host.end_command_list(cmd).unwrap();
+        reaper
+            .submit_staging(host.as_ref(), fence, cmd, buf_id, cap)
+            .unwrap()
+            .unwrap()
+    };
+
+    assert_eq!(submit_one(4096), 1);
+    assert_eq!(submit_one(4096), 2);
+
+    // Install a wait_fence hook that re-entrantly inspects pending_staging_count(),
+    // pending_staging_bytes(), and calls reap_completed() (advancing the mock fence so ticket 1
+    // gets reaped inside the hook). Must not deadlock or double-subtract pending_bytes.
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let observed_before_reap = Arc::new(Mutex::new((0usize, 0u64)));
+    let observed_after_reap = Arc::new(Mutex::new((0usize, 0u64)));
+    {
+        let reaper_cb = Arc::clone(&reaper);
+        let track_cb = Arc::clone(&track);
+        let hook_ran_cb = Arc::clone(&hook_ran);
+        let before_cb = Arc::clone(&observed_before_reap);
+        let after_cb = Arc::clone(&observed_after_reap);
+        track.lock().unwrap().on_wait_fence = Some(Arc::new(move |_fence, target| {
+            assert_eq!(target, 1);
+            *before_cb.lock().unwrap() = (
+                reaper_cb.pending_staging_count(),
+                reaper_cb.pending_staging_bytes(),
+            );
+            track_cb.lock().unwrap().override_fence_value = Some(target);
+            reaper_cb.reap_completed();
+            *after_cb.lock().unwrap() = (
+                reaper_cb.pending_staging_count(),
+                reaper_cb.pending_staging_bytes(),
+            );
+            hook_ran_cb.store(true, Ordering::Release);
+        }));
+    }
+
+    let _fence = reaper.ensure_fence_and_reap(&host).unwrap().unwrap();
+    assert!(hook_ran.load(Ordering::Acquire));
+    assert_eq!(*observed_before_reap.lock().unwrap(), (2, 8192));
+    assert_eq!(*observed_after_reap.lock().unwrap(), (1, 4096));
+    assert_eq!(reaper.pending_staging_count(), 1);
+    assert_eq!(reaper.pending_staging_bytes(), 4096);
+    assert_eq!(reaper.pending_staging_tickets(), vec![2]);
+    assert_eq!(reaper.pooled_staging_count(), 1);
+
+    track.lock().unwrap().on_wait_fence = None;
+    assert!(reaper.drain_and_destroy(host.as_ref()));
+}
+
+#[test]
+fn staging_backpressure_wait_fence_error_fails_closed_preserving_pending_bytes() {
+    use crate::resource::xbox_texture::MAX_INFLIGHT_STAGING_BYTES;
+
+    let (concrete_host, track) = FenceTrackHost::new();
+    track.lock().unwrap().override_fence_value = Some(0);
+    let host: Arc<dyn HostGpu> = concrete_host;
+    let reaper = Arc::new(XboxTextureStagingReaper::new_shared_with_limits(
+        Some(Arc::downgrade(&host)),
+        2,
+        MAX_INFLIGHT_STAGING_BYTES,
+    ));
+
+    let submit_one = |size: u64| -> u64 {
+        let fence = reaper.ensure_fence_and_reap(&host).unwrap().unwrap();
+        let (buf_id, cap) = reaper.acquire_staging_buffer(host.as_ref(), size).unwrap();
+        let cmd = host.create_command_list(CommandListKind::Graphics).unwrap();
+        host.begin_command_list(cmd).unwrap();
+        host.end_command_list(cmd).unwrap();
+        reaper
+            .submit_staging(host.as_ref(), fence, cmd, buf_id, cap)
+            .unwrap()
+            .unwrap()
+    };
+
+    assert_eq!(submit_one(4096), 1);
+    assert_eq!(submit_one(8192), 2);
+    assert_eq!(reaper.pending_staging_count(), 2);
+    assert_eq!(reaper.pending_staging_bytes(), 12288);
+
+    // Inject wait_fence failure during backpressure: must propagate Err, destroy nothing,
+    // pool nothing, and keep pending_staging + pending_bytes completely intact.
+    track.lock().unwrap().fail_wait_fence = true;
+    let err = reaper.ensure_fence_and_reap(&host).unwrap_err();
+    assert_eq!(err, GpuError::DeviceLost);
+    {
+        let st = track.lock().unwrap();
+        assert_eq!(st.wait_fence_calls.len(), 1);
+        assert_eq!(st.wait_fence_calls[0].1, 1);
+        assert!(st.destroyed_buffers.is_empty());
+    }
+    assert_eq!(reaper.pending_staging_count(), 2);
+    assert_eq!(reaper.pending_staging_bytes(), 12288);
+    assert_eq!(reaper.pending_staging_tickets(), vec![1, 2]);
+    assert_eq!(reaper.pooled_staging_count(), 0);
+    assert_eq!(reaper.pooled_staging_bytes(), 0);
+
+    // Recovery once wait_fence succeeds again: backpressure and teardown still work cleanly.
+    track.lock().unwrap().fail_wait_fence = false;
+    let _fence = reaper.ensure_fence_and_reap(&host).unwrap().unwrap();
+    assert_eq!(reaper.pending_staging_tickets(), vec![2]);
+    assert_eq!(reaper.pending_staging_bytes(), 8192);
+    assert_eq!(reaper.pooled_staging_count(), 1);
+
+    assert!(reaper.drain_and_destroy(host.as_ref()));
+    assert_eq!(reaper.pending_staging_bytes(), 0);
+    let st = track.lock().unwrap();
+    assert_eq!(st.destroyed_buffers.len(), st.created_buffers.len());
+}
+
+#[test]
+fn reap_completed_is_non_blocking_end_to_end_and_recovers_from_poison() {
+    use std::sync::mpsc;
+
+    let (concrete_host, track) = FenceTrackHost::new();
+    track.lock().unwrap().override_fence_value = Some(1);
+    let host: Arc<dyn HostGpu> = concrete_host;
+    let reaper = Arc::new(XboxTextureStagingReaper::new_shared(Some(Arc::downgrade(
+        &host,
+    ))));
+
+    let fence = reaper.ensure_fence_and_reap(&host).unwrap().unwrap();
+    let (buf_id, cap) = reaper.acquire_staging_buffer(host.as_ref(), 4096).unwrap();
+    let cmd = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(cmd).unwrap();
+    host.end_command_list(cmd).unwrap();
+    assert_eq!(
+        reaper
+            .submit_staging(host.as_ref(), fence, cmd, buf_id, cap)
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    assert_eq!(reaper.pending_staging_count(), 1);
+    assert_eq!(reaper.pending_staging_bytes(), 4096);
+
+    // Phase 1: lock held across initial peek in reap_completed() -> skips immediately without
+    // deadlocking.
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let reaper_t1 = Arc::clone(&reaper);
+    let t1 = std::thread::spawn(move || {
+        reaper_t1.with_state_locked_for_test(|| {
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+    });
+    locked_rx.recv().unwrap();
+    reaper.reap_completed();
+    release_tx.send(()).unwrap();
+    t1.join().unwrap();
+    assert_eq!(reaper.pending_staging_count(), 1);
+    assert_eq!(reaper.pending_staging_bytes(), 4096);
+
+    // Phase 2: lock acquired by another thread AFTER phase 1 peek, inside host.fence_value(),
+    // right before try_reap_up_to() -> skips immediately on WouldBlock without blocking.
+    let (p2_release_tx, p2_release_rx) = mpsc::channel();
+    let p2_release_rx = Arc::new(Mutex::new(Some(p2_release_rx)));
+    let p2_join = Arc::new(Mutex::new(None));
+    {
+        let reaper_cb = Arc::clone(&reaper);
+        let rx_cb = Arc::clone(&p2_release_rx);
+        let join_cb = Arc::clone(&p2_join);
+        track.lock().unwrap().on_fence_value = Some(Arc::new(move |_| {
+            let (l_tx, l_rx) = mpsc::channel();
+            let rel_rx = rx_cb.lock().unwrap().take().unwrap();
+            let r = Arc::clone(&reaper_cb);
+            let handle = std::thread::spawn(move || {
+                r.with_state_locked_for_test(|| {
+                    l_tx.send(()).unwrap();
+                    rel_rx.recv().unwrap();
+                });
+            });
+            l_rx.recv().unwrap();
+            *join_cb.lock().unwrap() = Some(handle);
+        }));
+    }
+    reaper.reap_completed();
+    track.lock().unwrap().on_fence_value = None;
+    p2_release_tx.send(()).unwrap();
+    p2_join.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(reaper.pending_staging_count(), 1);
+    assert_eq!(reaper.pending_staging_bytes(), 4096);
+
+    // Poisoned mutex still recovers via TryLockError::Poisoned(p).into_inner() and reaps!
+    let reaper_poison = Arc::clone(&reaper);
+    let _ = std::thread::spawn(move || {
+        reaper_poison.with_state_locked_for_test(|| {
+            panic!("intentional poison for try_lock recovery test");
+        });
+    })
+    .join();
+    reaper.reap_completed();
+    assert_eq!(reaper.pending_staging_count(), 0);
+    assert_eq!(reaper.pending_staging_bytes(), 0);
+    assert_eq!(reaper.pooled_staging_count(), 1);
+    assert_eq!(reaper.pooled_staging_bytes(), 4096);
+
+    assert!(reaper.drain_and_destroy(host.as_ref()));
+}
+
+#[test]
+fn pending_staging_preserves_monotonic_ticket_order_and_exact_bytes_across_partial_reaps() {
+    use crate::resource::xbox_texture::MAX_INFLIGHT_STAGING_BYTES;
+
+    let (concrete_host, track) = FenceTrackHost::new();
+    track.lock().unwrap().override_fence_value = Some(0);
+    let host: Arc<dyn HostGpu> = concrete_host;
+    let reaper = Arc::new(XboxTextureStagingReaper::new_shared_with_limits(
+        Some(Arc::downgrade(&host)),
+        5,
+        MAX_INFLIGHT_STAGING_BYTES,
+    ));
+
+    let fence = reaper.ensure_fence_and_reap(&host).unwrap().unwrap();
+    let submit_direct = |size: u64| -> u64 {
+        let (buf_id, cap) = reaper.acquire_staging_buffer(host.as_ref(), size).unwrap();
+        let cmd = host.create_command_list(CommandListKind::Graphics).unwrap();
+        host.begin_command_list(cmd).unwrap();
+        host.end_command_list(cmd).unwrap();
+        reaper
+            .submit_staging(host.as_ref(), fence, cmd, buf_id, cap)
+            .unwrap()
+            .unwrap()
+    };
+
+    // Submit 6 distinct-sized buffers: tickets [1, 2, 3, 4, 5, 6].
+    for (idx, sz) in [1024u64, 2048, 3072, 4096, 5120, 6144].iter().enumerate() {
+        assert_eq!(submit_direct(*sz), (idx + 1) as u64);
+    }
+    assert_eq!(reaper.pending_staging_tickets(), vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(reaper.pending_staging_bytes(), 21504);
+
+    // Partial reap #1 (ticket 1): retain keeps [2, 3, 4, 5, 6] strictly ordered (not swap_remove).
+    track.lock().unwrap().override_fence_value = Some(1);
+    reaper.reap_completed();
+    assert_eq!(reaper.pending_staging_tickets(), vec![2, 3, 4, 5, 6]);
+    assert_eq!(reaper.pending_staging_bytes(), 20480);
+
+    // Partial reap #2 (tickets 2, 3): retain keeps [4, 5, 6].
+    track.lock().unwrap().override_fence_value = Some(3);
+    reaper.reap_completed();
+    assert_eq!(reaper.pending_staging_tickets(), vec![4, 5, 6]);
+    assert_eq!(reaper.pending_staging_bytes(), 15360);
+
+    // Submit tickets 7 and 8 (using distinct sizes > 2x pooled sizes so fresh capacities match).
+    track.lock().unwrap().override_fence_value = Some(0);
+    assert_eq!(submit_direct(16384), 7);
+    assert_eq!(submit_direct(32768), 8);
+    assert_eq!(reaper.pending_staging_tickets(), vec![4, 5, 6, 7, 8]);
+    assert_eq!(reaper.pending_staging_bytes(), 15360 + 16384 + 32768);
+
+    // Backpressure at len == 5 selects true midpoint index (5 - 1) / 2 = 2 -> ticket 6!
+    let _ = reaper.ensure_fence_and_reap(&host).unwrap().unwrap();
+    {
+        let st = track.lock().unwrap();
+        assert_eq!(st.wait_fence_calls.len(), 1);
+        assert_eq!(st.wait_fence_calls[0].1, 6);
+    }
+    assert_eq!(reaper.pending_staging_tickets(), vec![7, 8]);
+    assert_eq!(reaper.pending_staging_bytes(), 16384 + 32768);
+
+    // Partial reap_and_wait_all: submit ticket 9 (65536B) concurrently during wait_fence(8).
+    // retain must remove [7, 8] and keep [9] with exact pending_bytes == 65536.
+    {
+        let reaper_cb = Arc::clone(&reaper);
+        let host_cb = Arc::clone(&host);
+        let submitted = Arc::new(AtomicBool::new(false));
+        track.lock().unwrap().on_wait_fence = Some(Arc::new(move |f, target| {
+            if target == 8 && !submitted.swap(true, Ordering::AcqRel) {
+                let (b, cap) = reaper_cb
+                    .acquire_staging_buffer(host_cb.as_ref(), 65536)
+                    .unwrap();
+                let cmd = host_cb
+                    .create_command_list(CommandListKind::Graphics)
+                    .unwrap();
+                host_cb.begin_command_list(cmd).unwrap();
+                host_cb.end_command_list(cmd).unwrap();
+                let t9 = reaper_cb
+                    .submit_staging(host_cb.as_ref(), f, cmd, b, cap)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(t9, 9);
+            }
+        }));
+    }
+    assert!(reaper.reap_and_wait_all(host.as_ref()));
+    track.lock().unwrap().on_wait_fence = None;
+    assert_eq!(reaper.pending_staging_tickets(), vec![9]);
+    assert_eq!(reaper.pending_staging_bytes(), 65536);
+
+    assert!(reaper.drain_and_destroy(host.as_ref()));
+    assert_eq!(reaper.pending_staging_count(), 0);
+    assert_eq!(reaper.pending_staging_bytes(), 0);
 }
