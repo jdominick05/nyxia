@@ -1106,7 +1106,12 @@ fn dummy_gfx_pso(host: &Arc<dyn HostGpu>) -> ComPtr<nyxia_d3d12::pipeline::ID3D1
     let mut variants = std::collections::HashMap::new();
     variants.insert(
         PrimitiveTopology::TriangleList,
-        GraphicsPipelineId::new(9002, 1),
+        Arc::new(
+            nyxia_d3d12::host_handle::OwnedGraphicsPipeline::new_detached(
+                Arc::clone(host),
+                GraphicsPipelineId::new(9002, 1),
+            ),
+        ),
     );
     let tmpl = nyxia_d3d12::pipeline::GraphicsPipelineTemplate {
         root_signature: RootSignatureId::new(1, 1),
@@ -1122,8 +1127,8 @@ fn dummy_gfx_pso(host: &Arc<dyn HostGpu>) -> ComPtr<nyxia_d3d12::pipeline::ID3D1
         base_topology: PrimitiveTopology::TriangleList,
         vertex_subgroup_size: std::sync::Mutex::new(None),
         fragment_subgroup_size: None,
-        augmented_root_signature: None,
         variants: std::sync::Mutex::new(variants),
+        owned_root_signature: None,
     };
     nyxia_d3d12::pipeline::new_graphics_pipeline(Arc::clone(host), tmpl)
 }
@@ -1333,7 +1338,7 @@ fn host_heap_id(heap: *mut c_void) -> DescriptorHeapId {
     unsafe { &*(heap as *const ID3D12DescriptorHeap) }
         .state
         .entry
-        .host_heap
+        .host_heap_id()
         .expect("shader-visible heap has a host heap")
 }
 
@@ -1623,7 +1628,7 @@ fn creation_matrix_capability_probe_and_validation() {
     assert_eq!(hr, E_NOINTERFACE);
     assert!(out.is_null());
     assert_eq!(host.created_heaps().len(), 5);
-    assert_eq!(host.destroyed_heaps().len(), 1);
+    assert!(host.destroyed_heaps().is_empty());
 
     // Null riid returns the direct COM pointer.
     let (hr, out) = create_heap_raw_null_riid(&dev, &valid_desc);
@@ -1631,7 +1636,7 @@ fn creation_matrix_capability_probe_and_validation() {
     assert!(!out.is_null());
     assert_eq!(unsafe { com_release(out) }, 0);
     assert_eq!(host.created_heaps().len(), 6);
-    assert_eq!(host.destroyed_heaps().len(), 2);
+    assert!(host.destroyed_heaps().is_empty());
 
     // Misaligned output storage is refused without writing.
     let mut storage = [0u8; 16];
@@ -1682,6 +1687,8 @@ fn creation_matrix_capability_probe_and_validation() {
     assert_eq!(unsafe { com_release(sampler) }, 0);
     assert_eq!(unsafe { com_release(rtv) }, 0);
     assert_eq!(unsafe { com_release(dsv) }, 0);
+    assert!(host.destroyed_heaps().is_empty());
+    drop(dev);
     assert_eq!(host.destroyed_heaps().len(), 4);
 }
 
@@ -1731,8 +1738,10 @@ fn qi_refcount_and_refcounted_lifecycle() {
     let cpu = heap_cpu_handle(heap);
     assert!(registry.resolve_cpu_handle(cpu).is_some());
     assert_eq!(unsafe { com_release(heap) }, 0);
-    assert_eq!(host.destroyed_heaps().len(), 1);
+    assert!(host.destroyed_heaps().is_empty());
     assert!(registry.resolve_cpu_handle(cpu).is_none());
+    drop(dev);
+    assert_eq!(host.destroyed_heaps().len(), 1);
 }
 
 #[test]
@@ -1841,7 +1850,7 @@ fn cpu_handle_addressability_mapping_and_lifetime() {
         entry.slots.read().unwrap()[3],
         CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
     ));
-    let host_heap_a = entry.host_heap.expect("shader heap has host heap");
+    let host_heap_a = entry.host_heap_id().expect("shader heap has host heap");
     assert!(host.host_descriptor(host_heap_a, 3).is_some());
     assert_eq!(host.host_heap_flushes(host_heap_a), 1);
 
@@ -1876,6 +1885,9 @@ fn cpu_handle_addressability_mapping_and_lifetime() {
     }
     assert!(host.copy_calls().is_empty());
     assert_eq!(unsafe { com_release(heap_b) }, 0);
+    assert!(host.destroyed_heaps().is_empty());
+    drop((resolved, entry));
+    drop(dev);
     assert_eq!(host.destroyed_heaps().len(), 2);
 }
 
@@ -2078,6 +2090,9 @@ fn observed_large_heap_count_and_exact_cap_probe() {
             .resolve_cpu_handle(last_cpu)
             .is_none()
     );
+    assert!(host.destroyed_heaps().is_empty());
+    drop((base, last));
+    drop(dev);
     assert_eq!(host.destroyed_heaps().len(), 1);
 }
 
@@ -2777,7 +2792,9 @@ fn copy_descriptors_simple_and_multi_range_host_paths() {
         entry_dst.slots.read().unwrap()[3],
         CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
     ));
-    let visible_host = entry_dst.host_heap.expect("visible heap has host heap");
+    let visible_host = entry_dst
+        .host_heap_id()
+        .expect("visible heap has host heap");
     assert!(host.host_descriptor(visible_host, 2).is_some());
     assert!(host.host_heap_flushes(visible_host) >= 1);
     assert!(matches!(
@@ -2804,7 +2821,9 @@ fn copy_descriptors_simple_and_multi_range_host_paths() {
         entry_dst.slots.read().unwrap()[5],
         CpuDescriptorSlot::Empty
     ));
-    let visible_host_for_empty = entry_dst.host_heap.expect("visible heap has host heap");
+    let visible_host_for_empty = entry_dst
+        .host_heap_id()
+        .expect("visible heap has host heap");
     assert!(host.host_descriptor(visible_host_for_empty, 5).is_none());
 
     // Multi-range CopyDescriptors: sparse destination ranges from contiguous source ranges,
@@ -3585,12 +3604,12 @@ fn command_list_cpu_consumers_and_descriptor_heap_binding() {
     let srv_host = unsafe { &*(srv_heap as *const ID3D12DescriptorHeap) }
         .state
         .entry
-        .host_heap
+        .host_heap_id()
         .unwrap();
     let sampler_host = unsafe { &*(sampler_heap as *const ID3D12DescriptorHeap) }
         .state
         .entry
-        .host_heap
+        .host_heap_id()
         .unwrap();
     let mut valid_heaps = [srv_heap, sampler_heap];
     unsafe {
@@ -5571,7 +5590,7 @@ fn plain_extension_zero_gap_mismatch_remain_host_owned_and_capability_never_prob
         assert!(dev.state.descriptors.resolve_cpu_handle(cpu).is_none());
     }
     assert_eq!(host.created_heaps().len(), extensions.len());
-    assert_eq!(host.destroyed_heaps().len(), extensions.len());
+    assert!(host.destroyed_heaps().is_empty());
     assert!(scratch.0.iter().all(|&byte| byte == 0x5A));
 
     // Capability probe with a valid-looking extension never probes, creates, or registers.
@@ -5663,6 +5682,9 @@ fn non_windows_valid_looking_extension_is_ignored_unplaced() {
     assert_eq!(host.created_heaps().len(), 1);
     assert!(host.destroyed_heaps().is_empty());
     assert_eq!(unsafe { com_release(heap) }, 0);
+    assert!(host.destroyed_heaps().is_empty());
+    drop(resolved);
+    drop(dev);
     assert_eq!(host.destroyed_heaps().len(), 1);
     assert!(scratch.0.iter().all(|&byte| byte == 0xA5));
 }
@@ -5874,7 +5896,7 @@ mod windows_placed_tests {
                 .expect("unplaced base resolves");
             assert_eq!(resolved.entry.cpu_base(), cpu.ptr);
             assert_eq!(unsafe { com_release(out) }, 0);
-            assert_eq!(host.destroyed_heaps().len(), before_destroyed + 1);
+            assert_eq!(host.destroyed_heaps().len(), before_destroyed);
             assert!(dev.state.descriptors.resolve_cpu_handle(cpu).is_none());
         }
 
@@ -6034,7 +6056,7 @@ mod windows_placed_tests {
         assert_pattern(&pages, required);
 
         assert_eq!(unsafe { com_release(heap) }, 0);
-        assert_eq!(host.destroyed_heaps().len(), 1);
+        assert!(host.destroyed_heaps().is_empty());
         assert!(dev_ref.state.descriptors.resolve_cpu_handle(cpu).is_none());
         assert!(
             dev_ref
@@ -6043,6 +6065,9 @@ mod windows_placed_tests {
                 .resolve_cpu_handle(last_cpu)
                 .is_none()
         );
+        drop((base, last));
+        drop(dev);
+        assert_eq!(host.destroyed_heaps().len(), 1);
         assert_pattern(&pages, required);
     }
 
@@ -6157,8 +6182,8 @@ mod windows_placed_tests {
             .resolve_cpu_handle(dsv_cpu)
             .expect("dsv placed base")
             .entry;
-        let cbv_host = cbv_entry.host_heap.expect("cbv host heap");
-        let sampler_host = sampler_entry.host_heap.expect("sampler host heap");
+        let cbv_host = cbv_entry.host_heap_id().expect("cbv host heap");
+        let sampler_host = sampler_entry.host_heap_id().expect("sampler host heap");
 
         // CBV writes at first and last placed slots.
         let cbv_view = D3D12_CONSTANT_BUFFER_VIEW_DESC {
@@ -6378,11 +6403,13 @@ mod windows_placed_tests {
         assert_eq!(unsafe { com_release(rtv_heap) }, 0);
         assert_eq!(unsafe { com_release(dsv_heap) }, 0);
         assert_eq!(unsafe { com_release(staging) }, 0);
-        assert_eq!(host.destroyed_heaps().len(), 3);
+        assert!(host.destroyed_heaps().is_empty());
         for handle in [cbv_cpu, sampler_cpu, rtv_cpu, dsv_cpu, staging_cpu] {
             assert!(dev.state.descriptors.resolve_cpu_handle(handle).is_none());
         }
+        drop((cbv_entry, sampler_entry, rtv_entry, dsv_entry));
         drop(dev);
+        assert_eq!(host.destroyed_heaps().len(), 3);
         let mut destroyed_views = host.view_destroy_calls();
         assert_eq!(
             destroyed_views
@@ -6598,7 +6625,7 @@ mod windows_placed_tests {
             v_entry.slots.read().unwrap()[2],
             CpuDescriptorSlot::Shader(Descriptor::Buffer(_))
         ));
-        let visible_host = v_entry.host_heap.expect("visible placed host heap");
+        let visible_host = v_entry.host_heap_id().expect("visible placed host heap");
         assert!(host.host_descriptor(visible_host, 2).is_some());
         assert!(host.host_heap_flushes(visible_host) >= 1);
 
@@ -6854,8 +6881,12 @@ mod windows_placed_tests {
         ] {
             assert_eq!(unsafe { com_release(heap) }, 0);
         }
-        assert_eq!(host.destroyed_heaps().len(), 4);
+        assert_eq!(host.destroyed_heaps().len(), 0); // 4 retired, drained on drop(dev)
+        drop((
+            s_entry, v_entry, ss_entry, sv_entry, rd_entry, rs_entry, dd_entry, ds_entry,
+        ));
         drop(dev);
+        assert_eq!(host.destroyed_heaps().len(), 4);
         let mut destroyed_views = host.view_destroy_calls();
         for expected in [
             old_rd_views[0],
@@ -7202,8 +7233,9 @@ mod windows_placed_tests {
         ] {
             assert_eq!(unsafe { com_release(ptr) }, 0);
         }
-        assert_eq!(host.destroyed_heaps().len(), 3);
+        assert_eq!(host.destroyed_heaps().len(), 0); // 3 retired, drained on drop(dev)
         drop(dev);
+        assert_eq!(host.destroyed_heaps().len(), 3);
         let mut destroyed_views = host.view_destroy_calls();
         destroyed_views.sort();
         let mut unique = destroyed_views.clone();
@@ -7363,7 +7395,7 @@ mod windows_placed_tests {
         let (hr, out) = create_heap_with_placement(&dev, &qi_desc, &bogus);
         assert_eq!(hr, E_NOINTERFACE);
         assert!(out.is_null());
-        assert_eq!(host.destroyed_heaps().len(), destroyed_before + 1);
+        assert_eq!(host.destroyed_heaps().len(), destroyed_before);
         assert!(
             dev.state
                 .descriptors
@@ -7417,6 +7449,9 @@ mod windows_placed_tests {
             assert_eq!(unsafe { com_release(heap) }, 0);
         }
         // Two recorded create attempts failed in the host and never owned a heap.
+        assert!(host.destroyed_heaps().is_empty());
+        drop(aliased);
+        drop(dev);
         assert_eq!(host.destroyed_heaps().len(), created_total - 2);
         assert_pattern(&pages, 1024);
     }

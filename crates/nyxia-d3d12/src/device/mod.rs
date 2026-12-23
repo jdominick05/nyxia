@@ -21,7 +21,7 @@ use crate::device_registry;
 use crate::exports::{GuestMemoryPinner, GuestResourceAllocator};
 use crate::fence::FenceEventSignaler;
 use crate::heap::{DeferredTextureViewReaper, DescriptorRegistry};
-use crate::pipeline::OwnedAugmentedRootSignature;
+use crate::host_handle::{DeferredHostHandleReaper, OwnedRootSignature, RootSignatureOwnerMap};
 use crate::resource::{
     DeferredTextureReaper, DualDepthUavRegistry, ID3D12Resource, UploadTracker,
     XboxTextureGuestBacking, destroy_retired_texture, fail_closed_retired_texture,
@@ -376,6 +376,14 @@ pub struct DeviceState {
     /// buffers, and guest allocations) released while bindless descriptor heaps or open command
     /// lists may still reference child views.
     pub deferred_texture_reaper: Arc<DeferredTextureReaper>,
+    /// Deferred destruction queue for host root signatures, compute/graphics pipelines, and
+    /// shader-visible descriptor heaps released while dependent PSOs or open/in-flight command
+    /// lists may still reference them.
+    pub deferred_host_handle_reaper: Arc<DeferredHostHandleReaper>,
+    /// Weak side-table mapping live host `RootSignatureId` handles to their
+    /// `OwnedRootSignature` owners so `Create*PipelineState` retains base root signatures
+    /// without editing `src/root_sig.rs`.
+    pub(crate) root_sig_owners: Arc<RootSignatureOwnerMap>,
     /// Optional host event signaler for `ID3D12Fence::SetEventOnCompletion`.
     pub event_signaler: Option<FenceEventSignaler>,
     /// Optional guest virtual-allocation query for `ID3D12Device3::OpenExistingHeapFromAddress`.
@@ -409,11 +417,11 @@ pub struct DeviceState {
     /// Device-owned augmented root signatures appending synthetic static samplers
     /// for shaders with compile-time inline `SQ_IMG_SAMP` descriptors.
     ///
-    /// Shared via `Arc<OwnedAugmentedRootSignature>` with every live
+    /// Shared via `Arc<OwnedRootSignature>` with every live PSO and
     /// `GraphicsPipelineTemplate` using it so releasing the device before a PSO
     /// drops cannot invalidate lazy per-topology variants.
     pub(crate) inline_sampler_root_sigs:
-        Mutex<HashMap<(Vec<u8>, Vec<InlineStaticSampler>), Arc<OwnedAugmentedRootSignature>>>,
+        Mutex<HashMap<(Vec<u8>, Vec<InlineStaticSampler>), Arc<OwnedRootSignature>>>,
     /// Exact heap address of this COM object as registered in the live-device registry.
     ///
     /// Kept private so registration cannot be bypassed by external literal construction.
@@ -430,12 +438,14 @@ impl Drop for DeviceState {
             .inline_sampler_root_sigs
             .get_mut()
             .unwrap_or_else(|p| p.into_inner());
-        // Dropping the device's `Arc` releases each signature immediately if no
-        // live PSO/template still references it, or defers destruction until the
-        // last referencing `GraphicsPipelineTemplate` drops.
+        // Dropping the device's `Arc` retires each unreferenced signature into
+        // `deferred_host_handle_reaper` so it drains under the single `wait_idle()`
+        // below (after pipelines), or defers retirement until the last referencing
+        // PSO/`GraphicsPipelineTemplate` drops.
         inline_root_sigs.clear();
         let deferred_views = self.deferred_view_reaper.take_for_device_drop();
         let deferred_textures = self.deferred_texture_reaper.take_for_device_drop();
+        let deferred_handles = self.deferred_host_handle_reaper.take_for_device_drop();
         let inline_views = self
             .xbox_inline_texture_views
             .get_mut()
@@ -444,10 +454,14 @@ impl Drop for DeviceState {
             .xbox_inline_textures
             .get_mut()
             .unwrap_or_else(|p| p.into_inner());
+        let drain_uma_here =
+            Arc::strong_count(&self.uma_importer) == 1 && self.uma_importer.has_pending_imports();
         if !deferred_views.is_empty()
             || !deferred_textures.is_empty()
+            || !deferred_handles.is_empty()
             || !inline_views.is_empty()
             || !inline_textures.is_empty()
+            || drain_uma_here
         {
             if self.host.wait_idle().is_ok() {
                 for view in deferred_views {
@@ -467,9 +481,16 @@ impl Drop for DeviceState {
                 for entry in deferred_textures {
                     destroy_retired_texture(&*self.host, entry);
                 }
+                deferred_handles.destroy_after_quiesce(&*self.host);
+                self.deferred_host_handle_reaper
+                    .finish_device_drop(&*self.host);
+                if drain_uma_here {
+                    self.uma_importer.drain_after_quiesce();
+                }
             } else {
                 self.deferred_view_reaper.mark_quiesce_failed();
                 self.deferred_texture_reaper.mark_quiesce_failed();
+                self.deferred_host_handle_reaper.mark_quiesce_failed();
                 for entry in deferred_textures {
                     fail_closed_retired_texture(entry);
                 }
@@ -479,7 +500,13 @@ impl Drop for DeviceState {
                     }
                 }
                 inline_views.clear();
+                if drain_uma_here {
+                    self.uma_importer.fail_closed_on_quiesce_failure();
+                }
             }
+        } else {
+            self.deferred_host_handle_reaper
+                .finish_device_drop(&*self.host);
         }
         let reaper = self.upload_tracker.staging_reaper();
         if Arc::strong_count(&self.upload_tracker) == 1 && Arc::strong_count(reaper) == 1 {
@@ -631,6 +658,8 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             xbox_inline_texture_views: Mutex::new(Vec::new()),
             deferred_view_reaper: Arc::new(DeferredTextureViewReaper::new()),
             deferred_texture_reaper,
+            deferred_host_handle_reaper: Arc::new(DeferredHostHandleReaper::new()),
+            root_sig_owners: Arc::new(Mutex::new(HashMap::new())),
             event_signaler,
             virtual_allocation_query,
             resource_allocator,

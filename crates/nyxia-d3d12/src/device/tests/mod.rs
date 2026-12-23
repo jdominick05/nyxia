@@ -583,6 +583,8 @@ fn injected_absent_and_ignored_extension_shapes_create_unplaced_heap() {
         assert_eq!(release_heap(out), 0);
     }
     assert_eq!(host.created_heaps().len(), 6);
+    assert!(host.destroyed_heaps().is_empty());
+    drop(dev);
     assert_eq!(host.destroyed_heaps().len(), 6);
 }
 
@@ -644,8 +646,11 @@ fn injected_valid_placement_uses_guest_base_host_first_and_no_slot_storage() {
     assert_eq!(resolved.entry.slots.read().unwrap().len(), 4);
     assert!(resolved.entry.host_heap.is_some());
     assert_eq!(release_heap(out), 0);
-    assert_eq!(host.destroyed_heaps().len(), 1);
+    assert!(host.destroyed_heaps().is_empty());
     assert!(dev.state.descriptors.resolve_cpu_handle(cpu).is_none());
+    drop(resolved);
+    drop(dev);
+    assert_eq!(host.destroyed_heaps().len(), 1);
 }
 
 #[test]
@@ -1021,6 +1026,8 @@ fn injected_host_failure_maps_and_skips_local_allocation() {
     );
     assert_eq!(heap_cpu_handle(out).ptr as u64, address);
     assert_eq!(release_heap(out), 0);
+    assert!(host.destroyed_heaps().is_empty());
+    drop(dev);
     assert_eq!(host.destroyed_heaps().len(), 1);
 }
 
@@ -1119,6 +1126,7 @@ fn injected_registry_id_exhaustion_and_overlap_cleanup_destroy_host_once() {
         })
         .expect("winner still resolves");
     assert_eq!(resolved.heap_id, 1);
+    drop(resolved);
     drop(first);
     assert_eq!(host.destroyed_heaps().len(), 3);
     assert_eq!(*host.destroyed_heaps().last().unwrap(), first_host_id);
@@ -2387,6 +2395,8 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             xbox_inline_texture_views: Mutex::new(Vec::new()),
             deferred_view_reaper: Arc::new(DeferredTextureViewReaper::new()),
             deferred_texture_reaper: Arc::new(DeferredTextureReaper::new()),
+            deferred_host_handle_reaper: Arc::new(DeferredHostHandleReaper::new()),
+            root_sig_owners: Arc::new(Mutex::new(HashMap::new())),
             event_signaler: None,
             virtual_allocation_query: query,
             resource_allocator: None,
@@ -4013,8 +4023,12 @@ fn graphics_pso_sanitizes_stencil_and_forwards_subgroup_sizes() {
     };
     assert_eq!(tmpl.effective_vertex_subgroup_size(), Some(64));
     assert_eq!(tmpl.fragment_subgroup_size, Some(64));
-    tmpl.get_or_create(dyn_host.as_ref(), PrimitiveTopology::TriangleStrip)
-        .expect("lazy strip variant");
+    tmpl.get_or_create_owned(
+        &dyn_host,
+        &dev.state.deferred_host_handle_reaper,
+        PrimitiveTopology::TriangleStrip,
+    )
+    .expect("lazy strip variant");
     let lazy_calls = host.take_calls();
     assert_eq!(lazy_calls.len(), 1);
     assert!(lazy_calls[0].is_ex);
@@ -13237,7 +13251,7 @@ fn xbox_direct_memcpy_table_bindless_uav_and_clear() {
         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         base,
     );
-    let placed_host_heap = placed.state.entry.host_heap.unwrap();
+    let placed_host_heap = placed.state.entry.host_heap_id().unwrap();
 
     let buf_id = host
         .create_buffer(&BufferDesc::new(512, BufferUsage::CONSTANT))
@@ -13973,7 +13987,7 @@ fn augmented_root_signature_ex_fallback_space_collision_and_drop_cleanup() {
     // Build a GraphicsPipelineTemplate retaining the augmented RS past device drop.
     let tmpl = GraphicsPipelineTemplate {
         root_signature: aug1_id,
-        augmented_root_signature: Some(Arc::clone(&aug1_owned)),
+        owned_root_signature: Some(Arc::clone(&aug1_owned)),
         vs_words: Arc::new(vec![crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0]),
         ps_words: Arc::new(vec![crate::shader::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0]),
         vertices: Vec::new(),

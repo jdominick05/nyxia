@@ -1,7 +1,9 @@
 //! Queues, allocators, command lists, fences, query heaps, command signatures, shader cache sessions, and allocation-info queries.
 
 use crate::allocator::new_command_allocator_for_origin;
-use crate::cmdlist::{new_command_list, new_xbox_command_list_with_uma_and_allocator};
+use crate::cmdlist::{
+    new_command_list_with_reaper, new_xbox_command_list_with_uma_allocator_and_reaper,
+};
 use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, E_POINTER, GUID, HRESULT, S_OK};
 use crate::command_signature::{
     new_command_signature, parse_and_validate_desc as parse_command_signature_desc,
@@ -117,20 +119,22 @@ pub(super) unsafe extern "win64" fn dev_create_command_list(
         return E_INVALIDARG;
     };
     let cl_res = match dev.state.device_origin {
-        DeviceOrigin::Windows => new_command_list(
+        DeviceOrigin::Windows => new_command_list_with_reaper(
             Arc::clone(&dev.state.host),
             Arc::clone(&dev.state.descriptors),
             Arc::clone(&dev.state.buffer_addrs),
+            Arc::clone(&dev.state.deferred_host_handle_reaper),
             ty,
             initial_state,
         ),
-        DeviceOrigin::Xbox => new_xbox_command_list_with_uma_and_allocator(
+        DeviceOrigin::Xbox => new_xbox_command_list_with_uma_allocator_and_reaper(
             Arc::clone(&dev.state.host),
             Arc::clone(&dev.state.descriptors),
             Arc::clone(&dev.state.buffer_addrs),
             Arc::clone(&dev.state.dual_depth_uav_textures),
             Some(Arc::clone(&dev.state.uma_importer)),
             dev.state.resource_allocator.clone(),
+            Arc::clone(&dev.state.deferred_host_handle_reaper),
             ty,
             initial_state,
         ),

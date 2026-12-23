@@ -2343,7 +2343,9 @@ fn create_sampler2_windows_success_descriptor_write() {
         assert_eq!(resolved.slot, 0);
         let heap_id = resolved.heap_id;
         let heap_entry = dev.state.descriptors.get(heap_id).expect("heap registered");
-        let host_heap = heap_entry.host_heap.expect("sampler heap has host heap");
+        let host_heap = heap_entry
+            .host_heap_id()
+            .expect("sampler heap has host heap");
         assert!(matches!(
             heap_entry.slots.read().unwrap()[0],
             CpuDescriptorSlot::Empty
@@ -2739,7 +2741,7 @@ fn create_sampler2_validation_void_safety() {
         let resolved = dev.state.descriptors.resolve_cpu_handle(start).unwrap();
         let heap_id = resolved.heap_id;
         let entry = dev.state.descriptors.get(heap_id).unwrap();
-        let host_heap = entry.host_heap.unwrap();
+        let host_heap = entry.host_heap_id().unwrap();
         let desc2 = valid_sampler_desc2();
         let f = slot_fn!(dev_ptr, 79usize, CreateSampler2Fn);
 

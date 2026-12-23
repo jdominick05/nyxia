@@ -1044,8 +1044,8 @@ fn record_sample_graphics_commands(
             base_topology: gantry_host_api::pipeline::PrimitiveTopology::TriangleList,
             vertex_subgroup_size: std::sync::Mutex::new(None),
             fragment_subgroup_size: None,
-            augmented_root_signature: None,
             variants: std::sync::Mutex::new(std::collections::HashMap::new()),
+            owned_root_signature: None,
         },
     );
     let barrier = crate::types::D3D12_RESOURCE_BARRIER {

@@ -1,9 +1,12 @@
 //! Root signatures, compute/graphics PSOs, pipeline-state streams, and SPIR-V word-budget helpers.
 
 use crate::com::{ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, GUID, HRESULT};
+use crate::host_handle::{
+    OwnedComputePipeline, OwnedGraphicsPipeline, OwnedRootSignature, RetiringRootSignatureHost,
+};
 use crate::pipeline::{
-    GraphicsPipelineTemplate, ID3D12PipelineState, OwnedAugmentedRootSignature, UnavailablePsoInfo,
-    create_host_graphics_pipeline, new_compute_pipeline_with_root_params_and_meta,
+    GraphicsPipelineTemplate, ID3D12PipelineState, UnavailablePsoInfo,
+    create_host_graphics_pipeline, new_compute_pipeline_with_owner,
     new_graphics_pipeline_with_root_params, new_unavailable_pipeline,
     parse_compute_spirv_meta_with_roots,
 };
@@ -111,12 +114,24 @@ pub(super) unsafe extern "win64" fn dev_create_root_signature(
         }
     };
     let rs_for_trace = d3d12_trace_enabled().then(|| nyrs.clone());
-    let rs = new_root_signature(
-        Arc::clone(&dev.state.host),
-        id,
-        nyrs.parameters,
-        nyrs.static_samplers,
+    let owned_rs = Arc::new(
+        OwnedRootSignature::new(
+            Arc::clone(&dev.state.host),
+            id,
+            Arc::clone(&dev.state.deferred_host_handle_reaper),
+        )
+        .with_owner_registry(Arc::downgrade(&dev.state.root_sig_owners)),
     );
+    dev.state
+        .root_sig_owners
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(id, Arc::downgrade(&owned_rs));
+    let rs_host = Arc::new(RetiringRootSignatureHost::new(
+        Arc::clone(&dev.state.host),
+        owned_rs,
+    ));
+    let rs = new_root_signature(rs_host, id, nyrs.parameters, nyrs.static_samplers);
     let hr = return_com_interface(rs, riid, pp_root_signature);
     if hr < 0 {
         trace_create_root_signature_failure(
@@ -212,14 +227,14 @@ pub(super) unsafe fn create_compute_pipeline_state_object(
 }
 
 /// Resolve the base `RootSignatureId` or a device-cached augmented
-/// [`OwnedAugmentedRootSignature`] when a compiled shader carries inline
+/// [`OwnedRootSignature`] when a compiled shader carries inline
 /// constant `SQ_IMG_SAMP` descriptors.
 pub(super) fn get_or_create_augmented_root_signature(
     dev: &ID3D12Device,
     base_id: RootSignatureId,
     rs_meta: &NyrsRootSignature,
     inline_samplers: &[InlineStaticSampler],
-) -> gantry_host_api::GpuResult<(RootSignatureId, Option<Arc<OwnedAugmentedRootSignature>>)> {
+) -> gantry_host_api::GpuResult<(RootSignatureId, Option<Arc<OwnedRootSignature>>)> {
     if inline_samplers.is_empty() {
         return Ok((base_id, None));
     }
@@ -233,12 +248,25 @@ pub(super) fn get_or_create_augmented_root_signature(
         return Ok((owned.id(), Some(Arc::clone(owned))));
     }
     let id = rs_meta.create_augmented_on_host(dev.state.host.as_ref(), inline_samplers)?;
-    let owned = Arc::new(OwnedAugmentedRootSignature::new(
+    let owned = Arc::new(OwnedRootSignature::new(
         Arc::clone(&dev.state.host),
         id,
+        Arc::clone(&dev.state.deferred_host_handle_reaper),
     ));
     cache.insert(key, Arc::clone(&owned));
     Ok((id, Some(owned)))
+}
+
+fn lookup_root_signature_owner(
+    dev: &ID3D12Device,
+    id: RootSignatureId,
+) -> Option<Arc<OwnedRootSignature>> {
+    dev.state
+        .root_sig_owners
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&id)
+        .and_then(std::sync::Weak::upgrade)
 }
 
 /// On Xbox-origin devices, convert a helper `E_FAIL` shader-translation,
@@ -351,7 +379,7 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
             COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
         );
     }
-    let (effective_root_signature, _augmented_rs) = match get_or_create_augmented_root_signature(
+    let (effective_root_signature, augmented_rs) = match get_or_create_augmented_root_signature(
         dev,
         root_signature,
         &rs_meta,
@@ -420,11 +448,19 @@ pub(super) unsafe fn create_compute_pipeline_state_object_with_budget(
             ok_count,
         });
     }
-    let compute_meta =
-        parse_compute_spirv_meta_with_roots(&compiled.words, Some(&rs_meta.parameters));
-    Ok(new_compute_pipeline_with_root_params_and_meta(
+    let effective_rs_owner =
+        augmented_rs.or_else(|| lookup_root_signature_owner(dev, root_signature));
+    let owned_compute = Arc::new(OwnedComputePipeline::new(
         Arc::clone(&dev.state.host),
         id,
+        Arc::clone(&dev.state.deferred_host_handle_reaper),
+    ));
+    let compute_meta =
+        parse_compute_spirv_meta_with_roots(&compiled.words, Some(&rs_meta.parameters));
+    Ok(new_compute_pipeline_with_owner(
+        Arc::clone(&dev.state.host),
+        owned_compute,
+        effective_rs_owner,
         rs_meta.parameters.clone(),
         compute_meta,
     ))
@@ -1253,11 +1289,19 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             ok_count,
         });
     }
+    let effective_rs_owner =
+        augmented_root_signature.or_else(|| lookup_root_signature_owner(dev, rs.state.id));
     let mut variants = HashMap::new();
-    variants.insert(base_topology, created.id);
+    variants.insert(
+        base_topology,
+        Arc::new(OwnedGraphicsPipeline::new(
+            Arc::clone(&dev.state.host),
+            created.id,
+            Arc::clone(&dev.state.deferred_host_handle_reaper),
+        )),
+    );
     let template = GraphicsPipelineTemplate {
         root_signature: effective_root_signature,
-        augmented_root_signature,
         vs_words,
         ps_words,
         vertices,
@@ -1271,6 +1315,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         vertex_subgroup_size: Mutex::new(created.effective_vertex_subgroup_size),
         fragment_subgroup_size: ps_subgroup_size,
         variants: Mutex::new(variants),
+        owned_root_signature: effective_rs_owner,
     };
     Ok(new_graphics_pipeline_with_root_params(
         Arc::clone(&dev.state.host),

@@ -1306,12 +1306,12 @@ fn compute_root_table_multi_range_coalescing_matches_host_signature() {
     let view_host_heap = unsafe { &*(view_heap as *const ID3D12DescriptorHeap) }
         .state
         .entry
-        .host_heap
+        .host_heap_id()
         .expect("view host heap");
     let smp_host_heap = unsafe { &*(smp_heap as *const ID3D12DescriptorHeap) }
         .state
         .entry
-        .host_heap
+        .host_heap_id()
         .expect("sampler host heap");
 
     let cvt = unsafe { &*cmdlist_obj(cl).vtbl };
@@ -1424,7 +1424,7 @@ fn compute_root_table_adapts_same_heap_count_across_pso_switch_and_replays() {
     let view_host_heap = unsafe { &*(view_heap as *const ID3D12DescriptorHeap) }
         .state
         .entry
-        .host_heap
+        .host_heap_id()
         .expect("view host heap");
 
     let cvt = unsafe { &*cmdlist_obj(cl).vtbl };

@@ -18,6 +18,9 @@ use crate::com::{
     ComImpl, ComObject, ComPtr, E_NOTIMPL, GUID, HRESULT, IID_ID3D12DEVICE_CHILD, IID_ID3D12OBJECT,
     IID_ID3D12PAGEABLE, IID_ID3D12PIPELINE_STATE, IUnknownVtbl, S_OK, unknown_vtbl,
 };
+use crate::host_handle::{
+    DeferredHostHandleReaper, OwnedComputePipeline, OwnedGraphicsPipeline, OwnedRootSignature,
+};
 use crate::root_sig::RootParamMeta;
 use crate::trace::{
     PsoTraceStage, record_vertex_subgroup_fallback, trace_pso_vertex_subgroup_fallback,
@@ -51,44 +54,15 @@ pub struct ID3D12PipelineStateVtbl {
         nyxia_guest_fn_ptr!(unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT),
 }
 
-/// Owning RAII handle for a synthesized host [`RootSignatureId`] carrying
-/// decoded inline static samplers.
-///
-/// Shared between `DeviceState`'s cache and every live
-/// [`GraphicsPipelineTemplate`] referencing it so releasing the device before a
-/// PSO/command list drops cannot invalidate lazy per-topology variants.
-pub struct OwnedAugmentedRootSignature {
-    host: Arc<dyn HostGpu>,
-    id: RootSignatureId,
-}
-
-impl OwnedAugmentedRootSignature {
-    /// Wrap a newly created augmented [`RootSignatureId`].
-    #[must_use]
-    pub fn new(host: Arc<dyn HostGpu>, id: RootSignatureId) -> Self {
-        Self { host, id }
-    }
-
-    /// Return the underlying host [`RootSignatureId`].
-    #[must_use]
-    pub const fn id(&self) -> RootSignatureId {
-        self.id
-    }
-}
-
-impl Drop for OwnedAugmentedRootSignature {
-    fn drop(&mut self) {
-        self.host.destroy_root_signature(self.id);
-    }
-}
-
 /// Owned template for lazily creating per-topology graphics pipeline variants
 /// when `IASetPrimitiveTopology` overrides the PSO's `PrimitiveTopologyType`.
+///
+/// Field declaration order guarantees `variants` drops (retiring every host
+/// `GraphicsPipelineId`) before `owned_root_signature` drops (retiring the
+/// effective host `RootSignatureId`).
 pub struct GraphicsPipelineTemplate {
     /// Root signature ID.
     pub root_signature: RootSignatureId,
-    /// Shared ownership of an augmented inline-sampler root signature, when used.
-    pub augmented_root_signature: Option<Arc<OwnedAugmentedRootSignature>>,
     /// Compiled vertex shader SPIR-V words.
     pub vs_words: Arc<Vec<u32>>,
     /// Compiled fragment shader SPIR-V words.
@@ -117,8 +91,15 @@ pub struct GraphicsPipelineTemplate {
     pub vertex_subgroup_size: Mutex<Option<u32>>,
     /// Required subgroup size for the fragment stage, if any.
     pub fragment_subgroup_size: Option<u32>,
-    /// Cached per-topology Gantry `GraphicsPipelineId`s.
-    pub variants: Mutex<HashMap<PrimitiveTopology, GraphicsPipelineId>>,
+    /// Cached per-topology owning Gantry `GraphicsPipelineId` handles.
+    ///
+    /// Retired into the device-scoped [`DeferredHostHandleReaper`] when the last
+    /// `Arc<GraphicsPipelineTemplate>` drops (never drained from `PipelineState::drop`).
+    pub variants: Mutex<HashMap<PrimitiveTopology, Arc<OwnedGraphicsPipeline>>>,
+    /// Shared ownership of the effective root signature (`base` or augmented with
+    /// inline static samplers), keeping it alive for lazy per-topology variants
+    /// and dropping after `variants`.
+    pub owned_root_signature: Option<Arc<OwnedRootSignature>>,
 }
 
 /// Outcome of [`create_host_graphics_pipeline`], carrying the effective vertex
@@ -205,15 +186,68 @@ impl GraphicsPipelineTemplate {
     }
 
     /// Resolve or lazily compile a `GraphicsPipelineId` for `topology`.
+    ///
+    /// Uses `self.owned_root_signature`'s backing host/reaper to own any newly
+    /// compiled variant. Callers without an attached `owned_root_signature`
+    /// (for example standalone command lists or unit tests) should use
+    /// [`Self::get_or_create_owned`].
     pub fn get_or_create(
         &self,
         host: &dyn HostGpu,
         topology: PrimitiveTopology,
     ) -> GpuResult<GraphicsPipelineId> {
         let mut guard = self.variants.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(&id) = guard.get(&topology) {
-            return Ok(id);
+        if let Some(owned) = guard.get(&topology) {
+            return Ok(owned.id());
         }
+        let Some(rs_owner) = self.owned_root_signature.as_ref() else {
+            return Err(GpuError::InvalidHandle);
+        };
+        let created = self.create_variant_locked(host, topology)?;
+        let id = created.id;
+        guard.insert(
+            topology,
+            Arc::new(OwnedGraphicsPipeline::new(
+                Arc::clone(rs_owner.host()),
+                id,
+                Arc::clone(rs_owner.reaper()),
+            )),
+        );
+        Ok(id)
+    }
+
+    /// Resolve or lazily compile an owning [`OwnedGraphicsPipeline`] for `topology`,
+    /// retiring the variant into `self.owned_root_signature`'s reaper if attached
+    /// or `reaper` otherwise when the last `Arc` drops.
+    pub fn get_or_create_owned(
+        &self,
+        host: &Arc<dyn HostGpu>,
+        reaper: &Arc<DeferredHostHandleReaper>,
+        topology: PrimitiveTopology,
+    ) -> GpuResult<Arc<OwnedGraphicsPipeline>> {
+        let mut guard = self.variants.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(owned) = guard.get(&topology) {
+            return Ok(Arc::clone(owned));
+        }
+        let created = self.create_variant_locked(host.as_ref(), topology)?;
+        let (owner_host, owner_reaper) = match self.owned_root_signature.as_ref() {
+            Some(rs_owner) => (Arc::clone(rs_owner.host()), Arc::clone(rs_owner.reaper())),
+            None => (Arc::clone(host), Arc::clone(reaper)),
+        };
+        let owned = Arc::new(OwnedGraphicsPipeline::new(
+            owner_host,
+            created.id,
+            owner_reaper,
+        ));
+        guard.insert(topology, Arc::clone(&owned));
+        Ok(owned)
+    }
+
+    fn create_variant_locked(
+        &self,
+        host: &dyn HostGpu,
+        topology: PrimitiveTopology,
+    ) -> GpuResult<CreatedGraphicsPipeline> {
         let vs_sg = *self
             .vertex_subgroup_size
             .lock()
@@ -246,8 +280,7 @@ impl GraphicsPipelineTemplate {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = created.effective_vertex_subgroup_size;
         }
-        guard.insert(topology, created.id);
-        Ok(created.id)
+        Ok(created)
     }
 }
 
@@ -2087,6 +2120,9 @@ pub fn parse_spirv_unbounded_psb_bitcast(words: &[u32]) -> bool {
 }
 
 /// Inner state of `ID3D12PipelineState`.
+///
+/// Field declaration order ensures pipeline handles (`kind` /
+/// `owned_compute_pipeline`) drop before `owned_root_signature`.
 #[repr(C, align(16))]
 pub struct PipelineState {
     /// 16-byte-aligned zeroed 32-byte inline header pad mapped to COM object offsets
@@ -2098,6 +2134,12 @@ pub struct PipelineState {
     pub host: Arc<dyn HostGpu>,
     /// Pipeline handle/template.
     pub kind: PipelineKind,
+    /// Shared RAII owner for compute pipelines (retired to `DeferredHostHandleReaper`
+    /// when the last `Arc` across this PSO and any command list drops).
+    pub(crate) owned_compute_pipeline: Option<Arc<OwnedComputePipeline>>,
+    /// Shared RAII owner for the effective root signature (`base` or augmented with
+    /// inline static samplers) kept alive for the lifetime of this PSO.
+    pub(crate) owned_root_signature: Option<Arc<OwnedRootSignature>>,
     /// Root-signature parameter metadata the PSO was created with, when known.
     ///
     /// Retained so deferred descriptor-table flushes stay aligned with the bound pipeline's
@@ -2115,16 +2157,12 @@ pub struct PipelineState {
 
 impl Drop for PipelineState {
     fn drop(&mut self) {
-        match &self.kind {
-            PipelineKind::Compute(id) => self.host.destroy_compute_pipeline(*id),
-            PipelineKind::Graphics(tmpl) => {
-                let mut guard = tmpl.variants.lock().unwrap_or_else(|p| p.into_inner());
-                for (_, id) in guard.drain() {
-                    self.host.destroy_graphics_pipeline(id);
-                }
-            }
-            PipelineKind::Unavailable(_) => {}
-        }
+        // Compute pipelines, graphics template variants, and effective root
+        // signatures are owned via `Arc<Owned*>` wrappers and retire into the
+        // device-scoped `DeferredHostHandleReaper` when the last reference
+        // across this PSO and every command list drops. Never drain
+        // `template.variants` here while a command list may still hold the
+        // `Arc<GraphicsPipelineTemplate>`.
     }
 }
 
@@ -2174,12 +2212,15 @@ pub fn new_compute_pipeline_with_meta(
     id: ComputePipelineId,
     meta: ComputeSpirvMeta,
 ) -> ComPtr<ID3D12PipelineState> {
+    let owned_compute = Arc::new(OwnedComputePipeline::new_detached(Arc::clone(&host), id));
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             kind: PipelineKind::Compute(id),
+            owned_compute_pipeline: Some(owned_compute),
+            owned_root_signature: None,
             root_params: None,
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
             uses_unrooted_bda: meta.uses_unrooted_bda,
@@ -2211,12 +2252,45 @@ pub fn new_compute_pipeline_with_root_params_and_meta(
     root_params: Vec<RootParamMeta>,
     meta: ComputeSpirvMeta,
 ) -> ComPtr<ID3D12PipelineState> {
+    let owned_compute = Arc::new(OwnedComputePipeline::new_detached(Arc::clone(&host), id));
+    new_compute_pipeline_with_owner(host, owned_compute, None, root_params, meta)
+}
+
+/// Wrap a [`ComputePipelineId`] backed by a caller-supplied [`DeferredHostHandleReaper`]
+/// (for example a device's reaper in integration tests).
+pub fn new_compute_pipeline_with_reaper(
+    host: Arc<dyn HostGpu>,
+    id: ComputePipelineId,
+    reaper: Arc<DeferredHostHandleReaper>,
+) -> ComPtr<ID3D12PipelineState> {
+    let owned_compute = Arc::new(OwnedComputePipeline::new(Arc::clone(&host), id, reaper));
+    new_compute_pipeline_with_owner(
+        host,
+        owned_compute,
+        None,
+        Vec::new(),
+        ComputeSpirvMeta::default(),
+    )
+}
+
+/// Wrap an owning [`OwnedComputePipeline`] and optional effective [`OwnedRootSignature`]
+/// together with root metadata and parsed SPIR-V compute metadata in an `ID3D12PipelineState`.
+pub(crate) fn new_compute_pipeline_with_owner(
+    host: Arc<dyn HostGpu>,
+    owned_compute: Arc<OwnedComputePipeline>,
+    owned_root_signature: Option<Arc<OwnedRootSignature>>,
+    root_params: Vec<RootParamMeta>,
+    meta: ComputeSpirvMeta,
+) -> ComPtr<ID3D12PipelineState> {
+    let id = owned_compute.id();
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             kind: PipelineKind::Compute(id),
+            owned_compute_pipeline: Some(owned_compute),
+            owned_root_signature,
             root_params: Some(Arc::new(root_params)),
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
             uses_unrooted_bda: meta.uses_unrooted_bda,
@@ -2235,12 +2309,15 @@ pub fn new_graphics_pipeline(
     let uses_unrooted_bda = vs_flags.uses_unrooted_bda || ps_flags.uses_unrooted_bda;
     let uses_unbounded_psb_bitcast =
         vs_flags.uses_unbounded_psb_bitcast || ps_flags.uses_unbounded_psb_bitcast;
+    let owned_root_signature = template.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             kind: PipelineKind::Graphics(Arc::new(template)),
+            owned_compute_pipeline: None,
+            owned_root_signature,
             root_params: None,
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda,
@@ -2261,12 +2338,15 @@ pub fn new_graphics_pipeline_with_root_params(
     let uses_unrooted_bda = vs_flags.uses_unrooted_bda || ps_flags.uses_unrooted_bda;
     let uses_unbounded_psb_bitcast =
         vs_flags.uses_unbounded_psb_bitcast || ps_flags.uses_unbounded_psb_bitcast;
+    let owned_root_signature = template.owned_root_signature.clone();
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             kind: PipelineKind::Graphics(Arc::new(template)),
+            owned_compute_pipeline: None,
+            owned_root_signature,
             root_params: Some(Arc::new(root_params)),
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda,
@@ -2286,6 +2366,8 @@ pub fn new_unavailable_pipeline(
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             kind: PipelineKind::Unavailable(info),
+            owned_compute_pipeline: None,
+            owned_root_signature: None,
             root_params: None,
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: false,
@@ -2801,7 +2883,8 @@ mod tests {
 
     #[test]
     fn template_get_or_create_preserves_subgroup_sizes_for_lazy_variants() {
-        let host = RecordingPipelineHost::new();
+        let host = Arc::new(RecordingPipelineHost::new());
+        let host_arc: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
         let rs_id = host
             .create_root_signature(&RootSignatureDesc::new(&[]))
             .expect("rs");
@@ -2819,15 +2902,18 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: Mutex::new(Some(64)),
             fragment_subgroup_size: Some(32),
-            augmented_root_signature: None,
             variants: Mutex::new(HashMap::new()),
+            owned_root_signature: Some(Arc::new(OwnedRootSignature::new_detached(
+                Arc::clone(&host_arc),
+                rs_id,
+            ))),
         };
 
         let strip_id = tmpl
-            .get_or_create(&host, PrimitiveTopology::TriangleStrip)
+            .get_or_create(&*host_arc, PrimitiveTopology::TriangleStrip)
             .expect("strip variant");
         let strip_id_cached = tmpl
-            .get_or_create(&host, PrimitiveTopology::TriangleStrip)
+            .get_or_create(&*host_arc, PrimitiveTopology::TriangleStrip)
             .expect("cached strip variant");
         assert_eq!(strip_id, strip_id_cached);
         assert_eq!(tmpl.effective_vertex_subgroup_size(), Some(64));
@@ -2854,11 +2940,14 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: Mutex::new(None),
             fragment_subgroup_size: None,
-            augmented_root_signature: None,
             variants: Mutex::new(HashMap::new()),
+            owned_root_signature: Some(Arc::new(OwnedRootSignature::new_detached(
+                Arc::clone(&host_arc),
+                rs_id,
+            ))),
         };
         plain_tmpl
-            .get_or_create(&host, PrimitiveTopology::LineList)
+            .get_or_create(&*host_arc, PrimitiveTopology::LineList)
             .expect("plain line variant");
         assert_eq!(
             host.take_calls(),
@@ -2874,13 +2963,13 @@ mod tests {
 
         // Host rejects any vertex_subgroup_size with Unsupported("subgroup size"), but
         // accepts fragment_subgroup_size and plain pipelines.
-        let host = RecordingPipelineHost::with_ex_rule(|desc| {
+        let host = Arc::new(RecordingPipelineHost::with_ex_rule(|desc| {
             if desc.vertex_subgroup_size.is_some() {
                 Some(GpuError::Unsupported("subgroup size"))
             } else {
                 None
             }
-        });
+        }));
         let rs_id = host
             .create_root_signature(&RootSignatureDesc::new(&[]))
             .expect("rs");
@@ -2901,7 +2990,7 @@ mod tests {
 
         // 1. vs_sg=Some(32), ps_sg=None -> fails Ex, retries Plain, increments counter.
         let count_before = vertex_subgroup_fallback_count();
-        let created = create_host_graphics_pipeline(&host, &base, Some(32), None)
+        let created = create_host_graphics_pipeline(&*host, &base, Some(32), None)
             .expect("vs fallback to plain");
         assert_eq!(created.effective_vertex_subgroup_size, None);
         assert!(created.vertex_subgroup_fallback_used);
@@ -2921,7 +3010,7 @@ mod tests {
         );
 
         // 2. vs_sg=Some(32), ps_sg=Some(64) -> fails Ex, retries Ex with (None, Some(64)).
-        let created_mixed = create_host_graphics_pipeline(&host, &base, Some(32), Some(64))
+        let created_mixed = create_host_graphics_pipeline(&*host, &base, Some(32), Some(64))
             .expect("vs fallback keeping ps_sg");
         assert_eq!(created_mixed.effective_vertex_subgroup_size, None);
         assert!(created_mixed.vertex_subgroup_fallback_used);
@@ -2957,11 +3046,13 @@ mod tests {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: Mutex::new(Some(32)),
             fragment_subgroup_size: Some(64),
-            augmented_root_signature: None,
             variants: Mutex::new(HashMap::new()),
+            owned_root_signature: None,
         };
 
-        tmpl.get_or_create(&host, PrimitiveTopology::TriangleStrip)
+        let host_arc: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let reaper = Arc::new(DeferredHostHandleReaper::new_detached());
+        tmpl.get_or_create_owned(&host_arc, &reaper, PrimitiveTopology::TriangleStrip)
             .expect("first lazy variant falls back");
         assert_eq!(tmpl.effective_vertex_subgroup_size(), None);
         assert_eq!(
@@ -2981,7 +3072,7 @@ mod tests {
         );
 
         // Second topology variant must go directly to (None, Some(64)) without retrying Some(32).
-        tmpl.get_or_create(&host, PrimitiveTopology::LineList)
+        tmpl.get_or_create_owned(&host_arc, &reaper, PrimitiveTopology::LineList)
             .expect("second lazy variant reuses persisted None");
         assert_eq!(
             host.take_calls(),
@@ -3152,7 +3243,7 @@ mod tests {
             Arc::clone(&host),
             GraphicsPipelineTemplate {
                 root_signature: rs_id,
-                augmented_root_signature: None,
+                owned_root_signature: None,
                 vs_words: Arc::new(words.to_vec()),
                 ps_words: Arc::new(words.to_vec()),
                 vertices: Vec::new(),
@@ -3985,7 +4076,7 @@ mod tests {
             .expect("rs");
         let make_tmpl = |vs: &[u32], ps: &[u32]| GraphicsPipelineTemplate {
             root_signature: rs_id,
-            augmented_root_signature: None,
+            owned_root_signature: None,
             vs_words: Arc::new(vs.to_vec()),
             ps_words: Arc::new(ps.to_vec()),
             vertices: Vec::new(),
@@ -4263,7 +4354,7 @@ mod tests {
             .expect("rs");
         let make_tmpl = |vs: &[u32], ps: &[u32]| GraphicsPipelineTemplate {
             root_signature: rs_id,
-            augmented_root_signature: None,
+            owned_root_signature: None,
             vs_words: Arc::new(vs.to_vec()),
             ps_words: Arc::new(ps.to_vec()),
             vertices: Vec::new(),

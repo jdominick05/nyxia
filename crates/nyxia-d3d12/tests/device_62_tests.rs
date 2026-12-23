@@ -1176,10 +1176,9 @@ fn xbox_slot62_observed_shape_success_com_qi_lifetime_and_host_call() {
             assert_eq!(pso_ref_count(out), 1);
         }
 
-        // Final release destroys once; no double destroy.
+        // Final release retires to device reaper; destroyed once when device drops.
         assert_eq!(unsafe { com_release(out) }, 0);
-        assert_eq!(host.destroyed(), vec![created_id]);
-        assert_eq!(host.destroyed().len(), 1);
+        assert!(host.destroyed().is_empty());
 
         // Second call with same shader/root signature hits the shader cache.
         let mut out2: *mut c_void = std::ptr::null_mut();
@@ -1200,11 +1199,11 @@ fn xbox_slot62_observed_shape_success_com_qi_lifetime_and_host_call() {
         assert_eq!((len2, hits2, misses2), (1, 1, 1));
         assert_eq!(host.created_count(), 2);
         assert_eq!(unsafe { com_release(out2) }, 0);
-        assert_eq!(host.destroyed().len(), 2);
-        assert_eq!(host.destroyed()[1], host.created_ids()[1]);
+        assert!(host.destroyed().is_empty());
 
         assert_eq!(unsafe { com_release(rs_ptr) }, 0);
     });
+    assert_eq!(host.created_ids(), host.destroyed());
 }
 
 #[test]
@@ -1237,7 +1236,7 @@ fn xbox_slot62_dxil_dxbc_and_root_metadata_cache_key() {
         assert_eq!(host.created()[0].root_signature, rs_a_id);
         assert_eq!(host.created()[0].first_word, SPIRV_MAGIC);
         assert_eq!(unsafe { com_release(out) }, 0);
-        assert_eq!(host.destroyed().len(), 1);
+        assert!(host.destroyed().is_empty());
 
         // Same DXBC/DXIL bytes and identical root metadata -> cache hit.
         let rs_a2 = create_root_signature(dev_ptr, uav_root_params());
@@ -1259,7 +1258,7 @@ fn xbox_slot62_dxil_dxbc_and_root_metadata_cache_key() {
         assert_eq!(host.created_count(), 2);
         assert_eq!(host.created()[1].root_signature, root_signature_id(rs_a2));
         assert_eq!(unsafe { com_release(out2) }, 0);
-        assert_eq!(host.destroyed().len(), 2);
+        assert!(host.destroyed().is_empty());
         assert_eq!(unsafe { com_release(rs_a) }, 0);
         assert_eq!(unsafe { com_release(rs_a2) }, 0);
 
@@ -1283,7 +1282,7 @@ fn xbox_slot62_dxil_dxbc_and_root_metadata_cache_key() {
         assert_eq!(host.created_count(), 3);
         assert_eq!(host.created()[2].root_signature, root_signature_id(rs_b));
         assert_eq!(unsafe { com_release(out3) }, 0);
-        assert_eq!(host.destroyed().len(), 3);
+        assert!(host.destroyed().is_empty());
 
         // Synthetic DXBC SM5 compute container compiles through the same shared core.
         let dxbc = build_dxbc_sm5_compute();
@@ -1307,7 +1306,7 @@ fn xbox_slot62_dxil_dxbc_and_root_metadata_cache_key() {
         assert_eq!(host.created()[3].root_signature, root_signature_id(rs_b));
         assert_eq!(host.created()[3].first_word, SPIRV_MAGIC);
         assert_eq!(unsafe { com_release(out4) }, 0);
-        assert_eq!(host.destroyed().len(), 4);
+        assert!(host.destroyed().is_empty());
         assert_eq!(unsafe { com_release(rs_b) }, 0);
     });
 
@@ -1340,10 +1339,9 @@ fn xbox_slot62_qi_failure_null_riid_and_misaligned_arguments() {
         assert_eq!(hr, E_NOINTERFACE);
         assert!(out.is_null());
         assert_eq!(host.created_count(), 1);
-        assert_eq!(host.destroyed().len(), 1);
-        assert_eq!(host.destroyed(), host.created_ids());
+        assert!(host.destroyed().is_empty());
 
-        // Bogus readable GUID -> E_NOINTERFACE, output null, destroyed once.
+        // Bogus readable GUID -> E_NOINTERFACE, output null, retired until device drop.
         let bogus = bogus_guid();
         let mut out2: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
         let hr =
@@ -1351,10 +1349,9 @@ fn xbox_slot62_qi_failure_null_riid_and_misaligned_arguments() {
         assert_eq!(hr, E_NOINTERFACE);
         assert!(out2.is_null());
         assert_eq!(host.created_count(), 2);
-        assert_eq!(host.destroyed().len(), 2);
-        assert_eq!(host.destroyed(), host.created_ids());
+        assert!(host.destroyed().is_empty());
 
-        // Null riid -> S_OK with raw object pointer at refcount 1; release destroys once.
+        // Null riid -> S_OK with raw object pointer at refcount 1; retired until device drop.
         let mut raw_out: *mut c_void = std::ptr::null_mut();
         let hr = unsafe {
             call_slot62_raw(
@@ -1372,8 +1369,7 @@ fn xbox_slot62_qi_failure_null_riid_and_misaligned_arguments() {
         assert_eq!(pso_ref_count(raw_out), 1);
         assert_eq!(unsafe { com_release(raw_out) }, 0);
         assert_eq!(host.created_count(), 3);
-        assert_eq!(host.destroyed().len(), 3);
-        assert_eq!(host.destroyed(), host.created_ids());
+        assert!(host.destroyed().is_empty());
 
         // Misaligned descriptor pointer succeeds via the one unaligned copy.
         assert_eq!(size_of::<D3D12_COMPUTE_PIPELINE_STATE_DESC>(), 56);
@@ -1405,7 +1401,7 @@ fn xbox_slot62_qi_failure_null_riid_and_misaligned_arguments() {
         assert_eq!(desc_bytes[63], 0xCC);
         assert_eq!(unsafe { com_release(out3) }, 0);
         assert_eq!(host.created_count(), 4);
-        assert_eq!(host.destroyed().len(), 4);
+        assert!(host.destroyed().is_empty());
 
         // Misaligned riid pointer succeeds via the unaligned local GUID copy.
         let mut iid_bytes = [0xCCu8; 24];
@@ -1432,7 +1428,7 @@ fn xbox_slot62_qi_failure_null_riid_and_misaligned_arguments() {
         assert!(iid_bytes[17..].iter().all(|&b| b == 0xCC));
         assert_eq!(unsafe { com_release(out4) }, 0);
         assert_eq!(host.created_count(), 5);
-        assert_eq!(host.destroyed().len(), 5);
+        assert!(host.destroyed().is_empty());
 
         // Misaligned output pointer -> E_INVALIDARG with guard bytes unchanged, no host call.
         let mut out_guard = [0xCCu8; 24];
@@ -1451,7 +1447,7 @@ fn xbox_slot62_qi_failure_null_riid_and_misaligned_arguments() {
         assert_eq!(hr, E_INVALIDARG);
         assert!(out_guard.iter().all(|&b| b == 0xCC));
         assert_eq!(host.created_count(), 5);
-        assert_eq!(host.destroyed().len(), 5);
+        assert!(host.destroyed().is_empty());
 
         assert_eq!(unsafe { com_release(rs_ptr) }, 0);
     });
@@ -1778,7 +1774,7 @@ fn xbox_slot62_extension_argument_protocol_and_no_dereference() {
         );
         assert_eq!(unsafe { com_release(out) }, 0);
         assert_eq!(host.created_count(), 1);
-        assert_eq!(host.destroyed().len(), 1);
+        assert!(host.destroyed().is_empty());
 
         // count 0 + non-null unmapped sentinel pointers -> pointer ignored, success.
         for sentinel in [0x1usize, usize::MAX] {
@@ -1817,8 +1813,7 @@ fn xbox_slot62_extension_argument_protocol_and_no_dereference() {
         assert!(extension_guard.iter().all(|&b| b == 0xAB));
         assert_eq!(unsafe { com_release(out) }, 0);
         assert_eq!(host.created_count(), 4);
-        assert_eq!(host.destroyed().len(), 4);
-        assert_eq!(host.created_ids(), host.destroyed());
+        assert!(host.destroyed().is_empty());
 
         let cache_before = cache_stats(dev_ptr);
         let creates_before = host.created_count();
@@ -1917,9 +1912,9 @@ fn xbox_slot62_extension_argument_protocol_and_no_dereference() {
             assert!(out_present.is_null());
         }
 
-        assert_eq!(host.created_ids(), host.destroyed());
         assert_eq!(unsafe { com_release(rs_ptr) }, 0);
     });
+    assert_eq!(host.created_ids(), host.destroyed());
 }
 
 // ---------------------------------------------------------------------------
@@ -1941,8 +1936,7 @@ fn exercise_slot11(dev_ptr: *mut c_void, host: &Arc<PipelineTestHost>, is_xbox: 
     assert_eq!(host.created()[0].root_signature, root_signature_id(rs_ptr));
     assert_eq!(host.created()[0].stage, ShaderStage::Compute);
     assert_eq!(unsafe { com_release(out) }, 0);
-    assert_eq!(host.destroyed().len(), 1);
-    assert_eq!(host.destroyed(), host.created_ids());
+    assert!(host.destroyed().is_empty());
 
     // Null output -> E_POINTER.
     assert_eq!(
@@ -2036,10 +2030,10 @@ fn exercise_slot11(dev_ptr: *mut c_void, host: &Arc<PipelineTestHost>, is_xbox: 
     }
     assert_eq!(host.created_count(), creates + 1);
     assert_eq!(host.created_ids().len(), 1);
-    assert_eq!(host.destroyed().len(), 1);
+    assert!(host.destroyed().is_empty());
     host.set_fail_create(None);
 
-    // Unsupported IID -> E_NOINTERFACE, output null, one destroy.
+    // Unsupported IID -> E_NOINTERFACE, output null, retired until device drop.
     let bogus = bogus_guid();
     let mut out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
     assert_eq!(
@@ -2048,9 +2042,9 @@ fn exercise_slot11(dev_ptr: *mut c_void, host: &Arc<PipelineTestHost>, is_xbox: 
     );
     assert!(out.is_null());
     assert_eq!(host.created_ids().len(), 2);
-    assert_eq!(host.destroyed().len(), 2);
+    assert!(host.destroyed().is_empty());
 
-    // Null riid -> S_OK raw pointer, release destroys once.
+    // Null riid -> S_OK raw pointer, retired until device drop.
     let mut raw_out: *mut c_void = std::ptr::null_mut();
     assert_eq!(
         unsafe { f11(dev_ptr, &desc, std::ptr::null(), &mut raw_out) },
@@ -2059,8 +2053,7 @@ fn exercise_slot11(dev_ptr: *mut c_void, host: &Arc<PipelineTestHost>, is_xbox: 
     assert!(!raw_out.is_null());
     assert_eq!(unsafe { com_release(raw_out) }, 0);
     assert_eq!(host.created_ids().len(), 3);
-    assert_eq!(host.destroyed().len(), 3);
-    assert_eq!(host.created_ids(), host.destroyed());
+    assert!(host.destroyed().is_empty());
 
     // Shared cache counters reflect the same shared shader cache: one miss for the valid
     // desc, one negatively cached miss for the rejected bad shader, plus hits for the

@@ -852,6 +852,10 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         topology: None,
         raw_topology: 0,
         descriptor_heaps: Vec::new(),
+        retained_compute_pipelines: Vec::new(),
+        retained_graphics_pipelines: Vec::new(),
+        retained_descriptor_heaps: Vec::new(),
+        retained_root_signatures: Vec::new(),
         viewports: Vec::new(),
         scissors: Vec::new(),
         stencil_ref: None,
@@ -946,7 +950,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         base_topology: PrimitiveTopology::TriangleList,
         vertex_subgroup_size: Mutex::new(None),
         fragment_subgroup_size: None,
-        augmented_root_signature: None,
+        owned_root_signature: None,
         variants: Mutex::new(HashMap::new()),
     }));
     rec.bound_dsv = Some(TextureViewId::new(3, 0));
@@ -1762,7 +1766,7 @@ fn materialize_replay_copies_ops_and_cleans_up_on_error_and_reset() {
         base_topology: PrimitiveTopology::TriangleList,
         vertex_subgroup_size: Mutex::new(None),
         fragment_subgroup_size: None,
-        augmented_root_signature: None,
+        owned_root_signature: None,
         variants: Mutex::new(HashMap::new()),
     };
     let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
@@ -2738,7 +2742,7 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
         base_topology: PrimitiveTopology::TriangleList,
         vertex_subgroup_size: Mutex::new(None),
         fragment_subgroup_size: None,
-        augmented_root_signature: None,
+        owned_root_signature: None,
         variants: Mutex::new(HashMap::new()),
     };
     let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);
@@ -6817,6 +6821,7 @@ fn make_topo_test_env(
         Arc::clone(&buffer_addrs),
         Arc::new(DualDepthUavRegistry::default()),
         uma_importer,
+        Arc::new(DeferredHostHandleReaper::new_detached()),
         0,
         std::ptr::null_mut(),
         is_xbox,
@@ -6841,7 +6846,7 @@ fn make_topo_test_env(
         base_topology: PrimitiveTopology::TriangleList,
         vertex_subgroup_size: Mutex::new(None),
         fragment_subgroup_size: None,
-        augmented_root_signature: None,
+        owned_root_signature: None,
         variants: Mutex::new(HashMap::new()),
     };
     let pso = crate::pipeline::new_graphics_pipeline(Arc::clone(&host_dyn), tmpl);

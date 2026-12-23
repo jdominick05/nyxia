@@ -1587,6 +1587,64 @@ impl UmaAutoImporter {
     }
 }
 
+impl UmaAutoImporter {
+    /// Returns `true` when this importer holds pending slabs or fallback buffers
+    /// that must be drained after host quiescence.
+    pub(crate) fn has_pending_imports(&self) -> bool {
+        let state = self
+            .imported_regions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        !state.slabs.is_empty() || !state.fallback_buffers.is_empty()
+    }
+
+    /// Destroy all pending slabs and fallback buffers after the caller has
+    /// already confirmed host quiescence via `host.wait_idle()`.
+    pub(crate) fn drain_after_quiesce(&self) {
+        let (fallback_buffers, slabs) = {
+            let mut state = self
+                .imported_regions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                std::mem::take(&mut state.fallback_buffers),
+                std::mem::take(&mut state.slabs),
+            )
+        };
+        for fb in fallback_buffers {
+            drop(fb.resource_inner);
+        }
+        for slab in slabs {
+            self.host.destroy_buffer(slab.buf_id);
+            drop(slab.pin);
+            drop(slab.range_guard);
+        }
+    }
+
+    /// Fail closed when `host.wait_idle()` fails during device teardown,
+    /// leaking pins, range guards, and fallback `Arc<ResourceInner>` rather
+    /// than tearing down potentially live GPU memory.
+    pub(crate) fn fail_closed_on_quiesce_failure(&self) {
+        let (fallback_buffers, slabs) = {
+            let mut state = self
+                .imported_regions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                std::mem::take(&mut state.fallback_buffers),
+                std::mem::take(&mut state.slabs),
+            )
+        };
+        for fb in fallback_buffers {
+            std::mem::forget(fb);
+        }
+        for slab in slabs {
+            std::mem::forget(slab.pin);
+            std::mem::forget(slab.range_guard);
+        }
+    }
+}
+
 impl Drop for UmaAutoImporter {
     fn drop(&mut self) {
         let state = self

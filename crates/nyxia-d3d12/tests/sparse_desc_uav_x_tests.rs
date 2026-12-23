@@ -1319,7 +1319,15 @@ fn sparse_graphics_cbv_and_sampler_tables_copy_and_replay() {
         })
         .unwrap();
     let mut variants = HashMap::new();
-    variants.insert(PrimitiveTopology::TriangleList, pipe);
+    variants.insert(
+        PrimitiveTopology::TriangleList,
+        Arc::new(
+            nyxia_d3d12::host_handle::OwnedGraphicsPipeline::new_detached(
+                Arc::clone(&host) as Arc<dyn HostGpu>,
+                pipe,
+            ),
+        ),
+    );
     let pso = new_graphics_pipeline(
         Arc::clone(&host) as Arc<dyn HostGpu>,
         GraphicsPipelineTemplate {
@@ -1336,8 +1344,8 @@ fn sparse_graphics_cbv_and_sampler_tables_copy_and_replay() {
             base_topology: PrimitiveTopology::TriangleList,
             vertex_subgroup_size: Mutex::new(None),
             fragment_subgroup_size: None,
-            augmented_root_signature: None,
             variants: Mutex::new(variants),
+            owned_root_signature: None,
         },
     );
 
