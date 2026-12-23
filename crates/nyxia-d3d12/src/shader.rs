@@ -633,6 +633,7 @@ impl NyxsShaderPackage {
             words: module.words,
             required_subgroup_size: module.required_subgroup_size,
             inline_static_samplers: Vec::new(),
+            param_widths: Some(ParamWidthsSpec::EMPTY),
         })
     }
 }
@@ -798,7 +799,163 @@ pub fn decode_sq_img_samp(words: [u32; 4], is_compare: bool) -> SamplerDescEx {
     desc
 }
 
-/// Optional root-layout coordination knobs for paired graphics shader compilation.
+/// Canonical per-row parameter width specification across GFX10 parameter rows `0..=31`.
+///
+/// Tracks which console rows are referenced (`present_mask`), which dwords are
+/// referenced (`used_dwords_mask`, high nibble), and which dwords carry packed
+/// 16-bit pairs (`half_mask`, low nibble). Used to pair vertex and fragment
+/// `gfx10-spv` `ParamWidths` signatures while keeping all-f32 shaders on
+/// `ParamWidths::default()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ParamWidthsSpec {
+    /// Bit `r` is set when console parameter row `r` (`0..=31`) is referenced.
+    pub present_mask: u32,
+    /// Per-row packed nibbles: `(used_dwords_mask << 4) | half_mask`.
+    pub rows: [u8; 32],
+}
+
+impl ParamWidthsSpec {
+    /// Empty (all-f32) parameter width specification.
+    pub const EMPTY: Self = Self {
+        present_mask: 0,
+        rows: [0; 32],
+    };
+
+    /// Returns `true` when no parameter rows are recorded.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.present_mask == 0
+    }
+
+    /// Returns `true` when row `row` (`0..=31`) is present in this specification.
+    #[must_use]
+    pub const fn has_row(&self, row: u8) -> bool {
+        row < 32 && (self.present_mask & (1u32 << row)) != 0
+    }
+
+    /// Returns the 4-bit per-dword half mask (`0..=0xF`) for `row`.
+    #[must_use]
+    pub const fn half_mask(&self, row: u8) -> u8 {
+        if self.has_row(row) {
+            self.rows[row as usize] & 0xF
+        } else {
+            0
+        }
+    }
+
+    /// Returns the 4-bit per-dword used mask (`0..=0xF`) for `row`.
+    #[must_use]
+    pub const fn used_dwords_mask(&self, row: u8) -> u8 {
+        if self.has_row(row) {
+            (self.rows[row as usize] >> 4) & 0xF
+        } else {
+            0
+        }
+    }
+
+    /// Returns `true` when at least one present row marks any dword as 16-bit.
+    #[must_use]
+    pub const fn has_half(&self) -> bool {
+        let mut i = 0;
+        while i < 32 {
+            if (self.present_mask & (1u32 << i)) != 0 && (self.rows[i] & 0xF) != 0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Return a canonical copy with unused row bytes zeroed out.
+    #[must_use]
+    pub const fn canonicalized(self) -> Self {
+        let mut rows = [0u8; 32];
+        let mut i = 0;
+        while i < 32 {
+            if (self.present_mask & (1u32 << i)) != 0 {
+                rows[i] = self.rows[i];
+            }
+            i += 1;
+        }
+        Self {
+            present_mask: self.present_mask,
+            rows,
+        }
+    }
+
+    /// Merge two parameter width specifications by unioning present rows,
+    /// `half_mask`s, and `used_dwords_mask`s.
+    #[must_use]
+    pub const fn merge(self, other: Self) -> Self {
+        let present_mask = self.present_mask | other.present_mask;
+        let mut rows = [0u8; 32];
+        let mut i = 0;
+        while i < 32 {
+            let bit = 1u32 << i;
+            let a = if (self.present_mask & bit) != 0 {
+                self.rows[i]
+            } else {
+                0
+            };
+            let b = if (other.present_mask & bit) != 0 {
+                other.rows[i]
+            } else {
+                0
+            };
+            rows[i] = a | b;
+            i += 1;
+        }
+        Self { present_mask, rows }
+    }
+
+    /// Construct a canonical [`ParamWidthsSpec`] from `(row, half_mask, used_dwords_mask)` tuples.
+    pub fn from_rows(
+        rows: impl IntoIterator<Item = (u8, u8, u8)>,
+    ) -> Result<Self, ShaderBridgeError> {
+        let mut spec = Self::default();
+        for (row, half_mask, used_dwords_mask) in rows {
+            if row > 31 {
+                return Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM parameter row index exceeds 31",
+                ));
+            }
+            if half_mask & !0xF != 0 || used_dwords_mask & !0xF != 0 {
+                return Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM parameter width mask exceeds 4 bits",
+                ));
+            }
+            let bit = 1u32 << row;
+            if (spec.present_mask & bit) != 0 {
+                return Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM duplicate parameter row in ParamWidthsSpec",
+                ));
+            }
+            spec.present_mask |= bit;
+            spec.rows[usize::from(row)] = ((used_dwords_mask | half_mask) << 4) | half_mask;
+        }
+        Ok(spec)
+    }
+
+    /// Lower this specification to a `gfx10-spv` [`ParamWidths`] using
+    /// [`ParamWidths::pack_row_masks`] when any half row is present, or
+    /// [`ParamWidths::default`] for all-f32 shaders.
+    pub(crate) fn to_gfx10_param_widths(&self) -> Result<ParamWidths, ShaderBridgeError> {
+        if !self.has_half() {
+            return Ok(ParamWidths::default());
+        }
+        let mut entries = Vec::with_capacity(self.present_mask.count_ones() as usize);
+        for row in 0..32u8 {
+            if (self.present_mask & (1u32 << row)) != 0 {
+                let packed = self.rows[usize::from(row)];
+                entries.push((row, packed & 0xF, (packed >> 4) & 0xF));
+            }
+        }
+        ParamWidths::pack_row_masks(entries).map_err(ShaderBridgeError::Gfx10Spv)
+    }
+}
+
+/// Optional root-layout and parameter-width coordination knobs for paired
+/// graphics shader compilation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShaderCompileOptions {
     /// Force the push-constant `RootBlock` to include the trailing `sampler_table`
@@ -807,10 +964,14 @@ pub struct ShaderCompileOptions {
     /// Starting static-sampler table index for any inline samplers discovered in
     /// this stage. Defaults to `root_sig.static_samplers.len()` when `None`.
     pub inline_sampler_base_offset: Option<u32>,
+    /// Optional paired parameter width specification inferred from the companion
+    /// graphics stage. Normalized to `None` when no row has any 16-bit dword so
+    /// all-f32 cache keys remain unchanged.
+    pub param_widths: Option<ParamWidthsSpec>,
 }
 
-/// Compiled SPIR-V 1.6 words paired with optional required subgroup size and
-/// inline static sampler metadata.
+/// Compiled SPIR-V 1.6 words paired with optional required subgroup size,
+/// inline static sampler metadata, and inferred parameter width metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledSpirv {
     /// Compiled SPIR-V words.
@@ -819,6 +980,9 @@ pub struct CompiledSpirv {
     pub required_subgroup_size: Option<u32>,
     /// Deduplicated inline constant `SQ_IMG_SAMP` descriptors lowered via `StaticSamplerSite`.
     pub inline_static_samplers: Vec<InlineStaticSampler>,
+    /// Effective [`ParamWidthsSpec`] used during emission, when known.
+    /// `None` indicates an entry reloaded from a v3 disk cache without this metadata.
+    pub param_widths: Option<ParamWidthsSpec>,
 }
 
 impl CompiledSpirv {
@@ -829,6 +993,7 @@ impl CompiledSpirv {
             words,
             required_subgroup_size: None,
             inline_static_samplers: Vec::new(),
+            param_widths: Some(ParamWidthsSpec::EMPTY),
         }
     }
 }
@@ -911,6 +1076,7 @@ pub(crate) enum CachedShaderEntry {
         words: Arc<Vec<u32>>,
         required_subgroup_size: Option<u32>,
         inline_static_samplers: Arc<Vec<InlineStaticSampler>>,
+        param_widths: Option<ParamWidthsSpec>,
     },
     ExceededBudget {
         word_count: usize,
@@ -1022,6 +1188,9 @@ pub struct ShaderCompileResult {
     pub required_subgroup_size: Option<u32>,
     /// Deduplicated inline constant `SQ_IMG_SAMP` descriptors lowered via `StaticSamplerSite`.
     pub inline_static_samplers: Arc<Vec<InlineStaticSampler>>,
+    /// Effective [`ParamWidthsSpec`] used during emission, when known.
+    /// `None` indicates an entry reloaded from a v3 disk cache without this metadata.
+    pub param_widths: Option<ParamWidthsSpec>,
     /// `true` if returned from the in-memory BLAKE3 cache; `false` if freshly compiled.
     pub cache_hit: bool,
     /// When `Some(word_count)`, the module exceeded the requested host SPIR-V word budget
@@ -1231,9 +1400,14 @@ impl ShaderCache {
         let norm_base = options
             .inline_sampler_base_offset
             .filter(|&b| b != default_base);
+        let norm_param_widths = options
+            .param_widths
+            .map(ParamWidthsSpec::canonicalized)
+            .filter(ParamWidthsSpec::has_half);
         let norm_options = ShaderCompileOptions {
             force_sampler_table: norm_force,
             inline_sampler_base_offset: norm_base,
+            param_widths: norm_param_widths,
         };
         let mut hasher = blake3::Hasher::new();
         hasher.update(bytes);
@@ -1255,6 +1429,11 @@ impl ShaderCache {
                     }
                 }
             }
+            if let Some(pw) = norm_options.param_widths {
+                hasher.update(b"NYXIPW\0\x01");
+                hasher.update(&pw.present_mask.to_le_bytes());
+                hasher.update(&pw.rows);
+            }
         }
         let digest: [u8; 32] = *hasher.finalize().as_bytes();
         let key = (digest, stage_key(expected_stage));
@@ -1266,6 +1445,7 @@ impl ShaderCache {
                         words,
                         required_subgroup_size,
                         inline_static_samplers,
+                        param_widths,
                     } => {
                         self.hits.fetch_add(1, Ordering::Relaxed);
                         let word_count = words.len();
@@ -1275,6 +1455,7 @@ impl ShaderCache {
                                 words: Arc::new(Vec::new()),
                                 required_subgroup_size: *required_subgroup_size,
                                 inline_static_samplers: Arc::clone(inline_static_samplers),
+                                param_widths: *param_widths,
                                 cache_hit: true,
                                 exceeded_budget_words: Some(word_count),
                             });
@@ -1283,6 +1464,7 @@ impl ShaderCache {
                             words: Arc::clone(words),
                             required_subgroup_size: *required_subgroup_size,
                             inline_static_samplers: Arc::clone(inline_static_samplers),
+                            param_widths: *param_widths,
                             cache_hit: true,
                             exceeded_budget_words: None,
                         });
@@ -1295,6 +1477,7 @@ impl ShaderCache {
                                 words: Arc::new(Vec::new()),
                                 required_subgroup_size: None,
                                 inline_static_samplers: Arc::new(Vec::new()),
+                                param_widths: None,
                                 cache_hit: true,
                                 exceeded_budget_words: Some(*word_count),
                             });
@@ -1360,6 +1543,7 @@ impl ShaderCache {
                 words: Arc::new(Vec::new()),
                 required_subgroup_size: compiled.required_subgroup_size,
                 inline_static_samplers: Arc::new(compiled.inline_static_samplers),
+                param_widths: compiled.param_widths,
                 cache_hit: false,
                 exceeded_budget_words: Some(word_count),
             });
@@ -1368,6 +1552,7 @@ impl ShaderCache {
             words: Arc::new(compiled.words),
             required_subgroup_size: compiled.required_subgroup_size,
             inline_static_samplers: Arc::new(compiled.inline_static_samplers),
+            param_widths: compiled.param_widths,
         };
         let mut guard = self.modules.write().unwrap_or_else(|p| p.into_inner());
         let replaced = match guard.get(&key) {
@@ -1385,10 +1570,12 @@ impl ShaderCache {
                 words,
                 required_subgroup_size,
                 inline_static_samplers,
+                param_widths,
             }) => Ok(ShaderCompileResult {
                 words: Arc::clone(words),
                 required_subgroup_size: *required_subgroup_size,
                 inline_static_samplers: Arc::clone(inline_static_samplers),
+                param_widths: *param_widths,
                 cache_hit: false,
                 exceeded_budget_words: None,
             }),
@@ -1397,10 +1584,12 @@ impl ShaderCache {
                     words,
                     required_subgroup_size,
                     inline_static_samplers,
+                    param_widths,
                 } => Ok(ShaderCompileResult {
                     words,
                     required_subgroup_size,
                     inline_static_samplers,
+                    param_widths,
                     cache_hit: false,
                     exceeded_budget_words: None,
                 }),

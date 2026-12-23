@@ -86,7 +86,7 @@ pub use session_host::{ResourceCounterSnapshot, SessionHostGpu, SessionHostResou
 pub use shader::{
     CachedShaderErrorKind, InlineStaticSampler, NYXS_MAGIC, NYXS_VERSION, NyxsExport,
     NyxsExportTarget, NyxsInput, NyxsInputKind, NyxsRootShape, NyxsSgprBinding, NyxsShaderPackage,
-    SPIRV_MAGIC, ShaderBridgeError, ShaderCache, ShaderCacheKey, ShaderCacheStats,
+    ParamWidthsSpec, SPIRV_MAGIC, ShaderBridgeError, ShaderCache, ShaderCacheKey, ShaderCacheStats,
     ShaderCompileOptions, ShaderCompileResult, decode_sq_img_samp,
 };
 pub use shader_disk_cache::{

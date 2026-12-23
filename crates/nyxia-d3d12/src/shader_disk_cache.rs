@@ -553,6 +553,7 @@ pub(crate) fn decode_shader_cache_bytes_with_caps(
                     words: Arc::new(words),
                     required_subgroup_size,
                     inline_static_samplers: Arc::new(inline_static_samplers),
+                    param_widths: None,
                 }
             }
             TAG_EXCEEDED_BUDGET => {
@@ -750,6 +751,7 @@ fn write_encoded_entry(
             words,
             required_subgroup_size,
             inline_static_samplers,
+            ..
         } => {
             out.push(TAG_COMPILED);
             match required_subgroup_size {
@@ -1816,6 +1818,7 @@ mod tests {
                 words: Arc::new(vec![0x0723_0203, 0x0001_0600, 0, 1, 0]),
                 required_subgroup_size: Some(32),
                 inline_static_samplers: Arc::new(inline_samplers.clone()),
+                param_widths: None,
             },
         )];
         let (hdr, payload, save_outcome) = encode_shader_cache_parts(
