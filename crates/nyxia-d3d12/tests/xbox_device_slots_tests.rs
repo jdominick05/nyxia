@@ -4929,12 +4929,10 @@ mod uma_placed_sync_tests {
         );
         assert_eq!(live_pins(&pin_events), 0);
         assert_eq!(dev.state.buffer_addrs.resolve(addr0 as u64), None);
+        // Timeline-deferred slab eviction eliminates mid-frame `host.wait_idle()`.
         assert_eq!(
             host.events(),
-            vec![
-                "wait_idle".to_string(),
-                format!("destroy:{}", placed_buf_id.index()),
-            ]
+            vec![format!("destroy:{}", placed_buf_id.index())]
         );
         // Evicted resource fails closed on `Map()`.
         let mut evicted_map_ptr: *mut c_void = std::ptr::null_mut();

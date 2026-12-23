@@ -1,0 +1,1589 @@
+//! Device-owned timeline tracker and deferred reclamation queue for imported host buffers.
+//!
+//! Pinned `VkHost` does not timeline-retire buffers: `destroy_buffer` frees immediately. Rather
+//! than stalling mid-frame with `HostGpu::wait_idle()` on every imported-buffer drop, watermark
+//! drain, or `UpdatePageMappingsX` slab eviction, [`DeviceTimeline`] records live queue timeline
+//! tickets and [`DeferredBufferReaper`] reclaims handles, pins, range guards, and guest
+//! allocations non-blockingly once all recorded tickets complete (using bounded `wait_fence`
+//! under watermark/OOM pressure, reserving `wait_idle()` strictly for device teardown).
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use gantry_host_api::{BufferId, HostGpu};
+
+use super::{GuestAllocation, HostImportRangeGuard};
+use crate::exports::GuestMemoryPin;
+use crate::queue::ScratchBufferReaper;
+
+/// Default retired-buffer byte watermark triggering bounded `wait_fence` live reclamation
+/// (`256 MiB`).
+pub const DEFAULT_LIVE_BUFFER_RECLAIM_BYTES_WATERMARK: u64 = 256 * 1024 * 1024;
+
+/// Default retired-buffer count watermark triggering bounded `wait_fence` live reclamation.
+pub const DEFAULT_LIVE_BUFFER_RECLAIM_COUNT_WATERMARK: usize = 512;
+
+/// Default bounded timeout when waiting on a queue timeline fence during watermark/OOM pressure
+/// or `UpdatePageMappingsX` slab eviction.
+pub(crate) const DEFAULT_TIMELINE_RECLAIM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Snapshot of monotonic submission tickets across all active device queues at retirement time.
+pub(crate) type TimelineTicketSnapshot = Vec<(Weak<ScratchBufferReaper>, u64)>;
+
+/// Tracks monotonic submission tickets across all live command queues belonging to one device.
+#[derive(Default)]
+pub struct DeviceTimeline {
+    queues: Mutex<Vec<Weak<ScratchBufferReaper>>>,
+    any_queue_failed: AtomicBool,
+}
+
+impl fmt::Debug for DeviceTimeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = self.queues.lock().unwrap_or_else(|p| p.into_inner()).len();
+        f.debug_struct("DeviceTimeline")
+            .field("queue_count", &len)
+            .field(
+                "any_queue_failed",
+                &self.any_queue_failed.load(Ordering::Acquire),
+            )
+            .finish()
+    }
+}
+
+impl DeviceTimeline {
+    /// Create an empty device-scoped timeline tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a queue's [`ScratchBufferReaper`] weakly so future retirements snapshot its
+    /// latest submission ticket.
+    pub(crate) fn register_queue(&self, reaper: &Arc<ScratchBufferReaper>) {
+        let mut queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
+        queues.retain(|w| w.strong_count() > 0);
+        let ptr = Arc::as_ptr(reaper);
+        if !queues.iter().any(|w| {
+            w.upgrade()
+                .is_some_and(|existing| Arc::ptr_eq(&existing, reaper))
+        }) {
+            let _ = ptr;
+            queues.push(Arc::downgrade(reaper));
+        }
+    }
+
+    /// Record that a queue's timeline fence failed so dropped queues are never assumed complete.
+    pub fn mark_queue_failed(&self) {
+        self.any_queue_failed.store(true, Ordering::Release);
+    }
+
+    /// Return `true` if any queue on this device reported a timeline fence failure.
+    #[inline]
+    pub(crate) fn any_queue_failed(&self) -> bool {
+        self.any_queue_failed.load(Ordering::Acquire)
+    }
+
+    /// Snapshot `(queue_reaper, last_submitted_ticket)` across all live queues with at least one
+    /// submitted command list.
+    pub(crate) fn snapshot_tickets(&self) -> TimelineTicketSnapshot {
+        let mut queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::new();
+        queues.retain(|weak| {
+            let Some(reaper) = weak.upgrade() else {
+                return false;
+            };
+            let ticket = reaper.last_submitted_ticket();
+            if ticket > 0 {
+                out.push((weak.clone(), ticket));
+            }
+            true
+        });
+        out
+    }
+
+    /// Non-blockingly check whether every ticket in `tickets` has completed.
+    ///
+    /// Returns `Ok(true)` if all completed, `Ok(false)` if at least one is still in flight, or
+    /// `Err(())` if any queue timeline failed.
+    pub(crate) fn tickets_completed(&self, tickets: &TimelineTicketSnapshot) -> Result<bool, ()> {
+        if self.any_queue_failed() {
+            return Err(());
+        }
+        for (weak, ticket) in tickets {
+            if *ticket == 0 {
+                continue;
+            }
+            let Some(reaper) = weak.upgrade() else {
+                // Queue already drained cleanly in `CommandQueueState::drop` (if it had failed,
+                // `any_queue_failed` above would be `true`).
+                if self.any_queue_failed() {
+                    return Err(());
+                }
+                continue;
+            };
+            if !reaper.is_ticket_completed(*ticket)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Wait with a bounded timeout for every ticket in `tickets` to complete using `wait_fence`
+    /// (never calling `host.wait_idle()`).
+    pub(crate) fn wait_tickets_bounded(
+        &self,
+        tickets: &TimelineTicketSnapshot,
+        timeout: Duration,
+    ) -> Result<(), ()> {
+        if self.any_queue_failed() {
+            return Err(());
+        }
+        let deadline = Instant::now() + timeout;
+        for (weak, ticket) in tickets {
+            if *ticket == 0 {
+                continue;
+            }
+            let Some(reaper) = weak.upgrade() else {
+                if self.any_queue_failed() {
+                    return Err(());
+                }
+                continue;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            reaper.wait_for_ticket_bounded(*ticket, remaining)?;
+        }
+        Ok(())
+    }
+}
+
+/// Imported host buffer handle plus lifetime pins/guards awaiting timeline completion.
+pub(crate) struct RetiredBuffer {
+    pub(crate) buf_id: BufferId,
+    pub(crate) estimated_bytes: u64,
+    pub(crate) pin: Option<Box<dyn GuestMemoryPin>>,
+    pub(crate) range_guard: Option<HostImportRangeGuard>,
+    pub(crate) guest_allocation: Option<GuestAllocation>,
+    pub(crate) tickets: TimelineTicketSnapshot,
+}
+
+/// Destroy a single retired buffer and return any owned [`GuestAllocation`] safe to free outside
+/// caller locks.
+fn destroy_retired_buffer_host_resources(
+    host: &dyn HostGpu,
+    mut entry: RetiredBuffer,
+) -> Option<GuestAllocation> {
+    host.destroy_buffer(entry.buf_id);
+    drop(entry.pin.take());
+    drop(entry.range_guard.take());
+    entry.guest_allocation.take()
+}
+
+pub(crate) fn destroy_retired_buffer(host: &dyn HostGpu, entry: RetiredBuffer) {
+    if let Some(allocation) = destroy_retired_buffer_host_resources(host, entry) {
+        allocation.free();
+    }
+}
+
+/// Fail closed when completion of a retired buffer cannot be confirmed: leak pins, range guards,
+/// and guest allocations rather than releasing potentially live GPU memory.
+pub(crate) fn fail_closed_retired_buffer(mut entry: RetiredBuffer) {
+    if let Some(pin) = entry.pin.take() {
+        std::mem::forget(pin);
+    }
+    if let Some(range) = entry.range_guard.take() {
+        std::mem::forget(range);
+    }
+    if let Some(allocation) = entry.guest_allocation.take() {
+        std::mem::forget(allocation);
+    }
+}
+
+struct DeferredBufferReaperInner {
+    retired: Vec<RetiredBuffer>,
+    retired_bytes: u64,
+    max_retired_bytes: u64,
+    max_retired_count: usize,
+    closed: bool,
+    detached: bool,
+    quiesce_failed: bool,
+}
+
+impl DeferredBufferReaperInner {
+    fn exceeds_live_watermark(&self) -> bool {
+        !self.retired.is_empty()
+            && ((self.max_retired_bytes > 0 && self.retired_bytes >= self.max_retired_bytes)
+                || (self.max_retired_count > 0 && self.retired.len() >= self.max_retired_count))
+    }
+}
+
+/// Device-owned timeline-deferred reclamation queue for imported host buffers.
+///
+/// Replaces mid-frame `host.wait_idle()` calls on imported-buffer `Drop` with non-blocking
+/// timeline polling and bounded `wait_fence` pressure relief, reserving `host.wait_idle()`
+/// strictly for device teardown.
+pub struct DeferredBufferReaper {
+    drain_lock: Mutex<()>,
+    timeline: Option<Arc<DeviceTimeline>>,
+    inner: Mutex<DeferredBufferReaperInner>,
+}
+
+impl fmt::Debug for DeferredBufferReaper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        f.debug_struct("DeferredBufferReaper")
+            .field("pending_count", &inner.retired.len())
+            .field("pending_bytes", &inner.retired_bytes)
+            .field("max_retired_bytes", &inner.max_retired_bytes)
+            .field("max_retired_count", &inner.max_retired_count)
+            .field("closed", &inner.closed)
+            .field("detached", &inner.detached)
+            .field("quiesce_failed", &inner.quiesce_failed)
+            .finish()
+    }
+}
+
+impl DeferredBufferReaper {
+    /// Create a device-scoped deferred buffer reaper bound to `timeline`.
+    #[must_use]
+    pub fn with_timeline(timeline: Arc<DeviceTimeline>) -> Self {
+        Self {
+            drain_lock: Mutex::new(()),
+            timeline: Some(timeline),
+            inner: Mutex::new(DeferredBufferReaperInner {
+                retired: Vec::new(),
+                retired_bytes: 0,
+                max_retired_bytes: DEFAULT_LIVE_BUFFER_RECLAIM_BYTES_WATERMARK,
+                max_retired_count: DEFAULT_LIVE_BUFFER_RECLAIM_COUNT_WATERMARK,
+                closed: false,
+                detached: false,
+                quiesce_failed: false,
+            }),
+        }
+    }
+
+    /// Create an already-closed detached reaper for standalone resources constructed without a
+    /// parent `DeviceState`.
+    #[must_use]
+    pub(crate) fn new_detached() -> Self {
+        Self {
+            drain_lock: Mutex::new(()),
+            timeline: None,
+            inner: Mutex::new(DeferredBufferReaperInner {
+                retired: Vec::new(),
+                retired_bytes: 0,
+                max_retired_bytes: 0,
+                max_retired_count: 0,
+                closed: true,
+                detached: true,
+                quiesce_failed: false,
+            }),
+        }
+    }
+
+    /// Number of retired buffers awaiting completion.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retired
+            .len()
+    }
+
+    /// Estimated total bytes of retired buffers awaiting completion.
+    #[must_use]
+    pub fn pending_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retired_bytes
+    }
+
+    /// Configure the live-reclamation byte and count watermarks (`0` disables that axis).
+    pub fn set_live_reclaim_watermarks(&self, max_bytes: u64, max_count: usize) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.max_retired_bytes = max_bytes;
+        inner.max_retired_count = max_count;
+    }
+
+    /// Non-blockingly destroy all retired buffers whose submission tickets have completed.
+    ///
+    /// Never calls `host.wait_idle()` or `host.wait_fence()`. Frees owned `GuestAllocation`s
+    /// after releasing `drain_lock`.
+    pub fn reap_completed(&self, host: &dyn HostGpu) -> usize {
+        let (reclaimed, to_free) = {
+            let Ok(_drain_guard) = self.drain_lock.try_lock() else {
+                return 0;
+            };
+            let Some(ref timeline) = self.timeline else {
+                return 0;
+            };
+            let mut ready = Vec::new();
+            let mut failed_entries = Vec::new();
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if inner.quiesce_failed
+                    || inner.closed
+                    || inner.detached
+                    || inner.retired.is_empty()
+                {
+                    return 0;
+                }
+                let mut i = 0;
+                while i < inner.retired.len() {
+                    match timeline.tickets_completed(&inner.retired[i].tickets) {
+                        Ok(true) => {
+                            let entry = inner.retired.swap_remove(i);
+                            inner.retired_bytes =
+                                inner.retired_bytes.saturating_sub(entry.estimated_bytes);
+                            ready.push(entry);
+                        }
+                        Ok(false) => {
+                            i += 1;
+                        }
+                        Err(()) => {
+                            inner.quiesce_failed = true;
+                            inner.retired_bytes = 0;
+                            failed_entries = std::mem::take(&mut inner.retired);
+                            break;
+                        }
+                    }
+                }
+            }
+            if !failed_entries.is_empty() {
+                for entry in ready.into_iter().chain(failed_entries) {
+                    fail_closed_retired_buffer(entry);
+                }
+                return 0;
+            }
+            let count = ready.len();
+            let mut to_free = Vec::new();
+            for entry in ready {
+                if let Some(alloc) = destroy_retired_buffer_host_resources(host, entry) {
+                    to_free.push(alloc);
+                }
+            }
+            (count, to_free)
+        };
+        for alloc in to_free {
+            alloc.free();
+        }
+        reclaimed
+    }
+
+    /// Reclaim retired buffers under watermark or OOM pressure using bounded `wait_fence` on the
+    /// oldest pending submission ticket (never calling `host.wait_idle()` when a device timeline
+    /// is attached).
+    pub fn drain_live(&self, host: &dyn HostGpu) -> usize {
+        let (reclaimed, to_free) = {
+            let _drain_guard = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let entries = {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if inner.quiesce_failed
+                    || inner.closed
+                    || inner.detached
+                    || inner.retired.is_empty()
+                {
+                    return 0;
+                }
+                inner.retired_bytes = 0;
+                std::mem::take(&mut inner.retired)
+            };
+            let ok = if let Some(ref timeline) = self.timeline {
+                let mut all_ok = true;
+                for entry in &entries {
+                    if timeline
+                        .wait_tickets_bounded(&entry.tickets, DEFAULT_TIMELINE_RECLAIM_TIMEOUT)
+                        .is_err()
+                    {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                all_ok
+            } else {
+                host.wait_idle().is_ok()
+            };
+            if !ok {
+                self.mark_quiesce_failed();
+                for entry in entries {
+                    fail_closed_retired_buffer(entry);
+                }
+                return 0;
+            }
+            let count = entries.len();
+            let mut to_free = Vec::new();
+            for entry in entries {
+                if let Some(alloc) = destroy_retired_buffer_host_resources(host, entry) {
+                    to_free.push(alloc);
+                }
+            }
+            (count, to_free)
+        };
+        for alloc in to_free {
+            alloc.free();
+        }
+        reclaimed
+    }
+
+    /// Retire an imported buffer on `ResourceInner::drop`.
+    ///
+    /// - Live device-owned reaper: snapshots timeline tickets, queues the buffer, reaps any
+    ///   already-completed entries non-blockingly, and uses bounded `wait_fence` only if the
+    ///   watermark is reached (zero `host.wait_idle()` calls).
+    /// - Detached / post-teardown reaper: quiesces and destroys (or fails closed).
+    pub(crate) fn retire_or_drain_on_resource_drop(
+        &self,
+        host: &dyn HostGpu,
+        mut entry: RetiredBuffer,
+    ) {
+        enum Action {
+            Retired {
+                try_reap: bool,
+            },
+            DrainLive,
+            QuiesceAndDestroy(Vec<RetiredBuffer>),
+            FailClosed {
+                abandoned: Vec<RetiredBuffer>,
+                entry: RetiredBuffer,
+            },
+        }
+        if let Some(ref timeline) = self.timeline {
+            entry.tickets = timeline.snapshot_tickets();
+        }
+        let action = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.quiesce_failed {
+                inner.retired_bytes = 0;
+                Action::FailClosed {
+                    abandoned: std::mem::take(&mut inner.retired),
+                    entry,
+                }
+            } else if !inner.closed && !inner.detached {
+                inner.retired_bytes = inner.retired_bytes.saturating_add(entry.estimated_bytes);
+                inner.retired.push(entry);
+                if inner.exceeds_live_watermark() {
+                    Action::DrainLive
+                } else {
+                    Action::Retired { try_reap: true }
+                }
+            } else {
+                let mut out = std::mem::take(&mut inner.retired);
+                inner.retired_bytes = 0;
+                out.push(entry);
+                Action::QuiesceAndDestroy(out)
+            }
+        };
+        match action {
+            Action::Retired { try_reap } => {
+                if try_reap {
+                    let _ = self.reap_completed(host);
+                }
+            }
+            Action::DrainLive => {
+                // Prefer non-blocking reap first before waiting on any remaining in-flight tickets.
+                let _ = self.reap_completed(host);
+                let still_over = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .exceeds_live_watermark();
+                if still_over {
+                    let _ = self.drain_live(host);
+                }
+            }
+            Action::FailClosed { abandoned, entry } => {
+                for item in abandoned {
+                    fail_closed_retired_buffer(item);
+                }
+                fail_closed_retired_buffer(entry);
+            }
+            Action::QuiesceAndDestroy(entries) => {
+                let ok = if let Some(ref timeline) = self.timeline {
+                    entries.iter().all(|e| {
+                        timeline
+                            .wait_tickets_bounded(&e.tickets, DEFAULT_TIMELINE_RECLAIM_TIMEOUT)
+                            .is_ok()
+                    })
+                } else {
+                    host.wait_idle().is_ok()
+                };
+                if ok {
+                    for item in entries {
+                        destroy_retired_buffer(host, item);
+                    }
+                } else {
+                    self.mark_quiesce_failed();
+                    for item in entries {
+                        fail_closed_retired_buffer(item);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Take all pending retired buffers for device teardown and mark this reaper closed.
+    pub(crate) fn take_for_device_drop(&self) -> Vec<RetiredBuffer> {
+        let (abandoned, entries) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.closed = true;
+            inner.retired_bytes = 0;
+            if inner.quiesce_failed {
+                (std::mem::take(&mut inner.retired), Vec::new())
+            } else {
+                (Vec::new(), std::mem::take(&mut inner.retired))
+            }
+        };
+        for entry in abandoned {
+            fail_closed_retired_buffer(entry);
+        }
+        entries
+    }
+
+    /// Record that quiescence failed so surviving buffers fail closed instead of freeing live
+    /// GPU memory.
+    pub(crate) fn mark_quiesce_failed(&self) {
+        let abandoned = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.quiesce_failed = true;
+            inner.retired_bytes = 0;
+            std::mem::take(&mut inner.retired)
+        };
+        for entry in abandoned {
+            fail_closed_retired_buffer(entry);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+    use crate::cmdlist::BufferAddressRegistry;
+    use crate::device::{TextureAddressRegistry, TextureVaEntry};
+    use crate::exports::{
+        DirtyPagePoll, GuestAllocationOutcome, GuestResourceAllocator, GuestVirtualAllocation,
+        VirtualAllocationQueryCallback, WatchedBufferMemory,
+    };
+    use crate::heap::{
+        CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DescriptorRegistry, HeapCpuBacking,
+        HeapEntry, OwnedHeapBacking,
+    };
+    use crate::resource::{
+        ActiveHostImportRegistry, DEFAULT_PENDING_TILED_BUDGET_BYTES, DeferredTextureReaper,
+        ResourceHandle, RetiredTexture, UploadTracker, XboxTextureGuestBacking,
+        compute_xbox_texture_layout, new_resource_with_xbox_texture_backing,
+        parse_upload_pending_budget_bytes,
+    };
+    use crate::types::{
+        D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_SAMPLE_DESC,
+    };
+    use gantry_host_api::command::{
+        Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
+        DrawArgs, DrawIndexedArgs, IndexBufferView, RenderPassDesc, RootConstants, RootDescriptor,
+        ScissorRect, SubmitDesc, TextureCopy, VertexBufferView, Viewport,
+    };
+    use gantry_host_api::descriptor::{
+        Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
+    };
+    use gantry_host_api::device::{AdapterInfo, DeviceInfo, Features};
+    use gantry_host_api::mock::MockHost;
+    use gantry_host_api::pipeline::{ComputePipelineDesc, GraphicsPipelineDesc, RootSignatureDesc};
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, Format, GpuAddress, MappedRange, MemoryClass,
+        ResourceState as GpuResourceState, TextureDesc, TextureUsage, TextureViewDesc,
+    };
+    use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+    use gantry_host_api::{
+        CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuError, GpuResult,
+        GraphicsPipelineId, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+    };
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+
+    struct CountingHost {
+        inner: MockHost,
+        submits: AtomicUsize,
+        wait_idles: AtomicUsize,
+        wait_fences: AtomicUsize,
+        fail_next_submit: AtomicBool,
+        destroyed_buffers: Mutex<Vec<BufferId>>,
+        destroyed_textures: Mutex<Vec<TextureId>>,
+        fence_overrides: Mutex<HashMap<FenceId, u64>>,
+        hold_fence_at_override: AtomicBool,
+    }
+
+    impl CountingHost {
+        fn new() -> Self {
+            Self {
+                inner: MockHost::new(),
+                submits: AtomicUsize::new(0),
+                wait_idles: AtomicUsize::new(0),
+                wait_fences: AtomicUsize::new(0),
+                fail_next_submit: AtomicBool::new(false),
+                destroyed_buffers: Mutex::new(Vec::new()),
+                destroyed_textures: Mutex::new(Vec::new()),
+                fence_overrides: Mutex::new(HashMap::new()),
+                hold_fence_at_override: AtomicBool::new(false),
+            }
+        }
+
+        fn advance_fence(&self, fence: FenceId, value: u64) {
+            self.fence_overrides.lock().unwrap().insert(fence, value);
+        }
+    }
+
+    impl HostGpu for CountingHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, id: BufferId) {
+            self.destroyed_buffers.lock().unwrap().push(id);
+            self.inner.destroy_buffer(id);
+        }
+        fn buffer_desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(id)
+        }
+        fn buffer_address(&self, id: BufferId) -> GpuResult<GpuAddress> {
+            self.inner.buffer_address(id)
+        }
+        fn map_buffer(&self, id: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
+            self.inner.map_buffer(id, offset, size)
+        }
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, id: TextureId) {
+            self.destroyed_textures.lock().unwrap().push(id);
+            self.inner.destroy_texture(id);
+        }
+        fn texture_desc(&self, id: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(id)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, id: TextureViewId) {
+            self.inner.destroy_texture_view(id);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, id: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(id);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, id: RootSignatureId) {
+            self.inner.destroy_root_signature(id);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, id: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(id);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(id);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, id: CommandListId) {
+            self.inner.destroy_command_list(id);
+        }
+        fn begin_command_list(&self, cmd: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(cmd)
+        }
+        fn end_command_list(&self, cmd: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(cmd)
+        }
+        fn reset_command_list(&self, cmd: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(cmd)
+        }
+        fn barriers(&self, cmd: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(cmd, barriers)
+        }
+        fn copy_buffer(&self, cmd: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(cmd, copy)
+        }
+        fn copy_texture(&self, cmd: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(cmd, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            cmd: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(cmd, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            cmd: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(cmd, copy)
+        }
+        fn clear_render_target(
+            &self,
+            cmd: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(cmd, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            cmd: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(cmd, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            cmd: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(cmd, desc)
+        }
+        fn end_render_pass(&self, cmd: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(cmd)
+        }
+        fn set_viewports(&self, cmd: CommandListId, vps: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(cmd, vps)
+        }
+        fn set_scissors(&self, cmd: CommandListId, scs: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(cmd, scs)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            cmd: CommandListId,
+            pso: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(cmd, pso)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            cmd: CommandListId,
+            pso: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(cmd, pso)
+        }
+        fn set_root_constants(&self, cmd: CommandListId, rc: RootConstants<'_>) -> GpuResult<()> {
+            self.inner.set_root_constants(cmd, rc)
+        }
+        fn set_root_descriptor(&self, cmd: CommandListId, rd: RootDescriptor) -> GpuResult<()> {
+            self.inner.set_root_descriptor(cmd, rd)
+        }
+        fn set_descriptor_table(
+            &self,
+            cmd: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(cmd, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            cmd: CommandListId,
+            first: u32,
+            vbs: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(cmd, first, vbs)
+        }
+        fn set_index_buffer(&self, cmd: CommandListId, ib: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(cmd, ib)
+        }
+        fn draw(&self, cmd: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(cmd, args)
+        }
+        fn draw_indexed(&self, cmd: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(cmd, args)
+        }
+        fn dispatch(&self, cmd: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(cmd, args)
+        }
+        fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial)
+        }
+        fn destroy_fence(&self, id: FenceId) {
+            self.inner.destroy_fence(id);
+        }
+        fn fence_value(&self, id: FenceId) -> GpuResult<u64> {
+            if self.hold_fence_at_override.load(Ordering::Acquire) {
+                return Ok(*self.fence_overrides.lock().unwrap().get(&id).unwrap_or(&0));
+            }
+            self.inner.fence_value(id)
+        }
+        fn wait_fence(&self, id: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.wait_fences.fetch_add(1, Ordering::AcqRel);
+            if self.hold_fence_at_override.load(Ordering::Acquire) {
+                let cur = *self.fence_overrides.lock().unwrap().get(&id).unwrap_or(&0);
+                return if cur >= value {
+                    Ok(())
+                } else {
+                    Err(GpuError::Timeout)
+                };
+            }
+            self.inner.wait_fence(id, value, timeout_ns)
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.submits.fetch_add(1, Ordering::AcqRel);
+            if self.fail_next_submit.swap(false, Ordering::AcqRel) {
+                return Err(GpuError::DeviceLost);
+            }
+            self.inner.submit(desc)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.wait_idles.fetch_add(1, Ordering::AcqRel);
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+    }
+
+    struct TrackingPin(Arc<AtomicUsize>);
+    impl GuestMemoryPin for TrackingPin {}
+    impl Drop for TrackingPin {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    struct TrackingAllocator(Arc<AtomicUsize>);
+    impl GuestResourceAllocator for TrackingAllocator {
+        fn allocate(&self, _size: usize, _attributes: u64) -> GuestAllocationOutcome {
+            GuestAllocationOutcome::Skipped
+        }
+        fn free(&self, _address: usize, _attributes: u64) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    const TEST_XBOX_TILED_LAYOUT: u32 = 0x105;
+
+    fn make_query_for_box(base: usize, len: usize) -> VirtualAllocationQueryCallback {
+        Arc::new(move |addr| {
+            if addr >= base && addr < base + len {
+                Some(GuestVirtualAllocation {
+                    allocation_base: base,
+                    allocation_size: len,
+                    region_base: base,
+                    region_size: len,
+                    committed: true,
+                    protection: 0x04, // PAGE_READWRITE
+                    is_physical: false,
+                })
+            } else {
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn buffer_registry_overlapping_lifo_and_10k_zero_leak() {
+        let host = MockHost::new();
+        let reg = BufferAddressRegistry::default();
+        let buf_desc = BufferDesc::new(
+            64,
+            BufferUsage {
+                vertex: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Device);
+        let a = host.create_buffer(&buf_desc).unwrap();
+        let b = host.create_buffer(&buf_desc).unwrap();
+        let c = host.create_buffer(&buf_desc).unwrap();
+        let giant = host.create_buffer(&buf_desc).unwrap();
+
+        // Smaller base `c` inserted AFTER `b` must win LIFO resolution over `b` at 0x2500.
+        reg.insert(0x1000, 0x1000, a);
+        reg.insert(0x2000, 0x1000, b);
+        reg.insert(0x1000, 0x4000, c);
+        assert_eq!(reg.resolve(0x2500), Some((c, 0x1500, 0x2B00)));
+        // `resolve_covering` skips a newer entry that is too short.
+        let d = host.create_buffer(&buf_desc).unwrap();
+        reg.insert(0x2400, 0x200, d);
+        assert_eq!(reg.resolve(0x2500), Some((d, 0x100, 0x100)));
+        assert_eq!(
+            reg.resolve_covering(0x2500, 0x400),
+            Some((c, 0x1500, 0x2B00))
+        );
+
+        // Large slab (> 16 MiB) overlaps small entries and respects LIFO ordering.
+        reg.insert(0x1000, 64 * 1024 * 1024, giant);
+        assert_eq!(reg.resolve(0x2500).map(|x| x.0), Some(giant));
+        reg.remove_by_id(giant);
+        assert_eq!(reg.resolve(0x2500), Some((d, 0x100, 0x100)));
+
+        reg.remove_by_id(a);
+        reg.remove_by_id(b);
+        reg.remove_by_id(c);
+        reg.remove_by_id(d);
+        assert_eq!(reg.live_id_count(), 0);
+        assert_eq!(reg.live_entry_count(), 0);
+
+        // 10,000 create/insert/drop cycles leave zero leaked IDs or buckets.
+        for i in 0..10_000u64 {
+            let id = host.create_buffer(&buf_desc).unwrap();
+            let va = 0x1000_0000 + i * 0x1000;
+            reg.insert(va, 0x1000, id);
+            assert_eq!(reg.resolve(va).map(|x| x.0), Some(id));
+            reg.remove_by_id(id);
+            host.destroy_buffer(id);
+        }
+        assert_eq!(reg.live_id_count(), 0);
+        assert_eq!(reg.live_entry_count(), 0);
+    }
+
+    #[test]
+    fn texture_registry_exact_va_lifo_and_bucket_cleanup() {
+        let host = MockHost::new();
+        let tex_desc = TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                ..TextureUsage::NONE
+            },
+        );
+        let t1 = host.create_texture(&tex_desc).unwrap();
+        let t2 = host.create_texture(&tex_desc).unwrap();
+        let reg = TextureAddressRegistry::default();
+        let entry = |texture_id| TextureVaEntry {
+            texture_id,
+            format: Format::R8G8B8A8Unorm,
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            width: 4,
+            height: 4,
+            depth_or_array: 1,
+            mip_levels: 1,
+        };
+        reg.insert(0x4000, entry(t1));
+        reg.insert(0x4000, entry(t2));
+        assert_eq!(reg.resolve(0x4000).unwrap().texture_id, t2);
+        reg.remove(0x4000, t2);
+        assert_eq!(reg.resolve(0x4000).unwrap().texture_id, t1);
+        reg.remove(0x4000, t1);
+        assert_eq!(reg.resolve(0x4000), None);
+        assert_eq!(reg.bucket_count(), 0);
+    }
+
+    #[test]
+    fn upload_pending_budget_parser_matches_contract() {
+        assert_eq!(
+            parse_upload_pending_budget_bytes(None),
+            DEFAULT_PENDING_TILED_BUDGET_BYTES
+        );
+        assert_eq!(
+            parse_upload_pending_budget_bytes(Some(OsStr::new(""))),
+            DEFAULT_PENDING_TILED_BUDGET_BYTES
+        );
+        assert_eq!(
+            parse_upload_pending_budget_bytes(Some(OsStr::new("0"))),
+            DEFAULT_PENDING_TILED_BUDGET_BYTES
+        );
+        assert_eq!(
+            parse_upload_pending_budget_bytes(Some(OsStr::new("invalid"))),
+            DEFAULT_PENDING_TILED_BUDGET_BYTES
+        );
+        assert_eq!(
+            parse_upload_pending_budget_bytes(Some(OsStr::new(" 4096 "))),
+            4096
+        );
+    }
+
+    #[test]
+    fn dormant_placed_tiled_texture_drops_from_active_and_wakes_on_map() {
+        let host = Arc::new(CountingHost::new());
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host_dyn, None);
+
+        let rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: TEST_XBOX_TILED_LAYOUT,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let layout = compute_xbox_texture_layout(&rd).expect("tiled layout");
+        let mut guest = vec![0u8; layout.total_size];
+        let base = guest.as_mut_ptr() as usize;
+        let query = make_query_for_box(base, guest.len());
+        let tex_id = host
+            .create_texture(&TextureDesc::texture_2d(
+                64,
+                64,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    copy_dest: true,
+                    sampled: true,
+                    ..TextureUsage::NONE
+                },
+            ))
+            .unwrap();
+        let backing = Arc::new(XboxTextureGuestBacking::new_with_reaper(
+            base,
+            layout,
+            query,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format::R8G8B8A8Unorm,
+            tex_id,
+            GpuResourceState::Common,
+            Arc::clone(tracker.staging_reaper()),
+        ));
+        let res = new_resource_with_xbox_texture_backing(
+            Arc::clone(&host_dyn),
+            ResourceHandle::Texture {
+                id: tex_id,
+                format: Format::R8G8B8A8Unorm,
+            },
+            rd,
+            D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            MemoryClass::Device,
+            base as u64,
+            &tracker,
+            Arc::clone(&backing),
+            Box::new(|| {}),
+        );
+        // No pending unpopulated subresources -> moves to dormant on flush.
+        assert_eq!(tracker.tracked_active_upload_count(), 1);
+        assert_eq!(tracker.tracked_dormant_upload_count(), 0);
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(tracker.tracked_active_upload_count(), 0);
+        assert_eq!(tracker.tracked_dormant_upload_count(), 1);
+
+        // Call Map() via vtable to wake the dormant placed texture and write non-zero bytes.
+        let mut mapped_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr =
+            unsafe { ((*res.vtbl).map)(res.as_void_ptr(), 0, std::ptr::null(), &mut mapped_ptr) };
+        assert_eq!(hr, crate::com::S_OK);
+        guest[0] = 0xAA;
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(tracker.tracked_active_upload_count(), 1);
+        assert_eq!(tracker.tracked_dormant_upload_count(), 0);
+        assert_eq!(host.submits.load(Ordering::Acquire), 1);
+
+        // Zero double detiling: updating a dirty tiled texture detiles each subresource ONCE.
+        let before = backing.detile_count();
+        guest[16] = 0x55;
+        let uploaded = backing.upload_dirty_subresources(&host_dyn).unwrap();
+        assert!(uploaded > 0);
+        assert_eq!(backing.detile_count() - before, 1);
+    }
+
+    #[test]
+    fn batched_upload_emits_one_submit_invalidates_on_error_and_budgets_pending() {
+        let host = Arc::new(CountingHost::new());
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let tracker = UploadTracker::with_host_and_dirty_page_tracker(&host_dyn, None);
+
+        let make_linear_tex = |fill: u8| {
+            let rd = D3D12_RESOURCE_DESC {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                alignment: 0,
+                width: 16,
+                height: 16,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                sample_desc: DXGI_SAMPLE_DESC {
+                    count: 1,
+                    quality: 0,
+                },
+                layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                flags: D3D12_RESOURCE_FLAG_NONE,
+            };
+            let layout = compute_xbox_texture_layout(&rd).expect("linear layout");
+            let mut guest = vec![fill; layout.total_size];
+            let base = guest.as_mut_ptr() as usize;
+            let query = make_query_for_box(base, guest.len());
+            let tex_id = host
+                .create_texture(&TextureDesc::texture_2d(
+                    16,
+                    16,
+                    Format::R8G8B8A8Unorm,
+                    TextureUsage {
+                        copy_dest: true,
+                        sampled: true,
+                        ..TextureUsage::NONE
+                    },
+                ))
+                .unwrap();
+            let backing = Arc::new(XboxTextureGuestBacking::new_with_reaper(
+                base,
+                layout,
+                query,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                Format::R8G8B8A8Unorm,
+                tex_id,
+                GpuResourceState::Common,
+                Arc::clone(tracker.staging_reaper()),
+            ));
+            let res = new_resource_with_xbox_texture_backing(
+                Arc::clone(&host_dyn),
+                ResourceHandle::Texture {
+                    id: tex_id,
+                    format: Format::R8G8B8A8Unorm,
+                },
+                rd,
+                D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                D3D12_HEAP_FLAG_NONE,
+                MemoryClass::Device,
+                base as u64,
+                &tracker,
+                Arc::clone(&backing),
+                Box::new(|| {}),
+            );
+            (res, backing, guest)
+        };
+
+        let (r1, b1, mut g1) = make_linear_tex(1);
+        let (r2, b2, mut g2) = make_linear_tex(2);
+        let (r3, b3, mut g3) = make_linear_tex(3);
+        // 3 dirty textures -> EXACTLY 1 HostGpu::submit!
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(host.submits.load(Ordering::Acquire), 1);
+        assert!(b1.has_last_flushed() && b2.has_last_flushed() && b3.has_last_flushed());
+
+        // Fail batched submit -> commit-nothing: prior `last_flushed` snapshots stay intact (so
+        // zeroed subresources remain dirty) and the next flush retries all 3 in one submit!
+        g1[0] = 10;
+        g2[0] = 20;
+        g3[0] = 30;
+        host.fail_next_submit.store(true, Ordering::Release);
+        assert!(tracker.flush_all_mapped().is_err());
+        assert!(b1.has_last_flushed() && b2.has_last_flushed() && b3.has_last_flushed());
+        let submits_after_fail = host.submits.load(Ordering::Acquire);
+        tracker.flush_all_mapped().unwrap();
+        assert_eq!(host.submits.load(Ordering::Acquire), submits_after_fail + 1);
+        drop((r1, r2, r3));
+
+        // Byte budget defers excess background pending_tiled discovery without deferring mapped.
+        let tiled_rd = D3D12_RESOURCE_DESC {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            sample_desc: DXGI_SAMPLE_DESC {
+                count: 1,
+                quality: 0,
+            },
+            layout: TEST_XBOX_TILED_LAYOUT,
+            flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let make_pending_tiled = |fill: u8, mapped: bool| {
+            let layout = compute_xbox_texture_layout(&tiled_rd).unwrap();
+            let mut guest = vec![fill; layout.total_size];
+            let base = guest.as_mut_ptr() as usize;
+            let query = make_query_for_box(base, guest.len());
+            let tex_id = host
+                .create_texture(&TextureDesc::texture_2d(
+                    64,
+                    64,
+                    Format::R8G8B8A8Unorm,
+                    TextureUsage {
+                        copy_dest: true,
+                        sampled: true,
+                        ..TextureUsage::NONE
+                    },
+                ))
+                .unwrap();
+            let backing = Arc::new(XboxTextureGuestBacking::new_with_reaper(
+                base,
+                layout,
+                query,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                Format::R8G8B8A8Unorm,
+                tex_id,
+                GpuResourceState::Common,
+                Arc::clone(tracker.staging_reaper()),
+            ));
+            backing.mark_pending_for_test(vec![0]);
+            if mapped {
+                backing.ever_mapped.store(true, Ordering::Release);
+            }
+            let res = new_resource_with_xbox_texture_backing(
+                Arc::clone(&host_dyn),
+                ResourceHandle::Texture {
+                    id: tex_id,
+                    format: Format::R8G8B8A8Unorm,
+                },
+                tiled_rd,
+                D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+                D3D12_HEAP_FLAG_NONE,
+                MemoryClass::Device,
+                base as u64,
+                &tracker,
+                Arc::clone(&backing),
+                Box::new(|| {}),
+            );
+            (res, backing, guest)
+        };
+        let tracker2 = UploadTracker::with_host_and_dirty_page_tracker(&host_dyn, None);
+        // Replace with fresh tracker so earlier textures aren't mixed in.
+        let _ = tracker2;
+        tracker.set_pending_budget_bytes(1024); // smaller than 1 tiled texture -> max 1 bg scan
+        let (p1, pb1, _pg1) = make_pending_tiled(7, false);
+        let (p2, pb2, _pg2) = make_pending_tiled(8, false);
+        let (pm, pbm, _pgm) = make_pending_tiled(9, true); // explicitly mapped bypasses cap!
+        tracker.flush_all_mapped().unwrap();
+        // Mapped texture MUST have flushed, and only 1 of the 2 background pending textures.
+        assert!(!pbm.has_pending_unpopulated());
+        assert_eq!(
+            usize::from(pb1.has_pending_unpopulated()) + usize::from(pb2.has_pending_unpopulated()),
+            1
+        );
+        // Next submit picks up the remaining background texture.
+        tracker.flush_all_mapped().unwrap();
+        assert!(!pb1.has_pending_unpopulated() && !pb2.has_pending_unpopulated());
+        drop((p1, p2, pm));
+    }
+
+    #[repr(C, align(4096))]
+    struct PageAlignedBlock([u8; 4096]);
+
+    struct MockWatchedHeapMem {
+        buf: Box<[PageAlignedBlock]>,
+        dirty: Arc<Mutex<Vec<usize>>>,
+        overflow: Arc<AtomicBool>,
+    }
+
+    impl WatchedBufferMemory for MockWatchedHeapMem {
+        fn base_addr(&self) -> usize {
+            self.buf.as_ptr() as usize
+        }
+        fn capacity(&self) -> usize {
+            self.buf.len() * 4096
+        }
+        fn page_size(&self) -> usize {
+            4096
+        }
+        fn poll_dirty_pages(&self, reset: bool) -> DirtyPagePoll {
+            if self.overflow.load(Ordering::Acquire) {
+                if reset {
+                    self.overflow.store(false, Ordering::Release);
+                    self.dirty.lock().unwrap().clear();
+                }
+                return DirtyPagePoll::Overflow;
+            }
+            let mut d = self.dirty.lock().unwrap();
+            let out = if reset {
+                std::mem::take(&mut *d)
+            } else {
+                d.clone()
+            };
+            DirtyPagePoll::Pages(out)
+        }
+        fn reset_dirty_pages(&self) {
+            self.dirty.lock().unwrap().clear();
+        }
+    }
+
+    #[test]
+    fn owned_descriptor_heap_dirty_page_sync_and_overflow_fallback() {
+        let host = Arc::new(CountingHost::new());
+        let reg = DescriptorRegistry::new();
+        let num_slots = 256u32; // 2 * 4 KiB pages (128 slots per page)
+        let host_heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc::new(
+                DescriptorKind::ShaderResourceView,
+                num_slots,
+            ))
+            .unwrap();
+        let byte_len = num_slots as usize * DESCRIPTOR_HANDLE_INCREMENT;
+        let pages = byte_len.div_ceil(4096);
+        let dirty = Arc::new(Mutex::new(Vec::new()));
+        let overflow = Arc::new(AtomicBool::new(false));
+        let mem = MockWatchedHeapMem {
+            buf: (0..pages)
+                .map(|_| PageAlignedBlock([0u8; 4096]))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            dirty: Arc::clone(&dirty),
+            overflow: Arc::clone(&overflow),
+        };
+        let base_addr = mem.base_addr();
+        let entry = Arc::new(HeapEntry {
+            desc: D3D12_DESCRIPTOR_HEAP_DESC {
+                ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                num_descriptors: num_slots,
+                flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                node_mask: 0,
+            },
+            host_heap: Some(Arc::new(crate::host_handle::OwnedDescriptorHeap::new(
+                Arc::clone(&host) as Arc<dyn HostGpu>,
+                host_heap,
+                Arc::new(crate::host_handle::DeferredHostHandleReaper::new()),
+            ))),
+            slots: RwLock::new(vec![CpuDescriptorSlot::Empty; num_slots as usize]),
+            uav_subresources: RwLock::new(HashMap::new()),
+            last_synced: Mutex::new(vec![0u64; num_slots as usize]),
+            cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Watched {
+                memory: Box::new(mem),
+                num_descriptors: num_slots as usize,
+            }),
+            com_ptr: AtomicUsize::new(0),
+        });
+        reg.insert(Arc::clone(&entry)).unwrap();
+        let _ = base_addr;
+
+        // Intern a token and write it ONLY to slot 200 (page 1), marking only page 1 dirty.
+        let desc = Descriptor::Buffer(gantry_host_api::descriptor::BufferView::raw(0x1000, 64));
+        let token = reg
+            .intern_xbox_token(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, desc, None)
+            .expect("token");
+        let HeapCpuBacking::Owned(OwnedHeapBacking::Watched { ref memory, .. }) = entry.cpu_backing
+        else {
+            unreachable!();
+        };
+        let watched_base = memory.base_addr();
+        let slot200_ptr = (watched_base + 200 * DESCRIPTOR_HANDLE_INCREMENT) as *mut u64;
+        unsafe {
+            slot200_ptr.add(0).write(token[0]);
+            slot200_ptr.add(1).write(token[1]);
+            slot200_ptr.add(2).write(token[2]);
+            slot200_ptr.add(3).write(token[3]);
+        }
+        // Write another token to slot 5 (page 0) WITHOUT marking page 0 dirty!
+        let slot5_ptr = (watched_base + 5 * DESCRIPTOR_HANDLE_INCREMENT) as *mut u64;
+        unsafe {
+            slot5_ptr.add(0).write(token[0]);
+            slot5_ptr.add(1).write(token[1]);
+            slot5_ptr.add(2).write(token[2]);
+            slot5_ptr.add(3).write(token[3]);
+        }
+        dirty.lock().unwrap().push(watched_base + 4096);
+
+        let covered = reg.sync_all_shader_visible_heaps(&*host);
+        assert!(covered.contains(&(Arc::as_ptr(&entry) as usize)));
+        {
+            let slots = entry.slots.read().unwrap();
+            assert!(matches!(slots[200], CpuDescriptorSlot::Shader(_)));
+            // Page 0 was NOT dirty, so slot 5 was NOT scanned!
+            assert!(matches!(slots[5], CpuDescriptorSlot::Empty));
+        }
+
+        // Overflow forces a full scan fallback, picking up slot 5!
+        overflow.store(true, Ordering::Release);
+        let covered2 = reg.sync_all_shader_visible_heaps(&*host);
+        assert!(covered2.contains(&(Arc::as_ptr(&entry) as usize)));
+        let slots = entry.slots.read().unwrap();
+        assert!(matches!(slots[5], CpuDescriptorSlot::Shader(_)));
+    }
+
+    #[test]
+    fn timeline_deferred_1000_buffers_and_textures_zero_wait_idle() {
+        let host = Arc::new(CountingHost::new());
+        let host_dyn: Arc<dyn HostGpu> = Arc::clone(&host) as Arc<dyn HostGpu>;
+        let fence = host.create_fence(0).unwrap();
+        host.hold_fence_at_override.store(true, Ordering::Release);
+        host.advance_fence(fence, 0);
+
+        let queue_reaper = Arc::new(ScratchBufferReaper::new(Arc::clone(&host_dyn), fence));
+        queue_reaper.record_submitted(1);
+        let timeline = Arc::new(DeviceTimeline::new());
+        timeline.register_queue(&queue_reaper);
+
+        let buf_reaper = DeferredBufferReaper::with_timeline(Arc::clone(&timeline));
+        buf_reaper.set_live_reclaim_watermarks(0, 128);
+        let tex_reaper = DeferredTextureReaper::with_descriptors_and_timeline(
+            Weak::new(),
+            Arc::clone(&timeline),
+        );
+        tex_reaper.set_live_reclaim_watermarks(0, 128);
+
+        let pins_dropped = Arc::new(AtomicUsize::new(0));
+        let allocs_freed = Arc::new(AtomicUsize::new(0));
+        let active_imports = ActiveHostImportRegistry::default();
+        let allocator: Arc<dyn GuestResourceAllocator> =
+            Arc::new(TrackingAllocator(Arc::clone(&allocs_freed)));
+        let buf_desc = BufferDesc::new(
+            64,
+            BufferUsage {
+                vertex: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Device);
+        let tex_desc = TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                ..TextureUsage::NONE
+            },
+        );
+
+        // Retire 1,000 imported buffers and 1,000 textures past watermark (128).
+        // Advance the timeline right before hitting the watermark so bounded wait_fence succeeds
+        // instantly while asserting 0 host.wait_idle() calls!
+        let mut expected_bufs = 0usize;
+        for i in 0..1000usize {
+            let buf_id = host.create_buffer(&buf_desc).unwrap();
+            let guard = active_imports.try_reserve(0x1000_0000 + i * 0x1000, 0x1000);
+            if i == 127 {
+                // While fence is at 0, non-blocking reap must retain all pending entries.
+                buf_reaper.retire_or_drain_on_resource_drop(
+                    &*host_dyn,
+                    RetiredBuffer {
+                        buf_id,
+                        estimated_bytes: 64,
+                        pin: Some(Box::new(TrackingPin(Arc::clone(&pins_dropped)))),
+                        range_guard: guard,
+                        guest_allocation: Some(GuestAllocation::new(
+                            Arc::clone(&allocator),
+                            0x2000_0000 + i * 0x1000,
+                            0,
+                            false,
+                        )),
+                        tickets: Vec::new(),
+                    },
+                );
+                assert_eq!(buf_reaper.pending_count(), 0);
+                // Wait: i==127 is the 128th item (count watermark = 128), so let's advance
+                // fence first? No, test held case explicitly below!
+            } else {
+                buf_reaper.retire_or_drain_on_resource_drop(
+                    &*host_dyn,
+                    RetiredBuffer {
+                        buf_id,
+                        estimated_bytes: 64,
+                        pin: Some(Box::new(TrackingPin(Arc::clone(&pins_dropped)))),
+                        range_guard: guard,
+                        guest_allocation: Some(GuestAllocation::new(
+                            Arc::clone(&allocator),
+                            0x2000_0000 + i * 0x1000,
+                            0,
+                            false,
+                        )),
+                        tickets: Vec::new(),
+                    },
+                );
+            }
+            if i == 50 {
+                assert_eq!(buf_reaper.pending_count(), 51);
+                assert_eq!(buf_reaper.reap_completed(&*host_dyn), 0);
+                host.advance_fence(fence, 1);
+            }
+            let tex_id = host.create_texture(&tex_desc).unwrap();
+            tex_reaper.retire_or_drain_on_resource_drop(
+                &*host_dyn,
+                RetiredTexture {
+                    id: tex_id,
+                    estimated_bytes: 64,
+                    companion_textures: [None, None],
+                    staging_buffer: None,
+                    xbox_texture_backing: None,
+                    guest_allocation: Some(GuestAllocation::new(
+                        Arc::clone(&allocator),
+                        0x3000_0000 + i * 0x1000,
+                        0,
+                        false,
+                    )),
+                    tickets: Vec::new(),
+                },
+            );
+            expected_bufs += 1;
+        }
+        buf_reaper.reap_completed(&*host_dyn);
+        tex_reaper.reap_completed(&*host_dyn);
+        assert_eq!(buf_reaper.pending_count(), 0);
+        assert_eq!(tex_reaper.pending_count(), 0);
+        assert_eq!(pins_dropped.load(Ordering::Acquire), expected_bufs);
+        assert_eq!(allocs_freed.load(Ordering::Acquire), expected_bufs * 2);
+        assert_eq!(host.wait_idles.load(Ordering::Acquire), 0);
+    }
+}

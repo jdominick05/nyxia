@@ -3,10 +3,11 @@
 use crate::com::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, GUID, HRESULT, S_FALSE, S_OK};
 use crate::heap::{
     CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT, DeferredTextureViewReaper, DescriptorRegistry,
-    HeapCpuBacking, HeapEntry, MAX_DESCRIPTOR_HEAP_DESCRIPTORS, RegistryInsertError,
-    ResolvedCpuDescriptor, UavTextureSubresource, new_descriptor_heap_with_last_synced,
-    try_alloc_descriptor_heap_backing_or_release, try_alloc_descriptor_heap_last_synced,
-    try_alloc_descriptor_heap_mirror, try_alloc_descriptor_heap_storage,
+    HeapCpuBacking, HeapEntry, MAX_DESCRIPTOR_HEAP_DESCRIPTORS, OwnedHeapBacking,
+    RegistryInsertError, ResolvedCpuDescriptor, UavTextureSubresource,
+    new_descriptor_heap_with_last_synced, try_alloc_descriptor_heap_backing_or_release,
+    try_alloc_descriptor_heap_last_synced, try_alloc_descriptor_heap_mirror,
+    try_alloc_descriptor_heap_storage,
 };
 use crate::placement::{
     DescriptorPlacementExtension, classify_placement_extension, read_placement_extension,
@@ -281,16 +282,50 @@ where
                 },
                 |id| dev.state.host.destroy_descriptor_heap(id),
             ),
-            None => try_alloc_descriptor_heap_backing_or_release(
-                host_heap,
-                || {
-                    let (storage, mirror) = try_alloc_descriptor_heap_storage(d.num_descriptors)?;
-                    let last_synced =
-                        try_alloc_descriptor_heap_last_synced(&d, allocate_last_synced)?;
-                    Ok((HeapCpuBacking::Owned(storage), mirror, last_synced))
-                },
-                |id| dev.state.host.destroy_descriptor_heap(id),
-            ),
+            None => {
+                let want_watched = dev.state.device_origin == DeviceOrigin::Xbox
+                    && shader_visible
+                    && (d.ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                        || d.ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+                    && d.num_descriptors > 0;
+                let dirty_tracker = if want_watched {
+                    dev.state.upload_tracker.dirty_page_tracker()
+                } else {
+                    None
+                };
+                try_alloc_descriptor_heap_backing_or_release(
+                    host_heap,
+                    || {
+                        let byte_len =
+                            (d.num_descriptors as usize).checked_mul(DESCRIPTOR_HANDLE_INCREMENT);
+                        let owned = if let (Some(tracker), Some(len)) = (dirty_tracker, byte_len)
+                            && let Some(memory) = tracker.allocate_watched(len)
+                            && memory.capacity() >= len
+                            && memory.base_addr() != 0
+                            && memory
+                                .base_addr()
+                                .is_multiple_of(DESCRIPTOR_HANDLE_INCREMENT)
+                        {
+                            let mirror = try_alloc_descriptor_heap_mirror(d.num_descriptors)?;
+                            (
+                                OwnedHeapBacking::Watched {
+                                    memory,
+                                    num_descriptors: d.num_descriptors as usize,
+                                },
+                                mirror,
+                            )
+                        } else {
+                            let (storage, mirror) =
+                                try_alloc_descriptor_heap_storage(d.num_descriptors)?;
+                            (OwnedHeapBacking::Heap(storage), mirror)
+                        };
+                        let last_synced =
+                            try_alloc_descriptor_heap_last_synced(&d, allocate_last_synced)?;
+                        Ok((HeapCpuBacking::Owned(owned.0), owned.1, last_synced))
+                    },
+                    |id| dev.state.host.destroy_descriptor_heap(id),
+                )
+            }
         };
     let (cpu_backing, slots, last_synced) = match allocated {
         Ok(allocated) => allocated,

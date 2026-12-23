@@ -13,7 +13,7 @@ use crate::resource::{
     XboxTextureGuestBacking, compute_xbox_texture_layout, is_committed_readable_guest_range,
     new_resource, new_resource_with_aliased_host_import, new_resource_with_drop_hook,
     new_resource_with_dual_depth_uav_and_reaper, new_resource_with_evictable_external_host_import,
-    new_resource_with_external_host_import,
+    new_resource_with_external_host_import_and_drop_hook,
     new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
     new_resource_with_xbox_texture_backing_and_reaper, range_touches_physical_allocation,
 };
@@ -2435,7 +2435,12 @@ unsafe fn xbox_create_placed_resource_x_inner(
                         trace.backing = "buffer-imported";
                         match imported {
                             PlacedExternalImport::Direct(buf_id, pin, range_guard) => {
-                                new_resource_with_external_host_import(
+                                let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
+                                let on_drop: Box<dyn FnOnce() + Send + Sync> =
+                                    Box::new(move || {
+                                        buffer_addrs.remove_by_id(buf_id);
+                                    });
+                                new_resource_with_external_host_import_and_drop_hook(
                                     Arc::clone(&dev.state.host),
                                     ResourceHandle::Buffer(buf_id),
                                     rd,
@@ -2447,6 +2452,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                                     effective_va as usize,
                                     pin,
                                     range_guard,
+                                    Some(on_drop),
                                 )
                             }
                             PlacedExternalImport::Evictable(buf_id, evictable) => {
@@ -3046,13 +3052,17 @@ unsafe fn xbox_create_committed_resource3_inner(
             Ok((buf_id, guest)) => {
                 let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
                 trace.backing = "buffer";
+                let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
+                let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                    buffer_addrs.remove_by_id(buf_id);
+                });
                 (
                     ResourceHandle::Buffer(buf_id),
                     addr,
                     Some((addr, rd.width, buf_id)),
                     guest,
                     None,
-                    None,
+                    Some(on_drop),
                     gantry_host_api::resource::ResourceState::Common,
                 )
             }

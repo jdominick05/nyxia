@@ -23,8 +23,9 @@ use crate::fence::FenceEventSignaler;
 use crate::heap::{DeferredTextureViewReaper, DescriptorRegistry};
 use crate::host_handle::{DeferredHostHandleReaper, OwnedRootSignature, RootSignatureOwnerMap};
 use crate::resource::{
-    DeferredTextureReaper, DualDepthUavRegistry, ID3D12Resource, UploadTracker,
-    XboxTextureGuestBacking, destroy_retired_texture, fail_closed_retired_texture,
+    DeferredBufferReaper, DeferredTextureReaper, DeviceTimeline, DualDepthUavRegistry,
+    ID3D12Resource, UploadTracker, XboxTextureGuestBacking, destroy_retired_buffer,
+    destroy_retired_texture, fail_closed_retired_buffer, fail_closed_retired_texture,
 };
 use crate::shader::{InlineStaticSampler, ShaderCache};
 use crate::trace::trace_device_slot;
@@ -241,7 +242,7 @@ pub struct TextureVaEntry {
 /// `TextureId` lookups.
 #[derive(Default)]
 pub struct TextureAddressRegistry {
-    entries: RwLock<Vec<(u64, TextureVaEntry)>>,
+    entries: RwLock<HashMap<u64, Vec<TextureVaEntry>>>,
 }
 
 impl TextureAddressRegistry {
@@ -251,29 +252,38 @@ impl TextureAddressRegistry {
             self.entries
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
-                .push((gpu_va, entry));
+                .entry(gpu_va)
+                .or_default()
+                .push(entry);
         }
     }
 
     /// Unregister the entry matching `(gpu_va, texture_id)`.
     pub fn remove(&self, gpu_va: u64, texture_id: TextureId) {
         let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(pos) = guard
-            .iter()
-            .rposition(|&(va, entry)| va == gpu_va && entry.texture_id == texture_id)
-        {
-            guard.remove(pos);
+        if let Some(bucket) = guard.get_mut(&gpu_va) {
+            if let Some(pos) = bucket
+                .iter()
+                .rposition(|entry| entry.texture_id == texture_id)
+            {
+                bucket.remove(pos);
+            }
+            if bucket.is_empty() {
+                guard.remove(&gpu_va);
+            }
         }
     }
 
     /// Look up the most recently registered placed texture at `gpu_va`.
     pub fn resolve(&self, gpu_va: u64) -> Option<TextureVaEntry> {
         let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        guard
-            .iter()
-            .rev()
-            .find(|&&(va, _)| va == gpu_va)
-            .map(|&(_, entry)| entry)
+        guard.get(&gpu_va).and_then(|bucket| bucket.last().copied())
+    }
+
+    /// Number of distinct live guest virtual addresses currently tracked.
+    #[cfg(test)]
+    pub(crate) fn bucket_count(&self) -> usize {
+        self.entries.read().unwrap_or_else(|p| p.into_inner()).len()
     }
 }
 
@@ -376,6 +386,11 @@ pub struct DeviceState {
     /// buffers, and guest allocations) released while bindless descriptor heaps or open command
     /// lists may still reference child views.
     pub deferred_texture_reaper: Arc<DeferredTextureReaper>,
+    /// Device-scoped monotonic submission timeline shared across queues for deferred reclamation.
+    pub device_timeline: Arc<DeviceTimeline>,
+    /// Deferred destruction queue for imported host buffers, pins, range guards, and guest
+    /// allocations released while GPU submissions may still reference them.
+    pub deferred_buffer_reaper: Arc<DeferredBufferReaper>,
     /// Deferred destruction queue for host root signatures, compute/graphics pipelines, and
     /// shader-visible descriptor heaps released while dependent PSOs or open/in-flight command
     /// lists may still reference them.
@@ -447,6 +462,7 @@ impl Drop for DeviceState {
         inline_root_sigs.clear();
         let deferred_views = self.deferred_view_reaper.take_for_device_drop();
         let deferred_textures = self.deferred_texture_reaper.take_for_device_drop();
+        let deferred_buffers = self.deferred_buffer_reaper.take_for_device_drop();
         let deferred_handles = self.deferred_host_handle_reaper.take_for_device_drop();
         let inline_views = self
             .xbox_inline_texture_views
@@ -460,6 +476,7 @@ impl Drop for DeviceState {
             Arc::strong_count(&self.uma_importer) == 1 && self.uma_importer.has_pending_imports();
         if !deferred_views.is_empty()
             || !deferred_textures.is_empty()
+            || !deferred_buffers.is_empty()
             || !deferred_handles.is_empty()
             || !inline_views.is_empty()
             || !inline_textures.is_empty()
@@ -483,6 +500,9 @@ impl Drop for DeviceState {
                 for entry in deferred_textures {
                     destroy_retired_texture(&*self.host, entry);
                 }
+                for entry in deferred_buffers {
+                    destroy_retired_buffer(&*self.host, entry);
+                }
                 deferred_handles.destroy_after_quiesce(&*self.host);
                 self.deferred_host_handle_reaper
                     .finish_device_drop(&*self.host);
@@ -492,9 +512,13 @@ impl Drop for DeviceState {
             } else {
                 self.deferred_view_reaper.mark_quiesce_failed();
                 self.deferred_texture_reaper.mark_quiesce_failed();
+                self.deferred_buffer_reaper.mark_quiesce_failed();
                 self.deferred_host_handle_reaper.mark_quiesce_failed();
                 for entry in deferred_textures {
                     fail_closed_retired_texture(entry);
+                }
+                for entry in deferred_buffers {
+                    fail_closed_retired_buffer(entry);
                 }
                 for (_, (_, backing)) in inline_textures.drain() {
                     if let Some(b) = backing.as_ref() {
@@ -623,9 +647,15 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         backing_alias_resolver.clone(),
     ));
     let active_host_imports = Arc::new(crate::resource::ActiveHostImportRegistry::default());
-    let upload_tracker = Arc::new(UploadTracker::with_host_and_dirty_page_tracker(
+    let device_timeline = Arc::new(DeviceTimeline::new());
+    let deferred_buffer_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(
+        &device_timeline,
+    )));
+    let upload_tracker = Arc::new(UploadTracker::with_device_reapers(
         &host,
         dirty_page_tracker,
+        Arc::clone(&device_timeline),
+        Arc::clone(&deferred_buffer_reaper),
     ));
     let uma_importer = Arc::new(
         UmaAutoImporter::new(
@@ -637,15 +667,18 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
         )
         .with_active_host_imports(Arc::clone(&active_host_imports))
         .with_upload_tracker(Arc::clone(&upload_tracker))
+        .with_device_timeline(Arc::clone(&device_timeline))
         .with_backing_alias_resolver(backing_alias_resolver.clone()),
     );
     let descriptors = Arc::new(DescriptorRegistry::new());
     if device_origin == DeviceOrigin::Xbox {
         descriptors.set_memory_hooks(virtual_allocation_query.clone(), memory_pinner.clone());
     }
-    let deferred_texture_reaper = Arc::new(DeferredTextureReaper::with_descriptors(
+    let deferred_texture_reaper = Arc::new(DeferredTextureReaper::with_descriptors_and_timeline(
         Arc::downgrade(&descriptors),
+        Arc::clone(&device_timeline),
     ));
+    upload_tracker.attach_deferred_texture_reaper(&deferred_texture_reaper);
     let dev = ComObject::new(
         vtbl,
         DeviceState {
@@ -660,6 +693,8 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             xbox_inline_texture_views: Mutex::new(Vec::new()),
             deferred_view_reaper: Arc::new(DeferredTextureViewReaper::new()),
             deferred_texture_reaper,
+            device_timeline,
+            deferred_buffer_reaper,
             deferred_host_handle_reaper: Arc::new(DeferredHostHandleReaper::new()),
             root_sig_owners: Arc::new(Mutex::new(HashMap::new())),
             event_signaler: event_signaler.clone(),

@@ -1,8 +1,10 @@
 //! Guest UMA backing metadata and asynchronous staging-upload helpers for Xbox placed textures.
 
 use std::collections::VecDeque;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError, Weak};
 
 use gantry_host_api::command::{
     Barrier, BufferTextureCopy, CommandListKind, Extent3, Offset3, SubmitDesc, TextureSubresource,
@@ -365,16 +367,20 @@ pub(crate) fn compute_xbox_texture_layout(rd: &D3D12_RESOURCE_DESC) -> Option<Xb
 pub(crate) const MAX_POOLED_STAGING_BUFFERS: usize = 16;
 
 /// Maximum cumulative byte capacity of reusable completed staging buffers retained in
-/// [`XboxTextureStagingReaper`] (64 MiB).
-pub(crate) const MAX_POOLED_STAGING_BYTES: u64 = 64 * 1024 * 1024;
+/// [`XboxTextureStagingReaper`] (128 MiB).
+pub(crate) const MAX_POOLED_STAGING_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Maximum number of in-flight staging buffers allowed in [`XboxTextureStagingReaper`] before
 /// applying timeline-fence backpressure.
 pub(crate) const MAX_INFLIGHT_STAGING_BUFFERS: usize = 64;
 
 /// Maximum cumulative byte capacity of in-flight staging buffers allowed in
-/// [`XboxTextureStagingReaper`] before applying timeline-fence backpressure (128 MiB).
-pub(crate) const MAX_INFLIGHT_STAGING_BYTES: u64 = 128 * 1024 * 1024;
+/// [`XboxTextureStagingReaper`] before applying timeline-fence backpressure (256 MiB).
+pub(crate) const MAX_INFLIGHT_STAGING_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Target staging buffer chunk size for batched `UploadTracker::flush_all_mapped` texture
+/// uploads (32 MiB). Textures whose staging footprint exceeds this size flush in their own chunk.
+pub(crate) const BATCH_STAGING_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
 
 struct ReaperState {
     host: Option<Weak<dyn HostGpu>>,
@@ -990,7 +996,11 @@ pub(crate) struct XboxTextureGuestBacking {
     upload_count: AtomicU32,
     clean_submit_streak: AtomicU32,
     has_pending: AtomicBool,
+    in_dormant: AtomicBool,
+    dormant_wake: OnceLock<Arc<AtomicBool>>,
     destroyed: AtomicBool,
+    #[cfg(test)]
+    detile_count: AtomicUsize,
     tracked_states: Mutex<Vec<GpuResourceState>>,
     reaper: Arc<XboxTextureStagingReaper>,
     pub(super) upload_state: Mutex<XboxTextureUploadState>,
@@ -1043,11 +1053,86 @@ impl XboxTextureGuestBacking {
             upload_count: AtomicU32::new(0),
             clean_submit_streak: AtomicU32::new(0),
             has_pending: AtomicBool::new(false),
+            in_dormant: AtomicBool::new(false),
+            dormant_wake: OnceLock::new(),
             destroyed: AtomicBool::new(false),
+            #[cfg(test)]
+            detile_count: AtomicUsize::new(0),
             tracked_states: Mutex::new(vec![initial_state; count]),
             reaper,
             upload_state: Mutex::new(XboxTextureUploadState::default()),
         }
+    }
+
+    /// Attach the owning [`super::UploadTracker`]'s dormant-reactivation flag.
+    #[inline]
+    pub(crate) fn set_dormant_wake(&self, flag: &Arc<AtomicBool>) {
+        let _ = self.dormant_wake.set(Arc::clone(flag));
+    }
+
+    /// Return `true` when this backing has a dormant-reactivation flag attached.
+    #[inline]
+    pub(crate) fn has_dormant_wake(&self) -> bool {
+        self.dormant_wake.get().is_some()
+    }
+
+    /// Record whether this backing currently sits in `UploadTracker`'s dormant list.
+    #[inline]
+    pub(crate) fn set_in_dormant(&self, dormant: bool) {
+        self.in_dormant.store(dormant, Ordering::Release);
+    }
+
+    /// Signal the owning `UploadTracker` to reactivate this backing if it is currently dormant.
+    #[inline]
+    pub(crate) fn wake_from_dormant(&self) {
+        if self.in_dormant.load(Ordering::Acquire)
+            && let Some(flag) = self.dormant_wake.get()
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Estimated guest bytes covered by still-unpopulated tiled subresources.
+    pub(crate) fn pending_scan_bytes(&self) -> u64 {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return 0;
+        }
+        let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+        st.pending_unpopulated
+            .iter()
+            .filter_map(|&idx| self.layout.subresources.get(idx))
+            .fold(0u64, |acc, sub| acc.saturating_add(sub.size as u64))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_last_flushed(&self) -> bool {
+        self.upload_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_flushed
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_pending_for_test(&self, subs: Vec<usize>) {
+        let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+        let has = !subs.is_empty();
+        st.pending_unpopulated = subs;
+        self.has_pending.store(has, Ordering::Release);
+        if has {
+            self.wake_from_dormant();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detile_count(&self) -> usize {
+        self.detile_count.load(Ordering::Acquire)
+    }
+
+    /// Return the shared staging reaper attached to this backing.
+    #[inline]
+    pub(crate) fn reaper(&self) -> &Arc<XboxTextureStagingReaper> {
+        &self.reaper
     }
 
     /// Return `true` once the owning host texture is destroyed or marked torn down.
@@ -1116,6 +1201,7 @@ impl XboxTextureGuestBacking {
         let _st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
         self.destroyed.store(true, Ordering::Release);
         self.has_pending.store(false, Ordering::Release);
+        self.wake_from_dormant();
     }
 
     /// Return `(width, height)` of subresource 0 for trace diagnostics.
@@ -1246,6 +1332,8 @@ impl XboxTextureGuestBacking {
     fn snapshot_subresource(&self, guest_bytes: &[u8], sub_idx: usize) -> Vec<u8> {
         let sub = &self.layout.subresources[sub_idx];
         if let Some(mode) = self.layout.swizzle_mode {
+            #[cfg(test)]
+            self.detile_count.fetch_add(1, Ordering::AcqRel);
             let mut out = vec![0u8; sub.logical_size];
             if self.layout.is_3d {
                 detile_subresource_3d(
@@ -1351,6 +1439,7 @@ impl XboxTextureGuestBacking {
             let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
             st.pending_unpopulated = zero;
             self.has_pending.store(true, Ordering::Release);
+            self.wake_from_dormant();
         }
         if nonzero.is_empty() {
             0
@@ -1359,38 +1448,10 @@ impl XboxTextureGuestBacking {
         }
     }
 
-    /// Asynchronously upload the specified subresources from guest UMA memory into `self.tex_id`
-    /// using a single staging buffer and a lazily created timeline fence (never calling
-    /// `wait_idle()`).
-    ///
-    /// Returns the number of guest bytes uploaded (`0` if nothing was uploaded or the guest range
-    /// is no longer committed and readable).
-    pub(crate) fn upload_subresources(
+    fn compute_staging_plans(
         &self,
-        host: &Arc<dyn HostGpu>,
-        subresources: &[usize],
-    ) -> GpuResult<u64> {
-        if self.destroyed.load(Ordering::Acquire) || subresources.is_empty() {
-            return Ok(0);
-        }
-        let total_subs = self.layout.subresources.len();
-        let mut valid_subs: Vec<usize> = subresources
-            .iter()
-            .copied()
-            .filter(|&idx| idx < total_subs)
-            .collect();
-        if valid_subs.is_empty() {
-            return Ok(0);
-        }
-        valid_subs.sort_unstable();
-        valid_subs.dedup();
-
-        let readable_len = self.readable_guest_len();
-        if readable_len == 0 {
-            return Ok(0);
-        }
-        let is_tiled = self.layout.is_tiled();
-
+        valid_subs: &[usize],
+    ) -> GpuResult<(Vec<SubresourceStagingPlan>, u64, u64, bool)> {
         let unpack_b4g4r4a4 = self.guest_dxgi_format == DXGI_FORMAT_B4G4R4A4_UNORM
             && self.host_format == Format::B8G8R8A8Unorm;
         let dst_block_bytes: u32 = if unpack_b4g4r4a4 {
@@ -1412,17 +1473,9 @@ impl XboxTextureGuestBacking {
         )
         .map_err(|_| GpuError::OutOfMemory)?;
 
-        struct StagingPlan {
-            sub_idx: usize,
-            buffer_offset: u64,
-            dst_row_bytes: u32,
-            dst_row_pitch: u32,
-            dst_slice_pitch: u32,
-        }
-
         let mut plans = Vec::with_capacity(valid_subs.len());
         let mut staging_total = 0u64;
-        for &sub_idx in &valid_subs {
+        for &sub_idx in valid_subs {
             let sub = &self.layout.subresources[sub_idx];
             let buffer_offset = staging_total
                 .checked_next_multiple_of(dst_offset_align)
@@ -1444,7 +1497,7 @@ impl XboxTextureGuestBacking {
             staging_total = buffer_offset
                 .checked_add(sub_staging_size)
                 .ok_or(GpuError::OutOfMemory)?;
-            plans.push(StagingPlan {
+            plans.push(SubresourceStagingPlan {
                 sub_idx,
                 buffer_offset,
                 dst_row_bytes,
@@ -1452,6 +1505,235 @@ impl XboxTextureGuestBacking {
                 dst_slice_pitch,
             });
         }
+        Ok((plans, staging_total, dst_offset_align, unpack_b4g4r4a4))
+    }
+
+    fn write_snapshot_to_mapped(
+        &self,
+        mapped: &mut gantry_host_api::resource::MappedRange<'_>,
+        base_offset: u64,
+        plan: &SubresourceStagingPlan,
+        snap: &[u8],
+        is_tiled: bool,
+        unpack_b4g4r4a4: bool,
+        unpack_row: &mut Vec<u8>,
+    ) -> GpuResult<()> {
+        let sub = &self.layout.subresources[plan.sub_idx];
+        let src_row_pitch = if is_tiled {
+            sub.row_bytes
+        } else {
+            sub.row_pitch
+        };
+        let src_slice_2d_size = if is_tiled {
+            (sub.row_bytes as usize).saturating_mul(sub.rows as usize)
+        } else {
+            sub.slice_2d_size
+        };
+        if !unpack_b4g4r4a4 && plan.dst_row_pitch == src_row_pitch {
+            return mapped.write(base_offset + plan.buffer_offset, snap);
+        }
+        if unpack_b4g4r4a4 {
+            unpack_row.resize(plan.dst_row_bytes as usize, 0);
+        }
+        for z in 0..u64::from(sub.depth) {
+            for y in 0..u64::from(sub.rows) {
+                let src_off = (z as usize)
+                    .saturating_mul(src_slice_2d_size)
+                    .saturating_add((y as usize).saturating_mul(src_row_pitch as usize));
+                let src_end = src_off + sub.row_bytes as usize;
+                let dst_off = base_offset
+                    + plan.buffer_offset
+                    + z * u64::from(plan.dst_slice_pitch)
+                    + y * u64::from(plan.dst_row_pitch);
+                if unpack_b4g4r4a4 {
+                    unpack_b4g4r4a4_to_b8g8r8a8(&snap[src_off..src_end], unpack_row);
+                    mapped.write(dst_off, unpack_row)?;
+                } else {
+                    mapped.write(dst_off, &snap[src_off..src_end])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_barriers_and_copies(
+        &self,
+        staging_id: BufferId,
+        base_offset: u64,
+        plans: &[SubresourceStagingPlan],
+        pre_barriers: &mut Vec<Barrier>,
+        post_barriers: &mut Vec<Barrier>,
+        copies: &mut Vec<BufferTextureCopy>,
+    ) -> Vec<usize> {
+        let mut undefined_indices = Vec::new();
+        let states = self
+            .tracked_states
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for plan in plans {
+            let sub = &self.layout.subresources[plan.sub_idx];
+            let cur = states
+                .get(plan.sub_idx)
+                .copied()
+                .unwrap_or(GpuResourceState::Common);
+            let range = SubresourceRange {
+                aspect: TextureAspect::Color,
+                base_mip: sub.mip,
+                mip_count: 1,
+                base_layer: sub.array_slice,
+                layer_count: 1,
+            };
+            if cur != GpuResourceState::CopyDest {
+                pre_barriers.push(Barrier::texture(
+                    self.tex_id,
+                    range,
+                    cur,
+                    GpuResourceState::CopyDest,
+                ));
+                let restore = if cur == GpuResourceState::Undefined {
+                    undefined_indices.push(plan.sub_idx);
+                    GpuResourceState::Common
+                } else {
+                    cur
+                };
+                post_barriers.push(Barrier::texture(
+                    self.tex_id,
+                    range,
+                    GpuResourceState::CopyDest,
+                    restore,
+                ));
+            }
+            copies.push(BufferTextureCopy {
+                buffer: staging_id,
+                buffer_offset: base_offset + plan.buffer_offset,
+                row_pitch: plan.dst_row_pitch,
+                slice_pitch: plan.dst_slice_pitch,
+                texture: TextureSubresource {
+                    texture: self.tex_id,
+                    subresource: range,
+                    offset: Offset3::ZERO,
+                },
+                extent: Extent3::new(sub.width, sub.height, sub.depth),
+            });
+        }
+        undefined_indices
+    }
+
+    fn commit_uploaded_snapshots(
+        &self,
+        ticket: u64,
+        undefined_indices: &[usize],
+        valid_subs: &[usize],
+        snapshots: Vec<(usize, Vec<u8>)>,
+    ) -> u64 {
+        let is_tiled = self.layout.is_tiled();
+        let mut st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+        st.last_submitted_value = st.last_submitted_value.max(ticket);
+        if !undefined_indices.is_empty() {
+            let mut states = self
+                .tracked_states
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for &sub_idx in undefined_indices {
+                if let Some(slot) = states.get_mut(sub_idx)
+                    && *slot == GpuResourceState::Undefined
+                {
+                    *slot = GpuResourceState::Common;
+                }
+            }
+        }
+        let keep_last_flushed = !is_tiled
+            || self.ever_mapped.load(Ordering::Acquire)
+            || self.map_count.load(Ordering::Acquire) > 0;
+        let mut total_guest_bytes = 0u64;
+        if keep_last_flushed {
+            let snap_len = if is_tiled {
+                self.layout.logical_total_size
+            } else {
+                self.layout.total_size
+            };
+            let prev = st.last_flushed.get_or_insert_with(|| vec![0u8; snap_len]);
+            if prev.len() != snap_len {
+                *prev = vec![0u8; snap_len];
+            }
+            for (sub_idx, snap) in snapshots {
+                let sub = &self.layout.subresources[sub_idx];
+                let (dst_off, dst_size) = if is_tiled {
+                    (sub.logical_offset, sub.logical_size)
+                } else {
+                    (sub.offset, sub.size)
+                };
+                prev[dst_off..dst_off + dst_size].copy_from_slice(&snap);
+                total_guest_bytes = total_guest_bytes.saturating_add(dst_size as u64);
+            }
+        } else {
+            for (sub_idx, _) in snapshots {
+                let sub = &self.layout.subresources[sub_idx];
+                total_guest_bytes = total_guest_bytes.saturating_add(sub.logical_size as u64);
+            }
+        }
+        if !st.pending_unpopulated.is_empty() {
+            st.pending_unpopulated
+                .retain(|idx| valid_subs.binary_search(idx).is_err());
+            self.has_pending
+                .store(!st.pending_unpopulated.is_empty(), Ordering::Release);
+        }
+        if total_guest_bytes > 0 {
+            self.record_dirty_upload();
+            self.record_completed_upload();
+        }
+        total_guest_bytes
+    }
+
+    /// Asynchronously upload the specified subresources from guest UMA memory into `self.tex_id`
+    /// using a single staging buffer and a lazily created timeline fence (never calling
+    /// `wait_idle()`).
+    ///
+    /// Returns the number of guest bytes uploaded (`0` if nothing was uploaded or the guest range
+    /// is no longer committed and readable).
+    pub(crate) fn upload_subresources(
+        &self,
+        host: &Arc<dyn HostGpu>,
+        subresources: &[usize],
+    ) -> GpuResult<u64> {
+        self.upload_subresources_with_snapshots(host, subresources, None)
+    }
+
+    /// Internal variant of [`Self::upload_subresources`] accepting pre-detiled snapshots from
+    /// [`Self::upload_dirty_subresources`] so dirty tiled subresources are detiled only once.
+    pub(crate) fn upload_subresources_with_snapshots(
+        &self,
+        host: &Arc<dyn HostGpu>,
+        subresources: &[usize],
+        pre_detiled: Option<Vec<(usize, Vec<u8>)>>,
+    ) -> GpuResult<u64> {
+        if self.destroyed.load(Ordering::Acquire) || subresources.is_empty() {
+            return Ok(0);
+        }
+        let total_subs = self.layout.subresources.len();
+        let mut valid_subs: Vec<usize> = subresources
+            .iter()
+            .copied()
+            .filter(|&idx| idx < total_subs)
+            .collect();
+        if valid_subs.is_empty() {
+            return Ok(0);
+        }
+        valid_subs.sort_unstable();
+        valid_subs.dedup();
+
+        let readable_len = if pre_detiled.is_some() {
+            self.layout.total_size
+        } else {
+            let len = self.readable_guest_len();
+            if len == 0 {
+                return Ok(0);
+            }
+            len
+        };
+        let is_tiled = self.layout.is_tiled();
+        let (plans, staging_total, _dst_offset_align, unpack_b4g4r4a4) =
+            self.compute_staging_plans(&valid_subs)?;
         if staging_total == 0 {
             return Ok(0);
         }
@@ -1468,16 +1750,13 @@ impl XboxTextureGuestBacking {
             .reaper
             .acquire_staging_buffer(host.as_ref(), staging_total)?;
 
-        // Snapshot (and detile if needed) guest bytes once per subresource (TOCTOU-safe against
-        // concurrent guest writes). For linear non-repacked uploads, copy directly into
-        // `st.last_flushed` in place to eliminate per-upload multi-MB `to_vec()` heap churn.
-        // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
-        // committed, readable, and bounded by `isize::MAX`.
-        let guest_bytes =
-            unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
-        let in_place_linear = !is_tiled && !unpack_b4g4r4a4;
+        let in_place_linear = pre_detiled.is_none() && !is_tiled && !unpack_b4g4r4a4;
         let mut snapshots: Vec<(usize, Vec<u8>)> = Vec::new();
         if in_place_linear {
+            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+            // committed, readable, and bounded by `isize::MAX`.
+            let guest_bytes =
+                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
             let snap_len = self.layout.total_size;
             let prev = st.last_flushed.get_or_insert_with(|| vec![0u8; snap_len]);
             if prev.len() != snap_len {
@@ -1488,7 +1767,14 @@ impl XboxTextureGuestBacking {
                 let range = sub.offset..sub.offset + sub.size;
                 prev[range.clone()].copy_from_slice(&guest_bytes[range]);
             }
+        } else if let Some(provided) = pre_detiled {
+            snapshots = provided;
+            snapshots.sort_unstable_by_key(|(idx, _)| *idx);
         } else {
+            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+            // committed, readable, and bounded by `isize::MAX`.
+            let guest_bytes =
+                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
             snapshots.reserve(plans.len());
             for plan in &plans {
                 snapshots.push((
@@ -1508,58 +1794,24 @@ impl XboxTextureGuestBacking {
                 } else {
                     None
                 };
-                'outer: for (plan_idx, plan) in plans.iter().enumerate() {
+                for (plan_idx, plan) in plans.iter().enumerate() {
                     let sub = &self.layout.subresources[plan.sub_idx];
                     let snap: &[u8] = if let Some(prev) = prev_slice {
                         &prev[sub.offset..sub.offset + sub.size]
                     } else {
                         snapshots[plan_idx].1.as_slice()
                     };
-                    let src_row_pitch = if is_tiled {
-                        sub.row_bytes
-                    } else {
-                        sub.row_pitch
-                    };
-                    let src_slice_2d_size = if is_tiled {
-                        (sub.row_bytes as usize).saturating_mul(sub.rows as usize)
-                    } else {
-                        sub.slice_2d_size
-                    };
-                    if !unpack_b4g4r4a4 && plan.dst_row_pitch == src_row_pitch {
-                        if let Err(e) = mapped.write(plan.buffer_offset, snap) {
-                            r = Err(e);
-                            break 'outer;
-                        }
-                        continue;
-                    }
-                    if unpack_b4g4r4a4 {
-                        unpack_row.resize(plan.dst_row_bytes as usize, 0);
-                    }
-                    for z in 0..u64::from(sub.depth) {
-                        for y in 0..u64::from(sub.rows) {
-                            let src_off = (z as usize)
-                                .saturating_mul(src_slice_2d_size)
-                                .saturating_add(
-                                    (y as usize).saturating_mul(src_row_pitch as usize),
-                                );
-                            let src_end = src_off + sub.row_bytes as usize;
-                            let dst_off = plan.buffer_offset
-                                + z * u64::from(plan.dst_slice_pitch)
-                                + y * u64::from(plan.dst_row_pitch);
-                            let res = if unpack_b4g4r4a4 {
-                                unpack_b4g4r4a4_to_b8g8r8a8(
-                                    &snap[src_off..src_end],
-                                    &mut unpack_row,
-                                );
-                                mapped.write(dst_off, &unpack_row)
-                            } else {
-                                mapped.write(dst_off, &snap[src_off..src_end])
-                            };
-                            if let Err(e) = res {
-                                r = Err(e);
-                                break 'outer;
-                            }
-                        }
+                    if let Err(e) = self.write_snapshot_to_mapped(
+                        &mut mapped,
+                        0,
+                        plan,
+                        snap,
+                        is_tiled,
+                        unpack_b4g4r4a4,
+                        &mut unpack_row,
+                    ) {
+                        r = Err(e);
+                        break;
                     }
                 }
                 host.unmap_buffer(mapped);
@@ -1573,75 +1825,17 @@ impl XboxTextureGuestBacking {
             return Err(e);
         }
 
-        let (pre_barriers, post_barriers, undefined_indices) = {
-            let states = self
-                .tracked_states
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let mut pre = Vec::new();
-            let mut post = Vec::new();
-            let mut undef = Vec::new();
-            for plan in &plans {
-                let sub = &self.layout.subresources[plan.sub_idx];
-                let cur = states
-                    .get(plan.sub_idx)
-                    .copied()
-                    .unwrap_or(GpuResourceState::Common);
-                if cur != GpuResourceState::CopyDest {
-                    let range = SubresourceRange {
-                        aspect: TextureAspect::Color,
-                        base_mip: sub.mip,
-                        mip_count: 1,
-                        base_layer: sub.array_slice,
-                        layer_count: 1,
-                    };
-                    pre.push(Barrier::texture(
-                        self.tex_id,
-                        range,
-                        cur,
-                        GpuResourceState::CopyDest,
-                    ));
-                    let restore = if cur == GpuResourceState::Undefined {
-                        undef.push(plan.sub_idx);
-                        GpuResourceState::Common
-                    } else {
-                        cur
-                    };
-                    post.push(Barrier::texture(
-                        self.tex_id,
-                        range,
-                        GpuResourceState::CopyDest,
-                        restore,
-                    ));
-                }
-            }
-            (pre, post, undef)
-        };
-
-        let copies: Vec<BufferTextureCopy> = plans
-            .iter()
-            .map(|plan| {
-                let sub = &self.layout.subresources[plan.sub_idx];
-                BufferTextureCopy {
-                    buffer: staging_id,
-                    buffer_offset: plan.buffer_offset,
-                    row_pitch: plan.dst_row_pitch,
-                    slice_pitch: plan.dst_slice_pitch,
-                    texture: TextureSubresource {
-                        texture: self.tex_id,
-                        subresource: SubresourceRange {
-                            aspect: TextureAspect::Color,
-                            base_mip: sub.mip,
-                            mip_count: 1,
-                            base_layer: sub.array_slice,
-                            layer_count: 1,
-                        },
-                        offset: Offset3::ZERO,
-                    },
-                    extent: Extent3::new(sub.width, sub.height, sub.depth),
-                }
-            })
-            .collect();
+        let mut pre_barriers = Vec::new();
+        let mut post_barriers = Vec::new();
+        let mut copies = Vec::with_capacity(plans.len());
+        let undefined_indices = self.collect_barriers_and_copies(
+            staging_id,
+            0,
+            &plans,
+            &mut pre_barriers,
+            &mut post_barriers,
+            &mut copies,
+        );
 
         let cmd = match host.create_command_list(CommandListKind::Graphics) {
             Ok(c) => c,
@@ -1771,6 +1965,198 @@ impl XboxTextureGuestBacking {
         Ok(total_guest_bytes)
     }
 
+    /// Snapshot guest bytes for pending unpopulated tiled subresources (returning `None` if clean
+    /// or unreadable) for either batched or direct submission.
+    pub(crate) fn prepare_pending_upload(
+        self: &Arc<Self>,
+        host: &Arc<dyn HostGpu>,
+        inline_trace: bool,
+        owner_resource: Option<Arc<super::ResourceInner>>,
+    ) -> GpuResult<Option<PreparedTextureUpload>> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if !self.layout.is_tiled()
+            || self.ever_mapped.load(Ordering::Acquire)
+            || self.map_count.load(Ordering::Acquire) > 0
+        {
+            return self.prepare_dirty_upload(host, inline_trace, owner_resource);
+        }
+        if !self.has_pending.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let readable_len = self.readable_guest_len();
+        if readable_len == 0 {
+            return Ok(None);
+        }
+        let newly_populated: Vec<usize> = {
+            let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.destroyed.load(Ordering::Acquire) || st.pending_unpopulated.is_empty() {
+                self.has_pending.store(false, Ordering::Release);
+                return Ok(None);
+            }
+            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+            // committed, readable, and bounded by `isize::MAX`.
+            let guest_bytes =
+                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+            st.pending_unpopulated
+                .iter()
+                .copied()
+                .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
+                .collect()
+        };
+        if newly_populated.is_empty() {
+            self.record_clean_scan();
+            return Ok(None);
+        }
+        self.prepare_upload_from_subs(host, &newly_populated, None, inline_trace, owner_resource)
+    }
+
+    /// Compare guest UMA memory against the last flushed snapshot (detiling tiled subresources
+    /// ONCE) and return a [`PreparedTextureUpload`] ready for [`TextureUploadBatch`], or `None`
+    /// when all subresources are clean or unreadable.
+    pub(crate) fn prepare_dirty_upload(
+        self: &Arc<Self>,
+        host: &Arc<dyn HostGpu>,
+        inline_trace: bool,
+        owner_resource: Option<Arc<super::ResourceInner>>,
+    ) -> GpuResult<Option<PreparedTextureUpload>> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let readable_len = self.readable_guest_len();
+        if readable_len == 0 {
+            return Ok(None);
+        }
+        let is_tiled = self.layout.is_tiled();
+        let snap_len = if is_tiled {
+            self.layout.logical_total_size
+        } else {
+            self.layout.total_size
+        };
+        let (dirty_subs, pre_detiled): (Vec<usize>, Option<Vec<(usize, Vec<u8>)>>) = {
+            let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.destroyed.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+            // committed, readable, and bounded by `isize::MAX`.
+            let guest_bytes =
+                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+            match st.last_flushed.as_ref() {
+                Some(prev) if prev.len() == snap_len => {
+                    if is_tiled {
+                        let mut subs = Vec::new();
+                        let mut snaps = Vec::new();
+                        for (idx, sub) in self.layout.subresources.iter().enumerate() {
+                            let detiled = self.snapshot_subresource(guest_bytes, idx);
+                            let range = sub.logical_offset..sub.logical_offset + sub.logical_size;
+                            if detiled.as_slice() != &prev[range] {
+                                subs.push(idx);
+                                snaps.push((idx, detiled));
+                            }
+                        }
+                        if subs.is_empty() {
+                            self.record_clean_scan();
+                            return Ok(None);
+                        }
+                        (subs, Some(snaps))
+                    } else {
+                        let subs: Vec<usize> = self
+                            .layout
+                            .subresources
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, sub)| {
+                                let range = sub.offset..sub.offset + sub.size;
+                                (guest_bytes[range.clone()] != prev[range]).then_some(idx)
+                            })
+                            .collect();
+                        if subs.is_empty() {
+                            self.record_clean_scan();
+                            return Ok(None);
+                        }
+                        (subs, None)
+                    }
+                }
+                _ => {
+                    let subs: Vec<usize> = (0..self.layout.subresources.len())
+                        .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
+                        .collect();
+                    if subs.is_empty() {
+                        self.record_clean_scan();
+                        return Ok(None);
+                    }
+                    (subs, None)
+                }
+            }
+        };
+        self.prepare_upload_from_subs(host, &dirty_subs, pre_detiled, inline_trace, owner_resource)
+    }
+
+    pub(crate) fn prepare_upload_from_subs(
+        self: &Arc<Self>,
+        host: &Arc<dyn HostGpu>,
+        subresources: &[usize],
+        pre_detiled: Option<Vec<(usize, Vec<u8>)>>,
+        inline_trace: bool,
+        owner_resource: Option<Arc<super::ResourceInner>>,
+    ) -> GpuResult<Option<PreparedTextureUpload>> {
+        if self.destroyed.load(Ordering::Acquire) || subresources.is_empty() {
+            return Ok(None);
+        }
+        let total_subs = self.layout.subresources.len();
+        let mut valid_subs: Vec<usize> = subresources
+            .iter()
+            .copied()
+            .filter(|&idx| idx < total_subs)
+            .collect();
+        if valid_subs.is_empty() {
+            return Ok(None);
+        }
+        valid_subs.sort_unstable();
+        valid_subs.dedup();
+        let (plans, staging_total, dst_offset_align, unpack_b4g4r4a4) =
+            self.compute_staging_plans(&valid_subs)?;
+        if staging_total == 0 {
+            return Ok(None);
+        }
+        let snapshots = if let Some(mut provided) = pre_detiled {
+            provided.sort_unstable_by_key(|(idx, _)| *idx);
+            provided
+        } else {
+            let readable_len = self.readable_guest_len();
+            if readable_len == 0 {
+                return Ok(None);
+            }
+            // SAFETY: `readable_guest_len` verified `[base_addr .. base_addr + readable_len)` is
+            // committed, readable, and bounded by `isize::MAX`.
+            let guest_bytes =
+                unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
+            plans
+                .iter()
+                .map(|plan| {
+                    (
+                        plan.sub_idx,
+                        self.snapshot_subresource(guest_bytes, plan.sub_idx),
+                    )
+                })
+                .collect()
+        };
+        Ok(Some(PreparedTextureUpload {
+            backing: Arc::clone(self),
+            host: Arc::clone(host),
+            valid_subs,
+            plans,
+            snapshots,
+            staging_total,
+            dst_offset_align,
+            unpack_b4g4r4a4,
+            inline_trace,
+            owner_resource,
+        }))
+    }
+
     /// For tiled textures with pending unpopulated subresources (and not mapped), scan ONLY those
     /// still-unpopulated subresources and upload any that have become non-zero.
     ///
@@ -1819,8 +2205,10 @@ impl XboxTextureGuestBacking {
     /// Compare guest UMA memory against the last flushed snapshot (or check for any non-zero byte
     /// when never flushed) and asynchronously upload only dirty subresources.
     ///
-    /// Never holds `upload_state` across [`Self::upload_subresources`]. Returns `0` with zero GPU
-    /// work when the range is unreadable or all subresources are clean.
+    /// Detiles dirty tiled subresources ONCE and passes the pre-detiled snapshots into
+    /// [`Self::upload_subresources_with_snapshots`]. Never holds `upload_state` across upload
+    /// submission. Returns `0` with zero GPU work when the range is unreadable or all subresources
+    /// are clean.
     pub(crate) fn upload_dirty_subresources(&self, host: &Arc<dyn HostGpu>) -> GpuResult<u64> {
         if self.destroyed.load(Ordering::Acquire) {
             return Ok(0);
@@ -1835,7 +2223,7 @@ impl XboxTextureGuestBacking {
         } else {
             self.layout.total_size
         };
-        let dirty_subs: Vec<usize> = {
+        let (dirty_subs, pre_detiled): (Vec<usize>, Option<Vec<(usize, Vec<u8>)>>) = {
             let st = self.upload_state.lock().unwrap_or_else(|p| p.into_inner());
             if self.destroyed.load(Ordering::Acquire) {
                 return Ok(0);
@@ -1844,34 +2232,55 @@ impl XboxTextureGuestBacking {
             // committed, readable, and bounded by `isize::MAX`.
             let guest_bytes =
                 unsafe { std::slice::from_raw_parts(self.base_addr as *const u8, readable_len) };
-            let dirty: Vec<usize> = match st.last_flushed.as_ref() {
-                Some(prev) if prev.len() == snap_len => self
-                    .layout
-                    .subresources
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, sub)| {
-                        if is_tiled {
+            match st.last_flushed.as_ref() {
+                Some(prev) if prev.len() == snap_len => {
+                    if is_tiled {
+                        let mut subs = Vec::new();
+                        let mut snaps = Vec::new();
+                        for (idx, sub) in self.layout.subresources.iter().enumerate() {
                             let detiled = self.snapshot_subresource(guest_bytes, idx);
                             let range = sub.logical_offset..sub.logical_offset + sub.logical_size;
-                            (detiled.as_slice() != &prev[range]).then_some(idx)
-                        } else {
-                            let range = sub.offset..sub.offset + sub.size;
-                            (guest_bytes[range.clone()] != prev[range]).then_some(idx)
+                            if detiled.as_slice() != &prev[range] {
+                                subs.push(idx);
+                                snaps.push((idx, detiled));
+                            }
                         }
-                    })
-                    .collect(),
-                _ => (0..self.layout.subresources.len())
-                    .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
-                    .collect(),
-            };
-            if dirty.is_empty() {
-                self.record_clean_scan();
-                return Ok(0);
+                        if subs.is_empty() {
+                            self.record_clean_scan();
+                            return Ok(0);
+                        }
+                        (subs, Some(snaps))
+                    } else {
+                        let subs: Vec<usize> = self
+                            .layout
+                            .subresources
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, sub)| {
+                                let range = sub.offset..sub.offset + sub.size;
+                                (guest_bytes[range.clone()] != prev[range]).then_some(idx)
+                            })
+                            .collect();
+                        if subs.is_empty() {
+                            self.record_clean_scan();
+                            return Ok(0);
+                        }
+                        (subs, None)
+                    }
+                }
+                _ => {
+                    let subs: Vec<usize> = (0..self.layout.subresources.len())
+                        .filter(|&idx| self.subresource_has_nonzero(guest_bytes, idx))
+                        .collect();
+                    if subs.is_empty() {
+                        self.record_clean_scan();
+                        return Ok(0);
+                    }
+                    (subs, None)
+                }
             }
-            dirty
         };
-        self.upload_subresources(host, &dirty_subs)
+        self.upload_subresources_with_snapshots(host, &dirty_subs, pre_detiled)
     }
 
     /// Wait for any pending upload submissions owned by this backing and destroy staging buffers.
@@ -1896,5 +2305,235 @@ impl XboxTextureGuestBacking {
         } else {
             self.reaper.wait_for_ticket(host, last_val)
         }
+    }
+}
+
+struct SubresourceStagingPlan {
+    sub_idx: usize,
+    buffer_offset: u64,
+    dst_row_bytes: u32,
+    dst_row_pitch: u32,
+    dst_slice_pitch: u32,
+}
+
+/// Self-contained prepared upload snapshot for a single Xbox texture, ready to be bump-allocated
+/// and submitted in a shared [`TextureUploadBatch`].
+pub(crate) struct PreparedTextureUpload {
+    pub(crate) backing: Arc<XboxTextureGuestBacking>,
+    host: Arc<dyn HostGpu>,
+    valid_subs: Vec<usize>,
+    plans: Vec<SubresourceStagingPlan>,
+    snapshots: Vec<(usize, Vec<u8>)>,
+    staging_total: u64,
+    dst_offset_align: u64,
+    unpack_b4g4r4a4: bool,
+    inline_trace: bool,
+    owner_resource: Option<Arc<super::ResourceInner>>,
+}
+
+/// Accumulates [`PreparedTextureUpload`] entries across one `UploadTracker::flush_all_mapped`
+/// pass, bump-allocates them into a single reusable staging buffer chunk (splitting only when a
+/// chunk exceeds [`BATCH_STAGING_CHUNK_BYTES`]), records all barriers and copies into one command
+/// list per chunk, and commits `last_flushed` / `pending_unpopulated` ONLY after the single
+/// batched `submit` succeeds (invalidating all entries in the chunk on error).
+pub(crate) struct TextureUploadBatch {
+    chunk_limit: u64,
+    entries: Vec<(PreparedTextureUpload, u64)>,
+    chunk_bytes: u64,
+}
+
+impl TextureUploadBatch {
+    pub(crate) fn new(chunk_limit: u64) -> Self {
+        Self {
+            chunk_limit: chunk_limit.max(1),
+            entries: Vec::new(),
+            chunk_bytes: 0,
+        }
+    }
+
+    pub(crate) fn push<F>(&mut self, upload: PreparedTextureUpload, mut on_chunk: F)
+    where
+        F: FnMut(GpuResult<(u64, u64, u64)>),
+    {
+        if !self.entries.is_empty() {
+            let same_host = Arc::ptr_eq(&self.entries[0].0.host, &upload.host)
+                && Arc::ptr_eq(self.entries[0].0.backing.reaper(), upload.backing.reaper());
+            let aligned_base = self
+                .chunk_bytes
+                .checked_next_multiple_of(upload.dst_offset_align);
+            let fits = same_host
+                && aligned_base
+                    .and_then(|b| b.checked_add(upload.staging_total))
+                    .is_some_and(|total| total <= self.chunk_limit);
+            if !fits {
+                on_chunk(self.flush_chunk());
+            }
+        }
+        let base_offset = self
+            .chunk_bytes
+            .checked_next_multiple_of(upload.dst_offset_align)
+            .unwrap_or(self.chunk_bytes);
+        let new_total = base_offset.saturating_add(upload.staging_total);
+        self.chunk_bytes = new_total;
+        self.entries.push((upload, base_offset));
+        if self.chunk_bytes >= self.chunk_limit {
+            on_chunk(self.flush_chunk());
+        }
+    }
+
+    pub(crate) fn flush<F>(&mut self, mut on_chunk: F)
+    where
+        F: FnMut(GpuResult<(u64, u64, u64)>),
+    {
+        if !self.entries.is_empty() {
+            on_chunk(self.flush_chunk());
+        }
+    }
+
+    /// Returns `Ok((textures_uploaded, total_guest_bytes, largest_single_bytes))`.
+    fn flush_chunk(&mut self) -> GpuResult<(u64, u64, u64)> {
+        let entries = std::mem::take(&mut self.entries);
+        let chunk_total = std::mem::take(&mut self.chunk_bytes);
+        let live_entries: Vec<(PreparedTextureUpload, u64)> = entries
+            .into_iter()
+            .filter(|(e, _)| !e.backing.is_destroyed())
+            .collect();
+        if live_entries.is_empty() || chunk_total == 0 {
+            return Ok((0, 0, 0));
+        }
+
+        let host = Arc::clone(&live_entries[0].0.host);
+        let reaper = Arc::clone(live_entries[0].0.backing.reaper());
+
+        // Commit-nothing on batch error: `PreparedTextureUpload` snapshots never mutated
+        // `last_flushed`, so preserving prior snapshots keeps zeroed subresources dirty for retry.
+        let Some(fence) = reaper.ensure_fence_and_reap(&host)? else {
+            return Ok((0, 0, 0));
+        };
+
+        let (staging_id, staging_capacity) =
+            reaper.acquire_staging_buffer(host.as_ref(), chunk_total)?;
+
+        let write_res = host
+            .map_buffer(staging_id, 0, chunk_total)
+            .and_then(|mut mapped| {
+                let mut r = Ok(());
+                let mut unpack_row = Vec::new();
+                'outer: for (entry, base_offset) in &live_entries {
+                    let is_tiled = entry.backing.layout.is_tiled();
+                    for (plan_idx, plan) in entry.plans.iter().enumerate() {
+                        let snap = entry.snapshots[plan_idx].1.as_slice();
+                        if let Err(e) = entry.backing.write_snapshot_to_mapped(
+                            &mut mapped,
+                            *base_offset,
+                            plan,
+                            snap,
+                            is_tiled,
+                            entry.unpack_b4g4r4a4,
+                            &mut unpack_row,
+                        ) {
+                            r = Err(e);
+                            break 'outer;
+                        }
+                    }
+                }
+                host.unmap_buffer(mapped);
+                r
+            });
+        if let Err(e) = write_res {
+            host.destroy_buffer(staging_id);
+            return Err(e);
+        }
+
+        let mut pre_barriers = Vec::new();
+        let mut post_barriers = Vec::new();
+        let mut copies = Vec::new();
+        let mut undefined_per_entry: Vec<Vec<usize>> = Vec::with_capacity(live_entries.len());
+        for (entry, base_offset) in &live_entries {
+            let undef = entry.backing.collect_barriers_and_copies(
+                staging_id,
+                *base_offset,
+                &entry.plans,
+                &mut pre_barriers,
+                &mut post_barriers,
+                &mut copies,
+            );
+            undefined_per_entry.push(undef);
+        }
+
+        let cmd = match host.create_command_list(CommandListKind::Graphics) {
+            Ok(c) => c,
+            Err(e) => {
+                host.destroy_buffer(staging_id);
+                return Err(e);
+            }
+        };
+        let rec_res = host
+            .begin_command_list(cmd)
+            .and_then(|()| {
+                if pre_barriers.is_empty() {
+                    Ok(())
+                } else {
+                    host.barriers(cmd, &pre_barriers)
+                }
+            })
+            .and_then(|()| {
+                for copy in &copies {
+                    host.copy_buffer_to_texture(cmd, copy)?;
+                }
+                Ok(())
+            })
+            .and_then(|()| {
+                if post_barriers.is_empty() {
+                    Ok(())
+                } else {
+                    host.barriers(cmd, &post_barriers)
+                }
+            })
+            .and_then(|()| host.end_command_list(cmd));
+        if let Err(e) = rec_res {
+            host.destroy_command_list(cmd);
+            host.destroy_buffer(staging_id);
+            return Err(e);
+        }
+
+        let Some(ticket) =
+            reaper.submit_staging(host.as_ref(), fence, cmd, staging_id, staging_capacity)?
+        else {
+            return Ok((0, 0, 0));
+        };
+
+        let mut uploaded_count = 0u64;
+        let mut total_bytes = 0u64;
+        let mut largest_bytes = 0u64;
+        for ((entry, _), undef) in live_entries.into_iter().zip(undefined_per_entry) {
+            let bytes = entry.backing.commit_uploaded_snapshots(
+                ticket,
+                &undef,
+                &entry.valid_subs,
+                entry.snapshots,
+            );
+            if let Some(res) = entry.owner_resource
+                && res.current_texture_state() == GpuResourceState::Undefined
+                && entry.backing.tracked_state(0) == Some(GpuResourceState::Common)
+            {
+                res.set_tracked_texture_state(GpuResourceState::Common);
+            }
+            if bytes > 0 {
+                let (w, h) = entry.backing.trace_dims();
+                crate::trace::trace_xbox_uma_tex_flush(
+                    crate::trace::opaque_texture_id(entry.backing.tex_id),
+                    w,
+                    h,
+                    entry.backing.guest_dxgi_format,
+                    bytes,
+                    entry.inline_trace,
+                );
+                uploaded_count = uploaded_count.saturating_add(1);
+                total_bytes = total_bytes.saturating_add(bytes);
+                largest_bytes = largest_bytes.max(bytes);
+            }
+        }
+        Ok((uploaded_count, total_bytes, largest_bytes))
     }
 }

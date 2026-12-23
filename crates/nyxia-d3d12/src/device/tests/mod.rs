@@ -1645,7 +1645,7 @@ fn gpu_execution_milestones_record_all_call_sites_end_to_end() {
         Arc::clone(&dev.state.descriptors),
         rtv_heap_desc,
         None,
-        HeapCpuBacking::Owned(rtv_storage),
+        HeapCpuBacking::Owned(crate::heap::OwnedHeapBacking::Heap(rtv_storage)),
         rtv_mirror,
     )
     .expect("rtv heap");
@@ -2395,6 +2395,8 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             xbox_inline_texture_views: Mutex::new(Vec::new()),
             deferred_view_reaper: Arc::new(DeferredTextureViewReaper::new()),
             deferred_texture_reaper: Arc::new(DeferredTextureReaper::new()),
+            device_timeline: Arc::new(crate::resource::DeviceTimeline::new()),
+            deferred_buffer_reaper: Arc::new(crate::resource::DeferredBufferReaper::new_detached()),
             deferred_host_handle_reaper: Arc::new(DeferredHostHandleReaper::new()),
             root_sig_owners: Arc::new(Mutex::new(HashMap::new())),
             event_signaler: None,

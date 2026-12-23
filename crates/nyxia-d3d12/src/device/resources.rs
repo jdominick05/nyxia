@@ -11,8 +11,8 @@ use crate::heap::{ID3D12Heap, new_memory_heap};
 use crate::resource::{
     DeferredTextureReaper, GuestAllocation, ResourceHandle, XboxTextureGuestBacking,
     XboxTextureLayout, XboxTextureStagingReaper, compute_xbox_texture_layout,
-    new_reserved_resource_with_reaper, new_resource_with_guest_allocation_and_xbox_texture_backing,
-    new_resource_with_reaper,
+    new_reserved_resource_with_reaper_and_drop_hook, new_resource_with_drop_hook,
+    new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_reaper,
 };
 use crate::trace::{
     CreateResourceFailureDiag, ResourceHeapDiag, ResourceInitialSpecDiag,
@@ -953,7 +953,7 @@ unsafe fn create_reserved_resource2_inner(
         return fail_resource_create(&mut diag, "sparse_not_supported", E_NOTIMPL);
     }
     trace.backing = "sparse";
-    let (handle, gpu_address, initial_tex_state) = match gantry_desc {
+    let (handle, gpu_address, initial_tex_state, on_drop) = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => {
             let buf_id = match dev.state.host.create_reserved_buffer(&buf_desc) {
                 Ok(id) => id,
@@ -968,10 +968,15 @@ unsafe fn create_reserved_resource2_inner(
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
             dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
+            let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
+            let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                buffer_addrs.remove_by_id(buf_id);
+            });
             (
                 ResourceHandle::Buffer(buf_id),
                 addr,
                 gantry_host_api::resource::ResourceState::Common,
+                Some(on_drop),
             )
         }
         GantryResourceDesc::Texture(tex_desc, format) => {
@@ -990,10 +995,11 @@ unsafe fn create_reserved_resource2_inner(
                 ResourceHandle::Texture { id: tex_id, format },
                 0,
                 tex_desc.initial_state,
+                None,
             )
         }
     };
-    let res = new_reserved_resource_with_reaper(
+    let res = new_reserved_resource_with_reaper_and_drop_hook(
         Arc::clone(&dev.state.host),
         handle,
         rd,
@@ -1002,6 +1008,7 @@ unsafe fn create_reserved_resource2_inner(
         MemoryClass::Device,
         gpu_address,
         &dev.state.upload_tracker,
+        on_drop,
         Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state.inner.set_tracked_texture_state(initial_tex_state);
@@ -1093,13 +1100,17 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
             ) {
                 Ok((buf_id, guest)) => {
                     let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+                    let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
+                    let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                        buffer_addrs.remove_by_id(buf_id);
+                    });
                     (
                         ResourceHandle::Buffer(buf_id),
                         addr,
                         Some((addr, rd.width, buf_id)),
                         guest,
                         None,
-                        None,
+                        Some(on_drop),
                         gantry_host_api::resource::ResourceState::Common,
                     )
                 }
@@ -1298,7 +1309,7 @@ pub(super) unsafe extern "win64" fn dev_create_placed_resource(
         Err(hr) => return fail_resource_create(&mut diag, "desc_to_gantry_failed", hr),
     };
 
-    let (handle, gpu_address, initial_tex_state) = match gantry_desc {
+    let (handle, gpu_address, initial_tex_state, on_drop) = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => {
             let buf_id = match dev.state.host.create_placed_buffer(
                 heap.state.heap_id,
@@ -1322,10 +1333,15 @@ pub(super) unsafe extern "win64" fn dev_create_placed_resource(
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
             dev.state.buffer_addrs.insert(addr, rd.width, buf_id);
+            let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
+            let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                buffer_addrs.remove_by_id(buf_id);
+            });
             (
                 ResourceHandle::Buffer(buf_id),
                 addr,
                 gantry_host_api::resource::ResourceState::Common,
+                Some(on_drop),
             )
         }
         GantryResourceDesc::Texture(tex_desc, format) => {
@@ -1353,21 +1369,36 @@ pub(super) unsafe extern "win64" fn dev_create_placed_resource(
                 ResourceHandle::Texture { id: tex_id, format },
                 0,
                 tex_desc.initial_state,
+                None,
             )
         }
     };
 
-    let res = new_resource_with_reaper(
-        Arc::clone(&dev.state.host),
-        handle,
-        rd,
-        heap.state.desc.properties,
-        heap.state.desc.flags,
-        memory_class,
-        gpu_address,
-        &dev.state.upload_tracker,
-        Arc::clone(&dev.state.deferred_texture_reaper),
-    );
+    let res = match on_drop {
+        Some(hook) => new_resource_with_drop_hook(
+            Arc::clone(&dev.state.host),
+            handle,
+            rd,
+            heap.state.desc.properties,
+            heap.state.desc.flags,
+            memory_class,
+            gpu_address,
+            &dev.state.upload_tracker,
+            hook,
+            Arc::clone(&dev.state.deferred_texture_reaper),
+        ),
+        None => new_resource_with_reaper(
+            Arc::clone(&dev.state.host),
+            handle,
+            rd,
+            heap.state.desc.properties,
+            heap.state.desc.flags,
+            memory_class,
+            gpu_address,
+            &dev.state.upload_tracker,
+            Arc::clone(&dev.state.deferred_texture_reaper),
+        ),
+    };
     res.state
         .inner
         .set_tracked_texture_state(initial_tex_state);
@@ -1660,13 +1691,17 @@ unsafe fn create_committed_resource_public_inner(
         ) {
             Ok((buf_id, guest)) => {
                 let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+                let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
+                let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                    buffer_addrs.remove_by_id(buf_id);
+                });
                 (
                     ResourceHandle::Buffer(buf_id),
                     addr,
                     Some((addr, rd.width, buf_id)),
                     guest,
                     None,
-                    None,
+                    Some(on_drop),
                     gantry_host_api::resource::ResourceState::Common,
                 )
             }
@@ -1971,7 +2006,7 @@ unsafe fn create_placed_resource_public_inner(
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    let (handle, gpu_address, buffer_registration, initial_tex_state) = match gantry_desc {
+    let (handle, gpu_address, buffer_registration, initial_tex_state, on_drop) = match gantry_desc {
         GantryResourceDesc::Buffer(buf_desc) => {
             let buf_id = match dev.state.host.create_placed_buffer(
                 heap.state.heap_id,
@@ -1989,11 +2024,16 @@ unsafe fn create_placed_resource_public_inner(
                 }
             };
             let addr = dev.state.host.buffer_address(buf_id).unwrap_or(0);
+            let buffer_addrs = Arc::clone(&dev.state.buffer_addrs);
+            let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                buffer_addrs.remove_by_id(buf_id);
+            });
             (
                 ResourceHandle::Buffer(buf_id),
                 addr,
                 Some((addr, rd.width, buf_id)),
                 gantry_host_api::resource::ResourceState::Common,
+                Some(on_drop),
             )
         }
         GantryResourceDesc::Texture(tex_desc, format) => {
@@ -2017,20 +2057,35 @@ unsafe fn create_placed_resource_public_inner(
                 0,
                 None,
                 tex_desc.initial_state,
+                None,
             )
         }
     };
-    let res = new_resource_with_reaper(
-        Arc::clone(&dev.state.host),
-        handle,
-        rd,
-        heap.state.desc.properties,
-        heap.state.desc.flags,
-        heap.state.memory_class,
-        gpu_address,
-        &dev.state.upload_tracker,
-        Arc::clone(&dev.state.deferred_texture_reaper),
-    );
+    let res = match on_drop {
+        Some(hook) => new_resource_with_drop_hook(
+            Arc::clone(&dev.state.host),
+            handle,
+            rd,
+            heap.state.desc.properties,
+            heap.state.desc.flags,
+            heap.state.memory_class,
+            gpu_address,
+            &dev.state.upload_tracker,
+            hook,
+            Arc::clone(&dev.state.deferred_texture_reaper),
+        ),
+        None => new_resource_with_reaper(
+            Arc::clone(&dev.state.host),
+            handle,
+            rd,
+            heap.state.desc.properties,
+            heap.state.desc.flags,
+            heap.state.memory_class,
+            gpu_address,
+            &dev.state.upload_tracker,
+            Arc::clone(&dev.state.deferred_texture_reaper),
+        ),
+    };
     res.state.inner.set_tracked_texture_state(initial_tex_state);
     let hr = return_com_resource(res, riid_ptr, ppv_resource);
     if hr == S_OK

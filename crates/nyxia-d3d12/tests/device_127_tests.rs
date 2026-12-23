@@ -4545,8 +4545,8 @@ fn slot127_capability_probe_and_output_qi_semantics() {
         assert_eq!(unsafe { com_release(out) }, 0);
         assert_eq!(host.created_buffers.lock().unwrap().len(), 1);
         assert_eq!(host.destroyed_buffers.lock().unwrap().len(), 1);
-        // Existing append-only registry retention behavior is preserved after release.
-        assert!(dev.state.buffer_addrs.resolve(addr).is_some());
+        // Buffer address registry removes the entry via `on_drop` on resource release.
+        assert!(dev.state.buffer_addrs.resolve(addr).is_none());
 
         // Null riid returns the raw resource pointer with S_OK; release destroys once.
         let mut raw_out: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
