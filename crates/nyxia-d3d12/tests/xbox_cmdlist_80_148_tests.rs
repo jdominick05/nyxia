@@ -1395,9 +1395,10 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
 
     // Compile all five real-translator compute shaders through `CreateComputePipelineState`:
     // 1. Real DXIL rooted UAV compute shader (`fill_cs_6_0.dxil`, LocalSize [8, 8, 1]):
-    //    `uses_unrooted_bda == false` (host-rooted root UAV), and since #715/#725 every
-    //    `OpBitcast -> PhysicalStorageBuffer` is guarded by an exact `vsharp[2]` bounds check,
-    //    so `uses_unbounded_psb_bitcast == false` and it executes on Xbox command lists.
+    //    `uses_unrooted_bda == false` (host-rooted root UAV), and all
+    //    `OpBitcast -> PhysicalStorageBuffer` sites are `#715`-bounds-checked, BUT it executes
+    //    `OpStore` through the bitcast pointer, so under #730 `uses_unbounded_psb_bitcast == true`
+    //    and Xbox command lists skip it while non-Xbox command lists still execute it.
     let dxil_non_bda_pso = create_pso(FILL_CS_DXIL);
     // 2. Real SM5-DXBC non-BDA compute shader (LocalSize [8, 8, 1])
     let sm5_bytes = build_sm5_non_bda_compute_dxbc();
@@ -1464,8 +1465,9 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
         (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 1, inline_cbv as u64);
 
         // 1. Real DXIL (`fill_cs_6_0.dxil`, LocalSize [8, 8, 1]) is rooted (`!uses_unrooted_bda`)
-        //    and all `OpBitcast -> PhysicalStorageBuffer` sites are `#715`-bounds-checked
-        //    (`!uses_unbounded_psb_bitcast` per #725): (24, 9, 1) -> (3, 2, 1) executes on Xbox.
+        //    and `#715`-bounds-checked, but performs `OpStore` through the bitcast PSB pointer
+        //    (`uses_unbounded_psb_bitcast` per #730), so Xbox skips it under
+        //    `unbounded_psb_bitcast_dispatches_skipped`.
         (xvt.set_pipeline_state)(cl_ptr, dxil_non_bda_pso);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 24, 9, 1, 0x8020);
 
@@ -1496,13 +1498,12 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
         "all three genuine unrooted-BDA dispatches must be skipped under inline_va_dispatches_skipped"
     );
     assert_eq!(
-        delta.unbounded_psb_bitcast_dispatches_skipped, 0,
-        "rooted #715-bounds-checked DXIL shader must clear uses_unbounded_psb_bitcast and execute on Xbox"
+        delta.unbounded_psb_bitcast_dispatches_skipped, 1,
+        "rooted #715-bounds-checked DXIL shader with OpStore through PSB bitcast must be skipped on Xbox (#730)"
     );
     assert_eq!(
         *host_impl.dispatches.lock().unwrap(),
         vec![
-            DispatchArgs::new(3, 2, 1), // post-slot-148 DXIL #715-bounds-checked (Xbox)
             DispatchArgs::new(2, 2, 1), // post-slot-148 SM5-DXBC non-BDA
             DispatchArgs::new(3, 1, 1), // post-slot-148 gfx10-spv non-BDA
         ]
@@ -1542,12 +1543,11 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
     assert_eq!(delta_after_desktop.inline_va_dispatches_skipped, 3);
     assert_eq!(
         delta_after_desktop.unbounded_psb_bitcast_dispatches_skipped,
-        0
+        1
     );
     assert_eq!(
         *host_impl.dispatches.lock().unwrap(),
         vec![
-            DispatchArgs::new(3, 2, 1), // post-slot-148 DXIL #715-bounds-checked (Xbox)
             DispatchArgs::new(2, 2, 1), // post-slot-148 SM5-DXBC non-BDA (Xbox)
             DispatchArgs::new(3, 1, 1), // post-slot-148 gfx10-spv non-BDA (Xbox)
             DispatchArgs::new(3, 2, 1), // DXIL compute pass-through (Desktop)
@@ -1810,6 +1810,273 @@ fn xbox_real_gfx10_spv_distinguishes_descriptor_table_1hop_vs_2hop_chase() {
             &*(*table_1hop_pso.cast::<nyxia_d3d12::pipeline::ID3D12PipelineState>()).vtbl;
         (pso_vtbl.unknown.release)(table_1hop_pso);
         (pso_vtbl.unknown.release)(table_2hop_pso);
+        let rs_vtbl = &*(*rs_ptr.cast::<nyxia_d3d12::root_sig::ID3D12RootSignature>()).vtbl;
+        (rs_vtbl.unknown.release)(rs_ptr);
+        (xvt.unknown.release)(cl_ptr);
+        (dev_vtbl.unknown.release)(dev_ptr);
+    }
+}
+
+fn build_guarded_psb_bitcast_compute_spirv(mode: u32) -> Vec<u8> {
+    // mode 0: #715-guarded read-only (OpLoad + OpAtomicLoad) -> admitted on Xbox.
+    // mode 1: #715-guarded OpStore -> skipped on Xbox, runs on desktop.
+    // mode 2: #715-guarded OpAtomicIAdd -> skipped on Xbox, runs on desktop.
+    let mut w = vec![0x0723_0203u32, 0x0001_0600, 0, 200, 0];
+    w.extend(encode_spv_inst(
+        15,
+        &[5, 1, u32::from_le_bytes(*b"main"), 0, 20],
+    ));
+    w.extend(encode_spv_inst(16, &[1, 17, 64, 1, 1]));
+    w.extend(encode_spv_inst(20, &[9])); // bool
+    w.extend(encode_spv_inst(21, &[2, 32, 0])); // u32
+    w.extend(encode_spv_inst(23, &[3, 2, 2])); // uvec2
+    w.extend(encode_spv_inst(23, &[4, 2, 4])); // uvec4
+    w.extend(encode_spv_inst(30, &[5, 4])); // struct { uvec4 }
+    w.extend(encode_spv_inst(30, &[10, 2, 2])); // carry { u32, u32 }
+    w.extend(encode_spv_inst(32, &[6, 9, 5])); // ptr PC struct
+    w.extend(encode_spv_inst(32, &[7, 9, 4])); // ptr PC uvec4
+    w.extend(encode_spv_inst(32, &[8, 5349, 2])); // ptr PSB u32
+    w.extend(encode_spv_inst(43, &[2, 15, 0])); // 0u32
+    w.extend(encode_spv_inst(43, &[2, 16, 1])); // 1u32 (Device scope)
+    w.extend(encode_spv_inst(43, &[2, 17, 4])); // 4u32
+    w.extend(encode_spv_inst(43, &[2, 18, 0xFFFF]));
+    w.extend(encode_spv_inst(59, &[6, 20, 9]));
+    w.extend(encode_spv_inst(54, &[98, 1, 0, 97]));
+    w.extend(encode_spv_inst(248, &[100]));
+    // V# root base + byte_size
+    w.extend(encode_spv_inst(65, &[7, 101, 20, 15]));
+    w.extend(encode_spv_inst(61, &[4, 102, 101]));
+    w.extend(encode_spv_inst(81, &[2, 103, 102, 0]));
+    w.extend(encode_spv_inst(81, &[2, 104, 102, 1]));
+    w.extend(encode_spv_inst(199, &[2, 105, 104, 18]));
+    w.extend(encode_spv_inst(80, &[3, 106, 103, 105]));
+    w.extend(encode_spv_inst(81, &[2, 107, 102, 2]));
+    // Exact #715 bounds check on byte_off = %107, access = 4 (%17)
+    w.extend(encode_spv_inst(178, &[9, 108, 17, 107]));
+    w.extend(encode_spv_inst(130, &[2, 109, 107, 17]));
+    w.extend(encode_spv_inst(178, &[9, 110, 107, 109]));
+    w.extend(encode_spv_inst(167, &[9, 111, 108, 110]));
+    w.extend(encode_spv_inst(247, &[113, 0]));
+    w.extend(encode_spv_inst(250, &[111, 112, 113]));
+    w.extend(encode_spv_inst(248, &[112]));
+    // add_u64_offset_raw(base=%106, off=%107)
+    w.extend(encode_spv_inst(81, &[2, 120, 106, 0]));
+    w.extend(encode_spv_inst(81, &[2, 121, 106, 1]));
+    w.extend(encode_spv_inst(149, &[10, 122, 120, 107]));
+    w.extend(encode_spv_inst(81, &[2, 123, 122, 0]));
+    w.extend(encode_spv_inst(81, &[2, 124, 122, 1]));
+    w.extend(encode_spv_inst(128, &[2, 125, 121, 124]));
+    w.extend(encode_spv_inst(80, &[3, 126, 123, 125]));
+    w.extend(encode_spv_inst(124, &[8, 127, 126]));
+    match mode {
+        0 => {
+            w.extend(encode_spv_inst(61, &[2, 128, 127, 2, 4])); // OpLoad
+            w.extend(encode_spv_inst(227, &[2, 129, 127, 16, 15])); // OpAtomicLoad
+        }
+        1 => {
+            w.extend(encode_spv_inst(62, &[127, 15, 2, 4])); // OpStore
+        }
+        _ => {
+            w.extend(encode_spv_inst(234, &[2, 128, 127, 16, 15, 16])); // OpAtomicIAdd
+        }
+    }
+    w.extend(encode_spv_inst(249, &[113]));
+    w.extend(encode_spv_inst(248, &[113]));
+    w.extend(encode_spv_inst(253, &[]));
+    w.extend(encode_spv_inst(56, &[]));
+    spirv_words_to_bytes(&w)
+}
+
+#[test]
+fn xbox_guarded_psb_read_only_executes_while_writes_skip_and_desktop_runs() {
+    let _milestone_guard = MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let host_impl = Arc::new(Slot80_148TestHost::new(None));
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let ctx = D3D12RuntimeContext::new(Arc::clone(&host), Arc::new(FrameSink::new()), None);
+    let _guard = ctx.enter();
+
+    let dev_riid = guid_to_bytes(&IID_ID3D12DEVICE11);
+    let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            win64_d3d12_xbox_create_device(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &dev_riid,
+                &mut dev_ptr,
+            )
+        },
+        S_OK
+    );
+    let dev = unsafe { &*dev_ptr.cast::<ID3D12Device>() };
+    let dev_vtbl = unsafe { &*dev.vtbl };
+
+    let rs_blob = NyrsRootSignature {
+        parameters: vec![RootParamMeta::Uav {
+            shader_register: 0,
+            register_space: 0,
+        }],
+        static_samplers: Vec::new(),
+    }
+    .encode();
+    let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_root_signature)(
+                dev_ptr,
+                0,
+                rs_blob.as_ptr().cast(),
+                rs_blob.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut rs_ptr,
+            )
+        },
+        S_OK
+    );
+
+    let create_pso = |bytecode: &[u8]| -> *mut c_void {
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            root_signature: rs_ptr,
+            cs: D3D12_SHADER_BYTECODE {
+                shader_bytecode: bytecode.as_ptr().cast(),
+                byte_length: bytecode.len(),
+            },
+            node_mask: 0,
+            cached_pso: std::ptr::null(),
+            cached_pso_size: 0,
+            flags: 0,
+        };
+        let mut pso_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dev_vtbl.create_compute_pipeline_state)(
+                    dev_ptr,
+                    &desc,
+                    &IID_ID3D12PIPELINE_STATE,
+                    &mut pso_ptr,
+                )
+            },
+            S_OK
+        );
+        pso_ptr
+    };
+
+    let ro_bytes = build_guarded_psb_bitcast_compute_spirv(0);
+    let store_bytes = build_guarded_psb_bitcast_compute_spirv(1);
+    let atomic_bytes = build_guarded_psb_bitcast_compute_spirv(2);
+    let ro_pso = create_pso(&ro_bytes);
+    let store_pso = create_pso(&store_bytes);
+    let atomic_pso = create_pso(&atomic_bytes);
+
+    let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dev_vtbl.create_command_list)(
+                dev_ptr,
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &IID_ID3D12GRAPHICS_COMMAND_LIST,
+                &mut cl_ptr,
+            )
+        },
+        S_OK
+    );
+    let xvt = unsafe { &**(cl_ptr as *const *const ID3D12XboxGraphicsCommandListVtbl) };
+
+    let uav_buf = host
+        .create_buffer(
+            &BufferDesc::new(
+                4096,
+                BufferUsage {
+                    unordered_access: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("uav buf");
+    let uav_va = 0x0000_0060_0000_0000u64;
+    dev.state.buffer_addrs.insert(uav_va, 4096, uav_buf);
+
+    let before = snapshot_gpu_execution_milestones();
+    unsafe {
+        (xvt.set_compute_root_signature)(cl_ptr, rs_ptr);
+        (xvt.set_compute_root_unordered_access_view)(cl_ptr, 0, uav_va);
+
+        // Guarded read-only (OpLoad + OpAtomicLoad) -> executes on Xbox.
+        (xvt.set_pipeline_state)(cl_ptr, ro_pso);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 64, 1, 1, 0x20);
+
+        // Guarded OpStore -> skipped on Xbox.
+        (xvt.set_pipeline_state)(cl_ptr, store_pso);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 128, 1, 1, 0x20);
+
+        // Guarded OpAtomicIAdd -> skipped on Xbox.
+        (xvt.set_pipeline_state)(cl_ptr, atomic_pso);
+        (xvt.xbox_discovery.dispatch_x)(cl_ptr, 192, 1, 1, 0x20);
+    }
+    assert_eq!(unsafe { (xvt.close)(cl_ptr) }, S_OK);
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(delta.inline_va_dispatches_skipped, 0);
+    assert_eq!(delta.unbounded_psb_bitcast_dispatches_skipped, 2);
+    assert_eq!(
+        *host_impl.dispatches.lock().unwrap(),
+        vec![DispatchArgs::new(1, 1, 1)]
+    );
+
+    // Non-Xbox desktop command list still executes guarded PSB OpStore and OpAtomicIAdd.
+    let desktop_cl = nyxia_d3d12::cmdlist::new_command_list(
+        Arc::clone(&host),
+        Arc::clone(&dev.state.descriptors),
+        Arc::clone(&dev.state.buffer_addrs),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("desktop cmdlist");
+    let desktop_vtbl = unsafe { &*desktop_cl.vtbl };
+    let uav_host_addr = host.buffer_address(uav_buf).expect("uav host addr");
+    unsafe {
+        (desktop_vtbl.set_compute_root_signature)(desktop_cl.as_void_ptr(), rs_ptr);
+        (desktop_vtbl.set_compute_root_unordered_access_view)(
+            desktop_cl.as_void_ptr(),
+            0,
+            uav_host_addr,
+        );
+        (desktop_vtbl.set_pipeline_state)(desktop_cl.as_void_ptr(), store_pso);
+        (desktop_vtbl.dispatch)(desktop_cl.as_void_ptr(), 2, 1, 1);
+        (desktop_vtbl.set_pipeline_state)(desktop_cl.as_void_ptr(), atomic_pso);
+        (desktop_vtbl.dispatch)(desktop_cl.as_void_ptr(), 3, 1, 1);
+    }
+    assert_eq!(
+        unsafe { (desktop_vtbl.close)(desktop_cl.as_void_ptr()) },
+        S_OK
+    );
+    let delta_after_desktop = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(
+        delta_after_desktop.unbounded_psb_bitcast_dispatches_skipped,
+        2
+    );
+    assert_eq!(
+        *host_impl.dispatches.lock().unwrap(),
+        vec![
+            DispatchArgs::new(1, 1, 1), // Xbox guarded read-only
+            DispatchArgs::new(2, 1, 1), // Desktop guarded OpStore
+            DispatchArgs::new(3, 1, 1), // Desktop guarded OpAtomicIAdd
+        ]
+    );
+    drop(desktop_cl);
+
+    dev.state.buffer_addrs.remove_by_id(uav_buf);
+    host.destroy_buffer(uav_buf);
+    unsafe {
+        let pso_vtbl = &*(*ro_pso.cast::<nyxia_d3d12::pipeline::ID3D12PipelineState>()).vtbl;
+        (pso_vtbl.unknown.release)(ro_pso);
+        (pso_vtbl.unknown.release)(store_pso);
+        (pso_vtbl.unknown.release)(atomic_pso);
         let rs_vtbl = &*(*rs_ptr.cast::<nyxia_d3d12::root_sig::ID3D12RootSignature>()).vtbl;
         (rs_vtbl.unknown.release)(rs_ptr);
         (xvt.unknown.release)(cl_ptr);
