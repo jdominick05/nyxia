@@ -499,7 +499,16 @@ fn bc6h_known_answer_emitted_domain_presets_and_row_swap() {
         ],
         indices: [1, -2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, -2, 0, 0],
     };
+    // Independent byte-level known-answer vectors derived directly from Microsoft's public
+    // D3D11 BC6H bit layout specification (mode 10: 5-bit prefix 0b00011 + 6x10-bit endpoints +
+    // 1x3-bit anchor + 15x4-bit indices; mode 0: 2-bit prefix 0b00 + split high bits + endpoints +
+    // 5-bit partition + 2x2-bit anchors + 14x3-bit indices).
+    const EXPECTED0_D3D11: [u8; 16] = [
+        0x23, 0xC0, 0xFF, 0x04, 0x1C, 0x10, 0x40, 0xFF, 0x62, 0x88, 0x88, 0x88, 0x88, 0x88, 0x69,
+        0x88,
+    ];
     let expected0 = pack_bc6h(10, 0, &expected0_state).unwrap();
+    assert_eq!(expected0, EXPECTED0_D3D11);
 
     // Block 1: mode 0 (2-region, part 5), ep_ref = 2 -> ep_presets[0], ix_ref = 2 -> ix_presets[0].
     let (d1, x1) = ref_codes(2, 2);
@@ -522,14 +531,19 @@ fn bc6h_known_answer_emitted_domain_presets_and_row_swap() {
         // -4 >> 1 = -2 -> << 1 = -4; 3 >> 1 = 1 -> << 1 = 2.
         indices: [-4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0],
     };
+    const EXPECTED1_D3D11: [u8; 16] = [
+        0x1C, 0x00, 0x00, 0x00, 0xC0, 0x01, 0x00, 0x04, 0x20, 0xA8, 0x48, 0x92, 0x24, 0x49, 0xB2,
+        0x24,
+    ];
     let expected1 = pack_bc6h(0, 5, &expected1_state).unwrap();
+    assert_eq!(expected1, EXPECTED1_D3D11);
 
     let chunk = encode_chunk_from_lanes(BcPackMode::Bc6h, &lanes);
     let mut out = [0u8; 32];
     let written = decompress_bc6h(&chunk, &mut out, &tables).unwrap();
     assert_eq!(written, 32);
-    assert_eq!(&out[0..16], &expected0);
-    assert_eq!(&out[16..32], &expected1);
+    assert_eq!(&out[0..16], &EXPECTED0_D3D11);
+    assert_eq!(&out[16..32], &EXPECTED1_D3D11);
 
     // Confirm interleave_bytes helper bit placement.
     assert_eq!(interleave_bytes(0xFF, 0x00), 0x5555);
@@ -1009,6 +1023,26 @@ fn missing_tables_and_invalid_controls_fail_atomically() {
 
     // Invalid control_code masks cleanly to 9 bits.
     assert_eq!(control_code(0xFF, 0xFF), 511);
+
+    // Unvalidated Bc7Control accessors fail closed without panicking.
+    let bad_ctrl = Bc7Control {
+        mode: 9,
+        partition: 99,
+        rotation: 9,
+        index_selection: 9,
+    };
+    assert_eq!(bad_ctrl.validate(), Err(BcPackError::CorruptStream));
+    assert_eq!(bad_ctrl.subsets(), 0);
+    assert_eq!(bad_ctrl.precision(), [0; 4]);
+    assert_eq!(bad_ctrl.index_bits(), [0; 2]);
+    assert_eq!(bad_ctrl.anchors(), 0);
+    let bad_rot = Bc7Control {
+        mode: 4,
+        partition: 0,
+        rotation: 5,
+        index_selection: 0,
+    };
+    assert_eq!(bad_rot.precision(), [0; 4]);
 }
 
 #[test]

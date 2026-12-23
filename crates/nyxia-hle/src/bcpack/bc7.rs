@@ -119,9 +119,12 @@ impl Bc7Control {
         Ok(())
     }
 
-    /// Returns the number of subsets for this mode (`1`, `2`, or `3`).
+    /// Returns the number of subsets for this mode (`1`, `2`, or `3`), or `0` if `mode > 7`.
     #[inline]
     pub const fn subsets(self) -> usize {
+        if self.mode > 7 {
+            return 0;
+        }
         BC7_SUBSETS[self.mode as usize] as usize
     }
 
@@ -133,8 +136,13 @@ impl Bc7Control {
 
     /// Prediction-domain bit widths `(R, G, B, A)`: p-bits widen red by 1 bit, and rotation swaps
     /// alpha with the rotated channel.
+    ///
+    /// Returns `[0; 4]` if `mode > 7` or `rotation > 3`.
     #[inline]
     pub fn precision(self) -> [u8; 4] {
+        if self.mode > 7 || self.rotation > 3 {
+            return [0; 4];
+        }
         let mut prec = BC7_CHANNEL_BITS[usize::from(self.mode)];
         if self.rotation != 0 {
             prec.swap(3, usize::from(self.rotation - 1));
@@ -144,15 +152,22 @@ impl Bc7Control {
         prec
     }
 
-    /// Returns the index bit widths `(set0, set1)` for this mode.
+    /// Returns the index bit widths `(set0, set1)` for this mode, or `[0; 2]` if `mode > 7`.
     #[inline]
     pub const fn index_bits(self) -> [u8; 2] {
+        if self.mode > 7 {
+            return [0; 2];
+        }
         BC7_INDEX_BITS[self.mode as usize]
     }
 
-    /// Returns a 16-bit mask of anchor pixel indices for this mode and partition.
+    /// Returns a 16-bit mask of anchor pixel indices for this mode and partition, or `0` if
+    /// `mode > 7`.
     #[inline]
     pub const fn anchors(self) -> u16 {
+        if self.mode > 7 {
+            return 0;
+        }
         let part = (self.partition & 63) as usize;
         match self.subsets() {
             2 => 1 | (1 << BC7_ANCHOR_2[part]),
