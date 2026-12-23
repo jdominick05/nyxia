@@ -2021,6 +2021,138 @@ fn fragment_multi_hop_phi_scratch_vgpr_compiles_and_rejects_low_or_cycle() {
 }
 
 #[test]
+fn vertex_sparse_slots_omit_hardware_vgprs_for_old_value_and_partial_writes() {
+    use crate::dxbc::parse_dxbc_container;
+    use crate::shader::SPIRV_MAGIC;
+
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+    let exp_pos0_done = |v0: u32, v1: u32, v2: u32, v3: u32| {
+        [
+            0xF800_0000 | (1 << 11) | (12 << 4) | 0xF,
+            (v3 << 24) | (v2 << 16) | (v1 << 8) | v0,
+        ]
+    };
+
+    // VS reads v0 (SV_VertexID), omits v3 (SV_InstanceId), declares a 3-component
+    // ISG1 attribute at row 0 (v4..v6, leaving channel gap v7) plus row 1 x (v8),
+    // so v1/v2/v3/v7 are all sparse unread slots strictly below hw_vgprs = 9.
+    let inputs = [
+        ("SV_VertexID", 0, 1, 0, 0x1, 0x1),
+        ("TEXCOORD", 0, 3, 0, 0x7, 0x7),
+        ("TEXCOORD", 0, 3, 1, 0x1, 0x1),
+    ];
+    let outputs = [("SV_Position", 1, 3, 0, 0xF, 0xF)];
+
+    // 1. Partial 16-bit writes (v_cvt_f16_f32 preserves high 16 bits) to v1/v2/v3/v7,
+    //    exported as full 32-bit values so the old high half flows into the export.
+    let mut isa_partial = vec![
+        vop1(0x0A, 1, 256 + 0), // v_cvt_f16_f32 v1, v0
+        vop1(0x0A, 2, 256 + 4), // v_cvt_f16_f32 v2, v4
+        vop1(0x0A, 3, 256 + 5), // v_cvt_f16_f32 v3, v5
+        vop1(0x0A, 7, 256 + 8), // v_cvt_f16_f32 v7, v8
+    ];
+    isa_partial.extend_from_slice(&exp_pos0_done(1, 2, 3, 7));
+    isa_partial.push(S_ENDPGM);
+    isa_partial.push(S_CODE_END);
+
+    let (dxbc_partial, dxil_partial) =
+        build_synthetic_nobc_dxbc(ShaderStage::Vertex, &isa_partial, &inputs, &outputs);
+    let container_partial = parse_dxbc_container(&dxbc_partial).expect("parse VS partial");
+    let spv_partial =
+        compile_nobc_fssm_to_spirv(&container_partial, &dxil_partial, ShaderStage::Vertex, None)
+            .expect("VS partial 16-bit writes into sparse v1/v2/v3/v7 must compile");
+    assert_eq!(spv_partial[0], SPIRV_MAGIC);
+    validate_spirv_if_available(&spv_partial);
+
+    // 2. Writes to v1/v2/v3/v7 under non-all-active EXEC (saveexec/restore).
+    let mut isa_exec = vec![
+        0x7D88_0084,         // v_cmp_gt_u32 vcc, 4, v0
+        sop1(0x3C, 0, 0x6A), // s_and_saveexec_b32 s0, vcc_lo
+        vop1(0x01, 1, 0xF2), // v_mov_b32 v1, 1.0
+        vop1(0x01, 2, 0xF2), // v_mov_b32 v2, 1.0
+        vop1(0x01, 3, 0xF2), // v_mov_b32 v3, 1.0
+        vop1(0x01, 7, 0xF2), // v_mov_b32 v7, 1.0
+        sop1(0x03, 0x7E, 0), // s_mov_b32 exec_lo, s0
+    ];
+    isa_exec.extend_from_slice(&exp_pos0_done(1, 2, 3, 7));
+    isa_exec.push(S_ENDPGM);
+    isa_exec.push(S_CODE_END);
+
+    let (dxbc_exec, dxil_exec) =
+        build_synthetic_nobc_dxbc(ShaderStage::Vertex, &isa_exec, &inputs, &outputs);
+    let container_exec = parse_dxbc_container(&dxbc_exec).expect("parse VS masked exec");
+    let spv_exec =
+        compile_nobc_fssm_to_spirv(&container_exec, &dxil_exec, ShaderStage::Vertex, None)
+            .expect("VS masked-EXEC writes into sparse v1/v2/v3/v7 must compile");
+    assert_eq!(spv_exec[0], SPIRV_MAGIC);
+    validate_spirv_if_available(&spv_exec);
+}
+
+#[test]
+fn fragment_sparse_barycentric_slots_omit_hardware_vgprs() {
+    use crate::dxbc::parse_dxbc_container;
+    use crate::shader::SPIRV_MAGIC;
+
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+    let exp_mrt0_done = |v0: u32, v1: u32, v2: u32, v3: u32| {
+        [
+            0xF800_0000 | (1 << 11) | (0 << 4) | 0xF,
+            (v3 << 24) | (v2 << 16) | (v1 << 8) | v0,
+        ]
+    };
+
+    // PS declares SV_Position.xyzw at v2..v5 (hw_vgprs = 6) and does NOT use
+    // v0/v1 barycentrics.
+    let inputs = [("SV_Position", 1, 3, 0, 0xF, 0xF)];
+    let outputs = [("SV_Target", 0, 3, 0, 0xF, 0xF)];
+
+    // 1. Partial 16-bit writes into unread v0/v1, exported alongside v4/v5.
+    let mut isa_partial = vec![
+        vop1(0x0A, 0, 256 + 2), // v_cvt_f16_f32 v0, v2
+        vop1(0x0A, 1, 256 + 3), // v_cvt_f16_f32 v1, v3
+    ];
+    isa_partial.extend_from_slice(&exp_mrt0_done(0, 1, 4, 5));
+    isa_partial.push(S_ENDPGM);
+    isa_partial.push(S_CODE_END);
+
+    let (dxbc_partial, dxil_partial) =
+        build_synthetic_nobc_dxbc(ShaderStage::Fragment, &isa_partial, &inputs, &outputs);
+    let container_partial = parse_dxbc_container(&dxbc_partial).expect("parse PS partial");
+    let spv_partial = compile_nobc_fssm_to_spirv(
+        &container_partial,
+        &dxil_partial,
+        ShaderStage::Fragment,
+        None,
+    )
+    .expect("PS partial 16-bit writes into sparse v0/v1 must compile");
+    assert_eq!(spv_partial[0], SPIRV_MAGIC);
+    validate_spirv_if_available(&spv_partial);
+
+    // 2. Writes to unread v0/v1 under non-all-active EXEC (saveexec/restore).
+    let mut isa_exec = vec![
+        0x7D88_0084 | (2 << 9), // v_cmp_gt_u32 vcc, 4, v2
+        sop1(0x3C, 0, 0x6A),    // s_and_saveexec_b32 s0, vcc_lo
+        vop1(0x01, 0, 0xF2),    // v_mov_b32 v0, 1.0
+        vop1(0x01, 1, 0xF2),    // v_mov_b32 v1, 1.0
+        sop1(0x03, 0x7E, 0),    // s_mov_b32 exec_lo, s0
+    ];
+    isa_exec.extend_from_slice(&exp_mrt0_done(0, 1, 4, 5));
+    isa_exec.push(S_ENDPGM);
+    isa_exec.push(S_CODE_END);
+
+    let (dxbc_exec, dxil_exec) =
+        build_synthetic_nobc_dxbc(ShaderStage::Fragment, &isa_exec, &inputs, &outputs);
+    let container_exec = parse_dxbc_container(&dxbc_exec).expect("parse PS masked exec");
+    let spv_exec =
+        compile_nobc_fssm_to_spirv(&container_exec, &dxil_exec, ShaderStage::Fragment, None)
+            .expect("PS masked-EXEC writes into sparse v0/v1 must compile");
+    assert_eq!(spv_exec[0], SPIRV_MAGIC);
+    validate_spirv_if_available(&spv_exec);
+}
+
+#[test]
 fn fragment_sv_is_front_face_maps_builtin_and_rejects_duplicate() {
     use crate::dxbc::parse_dxbc_container;
     use crate::shader::SPIRV_MAGIC;

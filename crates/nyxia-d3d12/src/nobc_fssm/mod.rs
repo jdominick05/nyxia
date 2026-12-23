@@ -113,7 +113,9 @@ use root_layout::{
     build_root_layout_and_bindings, build_root_layout_and_bindings_with_scratch,
     root_block_with_sampler_table,
 };
-use stage_io::{derive_stage_inputs, derive_stage_inputs_with_hw_vgprs, validate_stage_exports};
+#[cfg(test)]
+use stage_io::derive_stage_inputs_with_hw_vgprs;
+use stage_io::{derive_stage_inputs, validate_stage_exports};
 use unpack::{
     FssmComputeMeta, compute_lds_bytes, parse_fssm_compute_meta, read_u32_le,
     trim_trailing_code_end, unpack_nobc_fssm_with_diag_ctx,
@@ -421,7 +423,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             ir::build(&patched_isa, wave64, 256).map_err(|e| spv_err("ir_build_patched", e))?;
     }
 
-    let (io_inputs, hw_vgprs) = derive_stage_inputs_with_hw_vgprs(
+    let io_inputs = derive_stage_inputs(
         &program,
         container,
         expected_stage,
@@ -476,11 +478,12 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
         Some(paired) => paired.canonicalized().merge(own_param_widths),
         None => own_param_widths,
     };
-    let base_widths = effective_param_widths.to_gfx10_param_widths()?;
-    let widths = match hw_vgprs {
-        Some(n) => base_widths.clone().with_hardware_vgprs(n),
-        None => base_widths.clone(),
-    };
+    // Intentionally omit `ParamWidths::with_hardware_vgprs(...)`: `derive_stage_inputs`
+    // already fail-closes on any real entry read that is neither mapped nor proven
+    // scratch, whereas forwarding `hw_vgprs` makes `gfx10-spv` refuse old-value and
+    // partial-write flows through sparse unread slots below `hw_vgprs` (unread VS
+    // `v1`/`v2`/`v3`, ISG1 channel gaps, unread PS `v0`/`v1` barycentrics).
+    let widths = effective_param_widths.to_gfx10_param_widths()?;
 
     let module = match expected_stage {
         ShaderStage::Vertex => {
@@ -516,10 +519,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                     )
                 })
             });
-            let mut frag_widths = base_widths.with_raw_barycentrics(true);
-            if let Some(n) = hw_vgprs {
-                frag_widths = frag_widths.with_hardware_vgprs(n);
-            }
+            let frag_widths = widths.with_raw_barycentrics(true);
             let base_opts = EmitOptions::default()
                 .with_static_sampler_sites(static_sampler_sites.iter().copied());
             let opts = if has_movrel {
