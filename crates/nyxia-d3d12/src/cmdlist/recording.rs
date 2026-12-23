@@ -44,7 +44,7 @@ use super::readback::PendingB4g4r4a4Readback;
 /// resubmitted (or appears more than once in the same `ExecuteCommandLists` batch), keeping the
 /// first submit zero-overhead.
 #[derive(Clone, Debug)]
-pub(super) enum ReplayOp {
+pub(crate) enum ReplayOp {
     Barriers(Vec<Barrier>),
     CopyBuffer(BufferCopy),
     CopyTexture(TextureCopy),
@@ -936,6 +936,9 @@ pub(super) struct Recording {
     pub(super) ext_slot_131_accepted: u64,
     /// Accepted slot-132 call count since creation/reset/clear.
     pub(super) ext_slot_132_accepted: u64,
+    /// Inspector-local skip events recorded strictly while `frame_inspect::is_capturing()` is true.
+    /// Remains empty (zero heap allocation) during normal execution.
+    pub(super) local_skip_events: Vec<crate::frame_inspect::LocalSkipEvent>,
 }
 
 impl Recording {
@@ -1007,6 +1010,36 @@ impl Recording {
     pub(super) fn push_replay_op(&mut self, op: ReplayOp) {
         if let Some(seg) = self.segments.last_mut() {
             seg.replay_ops.push(op);
+        }
+    }
+
+    pub(super) fn record_frame_inspect_skip(
+        &mut self,
+        class: &'static str,
+        pso_ordinal: Option<u64>,
+        reason: &'static str,
+    ) {
+        let local_pass_index = if self.in_pass {
+            let pass_count = self
+                .segments
+                .iter()
+                .flat_map(|s| s.replay_ops.iter())
+                .filter(|op| matches!(op, ReplayOp::BeginRenderPass { .. }))
+                .count();
+            pass_count
+                .checked_sub(1)
+                .and_then(|n| u32::try_from(n).ok())
+        } else {
+            None
+        };
+        if self.local_skip_events.len() < 4096 {
+            self.local_skip_events
+                .push(crate::frame_inspect::LocalSkipEvent {
+                    class,
+                    pso_ordinal,
+                    reason,
+                    local_pass_index,
+                });
         }
     }
 

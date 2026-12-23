@@ -1396,6 +1396,14 @@ pub(super) unsafe extern "win64" fn dev_create_render_target_view(
         dev.state.deferred_view_reaper.retire(old);
     }
     crate::resource::register_trace_rtv_resource(&dev.state.host, id, &res.state.inner);
+    crate::frame_inspect::register_texture_view_if_enabled(
+        &dev.state.host,
+        view_id,
+        id,
+        &res.state.inner,
+        view_fmt,
+        false,
+    );
     trace_rtv_dsv_create("RTV", "ok", tex_fmt, view_fmt_name, dim, base_mip);
 }
 }
@@ -1710,6 +1718,14 @@ pub(super) unsafe extern "win64" fn dev_create_depth_stencil_view(
     {
         dev.state.deferred_view_reaper.retire(old);
     }
+    crate::frame_inspect::register_texture_view_if_enabled(
+        &dev.state.host,
+        view_id,
+        target_id,
+        &res.state.inner,
+        view_fmt,
+        true,
+    );
     trace_rtv_dsv_create("DSV", "ok", tex_fmt, view_fmt_name, dim, base_mip);
     if should_trace {
         trace_depth_uav_view(&DepthUavViewDiag {

@@ -32,6 +32,7 @@ pub mod dxil_scan;
 pub mod enhanced_barriers;
 pub mod exports;
 pub mod fence;
+pub mod frame_inspect;
 pub mod heap;
 pub mod host_handle;
 pub mod native_present;
@@ -69,6 +70,11 @@ pub use exports::{
     win64_d3d12_create_versioned_root_signature_deserializer, win64_d3d12_get_debug_interface,
     win64_d3d12_serialize_root_signature, win64_d3d12_serialize_versioned_root_signature,
     win64_d3d12_xbox_create_device,
+};
+pub use frame_inspect::{
+    DEFAULT_MAX_BYTES as FRAME_INSPECT_DEFAULT_MAX_BYTES,
+    DEFAULT_PNG_TARGETS as FRAME_INSPECT_DEFAULT_PNG_TARGETS, init_frame_inspector,
+    is_capturing as is_frame_inspect_capturing, is_enabled as is_frame_inspect_enabled,
 };
 pub use native_present::{NativeSwapchainPresenter, compute_letterbox_viewport};
 pub use nobc_fssm::{FssmEmitCounters, fssm_emit_counters};

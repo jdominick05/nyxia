@@ -205,6 +205,13 @@ impl GraphicsPipelineTemplate {
         };
         let created = self.create_variant_locked(host, topology)?;
         let id = created.id;
+        if let Some(existing) = guard.values().next() {
+            crate::frame_inspect::alias_graphics_pso_variant_if_enabled(
+                rs_owner.host(),
+                existing.id(),
+                id,
+            );
+        }
         guard.insert(
             topology,
             Arc::new(OwnedGraphicsPipeline::new(
@@ -234,6 +241,13 @@ impl GraphicsPipelineTemplate {
             Some(rs_owner) => (Arc::clone(rs_owner.host()), Arc::clone(rs_owner.reaper())),
             None => (Arc::clone(host), Arc::clone(reaper)),
         };
+        if let Some(existing) = guard.values().next() {
+            crate::frame_inspect::alias_graphics_pso_variant_if_enabled(
+                &owner_host,
+                existing.id(),
+                created.id,
+            );
+        }
         let owned = Arc::new(OwnedGraphicsPipeline::new(
             owner_host,
             created.id,

@@ -345,6 +345,12 @@ unsafe extern "win64" fn swap_chain_present(
             .current_index
             .store((idx + 1) % count, Ordering::Release);
         crate::renderdoc::notify_frame_presented(sc.state.host.as_ref(), frame_index, Some(sink));
+        crate::frame_inspect::notify_frame_presented(
+            &sc.state.host,
+            frame_index,
+            Some(&bb_resource),
+            Some(sink),
+        );
         return S_OK;
     }
 
@@ -388,7 +394,7 @@ unsafe extern "win64" fn swap_chain_present(
         } else {
             None
         };
-        let (rgba8, tex_id, tex_state, width, height, idx, count) = {
+        let (rgba8, tex_id, tex_state, bb_resource, width, height, idx, count) = {
             let mut guard = sc.state.inner.lock().unwrap_or_else(|p| p.into_inner());
             let count = guard.buffers.len() as u32;
             if count == 0 {
@@ -396,11 +402,8 @@ unsafe extern "win64" fn swap_chain_present(
             }
             let idx = sc.state.current_index.load(Ordering::Acquire) % count;
             let tex_id = guard.buffers[idx as usize].texture_id;
-            let tex_state = guard.buffers[idx as usize]
-                .resource
-                .state
-                .inner
-                .current_texture_state();
+            let bb_resource = Arc::clone(&guard.buffers[idx as usize].resource.state.inner);
+            let tex_state = bb_resource.current_texture_state();
             let width = guard.desc.width.max(1);
             let height = guard.desc.height.max(1);
             let format = format_from_dxgi(guard.desc.format);
@@ -431,13 +434,9 @@ unsafe extern "win64" fn swap_chain_present(
                 }
             };
             if tex_state == ResourceState::Undefined {
-                guard.buffers[idx as usize]
-                    .resource
-                    .state
-                    .inner
-                    .set_tracked_texture_state(ResourceState::Common);
+                bb_resource.set_tracked_texture_state(ResourceState::Common);
             }
-            (rgba8, tex_id, tex_state, width, height, idx, count)
+            (rgba8, tex_id, tex_state, bb_resource, width, height, idx, count)
         };
 
         if let Some(frames) = drained {
@@ -463,6 +462,12 @@ unsafe extern "win64" fn swap_chain_present(
             .current_index
             .store((idx + 1) % count, Ordering::Release);
         crate::renderdoc::notify_frame_presented(sc.state.host.as_ref(), frame_index, Some(sink));
+        crate::frame_inspect::notify_frame_presented(
+            &sc.state.host,
+            frame_index,
+            Some(&bb_resource),
+            Some(sink),
+        );
         return S_OK;
     }
 
@@ -560,6 +565,12 @@ unsafe extern "win64" fn swap_chain_present(
         .current_index
         .store((idx + 1) % count, Ordering::Release);
     crate::renderdoc::notify_frame_presented(sc.state.host.as_ref(), frame_index, Some(sink));
+    crate::frame_inspect::notify_frame_presented(
+        &sc.state.host,
+        frame_index,
+        Some(&bb_resource),
+        Some(sink),
+    );
     S_OK
 }
 }

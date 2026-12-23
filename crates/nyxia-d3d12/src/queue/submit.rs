@@ -472,6 +472,14 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     {
                         cl.state.apply_xbox_texture_state_transitions();
                         cl.state.apply_texture_state_transitions();
+                        if crate::frame_inspect::is_capturing() {
+                            let (ops, skips) = cl.state.snapshot_for_frame_inspect();
+                            crate::frame_inspect::harvest_submitted_command_list(
+                                &obj.state.host,
+                                &ops,
+                                &skips,
+                            );
+                        }
                         if has_scratch {
                             cl.state
                                 .record_scratch_retire(Arc::clone(&tl.reaper), ticket);
@@ -554,6 +562,14 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 for cl in &validated_lists {
                     cl.state.apply_xbox_texture_state_transitions();
                     cl.state.apply_texture_state_transitions();
+                    if crate::frame_inspect::is_capturing() {
+                        let (ops, skips) = cl.state.snapshot_for_frame_inspect();
+                        crate::frame_inspect::harvest_submitted_command_list(
+                            &obj.state.host,
+                            &ops,
+                            &skips,
+                        );
+                    }
                     if crate::trace::d3d12_trace_enabled()
                         && let Some(weak) = cl.state.last_drawn_rtv0()
                     {

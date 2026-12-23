@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::command::{
-    Barrier, BufferTextureCopy, CommandListKind, Extent3, SubmitDesc, TextureSubresource,
+    Barrier, BufferTextureCopy, CommandListKind, Extent3, Offset3, SubmitDesc, TextureSubresource,
 };
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect,
@@ -136,14 +136,21 @@ impl ReadbackSlot {
             .ok_or(GpuError::InvalidArgument("staging buffer unavailable"))
     }
 
-    fn submit_copy(
+    #[allow(clippy::too_many_arguments)]
+    fn submit_copy_subrect(
         &mut self,
         host: &Arc<dyn HostGpu>,
         tex_id: TextureId,
-        layout: &ReadbackLayout,
+        offset: Offset3,
+        extent: Extent3,
+        row_pitch: u32,
+        slice_pitch: u64,
+        slice_pitch_u32: u32,
+        copy_aspect: TextureAspect,
+        barrier_aspect: TextureAspect,
         current_state: ResourceState,
     ) -> GpuResult<u64> {
-        let staging_buf_id = self.ensure_staging(host, layout.slice_pitch)?;
+        let staging_buf_id = self.ensure_staging(host, slice_pitch)?;
         let next_val = self
             .fence_value
             .checked_add(1)
@@ -153,46 +160,92 @@ impl ReadbackSlot {
         let copy = BufferTextureCopy {
             buffer: staging_buf_id,
             buffer_offset: 0,
-            row_pitch: layout.row_pitch,
-            slice_pitch: layout.slice_pitch_u32,
-            texture: TextureSubresource::whole(tex_id, TextureAspect::Color),
-            extent: Extent3::new(layout.width, layout.height, 1),
+            row_pitch,
+            slice_pitch: slice_pitch_u32,
+            texture: TextureSubresource::whole(tex_id, copy_aspect).at(offset),
+            extent,
         };
-        let range = SubresourceRange::whole(TextureAspect::Color, 1, 1);
+        let range = SubresourceRange::whole(barrier_aspect, 1, 1);
 
         host.begin_command_list(self.cmd)?;
-        if current_state != ResourceState::CopySource {
-            host.barriers(
-                self.cmd,
-                &[Barrier::texture(
-                    tex_id,
-                    range,
-                    current_state,
-                    ResourceState::CopySource,
-                )],
-            )?;
-        }
-        host.copy_texture_to_buffer(self.cmd, &copy)?;
-        if current_state != ResourceState::CopySource {
-            // Never transition back to Undefined (illegal in Vulkan); promote to Common instead.
-            let restore_state = if current_state == ResourceState::Undefined {
-                ResourceState::Common
-            } else {
-                current_state
-            };
-            host.barriers(
-                self.cmd,
-                &[Barrier::texture(
-                    tex_id,
-                    range,
-                    ResourceState::CopySource,
-                    restore_state,
-                )],
-            )?;
+        let record_res = (|| -> GpuResult<()> {
+            if current_state != ResourceState::CopySource {
+                host.barriers(
+                    self.cmd,
+                    &[Barrier::texture(
+                        tex_id,
+                        range,
+                        current_state,
+                        ResourceState::CopySource,
+                    )],
+                )?;
+            }
+            host.copy_texture_to_buffer(self.cmd, &copy)?;
+            if current_state != ResourceState::CopySource {
+                // Never transition back to Undefined (illegal in Vulkan); promote to Common instead.
+                let restore_state = if current_state == ResourceState::Undefined {
+                    ResourceState::Common
+                } else {
+                    current_state
+                };
+                host.barriers(
+                    self.cmd,
+                    &[Barrier::texture(
+                        tex_id,
+                        range,
+                        ResourceState::CopySource,
+                        restore_state,
+                    )],
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = record_res {
+            // Reset/end the open command list so a rejected copy (e.g. missing copy_source)
+            // never poisons the reusable readback slot for subsequent targets.
+            if host.reset_command_list(self.cmd).is_err() {
+                let _ = host.end_command_list(self.cmd);
+            }
+            return Err(err);
         }
         host.end_command_list(self.cmd)?;
         host.submit(&SubmitDesc::new(&[self.cmd]).signalling(self.fence, next_val))?;
         Ok(next_val)
+    }
+
+    fn submit_copy(
+        &mut self,
+        host: &Arc<dyn HostGpu>,
+        tex_id: TextureId,
+        layout: &ReadbackLayout,
+        current_state: ResourceState,
+    ) -> GpuResult<u64> {
+        self.submit_copy_subrect(
+            host,
+            tex_id,
+            Offset3::ZERO,
+            Extent3::new(layout.width, layout.height, 1),
+            layout.row_pitch,
+            layout.slice_pitch,
+            layout.slice_pitch_u32,
+            TextureAspect::Color,
+            TextureAspect::Color,
+            current_state,
+        )
+    }
+
+    fn harvest_raw(&mut self, host: &Arc<dyn HostGpu>, slice_pitch: u64) -> GpuResult<Vec<u8>> {
+        let Some((staging_buf_id, _)) = self.staging_buffer else {
+            return Err(GpuError::InvalidArgument("staging buffer unavailable"));
+        };
+        let raw_len = usize::try_from(slice_pitch)
+            .map_err(|_| GpuError::InvalidArgument("readback slice pitch exceeds usize::MAX"))?;
+        let mut mapped = host.map_buffer(staging_buf_id, 0, slice_pitch)?;
+        let mut raw = vec![0u8; raw_len];
+        let read_res = mapped.read(0, &mut raw);
+        host.unmap_buffer(mapped);
+        read_res?;
+        Ok(raw)
     }
 
     fn harvest_rgba8(
@@ -287,6 +340,50 @@ impl StagingReadback {
             .submit_copy(&self.host, tex_id, &layout, current_state)?;
         self.host.wait_fence(self.slot.fence, next_val, None)?;
         self.slot.harvest_rgba8(&self.host, &layout)
+    }
+
+    /// Copy an arbitrary 2D subrect `(offset, extent)` of a single-aspect texture plane into a
+    /// reusable staging buffer, wait on the readback fence, and return the raw 256-byte-aligned
+    /// bytes paired with the byte `row_pitch`.
+    ///
+    /// Uses `DepthStencil` for layout barriers on combined depth/stencil formats so Vulkan hosts
+    /// without `separate_depth_stencil_layouts` accept the transition, while issuing the copy
+    /// itself with the requested single `aspect` (`Depth` or `Color`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn readback_subrect_raw(
+        &mut self,
+        tex_id: TextureId,
+        offset: Offset3,
+        extent: Extent3,
+        format: Format,
+        bytes_per_texel: u32,
+        aspect: TextureAspect,
+        current_state: ResourceState,
+    ) -> GpuResult<(Vec<u8>, u32)> {
+        let (_, row_pitch, slice_pitch) =
+            compute_readback_layout(extent.width, extent.height, bytes_per_texel)?;
+        let slice_pitch_u32 = u32::try_from(slice_pitch)
+            .map_err(|_| GpuError::InvalidArgument("readback slice pitch exceeds u32::MAX"))?;
+        let barrier_aspect = match format {
+            Format::D24UnormS8Uint | Format::D32FloatS8Uint => TextureAspect::DepthStencil,
+            Format::D32Float | Format::D16Unorm => TextureAspect::Depth,
+            _ => aspect,
+        };
+        let next_val = self.slot.submit_copy_subrect(
+            &self.host,
+            tex_id,
+            offset,
+            extent,
+            row_pitch,
+            slice_pitch,
+            slice_pitch_u32,
+            aspect,
+            barrier_aspect,
+            current_state,
+        )?;
+        self.host.wait_fence(self.slot.fence, next_val, None)?;
+        let raw = self.slot.harvest_raw(&self.host, slice_pitch)?;
+        Ok((raw, row_pitch))
     }
 }
 

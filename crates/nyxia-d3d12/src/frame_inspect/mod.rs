@@ -1,0 +1,1716 @@
+//! Opt-in Native GPU Frame & Intermediate-Target Inspector (`#728`).
+//!
+//! Captures a single complete frame between present boundaries (`Present N-1` -> `Present N`)
+//! when enabled by environment variables, producing:
+//! - `<out_dir>/frame_inspect.json`: per-pass timeline, bound RTV/DSV/PSO/viewport/scissor/OM
+//!   metadata, two-tier skipped-workload attribution (global 6-counter deltas + local per-pass
+//!   skip events), explicit replay-op producer/consumer graph v1, and end-of-frame pixel stats.
+//! - Selective full-resolution PNG exports (prioritizing presented target, depth targets, largest
+//!   HDR scene-color targets, and largest G-buffer color targets) strictly bounded by
+//!   `NYXIA_FRAME_INSPECT_MAX_BYTES`.
+//!
+//! Design invariants:
+//! - Zero external crate dependencies (hand-emitted JSON + stored-DEFLATE PNG writer).
+//! - Zero `.spvcache` invalidation (touches no `TRANSLATOR_FILES` or `Cargo.toml`/`Cargo.lock`).
+//! - Zero hot-path overhead when `Off` or `Done`: one relaxed `AtomicU8` load.
+//! - Privacy-safe stderr logging: emits basename-only or scalar fields, never full host paths.
+
+mod decode;
+mod graph;
+mod png;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+
+use gantry_host_api::command::Offset3;
+use gantry_host_api::resource::{Format, ResourceState};
+use gantry_host_api::{ComputePipelineId, GraphicsPipelineId, HostGpu, TextureId, TextureViewId};
+
+use crate::cmdlist::ReplayOp;
+use crate::dxgi::{FrameSink, StagingReadback, compute_readback_layout};
+use crate::resource::{ResourceHandle, ResourceInner};
+use crate::trace::{GpuExecutionMilestonesSnapshot, opaque_texture_id};
+use crate::types::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+
+use decode::{
+    DecodedStats, FormatClass, convert_raw_to_export_rgba8, decode_region_stats, format_token,
+    inspect_format_spec, merge_depth_stats, sample_patch_regions,
+};
+use graph::{
+    CapturedSkipEvent, FrameInspectReport, PassRecord, PatchSampleReport, ScissorSummary,
+    SkipCounterDeltas, TargetRef, TargetReport, ViewportSummary, build_producer_consumer_graph,
+    serialize_report_json,
+};
+use png::{encode_rgba_png, estimate_rgba_png_bytes};
+
+/// Default hard memory ceiling across staging buffers and encoded PNG bytes (64 MiB).
+pub const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default maximum selective full-resolution PNG exports per captured frame.
+pub const DEFAULT_PNG_TARGETS: usize = 8;
+
+/// Maximum number of timeline pass/action records captured before setting `truncated = true`.
+const MAX_CAPTURED_PASSES: usize = 4096;
+
+/// Maximum number of inspector-local skip events captured before setting `truncated = true`.
+const MAX_CAPTURED_SKIP_EVENTS: usize = 4096;
+
+/// Maximum number of distinct textures strongly retained during one captured frame.
+const MAX_RETAINED_TEXTURES: usize = 512;
+
+/// Maximum entries retained in each weak metadata registry while `Armed` or `Capturing`.
+const MAX_METADATA_REGISTRY_ENTRIES: usize = 4096;
+
+const PHASE_OFF: u8 = 0;
+const PHASE_ARMED: u8 = 1;
+const PHASE_CAPTURING: u8 = 2;
+const PHASE_DONE: u8 = 3;
+const PHASE_UNINIT: u8 = 4;
+
+static PHASE: AtomicU8 = AtomicU8::new(PHASE_UNINIT);
+static CONFIG: OnceLock<Option<FrameInspectConfig>> = OnceLock::new();
+static INSPECT_OP_LOCK: Mutex<()> = Mutex::new(());
+static STATE: Mutex<InspectStateMachine> = Mutex::new(InspectStateMachine::new());
+static ACTIVE_CAPTURE: Mutex<Option<ActiveCapture>> = Mutex::new(None);
+static REGISTRIES: OnceLock<MetadataRegistries> = OnceLock::new();
+
+/// Parsed environment configuration controlling opt-in native frame inspection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FrameInspectConfig {
+    pub(crate) out_dir: String,
+    pub(crate) trigger_file: Option<String>,
+    pub(crate) trigger_frame: Option<u64>,
+    pub(crate) max_bytes: u64,
+    pub(crate) png_targets: usize,
+    pub(crate) exit_after_capture: bool,
+}
+
+/// Parse frame-inspector configuration from an environment lookup closure.
+///
+/// Requires `NYXIA_FRAME_INSPECT_OUT` and at least one trigger
+/// (`NYXIA_FRAME_INSPECT_TRIGGER_FILE` or `NYXIA_FRAME_INSPECT_FRAME`).
+pub(crate) fn parse_frame_inspect_config(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<FrameInspectConfig> {
+    let out_dir = get_env("NYXIA_FRAME_INSPECT_OUT")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && !v.contains('\0'))?;
+    let trigger_file = get_env("NYXIA_FRAME_INSPECT_TRIGGER_FILE")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && !v.contains('\0'));
+    let trigger_frame =
+        get_env("NYXIA_FRAME_INSPECT_FRAME").and_then(|v| v.trim().parse::<u64>().ok());
+
+    if trigger_file.is_none() && trigger_frame.is_none() {
+        return None;
+    }
+
+    let max_bytes = get_env("NYXIA_FRAME_INSPECT_MAX_BYTES")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_BYTES);
+    let png_targets = get_env("NYXIA_FRAME_INSPECT_PNG_TARGETS")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_PNG_TARGETS);
+    let exit_after_capture = get_env("NYXIA_FRAME_INSPECT_EXIT_AFTER_CAPTURE").is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    });
+
+    Some(FrameInspectConfig {
+        out_dir,
+        trigger_file,
+        trigger_frame,
+        max_bytes,
+        png_targets,
+        exit_after_capture,
+    })
+}
+
+/// Pure single-frame inspector state machine (`Armed -> Capturing -> Done`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MachinePhase {
+    Armed,
+    Capturing { start_frame: u64 },
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MachineAction {
+    None,
+    Start { frame_index: u64 },
+    Finish { start_frame: u64, end_frame: u64 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InspectStateMachine {
+    phase: MachinePhase,
+}
+
+impl InspectStateMachine {
+    const fn new() -> Self {
+        Self {
+            phase: MachinePhase::Armed,
+        }
+    }
+
+    fn step(
+        &mut self,
+        frame_index: u64,
+        config: &FrameInspectConfig,
+        poll_trigger_file: impl FnOnce() -> bool,
+    ) -> MachineAction {
+        match self.phase {
+            MachinePhase::Armed => {
+                let frame_ready = config
+                    .trigger_frame
+                    .is_some_and(|target| frame_index >= target);
+                let file_ready =
+                    !frame_ready && config.trigger_file.is_some() && poll_trigger_file();
+                if frame_ready || file_ready {
+                    let start_frame = frame_index.saturating_add(1);
+                    self.phase = MachinePhase::Capturing { start_frame };
+                    MachineAction::Start { frame_index }
+                } else {
+                    MachineAction::None
+                }
+            }
+            MachinePhase::Capturing { start_frame } => {
+                self.phase = MachinePhase::Done;
+                MachineAction::Finish {
+                    start_frame,
+                    end_frame: frame_index,
+                }
+            }
+            MachinePhase::Done => MachineAction::None,
+        }
+    }
+}
+
+/// Poll a sentinel trigger file safely: require a regular non-symlink file via
+/// `symlink_metadata`, and gate activation strictly on `remove_file` succeeding.
+pub(crate) fn consume_trigger_file(path: &str) -> bool {
+    let p = Path::new(path);
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    std::fs::remove_file(p).is_ok()
+}
+
+fn inspect_config() -> Option<&'static FrameInspectConfig> {
+    CONFIG
+        .get_or_init(|| {
+            let cfg = parse_frame_inspect_config(|key| std::env::var(key).ok());
+            let initial_phase = if cfg.is_some() {
+                PHASE_ARMED
+            } else {
+                PHASE_OFF
+            };
+            PHASE.store(initial_phase, Ordering::Release);
+            if let Some(ref c) = cfg {
+                emit_inspect_line(&format!(
+                    "[nyxia-d3d12] frame_inspect action=init trigger_frame={:?} trigger_file={} max_bytes={} png_targets={} exit_after_capture={}",
+                    c.trigger_frame,
+                    c.trigger_file.is_some(),
+                    c.max_bytes,
+                    c.png_targets,
+                    c.exit_after_capture
+                ));
+            }
+            cfg
+        })
+        .as_ref()
+}
+
+/// Return `true` if frame inspection is currently `Armed` or `Capturing`.
+///
+/// Hot-path cost once initialized to `Off` or `Done` is a single relaxed atomic load.
+#[inline]
+#[must_use]
+pub fn is_enabled() -> bool {
+    let p = PHASE.load(Ordering::Relaxed);
+    if p == PHASE_UNINIT {
+        return inspect_config().is_some();
+    }
+    p == PHASE_ARMED || p == PHASE_CAPTURING
+}
+
+/// Return `true` strictly while the single-frame capture window (`Present N-1` -> `Present N`)
+/// is active. Always a single relaxed atomic load with zero locking or env parsing.
+#[inline]
+#[must_use]
+pub fn is_capturing() -> bool {
+    PHASE.load(Ordering::Relaxed) == PHASE_CAPTURING
+}
+
+/// Eagerly initialize frame-inspector env configuration (optional; lazy init runs automatically).
+pub fn init_frame_inspector() {
+    let _ = inspect_config();
+}
+
+/// Return the 6 global skip counter deltas (`end - start`, saturating).
+#[must_use]
+pub(crate) const fn compute_skip_counter_deltas(
+    start: GpuExecutionMilestonesSnapshot,
+    end: GpuExecutionMilestonesSnapshot,
+) -> SkipCounterDeltas {
+    let diff = end.saturating_sub(start);
+    SkipCounterDeltas {
+        unavailable_pso_draws: diff.unavailable_pso_draws_skipped,
+        unavailable_pso_dispatches: diff.unavailable_pso_dispatches_skipped,
+        inline_va_draws: diff.inline_va_draws_skipped,
+        inline_va_dispatches: diff.inline_va_dispatches_skipped,
+        unbounded_psb_bitcast_draws: diff.unbounded_psb_bitcast_draws_skipped,
+        unbounded_psb_bitcast_dispatches: diff.unbounded_psb_bitcast_dispatches_skipped,
+    }
+}
+
+/// Metadata tracked for one `TextureViewId` while `Armed` or `Capturing`.
+#[derive(Clone, Copy, Debug)]
+struct TextureViewMeta {
+    tex_id: TextureId,
+    width: u32,
+    height: u32,
+    format: Format,
+    is_depth: bool,
+}
+
+/// Metadata tracked for one compiled graphics or compute pipeline while `Armed` or `Capturing`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PsoInspectMeta {
+    pub(crate) ordinal: Option<u64>,
+    pub(crate) stage: &'static str,
+    pub(crate) depth_test: Option<bool>,
+    pub(crate) depth_write: Option<bool>,
+    pub(crate) blend0_enabled: Option<bool>,
+    pub(crate) write_mask0: Option<u8>,
+}
+
+#[derive(Default)]
+struct MetadataRegistries {
+    textures: RwLock<HashMap<(usize, TextureId), Weak<ResourceInner>>>,
+    views: RwLock<HashMap<(usize, TextureViewId), TextureViewMeta>>,
+    gfx_psos: RwLock<HashMap<(usize, GraphicsPipelineId), PsoInspectMeta>>,
+    compute_psos: RwLock<HashMap<(usize, ComputePipelineId), PsoInspectMeta>>,
+}
+
+impl MetadataRegistries {
+    fn clear(&self) {
+        self.textures
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.views
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.gfx_psos
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.compute_psos
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+}
+
+fn registries() -> &'static MetadataRegistries {
+    REGISTRIES.get_or_init(MetadataRegistries::default)
+}
+
+#[inline]
+fn host_key(host: &Arc<dyn HostGpu>) -> usize {
+    Arc::as_ptr(host) as *const () as usize
+}
+
+/// Register a live texture `Weak<ResourceInner>` while the inspector is `Armed` or `Capturing`.
+pub(crate) fn register_texture_if_enabled(
+    host: &Arc<dyn HostGpu>,
+    tex_id: TextureId,
+    inner: &Arc<ResourceInner>,
+) {
+    if !is_enabled() {
+        return;
+    }
+    let mut map = registries()
+        .textures
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    if map.len() >= MAX_METADATA_REGISTRY_ENTRIES {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    if map.len() < MAX_METADATA_REGISTRY_ENTRIES {
+        map.insert((host_key(host), tex_id), Arc::downgrade(inner));
+    }
+}
+
+/// Register a live RTV or DSV view's backing texture metadata while `Armed` or `Capturing`.
+pub(crate) fn register_texture_view_if_enabled(
+    host: &Arc<dyn HostGpu>,
+    view_id: TextureViewId,
+    tex_id: TextureId,
+    inner: &Arc<ResourceInner>,
+    format: Format,
+    is_depth: bool,
+) {
+    if !is_enabled() {
+        return;
+    }
+    register_texture_if_enabled(host, tex_id, inner);
+    let width = u32::try_from(inner.desc.width).unwrap_or(u32::MAX).max(1);
+    let height = inner.desc.height.max(1);
+    let mut map = registries()
+        .views
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    if map.len() >= MAX_METADATA_REGISTRY_ENTRIES {
+        map.clear();
+    }
+    map.insert(
+        (host_key(host), view_id),
+        TextureViewMeta {
+            tex_id,
+            width,
+            height,
+            format,
+            is_depth,
+        },
+    );
+}
+
+/// Register a newly created graphics pipeline's ordinal and OM/depth summary while enabled.
+pub(crate) fn register_graphics_pso_if_enabled(
+    host: &Arc<dyn HostGpu>,
+    pipe_id: GraphicsPipelineId,
+    meta: PsoInspectMeta,
+) {
+    if !is_enabled() {
+        return;
+    }
+    let mut map = registries()
+        .gfx_psos
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    if map.len() >= MAX_METADATA_REGISTRY_ENTRIES {
+        map.clear();
+    }
+    map.insert((host_key(host), pipe_id), meta);
+}
+
+/// Alias a lazy per-topology graphics pipeline variant to an existing variant's metadata.
+pub(crate) fn alias_graphics_pso_variant_if_enabled(
+    host: &Arc<dyn HostGpu>,
+    existing_id: GraphicsPipelineId,
+    new_id: GraphicsPipelineId,
+) {
+    if !is_enabled() {
+        return;
+    }
+    let mut map = registries()
+        .gfx_psos
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(meta) = map.get(&(host_key(host), existing_id)).copied() {
+        map.insert((host_key(host), new_id), meta);
+    }
+}
+
+/// Register a newly created compute pipeline's ordinal while enabled.
+pub(crate) fn register_compute_pso_if_enabled(
+    host: &Arc<dyn HostGpu>,
+    pipe_id: ComputePipelineId,
+    ordinal: Option<u64>,
+) {
+    if !is_enabled() {
+        return;
+    }
+    let mut map = registries()
+        .compute_psos
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    if map.len() >= MAX_METADATA_REGISTRY_ENTRIES {
+        map.clear();
+    }
+    map.insert(
+        (host_key(host), pipe_id),
+        PsoInspectMeta {
+            ordinal,
+            stage: "compute",
+            depth_test: None,
+            depth_write: None,
+            blend0_enabled: None,
+            write_mask0: None,
+        },
+    );
+}
+
+/// Look up the PSO ordinal for a bound compute pipeline (used for skip attribution).
+#[must_use]
+pub(crate) fn lookup_compute_pso_ordinal(
+    host: &Arc<dyn HostGpu>,
+    pipe_id: ComputePipelineId,
+) -> Option<u64> {
+    if !is_capturing() {
+        return None;
+    }
+    registries()
+        .compute_psos
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(host_key(host), pipe_id))
+        .and_then(|m| m.ordinal)
+}
+
+/// Look up the PSO ordinal for a bound graphics pipeline variant (used for skip attribution).
+#[must_use]
+pub(crate) fn lookup_graphics_pso_ordinal(
+    host: &Arc<dyn HostGpu>,
+    pipe_id: GraphicsPipelineId,
+) -> Option<u64> {
+    if !is_capturing() {
+        return None;
+    }
+    registries()
+        .gfx_psos
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(host_key(host), pipe_id))
+        .and_then(|m| m.ordinal)
+}
+
+/// Skip event recorded locally on a `Recording` while `is_capturing()` is true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalSkipEvent {
+    pub(crate) class: &'static str,
+    pub(crate) pso_ordinal: Option<u64>,
+    pub(crate) reason: &'static str,
+    /// 0-based `BeginRenderPass` index within the command list at the time of skip, if in a pass.
+    pub(crate) local_pass_index: Option<u32>,
+}
+
+/// Snapshot of one texture retained strongly from capture time until end-of-frame readback.
+#[derive(Clone)]
+struct CapturedTexture {
+    inner: Arc<ResourceInner>,
+    tex_id: TextureId,
+    format: Format,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+    tracked_state: ResourceState,
+    is_presented: bool,
+    is_depth: bool,
+}
+
+struct ActiveCapture {
+    start_frame: u64,
+    baseline_milestones: GpuExecutionMilestonesSnapshot,
+    next_submission_index: u32,
+    next_pass_ordinal: u32,
+    passes: Vec<PassRecord>,
+    skip_events: Vec<CapturedSkipEvent>,
+    retained_textures: HashMap<TextureId, CapturedTexture>,
+    truncated: bool,
+}
+
+impl ActiveCapture {
+    fn new(start_frame: u64, baseline_milestones: GpuExecutionMilestonesSnapshot) -> Self {
+        Self {
+            start_frame,
+            baseline_milestones,
+            next_submission_index: 0,
+            next_pass_ordinal: 0,
+            passes: Vec::new(),
+            skip_events: Vec::new(),
+            retained_textures: HashMap::new(),
+            truncated: false,
+        }
+    }
+
+    fn retain_texture_inner(
+        &mut self,
+        tex_id: TextureId,
+        inner: &Arc<ResourceInner>,
+        is_presented: bool,
+        is_depth_hint: bool,
+    ) -> Option<TargetRef> {
+        let ResourceHandle::Texture { format, .. } = inner.handle else {
+            return None;
+        };
+        let width = u32::try_from(inner.desc.width).unwrap_or(u32::MAX).max(1);
+        let height = inner.desc.height.max(1);
+        let sample_count = inner.desc.sample_desc.count.max(1);
+        let tracked_state = inner.current_texture_state();
+        let is_depth = is_depth_hint
+            || (inner.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0
+            || format.is_depth();
+
+        if let Some(existing) = self.retained_textures.get_mut(&tex_id) {
+            existing.is_presented |= is_presented;
+            existing.is_depth |= is_depth;
+            existing.tracked_state = tracked_state;
+        } else if self.retained_textures.len() < MAX_RETAINED_TEXTURES {
+            self.retained_textures.insert(
+                tex_id,
+                CapturedTexture {
+                    inner: Arc::clone(inner),
+                    tex_id,
+                    format,
+                    width,
+                    height,
+                    sample_count,
+                    tracked_state,
+                    is_presented,
+                    is_depth,
+                },
+            );
+        } else {
+            self.truncated = true;
+        }
+
+        Some(TargetRef {
+            tex_id: opaque_texture_id(tex_id),
+            width,
+            height,
+            format,
+            state: tracked_state,
+        })
+    }
+
+    fn retain_texture_by_id(
+        &mut self,
+        host: &Arc<dyn HostGpu>,
+        tex_id: TextureId,
+        is_presented: bool,
+        is_depth_hint: bool,
+    ) -> Option<TargetRef> {
+        if let Some(existing) = self.retained_textures.get_mut(&tex_id) {
+            existing.is_presented |= is_presented;
+            existing.is_depth |= is_depth_hint;
+            let state = existing.inner.current_texture_state();
+            existing.tracked_state = state;
+            return Some(TargetRef {
+                tex_id: opaque_texture_id(tex_id),
+                width: existing.width,
+                height: existing.height,
+                format: existing.format,
+                state,
+            });
+        }
+        let weak = registries()
+            .textures
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(host_key(host), tex_id))
+            .cloned()?;
+        let inner = weak.upgrade()?;
+        self.retain_texture_inner(tex_id, &inner, is_presented, is_depth_hint)
+    }
+
+    fn push_pass(&mut self, mut pass: PassRecord) -> Option<u32> {
+        if self.passes.len() >= MAX_CAPTURED_PASSES {
+            self.truncated = true;
+            return None;
+        }
+        let ord = self.next_pass_ordinal;
+        self.next_pass_ordinal = self.next_pass_ordinal.saturating_add(1);
+        pass.pass_ordinal = ord;
+        self.passes.push(pass);
+        Some(ord)
+    }
+
+    fn push_skip_event(&mut self, ev: CapturedSkipEvent) {
+        if self.skip_events.len() >= MAX_CAPTURED_SKIP_EVENTS {
+            self.truncated = true;
+            return;
+        }
+        self.skip_events.push(ev);
+    }
+}
+
+fn push_unique_u64(vec: &mut Vec<u64>, val: u64) {
+    if !vec.contains(&val) {
+        vec.push(val);
+    }
+}
+
+/// Harvest replay operations and local skip events from one submitted command list while
+/// `is_capturing()` is true.
+pub(crate) fn harvest_submitted_command_list(
+    host: &Arc<dyn HostGpu>,
+    ops: &[ReplayOp],
+    local_skips: &[LocalSkipEvent],
+) {
+    if !is_capturing() {
+        return;
+    }
+    let mut cap_guard = ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(cap) = cap_guard.as_mut() else {
+        return;
+    };
+    harvest_into_capture(cap, host, ops, local_skips);
+}
+
+fn harvest_into_capture(
+    cap: &mut ActiveCapture,
+    host: &Arc<dyn HostGpu>,
+    ops: &[ReplayOp],
+    local_skips: &[LocalSkipEvent],
+) {
+    let submission_index = cap.next_submission_index;
+    cap.next_submission_index = cap.next_submission_index.saturating_add(1);
+
+    let views_guard = registries().views.read().unwrap_or_else(|p| p.into_inner());
+    let gfx_psos_guard = registries()
+        .gfx_psos
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
+    let compute_psos_guard = registries()
+        .compute_psos
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
+    let hkey = host_key(host);
+
+    let mut cur_gfx_pso: Option<PsoInspectMeta> = None;
+    let mut cur_compute_pso: Option<PsoInspectMeta> = None;
+    let mut cur_viewport: Option<ViewportSummary> = None;
+    let mut cur_scissor: Option<ScissorSummary> = None;
+    let mut active_pass: Option<PassRecord> = None;
+    let mut local_pass_to_global: Vec<Option<u32>> = Vec::new();
+    let mut cur_local_pass_idx: Option<usize> = None;
+    let mut active_compute_idx: Option<usize> = None;
+
+    let flush_active_pass = |cap: &mut ActiveCapture,
+                             active_pass: &mut Option<PassRecord>,
+                             map: &mut Vec<Option<u32>>,
+                             cur_local_idx: &mut Option<usize>| {
+        if let Some(pass) = active_pass.take() {
+            let global_ord = cap.push_pass(pass);
+            if let Some(li) = cur_local_idx.take()
+                && let Some(slot) = map.get_mut(li)
+            {
+                *slot = global_ord;
+            }
+        }
+    };
+
+    for op in ops {
+        match op {
+            ReplayOp::BindGraphicsPipeline(id) => {
+                cur_gfx_pso = gfx_psos_guard.get(&(hkey, *id)).copied();
+                if let Some(pass) = active_pass.as_mut()
+                    && let Some(pso) = cur_gfx_pso
+                {
+                    pass.pso_ordinal = pso.ordinal;
+                    pass.pso_stage = Some(pso.stage);
+                    pass.depth_test = pso.depth_test;
+                    pass.depth_write = pso.depth_write;
+                    pass.blend0_enabled = pso.blend0_enabled;
+                    pass.write_mask0 = pso.write_mask0;
+                }
+            }
+            ReplayOp::BindComputePipeline(id) => {
+                cur_compute_pso = compute_psos_guard.get(&(hkey, *id)).copied();
+                active_compute_idx = None;
+            }
+            ReplayOp::SetViewports(vps) => {
+                cur_viewport = vps.first().map(|v| ViewportSummary {
+                    x: v.x,
+                    y: v.y,
+                    width: v.width,
+                    height: v.height,
+                    min_depth: v.min_depth,
+                    max_depth: v.max_depth,
+                });
+                if let Some(pass) = active_pass.as_mut() {
+                    pass.viewport = cur_viewport;
+                }
+            }
+            ReplayOp::SetScissors(scs) => {
+                cur_scissor = scs.first().map(|s| ScissorSummary {
+                    x: s.x,
+                    y: s.y,
+                    width: s.width,
+                    height: s.height,
+                });
+                if let Some(pass) = active_pass.as_mut() {
+                    pass.scissor = cur_scissor;
+                }
+            }
+            ReplayOp::BeginRenderPass { colors, depth, .. } => {
+                flush_active_pass(
+                    cap,
+                    &mut active_pass,
+                    &mut local_pass_to_global,
+                    &mut cur_local_pass_idx,
+                );
+                active_compute_idx = None;
+                let mut rtvs = Vec::with_capacity(colors.len());
+                let mut writes = Vec::with_capacity(colors.len() + usize::from(depth.is_some()));
+                for c in colors {
+                    if let Some(vm) = views_guard.get(&(hkey, c.view)) {
+                        if let Some(tref) =
+                            cap.retain_texture_by_id(host, vm.tex_id, false, vm.is_depth)
+                        {
+                            push_unique_u64(&mut writes, tref.tex_id);
+                            rtvs.push(tref);
+                        } else {
+                            let oid = opaque_texture_id(vm.tex_id);
+                            push_unique_u64(&mut writes, oid);
+                            rtvs.push(TargetRef {
+                                tex_id: oid,
+                                width: vm.width,
+                                height: vm.height,
+                                format: vm.format,
+                                state: ResourceState::RenderTarget,
+                            });
+                        }
+                    }
+                }
+                let dsv = depth.and_then(|d| {
+                    let vm = views_guard.get(&(hkey, d.view))?;
+                    if let Some(tref) = cap.retain_texture_by_id(host, vm.tex_id, false, true) {
+                        push_unique_u64(&mut writes, tref.tex_id);
+                        Some(tref)
+                    } else {
+                        let oid = opaque_texture_id(vm.tex_id);
+                        push_unique_u64(&mut writes, oid);
+                        Some(TargetRef {
+                            tex_id: oid,
+                            width: vm.width,
+                            height: vm.height,
+                            format: vm.format,
+                            state: ResourceState::DepthStencilWrite,
+                        })
+                    }
+                });
+                let li = local_pass_to_global.len();
+                local_pass_to_global.push(None);
+                cur_local_pass_idx = Some(li);
+                active_pass = Some(PassRecord {
+                    pass_ordinal: 0,
+                    kind: "graphics_pass",
+                    submission_index,
+                    rtvs,
+                    dsv,
+                    writes,
+                    reads: Vec::new(),
+                    viewport: cur_viewport,
+                    scissor: cur_scissor,
+                    depth_test: cur_gfx_pso.and_then(|p| p.depth_test),
+                    depth_write: cur_gfx_pso.and_then(|p| p.depth_write),
+                    blend0_enabled: cur_gfx_pso.and_then(|p| p.blend0_enabled),
+                    write_mask0: cur_gfx_pso.and_then(|p| p.write_mask0),
+                    pso_ordinal: cur_gfx_pso.and_then(|p| p.ordinal),
+                    pso_stage: cur_gfx_pso.map(|p| p.stage),
+                    draw_count: 0,
+                    indirect_count: 0,
+                    dispatch_count: 0,
+                });
+            }
+            ReplayOp::EndRenderPass => {
+                flush_active_pass(
+                    cap,
+                    &mut active_pass,
+                    &mut local_pass_to_global,
+                    &mut cur_local_pass_idx,
+                );
+            }
+            ReplayOp::Draw(_) | ReplayOp::DrawIndexed(_) | ReplayOp::DrawMeshTasks(_) => {
+                if let Some(pass) = active_pass.as_mut() {
+                    pass.draw_count = pass.draw_count.saturating_add(1);
+                }
+            }
+            ReplayOp::DrawIndirect(_)
+            | ReplayOp::DrawIndexedIndirect(_)
+            | ReplayOp::DrawMeshTasksIndirect(_) => {
+                if let Some(pass) = active_pass.as_mut() {
+                    pass.indirect_count = pass.indirect_count.saturating_add(1);
+                }
+            }
+            ReplayOp::Dispatch(_) => {
+                flush_active_pass(
+                    cap,
+                    &mut active_pass,
+                    &mut local_pass_to_global,
+                    &mut cur_local_pass_idx,
+                );
+                if let Some(idx) = active_compute_idx
+                    && let Some(pass) = cap.passes.get_mut(idx)
+                {
+                    pass.dispatch_count = pass.dispatch_count.saturating_add(1);
+                } else {
+                    let ord = cap.push_pass(PassRecord {
+                        pass_ordinal: 0,
+                        kind: "compute",
+                        submission_index,
+                        rtvs: Vec::new(),
+                        dsv: None,
+                        writes: Vec::new(),
+                        reads: Vec::new(),
+                        viewport: None,
+                        scissor: None,
+                        depth_test: None,
+                        depth_write: None,
+                        blend0_enabled: None,
+                        write_mask0: None,
+                        pso_ordinal: cur_compute_pso.and_then(|p| p.ordinal),
+                        pso_stage: cur_compute_pso.map(|p| p.stage).or(Some("compute")),
+                        draw_count: 0,
+                        indirect_count: 0,
+                        dispatch_count: 1,
+                    });
+                    active_compute_idx = ord.map(|_| cap.passes.len() - 1);
+                }
+            }
+            ReplayOp::DispatchIndirect(_) | ReplayOp::DispatchIndirectEx(_) => {
+                flush_active_pass(
+                    cap,
+                    &mut active_pass,
+                    &mut local_pass_to_global,
+                    &mut cur_local_pass_idx,
+                );
+                let _ = cap.push_pass(PassRecord {
+                    pass_ordinal: 0,
+                    kind: "compute",
+                    submission_index,
+                    rtvs: Vec::new(),
+                    dsv: None,
+                    writes: Vec::new(),
+                    reads: Vec::new(),
+                    viewport: None,
+                    scissor: None,
+                    depth_test: None,
+                    depth_write: None,
+                    blend0_enabled: None,
+                    write_mask0: None,
+                    pso_ordinal: cur_compute_pso.and_then(|p| p.ordinal),
+                    pso_stage: cur_compute_pso.map(|p| p.stage).or(Some("compute")),
+                    draw_count: 0,
+                    indirect_count: 1,
+                    dispatch_count: 0,
+                });
+                active_compute_idx = None;
+            }
+            ReplayOp::ClearColorTexture { texture, .. } => {
+                flush_active_pass(
+                    cap,
+                    &mut active_pass,
+                    &mut local_pass_to_global,
+                    &mut cur_local_pass_idx,
+                );
+                active_compute_idx = None;
+                let mut writes = Vec::new();
+                if let Some(tref) = cap.retain_texture_by_id(host, *texture, false, false) {
+                    writes.push(tref.tex_id);
+                } else {
+                    writes.push(opaque_texture_id(*texture));
+                }
+                let _ = cap.push_pass(PassRecord {
+                    pass_ordinal: 0,
+                    kind: "clear",
+                    submission_index,
+                    rtvs: Vec::new(),
+                    dsv: None,
+                    writes,
+                    reads: Vec::new(),
+                    viewport: None,
+                    scissor: None,
+                    depth_test: None,
+                    depth_write: None,
+                    blend0_enabled: None,
+                    write_mask0: None,
+                    pso_ordinal: None,
+                    pso_stage: None,
+                    draw_count: 0,
+                    indirect_count: 0,
+                    dispatch_count: 0,
+                });
+            }
+            ReplayOp::ClearRenderTarget { view, .. } => {
+                active_compute_idx = None;
+                if let Some(vm) = views_guard.get(&(hkey, *view)) {
+                    let tref = cap.retain_texture_by_id(host, vm.tex_id, false, false);
+                    let oid = tref
+                        .as_ref()
+                        .map_or_else(|| opaque_texture_id(vm.tex_id), |t| t.tex_id);
+                    if let Some(pass) = active_pass.as_mut() {
+                        push_unique_u64(&mut pass.writes, oid);
+                    } else {
+                        let _ = cap.push_pass(PassRecord {
+                            pass_ordinal: 0,
+                            kind: "clear",
+                            submission_index,
+                            rtvs: tref.into_iter().collect(),
+                            dsv: None,
+                            writes: vec![oid],
+                            reads: Vec::new(),
+                            viewport: None,
+                            scissor: None,
+                            depth_test: None,
+                            depth_write: None,
+                            blend0_enabled: None,
+                            write_mask0: None,
+                            pso_ordinal: None,
+                            pso_stage: None,
+                            draw_count: 0,
+                            indirect_count: 0,
+                            dispatch_count: 0,
+                        });
+                    }
+                }
+            }
+            ReplayOp::ClearDepthStencil { view, .. }
+            | ReplayOp::ClearDepthStencilPlanes { view, .. } => {
+                active_compute_idx = None;
+                if let Some(vm) = views_guard.get(&(hkey, *view)) {
+                    let tref = cap.retain_texture_by_id(host, vm.tex_id, false, true);
+                    let oid = tref
+                        .as_ref()
+                        .map_or_else(|| opaque_texture_id(vm.tex_id), |t| t.tex_id);
+                    if let Some(pass) = active_pass.as_mut() {
+                        push_unique_u64(&mut pass.writes, oid);
+                    } else {
+                        let _ = cap.push_pass(PassRecord {
+                            pass_ordinal: 0,
+                            kind: "clear",
+                            submission_index,
+                            rtvs: Vec::new(),
+                            dsv: tref,
+                            writes: vec![oid],
+                            reads: Vec::new(),
+                            viewport: None,
+                            scissor: None,
+                            depth_test: None,
+                            depth_write: None,
+                            blend0_enabled: None,
+                            write_mask0: None,
+                            pso_ordinal: None,
+                            pso_stage: None,
+                            draw_count: 0,
+                            indirect_count: 0,
+                            dispatch_count: 0,
+                        });
+                    }
+                }
+            }
+            ReplayOp::CopyTexture(copy) => {
+                flush_active_pass(
+                    cap,
+                    &mut active_pass,
+                    &mut local_pass_to_global,
+                    &mut cur_local_pass_idx,
+                );
+                active_compute_idx = None;
+                let src_oid = cap
+                    .retain_texture_by_id(host, copy.src.texture, false, false)
+                    .map_or_else(|| opaque_texture_id(copy.src.texture), |t| t.tex_id);
+                let dst_oid = cap
+                    .retain_texture_by_id(host, copy.dst.texture, false, false)
+                    .map_or_else(|| opaque_texture_id(copy.dst.texture), |t| t.tex_id);
+                let _ = cap.push_pass(PassRecord {
+                    pass_ordinal: 0,
+                    kind: "copy",
+                    submission_index,
+                    rtvs: Vec::new(),
+                    dsv: None,
+                    writes: vec![dst_oid],
+                    reads: vec![src_oid],
+                    viewport: None,
+                    scissor: None,
+                    depth_test: None,
+                    depth_write: None,
+                    blend0_enabled: None,
+                    write_mask0: None,
+                    pso_ordinal: None,
+                    pso_stage: None,
+                    draw_count: 0,
+                    indirect_count: 0,
+                    dispatch_count: 0,
+                });
+            }
+            ReplayOp::ResolveTexture(resolve) => {
+                flush_active_pass(
+                    cap,
+                    &mut active_pass,
+                    &mut local_pass_to_global,
+                    &mut cur_local_pass_idx,
+                );
+                active_compute_idx = None;
+                let src_oid = cap
+                    .retain_texture_by_id(host, resolve.src.texture, false, false)
+                    .map_or_else(|| opaque_texture_id(resolve.src.texture), |t| t.tex_id);
+                let dst_oid = cap
+                    .retain_texture_by_id(host, resolve.dst.texture, false, false)
+                    .map_or_else(|| opaque_texture_id(resolve.dst.texture), |t| t.tex_id);
+                let _ = cap.push_pass(PassRecord {
+                    pass_ordinal: 0,
+                    kind: "copy",
+                    submission_index,
+                    rtvs: Vec::new(),
+                    dsv: None,
+                    writes: vec![dst_oid],
+                    reads: vec![src_oid],
+                    viewport: None,
+                    scissor: None,
+                    depth_test: None,
+                    depth_write: None,
+                    blend0_enabled: None,
+                    write_mask0: None,
+                    pso_ordinal: None,
+                    pso_stage: None,
+                    draw_count: 0,
+                    indirect_count: 0,
+                    dispatch_count: 0,
+                });
+            }
+            ReplayOp::CopyBufferToTexture(copy) => {
+                flush_active_pass(
+                    cap,
+                    &mut active_pass,
+                    &mut local_pass_to_global,
+                    &mut cur_local_pass_idx,
+                );
+                active_compute_idx = None;
+                let dst_oid = cap
+                    .retain_texture_by_id(host, copy.texture.texture, false, false)
+                    .map_or_else(|| opaque_texture_id(copy.texture.texture), |t| t.tex_id);
+                let _ = cap.push_pass(PassRecord {
+                    pass_ordinal: 0,
+                    kind: "copy",
+                    submission_index,
+                    rtvs: Vec::new(),
+                    dsv: None,
+                    writes: vec![dst_oid],
+                    reads: Vec::new(),
+                    viewport: None,
+                    scissor: None,
+                    depth_test: None,
+                    depth_write: None,
+                    blend0_enabled: None,
+                    write_mask0: None,
+                    pso_ordinal: None,
+                    pso_stage: None,
+                    draw_count: 0,
+                    indirect_count: 0,
+                    dispatch_count: 0,
+                });
+            }
+            ReplayOp::CopyTextureToBuffer(copy) => {
+                flush_active_pass(
+                    cap,
+                    &mut active_pass,
+                    &mut local_pass_to_global,
+                    &mut cur_local_pass_idx,
+                );
+                active_compute_idx = None;
+                let src_oid = cap
+                    .retain_texture_by_id(host, copy.texture.texture, false, false)
+                    .map_or_else(|| opaque_texture_id(copy.texture.texture), |t| t.tex_id);
+                let _ = cap.push_pass(PassRecord {
+                    pass_ordinal: 0,
+                    kind: "copy",
+                    submission_index,
+                    rtvs: Vec::new(),
+                    dsv: None,
+                    writes: Vec::new(),
+                    reads: vec![src_oid],
+                    viewport: None,
+                    scissor: None,
+                    depth_test: None,
+                    depth_write: None,
+                    blend0_enabled: None,
+                    write_mask0: None,
+                    pso_ordinal: None,
+                    pso_stage: None,
+                    draw_count: 0,
+                    indirect_count: 0,
+                    dispatch_count: 0,
+                });
+            }
+            _ => {}
+        }
+    }
+    flush_active_pass(
+        cap,
+        &mut active_pass,
+        &mut local_pass_to_global,
+        &mut cur_local_pass_idx,
+    );
+
+    for skip in local_skips {
+        let enclosing_pass_ordinal = skip
+            .local_pass_index
+            .and_then(|li| local_pass_to_global.get(li as usize).copied().flatten());
+        cap.push_skip_event(CapturedSkipEvent {
+            class: skip.class,
+            pso_ordinal: skip.pso_ordinal,
+            reason: skip.reason,
+            enclosing_pass_ordinal,
+        });
+    }
+}
+
+fn target_role(t: &CapturedTexture) -> &'static str {
+    if t.is_presented {
+        "presented"
+    } else if t.is_depth {
+        "depth"
+    } else if matches!(
+        inspect_format_spec(t.format).map(|s| s.class),
+        Some(FormatClass::HdrFloat)
+    ) {
+        "hdr_color"
+    } else {
+        "color"
+    }
+}
+
+fn png_priority_key(t: &CapturedTexture) -> (u8, std::cmp::Reverse<u64>, u64) {
+    let tier = if t.is_presented {
+        0
+    } else if t.is_depth {
+        1
+    } else if matches!(
+        inspect_format_spec(t.format).map(|s| s.class),
+        Some(FormatClass::HdrFloat)
+    ) {
+        2
+    } else {
+        3
+    };
+    let area = u64::from(t.width).saturating_mul(u64::from(t.height));
+    (tier, std::cmp::Reverse(area), opaque_texture_id(t.tex_id))
+}
+
+fn classify_copy_error(err: &gantry_host_api::GpuError) -> &'static str {
+    match err {
+        gantry_host_api::GpuError::InvalidArgument(msg) if msg.contains("not a copy source") => {
+            "not_copy_source"
+        }
+        gantry_host_api::GpuError::InvalidArgument(msg) if msg.contains("one sample") => "msaa",
+        gantry_host_api::GpuError::InvalidArgument(msg) if msg.contains("aspect") => {
+            "unsupported_depth_aspect"
+        }
+        gantry_host_api::GpuError::Unsupported(msg) => msg,
+        gantry_host_api::GpuError::OutOfMemory => "out_of_memory",
+        gantry_host_api::GpuError::DeviceLost => "device_lost",
+        _ => "copy_failed",
+    }
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+    let tmp_name = path
+        .file_name()
+        .map(|n| format!("{}.tmp", n.to_string_lossy()))
+        .ok_or("invalid_filename")?;
+    let tmp_path = path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, bytes).map_err(|_| "write_tmp_failed")?;
+    if std::fs::rename(&tmp_path, path).is_err() {
+        // Windows rename may fail when destination already exists; fall back to replace.
+        let _ = std::fs::remove_file(path);
+        if std::fs::rename(&tmp_path, path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("rename_failed");
+        }
+    }
+    Ok(())
+}
+
+/// Core end-of-frame capture finalization running strictly outside any active render pass.
+fn finalize_capture(
+    host: &Arc<dyn HostGpu>,
+    config: &FrameInspectConfig,
+    mut cap: ActiveCapture,
+    end_frame: u64,
+    presented_tex: Option<&Arc<ResourceInner>>,
+) -> FrameInspectReport {
+    let end_milestones = crate::trace::snapshot_gpu_execution_milestones();
+    let skip_deltas = compute_skip_counter_deltas(cap.baseline_milestones, end_milestones);
+
+    if let Some(inner) = presented_tex
+        && let ResourceHandle::Texture { id, .. } = inner.handle
+    {
+        let submission_index = cap.next_submission_index;
+        let tref = cap.retain_texture_inner(id, inner, true, false);
+        let oid = tref
+            .as_ref()
+            .map_or_else(|| opaque_texture_id(id), |t| t.tex_id);
+        let _ = cap.push_pass(PassRecord {
+            pass_ordinal: 0,
+            kind: "present",
+            submission_index,
+            rtvs: Vec::new(),
+            dsv: None,
+            writes: Vec::new(),
+            reads: vec![oid],
+            viewport: None,
+            scissor: None,
+            depth_test: None,
+            depth_write: None,
+            blend0_enabled: None,
+            write_mask0: None,
+            pso_ordinal: None,
+            pso_stage: None,
+            draw_count: 0,
+            indirect_count: 0,
+            dispatch_count: 0,
+        });
+    }
+
+    let graph = build_producer_consumer_graph(&cap.passes);
+
+    // Order targets deterministically: presented -> depth -> largest HDR -> largest color.
+    let mut ordered: Vec<CapturedTexture> = cap.retained_textures.into_values().collect();
+    ordered.sort_by_key(png_priority_key);
+
+    let out_dir = Path::new(&config.out_dir);
+    let dir_ok = std::fs::create_dir_all(out_dir).is_ok();
+    let mut readback = StagingReadback::new(Arc::clone(host)).ok();
+    let mut bytes_used: u64 = 0;
+    let mut png_written: usize = 0;
+    let mut png_attempted_ids: HashSet<TextureId> = HashSet::new();
+    let mut reports: Vec<TargetReport> = Vec::with_capacity(ordered.len());
+
+    // Tier 1: sample 16x16 clamped diagnostic patches for every target texture.
+    for target in &ordered {
+        let oid = opaque_texture_id(target.tex_id);
+        let role = target_role(target);
+        let cur_state = target.inner.current_texture_state();
+
+        if target.inner.desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+            reports.push(TargetReport {
+                tex_id: oid,
+                role,
+                width: target.width,
+                height: target.height,
+                sample_count: target.sample_count,
+                format: target.format,
+                tracked_state: cur_state,
+                skip_reason: Some("not_2d_texture"),
+                patches: Vec::new(),
+                depth_summary: None,
+                png_file: None,
+                png_skip_reason: Some("not_2d_texture"),
+            });
+            continue;
+        }
+        if target.sample_count > 1 {
+            reports.push(TargetReport {
+                tex_id: oid,
+                role,
+                width: target.width,
+                height: target.height,
+                sample_count: target.sample_count,
+                format: target.format,
+                tracked_state: cur_state,
+                skip_reason: Some("msaa"),
+                patches: Vec::new(),
+                depth_summary: None,
+                png_file: None,
+                png_skip_reason: Some("msaa"),
+            });
+            continue;
+        }
+        let Some(spec) = inspect_format_spec(target.format) else {
+            reports.push(TargetReport {
+                tex_id: oid,
+                role,
+                width: target.width,
+                height: target.height,
+                sample_count: target.sample_count,
+                format: target.format,
+                tracked_state: cur_state,
+                skip_reason: Some("unsupported_format"),
+                patches: Vec::new(),
+                depth_summary: None,
+                png_file: None,
+                png_skip_reason: Some("unsupported_format"),
+            });
+            continue;
+        };
+
+        let mut patches = Vec::with_capacity(4);
+        let mut depth_patches = Vec::new();
+        let mut target_skip_reason: Option<&'static str> = None;
+
+        for region in sample_patch_regions(target.width, target.height) {
+            let Ok((_, _, slice_pitch)) = compute_readback_layout(
+                region.extent.width,
+                region.extent.height,
+                spec.bytes_per_texel,
+            ) else {
+                patches.push(PatchSampleReport {
+                    name: region.name,
+                    offset: [region.offset.x, region.offset.y],
+                    extent: [region.extent.width, region.extent.height],
+                    stats: None,
+                    skip_reason: Some("layout_overflow"),
+                });
+                continue;
+            };
+            if bytes_used.saturating_add(slice_pitch) > config.max_bytes {
+                patches.push(PatchSampleReport {
+                    name: region.name,
+                    offset: [region.offset.x, region.offset.y],
+                    extent: [region.extent.width, region.extent.height],
+                    stats: None,
+                    skip_reason: Some("budget_exceeded"),
+                });
+                continue;
+            }
+            let Some(rb) = readback.as_mut() else {
+                target_skip_reason = Some("readback_init_failed");
+                patches.push(PatchSampleReport {
+                    name: region.name,
+                    offset: [region.offset.x, region.offset.y],
+                    extent: [region.extent.width, region.extent.height],
+                    stats: None,
+                    skip_reason: Some("readback_init_failed"),
+                });
+                continue;
+            };
+
+            let state_now = target.inner.current_texture_state();
+            match rb.readback_subrect_raw(
+                target.tex_id,
+                region.offset,
+                region.extent,
+                target.format,
+                spec.bytes_per_texel,
+                spec.aspect,
+                state_now,
+            ) {
+                Ok((raw, row_pitch)) => {
+                    bytes_used = bytes_used.saturating_add(slice_pitch);
+                    if state_now == ResourceState::Undefined {
+                        target
+                            .inner
+                            .set_tracked_texture_state(ResourceState::Common);
+                    }
+                    match decode_region_stats(
+                        &raw,
+                        region.extent.width,
+                        region.extent.height,
+                        row_pitch as usize,
+                        target.format,
+                    ) {
+                        Ok(stats) => {
+                            if let DecodedStats::Depth(ref ds) = stats {
+                                depth_patches.push(ds.clone());
+                            }
+                            patches.push(PatchSampleReport {
+                                name: region.name,
+                                offset: [region.offset.x, region.offset.y],
+                                extent: [region.extent.width, region.extent.height],
+                                stats: Some(stats),
+                                skip_reason: None,
+                            });
+                        }
+                        Err(reason) => {
+                            patches.push(PatchSampleReport {
+                                name: region.name,
+                                offset: [region.offset.x, region.offset.y],
+                                extent: [region.extent.width, region.extent.height],
+                                stats: None,
+                                skip_reason: Some(reason),
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    let reason = classify_copy_error(&err);
+                    target_skip_reason = Some(reason);
+                    patches.push(PatchSampleReport {
+                        name: region.name,
+                        offset: [region.offset.x, region.offset.y],
+                        extent: [region.extent.width, region.extent.height],
+                        stats: None,
+                        skip_reason: Some(reason),
+                    });
+                    // Stop probing additional patches on a texture rejected for usage/MSAA/aspect.
+                    break;
+                }
+            }
+        }
+
+        let depth_refs: Vec<_> = depth_patches.iter().collect();
+        let depth_summary = merge_depth_stats(&depth_refs);
+
+        reports.push(TargetReport {
+            tex_id: oid,
+            role,
+            width: target.width,
+            height: target.height,
+            sample_count: target.sample_count,
+            format: target.format,
+            tracked_state: target.inner.current_texture_state(),
+            skip_reason: target_skip_reason,
+            patches,
+            depth_summary,
+            png_file: None,
+            png_skip_reason: None,
+        });
+    }
+
+    // Tier 2: selective full-resolution PNG exports strictly bounded by `max_bytes` and `png_targets`.
+    for (idx, target) in ordered.iter().enumerate() {
+        let rep = &mut reports[idx];
+        if rep.skip_reason.is_some() {
+            if rep.png_skip_reason.is_none() {
+                rep.png_skip_reason = rep.skip_reason;
+            }
+            continue;
+        }
+        if !dir_ok {
+            rep.png_skip_reason = Some("out_dir_unavailable");
+            continue;
+        }
+        if png_written >= config.png_targets {
+            rep.png_skip_reason = Some("png_target_limit");
+            continue;
+        }
+        if !png_attempted_ids.insert(target.tex_id) {
+            continue;
+        }
+        let Some(spec) = inspect_format_spec(target.format) else {
+            rep.png_skip_reason = Some("unsupported_format");
+            continue;
+        };
+        let Ok((_, _, full_slice_pitch)) =
+            compute_readback_layout(target.width, target.height, spec.bytes_per_texel)
+        else {
+            rep.png_skip_reason = Some("layout_overflow");
+            continue;
+        };
+        let Some(est_png_bytes) =
+            estimate_rgba_png_bytes(target.width as usize, target.height as usize)
+        else {
+            rep.png_skip_reason = Some("png_size_overflow");
+            continue;
+        };
+        let total_needed = full_slice_pitch.saturating_add(est_png_bytes);
+        if bytes_used.saturating_add(total_needed) > config.max_bytes {
+            rep.png_skip_reason = Some("budget_exceeded");
+            continue;
+        }
+        let Some(rb) = readback.as_mut() else {
+            rep.png_skip_reason = Some("readback_init_failed");
+            continue;
+        };
+        let state_now = target.inner.current_texture_state();
+        let extent = gantry_host_api::command::Extent3::new(target.width, target.height, 1);
+        match rb.readback_subrect_raw(
+            target.tex_id,
+            Offset3::ZERO,
+            extent,
+            target.format,
+            spec.bytes_per_texel,
+            spec.aspect,
+            state_now,
+        ) {
+            Ok((raw, row_pitch)) => {
+                bytes_used = bytes_used.saturating_add(full_slice_pitch);
+                if state_now == ResourceState::Undefined {
+                    target
+                        .inner
+                        .set_tracked_texture_state(ResourceState::Common);
+                    rep.tracked_state = ResourceState::Common;
+                }
+                let depth_range = if spec.class == FormatClass::Depth {
+                    if let Ok(DecodedStats::Depth(full_depth)) = decode_region_stats(
+                        &raw,
+                        target.width,
+                        target.height,
+                        row_pitch as usize,
+                        target.format,
+                    ) {
+                        let range = (full_depth.min_depth, full_depth.max_depth);
+                        rep.depth_summary = Some(full_depth);
+                        Some(range)
+                    } else {
+                        rep.depth_summary
+                            .as_ref()
+                            .map(|d| (d.min_depth, d.max_depth))
+                    }
+                } else {
+                    None
+                };
+
+                let rgba = match convert_raw_to_export_rgba8(
+                    &raw,
+                    target.width,
+                    target.height,
+                    row_pitch as usize,
+                    target.format,
+                    depth_range,
+                ) {
+                    Ok(buf) => buf,
+                    Err(reason) => {
+                        rep.png_skip_reason = Some(reason);
+                        continue;
+                    }
+                };
+                let png_bytes =
+                    match encode_rgba_png(target.width as usize, target.height as usize, &rgba) {
+                        Ok(buf) => buf,
+                        Err(reason) => {
+                            rep.png_skip_reason = Some(reason);
+                            continue;
+                        }
+                    };
+                let png_len = png_bytes.len() as u64;
+                if bytes_used.saturating_add(png_len) > config.max_bytes {
+                    rep.png_skip_reason = Some("budget_exceeded");
+                    continue;
+                }
+                let filename = format!(
+                    "target_{:02}_{}_tex{}_{}.png",
+                    png_written,
+                    rep.role,
+                    rep.tex_id,
+                    format_token(target.format)
+                );
+                let out_path = out_dir.join(&filename);
+                match write_file_atomic(&out_path, &png_bytes) {
+                    Ok(()) => {
+                        bytes_used = bytes_used.saturating_add(png_len);
+                        png_written += 1;
+                        rep.png_file = Some(filename);
+                    }
+                    Err(reason) => {
+                        rep.png_skip_reason = Some(reason);
+                    }
+                }
+            }
+            Err(err) => {
+                rep.png_skip_reason = Some(classify_copy_error(&err));
+            }
+        }
+    }
+
+    drop(readback);
+
+    let report = FrameInspectReport {
+        start_frame: cap.start_frame,
+        end_frame,
+        truncated: cap.truncated,
+        bytes_used,
+        max_bytes: config.max_bytes,
+        png_targets_limit: config.png_targets,
+        png_exports_written: png_written,
+        skip_deltas,
+        skip_events: cap.skip_events,
+        passes: cap.passes,
+        graph,
+        targets: reports,
+    };
+
+    if dir_ok {
+        let json = serialize_report_json(&report);
+        let _ = write_file_atomic(&out_dir.join("frame_inspect.json"), json.as_bytes());
+    }
+
+    if let Some(regs) = REGISTRIES.get() {
+        regs.clear();
+    }
+    report
+}
+
+fn emit_inspect_line(line: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+/// Shared present-boundary hook invoked alongside `renderdoc::notify_frame_presented` in both
+/// `CommandQueueState::present_resource` and DXGI `swap_chain_present`.
+///
+/// Fast path when `Off` or `Done` is a single relaxed atomic load.
+#[inline]
+pub(crate) fn notify_frame_presented(
+    host: &Arc<dyn HostGpu>,
+    frame_index: u64,
+    presented_tex: Option<&Arc<ResourceInner>>,
+    sink: Option<&FrameSink>,
+) {
+    let p = PHASE.load(Ordering::Relaxed);
+    if p == PHASE_OFF || p == PHASE_DONE {
+        return;
+    }
+    let Some(config) = inspect_config() else {
+        return;
+    };
+    on_frame_presented(host, config, frame_index, presented_tex, sink);
+}
+
+fn on_frame_presented(
+    host: &Arc<dyn HostGpu>,
+    config: &FrameInspectConfig,
+    frame_index: u64,
+    presented_tex: Option<&Arc<ResourceInner>>,
+    sink: Option<&FrameSink>,
+) {
+    let op_guard = INSPECT_OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let action = {
+        let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        st.step(frame_index, config, || {
+            config
+                .trigger_file
+                .as_deref()
+                .is_some_and(consume_trigger_file)
+        })
+    };
+    match action {
+        MachineAction::None => {}
+        MachineAction::Start { frame_index } => {
+            let baseline = crate::trace::snapshot_gpu_execution_milestones();
+            *ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(ActiveCapture::new(frame_index.saturating_add(1), baseline));
+            PHASE.store(PHASE_CAPTURING, Ordering::Release);
+            drop(op_guard);
+            emit_inspect_line(&format!(
+                "[nyxia-d3d12] frame_inspect action=start frame_index={frame_index}"
+            ));
+        }
+        MachineAction::Finish {
+            start_frame: _,
+            end_frame,
+        } => {
+            PHASE.store(PHASE_DONE, Ordering::Release);
+            let cap = ACTIVE_CAPTURE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(cap) = cap {
+                let report = finalize_capture(host, config, cap, end_frame, presented_tex);
+                drop(op_guard);
+                emit_inspect_line(&format!(
+                    "[nyxia-d3d12] frame_inspect action=done start_frame={} end_frame={} passes={} targets={} pngs={} bytes_used={} max_bytes={} truncated={}",
+                    report.start_frame,
+                    report.end_frame,
+                    report.passes.len(),
+                    report.targets.len(),
+                    report.png_exports_written,
+                    report.bytes_used,
+                    report.max_bytes,
+                    report.truncated,
+                ));
+            } else {
+                drop(op_guard);
+            }
+            if config.exit_after_capture
+                && let Some(s) = sink
+            {
+                s.request_stop();
+            }
+        }
+    }
+}
