@@ -15,7 +15,10 @@ mod crc32c;
 mod szvd_pipeline;
 
 pub use adapter::{RawImageAdapter, XvdAdapter};
-pub use chunk_cache::{ChunkCacheStats, DEFAULT_CHUNK_CACHE_BYTES};
+pub use chunk_cache::{
+    ChunkCacheStats, DEFAULT_CHUNK_CACHE_BYTES, MAX_ENV_CHUNK_CACHE_MB, default_chunk_cache_bytes,
+    default_fast_read, parse_chunk_cache_bytes_env, parse_fast_read_env,
+};
 pub use error::{VfsError, VfsResult};
 pub use layered::LayeredVfs;
 pub use loose::LooseDirVfs;

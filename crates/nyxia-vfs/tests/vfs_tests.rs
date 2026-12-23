@@ -910,3 +910,94 @@ fn delta_parent_ref_reads_hit_base_chunk_cache() {
     assert_eq!(base_stats.decompressions, 1);
     assert_eq!(base_stats.hits, 3);
 }
+
+#[test]
+fn fast_read_matches_verified_read_and_verify_still_rejects_corrupt_chunk() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let tmp = TempDir::new("fast-read");
+    let src = tmp.path().join("src");
+    let archive = tmp.path().join("mixed.szvd");
+    fs::create_dir_all(&src).unwrap();
+
+    let chunk_bytes = 64 * 1024;
+    let zstd_data = deterministic_bytes(chunk_bytes * 2 + 123, 707);
+    let zero_data = vec![0u8; chunk_bytes];
+    // High-entropy pseudo-random bytes so the packer stores a Raw chunk.
+    let mut raw_data = vec![0u8; chunk_bytes];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for b in &mut raw_data {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *b = (state >> 24) as u8;
+    }
+
+    fs::write(src.join("zstd.bin"), &zstd_data).unwrap();
+    fs::write(src.join("zero.bin"), &zero_data).unwrap();
+    fs::write(src.join("raw.bin"), &raw_data).unwrap();
+
+    let opts = SzvdOptions::default().with_chunk_kib(64).unwrap();
+    let info = SzvdWriter::pack_dir(&src, &archive, opts).unwrap();
+    assert!(info.zstd_chunks >= 1);
+    assert!(info.zero_chunks >= 1);
+    assert!(info.raw_chunks >= 1);
+
+    let verified = SzvdReader::open_with_cache_bytes(&archive, 0).unwrap();
+    let fast = SzvdReader::open_with_options(&archive, 0, true).unwrap();
+    assert!(!verified.fast_read_enabled());
+    assert!(fast.fast_read_enabled());
+
+    for (name, expected) in [
+        ("zstd.bin", &zstd_data),
+        ("zero.bin", &zero_data),
+        ("raw.bin", &raw_data),
+    ] {
+        let hv = verified.open(name).unwrap();
+        let hf = fast.open(name).unwrap();
+        let mut bv = vec![0u8; expected.len()];
+        let mut bf = vec![0u8; expected.len()];
+        assert_eq!(verified.read_at(&hv, 0, &mut bv).unwrap(), expected.len());
+        assert_eq!(fast.read_at(&hf, 0, &mut bf).unwrap(), expected.len());
+        assert_eq!(&bv, expected, "{name} verified mismatch");
+        assert_eq!(&bf, expected, "{name} fast-read mismatch");
+    }
+
+    // Flip one byte inside the Raw chunk payload.
+    let raw_chunks = verified.file_chunks("raw.bin").unwrap();
+    assert_eq!(raw_chunks[0].kind, nyxia_vfs::ChunkKind::Raw);
+    let corrupt_off = raw_chunks[0].phys_offset + 128;
+    {
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&archive)
+            .unwrap();
+        f.seek(SeekFrom::Start(corrupt_off)).unwrap();
+        f.write_all(&[raw_data[128] ^ 0xA5]).unwrap();
+    }
+
+    // Default verifying reader rejects the flipped Raw chunk on read_at.
+    let verified_after = SzvdReader::open_with_cache_bytes(&archive, 0).unwrap();
+    let hv = verified_after.open("raw.bin").unwrap();
+    let mut buf = vec![0u8; raw_data.len()];
+    assert!(matches!(
+        verified_after.read_at(&hv, 0, &mut buf),
+        Err(VfsError::IntegrityMismatch(_))
+    ));
+
+    // Fast-read skips per-chunk BLAKE3 on read_at (returns the flipped byte),
+    // but verify() MUST still hash every chunk and reject the corruption.
+    let fast_after = SzvdReader::open_fast_read(&archive).unwrap();
+    let hf = fast_after.open("raw.bin").unwrap();
+    let mut fast_buf = vec![0u8; raw_data.len()];
+    assert_eq!(
+        fast_after.read_at(&hf, 0, &mut fast_buf).unwrap(),
+        raw_data.len()
+    );
+    assert_eq!(fast_buf[128], raw_data[128] ^ 0xA5);
+    assert!(matches!(
+        fast_after.verify(),
+        Err(VfsError::IntegrityMismatch(_))
+    ));
+}

@@ -655,10 +655,20 @@ where
                     .with_context(|| format!("open loose directory {}", path.display()))?,
             )
         } else {
-            Arc::new(
-                SzvdReader::open(&path)
-                    .with_context(|| format!("open .szvd archive {}", path.display()))?,
+            let fast_read = nyxia_vfs::default_fast_read();
+            let reader = SzvdReader::open_with_options(
+                &path,
+                nyxia_vfs::default_chunk_cache_bytes(),
+                fast_read,
             )
+            .with_context(|| format!("open .szvd archive {}", path.display()))?;
+            if fast_read {
+                push_log(
+                    logs,
+                    "SZVD fast-read enabled via NYXIA_VFS_FAST_READ (per-chunk BLAKE3 skipped on cache-miss reads; verify still hashes all chunks)",
+                );
+            }
+            Arc::new(reader)
         };
         Arc::new(LayeredVfs::new(vec![layer])?)
     } else {
