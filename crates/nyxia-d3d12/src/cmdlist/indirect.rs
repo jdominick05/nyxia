@@ -8,6 +8,7 @@ use gantry_host_api::command::{DispatchArgs, IndirectArgs};
 use gantry_host_api::resource::{BufferUsage, GpuAddress};
 use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu};
 
+use super::recording::BoundGraphicsPso;
 use crate::command_signature::{
     ID3D12CommandSignature, IndirectArgumentDesc, XBOX_EXT_105_ARGS_BYTES,
     is_live_command_signature,
@@ -258,6 +259,9 @@ fn execute_single_arg_graphics(
     }
     if let Some(info) = rec.unavailable_graphics_pso {
         record_unavailable_pso_draw_skipped();
+        if terminal == IndirectArgumentDesc::DispatchMesh {
+            crate::trace::record_mesh_draw_skipped();
+        }
         trace_unavailable_pso_skipped("indirect_draw", info.ordinal, info.stage, info.reason);
         if crate::frame_inspect::is_capturing() {
             rec.record_frame_inspect_skip("unavailable_pso_draws", info.ordinal, info.reason);
@@ -265,6 +269,9 @@ fn execute_single_arg_graphics(
         return;
     }
     if rec.graphics_pso.is_none() {
+        if terminal == IndirectArgumentDesc::DispatchMesh {
+            crate::trace::record_mesh_draw_skipped();
+        }
         reject_indirect(
             action_kind,
             "no_graphics_pipeline",
@@ -277,7 +284,10 @@ fn execute_single_arg_graphics(
         let op = match terminal {
             IndirectArgumentDesc::Draw => "indirect_draw",
             IndirectArgumentDesc::DrawIndexed => "indirect_draw_indexed",
-            IndirectArgumentDesc::DispatchMesh => "indirect_dispatch_mesh",
+            IndirectArgumentDesc::DispatchMesh => {
+                crate::trace::record_mesh_draw_skipped();
+                "indirect_dispatch_mesh"
+            }
             _ => "indirect_draw",
         };
         record_inline_va_draw_skipped();
@@ -301,7 +311,10 @@ fn execute_single_arg_graphics(
         let op = match terminal {
             IndirectArgumentDesc::Draw => "indirect_draw",
             IndirectArgumentDesc::DrawIndexed => "indirect_draw_indexed",
-            IndirectArgumentDesc::DispatchMesh => "indirect_dispatch_mesh",
+            IndirectArgumentDesc::DispatchMesh => {
+                crate::trace::record_mesh_draw_skipped();
+                "indirect_dispatch_mesh"
+            }
             _ => "indirect_draw",
         };
         record_unbounded_psb_bitcast_draw_skipped();
@@ -324,7 +337,38 @@ fn execute_single_arg_graphics(
         }
         return;
     }
+    if terminal == IndirectArgumentDesc::DispatchMesh {
+        if !rec
+            .graphics_pso
+            .as_ref()
+            .is_some_and(BoundGraphicsPso::is_mesh)
+        {
+            crate::trace::record_mesh_draw_skipped();
+            reject_indirect(
+                action_kind,
+                "vertex_pipeline_bound",
+                max_command_count,
+                has_count_buffer,
+            );
+            return;
+        }
+    } else if rec
+        .graphics_pso
+        .as_ref()
+        .is_some_and(BoundGraphicsPso::is_mesh)
+    {
+        reject_indirect(
+            action_kind,
+            "mesh_pipeline_bound",
+            max_command_count,
+            has_count_buffer,
+        );
+        return;
+    }
     let Some(cmd) = rec.ensure_pass_open(host) else {
+        if terminal == IndirectArgumentDesc::DispatchMesh {
+            crate::trace::record_mesh_draw_skipped();
+        }
         reject_indirect(
             action_kind,
             "ensure_pass_open_failed",
@@ -334,6 +378,9 @@ fn execute_single_arg_graphics(
         return;
     };
     if let Err(reason) = rec.flush_graphics_root(host, cmd) {
+        if terminal == IndirectArgumentDesc::DispatchMesh {
+            crate::trace::record_mesh_draw_skipped();
+        }
         reject_indirect(action_kind, reason, max_command_count, has_count_buffer);
         return;
     }
@@ -389,7 +436,10 @@ fn execute_single_arg_graphics(
             let op = match terminal {
                 IndirectArgumentDesc::Draw => ReplayOp::DrawIndirect(final_args),
                 IndirectArgumentDesc::DrawIndexed => ReplayOp::DrawIndexedIndirect(final_args),
-                IndirectArgumentDesc::DispatchMesh => ReplayOp::DrawMeshTasksIndirect(final_args),
+                IndirectArgumentDesc::DispatchMesh => {
+                    crate::trace::record_mesh_draw_recorded();
+                    ReplayOp::DrawMeshTasksIndirect(final_args)
+                }
                 _ => unreachable!("non-graphics terminal passed to execute_single_arg_graphics"),
             };
             rec.push_replay_op(op);
@@ -402,6 +452,9 @@ fn execute_single_arg_graphics(
             record_indirect_ok(action_kind, max_command_count, has_count_buffer, false);
         }
         Err(GpuError::Unsupported(_)) => {
+            if terminal == IndirectArgumentDesc::DispatchMesh {
+                crate::trace::record_mesh_draw_skipped();
+            }
             reject_indirect(
                 action_kind,
                 "unsupported",
@@ -410,6 +463,9 @@ fn execute_single_arg_graphics(
             );
         }
         Err(e) => {
+            if terminal == IndirectArgumentDesc::DispatchMesh {
+                crate::trace::record_mesh_draw_skipped();
+            }
             reject_indirect(
                 action_kind,
                 classify_host_pipeline_error(&e),
@@ -805,6 +861,9 @@ fn execute_multi_arg_cpu_expanded(
         } else {
             if let Some(info) = rec.unavailable_graphics_pso {
                 record_unavailable_pso_draw_skipped();
+                if terminal == IndirectArgumentDesc::DispatchMesh {
+                    crate::trace::record_mesh_draw_skipped();
+                }
                 trace_unavailable_pso_skipped(
                     "indirect_draw",
                     info.ordinal,
@@ -821,6 +880,9 @@ fn execute_multi_arg_cpu_expanded(
                 return;
             }
             if rec.graphics_pso.is_none() {
+                if terminal == IndirectArgumentDesc::DispatchMesh {
+                    crate::trace::record_mesh_draw_skipped();
+                }
                 reject_indirect(
                     action_kind,
                     "no_graphics_pipeline",
@@ -833,7 +895,10 @@ fn execute_multi_arg_cpu_expanded(
                 let op = match terminal {
                     IndirectArgumentDesc::Draw => "indirect_draw",
                     IndirectArgumentDesc::DrawIndexed => "indirect_draw_indexed",
-                    IndirectArgumentDesc::DispatchMesh => "indirect_dispatch_mesh",
+                    IndirectArgumentDesc::DispatchMesh => {
+                        crate::trace::record_mesh_draw_skipped();
+                        "indirect_dispatch_mesh"
+                    }
                     _ => "indirect_draw",
                 };
                 record_inline_va_draw_skipped();
@@ -857,7 +922,10 @@ fn execute_multi_arg_cpu_expanded(
                 let op = match terminal {
                     IndirectArgumentDesc::Draw => "indirect_draw",
                     IndirectArgumentDesc::DrawIndexed => "indirect_draw_indexed",
-                    IndirectArgumentDesc::DispatchMesh => "indirect_dispatch_mesh",
+                    IndirectArgumentDesc::DispatchMesh => {
+                        crate::trace::record_mesh_draw_skipped();
+                        "indirect_dispatch_mesh"
+                    }
                     _ => "indirect_draw",
                 };
                 record_unbounded_psb_bitcast_draw_skipped();
@@ -878,6 +946,29 @@ fn execute_multi_arg_cpu_expanded(
                         "unbounded_psb_bitcast",
                     );
                 }
+                return;
+            }
+            if terminal == IndirectArgumentDesc::DispatchMesh {
+                if !rec
+                    .graphics_pso
+                    .as_ref()
+                    .is_some_and(BoundGraphicsPso::is_mesh)
+                {
+                    crate::trace::record_mesh_draw_skipped();
+                    reject_indirect(
+                        action_kind,
+                        "vertex_pipeline_bound",
+                        max_command_count,
+                        false,
+                    );
+                    return;
+                }
+            } else if rec
+                .graphics_pso
+                .as_ref()
+                .is_some_and(BoundGraphicsPso::is_mesh)
+            {
+                reject_indirect(action_kind, "mesh_pipeline_bound", max_command_count, false);
                 return;
             }
         }
@@ -1195,6 +1286,7 @@ fn execute_multi_arg_cpu_expanded(
                         read_u32_le(&snapshot, cursor + 4),
                         read_u32_le(&snapshot, cursor + 8),
                     ) else {
+                        crate::trace::record_mesh_draw_skipped();
                         reject_indirect(
                             action_kind,
                             "argument_buffer_oob",
@@ -1210,6 +1302,7 @@ fn execute_multi_arg_cpu_expanded(
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
                     let Some(cmd) = rec.ensure_pass_open(host) else {
+                        crate::trace::record_mesh_draw_skipped();
                         reject_indirect(
                             action_kind,
                             "ensure_pass_open_failed",
@@ -1219,17 +1312,23 @@ fn execute_multi_arg_cpu_expanded(
                         return;
                     };
                     if let Err(reason) = rec.flush_graphics_root(host, cmd) {
+                        crate::trace::record_mesh_draw_skipped();
                         reject_indirect(action_kind, reason, max_command_count, false);
                         return;
                     }
                     let args = DispatchArgs::new(x, y, z);
                     match host.draw_mesh_tasks(cmd, args) {
-                        Ok(()) => rec.push_replay_op(ReplayOp::DrawMeshTasks(args)),
+                        Ok(()) => {
+                            crate::trace::record_mesh_draw_recorded();
+                            rec.push_replay_op(ReplayOp::DrawMeshTasks(args));
+                        }
                         Err(GpuError::Unsupported(_)) => {
+                            crate::trace::record_mesh_draw_skipped();
                             reject_indirect(action_kind, "unsupported", max_command_count, false);
                             return;
                         }
                         Err(e) => {
+                            crate::trace::record_mesh_draw_skipped();
                             reject_indirect(
                                 action_kind,
                                 classify_host_pipeline_error(&e),

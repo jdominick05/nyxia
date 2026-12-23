@@ -167,7 +167,7 @@ impl<K: Eq + Hash> DiagDeduper<K> {
     }
 }
 
-const STAGE_DIAG_BUCKETS: usize = 4; // Vertex, Fragment, Compute, Unknown
+const STAGE_DIAG_BUCKETS: usize = 5; // Vertex, Fragment, Compute, Mesh, Unknown
 
 #[inline]
 const fn stage_diag_bucket(stage: Option<ShaderStage>) -> usize {
@@ -175,7 +175,8 @@ const fn stage_diag_bucket(stage: Option<ShaderStage>) -> usize {
         Some(ShaderStage::Vertex) => 0,
         Some(ShaderStage::Fragment) => 1,
         Some(ShaderStage::Compute) => 2,
-        _ => 3,
+        Some(ShaderStage::Mesh) => 3,
+        _ => 4,
     }
 }
 
@@ -187,6 +188,7 @@ impl<K: Eq + Hash> StagedDiagDeduper<K> {
     pub(super) const fn new(cap_per_stage: u32) -> Self {
         Self {
             per_stage: [
+                DiagDeduper::new(cap_per_stage),
                 DiagDeduper::new(cap_per_stage),
                 DiagDeduper::new(cap_per_stage),
                 DiagDeduper::new(cap_per_stage),
@@ -333,6 +335,7 @@ impl SpvErrDiagDeduper {
                 SpvErrStageSlot::new(cap_per_stage, max_per_sig),
                 SpvErrStageSlot::new(cap_per_stage, max_per_sig),
                 SpvErrStageSlot::new(cap_per_stage, max_per_sig),
+                SpvErrStageSlot::new(cap_per_stage, max_per_sig),
             ],
         }
     }
@@ -421,6 +424,7 @@ pub(super) fn stage_label(stage: Option<ShaderStage>) -> &'static str {
         Some(ShaderStage::Vertex) => "vertex",
         Some(ShaderStage::Fragment) => "fragment",
         Some(ShaderStage::Compute) => "compute",
+        Some(ShaderStage::Mesh) => "mesh",
         _ => "unknown",
     }
 }
@@ -965,7 +969,7 @@ pub(super) fn is_recognized_preamble_hdr(pre_hdr: [u32; 4], stage: Option<Shader
     if matches!(pre_hdr, [0, 0, 0, 0] | [1, 1, 0, 0]) {
         return true;
     }
-    stage == Some(ShaderStage::Compute)
+    matches!(stage, Some(ShaderStage::Compute | ShaderStage::Mesh))
         && (1..=MAX_COMPUTE_WORKGROUP_THREADS).contains(&pre_hdr[0])
         && (1..=MAX_COMPUTE_WORKGROUP_THREADS).contains(&pre_hdr[1])
         && pre_hdr[2] <= MAX_COMPUTE_PREAMBLE_DW2
@@ -1707,6 +1711,84 @@ pub(super) fn maybe_emit_fssm_hdr_diag(
         "{}",
         format_fssm_hdr_diag(stage, reason, hdr, raw, root_sig)
     );
+}
+
+/// Format a single-line, privacy-safe `fssm_hdr_diag` trace record for a mesh
+/// shader, appending `has_psv0`, `pre_hdr=[...]`, `hdr_04_10=[...]`,
+/// `hdr_nz=[...]`, and `hdr_ext=[...]` so unexpected container layouts are
+/// diagnosable without logging raw shader bytes or digests.
+#[must_use]
+pub fn format_fssm_mesh_hdr_diag(
+    reason: &str,
+    hdr: FssmDiagHeader,
+    raw: &[u8],
+    has_psv0: bool,
+    root_sig: Option<&NyrsRootSignature>,
+) -> String {
+    let mut line = format_fssm_hdr_diag(Some(ShaderStage::Mesh), reason, hdr, raw, root_sig);
+    let trimmed = raw
+        .get(hdr.code_off..hdr.code_end.min(raw.len()))
+        .map(trim_trailing_code_end)
+        .unwrap_or(&[]);
+    let pre_hdr = if trimmed.len() >= 16 {
+        format!(
+            "0x{:08x},0x{:08x},0x{:08x},0x{:08x}",
+            read_u32_le(trimmed, 0x00),
+            read_u32_le(trimmed, 0x04),
+            read_u32_le(trimmed, 0x08),
+            read_u32_le(trimmed, 0x0C),
+        )
+    } else {
+        String::new()
+    };
+    let hdr_04_10_limit = raw.len().min(hdr.code_off).min(FSSM_HDR_04_10_END);
+    let hdr_04_10 = format_bounded_dword_window(raw, FSSM_HDR_04_10_START, hdr_04_10_limit);
+    let hdr_nz = format_fssm_hdr_nz_window(raw, hdr.code_off);
+    let hdr_ext = format_fssm_hdr_130_140_window(raw, hdr.code_off);
+    let _ = write!(
+        line,
+        " has_psv0={has_psv0} pre_hdr=[{pre_hdr}] hdr_04_10=[{hdr_04_10}] hdr_nz=[{hdr_nz}] hdr_ext=[{hdr_ext}]",
+    );
+    line
+}
+
+pub(super) fn maybe_emit_fssm_mesh_hdr_diag(
+    reason: &'static str,
+    unpacked: &UnpackedFssm,
+    has_psv0: bool,
+    root_sig: Option<&NyrsRootSignature>,
+) {
+    if !crate::trace::d3d12_trace_enabled() || HDR_DIAG_DEDUPER.is_full(Some(ShaderStage::Mesh)) {
+        return;
+    }
+    let hdr = FssmDiagHeader::from_raw(
+        &unpacked.raw,
+        unpacked.section_count,
+        unpacked.code_off,
+        unpacked.code_end,
+    );
+    let line = format_fssm_mesh_hdr_diag(reason, hdr, &unpacked.raw, has_psv0, root_sig);
+    let key = (
+        stage_label(Some(ShaderStage::Mesh)),
+        reason,
+        hdr.section_count,
+        hdr.code_off,
+        hdr.user_data_off,
+        hdr.user_data_count,
+        format_root_sig_summary(root_sig),
+        if has_psv0 {
+            "psv0".to_string()
+        } else {
+            "no_psv0".to_string()
+        },
+        format_fssm_hdr_nz_window(&unpacked.raw, hdr.code_off),
+        format_fssm_hdr_130_140_window(&unpacked.raw, hdr.code_off),
+        String::new(),
+    );
+    if !HDR_DIAG_DEDUPER.try_acquire(Some(ShaderStage::Mesh), key) {
+        return;
+    }
+    eprintln!("{line}");
 }
 
 pub(super) fn maybe_emit_fssm_compute_hdr_diag(

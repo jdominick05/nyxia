@@ -151,6 +151,8 @@ pub(crate) fn parse_dxil_program_header_raw(
         0 => Some(ShaderStage::Fragment),
         1 => Some(ShaderStage::Vertex),
         5 => Some(ShaderStage::Compute),
+        13 => Some(ShaderStage::Mesh),
+        14 => Some(ShaderStage::Task),
         _ => None,
     };
     let major = ((program_version >> 4) & 0xF) as u8;
@@ -235,6 +237,13 @@ pub(crate) fn compile_dxil_to_spirv_with_container(
     root_sig: Option<&NyrsRootSignature>,
 ) -> Result<Vec<u32>, ShaderBridgeError> {
     let (header, bitcode) = parse_dxil_program_header(dxil_bytes)?;
+    // Explicitly fail closed for standard LLVM DXIL mesh/amplification shaders;
+    // only stripped NOBC/FSSM mesh binaries are supported in this layer.
+    if matches!(header.stage, ShaderStage::Mesh | ShaderStage::Task) {
+        return Err(ShaderBridgeError::UnsupportedDxil(
+            "unsupported DXIL shader kind",
+        ));
+    }
     if header.stage != expected_stage {
         return Err(ShaderBridgeError::Malformed(
             "DXIL shader stage does not match pipeline stage",

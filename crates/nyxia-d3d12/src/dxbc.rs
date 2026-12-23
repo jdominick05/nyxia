@@ -169,6 +169,138 @@ pub struct DxbcContainer<'a> {
     pub priv_bytes: Option<&'a [u8]>,
     /// Resource definition chunk (`RDEF`) if present.
     pub rdef_bytes: Option<&'a [u8]>,
+    /// Pipeline State Validation chunk (`PSV0`) if present.
+    pub psv0_bytes: Option<&'a [u8]>,
+}
+
+/// Clean-room parsed mesh shader metadata from a DXBC `PSV0` chunk
+/// (per public Microsoft `DxilPipelineStateValidation.h` / `DxilConstants.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DxbcPsvMeshInfo {
+    /// Declared `MSInfo.GroupSharedBytesUsed` (`+0x00` in `PSVRuntimeInfo0`).
+    pub group_shared_bytes_used: u32,
+    /// Declared `MSInfo.GroupSharedBytesDependentOnViewID` (`+0x04` in `PSVRuntimeInfo0`).
+    pub group_shared_bytes_dependent_on_view_id: u32,
+    /// Declared `MSInfo.PayloadSizeInBytes` (`+0x08` in `PSVRuntimeInfo0`).
+    pub payload_size_in_bytes: u32,
+    /// Declared `MSInfo.MaxOutputVertices` (`+0x0C` in `PSVRuntimeInfo0`, `1..=256`).
+    pub max_output_vertices: u16,
+    /// Declared `MSInfo.MaxOutputPrimitives` (`+0x0E` in `PSVRuntimeInfo0`, `1..=256`).
+    pub max_output_primitives: u16,
+    /// `PSVRuntimeInfo1.SigPrimVectors` (`+0x1A`).
+    pub sig_prim_vectors: u8,
+    /// Validated output topology (`1` = `Lines`, `2` = `Triangles`).
+    pub topology: gfx10_spv::spirv::MeshTopology,
+    /// `PSVRuntimeInfo2.NumThreadsX` (`+0x24`).
+    pub num_threads_x: u32,
+    /// `PSVRuntimeInfo2.NumThreadsY` (`+0x28`).
+    pub num_threads_y: u32,
+    /// `PSVRuntimeInfo2.NumThreadsZ` (`+0x2C`).
+    pub num_threads_z: u32,
+    /// Checked product `num_threads_x * num_threads_y * num_threads_z` (`1..=256`).
+    pub group_size: u32,
+}
+
+/// Parse mesh-stage runtime metadata from a raw DXBC `PSV0` chunk payload.
+///
+/// Validates `PSVRuntimeInfo0`..=`PSVRuntimeInfo2` bounds, `ShaderStage == 13` (Mesh),
+/// `MaxOutputVertices in 1..=256`, `MaxOutputPrimitives in 1..=256`,
+/// `group_size in 1..=256`, and fails closed on undefined/unsupported output topology.
+pub fn parse_dxbc_psv0_mesh_info(psv0_bytes: &[u8]) -> Result<DxbcPsvMeshInfo, ShaderBridgeError> {
+    const PSV_RUNTIME_INFO2_MIN_SIZE: usize = 48;
+    const DXIL_SHADER_KIND_MESH: u8 = 13;
+    const PSV_MESH_TOPOLOGY_LINE: u8 = 1;
+    const PSV_MESH_TOPOLOGY_TRIANGLE: u8 = 2;
+
+    if psv0_bytes.len() < 4 {
+        return Err(ShaderBridgeError::Malformed("truncated DXBC PSV0 header"));
+    }
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_le_bytes([
+            psv0_bytes[off],
+            psv0_bytes[off + 1],
+            psv0_bytes[off + 2],
+            psv0_bytes[off + 3],
+        ])
+    };
+    let read_u16 =
+        |off: usize| -> u16 { u16::from_le_bytes([psv0_bytes[off], psv0_bytes[off + 1]]) };
+
+    let info_size = read_u32(0) as usize;
+    let info_end = 4usize
+        .checked_add(info_size)
+        .ok_or(ShaderBridgeError::Malformed("DXBC PSV0 size overflow"))?;
+    if info_end > psv0_bytes.len() {
+        return Err(ShaderBridgeError::Malformed(
+            "truncated DXBC PSV0 runtime info",
+        ));
+    }
+    if info_size < PSV_RUNTIME_INFO2_MIN_SIZE {
+        return Err(ShaderBridgeError::Malformed(
+            "DXBC PSV0 runtime info smaller than PSVRuntimeInfo2",
+        ));
+    }
+
+    let base = 4usize;
+    let group_shared_bytes_used = read_u32(base);
+    let group_shared_bytes_dependent_on_view_id = read_u32(base + 0x04);
+    let payload_size_in_bytes = read_u32(base + 0x08);
+    let max_output_vertices = read_u16(base + 0x0C);
+    let max_output_primitives = read_u16(base + 0x0E);
+
+    let shader_stage = psv0_bytes[base + 0x18];
+    if shader_stage != DXIL_SHADER_KIND_MESH {
+        return Err(ShaderBridgeError::Malformed(
+            "DXBC PSV0 shader stage is not Mesh",
+        ));
+    }
+    let sig_prim_vectors = psv0_bytes[base + 0x1A];
+    let raw_topology = psv0_bytes[base + 0x1B];
+    let topology = match raw_topology {
+        PSV_MESH_TOPOLOGY_LINE => gfx10_spv::spirv::MeshTopology::Lines,
+        PSV_MESH_TOPOLOGY_TRIANGLE => gfx10_spv::spirv::MeshTopology::Triangles,
+        _ => {
+            return Err(ShaderBridgeError::Unsupported(
+                "DXBC PSV0 unsupported mesh output topology",
+            ));
+        }
+    };
+
+    if !(1..=256).contains(&max_output_vertices) {
+        return Err(ShaderBridgeError::Malformed(
+            "DXBC PSV0 mesh max_output_vertices out of range",
+        ));
+    }
+    if !(1..=256).contains(&max_output_primitives) {
+        return Err(ShaderBridgeError::Malformed(
+            "DXBC PSV0 mesh max_output_primitives out of range",
+        ));
+    }
+
+    let num_threads_x = read_u32(base + 0x24);
+    let num_threads_y = read_u32(base + 0x28);
+    let num_threads_z = read_u32(base + 0x2C);
+    let group_size = num_threads_x
+        .checked_mul(num_threads_y)
+        .and_then(|xy| xy.checked_mul(num_threads_z))
+        .filter(|&n| (1..=256).contains(&n))
+        .ok_or(ShaderBridgeError::Malformed(
+            "DXBC PSV0 mesh threadgroup size out of range",
+        ))?;
+
+    Ok(DxbcPsvMeshInfo {
+        group_shared_bytes_used,
+        group_shared_bytes_dependent_on_view_id,
+        payload_size_in_bytes,
+        max_output_vertices,
+        max_output_primitives,
+        sig_prim_vectors,
+        topology,
+        num_threads_x,
+        num_threads_y,
+        num_threads_z,
+        group_size,
+    })
 }
 
 /// Parse a DXBC (`b"DXBC"`) container into its signature and shader chunks.
@@ -201,6 +333,7 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer<'_>, ShaderBri
         dxil_bytes: None,
         priv_bytes: None,
         rdef_bytes: None,
+        psv0_bytes: None,
     };
 
     for i in 0..chunk_count {
@@ -244,6 +377,7 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer<'_>, ShaderBri
                 container.priv_bytes = Some(payload);
             }
             b"RDEF" => container.rdef_bytes = Some(payload),
+            b"PSV0" => container.psv0_bytes = Some(payload),
             _ => {}
         }
     }
@@ -2664,5 +2798,108 @@ mod tests {
         let has_const_48 = spv.windows(4).any(|w| (w[0] & 0xFFFF) == 43 && w[3] == 48);
         assert!(has_const_64, "expected 64-byte cumulative offset for t0");
         assert!(has_const_48, "expected 48-byte cumulative offset for s3");
+    }
+
+    fn make_psv0_mesh(
+        info_size: usize,
+        group_shared: u32,
+        max_verts: u16,
+        max_prims: u16,
+        stage: u8,
+        topology: u8,
+        threads: [u32; 3],
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; 4 + info_size];
+        buf[0..4].copy_from_slice(&(info_size as u32).to_le_bytes());
+        if info_size >= 16 {
+            buf[4..8].copy_from_slice(&group_shared.to_le_bytes());
+            buf[16..18].copy_from_slice(&max_verts.to_le_bytes());
+            buf[18..20].copy_from_slice(&max_prims.to_le_bytes());
+        }
+        if info_size >= 36 {
+            buf[4 + 0x18] = stage;
+            buf[4 + 0x1A] = 1;
+            buf[4 + 0x1B] = topology;
+        }
+        if info_size >= 48 {
+            buf[4 + 0x24..4 + 0x28].copy_from_slice(&threads[0].to_le_bytes());
+            buf[4 + 0x28..4 + 0x2C].copy_from_slice(&threads[1].to_le_bytes());
+            buf[4 + 0x2C..4 + 0x30].copy_from_slice(&threads[2].to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn parse_dxbc_psv0_mesh_info_valid_and_fail_closed_cases() {
+        let tri = make_psv0_mesh(48, 256, 64, 32, 13, 2, [32, 1, 1]);
+        let info = parse_dxbc_psv0_mesh_info(&tri).expect("valid triangle PSV0");
+        assert_eq!(info.group_shared_bytes_used, 256);
+        assert_eq!(info.max_output_vertices, 64);
+        assert_eq!(info.max_output_primitives, 32);
+        assert_eq!(info.sig_prim_vectors, 1);
+        assert_eq!(info.topology, gfx10_spv::spirv::MeshTopology::Triangles);
+        assert_eq!(info.group_size, 32);
+
+        let line = make_psv0_mesh(52, 0, 128, 64, 13, 1, [8, 4, 2]);
+        let info_l = parse_dxbc_psv0_mesh_info(&line).expect("valid line PSV0");
+        assert_eq!(info_l.topology, gfx10_spv::spirv::MeshTopology::Lines);
+        assert_eq!(info_l.group_size, 64);
+
+        // Truncated header / runtime info / v0 / v1.
+        assert!(parse_dxbc_psv0_mesh_info(&[0u8; 2]).is_err());
+        assert!(parse_dxbc_psv0_mesh_info(&tri[..20]).is_err());
+        let v0_only = make_psv0_mesh(24, 0, 3, 1, 13, 2, [1, 1, 1]);
+        assert!(parse_dxbc_psv0_mesh_info(&v0_only).is_err());
+        let v1_only = make_psv0_mesh(36, 0, 3, 1, 13, 2, [1, 1, 1]);
+        assert!(parse_dxbc_psv0_mesh_info(&v1_only).is_err());
+
+        // Wrong stage.
+        let wrong_stage = make_psv0_mesh(48, 0, 3, 1, 1, 2, [1, 1, 1]);
+        assert!(parse_dxbc_psv0_mesh_info(&wrong_stage).is_err());
+
+        // Unsupported/undefined topologies (0 = undefined, 3 = LastEntry sentinel).
+        let undef_topo = make_psv0_mesh(48, 0, 3, 1, 13, 0, [1, 1, 1]);
+        assert!(matches!(
+            parse_dxbc_psv0_mesh_info(&undef_topo),
+            Err(ShaderBridgeError::Unsupported(_))
+        ));
+        let pts_topo = make_psv0_mesh(48, 0, 3, 1, 13, 3, [1, 1, 1]);
+        assert!(matches!(
+            parse_dxbc_psv0_mesh_info(&pts_topo),
+            Err(ShaderBridgeError::Unsupported(_))
+        ));
+
+        // Out-of-range vertex/primitive/threadgroup counts and multiplication overflow.
+        for (mv, mp, th) in [
+            (0, 1, [1, 1, 1]),
+            (257, 1, [1, 1, 1]),
+            (3, 0, [1, 1, 1]),
+            (3, 257, [1, 1, 1]),
+            (3, 1, [0, 1, 1]),
+            (3, 1, [257, 1, 1]),
+            (3, 1, [16, 17, 1]),
+            (3, 1, [u32::MAX, 2, 1]),
+        ] {
+            let bad = make_psv0_mesh(48, 0, mv, mp, 13, 2, th);
+            assert!(
+                parse_dxbc_psv0_mesh_info(&bad).is_err(),
+                "expected reject for mv={mv} mp={mp} th={th:?}"
+            );
+        }
+
+        // Container capture of PSV0 chunk.
+        let mut container_bytes = Vec::new();
+        container_bytes.extend_from_slice(b"DXBC");
+        container_bytes.extend_from_slice(&[0u8; 20]);
+        let chunk_off = 32 + 4;
+        let total = chunk_off + 8 + tri.len();
+        container_bytes.extend_from_slice(&(total as u32).to_le_bytes());
+        container_bytes.extend_from_slice(&1u32.to_le_bytes());
+        container_bytes.extend_from_slice(&(chunk_off as u32).to_le_bytes());
+        container_bytes.extend_from_slice(b"PSV0");
+        container_bytes.extend_from_slice(&(tri.len() as u32).to_le_bytes());
+        container_bytes.extend_from_slice(&tri);
+        let parsed = parse_dxbc_container(&container_bytes).expect("parse DXBC with PSV0");
+        assert_eq!(parsed.psv0_bytes, Some(tri.as_slice()));
     }
 }

@@ -1756,8 +1756,16 @@ fn cmdlist_telemetry_counts_attempted_rejected_succeeded_indirect_clear_and_life
             unbounded_psb_bitcast_draws_skipped: 0,
             pso_stream_rejects: 0,
             pso_stream_rejects_mesh_stage: 0,
+            pso_stream_rejects_mesh_only: 0,
+            pso_stream_rejects_amp_mesh: 0,
             pso_stream_rejects_depth_bounds: 0,
             pso_stream_rejects_missing_ps: 0,
+            successful_mesh_psos: 0,
+            mesh_pso_unique_ms_hashes: 0,
+            mesh_pso_unique_as_hashes: 0,
+            mesh_pso_binds: 0,
+            mesh_draws_recorded: 0,
+            mesh_draws_skipped: 0,
         }
     );
 

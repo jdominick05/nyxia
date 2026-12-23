@@ -15,6 +15,9 @@ pub(super) fn validate_stage_exports(
                     // and `param0..31` (32..=63); reject `null` (9) and aux `pos1..3` (13..=15)
                     // here rather than leaking an opaque emitter error.
                     ShaderStage::Vertex => target == 12 || (32..=63).contains(&target),
+                    ShaderStage::Mesh => {
+                        target == 12 || target == 20 || (32..=63).contains(&target)
+                    }
                     ShaderStage::Fragment => (0..=9).contains(&target),
                     _ => false,
                 };
@@ -594,6 +597,40 @@ pub(super) fn derive_stage_inputs_with_hw_vgprs(
                 return Err(ShaderBridgeError::Unsupported(
                     "NOBC FSSM fragment VGPR input mapping unavailable",
                 ));
+            }
+        }
+        ShaderStage::Mesh => {
+            let mut vgpr_map: HashMap<u8, Input> = HashMap::new();
+            vgpr_map.insert(5, Input::MeshGroup);
+            let hw_vgprs: u32 = 6;
+            hardware_vgprs = Some(hw_vgprs);
+            let proven_scratch =
+                compute_proven_scratch_vgprs(program, real_vgpr_reads, &vgpr_map, hw_vgprs);
+            for &reg in real_vgpr_reads {
+                if let Some(&input) = vgpr_map.get(&reg) {
+                    if let Some(val) = find_input(Reg::V(reg)) {
+                        io_inputs.push((val, input));
+                    }
+                    continue;
+                }
+                if proven_scratch.contains(&reg) {
+                    continue;
+                }
+                maybe_emit_fssm_vgpr_diag(
+                    stage,
+                    "mesh_vgpr_unmapped",
+                    real_vgpr_reads,
+                    &container.inputs,
+                    unpacked,
+                );
+                return Err(ShaderBridgeError::Unsupported(
+                    "NOBC FSSM mesh VGPR input mapping unavailable",
+                ));
+            }
+            if real_sgpr_reads.contains(&3)
+                && let Some(val) = find_input(Reg::S(3))
+            {
+                io_inputs.push((val, Input::MergedWaveInfo));
             }
         }
         ShaderStage::Compute => {

@@ -145,6 +145,7 @@ pub enum PsoTraceStage {
     Compute,
     Vertex,
     Pixel,
+    Mesh,
 }
 
 impl PsoTraceStage {
@@ -154,6 +155,7 @@ impl PsoTraceStage {
             Self::Compute => "compute",
             Self::Vertex => "vertex",
             Self::Pixel => "pixel",
+            Self::Mesh => "mesh",
         }
     }
 }

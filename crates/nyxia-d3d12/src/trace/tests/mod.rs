@@ -1137,8 +1137,16 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
             unbounded_psb_bitcast_draws_skipped: 220,
             pso_stream_rejects: 230,
             pso_stream_rejects_mesh_stage: 240,
+            pso_stream_rejects_mesh_only: 0,
+            pso_stream_rejects_amp_mesh: 0,
             pso_stream_rejects_depth_bounds: 250,
             pso_stream_rejects_missing_ps: 260,
+            successful_mesh_psos: 0,
+            mesh_pso_unique_ms_hashes: 0,
+            mesh_pso_unique_as_hashes: 0,
+            mesh_pso_binds: 0,
+            mesh_draws_recorded: 0,
+            mesh_draws_skipped: 0,
         }
     );
     assert_eq!(delta.total_successful_psos(), 30);
@@ -1151,6 +1159,42 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
 
     m.reset();
     assert_eq!(m.snapshot(), GpuExecutionMilestonesSnapshot::default());
+}
+
+#[test]
+fn mesh_milestone_counters_split_rejects_and_hash_dedup() {
+    assert_eq!(PsoTraceStage::Mesh.as_str(), "mesh");
+    assert_eq!(MAX_MESH_PSO_HASH_SET_LEN, 65_536);
+
+    let m = GpuExecutionMilestones::new();
+    record_pso_stream_reject_into(&m, "unsupported_mesh_shaders", Some(25));
+    record_pso_stream_reject_into(&m, "unsupported_amp_shader", Some(24));
+    record_pso_stream_reject_into(&m, "unsupported_shader_stage", Some(25));
+    record_pso_stream_reject_into(&m, "unsupported_shader_stage", Some(24));
+    let snap = m.snapshot();
+    assert_eq!(snap.pso_stream_rejects, 4);
+    assert_eq!(snap.pso_stream_rejects_mesh_stage, 4);
+    assert_eq!(snap.pso_stream_rejects_mesh_only, 2);
+    assert_eq!(snap.pso_stream_rejects_amp_mesh, 2);
+
+    let before = snapshot_gpu_execution_milestones();
+    record_successful_mesh_pso();
+    record_mesh_pso_bind();
+    record_mesh_draw_recorded();
+    record_mesh_draw_skipped();
+    record_mesh_ms_hash(b"unique-ms-test-blob-1");
+    record_mesh_ms_hash(b"unique-ms-test-blob-1");
+    record_mesh_ms_hash(b"unique-ms-test-blob-2");
+    record_mesh_as_hash(b"unique-as-test-blob-1");
+    record_mesh_as_hash(b"unique-as-test-blob-1");
+    let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert!(delta.successful_mesh_psos >= 1);
+    assert!(delta.successful_graphics_psos >= 1);
+    assert!(delta.mesh_pso_binds >= 1);
+    assert!(delta.mesh_draws_recorded >= 1);
+    assert!(delta.mesh_draws_skipped >= 1);
+    assert!(delta.mesh_pso_unique_ms_hashes >= 2);
+    assert!(delta.mesh_pso_unique_as_hashes >= 1);
 }
 
 #[test]

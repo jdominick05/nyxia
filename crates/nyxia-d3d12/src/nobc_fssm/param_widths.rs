@@ -152,7 +152,7 @@ pub(super) fn infer_param_widths_from_fields<'a>(
                 }
             }
         }
-        ShaderStage::Vertex => {
+        ShaderStage::Vertex | ShaderStage::Mesh => {
             for (_, fields) in insts {
                 if let Fields::Exp {
                     target: target @ 32..=63,
@@ -194,7 +194,10 @@ pub(crate) fn infer_nobc_fssm_param_widths(
     dxil_bytes: &[u8],
     expected_stage: ShaderStage,
 ) -> Result<ParamWidthsSpec, ShaderBridgeError> {
-    if !matches!(expected_stage, ShaderStage::Vertex | ShaderStage::Fragment) {
+    if !matches!(
+        expected_stage,
+        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Mesh
+    ) {
         return Ok(ParamWidthsSpec::default());
     }
     let unpacked = unpack_nobc_fssm(dxil_bytes)?;
