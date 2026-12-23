@@ -12839,6 +12839,67 @@ fn parse_pipeline_state_stream_records_reject_reasons() {
     assert!(parsed.saw_unsupported);
     assert_eq!(t.reject_reason, Some("unsupported_ib_strip_cut"));
     assert_eq!(t.rejected_topo, None);
+
+    // Non-empty AS sets saw_as without setting saw_unsupported or note_first_unsupported,
+    // so a following real unsupported subobject (e.g. GS) keeps its own reject reason.
+    let dummy_bc = D3D12_SHADER_BYTECODE {
+        shader_bytecode: 0x1000usize as *const c_void,
+        byte_length: 16,
+    };
+    let mut as_only = Vec::new();
+    append_u32(
+        &mut as_only,
+        crate::types::D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+    );
+    align_stream(&mut as_only, 8);
+    let bc_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&dummy_bc as *const D3D12_SHADER_BYTECODE).cast::<u8>(),
+            size_of::<D3D12_SHADER_BYTECODE>(),
+        )
+    };
+    as_only.extend_from_slice(bc_bytes);
+    align_stream(&mut as_only, STREAM_ALIGN);
+    let mut t_as = CreatePipelineStateTrace::default();
+    let parsed_as = unsafe {
+        parse_pipeline_state_stream(
+            as_only.as_ptr(),
+            as_only.len(),
+            DeviceOrigin::Xbox,
+            &mut t_as,
+        )
+    }
+    .expect("bare AS parses cleanly");
+    assert!(parsed_as.saw_as);
+    assert!(!parsed_as.saw_unsupported);
+    assert_eq!(t_as.reject_reason, None);
+    assert_eq!(t_as.reject_subobj, None);
+
+    let mut as_then_gs = as_only.clone();
+    append_u32(
+        &mut as_then_gs,
+        crate::types::D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
+    );
+    align_stream(&mut as_then_gs, 8);
+    as_then_gs.extend_from_slice(bc_bytes);
+    align_stream(&mut as_then_gs, STREAM_ALIGN);
+    let mut t_as_gs = CreatePipelineStateTrace::default();
+    let parsed_as_gs = unsafe {
+        parse_pipeline_state_stream(
+            as_then_gs.as_ptr(),
+            as_then_gs.len(),
+            DeviceOrigin::Xbox,
+            &mut t_as_gs,
+        )
+    }
+    .expect("AS + GS parses with saw_unsupported");
+    assert!(parsed_as_gs.saw_as);
+    assert!(parsed_as_gs.saw_unsupported);
+    assert_eq!(t_as_gs.reject_reason, Some("unsupported_shader_stage"));
+    assert_eq!(
+        t_as_gs.reject_subobj,
+        Some(crate::types::D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS)
+    );
 }
 
 struct MirrorTestHost {

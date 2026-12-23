@@ -691,6 +691,7 @@ pub(crate) struct PsoStreamRejectDetail {
     pub(crate) ib_cut: u32,
     pub(crate) rts_count: u32,
     pub(crate) rejected_topo: Option<u32>,
+    pub(crate) dxil_kind: Option<u16>,
     pub(crate) hr: HRESULT,
 }
 
@@ -740,6 +741,9 @@ pub(crate) fn format_pso_stream_reject_trace(detail: &PsoStreamRejectDetail) -> 
     );
     if let Some(topo) = detail.rejected_topo {
         let _ = write!(&mut out, " topo={topo}");
+    }
+    if let Some(dxil_kind) = detail.dxil_kind {
+        let _ = write!(&mut out, " dxil_kind={dxil_kind}");
     }
     out
 }

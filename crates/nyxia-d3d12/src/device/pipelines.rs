@@ -10,7 +10,10 @@ use crate::pipeline::{
     new_graphics_pipeline_with_root_params, new_mesh_pipeline_with_root_params,
     new_unavailable_pipeline, parse_compute_spirv_meta_with_roots,
 };
-use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, RootParamMeta, new_root_signature};
+use crate::root_sig::{
+    ID3D12RootSignature, NyrsRootSignature, RootParamMeta, is_live_root_signature,
+    new_root_signature,
+};
 use crate::shader::{InlineStaticSampler, ParamWidthsSpec, ShaderCompileOptions};
 use crate::trace::{
     PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoStreamRejectDetail, PsoTraceStage,
@@ -931,6 +934,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             ib_cut: 0,
             rts_count: d.num_render_targets,
             rejected_topo: None,
+            dxil_kind: None,
             hr: E_INVALIDARG,
         });
         return Err(E_INVALIDARG);
@@ -945,6 +949,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             ib_cut: 0,
             rts_count: d.num_render_targets,
             rejected_topo: None,
+            dxil_kind: None,
             hr: E_INVALIDARG,
         });
         return Err(E_INVALIDARG);
@@ -960,6 +965,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             ib_cut: 0,
             rts_count: d.num_render_targets,
             rejected_topo: None,
+            dxil_kind: None,
             hr: E_INVALIDARG,
         });
         return Err(E_INVALIDARG);
@@ -975,6 +981,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             ib_cut: 0,
             rts_count: d.num_render_targets,
             rejected_topo: None,
+            dxil_kind: None,
             hr: E_INVALIDARG,
         });
         return Err(E_INVALIDARG);
@@ -1636,6 +1643,7 @@ unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
             ib_cut: 0,
             rts_count: rt_formats.num_render_targets,
             rejected_topo: None,
+            dxil_kind: None,
             hr: E_INVALIDARG,
         });
         return Err(E_INVALIDARG);
@@ -1650,6 +1658,7 @@ unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
             ib_cut: 0,
             rts_count: rt_formats.num_render_targets,
             rejected_topo: None,
+            dxil_kind: None,
             hr: E_INVALIDARG,
         });
         return Err(E_INVALIDARG);
@@ -1667,6 +1676,7 @@ unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
             ib_cut: 0,
             rts_count: rt_formats.num_render_targets,
             rejected_topo: None,
+            dxil_kind: None,
             hr: E_INVALIDARG,
         });
         return Err(E_INVALIDARG);
@@ -1682,6 +1692,7 @@ unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
             ib_cut: 0,
             rts_count: rt_formats.num_render_targets,
             rejected_topo: None,
+            dxil_kind: None,
             hr: E_INVALIDARG,
         });
         return Err(E_INVALIDARG);
@@ -1689,7 +1700,6 @@ unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
     // SAFETY: Caller passes valid MS bytecode slice.
     let ms_bytes =
         unsafe { std::slice::from_raw_parts(ms.shader_bytecode as *const u8, ms.byte_length) };
-    record_mesh_ms_hash(ms_bytes);
     // SAFETY: When `!ps_absent`, caller passes valid non-empty PS bytecode slice.
     let ps_bytes = (!ps_absent).then(|| unsafe {
         std::slice::from_raw_parts(ps.shader_bytecode as *const u8, ps.byte_length)
@@ -2269,6 +2279,7 @@ pub(super) struct CreatePipelineStateTrace {
     pub(super) ib_cut: u32,
     pub(super) rts_count: u32,
     pub(super) rejected_topo: Option<u32>,
+    pub(super) dxil_kind: Option<u16>,
 }
 
 impl CreatePipelineStateTrace {
@@ -2294,6 +2305,7 @@ impl CreatePipelineStateTrace {
             ib_cut: self.ib_cut,
             rts_count: self.rts_count,
             rejected_topo: self.rejected_topo,
+            dxil_kind: self.dxil_kind,
             hr,
         });
     }
@@ -2302,6 +2314,7 @@ impl CreatePipelineStateTrace {
 pub(super) struct ParsedPipelineStateStream {
     seen_mask: u32,
     effective_shader_mask: u32,
+    pub(super) saw_as: bool,
     pub(super) saw_unsupported: bool,
     root_signature: Option<*mut c_void>,
     vs: Option<D3D12_SHADER_BYTECODE>,
@@ -2341,6 +2354,7 @@ pub(super) unsafe fn parse_pipeline_state_stream(
     let mut out = ParsedPipelineStateStream {
         seen_mask: 0,
         effective_shader_mask: 0,
+        saw_as: false,
         saw_unsupported: false,
         root_signature: None,
         vs: None,
@@ -2570,8 +2584,7 @@ pub(super) unsafe fn parse_pipeline_state_stream(
                     if bc.byte_length != 0 {
                         out.effective_shader_mask |= bit;
                         out.as_shader = Some(bc);
-                        trace.note_first_unsupported("unsupported_amp_shader", subobject_type);
-                        out.saw_unsupported = true;
+                        out.saw_as = true;
                     }
                 }
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS => {
@@ -2722,39 +2735,72 @@ pub(super) unsafe fn create_pipeline_state_inner(
     const MAX_MESH_HASH_BYTECODE_BYTES: usize = 64 * 1024 * 1024;
     let has_live_root_sig = parsed
         .root_signature
-        .is_some_and(|rs_ptr| unsafe { ID3D12RootSignature::from_raw(rs_ptr) }.is_some());
+        .is_some_and(|rs_ptr| is_live_root_signature(rs_ptr));
 
-    if parsed.saw_unsupported {
-        if has_live_root_sig {
-            if let Some(as_bc) = parsed.as_shader
-                && !as_bc.shader_bytecode.is_null()
-                && as_bc.byte_length != 0
-                && as_bc.byte_length <= MAX_MESH_HASH_BYTECODE_BYTES
-            {
-                // SAFETY: Live root signature is present and AS bytecode slice is non-null and bounded.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        as_bc.shader_bytecode as *const u8,
-                        as_bc.byte_length,
-                    )
-                };
-                record_mesh_as_hash(bytes);
-            }
-            if let Some(ms_bc) = parsed.ms
-                && !ms_bc.shader_bytecode.is_null()
-                && ms_bc.byte_length != 0
-                && ms_bc.byte_length <= MAX_MESH_HASH_BYTECODE_BYTES
-            {
-                // SAFETY: Live root signature is present and MS bytecode slice is non-null and bounded.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        ms_bc.shader_bytecode as *const u8,
-                        ms_bc.byte_length,
-                    )
-                };
-                record_mesh_ms_hash(bytes);
+    let mut ms = parsed.ms;
+    let mut as_shader = if parsed.saw_as {
+        parsed.as_shader
+    } else {
+        None
+    };
+    let mut rejected_as_dxil_kind: Option<u16> = None;
+
+    // On Xbox, subobject 24 can carry a DXIL/NOBC Mesh shader (kind 13) instead of an
+    // Amplification/Task shader (kind 14). Only inspect bytecode when a live root signature is
+    // present, no non-AS unsupported subobject was seen, and subobject 25 (MS) is absent.
+    if dev.state.device_origin == DeviceOrigin::Xbox
+        && let Some(bc24) = as_shader
+        && ms.is_none()
+        && !parsed.saw_unsupported
+        && has_live_root_sig
+        && !bc24.shader_bytecode.is_null()
+        && bc24.byte_length != 0
+        && bc24.byte_length <= MAX_MESH_HASH_BYTECODE_BYTES
+    {
+        // SAFETY: Live root signature is present and bytecode slice is non-null and bounded.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(bc24.shader_bytecode as *const u8, bc24.byte_length)
+        };
+        if let Ok(container) = crate::dxbc::parse_dxbc_container(bytes)
+            && let Some(dxil_bytes) = container.dxil_bytes
+            && let Ok((raw_hdr, _)) = crate::dxil::parse_dxil_program_header_raw(dxil_bytes)
+        {
+            if raw_hdr.stage == Some(ShaderStage::Mesh) {
+                ms = Some(bc24);
+                as_shader = None;
+            } else {
+                rejected_as_dxil_kind = Some(raw_hdr.kind);
             }
         }
+    }
+
+    // Single hoisted live-root-sig-guarded hash recording site for AS/MS payloads.
+    if has_live_root_sig {
+        if let Some(as_bc) = as_shader
+            && !as_bc.shader_bytecode.is_null()
+            && as_bc.byte_length != 0
+            && as_bc.byte_length <= MAX_MESH_HASH_BYTECODE_BYTES
+        {
+            // SAFETY: Live root signature is present and AS bytecode slice is non-null and bounded.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(as_bc.shader_bytecode as *const u8, as_bc.byte_length)
+            };
+            record_mesh_as_hash(bytes);
+        }
+        if let Some(ms_bc) = ms
+            && !ms_bc.shader_bytecode.is_null()
+            && ms_bc.byte_length != 0
+            && ms_bc.byte_length <= MAX_MESH_HASH_BYTECODE_BYTES
+        {
+            // SAFETY: Live root signature is present and MS bytecode slice is non-null and bounded.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(ms_bc.shader_bytecode as *const u8, ms_bc.byte_length)
+            };
+            record_mesh_ms_hash(bytes);
+        }
+    }
+
+    if parsed.saw_unsupported {
         trace.kind = "unsupported";
         trace.emit_reject(
             slot,
@@ -2763,7 +2809,17 @@ pub(super) unsafe fn create_pipeline_state_inner(
         );
         return E_NOTIMPL;
     }
-    if parsed.ms.is_some() && parsed.vs.is_some_and(|b| b.byte_length != 0) {
+    if as_shader.is_some() {
+        trace.kind = "unsupported";
+        trace.set_reject(
+            "unsupported_amp_shader",
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS),
+        );
+        trace.dxil_kind = rejected_as_dxil_kind;
+        trace.emit_reject(slot, "unsupported_amp_shader", E_NOTIMPL);
+        return E_NOTIMPL;
+    }
+    if ms.is_some() && parsed.vs.is_some_and(|b| b.byte_length != 0) {
         trace.kind = "mixed";
         trace.emit_reject(slot, "mixed_vs_ms", E_INVALIDARG);
         return E_INVALIDARG;
@@ -2813,20 +2869,9 @@ pub(super) unsafe fn create_pipeline_state_inner(
             Ok(pso) => pso,
             Err(hr) => return hr,
         }
-    } else if let Some(ms) = parsed.ms {
+    } else if let Some(ms) = ms {
         trace.kind = "mesh";
         if !dev.state.host.features().mesh_shaders {
-            if has_live_root_sig
-                && !ms.shader_bytecode.is_null()
-                && ms.byte_length != 0
-                && ms.byte_length <= MAX_MESH_HASH_BYTECODE_BYTES
-            {
-                // SAFETY: Live root signature is present and MS bytecode slice is non-null and bounded.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(ms.shader_bytecode as *const u8, ms.byte_length)
-                };
-                record_mesh_ms_hash(bytes);
-            }
             trace.kind = "unsupported";
             trace.set_reject(
                 "unsupported_mesh_shaders",
@@ -4363,6 +4408,10 @@ mod tests {
     }
 
     fn build_mesh_dxbc_for_pso(with_psv0: bool) -> Vec<u8> {
+        build_dxil_kind_dxbc_for_pso(13, with_psv0, 0xDEAD_BEEF)
+    }
+
+    fn build_dxil_kind_dxbc_for_pso(kind: u32, with_psv0: bool, salt: u32) -> Vec<u8> {
         use std::io::Write as _;
 
         use flate2::Compression;
@@ -4396,7 +4445,7 @@ mod tests {
         fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
         fssm[0xC8..0xCC].copy_from_slice(&(isa.len() as u32).to_le_bytes());
         fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
-        fssm[0xF0..0xF4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        fssm[0xF0..0xF4].copy_from_slice(&salt.to_le_bytes());
         fssm[code_off..code_end].copy_from_slice(&isa);
 
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -4409,7 +4458,7 @@ mod tests {
         xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
         xbch[0x18..].copy_from_slice(&compressed);
 
-        let program_version = (13u32 << 16) | (6u32 << 4);
+        let program_version = (kind << 16) | (6u32 << 4);
         let dxil_len = 24 + 4 + xbch.len();
         let mut dxil = Vec::with_capacity(dxil_len);
         dxil.extend_from_slice(&program_version.to_le_bytes());
@@ -4427,7 +4476,7 @@ mod tests {
             psv0[0..4].copy_from_slice(&48u32.to_le_bytes());
             psv0[16..18].copy_from_slice(&3u16.to_le_bytes());
             psv0[18..20].copy_from_slice(&1u16.to_le_bytes());
-            psv0[4 + 0x18] = 13;
+            psv0[4 + 0x18] = kind as u8;
             psv0[4 + 0x1B] = 2; // Triangle
             psv0[4 + 0x24..4 + 0x28].copy_from_slice(&32u32.to_le_bytes());
             psv0[4 + 0x28..4 + 0x2C].copy_from_slice(&1u32.to_le_bytes());
@@ -4828,6 +4877,410 @@ mod tests {
             (nm_rs_vt.unknown.release)(nm_rs_ptr);
             let alloc_vt = &*(*(alloc as *const crate::allocator::ID3D12CommandAllocator)).vtbl;
             (alloc_vt.unknown.release)(alloc);
+        }
+    }
+
+    #[test]
+    fn xbox_subobj24_dxil_kind_disambiguation_and_live_root_sig_guards() {
+        let ms_dxbc = build_dxil_kind_dxbc_for_pso(13, true, 0xC0DE_0024);
+        let task_dxbc = build_dxil_kind_dxbc_for_pso(14, false, 0xC0DE_0014);
+        let non_dxbc_bytes = b"not-a-dxbc-container-blob".to_vec();
+        let ps_bytes = {
+            let rs_empty = NyrsRootSignature {
+                parameters: Vec::new(),
+                static_samplers: Vec::new(),
+            };
+            let words = synthesize_empty_fragment_spirv(&rs_empty, false);
+            let mut out = Vec::with_capacity(words.len() * 4);
+            for w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+        let vs_bytes = minimal_spirv_bytes();
+
+        let ms_bc = D3D12_SHADER_BYTECODE {
+            shader_bytecode: ms_dxbc.as_ptr().cast(),
+            byte_length: ms_dxbc.len(),
+        };
+        let task_bc = D3D12_SHADER_BYTECODE {
+            shader_bytecode: task_dxbc.as_ptr().cast(),
+            byte_length: task_dxbc.len(),
+        };
+        let non_dxbc_bc = D3D12_SHADER_BYTECODE {
+            shader_bytecode: non_dxbc_bytes.as_ptr().cast(),
+            byte_length: non_dxbc_bytes.len(),
+        };
+        let ps_bc = D3D12_SHADER_BYTECODE {
+            shader_bytecode: ps_bytes.as_ptr().cast(),
+            byte_length: ps_bytes.len(),
+        };
+        let vs_bc = D3D12_SHADER_BYTECODE {
+            shader_bytecode: vs_bytes.as_ptr().cast(),
+            byte_length: vs_bytes.len(),
+        };
+        let dummy_bc = D3D12_SHADER_BYTECODE {
+            shader_bytecode: 0x1000usize as *const c_void,
+            byte_length: 16,
+        };
+        let mut rts = D3D12_RT_FORMAT_ARRAY {
+            rt_formats: [DXGI_FORMAT_UNKNOWN; 8],
+            num_render_targets: 1,
+        };
+        rts.rt_formats[0] = crate::types::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        let call_stream = |d: *mut c_void,
+                           stream: &mut Vec<u8>,
+                           out: &mut *mut c_void|
+         -> (HRESULT, CreatePipelineStateTrace) {
+            let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                size_in_bytes: stream.len(),
+                p_pipeline_state_subobject_stream: stream.as_mut_ptr().cast(),
+            };
+            let mut trace = CreatePipelineStateTrace::default();
+            let hr = unsafe {
+                create_pipeline_state_inner(
+                    d,
+                    &desc,
+                    &IID_ID3D12PIPELINE_STATE,
+                    out,
+                    &mut trace,
+                    47,
+                )
+            };
+            (hr, trace)
+        };
+
+        let make_device = |host: Arc<dyn HostGpu>, origin: DeviceOrigin| {
+            crate::device::create_device_with_callbacks_and_origin(
+                host, None, None, None, None, None, origin,
+            )
+        };
+
+        // Xbox host WITH mesh_shaders enabled.
+        let xbox_host = Arc::new(PipelineRecordingHost::with_mesh_features(true, true));
+        let xbox_dev = make_device(
+            Arc::clone(&xbox_host) as Arc<dyn HostGpu>,
+            DeviceOrigin::Xbox,
+        );
+        let xbox_ptr = xbox_dev.as_void_ptr();
+        let xbox_vt = unsafe { &*xbox_dev.vtbl };
+        let xbox_rs = create_empty_rs(xbox_ptr, xbox_vt);
+
+        // Windows host WITH mesh_shaders enabled.
+        let win_host = Arc::new(PipelineRecordingHost::with_mesh_features(true, true));
+        let win_dev = make_device(
+            Arc::clone(&win_host) as Arc<dyn HostGpu>,
+            DeviceOrigin::Windows,
+        );
+        let win_ptr = win_dev.as_void_ptr();
+        let win_vt = unsafe { &*win_dev.vtbl };
+        let win_rs = create_empty_rs(win_ptr, win_vt);
+
+        // Xbox host WITHOUT mesh_shaders.
+        let xbox_no_mesh_host = Arc::new(PipelineRecordingHost::with_mesh_features(false, false));
+        let xbox_nm_dev = make_device(
+            Arc::clone(&xbox_no_mesh_host) as Arc<dyn HostGpu>,
+            DeviceOrigin::Xbox,
+        );
+        let xbox_nm_ptr = xbox_nm_dev.as_void_ptr();
+        let xbox_nm_vt = unsafe { &*xbox_nm_dev.vtbl };
+        let xbox_nm_rs = create_empty_rs(xbox_nm_ptr, xbox_nm_vt);
+
+        let before = snapshot_gpu_execution_milestones();
+
+        // 1. Xbox subobj=24 with Mesh (kind 13) DXIL succeeds as MS-only PipelineKind::Mesh.
+        let mut s_xbox_mesh = Vec::new();
+        push_stream_subobj(
+            &mut s_xbox_mesh,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            xbox_rs,
+        );
+        push_stream_subobj(
+            &mut s_xbox_mesh,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+            ms_bc,
+        );
+        push_stream_subobj(
+            &mut s_xbox_mesh,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+            ps_bc,
+        );
+        push_stream_subobj(
+            &mut s_xbox_mesh,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            rts,
+        );
+        let mut pso_xbox_mesh: *mut c_void = std::ptr::null_mut();
+        let (hr, tr) = call_stream(xbox_ptr, &mut s_xbox_mesh, &mut pso_xbox_mesh);
+        assert_eq!(hr, S_OK);
+        assert!(!pso_xbox_mesh.is_null());
+        assert_eq!(tr.reject_reason, None);
+        assert_eq!(tr.dxil_kind, None);
+        let pso_obj = unsafe { ID3D12PipelineState::from_raw(pso_xbox_mesh) }.unwrap();
+        assert!(matches!(pso_obj.state.kind, PipelineKind::Mesh(_)));
+
+        // Reclassified Xbox subobj=24=Mesh + VS hits mixed_vs_ms.
+        let mut s_xbox_mesh_vs = Vec::new();
+        push_stream_subobj(
+            &mut s_xbox_mesh_vs,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            xbox_rs,
+        );
+        push_stream_subobj(
+            &mut s_xbox_mesh_vs,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+            ms_bc,
+        );
+        push_stream_subobj(
+            &mut s_xbox_mesh_vs,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+            vs_bc,
+        );
+        let mut pso_bad: *mut c_void = std::ptr::null_mut();
+        let (hr, tr) = call_stream(xbox_ptr, &mut s_xbox_mesh_vs, &mut pso_bad);
+        assert_eq!(hr, E_INVALIDARG);
+        assert_eq!(tr.reject_reason, None);
+        assert_eq!(tr.kind, "mixed");
+
+        // Reclassified Xbox subobj=24=Mesh on host WITHOUT mesh_shaders rejects as mesh_only.
+        let mut s_xbox_nm = Vec::new();
+        push_stream_subobj(
+            &mut s_xbox_nm,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            xbox_nm_rs,
+        );
+        push_stream_subobj(
+            &mut s_xbox_nm,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+            ms_bc,
+        );
+        push_stream_subobj(
+            &mut s_xbox_nm,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+            ps_bc,
+        );
+        push_stream_subobj(
+            &mut s_xbox_nm,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            rts,
+        );
+        let (hr, tr) = call_stream(xbox_nm_ptr, &mut s_xbox_nm, &mut pso_bad);
+        assert_eq!(hr, E_NOTIMPL);
+        assert_eq!(tr.reject_reason, Some("unsupported_mesh_shaders"));
+        assert_eq!(
+            tr.reject_subobj,
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS)
+        );
+        assert_eq!(tr.dxil_kind, None);
+
+        // 2. Xbox subobj=24=Task (kind 14), non-DXBC bytes, and 24+25 together all fail closed.
+        let mut s_xbox_task = Vec::new();
+        push_stream_subobj(
+            &mut s_xbox_task,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            xbox_rs,
+        );
+        push_stream_subobj(
+            &mut s_xbox_task,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+            task_bc,
+        );
+        push_stream_subobj(
+            &mut s_xbox_task,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+            ps_bc,
+        );
+        let (hr, tr) = call_stream(xbox_ptr, &mut s_xbox_task, &mut pso_bad);
+        assert_eq!(hr, E_NOTIMPL);
+        assert_eq!(tr.reject_reason, Some("unsupported_amp_shader"));
+        assert_eq!(
+            tr.reject_subobj,
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS)
+        );
+        assert_eq!(tr.dxil_kind, Some(14));
+
+        let mut s_xbox_nondxbc = Vec::new();
+        push_stream_subobj(
+            &mut s_xbox_nondxbc,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            xbox_rs,
+        );
+        push_stream_subobj(
+            &mut s_xbox_nondxbc,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+            non_dxbc_bc,
+        );
+        push_stream_subobj(
+            &mut s_xbox_nondxbc,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+            ps_bc,
+        );
+        let (hr, tr) = call_stream(xbox_ptr, &mut s_xbox_nondxbc, &mut pso_bad);
+        assert_eq!(hr, E_NOTIMPL);
+        assert_eq!(tr.reject_reason, Some("unsupported_amp_shader"));
+        assert_eq!(
+            tr.reject_subobj,
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS)
+        );
+        assert_eq!(tr.dxil_kind, None);
+
+        let mut s_xbox_24_25 = Vec::new();
+        push_stream_subobj(
+            &mut s_xbox_24_25,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            xbox_rs,
+        );
+        push_stream_subobj(
+            &mut s_xbox_24_25,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+            ms_bc,
+        );
+        push_stream_subobj(
+            &mut s_xbox_24_25,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+            ms_bc,
+        );
+        push_stream_subobj(
+            &mut s_xbox_24_25,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+            ps_bc,
+        );
+        let (hr, tr) = call_stream(xbox_ptr, &mut s_xbox_24_25, &mut pso_bad);
+        assert_eq!(hr, E_NOTIMPL);
+        assert_eq!(tr.reject_reason, Some("unsupported_amp_shader"));
+        assert_eq!(
+            tr.reject_subobj,
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS)
+        );
+        assert_eq!(tr.dxil_kind, None);
+
+        // 3. Xbox subobj=24=Mesh + IB_STRIP_CUT_VALUE or GS still fails closed with real non-AS reason.
+        let mut s_xbox_ib = Vec::new();
+        push_stream_subobj(
+            &mut s_xbox_ib,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            xbox_rs,
+        );
+        push_stream_subobj(
+            &mut s_xbox_ib,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+            ms_bc,
+        );
+        push_stream_subobj(
+            &mut s_xbox_ib,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
+            2u32,
+        );
+        let (hr, tr) = call_stream(xbox_ptr, &mut s_xbox_ib, &mut pso_bad);
+        assert_eq!(hr, E_NOTIMPL);
+        assert_eq!(tr.reject_reason, Some("unsupported_ib_strip_cut"));
+        assert_eq!(
+            tr.reject_subobj,
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE)
+        );
+        assert_eq!(tr.dxil_kind, None);
+
+        let mut s_xbox_gs = Vec::new();
+        push_stream_subobj(
+            &mut s_xbox_gs,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            xbox_rs,
+        );
+        push_stream_subobj(
+            &mut s_xbox_gs,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+            ms_bc,
+        );
+        push_stream_subobj(
+            &mut s_xbox_gs,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
+            dummy_bc,
+        );
+        let (hr, tr) = call_stream(xbox_ptr, &mut s_xbox_gs, &mut pso_bad);
+        assert_eq!(hr, E_NOTIMPL);
+        assert_eq!(tr.reject_reason, Some("unsupported_shader_stage"));
+        assert_eq!(
+            tr.reject_subobj,
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS)
+        );
+        assert_eq!(tr.dxil_kind, None);
+
+        // 4. Windows subobj=24=Mesh still returns E_NOTIMPL without inspecting DXIL.
+        let mut s_win_mesh = Vec::new();
+        push_stream_subobj(
+            &mut s_win_mesh,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            win_rs,
+        );
+        push_stream_subobj(
+            &mut s_win_mesh,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+            ms_bc,
+        );
+        push_stream_subobj(
+            &mut s_win_mesh,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+            ps_bc,
+        );
+        push_stream_subobj(
+            &mut s_win_mesh,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            rts,
+        );
+        let (hr, tr) = call_stream(win_ptr, &mut s_win_mesh, &mut pso_bad);
+        assert_eq!(hr, E_NOTIMPL);
+        assert_eq!(tr.reject_reason, Some("unsupported_amp_shader"));
+        assert_eq!(
+            tr.reject_subobj,
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS)
+        );
+        assert_eq!(tr.dxil_kind, None);
+
+        // 5. Forged (non-live) root signature pointer with unreadable dummy bytecode pointer returns
+        //    E_NOTIMPL without dereferencing either pointer.
+        let forged_rs: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        let bogus_bc = D3D12_SHADER_BYTECODE {
+            shader_bytecode: 0xBAD0_0000usize as *const c_void,
+            byte_length: 64,
+        };
+        let mut s_forged = Vec::new();
+        push_stream_subobj(
+            &mut s_forged,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            forged_rs,
+        );
+        push_stream_subobj(
+            &mut s_forged,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+            bogus_bc,
+        );
+        let (hr, tr) = call_stream(xbox_ptr, &mut s_forged, &mut pso_bad);
+        assert_eq!(hr, E_NOTIMPL);
+        assert_eq!(tr.reject_reason, Some("unsupported_amp_shader"));
+        assert_eq!(
+            tr.reject_subobj,
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS)
+        );
+        assert_eq!(tr.dxil_kind, None);
+
+        let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert!(delta.successful_mesh_psos >= 1);
+        assert!(delta.pso_stream_rejects_amp_mesh >= 5);
+        assert!(delta.pso_stream_rejects_mesh_only >= 1);
+        assert!(delta.pso_stream_rejects_mesh_stage >= 6);
+        assert!(delta.mesh_pso_unique_ms_hashes >= 1);
+        assert!(delta.mesh_pso_unique_as_hashes >= 2);
+
+        unsafe {
+            let pso_vt = &*(*(pso_xbox_mesh as *const ID3D12PipelineState)).vtbl;
+            (pso_vt.unknown.release)(pso_xbox_mesh);
+            let rs_vt = &*(*(xbox_rs as *const ID3D12RootSignature)).vtbl;
+            (rs_vt.unknown.release)(xbox_rs);
+            let win_rs_vt = &*(*(win_rs as *const ID3D12RootSignature)).vtbl;
+            (win_rs_vt.unknown.release)(win_rs);
+            let nm_rs_vt = &*(*(xbox_nm_rs as *const ID3D12RootSignature)).vtbl;
+            (nm_rs_vt.unknown.release)(xbox_nm_rs);
         }
     }
 }
