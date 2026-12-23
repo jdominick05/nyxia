@@ -1612,6 +1612,7 @@ fn session_host_shutdown_guard_detaches_presenter_before_revoking_host() {
 
     let mut guard = SessionHostShutdownGuard {
         host: Some(session_host),
+        renderdoc_target_guard: None,
         slot: Arc::clone(&slot),
         frame_sink: Some(Arc::clone(&frame_sink)),
         native_attached: Some(Arc::clone(&attached)),
@@ -1777,6 +1778,7 @@ fn launch_session_stop_flushes_caches_once_when_worker_stays_blocked() {
     // the live guest worker thread stack.
     let mut guard = SessionHostShutdownGuard {
         host: Some(Arc::clone(&session_host)),
+        renderdoc_target_guard: None,
         slot: Arc::clone(&slot),
         frame_sink: Some(Arc::clone(&frame_sink)),
         native_attached: None,

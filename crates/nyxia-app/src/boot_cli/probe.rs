@@ -277,11 +277,12 @@ fn run_boot_probe_with_facts_and_dump_inner(
     let _kernel_guard = KernelContext::enter(&ctx);
 
     let mut gpu_note = String::new();
-    let (d3d_ctx, session_host, pipeline_cache_saver, shader_cache_saver): (
+    let (d3d_ctx, session_host, pipeline_cache_saver, shader_cache_saver, renderdoc_target_guard): (
         Option<Arc<D3D12RuntimeContext>>,
         Option<Arc<SessionHostGpu>>,
         Option<PipelineCacheSaver>,
         Option<ShaderCacheSaver>,
+        Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
     ) = if matches!(stage, BootStage::Init | BootStage::Entry) {
         nyxia_d3d12::init_renderdoc_capture_hook();
         nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk);
@@ -292,7 +293,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                 build_runtime_with_session_host(&ctx, mock_host, frame_sink);
             gpu_note = format!("GPU Runtime: Vulkan 1.3 ({adapter_name})\n");
             gpu_runtime = GpuRuntimeKind::Vulkan13;
-            (Some(runtime_ctx), Some(session_host), None, None)
+            (Some(runtime_ctx), Some(session_host), None, None, None)
         } else {
             let explicit_gpu = device.is_some() || validation;
             match init_d3d12_runtime(&ctx, device, validation, pipeline_cache, shader_cache) {
@@ -305,6 +306,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         Some(init.session_host),
                         init.pipeline_cache_saver,
                         init.shader_cache_saver,
+                        init.renderdoc_target_guard,
                     )
                 }
                 Err(err) if explicit_gpu => return Err(err),
@@ -312,7 +314,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
                     gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
-                    (None, None, None, None)
+                    (None, None, None, None, None)
                 }
             }
         }
@@ -329,6 +331,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         Some(init.session_host),
                         init.pipeline_cache_saver,
                         init.shader_cache_saver,
+                        init.renderdoc_target_guard,
                     )
                 }
                 Err(err) if explicit_gpu => return Err(err),
@@ -336,18 +339,19 @@ fn run_boot_probe_with_facts_and_dump_inner(
                     gpu_note =
                         format!("GPU Runtime: CPU-only HLE mode (Vulkan unavailable: {err})\n");
                     gpu_runtime = GpuRuntimeKind::CpuOnlyHle;
-                    (None, None, None, None)
+                    (None, None, None, None, None)
                 }
             }
         }
     } else {
-        (None, None, None, None)
+        (None, None, None, None, None)
     };
     let shader_cache_slot: Arc<std::sync::Mutex<Option<ShaderCacheSummary>>> =
         Arc::new(std::sync::Mutex::new(None));
     let session_host_for_stats = session_host.clone();
     let mut session_host_guard = SessionHostShutdownGuard {
         host: session_host,
+        renderdoc_target_guard,
         pipeline_cache_saver,
         shader_cache_saver,
         shader_cache_out: Some(Arc::clone(&shader_cache_slot)),
@@ -1436,6 +1440,7 @@ struct InitializedD3d12Runtime {
     pipeline_cache_saver: Option<PipelineCacheSaver>,
     pipeline_cache: Option<PipelineCacheSummary>,
     shader_cache_saver: Option<ShaderCacheSaver>,
+    renderdoc_target_guard: Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
 }
 
 fn init_d3d12_runtime(
@@ -1447,10 +1452,11 @@ fn init_d3d12_runtime(
 ) -> Result<InitializedD3d12Runtime> {
     let vk_ctx = GantryContext::new(validation, device, None)
         .map_err(|e| anyhow::anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
-    let (host, pipeline_cache_saver, pipeline_cache_summary): (
+    let (host, pipeline_cache_saver, pipeline_cache_summary, renderdoc_target_guard): (
         Arc<dyn HostGpu>,
         Option<PipelineCacheSaver>,
         Option<PipelineCacheSummary>,
+        Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
     ) = if let Some(cache_path) = pipeline_cache {
         let (initial_bytes, load_outcome, load_warn) =
             load_pipeline_cache_bytes_with_outcome(cache_path);
@@ -1461,6 +1467,10 @@ fn init_d3d12_runtime(
             VkHost::with_pipeline_cache(vk_ctx, &initial_bytes)
                 .map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
         );
+        let rdoc_guard = nyxia_d3d12::register_renderdoc_vulkan_target(
+            crate::runtime::extract_raw_vk_instance(&vk_host),
+            0,
+        );
         let cache_init_status = vk_host.pipeline_cache_init_status();
         let cache_summary = PipelineCacheSummary::from_init_status(cache_init_status, load_outcome);
         eprintln!("{}", format_pipeline_cache_init_diagnostic(&cache_summary));
@@ -1469,11 +1479,16 @@ fn init_d3d12_runtime(
             vk_host as Arc<dyn HostGpu>,
             Some(saver),
             Some(cache_summary),
+            Some(rdoc_guard),
         )
     } else {
         let vk_host = Arc::new(
             VkHost::new(vk_ctx)
                 .map_err(|e| anyhow::anyhow!("Gantry VkHost creation failed: {e}"))?,
+        );
+        let rdoc_guard = nyxia_d3d12::register_renderdoc_vulkan_target(
+            crate::runtime::extract_raw_vk_instance(&vk_host),
+            0,
         );
         let cache_init_status = vk_host.pipeline_cache_init_status();
         if cache_init_status.was_replaced_with_empty() {
@@ -1483,7 +1498,7 @@ fn init_d3d12_runtime(
             );
             eprintln!("{}", format_pipeline_cache_init_diagnostic(&cache_summary));
         }
-        (vk_host as Arc<dyn HostGpu>, None, None)
+        (vk_host as Arc<dyn HostGpu>, None, None, Some(rdoc_guard))
     };
     let (mut context, session_host, adapter_name) =
         build_runtime_with_session_host(kernel, host, Arc::new(FrameSink::new()));
@@ -1504,5 +1519,6 @@ fn init_d3d12_runtime(
         pipeline_cache_saver,
         pipeline_cache: pipeline_cache_summary,
         shader_cache_saver,
+        renderdoc_target_guard,
     })
 }

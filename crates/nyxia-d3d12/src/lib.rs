@@ -72,7 +72,10 @@ pub use exports::{
 };
 pub use native_present::{NativeSwapchainPresenter, compute_letterbox_viewport};
 pub use nobc_fssm::{FssmEmitCounters, fssm_emit_counters};
-pub use renderdoc::init_renderdoc_capture_hook;
+pub use renderdoc::{
+    RenderDocVulkanTargetGuard, clear_renderdoc_vulkan_target, init_renderdoc_capture_hook,
+    register_renderdoc_vulkan_target,
+};
 pub use session_host::{ResourceCounterSnapshot, SessionHostGpu, SessionHostResourceStats};
 pub use shader::{
     CachedShaderErrorKind, InlineStaticSampler, NYXS_MAGIC, NYXS_VERSION, NyxsExport,

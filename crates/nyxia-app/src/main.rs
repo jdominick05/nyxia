@@ -239,6 +239,7 @@ fn main() -> Result<()> {
     attach_parent_console_if_cli();
     let cli = Cli::parse();
     validate_cli(&cli)?;
+    nyxia_d3d12::init_renderdoc_capture_hook();
     let d3d12_trace_enabled = boot_summary::apply_d3d12_trace_env(cli.trace_d3d12);
     install_bcpack_tables_from_env();
 

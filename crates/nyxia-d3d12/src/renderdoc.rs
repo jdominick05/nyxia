@@ -2,23 +2,31 @@
 //!
 //! Headless `--boot-probe` sessions present through an offscreen [`FrameSink`] without a
 //! `VkSwapchainKHR` / `vkQueuePresentKHR` boundary, so RenderDoc cannot automatically detect
-//! frame boundaries. When enabled via environment variables and injected with `renderdoc.dll`,
-//! this hook brackets a single complete frame between present boundaries (both
+//! frame boundaries. In `--launch` mode both the `eframe`/OpenGL UI context and the Gantry
+//! Vulkan context coexist in one process, so the host app registers the active `(VkInstance, HWND)`
+//! pair via [`register_renderdoc_vulkan_target`]. When enabled via environment variables and
+//! injected with `renderdoc.dll`, this hook derives `RENDERDOC_DEVICEPOINTER_FROM_VKINSTANCE`
+//! (`*((void **)inst)`), calls `SetActiveWindow(device, hwnd)` when both pointers are non-null,
+//! and brackets a single complete frame between present boundaries (both
 //! `CommandQueueState::present_resource` and DXGI `swap_chain_present`, with `Present1`
 //! delegating to `Present`): it drains prior GPU work and calls
-//! `StartFrameCapture(NULL, NULL)` at the end of present `n - 1`, then drains the captured
-//! frame and calls `EndFrameCapture(NULL, NULL)` at the end of present `n`.
+//! `StartFrameCapture(device, hwnd)` at the end of present `n - 1`, then drains the captured
+//! frame and calls `EndFrameCapture(device, hwnd)` at the end of present `n` with the identical
+//! latched target pair (falling back to `(NULL, NULL)` when unregistered).
 //!
 //! Notes:
 //! - This module adds zero crate dependencies and never calls `LoadLibrary`: on Windows it
 //!   probes only an already-injected `renderdoc.dll` via `GetModuleHandleA` + `GetProcAddress`,
 //!   so it stays fail-closed/inert unless RenderDoc is injected or preloaded (for example via
 //!   `renderdoccmd capture`).
+//! - `NYXIA_RENDERDOC_CAPTURE_TRIGGER_FILE=<path>` enables deterministic on-demand single-frame
+//!   capture via a sentinel file polled only while `Idle` and only when configured (standalone or
+//!   alongside frame/draw thresholds).
 //! - `NYXIA_RENDERDOC_EXIT_AFTER_CAPTURE` calls [`FrameSink::request_stop`], which is a no-op
 //!   on the no-sink branch of `CommandQueueState::present_resource`.
 //! - Completion logs emit at most the sanitized capture file basename (`file=<basename>`),
-//!   never a full host directory path.
-//! - On non-Windows targets, or when neither trigger env var is set, this hook is a zero-cost
+//!   never a full host directory path or sentinel file path.
+//! - On non-Windows targets, or when no trigger env var is set, this hook is a zero-cost
 //!   no-op.
 
 use std::ffi::{c_char, c_int, c_void};
@@ -98,12 +106,16 @@ const _: () = {
 /// Parsed environment configuration controlling opt-in RenderDoc frame capture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RenderDocCaptureConfig {
+    /// Whether numeric frame/draw thresholds (`AFTER_DRAWS` or `CAPTURE_FRAME`) are configured.
+    pub(crate) has_threshold_trigger: bool,
     /// Minimum cumulative accepted draw count required before arming capture.
     pub(crate) min_total_draws: u64,
     /// Minimum presented frame index required before arming capture.
     pub(crate) min_frame_index: u64,
     /// Minimum accepted draws observed in the preceding frame before arming capture.
     pub(crate) min_frame_draws: u64,
+    /// Optional sentinel file path polled while `Idle` to trigger a single-frame capture.
+    pub(crate) trigger_file: Option<String>,
     /// Optional capture file path template forwarded to `SetCaptureFilePathTemplate`.
     pub(crate) capture_path_template: Option<String>,
     /// Whether to request [`FrameSink::request_stop`] after a successful capture ends.
@@ -112,8 +124,8 @@ pub(crate) struct RenderDocCaptureConfig {
 
 /// Parse RenderDoc capture configuration from an environment lookup closure.
 ///
-/// Returns `None` unless at least one of `NYXIA_RENDERDOC_CAPTURE_AFTER_DRAWS` or
-/// `NYXIA_RENDERDOC_CAPTURE_FRAME` parses as a valid `u64`.
+/// Returns `None` unless at least one of `NYXIA_RENDERDOC_CAPTURE_AFTER_DRAWS`,
+/// `NYXIA_RENDERDOC_CAPTURE_FRAME`, or `NYXIA_RENDERDOC_CAPTURE_TRIGGER_FILE` is configured.
 pub(crate) fn parse_capture_config(
     get_env: impl Fn(&str) -> Option<String>,
 ) -> Option<RenderDocCaptureConfig> {
@@ -121,8 +133,12 @@ pub(crate) fn parse_capture_config(
         get_env("NYXIA_RENDERDOC_CAPTURE_AFTER_DRAWS").and_then(|v| v.trim().parse::<u64>().ok());
     let after_frame =
         get_env("NYXIA_RENDERDOC_CAPTURE_FRAME").and_then(|v| v.trim().parse::<u64>().ok());
+    let trigger_file = get_env("NYXIA_RENDERDOC_CAPTURE_TRIGGER_FILE")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && !v.contains('\0'));
 
-    if after_draws.is_none() && after_frame.is_none() {
+    let has_threshold_trigger = after_draws.is_some() || after_frame.is_some();
+    if !has_threshold_trigger && trigger_file.is_none() {
         return None;
     }
 
@@ -138,18 +154,199 @@ pub(crate) fn parse_capture_config(
     });
 
     Some(RenderDocCaptureConfig {
+        has_threshold_trigger,
         min_total_draws: after_draws.unwrap_or(0),
         min_frame_index: after_frame.unwrap_or(0),
         min_frame_draws,
+        trigger_file,
         capture_path_template,
         exit_after_capture,
     })
 }
 
+/// Raw `(RENDERDOC_DevicePointer, RENDERDOC_WindowHandle)` pair stored without raw pointers so
+/// [`CaptureStateMachine`] remains `Send + Sync`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CaptureTarget {
+    device: usize,
+    hwnd: usize,
+}
+
+impl CaptureTarget {
+    #[cfg(test)]
+    const NULL: Self = Self { device: 0, hwnd: 0 };
+
+    fn from_ptrs(device: *mut c_void, hwnd: *mut c_void) -> Self {
+        Self {
+            device: device as usize,
+            hwnd: hwnd as usize,
+        }
+    }
+
+    fn into_ptrs(self) -> (*mut c_void, *mut c_void) {
+        (self.device as *mut c_void, self.hwnd as *mut c_void)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RegisteredVulkanTarget {
+    generation: u64,
+    raw_vk_instance: u64,
+    native_window_handle: usize,
+}
+
+static VULKAN_TARGET: Mutex<RegisteredVulkanTarget> = Mutex::new(RegisteredVulkanTarget {
+    generation: 0,
+    raw_vk_instance: 0,
+    native_window_handle: 0,
+});
+static CAPTURE_OP_LOCK: Mutex<()> = Mutex::new(());
+
+/// Derive RenderDoc's `RENDERDOC_DevicePointer` from a raw `VkInstance` handle.
+///
+/// Implements `RENDERDOC_DEVICEPOINTER_FROM_VKINSTANCE(inst)` (`*((void **)inst)`),
+/// returning `std::ptr::null_mut()` when `raw_vk_instance == 0` or cannot represent a host pointer.
+///
+/// # Safety
+/// When non-zero, `raw_vk_instance` must be a valid live `VkInstance` handle pointing to a
+/// readable Vulkan dispatch-table pointer.
+pub(crate) unsafe fn device_pointer_from_vk_instance(raw_vk_instance: u64) -> *mut c_void {
+    if raw_vk_instance == 0 {
+        return std::ptr::null_mut();
+    }
+    let Ok(addr) = usize::try_from(raw_vk_instance) else {
+        return std::ptr::null_mut();
+    };
+    let ptr = addr as *const *mut c_void;
+    if ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: Caller guarantees non-zero `raw_vk_instance` points to a valid dispatch table slot.
+    unsafe { std::ptr::read_unaligned(ptr) }
+}
+
+#[inline]
+fn window_pointer_from_handle(native_window_handle: usize) -> *mut c_void {
+    if native_window_handle == 0 {
+        std::ptr::null_mut()
+    } else {
+        native_window_handle as *mut c_void
+    }
+}
+
+/// Invoke `SetActiveWindow(device, hwnd)` strictly when both pointers are non-null.
+fn maybe_set_active_window(
+    device: *mut c_void,
+    hwnd: *mut c_void,
+    set_active_window: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+) -> bool {
+    if device.is_null() || hwnd.is_null() {
+        return false;
+    }
+    let Some(func) = set_active_window else {
+        return false;
+    };
+    // SAFETY: Both `device` and `hwnd` are non-null and belong to the registered active target.
+    unsafe { func(device, hwnd) };
+    true
+}
+
+fn current_capture_target() -> CaptureTarget {
+    let slot = VULKAN_TARGET.lock().unwrap_or_else(|p| p.into_inner());
+    // SAFETY: Registered non-zero `raw_vk_instance` is cleared under `CAPTURE_OP_LOCK` before
+    // `VkHost` drops, so while `CAPTURE_OP_LOCK` is held here the `VkInstance` remains live.
+    let device = unsafe { device_pointer_from_vk_instance(slot.raw_vk_instance) };
+    let hwnd = window_pointer_from_handle(slot.native_window_handle);
+    CaptureTarget::from_ptrs(device, hwnd)
+}
+
+/// RAII guard that clears the registered RenderDoc Vulkan target on drop unless superseded by a
+/// newer registration.
+///
+/// Must be dropped strictly before the associated `VkHost` / `VkInstance` is destroyed.
+pub struct RenderDocVulkanTargetGuard {
+    generation: u64,
+    active: bool,
+}
+
+impl RenderDocVulkanTargetGuard {
+    /// Clear the registered target immediately if this guard still owns the active registration.
+    pub fn clear_now(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let _op_guard = CAPTURE_OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = VULKAN_TARGET.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.generation == self.generation {
+            slot.raw_vk_instance = 0;
+            slot.native_window_handle = 0;
+        }
+    }
+}
+
+impl Drop for RenderDocVulkanTargetGuard {
+    fn drop(&mut self) {
+        self.clear_now();
+    }
+}
+
+/// Register the active Gantry `VkInstance` handle and optional native window handle (`HWND`) for
+/// RenderDoc frame targeting.
+///
+/// When a RenderDoc trigger env var is configured and `renderdoc.dll` is attached, and both the
+/// derived device pointer and window handle are non-null, calls `SetActiveWindow(device, hwnd)`.
+///
+/// Returns a [`RenderDocVulkanTargetGuard`] that must be dropped before `VkHost` drops.
+pub fn register_renderdoc_vulkan_target(
+    raw_vk_instance: u64,
+    native_window_handle: usize,
+) -> RenderDocVulkanTargetGuard {
+    let (generation, device, hwnd) = {
+        let mut slot = VULKAN_TARGET.lock().unwrap_or_else(|p| p.into_inner());
+        let next_gen = slot.generation.wrapping_add(1).max(1);
+        slot.generation = next_gen;
+        slot.raw_vk_instance = raw_vk_instance;
+        slot.native_window_handle = native_window_handle;
+        // SAFETY: Caller supplies a live `VkInstance` handle for the duration of the guard.
+        let device = unsafe { device_pointer_from_vk_instance(raw_vk_instance) };
+        let hwnd = window_pointer_from_handle(native_window_handle);
+        (next_gen, device, hwnd)
+    };
+
+    if !device.is_null()
+        && !hwnd.is_null()
+        && let Some(config) = capture_config()
+        && let Some(api) = renderdoc_api(config)
+    {
+        let _ = maybe_set_active_window(device, hwnd, api.set_active_window);
+    }
+
+    RenderDocVulkanTargetGuard {
+        generation,
+        active: true,
+    }
+}
+
+/// Unconditionally clear the currently registered RenderDoc Vulkan target.
+///
+/// Synchronizes with in-flight `StartFrameCapture` / `EndFrameCapture` calls via the capture
+/// operation lock so callers can safely destroy `VkHost` after this returns.
+pub fn clear_renderdoc_vulkan_target() {
+    let _op_guard = CAPTURE_OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut slot = VULKAN_TARGET.lock().unwrap_or_else(|p| p.into_inner());
+    slot.raw_vk_instance = 0;
+    slot.native_window_handle = 0;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CapturePhase {
     Idle,
-    Capturing { start_frame: u64, start_draws: u64 },
+    Capturing {
+        start_frame: u64,
+        start_draws: u64,
+        target: CaptureTarget,
+    },
     Done,
 }
 
@@ -160,11 +357,13 @@ enum CaptureAction {
         frame_index: u64,
         total_draws: u64,
         prev_frame_draws: u64,
+        target: CaptureTarget,
     },
     End {
         frame_index: u64,
         start_frame: u64,
         draws_in_frame: u64,
+        target: CaptureTarget,
     },
 }
 
@@ -188,6 +387,8 @@ impl CaptureStateMachine {
         frame_index: u64,
         total_draws: u64,
         config: &RenderDocCaptureConfig,
+        target: CaptureTarget,
+        poll_trigger_file: impl FnOnce() -> bool,
     ) -> CaptureAction {
         let prev_total = self.last_total_draws;
         let frame_draws = prev_total.map_or(0, |prev| total_draws.saturating_sub(prev));
@@ -199,18 +400,24 @@ impl CaptureStateMachine {
                 // attaching mid-run with accumulated draws cannot cause a first-call spike.
                 let frame_draws_ok = config.min_frame_draws == 0
                     || (prev_total.is_some() && frame_draws >= config.min_frame_draws);
-                if frame_index >= config.min_frame_index
+                let threshold_ready = config.has_threshold_trigger
+                    && frame_index >= config.min_frame_index
                     && total_draws >= config.min_total_draws
-                    && frame_draws_ok
-                {
+                    && frame_draws_ok;
+                // Only touch the filesystem when configured, in Idle, and not already armed.
+                let sentinel_ready =
+                    !threshold_ready && config.trigger_file.is_some() && poll_trigger_file();
+                if threshold_ready || sentinel_ready {
                     self.phase = CapturePhase::Capturing {
                         start_frame: frame_index.saturating_add(1),
                         start_draws: total_draws,
+                        target,
                     };
                     CaptureAction::Start {
                         frame_index,
                         total_draws,
                         prev_frame_draws: frame_draws,
+                        target,
                     }
                 } else {
                     CaptureAction::None
@@ -219,17 +426,28 @@ impl CaptureStateMachine {
             CapturePhase::Capturing {
                 start_frame,
                 start_draws,
+                target: latched_target,
             } => {
                 self.phase = CapturePhase::Done;
                 CaptureAction::End {
                     frame_index,
                     start_frame,
                     draws_in_frame: total_draws.saturating_sub(start_draws),
+                    target: latched_target,
                 }
             }
             CapturePhase::Done => CaptureAction::None,
         }
     }
+}
+
+fn consume_trigger_file(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    if !p.exists() {
+        return false;
+    }
+    let _ = std::fs::remove_file(p);
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,9 +491,11 @@ fn drive_frame_present(
     config: &RenderDocCaptureConfig,
     frame_index: u64,
     total_draws: u64,
+    target: CaptureTarget,
+    poll_trigger_file: impl FnOnce() -> bool,
     wait_idle: impl FnOnce(),
-    start_capture: impl FnOnce(),
-    end_capture: impl FnOnce() -> EndCaptureResult,
+    start_capture: impl FnOnce(CaptureTarget),
+    end_capture: impl FnOnce(CaptureTarget) -> EndCaptureResult,
     request_stop: impl FnOnce(),
     emit: impl FnOnce(String),
 ) {
@@ -284,7 +504,7 @@ fn drive_frame_present(
     let op_guard = op_lock.lock().unwrap_or_else(|p| p.into_inner());
     let action = {
         let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.step(frame_index, total_draws, config)
+        guard.step(frame_index, total_draws, config, target, poll_trigger_file)
     };
     match action {
         CaptureAction::None => {}
@@ -292,21 +512,25 @@ fn drive_frame_present(
             frame_index,
             total_draws,
             prev_frame_draws,
+            target,
         } => {
             wait_idle();
-            start_capture();
+            start_capture(target);
             drop(op_guard);
             emit(format!(
-                "[nyxia-d3d12] renderdoc_capture action=start frame_index={frame_index} total_draws={total_draws} prev_frame_draws={prev_frame_draws}"
+                "[nyxia-d3d12] renderdoc_capture action=start frame_index={frame_index} total_draws={total_draws} prev_frame_draws={prev_frame_draws} targeted={} has_hwnd={}",
+                target.device != 0,
+                target.hwnd != 0,
             ));
         }
         CaptureAction::End {
             frame_index,
             start_frame,
             draws_in_frame,
+            target,
         } => {
             wait_idle();
-            let result = end_capture();
+            let result = end_capture(target);
             drop(op_guard);
             let file_display = result.path.as_deref().unwrap_or("<none>");
             emit(format!(
@@ -394,11 +618,12 @@ fn renderdoc_api(config: &RenderDocCaptureConfig) -> Option<RenderDocApi112> {
     *API.get_or_init(|| {
         let api = load_injected_renderdoc_api(config);
         emit_renderdoc_line(&format!(
-            "[nyxia-d3d12] renderdoc_capture action=init attached={} min_frame={} min_draws={} min_frame_draws={}",
+            "[nyxia-d3d12] renderdoc_capture action=init attached={} min_frame={} min_draws={} min_frame_draws={} trigger_file={}",
             api.is_some(),
             config.min_frame_index,
             config.min_total_draws,
             config.min_frame_draws,
+            config.trigger_file.is_some(),
         ));
         api
     })
@@ -451,9 +676,10 @@ fn query_latest_capture_path(api: &RenderDocApi112, num_captures: u32) -> Option
 
 /// Initialize the opt-in RenderDoc in-application capture hook.
 ///
-/// Call this before launching guest code so RenderDoc's crash handler is unloaded early if
-/// `renderdoc.dll` was injected into the process. When neither
-/// `NYXIA_RENDERDOC_CAPTURE_AFTER_DRAWS` nor `NYXIA_RENDERDOC_CAPTURE_FRAME` is set, this
+/// Call this before launching guest code (and before `eframe`/OpenGL init in GUI/`--launch` mode)
+/// so RenderDoc's crash handler is unloaded early if `renderdoc.dll` was injected into the
+/// process. When no trigger env var (`NYXIA_RENDERDOC_CAPTURE_AFTER_DRAWS`,
+/// `NYXIA_RENDERDOC_CAPTURE_FRAME`, or `NYXIA_RENDERDOC_CAPTURE_TRIGGER_FILE`) is set, this
 /// returns immediately without probing Win32 or logging.
 pub fn init_renderdoc_capture_hook() {
     let Some(config) = capture_config() else {
@@ -497,28 +723,38 @@ pub(crate) fn on_frame_presented(
         return;
     };
     static STATE: Mutex<CaptureStateMachine> = Mutex::new(CaptureStateMachine::new());
-    static OP_LOCK: Mutex<()> = Mutex::new(());
 
     drive_frame_present(
         &STATE,
-        &OP_LOCK,
+        &CAPTURE_OP_LOCK,
         config,
         frame_index,
         total_draws,
+        current_capture_target(),
+        || {
+            config
+                .trigger_file
+                .as_deref()
+                .is_some_and(consume_trigger_file)
+        },
         || {
             let _ = host.wait_idle();
         },
-        || {
+        |target| {
             if let Some(start) = api.start_frame_capture {
-                // SAFETY: Passing `(NULL, NULL)` captures the active device/window context per
-                // the `RENDERDOC_API_1_1_2` contract.
-                unsafe { start(std::ptr::null_mut(), std::ptr::null_mut()) };
+                let (device, hwnd) = target.into_ptrs();
+                // SAFETY: `device` is either `NULL` (wildcard fallback when unregistered) or
+                // derived via `RENDERDOC_DEVICEPOINTER_FROM_VKINSTANCE` from the registered live
+                // `VkInstance`; `hwnd` is either `NULL` or the associated native child `HWND`.
+                unsafe { start(device, hwnd) };
             }
         },
-        || {
+        |target| {
+            let (device, hwnd) = target.into_ptrs();
             let ok = api.end_frame_capture.is_some_and(|end| {
-                // SAFETY: Matches the preceding `start_frame_capture(NULL, NULL)`.
-                unsafe { end(std::ptr::null_mut(), std::ptr::null_mut()) != 0 }
+                // SAFETY: Matches the exact latched `(device, hwnd)` pair passed to
+                // `start_frame_capture`.
+                unsafe { end(device, hwnd) != 0 }
             });
             let num_captures = api.get_num_captures.map_or(0, |get_num| {
                 // SAFETY: `get_num_captures` takes no arguments.
@@ -577,7 +813,15 @@ mod tests {
             parse_capture_config(env_from(&[
                 ("NYXIA_RENDERDOC_CAPTURE_AFTER_DRAWS", "not-a-number"),
                 ("NYXIA_RENDERDOC_CAPTURE_FRAME", ""),
+                ("NYXIA_RENDERDOC_CAPTURE_TRIGGER_FILE", "   "),
             ])),
+            None
+        );
+        assert_eq!(
+            parse_capture_config(env_from(&[(
+                "NYXIA_RENDERDOC_CAPTURE_TRIGGER_FILE",
+                "bad\0trigger"
+            )])),
             None
         );
 
@@ -591,9 +835,11 @@ mod tests {
         assert_eq!(
             by_draws,
             RenderDocCaptureConfig {
+                has_threshold_trigger: true,
                 min_total_draws: 120,
                 min_frame_index: 0,
                 min_frame_draws: 5,
+                trigger_file: None,
                 capture_path_template: Some("synthetic/out_cap".to_string()),
                 exit_after_capture: true,
             }
@@ -608,9 +854,11 @@ mod tests {
         assert_eq!(
             by_frame,
             RenderDocCaptureConfig {
+                has_threshold_trigger: true,
                 min_total_draws: 0,
                 min_frame_index: 4,
                 min_frame_draws: 0,
+                trigger_file: None,
                 capture_path_template: None,
                 exit_after_capture: false,
             }
@@ -624,92 +872,408 @@ mod tests {
         .expect("frame trigger with blank path should enable config");
         assert_eq!(blank_path.capture_path_template, None);
         assert!(blank_path.exit_after_capture);
+
+        let by_sentinel_only = parse_capture_config(env_from(&[
+            (
+                "NYXIA_RENDERDOC_CAPTURE_TRIGGER_FILE",
+                "  synthetic/cap.trigger  ",
+            ),
+            ("NYXIA_RENDERDOC_EXIT_AFTER_CAPTURE", "1"),
+        ]))
+        .expect("sentinel trigger alone should enable config");
+        assert_eq!(
+            by_sentinel_only,
+            RenderDocCaptureConfig {
+                has_threshold_trigger: false,
+                min_total_draws: 0,
+                min_frame_index: 0,
+                min_frame_draws: 0,
+                trigger_file: Some("synthetic/cap.trigger".to_string()),
+                capture_path_template: None,
+                exit_after_capture: true,
+            }
+        );
+
+        let combined = parse_capture_config(env_from(&[
+            ("NYXIA_RENDERDOC_CAPTURE_FRAME", "12"),
+            (
+                "NYXIA_RENDERDOC_CAPTURE_TRIGGER_FILE",
+                "synthetic/now.trigger",
+            ),
+        ]))
+        .expect("combined threshold + sentinel should enable config");
+        assert!(combined.has_threshold_trigger);
+        assert_eq!(combined.min_frame_index, 12);
+        assert_eq!(
+            combined.trigger_file.as_deref(),
+            Some("synthetic/now.trigger")
+        );
+    }
+
+    #[test]
+    fn device_pointer_from_vk_instance_reads_dispatch_table_and_handles_null() {
+        // Null handle returns NULL.
+        assert!(unsafe { device_pointer_from_vk_instance(0) }.is_null());
+
+        // Non-null fake VkInstance pointing to a NULL dispatch slot returns NULL.
+        let null_slot: *mut c_void = std::ptr::null_mut();
+        let fake_null_inst = (&null_slot as *const *mut c_void) as u64;
+        assert!(unsafe { device_pointer_from_vk_instance(fake_null_inst) }.is_null());
+
+        // Non-null fake VkInstance pointing to a synthetic dispatch table pointer returns that pointer.
+        let mut fake_table = 0x1234_5678usize;
+        let expected_dispatch = (&mut fake_table as *mut usize).cast::<c_void>();
+        let instance_storage: [*mut c_void; 1] = [expected_dispatch];
+        let fake_inst = instance_storage.as_ptr() as u64;
+        assert_eq!(
+            unsafe { device_pointer_from_vk_instance(fake_inst) },
+            expected_dispatch
+        );
+    }
+
+    #[test]
+    fn set_active_window_requires_both_device_and_hwnd_non_null() {
+        static CALLS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn record_active_window(device: *mut c_void, hwnd: *mut c_void) {
+            CALLS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((device as usize, hwnd as usize));
+        }
+
+        CALLS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        let dev = 0x1111usize as *mut c_void;
+        let hwnd = 0x2222usize as *mut c_void;
+
+        assert!(!maybe_set_active_window(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            Some(record_active_window),
+        ));
+        assert!(!maybe_set_active_window(
+            dev,
+            std::ptr::null_mut(),
+            Some(record_active_window),
+        ));
+        assert!(!maybe_set_active_window(
+            std::ptr::null_mut(),
+            hwnd,
+            Some(record_active_window),
+        ));
+        assert!(!maybe_set_active_window(dev, hwnd, None));
+        assert!(CALLS.lock().unwrap_or_else(|p| p.into_inner()).is_empty());
+
+        assert!(maybe_set_active_window(
+            dev,
+            hwnd,
+            Some(record_active_window),
+        ));
+        assert_eq!(
+            *CALLS.lock().unwrap_or_else(|p| p.into_inner()),
+            vec![(0x1111, 0x2222)]
+        );
+    }
+
+    #[test]
+    fn vulkan_target_registry_falls_back_to_null_and_guard_respects_generation() {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+        clear_renderdoc_vulkan_target();
+        assert_eq!(current_capture_target(), CaptureTarget::NULL);
+
+        let mut dispatch_a = 0xAAusize;
+        let ptr_a = (&mut dispatch_a as *mut usize).cast::<c_void>();
+        let inst_a_storage: [*mut c_void; 1] = [ptr_a];
+        let mut guard_a = register_renderdoc_vulkan_target(inst_a_storage.as_ptr() as u64, 0x1001);
+        assert_eq!(
+            current_capture_target(),
+            CaptureTarget::from_ptrs(ptr_a, 0x1001 as *mut c_void)
+        );
+
+        // Superseding registration must NOT be cleared when the stale guard drops.
+        let mut dispatch_b = 0xBBusize;
+        let ptr_b = (&mut dispatch_b as *mut usize).cast::<c_void>();
+        let inst_b_storage: [*mut c_void; 1] = [ptr_b];
+        let guard_b = register_renderdoc_vulkan_target(inst_b_storage.as_ptr() as u64, 0);
+        guard_a.clear_now();
+        drop(guard_a);
+        assert_eq!(
+            current_capture_target(),
+            CaptureTarget::from_ptrs(ptr_b, std::ptr::null_mut())
+        );
+
+        // Dropping the active guard clears back to (NULL, NULL).
+        drop(guard_b);
+        assert_eq!(current_capture_target(), CaptureTarget::NULL);
     }
 
     #[test]
     fn capture_state_machine_gates_on_draws_frame_and_min_frame_draws() {
         let config = RenderDocCaptureConfig {
+            has_threshold_trigger: true,
             min_total_draws: 50,
             min_frame_index: 2,
             min_frame_draws: 10,
+            trigger_file: None,
             capture_path_template: None,
             exit_after_capture: false,
         };
+        let target = CaptureTarget {
+            device: 0xDEAD,
+            hwnd: 0xBEEF,
+        };
         let mut sm = CaptureStateMachine::new();
+        let mut poll_count = 0usize;
 
         // First observation at frame 2 with already-high cumulative draws must NOT arm
         // when `min_frame_draws > 0` (no preceding frame delta yet).
-        assert_eq!(sm.step(2, 60, &config), CaptureAction::None);
-        // Delta = 9 < 10.
-        assert_eq!(sm.step(3, 69, &config), CaptureAction::None);
-        // Delta = 10 >= 10, total = 79 >= 50, frame = 4 >= 2 -> Start!
         assert_eq!(
-            sm.step(4, 79, &config),
+            sm.step(2, 60, &config, target, || {
+                poll_count += 1;
+                true
+            }),
+            CaptureAction::None
+        );
+        // Delta = 9 < 10.
+        assert_eq!(
+            sm.step(3, 69, &config, target, || {
+                poll_count += 1;
+                true
+            }),
+            CaptureAction::None
+        );
+        // Delta = 10 >= 10, total = 79 >= 50, frame = 4 >= 2 -> Start with target!
+        assert_eq!(
+            sm.step(4, 79, &config, target, || {
+                poll_count += 1;
+                true
+            }),
             CaptureAction::Start {
                 frame_index: 4,
                 total_draws: 79,
                 prev_frame_draws: 10,
+                target,
             }
         );
-        // Next presented frame ends the capture with exact draws in frame 5.
+        // Next presented frame ends with the LATCHED target even if caller passes (NULL, NULL).
         assert_eq!(
-            sm.step(5, 93, &config),
+            sm.step(5, 93, &config, CaptureTarget::NULL, || {
+                poll_count += 1;
+                true
+            }),
             CaptureAction::End {
                 frame_index: 5,
                 start_frame: 5,
                 draws_in_frame: 14,
+                target,
             }
         );
         // Subsequent frames stay Done.
-        assert_eq!(sm.step(6, 120, &config), CaptureAction::None);
+        assert_eq!(
+            sm.step(6, 120, &config, CaptureTarget::NULL, || {
+                poll_count += 1;
+                true
+            }),
+            CaptureAction::None
+        );
+        assert_eq!(poll_count, 0, "trigger_file=None must perform zero polling");
 
         // Zero-threshold config starts immediately on frame 0 and handles counter drops safely.
         let immediate = RenderDocCaptureConfig {
+            has_threshold_trigger: true,
             min_total_draws: 0,
             min_frame_index: 0,
             min_frame_draws: 0,
+            trigger_file: None,
             capture_path_template: None,
             exit_after_capture: false,
         };
         let mut sm2 = CaptureStateMachine::new();
         assert_eq!(
-            sm2.step(0, 5, &immediate),
+            sm2.step(0, 5, &immediate, CaptureTarget::NULL, || false),
             CaptureAction::Start {
                 frame_index: 0,
                 total_draws: 5,
                 prev_frame_draws: 0,
+                target: CaptureTarget::NULL,
             }
         );
         assert_eq!(
-            sm2.step(1, 3, &immediate),
+            sm2.step(1, 3, &immediate, target, || false),
             CaptureAction::End {
                 frame_index: 1,
                 start_frame: 1,
                 draws_in_frame: 0,
+                target: CaptureTarget::NULL,
             }
         );
-        assert_eq!(sm2.step(2, 99, &immediate), CaptureAction::None);
+        assert_eq!(
+            sm2.step(2, 99, &immediate, target, || false),
+            CaptureAction::None
+        );
     }
 
     #[test]
-    fn capture_driver_waits_idle_around_start_and_end_and_stops_sink_when_requested() {
+    fn sentinel_trigger_file_polls_only_while_idle_and_supports_standalone_and_combined() {
+        // Standalone sentinel trigger must wait for the file predicate even with zero thresholds.
+        let standalone = RenderDocCaptureConfig {
+            has_threshold_trigger: false,
+            min_total_draws: 0,
+            min_frame_index: 0,
+            min_frame_draws: 0,
+            trigger_file: Some("synthetic/capture.trigger".to_string()),
+            capture_path_template: None,
+            exit_after_capture: true,
+        };
+        let target = CaptureTarget {
+            device: 0xABCD,
+            hwnd: 0x1234,
+        };
+        let mut sm = CaptureStateMachine::new();
+        let mut polls = 0usize;
+
+        assert_eq!(
+            sm.step(0, 0, &standalone, target, || {
+                polls += 1;
+                false
+            }),
+            CaptureAction::None
+        );
+        assert_eq!(
+            sm.step(1, 15, &standalone, target, || {
+                polls += 1;
+                false
+            }),
+            CaptureAction::None
+        );
+        assert_eq!(polls, 2);
+
+        // Predicate fires -> Start latches target.
+        assert_eq!(
+            sm.step(2, 30, &standalone, target, || {
+                polls += 1;
+                true
+            }),
+            CaptureAction::Start {
+                frame_index: 2,
+                total_draws: 30,
+                prev_frame_draws: 15,
+                target,
+            }
+        );
+        assert_eq!(polls, 3);
+
+        // While Capturing and Done, predicate must NOT be polled.
+        assert_eq!(
+            sm.step(3, 45, &standalone, CaptureTarget::NULL, || {
+                polls += 1;
+                true
+            }),
+            CaptureAction::End {
+                frame_index: 3,
+                start_frame: 3,
+                draws_in_frame: 15,
+                target,
+            }
+        );
+        assert_eq!(
+            sm.step(4, 60, &standalone, CaptureTarget::NULL, || {
+                polls += 1;
+                true
+            }),
+            CaptureAction::None
+        );
+        assert_eq!(polls, 3);
+
+        // Combined config: sentinel fires ahead of frame threshold, and threshold fires without
+        // needing sentinel polling once met.
+        let combined = RenderDocCaptureConfig {
+            has_threshold_trigger: true,
+            min_total_draws: 0,
+            min_frame_index: 10,
+            min_frame_draws: 0,
+            trigger_file: Some("synthetic/capture.trigger".to_string()),
+            capture_path_template: None,
+            exit_after_capture: false,
+        };
+        let mut sm_combined = CaptureStateMachine::new();
+        let mut combined_polls = 0usize;
+        assert_eq!(
+            sm_combined.step(2, 10, &combined, target, || {
+                combined_polls += 1;
+                true
+            }),
+            CaptureAction::Start {
+                frame_index: 2,
+                total_draws: 10,
+                prev_frame_draws: 0,
+                target,
+            }
+        );
+        assert_eq!(combined_polls, 1);
+
+        let mut sm_threshold_first = CaptureStateMachine::new();
+        let mut threshold_polls = 0usize;
+        assert_eq!(
+            sm_threshold_first.step(10, 5, &combined, target, || {
+                threshold_polls += 1;
+                false
+            }),
+            CaptureAction::Start {
+                frame_index: 10,
+                total_draws: 5,
+                prev_frame_draws: 0,
+                target,
+            }
+        );
+        assert_eq!(threshold_polls, 0);
+
+        // Verify production sentinel helper removes the file once triggered.
+        let sentinel_path = std::env::temp_dir().join(format!(
+            "nyxia-rdoc-sentinel-{}-{}.trigger",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let path_str = sentinel_path.to_str().expect("temp path must be UTF-8");
+        let _ = std::fs::remove_file(&sentinel_path);
+        assert!(!consume_trigger_file(path_str));
+        std::fs::write(&sentinel_path, b"1").expect("write synthetic sentinel");
+        assert!(consume_trigger_file(path_str));
+        assert!(!sentinel_path.exists());
+        assert!(!consume_trigger_file(path_str));
+    }
+
+    #[test]
+    fn capture_driver_waits_idle_around_start_and_end_latches_target_and_stops_sink() {
         let config = RenderDocCaptureConfig {
+            has_threshold_trigger: true,
             min_total_draws: 10,
             min_frame_index: 1,
             min_frame_draws: 0,
+            trigger_file: None,
             capture_path_template: None,
             exit_after_capture: true,
         };
         let state = Mutex::new(CaptureStateMachine::new());
         let op_lock = Mutex::new(());
         let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let seen_targets: Rc<RefCell<Vec<CaptureTarget>>> = Rc::new(RefCell::new(Vec::new()));
         let logs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let active_target = CaptureTarget {
+            device: 0x1010,
+            hwnd: 0x2020,
+        };
 
-        let run_step = |frame_index: u64, total_draws: u64, end_ok: bool| {
+        let run_step = |frame_index: u64, total_draws: u64, target: CaptureTarget, end_ok: bool| {
             let e1 = Rc::clone(&events);
             let e2 = Rc::clone(&events);
             let e3 = Rc::clone(&events);
             let e4 = Rc::clone(&events);
+            let t1 = Rc::clone(&seen_targets);
+            let t2 = Rc::clone(&seen_targets);
             let l = Rc::clone(&logs);
             drive_frame_present(
                 &state,
@@ -717,10 +1281,16 @@ mod tests {
                 &config,
                 frame_index,
                 total_draws,
+                target,
+                || false,
                 || e1.borrow_mut().push("wait_idle".to_string()),
-                || e2.borrow_mut().push("start".to_string()),
-                || {
+                |tgt| {
+                    e2.borrow_mut().push("start".to_string());
+                    t1.borrow_mut().push(tgt);
+                },
+                |tgt| {
                     e3.borrow_mut().push("end".to_string());
+                    t2.borrow_mut().push(tgt);
                     EndCaptureResult {
                         ok: end_ok,
                         num_captures: u32::from(end_ok),
@@ -733,22 +1303,24 @@ mod tests {
         };
 
         // Frame 0 below thresholds: no callbacks invoked.
-        run_step(0, 5, true);
+        run_step(0, 5, active_target, true);
         assert!(events.borrow().is_empty());
 
         // Frame 1 triggers Start: wait_idle strictly precedes start.
-        run_step(1, 10, true);
+        run_step(1, 10, active_target, true);
         assert_eq!(*events.borrow(), vec!["wait_idle", "start"]);
 
-        // Frame 2 triggers End: wait_idle strictly precedes end, then stop because ok && exit_after_capture.
-        run_step(2, 22, true);
+        // Frame 2 triggers End with target cleared mid-frame to NULL: End MUST still receive
+        // the latched `active_target` passed to Start.
+        run_step(2, 22, CaptureTarget::NULL, true);
         assert_eq!(
             *events.borrow(),
             vec!["wait_idle", "start", "wait_idle", "end", "stop"]
         );
+        assert_eq!(*seen_targets.borrow(), vec![active_target, active_target]);
 
         // Frame 3 is Done: no further callbacks.
-        run_step(3, 40, true);
+        run_step(3, 40, CaptureTarget::NULL, true);
         assert_eq!(events.borrow().len(), 5);
 
         let log_lines = logs.borrow();
@@ -756,6 +1328,8 @@ mod tests {
         assert!(log_lines[0].contains("action=start"));
         assert!(log_lines[0].contains("frame_index=1"));
         assert!(log_lines[0].contains("total_draws=10"));
+        assert!(log_lines[0].contains("targeted=true"));
+        assert!(log_lines[0].contains("has_hwnd=true"));
         assert!(log_lines[1].contains("action=end ok=true"));
         assert!(log_lines[1].contains("start_frame=2"));
         assert!(log_lines[1].contains("frame_index=2"));
@@ -768,9 +1342,11 @@ mod tests {
         let fail_state = Mutex::new(CaptureStateMachine::new());
         let fail_events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let fail_config = RenderDocCaptureConfig {
+            has_threshold_trigger: true,
             min_total_draws: 0,
             min_frame_index: 0,
             min_frame_draws: 0,
+            trigger_file: None,
             capture_path_template: None,
             exit_after_capture: true,
         };
@@ -785,9 +1361,11 @@ mod tests {
                 &fail_config,
                 frame,
                 frame * 3,
+                CaptureTarget::NULL,
+                || false,
                 || e1.borrow_mut().push("wait_idle".to_string()),
-                || e2.borrow_mut().push("start".to_string()),
-                || {
+                |_| e2.borrow_mut().push("start".to_string()),
+                |_| {
                     e3.borrow_mut().push("end".to_string());
                     EndCaptureResult {
                         ok: false,
@@ -802,6 +1380,50 @@ mod tests {
         assert_eq!(
             *fail_events.borrow(),
             vec!["wait_idle", "start", "wait_idle", "end"]
+        );
+
+        // Sentinel-triggered capture must also honor `exit_after_capture`.
+        let sentinel_state = Mutex::new(CaptureStateMachine::new());
+        let sentinel_events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let sentinel_config = RenderDocCaptureConfig {
+            has_threshold_trigger: false,
+            min_total_draws: 0,
+            min_frame_index: 0,
+            min_frame_draws: 0,
+            trigger_file: Some("synthetic/cap.trigger".to_string()),
+            capture_path_template: None,
+            exit_after_capture: true,
+        };
+        for (frame, triggered) in [(0, false), (1, true), (2, false)] {
+            let e1 = Rc::clone(&sentinel_events);
+            let e2 = Rc::clone(&sentinel_events);
+            let e3 = Rc::clone(&sentinel_events);
+            let e4 = Rc::clone(&sentinel_events);
+            drive_frame_present(
+                &sentinel_state,
+                &op_lock,
+                &sentinel_config,
+                frame,
+                frame * 5,
+                active_target,
+                || triggered,
+                || e1.borrow_mut().push("wait_idle".to_string()),
+                |_| e2.borrow_mut().push("start".to_string()),
+                |_| {
+                    e3.borrow_mut().push("end".to_string());
+                    EndCaptureResult {
+                        ok: true,
+                        num_captures: 1,
+                        path: None,
+                    }
+                },
+                || e4.borrow_mut().push("stop".to_string()),
+                |_| {},
+            );
+        }
+        assert_eq!(
+            *sentinel_events.borrow(),
+            vec!["wait_idle", "start", "wait_idle", "end", "stop"]
         );
     }
 

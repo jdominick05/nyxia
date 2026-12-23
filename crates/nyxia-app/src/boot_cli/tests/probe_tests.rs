@@ -1340,6 +1340,7 @@ fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps
         );
         let mut guard = SessionHostShutdownGuard {
             host: Some(Arc::new(SessionHostGpu::new(guard_host))),
+            renderdoc_target_guard: None,
             pipeline_cache_saver: Some(saver),
             shader_cache_saver: None,
             shader_cache_out: None,
@@ -1386,6 +1387,7 @@ fn boot_probe_entry_guest_int3_recovers_tears_down_host_writes_summary_and_dumps
         {
             let _guard = SessionHostShutdownGuard {
                 host: Some(Arc::new(SessionHostGpu::new(drop_host))),
+                renderdoc_target_guard: None,
                 pipeline_cache_saver: Some(drop_saver),
                 shader_cache_saver: None,
                 shader_cache_out: None,

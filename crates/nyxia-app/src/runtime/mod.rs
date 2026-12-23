@@ -24,6 +24,7 @@ pub(crate) use context::{
     kernel_virtual_allocation_query,
 };
 pub(crate) use launch::LaunchSessionTelemetry;
+pub(crate) use session::extract_raw_vk_instance;
 
 #[cfg(test)]
 use cache::SessionHostShutdownGuard;
