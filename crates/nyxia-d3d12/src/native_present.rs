@@ -682,6 +682,15 @@ impl PresenterCmdSlot {
                 .is_ok_and(|v| v >= self.submit_value)
     }
 
+    fn is_overflow_reapable(&self, host: &Arc<dyn HostGpu>) -> bool {
+        self.submit_value == 0
+            || match host.fence_value(self.fence) {
+                Ok(v) => v >= self.submit_value,
+                Err(GpuError::InvalidHandle | GpuError::DeviceLost) => true,
+                Err(_) => false,
+            }
+    }
+
     fn destroy(self, host: &Arc<dyn HostGpu>) {
         host.destroy_command_list(self.cmd_list);
         host.destroy_fence(self.fence);
@@ -764,7 +773,7 @@ impl PresenterCmdRing {
     fn reap_overflow(&mut self, host: &Arc<dyn HostGpu>) {
         let mut i = 0;
         while i < self.overflow.len() {
-            if self.overflow[i].is_retired(host) {
+            if self.overflow[i].is_overflow_reapable(host) {
                 let retired = self.overflow.swap_remove(i);
                 retired.destroy(host);
             } else {

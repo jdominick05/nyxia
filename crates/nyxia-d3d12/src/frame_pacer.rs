@@ -219,12 +219,13 @@ impl FramePacer {
     pub fn configure(&self, period_us: u32, max_frame_latency: u32) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let period_changed = state.period_us != period_us;
+        let latency_changed = state.max_frame_latency != max_frame_latency;
         state.period_us = period_us;
         state.max_frame_latency = max_frame_latency;
-        if period_us == 0 {
+        if period_us == 0 || period_changed || latency_changed {
             state.next_origin_us = 0;
-        } else if period_changed {
-            state.next_origin_us = 0;
+            state.issued_frames = 0;
+            state.completed_presents = 0;
         }
         self.shared.cv.notify_all();
     }
@@ -240,9 +241,13 @@ impl FramePacer {
     pub fn record_present(&self, token: u64) {
         let due = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.completed_presents = state.completed_presents.saturating_add(1);
-            if token != 0 && token > state.last_completed_token {
-                state.last_completed_token = token;
+            if token != 0 {
+                if state.completed_presents < state.issued_frames {
+                    state.completed_presents = state.completed_presents.saturating_add(1);
+                }
+                if token > state.last_completed_token {
+                    state.last_completed_token = token;
+                }
             }
             let now = self.shared.clock.now_us();
             let due = PacerShared::drain_due_events_locked(&mut state, now);
@@ -418,7 +423,9 @@ impl FramePacer {
                 // Anchor the very first origin to `now` and schedule the next one period ahead.
                 state.next_origin_us = now.saturating_add(period);
                 state.last_origin_us = now;
-                state.issued_frames = state.issued_frames.saturating_add(1);
+                if want_token {
+                    state.issued_frames = state.issued_frames.saturating_add(1);
+                }
                 break now;
             }
             let target = state.next_origin_us;
@@ -429,12 +436,16 @@ impl FramePacer {
                     // Re-anchor after a >2-frame stall to prevent catch-up bursts.
                     state.next_origin_us = now.saturating_add(period);
                     state.last_origin_us = now;
-                    state.issued_frames = state.issued_frames.saturating_add(1);
+                    if want_token {
+                        state.issued_frames = state.issued_frames.saturating_add(1);
+                    }
                     break now;
                 }
                 state.next_origin_us = target.saturating_add(period);
                 state.last_origin_us = target;
-                state.issued_frames = state.issued_frames.saturating_add(1);
+                if want_token {
+                    state.issued_frames = state.issued_frames.saturating_add(1);
+                }
                 break target;
             }
 
@@ -700,6 +711,18 @@ mod tests {
         assert!(!f1.timed_out);
         assert_eq!(f1.origin_us, 133_333);
         assert_eq!(clock.now_us(), 133_333);
+
+        // Untokened PresentX (token == 0) must not release latency backpressure.
+        pacer.record_present(0);
+        let (issued, completed, _) = pacer.progress_snapshot();
+        assert_eq!(issued, 2);
+        assert_eq!(completed, 1);
+
+        // Reconfiguring resets counters cleanly so backpressure cannot drift.
+        pacer.configure(16_666, 2);
+        let (issued2, completed2, _) = pacer.progress_snapshot();
+        assert_eq!(issued2, 0);
+        assert_eq!(completed2, 0);
     }
 
     #[test]

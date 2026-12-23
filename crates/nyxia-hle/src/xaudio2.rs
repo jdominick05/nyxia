@@ -951,6 +951,8 @@ fn advance_voice_cursor(
         cursor.next_due_ns = None;
         cursor.current_offset = 0;
         cursor.front_started = false;
+        cursor.last_tick_ns = None;
+        cursor.frac_samples = 0.0;
         voice.in_flight_buffers.store(0, Ordering::Release);
         voice.current_buffer_context.store(0, Ordering::Release);
     }
@@ -1954,17 +1956,27 @@ unsafe extern "win64" fn source_submit_source_buffer(
         submit_buffer_audio_to_ring(&v.state, &v.engine, &mut stereo);
         submitted_to_ring = true;
     }
-    v.state
-        .queue
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(QueuedAudioBuffer {
+    {
+        let mut queue = v.state.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = queue.is_empty();
+        if was_empty {
+            let mut cursor = v.state.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            cursor.last_tick_ns = if v.state.started.load(Ordering::Acquire) {
+                Some(v.engine.clock.now_nanos())
+            } else {
+                None
+            };
+            cursor.frac_samples = 0.0;
+            cursor.next_due_ns = None;
+        }
+        queue.push_back(QueuedAudioBuffer {
             stereo_f32: stereo,
             frames,
             context: p_context as usize,
             end_of_stream: (flags & XAUDIO2_END_OF_STREAM) != 0,
             submitted_to_ring,
         });
+    }
     if voice_uses_async_thread(&v.state, &v.engine) {
         v.engine.ensure_audio_thread();
         v.engine.notify_audio_thread();
@@ -2471,8 +2483,13 @@ mod tests {
         }
 
         let events = cb_box.wait_until(Duration::from_secs(2), |ev| {
-            ev.iter().any(|(name, _, _)| *name == "stream_end")
-                && ev.iter().any(|(name, _, _)| *name == "pass_end")
+            ev.iter()
+                .position(|(name, _, _)| *name == "stream_end")
+                .is_some_and(|se_idx| {
+                    ev[se_idx + 1..]
+                        .iter()
+                        .any(|(name, _, _)| *name == "pass_end")
+                })
         });
 
         let pass_start_idx = events
@@ -3023,6 +3040,174 @@ mod tests {
         unsafe {
             (src_vtbl.base.destroy_voice)(src_ptr);
             assert_eq!((vtbl.release)(xa2_ptr), 0);
+        }
+    }
+
+    #[test]
+    fn idle_time_after_start_is_not_credited_to_later_submitted_buffer() {
+        struct FakeClock(AtomicU64);
+        impl HostClock for FakeClock {
+            fn now_ticks(&self) -> u64 {
+                self.0.load(Ordering::Acquire)
+            }
+            fn frequency_hz(&self) -> u64 {
+                1_000_000_000
+            }
+            fn sleep(&self, d: Duration) {
+                self.0.fetch_add(d.as_nanos() as u64, Ordering::AcqRel);
+            }
+        }
+
+        let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000_000)));
+        let ring = Arc::new(RingBufferAudio::new(48_000, 2, 16_384).unwrap());
+        let engine = Arc::new(XAudio2EngineState {
+            ring,
+            clock: Arc::clone(&clock) as Arc<dyn HostClock>,
+            running: AtomicBool::new(true),
+            shutdown: AtomicBool::new(false),
+            master_volume: Mutex::new(1.0),
+            total_source_voices: AtomicU32::new(1),
+            active_source_voices: AtomicU32::new(0),
+            parent_ctx: None,
+            voices: Mutex::new(Vec::new()),
+            engine_callbacks: Mutex::new(Vec::new()),
+            has_engine_callbacks: AtomicBool::new(false),
+            wake_pending: Mutex::new(false),
+            wake_cv: Condvar::new(),
+            audio_thread: Mutex::new(None),
+        });
+        let voice_state = Arc::new(SourceVoiceState {
+            volume: Mutex::new(1.0),
+            freq_ratio: Mutex::new(1.0),
+            sample_rate: 48_000,
+            started: AtomicBool::new(false),
+            samples_played: AtomicU64::new(0),
+            p_callback: None,
+            queue: Mutex::new(VecDeque::new()),
+            cursor: Mutex::new(VoiceCursor::default()),
+            flushed_contexts: Mutex::new(VecDeque::new()),
+            current_buffer_context: AtomicUsize::new(0),
+            in_flight_buffers: AtomicU32::new(0),
+            callback_exec: CallbackExecSync::new(),
+        });
+        let voice_obj = Box::new(SourceVoiceObject {
+            lp_vtbl: source_voice_vtbl(),
+            details: XAudio2VoiceDetails {
+                creation_flags: 0,
+                active_flags: 0,
+                input_channels: 2,
+                input_sample_rate: 48_000,
+            },
+            format: pcm16_stereo_fmt(WAVE_FORMAT_PCM),
+            state: Arc::clone(&voice_state),
+            engine: Arc::clone(&engine),
+        });
+        let voice_ptr = Box::into_raw(voice_obj) as *mut c_void;
+        let src_vtbl = source_voice_vtbl();
+
+        // Start voice while queue is empty, then stay idle for 500 ms.
+        assert_eq!(unsafe { (src_vtbl.start)(voice_ptr, 0, 0) }, S_OK);
+        clock.0.fetch_add(500_000_000, Ordering::AcqRel);
+        let _ = advance_voice_cursor(&voice_state, clock.now_nanos(), false);
+        assert!(voice_state.cursor.lock().unwrap().last_tick_ns.is_none());
+
+        // Submit a 10 ms (480 frame @ 48 kHz) buffer: idle 500 ms MUST NOT consume it.
+        let pcm = vec![0u8; 480 * 4];
+        let buf = XAudio2Buffer {
+            flags: 0,
+            audio_bytes: pcm.len() as u32,
+            p_audio_data: pcm.as_ptr(),
+            play_begin: 0,
+            play_length: 0,
+            loop_begin: 0,
+            loop_length: 0,
+            loop_count: 0,
+            p_context: 0x55 as *mut c_void,
+        };
+        assert_eq!(
+            unsafe { (src_vtbl.submit_source_buffer)(voice_ptr, &buf, std::ptr::null()) },
+            S_OK
+        );
+        let mut st = XAudio2VoiceState::default();
+        unsafe { (src_vtbl.get_state)(voice_ptr, &mut st, 0) };
+        let (queued0, played0) = (st.buffers_queued, st.samples_played);
+        assert_eq!(queued0, 1);
+        assert_eq!(played0, 0);
+
+        // Advance +5 ms -> half played (240 frames), still queued.
+        clock.0.fetch_add(5_000_000, Ordering::AcqRel);
+        unsafe { (src_vtbl.get_state)(voice_ptr, &mut st, 0) };
+        let (queued1, played1) = (st.buffers_queued, st.samples_played);
+        assert_eq!(queued1, 1);
+        assert_eq!(played1, 240);
+
+        // Advance another +5 ms -> all 480 frames played and dequeued.
+        clock.0.fetch_add(5_000_000, Ordering::AcqRel);
+        unsafe { (src_vtbl.get_state)(voice_ptr, &mut st, 0) };
+        let (queued2, played2) = (st.buffers_queued, st.samples_played);
+        assert_eq!(queued2, 0);
+        assert_eq!(played2, 480);
+
+        // Now repeat on an async/callback path: stay idle 500 ms after drain, submit again,
+        // verify cursor resets on empty -> non-empty transition instead of consuming immediately.
+        let cb_voice_state = Arc::new(SourceVoiceState {
+            volume: Mutex::new(1.0),
+            freq_ratio: Mutex::new(1.0),
+            sample_rate: 48_000,
+            started: AtomicBool::new(true),
+            samples_played: AtomicU64::new(0),
+            p_callback: Some(0xDEAD),
+            queue: Mutex::new(VecDeque::new()),
+            cursor: Mutex::new(VoiceCursor::default()),
+            flushed_contexts: Mutex::new(VecDeque::new()),
+            current_buffer_context: AtomicUsize::new(0),
+            in_flight_buffers: AtomicU32::new(0),
+            callback_exec: CallbackExecSync::new(),
+        });
+        let cb_voice_obj = Box::new(SourceVoiceObject {
+            lp_vtbl: source_voice_vtbl(),
+            details: XAudio2VoiceDetails {
+                creation_flags: 0,
+                active_flags: 0,
+                input_channels: 2,
+                input_sample_rate: 48_000,
+            },
+            format: pcm16_stereo_fmt(WAVE_FORMAT_PCM),
+            state: Arc::clone(&cb_voice_state),
+            engine: Arc::clone(&engine),
+        });
+        let cb_voice_ptr = Box::into_raw(cb_voice_obj) as *mut c_void;
+        clock.0.fetch_add(500_000_000, Ordering::AcqRel);
+        let _ = advance_voice_cursor(&cb_voice_state, clock.now_nanos(), true);
+        assert!(cb_voice_state.cursor.lock().unwrap().last_tick_ns.is_none());
+        // Push directly onto the empty queue with the same empty->non-empty reset logic
+        // used by `submit_source_buffer` (without spawning the real audio thread).
+        {
+            let mut queue = cb_voice_state.queue.lock().unwrap();
+            let was_empty = queue.is_empty();
+            if was_empty {
+                let mut cursor = cb_voice_state.cursor.lock().unwrap();
+                cursor.last_tick_ns = Some(clock.now_nanos());
+                cursor.frac_samples = 0.0;
+                cursor.next_due_ns = None;
+            }
+            queue.push_back(QueuedAudioBuffer {
+                stereo_f32: vec![0.0; 480 * 2],
+                frames: 480,
+                context: 0x66,
+                end_of_stream: false,
+                submitted_to_ring: true,
+            });
+        }
+        let (ev_start, d_start) = advance_voice_cursor(&cb_voice_state, clock.now_nanos(), true);
+        assert_eq!(ev_start, vec![VoiceBoundaryEvent::BufferStart(0x66)]);
+        assert_eq!(d_start, 0);
+        assert_eq!(cb_voice_state.queue.lock().unwrap().len(), 1);
+        assert_eq!(cb_voice_state.samples_played.load(Ordering::Acquire), 0);
+
+        unsafe {
+            (src_vtbl.base.destroy_voice)(cb_voice_ptr);
+            (src_vtbl.base.destroy_voice)(voice_ptr);
         }
     }
 }
