@@ -284,6 +284,11 @@ pub(crate) fn decode_depth_texel(format: Format, px: &[u8]) -> f32 {
         }
         Format::D16Unorm => f32::from(u16::from_le_bytes([px[0], px[1]])) / 65_535.0,
         Format::D24UnormS8Uint => {
+            // Per Vulkan 1.3 ("Copying Data Between Buffers and Images"):
+            // `vkCmdCopyImageToBuffer` with `VK_IMAGE_ASPECT_DEPTH_BIT` on
+            // `VK_FORMAT_D24_UNORM_S8_UINT` stores the 24-bit depth plane in bits
+            // 0..23 (least significant 24 bits) of each 32-bit word, with bits
+            // 24..31 undefined. Do not shift right by 8.
             let word = u32::from_le_bytes([px[0], px[1], px[2], px[3]]) & 0x00FF_FFFF;
             word as f32 / 16_777_215.0
         }

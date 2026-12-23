@@ -1402,6 +1402,8 @@ pub(super) unsafe extern "win64" fn dev_create_render_target_view(
         id,
         &res.state.inner,
         view_fmt,
+        base_mip,
+        0,
         false,
     );
     trace_rtv_dsv_create("RTV", "ok", tex_fmt, view_fmt_name, dim, base_mip);
@@ -1724,6 +1726,8 @@ pub(super) unsafe extern "win64" fn dev_create_depth_stencil_view(
         target_id,
         &res.state.inner,
         view_fmt,
+        base_mip,
+        base_layer,
         true,
     );
     trace_rtv_dsv_create("DSV", "ok", tex_fmt, view_fmt_name, dim, base_mip);

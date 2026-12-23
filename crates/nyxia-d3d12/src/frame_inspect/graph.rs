@@ -36,6 +36,8 @@ pub(crate) struct TargetRef {
     pub(crate) height: u32,
     pub(crate) format: Format,
     pub(crate) state: ResourceState,
+    pub(crate) mip_level: u32,
+    pub(crate) array_layer: u32,
 }
 
 /// Viewport summary recorded for a pass.
@@ -281,6 +283,11 @@ fn push_target_ref(out: &mut String, t: &TargetRef) {
     push_json_escaped(out, format_token(t.format));
     out.push_str(",\"state\":");
     push_json_escaped(out, &resource_state_token(t.state));
+    let _ = write!(
+        out,
+        ",\"mip_level\":{},\"array_layer\":{}",
+        t.mip_level, t.array_layer
+    );
     out.push('}');
 }
 

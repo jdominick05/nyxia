@@ -251,6 +251,23 @@ pub fn is_capturing() -> bool {
     PHASE.load(Ordering::Relaxed) == PHASE_CAPTURING
 }
 
+/// Test helper temporarily entering `PHASE_CAPTURING` under a process-wide mutex and restoring
+/// the previous phase on drop (including across panics).
+#[cfg(test)]
+pub(crate) fn with_capturing_phase_for_test<R>(f: impl FnOnce() -> R) -> R {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    struct RestorePhase(u8);
+    impl Drop for RestorePhase {
+        fn drop(&mut self) {
+            PHASE.store(self.0, Ordering::Release);
+        }
+    }
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let prev = PHASE.swap(PHASE_CAPTURING, Ordering::AcqRel);
+    let _restore = RestorePhase(prev);
+    f()
+}
+
 /// Eagerly initialize frame-inspector env configuration (optional; lazy init runs automatically).
 pub fn init_frame_inspector() {
     let _ = inspect_config();
@@ -280,6 +297,8 @@ struct TextureViewMeta {
     width: u32,
     height: u32,
     format: Format,
+    base_mip: u32,
+    base_layer: u32,
     is_depth: bool,
 }
 
@@ -354,12 +373,15 @@ pub(crate) fn register_texture_if_enabled(
 }
 
 /// Register a live RTV or DSV view's backing texture metadata while `Armed` or `Capturing`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn register_texture_view_if_enabled(
     host: &Arc<dyn HostGpu>,
     view_id: TextureViewId,
     tex_id: TextureId,
     inner: &Arc<ResourceInner>,
     format: Format,
+    base_mip: u32,
+    base_layer: u32,
     is_depth: bool,
 ) {
     if !is_enabled() {
@@ -382,6 +404,8 @@ pub(crate) fn register_texture_view_if_enabled(
             width,
             height,
             format,
+            base_mip,
+            base_layer,
             is_depth,
         },
     );
@@ -500,6 +524,7 @@ pub(crate) struct LocalSkipEvent {
 /// Snapshot of one texture retained strongly from capture time until end-of-frame readback.
 #[derive(Clone)]
 struct CapturedTexture {
+    host_key: usize,
     inner: Arc<ResourceInner>,
     tex_id: TextureId,
     format: Format,
@@ -518,7 +543,7 @@ struct ActiveCapture {
     next_pass_ordinal: u32,
     passes: Vec<PassRecord>,
     skip_events: Vec<CapturedSkipEvent>,
-    retained_textures: HashMap<TextureId, CapturedTexture>,
+    retained_textures: HashMap<(usize, TextureId), CapturedTexture>,
     truncated: bool,
 }
 
@@ -538,6 +563,7 @@ impl ActiveCapture {
 
     fn retain_texture_inner(
         &mut self,
+        hkey: usize,
         tex_id: TextureId,
         inner: &Arc<ResourceInner>,
         is_presented: bool,
@@ -554,14 +580,16 @@ impl ActiveCapture {
             || (inner.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0
             || format.is_depth();
 
-        if let Some(existing) = self.retained_textures.get_mut(&tex_id) {
+        let key = (hkey, tex_id);
+        if let Some(existing) = self.retained_textures.get_mut(&key) {
             existing.is_presented |= is_presented;
             existing.is_depth |= is_depth;
             existing.tracked_state = tracked_state;
         } else if self.retained_textures.len() < MAX_RETAINED_TEXTURES {
             self.retained_textures.insert(
-                tex_id,
+                key,
                 CapturedTexture {
+                    host_key: hkey,
                     inner: Arc::clone(inner),
                     tex_id,
                     format,
@@ -583,6 +611,8 @@ impl ActiveCapture {
             height,
             format,
             state: tracked_state,
+            mip_level: 0,
+            array_layer: 0,
         })
     }
 
@@ -593,7 +623,9 @@ impl ActiveCapture {
         is_presented: bool,
         is_depth_hint: bool,
     ) -> Option<TargetRef> {
-        if let Some(existing) = self.retained_textures.get_mut(&tex_id) {
+        let hkey = host_key(host);
+        let key = (hkey, tex_id);
+        if let Some(existing) = self.retained_textures.get_mut(&key) {
             existing.is_presented |= is_presented;
             existing.is_depth |= is_depth_hint;
             let state = existing.inner.current_texture_state();
@@ -604,16 +636,18 @@ impl ActiveCapture {
                 height: existing.height,
                 format: existing.format,
                 state,
+                mip_level: 0,
+                array_layer: 0,
             });
         }
         let weak = registries()
             .textures
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&(host_key(host), tex_id))
+            .get(&key)
             .cloned()?;
         let inner = weak.upgrade()?;
-        self.retain_texture_inner(tex_id, &inner, is_presented, is_depth_hint)
+        self.retain_texture_inner(hkey, tex_id, &inner, is_presented, is_depth_hint)
     }
 
     fn push_pass(&mut self, mut pass: PassRecord) -> Option<u32> {
@@ -758,9 +792,11 @@ fn harvest_into_capture(
                 let mut writes = Vec::with_capacity(colors.len() + usize::from(depth.is_some()));
                 for c in colors {
                     if let Some(vm) = views_guard.get(&(hkey, c.view)) {
-                        if let Some(tref) =
+                        if let Some(mut tref) =
                             cap.retain_texture_by_id(host, vm.tex_id, false, vm.is_depth)
                         {
+                            tref.mip_level = vm.base_mip;
+                            tref.array_layer = vm.base_layer;
                             push_unique_u64(&mut writes, tref.tex_id);
                             rtvs.push(tref);
                         } else {
@@ -772,13 +808,17 @@ fn harvest_into_capture(
                                 height: vm.height,
                                 format: vm.format,
                                 state: ResourceState::RenderTarget,
+                                mip_level: vm.base_mip,
+                                array_layer: vm.base_layer,
                             });
                         }
                     }
                 }
                 let dsv = depth.and_then(|d| {
                     let vm = views_guard.get(&(hkey, d.view))?;
-                    if let Some(tref) = cap.retain_texture_by_id(host, vm.tex_id, false, true) {
+                    if let Some(mut tref) = cap.retain_texture_by_id(host, vm.tex_id, false, true) {
+                        tref.mip_level = vm.base_mip;
+                        tref.array_layer = vm.base_layer;
                         push_unique_u64(&mut writes, tref.tex_id);
                         Some(tref)
                     } else {
@@ -790,6 +830,8 @@ fn harvest_into_capture(
                             height: vm.height,
                             format: vm.format,
                             state: ResourceState::DepthStencilWrite,
+                            mip_level: vm.base_mip,
+                            array_layer: vm.base_layer,
                         })
                     }
                 });
@@ -1237,11 +1279,12 @@ fn finalize_capture(
     let end_milestones = crate::trace::snapshot_gpu_execution_milestones();
     let skip_deltas = compute_skip_counter_deltas(cap.baseline_milestones, end_milestones);
 
+    let hkey = host_key(host);
     if let Some(inner) = presented_tex
         && let ResourceHandle::Texture { id, .. } = inner.handle
     {
         let submission_index = cap.next_submission_index;
-        let tref = cap.retain_texture_inner(id, inner, true, false);
+        let tref = cap.retain_texture_inner(hkey, id, inner, true, false);
         let oid = tref
             .as_ref()
             .map_or_else(|| opaque_texture_id(id), |t| t.tex_id);
@@ -1269,8 +1312,13 @@ fn finalize_capture(
 
     let graph = build_producer_consumer_graph(&cap.passes);
 
-    // Order targets deterministically: presented -> depth -> largest HDR -> largest color.
-    let mut ordered: Vec<CapturedTexture> = cap.retained_textures.into_values().collect();
+    // Order targets belonging to the finalizing host deterministically:
+    // presented -> depth -> largest HDR -> largest color.
+    let mut ordered: Vec<CapturedTexture> = cap
+        .retained_textures
+        .into_values()
+        .filter(|t| t.host_key == hkey)
+        .collect();
     ordered.sort_by_key(png_priority_key);
 
     let out_dir = Path::new(&config.out_dir);
@@ -1278,7 +1326,7 @@ fn finalize_capture(
     let mut readback = StagingReadback::new(Arc::clone(host)).ok();
     let mut bytes_used: u64 = 0;
     let mut png_written: usize = 0;
-    let mut png_attempted_ids: HashSet<TextureId> = HashSet::new();
+    let mut png_attempted_ids: HashSet<(usize, TextureId)> = HashSet::new();
     let mut reports: Vec<TargetReport> = Vec::with_capacity(ordered.len());
 
     // Tier 1: sample 16x16 clamped diagnostic patches for every target texture.
@@ -1479,7 +1527,7 @@ fn finalize_capture(
             rep.png_skip_reason = Some("png_target_limit");
             continue;
         }
-        if !png_attempted_ids.insert(target.tex_id) {
+        if !png_attempted_ids.insert((target.host_key, target.tex_id)) {
             continue;
         }
         let Some(spec) = inspect_format_spec(target.format) else {
@@ -1689,9 +1737,11 @@ fn on_frame_presented(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take();
+            // Release INSPECT_OP_LOCK before GPU readback wait_fence and PNG/JSON file I/O
+            // so concurrent present threads never stall behind capture finalization.
+            drop(op_guard);
             if let Some(cap) = cap {
                 let report = finalize_capture(host, config, cap, end_frame, presented_tex);
-                drop(op_guard);
                 emit_inspect_line(&format!(
                     "[nyxia-d3d12] frame_inspect action=done start_frame={} end_frame={} passes={} targets={} pngs={} bytes_used={} max_bytes={} truncated={}",
                     report.start_frame,
@@ -1703,8 +1753,6 @@ fn on_frame_presented(
                     report.max_bytes,
                     report.truncated,
                 ));
-            } else {
-                drop(op_guard);
             }
             if config.exit_after_capture
                 && let Some(s) = sink

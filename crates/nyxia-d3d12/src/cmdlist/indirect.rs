@@ -732,7 +732,7 @@ fn execute_multi_arg_cpu_expanded(
 
     // Validate open command list and bound pipeline before mutating any VB/IB/root state.
     let had_err_before = {
-        let rec = obj
+        let mut rec = obj
             .state
             .recording
             .lock()
@@ -750,6 +750,13 @@ fn execute_multi_arg_cpu_expanded(
                     info.stage,
                     info.reason,
                 );
+                if crate::frame_inspect::is_capturing() {
+                    rec.record_frame_inspect_skip(
+                        "unavailable_pso_dispatches",
+                        info.ordinal,
+                        info.reason,
+                    );
+                }
                 return;
             }
             if rec.compute_pso.is_none() {
@@ -766,6 +773,12 @@ fn execute_multi_arg_cpu_expanded(
                     u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
                     u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
                 );
+                if crate::frame_inspect::is_capturing() {
+                    let ord = rec.compute_pso.as_ref().and_then(|p| {
+                        crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
+                    });
+                    rec.record_frame_inspect_skip("inline_va_dispatches", ord, "unrooted_bda");
+                }
                 return;
             }
             if obj.state.is_xbox && rec.compute_pso_uses_unbounded_psb_bitcast {
@@ -777,6 +790,16 @@ fn execute_multi_arg_cpu_expanded(
                     u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
                     u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
                 );
+                if crate::frame_inspect::is_capturing() {
+                    let ord = rec.compute_pso.as_ref().and_then(|p| {
+                        crate::frame_inspect::lookup_compute_pso_ordinal(&obj.state.host, p.id())
+                    });
+                    rec.record_frame_inspect_skip(
+                        "unbounded_psb_bitcast_dispatches",
+                        ord,
+                        "unbounded_psb_bitcast",
+                    );
+                }
                 return;
             }
         } else {
@@ -788,6 +811,13 @@ fn execute_multi_arg_cpu_expanded(
                     info.stage,
                     info.reason,
                 );
+                if crate::frame_inspect::is_capturing() {
+                    rec.record_frame_inspect_skip(
+                        "unavailable_pso_draws",
+                        info.ordinal,
+                        info.reason,
+                    );
+                }
                 return;
             }
             if rec.graphics_pso.is_none() {
@@ -815,6 +845,12 @@ fn execute_multi_arg_cpu_expanded(
                     u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
                     u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
                 );
+                if crate::frame_inspect::is_capturing() {
+                    let ord = rec.bound_graphics_variant.and_then(|id| {
+                        crate::frame_inspect::lookup_graphics_pso_ordinal(&obj.state.host, id)
+                    });
+                    rec.record_frame_inspect_skip("inline_va_draws", ord, "unrooted_bda");
+                }
                 return;
             }
             if obj.state.is_xbox && rec.graphics_pso_uses_unbounded_psb_bitcast {
@@ -832,6 +868,16 @@ fn execute_multi_arg_cpu_expanded(
                     u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
                     u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
                 );
+                if crate::frame_inspect::is_capturing() {
+                    let ord = rec.bound_graphics_variant.and_then(|id| {
+                        crate::frame_inspect::lookup_graphics_pso_ordinal(&obj.state.host, id)
+                    });
+                    rec.record_frame_inspect_skip(
+                        "unbounded_psb_bitcast_draws",
+                        ord,
+                        "unbounded_psb_bitcast",
+                    );
+                }
                 return;
             }
         }

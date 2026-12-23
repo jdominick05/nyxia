@@ -1174,11 +1174,57 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
     );
 
     // Populate a synthetic capture directly (avoids touching global OnceLock PHASE).
+    let hkey = super::host_key(&host);
+    let foreign_mock: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+    let foreign_tex = foreign_mock
+        .create_texture(
+            &TextureDesc::texture_2d(
+                8,
+                8,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    render_target: true,
+                    copy_source: true,
+                    ..TextureUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Device),
+        )
+        .expect("foreign tex");
+    let foreign_res = new_resource(
+        Arc::clone(&foreign_mock),
+        ResourceHandle::Texture {
+            id: foreign_tex,
+            format: Format::R8G8B8A8Unorm,
+        },
+        D3D12_RESOURCE_DESC::texture_2d(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            8,
+            8,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        0,
+        &tracker,
+    );
+    let foreign_hkey = super::host_key(&foreign_mock);
+
     let mut cap = ActiveCapture::new(3, GpuExecutionMilestonesSnapshot::default());
-    cap.retain_texture_inner(color_tex, &color_res.state.inner, true, false);
-    cap.retain_texture_inner(d24_tex, &d24_res.state.inner, false, true);
-    cap.retain_texture_inner(nocopy_tex, &nocopy_res.state.inner, false, true);
-    cap.retain_texture_inner(msaa_tex, &msaa_res.state.inner, false, false);
+    cap.retain_texture_inner(hkey, color_tex, &color_res.state.inner, true, false);
+    cap.retain_texture_inner(hkey, d24_tex, &d24_res.state.inner, false, true);
+    cap.retain_texture_inner(hkey, nocopy_tex, &nocopy_res.state.inner, false, true);
+    cap.retain_texture_inner(hkey, msaa_tex, &msaa_res.state.inner, false, false);
+    // Foreign-host texture with overlapping numeric TextureId must stay isolated and skipped
+    // during finalization for `host`.
+    cap.retain_texture_inner(
+        foreign_hkey,
+        foreign_tex,
+        &foreign_res.state.inner,
+        false,
+        false,
+    );
     cap.passes.push(PassRecord {
         pass_ordinal: 0,
         kind: "graphics_pass",
@@ -1213,6 +1259,12 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
         exit_after_capture: false,
     };
     let report = finalize_capture(&host, &cfg, cap, 3, None);
+
+    assert_eq!(
+        report.targets.len(),
+        4,
+        "foreign-host texture must not be read back by finalizing host"
+    );
 
     assert_eq!(tracking.transfers_in_pass.load(Ordering::Relaxed), 0);
     assert!(tracking.fence_waits.load(Ordering::Relaxed) >= 4);
@@ -1282,7 +1334,7 @@ fn mock_host_end_to_end_capture_barriers_depth_skips_and_budget() {
 
     // Hard budget ceiling test: max_bytes = 5000 allows at most 1 patch (4096B) and 0 PNGs.
     let mut cap_small = ActiveCapture::new(3, GpuExecutionMilestonesSnapshot::default());
-    cap_small.retain_texture_inner(d24_tex, &d24_res.state.inner, false, true);
+    cap_small.retain_texture_inner(hkey, d24_tex, &d24_res.state.inner, false, true);
     let cfg_small = FrameInspectConfig {
         out_dir: dir.to_string_lossy().into_owned(),
         trigger_file: None,
@@ -1349,6 +1401,8 @@ fn harvest_attributes_pass_ordinal_and_local_skips() {
             width: 8,
             height: 8,
             format: Format::R8G8B8A8Unorm,
+            base_mip: 2,
+            base_layer: 1,
             is_depth: false,
         },
     );
@@ -1429,6 +1483,9 @@ fn harvest_attributes_pass_ordinal_and_local_skips() {
     assert_eq!(cap.passes[0].kind, "graphics_pass");
     assert_eq!(cap.passes[0].pso_ordinal, Some(12));
     assert_eq!(cap.passes[0].pso_stage, Some("graphics"));
+    assert_eq!(cap.passes[0].rtvs.len(), 1);
+    assert_eq!(cap.passes[0].rtvs[0].mip_level, 2);
+    assert_eq!(cap.passes[0].rtvs[0].array_layer, 1);
     assert_eq!(cap.passes[0].draw_count, 1);
     assert_eq!(cap.passes[0].depth_test, Some(true));
     assert_eq!(cap.passes[0].depth_write, Some(false));
