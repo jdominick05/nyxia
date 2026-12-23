@@ -248,10 +248,16 @@ pub(super) fn trace_cmdlist_resubmit(ops: usize, empty: bool, status: &str) {
     eprintln!("[nyxia-d3d12] cmdlist_resubmit ops={ops} empty={empty} status={status}");
 }
 
+/// Maximum compute dispatches recorded into one `CommandListKind::Compute` segment before
+/// splitting onto a fresh segment so chunked queue submission can insert WDDM preemption
+/// boundaries without CPU `wait_fence` stalls.
+pub(crate) const COMPUTE_SEGMENT_MAX_DISPATCHES: u32 = 128;
+
 pub(super) struct Segment {
     pub(super) id: CommandListId,
     pub(super) kind: CommandListKind,
     pub(super) ended: bool,
+    pub(super) dispatch_count: u32,
     pub(super) replay_ops: Vec<ReplayOp>,
 }
 
@@ -809,6 +815,9 @@ impl InlineUploadBlock {
 pub(super) struct Recording {
     pub(super) list_type: D3D12_COMMAND_LIST_TYPE,
     pub(super) segments: Vec<Segment>,
+    /// `true` when at least one `CommandListKind::Compute` segment was split via
+    /// [`Self::split_compute_segment`] since creation or the last `Reset`.
+    pub(super) has_split_compute_segments: bool,
     /// Temporary upload staging buffers referenced by recorded commands (e.g. `ClearUAV`,
     /// `RECTLIST`/`QUADLIST` draw lowering, and `CopyTextureRegion`).
     ///
@@ -872,10 +881,16 @@ pub(super) struct Recording {
     pub(super) compute_workgroup_size: [u32; 3],
     /// Whether `compute_pso`'s `"main"` entry converts unrooted addresses to `PhysicalStorageBuffer`.
     pub(super) compute_pso_uses_unrooted_bda: bool,
+    /// Whether `compute_pso`'s `"main"` entry (or a reachable helper) executes `OpBitcast` from a
+    /// non-PSB value directly to `PhysicalStorageBuffer`.
+    pub(super) compute_pso_uses_unbounded_psb_bitcast: bool,
     pub(super) graphics_pso: Option<Arc<GraphicsPipelineTemplate>>,
     /// Whether `graphics_pso`'s vertex or fragment `"main"` entry converts unrooted addresses to
     /// `PhysicalStorageBuffer`.
     pub(super) graphics_pso_uses_unrooted_bda: bool,
+    /// Whether `graphics_pso`'s vertex or fragment `"main"` entry (or a reachable helper) executes
+    /// `OpBitcast` from a non-PSB value directly to `PhysicalStorageBuffer`.
+    pub(super) graphics_pso_uses_unbounded_psb_bitcast: bool,
     pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
     pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,
     pub(super) bound_graphics_variant: Option<GraphicsPipelineId>,
@@ -1107,6 +1122,7 @@ impl Recording {
                     id,
                     kind: wanted,
                     ended: false,
+                    dispatch_count: 0,
                     replay_ops: Vec::new(),
                 });
                 // Replay retained state onto the newly created segment.
@@ -1183,6 +1199,53 @@ impl Recording {
                 self.record_err_for("CreateCommandList", Err(e));
                 None
             }
+        }
+    }
+
+    /// End the active open `CommandListKind::Compute` segment and open a fresh `Compute` segment,
+    /// replaying descriptor heaps and the bound compute PSO and marking `compute_root.dirty = true`
+    /// so the next dispatch flushes root bindings onto the new segment.
+    pub(super) fn split_compute_segment(&mut self, host: &dyn HostGpu) -> Option<CommandListId> {
+        if self.closed {
+            return None;
+        }
+        if let Some(seg) = self.segments.last_mut()
+            && seg.kind == CommandListKind::Compute
+            && !seg.ended
+        {
+            let seg_id = seg.id;
+            seg.ended = true;
+            let r = host.end_command_list(seg_id);
+            self.record_err_for("EndCommandList", r);
+        }
+        let next_id = self.ensure_segment_kind(host, CommandListKind::Compute)?;
+        self.has_split_compute_segments = true;
+        Some(next_id)
+    }
+
+    /// Return the active open `Compute` segment for a dispatch, splitting onto a fresh `Compute`
+    /// segment first if the current segment already reached [`COMPUTE_SEGMENT_MAX_DISPATCHES`].
+    pub(super) fn ensure_compute_segment_for_dispatch(
+        &mut self,
+        host: &dyn HostGpu,
+    ) -> Option<CommandListId> {
+        let needs_split = self.active_segment().is_some_and(|seg| {
+            seg.kind == CommandListKind::Compute
+                && !seg.ended
+                && seg.dispatch_count >= COMPUTE_SEGMENT_MAX_DISPATCHES
+        });
+        if needs_split {
+            self.split_compute_segment(host)
+        } else {
+            self.ensure_segment_kind(host, CommandListKind::Compute)
+        }
+    }
+
+    /// Increment the recorded dispatch counter on the active segment (saturating).
+    #[inline]
+    pub(super) fn increment_active_segment_dispatch_count(&mut self) {
+        if let Some(seg) = self.segments.last_mut() {
+            seg.dispatch_count = seg.dispatch_count.saturating_add(1);
         }
     }
 

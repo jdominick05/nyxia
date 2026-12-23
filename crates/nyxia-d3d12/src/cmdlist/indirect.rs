@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use gantry_host_api::command::{CommandListKind, DispatchArgs, IndirectArgs};
+use gantry_host_api::command::{DispatchArgs, IndirectArgs};
 use gantry_host_api::resource::{BufferUsage, GpuAddress};
 use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu};
 
@@ -18,10 +18,12 @@ use crate::trace::{
     record_execute_indirect_call, record_execute_indirect_recorded,
     record_execute_indirect_rejected, record_inline_va_dispatch_skipped,
     record_inline_va_draw_skipped, record_unavailable_pso_dispatch_skipped,
-    record_unavailable_pso_draw_skipped, trace_cmdlist_execute_indirect,
+    record_unavailable_pso_draw_skipped, record_unbounded_psb_bitcast_dispatch_skipped,
+    record_unbounded_psb_bitcast_draw_skipped, trace_cmdlist_execute_indirect,
     trace_cmdlist_execute_indirect_recorded, trace_cmdlist_execute_indirect_rejected,
     trace_cmdlist_execute_indirect_xbox_ext, trace_inline_va_dispatch_skipped,
     trace_inline_va_draw_skipped, trace_unavailable_pso_skipped,
+    trace_unbounded_psb_bitcast_dispatch_skipped, trace_unbounded_psb_bitcast_draw_skipped,
 };
 use crate::types::{
     D3D12_INDEX_BUFFER_VIEW, D3D12_INDIRECT_ARGUMENT_TYPE_XBOX_EXT_105,
@@ -286,6 +288,23 @@ fn execute_single_arg_graphics(
         );
         return;
     }
+    if obj.state.is_xbox && rec.graphics_pso_uses_unbounded_psb_bitcast {
+        let op = match terminal {
+            IndirectArgumentDesc::Draw => "indirect_draw",
+            IndirectArgumentDesc::DrawIndexed => "indirect_draw_indexed",
+            IndirectArgumentDesc::DispatchMesh => "indirect_dispatch_mesh",
+            _ => "indirect_draw",
+        };
+        record_unbounded_psb_bitcast_draw_skipped();
+        trace_unbounded_psb_bitcast_draw_skipped(
+            op,
+            max_command_count,
+            0,
+            u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
+            u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
+        );
+        return;
+    }
     let Some(cmd) = rec.ensure_pass_open(host) else {
         reject_indirect(
             action_kind,
@@ -433,8 +452,19 @@ fn execute_single_arg_dispatch(
         );
         return;
     }
+    if obj.state.is_xbox && rec.compute_pso_uses_unbounded_psb_bitcast {
+        record_unbounded_psb_bitcast_dispatch_skipped();
+        trace_unbounded_psb_bitcast_dispatch_skipped(
+            max_command_count,
+            0,
+            0,
+            u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
+            u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
+        );
+        return;
+    }
     rec.end_pass_if_active(host);
-    let Some(cmd) = rec.ensure_segment_kind(host, CommandListKind::Compute) else {
+    let Some(cmd) = rec.ensure_compute_segment_for_dispatch(host) else {
         reject_indirect(
             action_kind,
             "ensure_segment_failed",
@@ -468,6 +498,7 @@ fn execute_single_arg_dispatch(
         match res {
             Ok(()) => {
                 rec.push_replay_op(ReplayOp::DispatchIndirect(final_addr));
+                rec.increment_active_segment_dispatch_count();
                 record_indirect_ok(action_kind, max_command_count, false, false);
             }
             Err(GpuError::Unsupported(_)) => {
@@ -516,6 +547,7 @@ fn execute_single_arg_dispatch(
     match res {
         Ok(()) => {
             rec.push_replay_op(ReplayOp::DispatchIndirectEx(final_args));
+            rec.increment_active_segment_dispatch_count();
             record_indirect_ok(action_kind, max_command_count, has_count_buffer, false);
         }
         Err(GpuError::Unsupported(_)) if !has_count_buffer => {
@@ -568,6 +600,7 @@ fn execute_single_arg_dispatch(
                     Ok(()) => {
                         let actual_addr = if i == 0 { base_addr } else { entry_addr };
                         rec.push_replay_op(ReplayOp::DispatchIndirect(actual_addr));
+                        rec.increment_active_segment_dispatch_count();
                     }
                     Err(GpuError::Unsupported(_)) => {
                         reject_indirect(action_kind, "unsupported", max_command_count, false);
@@ -697,6 +730,17 @@ fn execute_multi_arg_cpu_expanded(
                 );
                 return;
             }
+            if obj.state.is_xbox && rec.compute_pso_uses_unbounded_psb_bitcast {
+                record_unbounded_psb_bitcast_dispatch_skipped();
+                trace_unbounded_psb_bitcast_dispatch_skipped(
+                    max_command_count,
+                    0,
+                    0,
+                    u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
+                    u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
+                );
+                return;
+            }
         } else {
             if let Some(info) = rec.unavailable_graphics_pso {
                 record_unavailable_pso_draw_skipped();
@@ -730,6 +774,23 @@ fn execute_multi_arg_cpu_expanded(
                     max_command_count,
                     0,
                     u32::try_from(rec.inline_upload_blocks.len()).unwrap_or(u32::MAX),
+                    u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
+                    u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
+                );
+                return;
+            }
+            if obj.state.is_xbox && rec.graphics_pso_uses_unbounded_psb_bitcast {
+                let op = match terminal {
+                    IndirectArgumentDesc::Draw => "indirect_draw",
+                    IndirectArgumentDesc::DrawIndexed => "indirect_draw_indexed",
+                    IndirectArgumentDesc::DispatchMesh => "indirect_dispatch_mesh",
+                    _ => "indirect_draw",
+                };
+                record_unbounded_psb_bitcast_draw_skipped();
+                trace_unbounded_psb_bitcast_draw_skipped(
+                    op,
+                    max_command_count,
+                    0,
                     u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
                     u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
                 );

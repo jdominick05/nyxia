@@ -302,6 +302,45 @@ pub(crate) struct ScratchBufferReaper {
     drained_clean: RwLock<bool>,
 }
 
+/// Poll `fence` up to `target` in [`COMPLETION_WAIT_POLL_NS`] slices until success, a
+/// non-`Timeout` error, or `total_timeout` elapses.
+pub(super) fn wait_fence_for_shutdown(
+    host: &dyn HostGpu,
+    fence: FenceId,
+    target: u64,
+    total_timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + total_timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let slice_ns = remaining
+            .as_nanos()
+            .min(u128::from(COMPLETION_WAIT_POLL_NS)) as u64;
+        let poll_start = Instant::now();
+        match host.wait_fence(fence, target, Some(slice_ns)) {
+            Ok(()) => return true,
+            Err(GpuError::Timeout) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                // Avoid busy-spinning if a host returns `Timeout` earlier than `slice_ns`.
+                if now.saturating_duration_since(poll_start) < Duration::from_millis(1) {
+                    std::thread::sleep(
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(5)),
+                    );
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 impl ScratchBufferReaper {
     pub(super) fn new(host: Arc<dyn HostGpu>, fence: FenceId) -> Self {
         Self {
@@ -465,35 +504,7 @@ impl ScratchBufferReaper {
     /// Poll `self.fence` up to `target` in [`COMPLETION_WAIT_POLL_NS`] slices until success, a
     /// non-`Timeout` error, or `total_timeout` elapses.
     pub(super) fn wait_for_shutdown(&self, target: u64, total_timeout: Duration) -> bool {
-        let deadline = Instant::now() + total_timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return false;
-            }
-            let slice_ns = remaining
-                .as_nanos()
-                .min(u128::from(COMPLETION_WAIT_POLL_NS)) as u64;
-            let poll_start = Instant::now();
-            match self.host.wait_fence(self.fence, target, Some(slice_ns)) {
-                Ok(()) => return true,
-                Err(GpuError::Timeout) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return false;
-                    }
-                    // Avoid busy-spinning if a host returns `Timeout` earlier than `slice_ns`.
-                    if now.saturating_duration_since(poll_start) < Duration::from_millis(1) {
-                        std::thread::sleep(
-                            deadline
-                                .saturating_duration_since(now)
-                                .min(Duration::from_millis(5)),
-                        );
-                    }
-                }
-                Err(_) => return false,
-            }
-        }
+        wait_fence_for_shutdown(&*self.host, self.fence, target, total_timeout)
     }
 
     /// Called by `CommandQueueState::drop` only after completion up to `confirmed_ticket` has

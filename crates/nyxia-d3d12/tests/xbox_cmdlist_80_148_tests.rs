@@ -1394,7 +1394,9 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
     };
 
     // Compile all five real-translator compute shaders through `CreateComputePipelineState`:
-    // 1. Real DXIL non-BDA compute shader (`fill_cs_6_0.dxil`, LocalSize [8, 8, 1])
+    // 1. Real DXIL rooted UAV compute shader (`fill_cs_6_0.dxil`, LocalSize [8, 8, 1]):
+    //    `uses_unrooted_bda == false` (host-rooted root UAV), `uses_unbounded_psb_bitcast == true`
+    //    (until #713 adds `vsharp[2]` bounds checks to `src/dxil/emit/`).
     let dxil_non_bda_pso = create_pso(FILL_CS_DXIL);
     // 2. Real SM5-DXBC non-BDA compute shader (LocalSize [8, 8, 1])
     let sm5_bytes = build_sm5_non_bda_compute_dxbc();
@@ -1460,17 +1462,19 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
         assert!(!inline_cbv.is_null());
         (xvt.set_compute_root_constant_buffer_view)(cl_ptr, 1, inline_cbv as u64);
 
-        // Non-BDA shaders from ALL THREE translators MUST execute after slot 148 despite
-        // unconditional `OpTypePointer PhysicalStorageBuffer` declarations in their SPIR-V:
-        // 1. DXIL (`LocalSize [8, 8, 1]`): (24, 9, 1) -> (3, 2, 1)
+        // 1. Real DXIL (`fill_cs_6_0.dxil`, LocalSize [8, 8, 1]) is rooted (`!uses_unrooted_bda`)
+        //    but emits unbounds-checked `OpBitcast -> PhysicalStorageBuffer` until #713 adds
+        //    `vsharp[2]` bounds checks in `src/dxil/emit/`, so Xbox guards it under the distinct
+        //    `unbounded_psb_bitcast_dispatches_skipped` counter (never `inline_va_dispatches_skipped`).
         (xvt.set_pipeline_state)(cl_ptr, dxil_non_bda_pso);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 24, 9, 1, 0x8020);
 
-        // 2. SM5-DXBC (`LocalSize [8, 8, 1]`): (16, 16, 1) -> (2, 2, 1)
+        // 2. SM5-DXBC (`LocalSize [8, 8, 1]`): (16, 16, 1) -> (2, 2, 1) executes on Xbox.
         (xvt.set_pipeline_state)(cl_ptr, sm5_non_bda_pso);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 16, 16, 1, 0x20);
 
         // 3. `gfx10-spv` (`NYXS`) root-descriptor compute (`LocalSize [64, 1, 1]`): (130, 1, 1) -> (3, 1, 1)
+        //    uses bounds-checked `OpConvertUToPtr` (`mubuf_bounds_helper`) and executes on Xbox.
         (xvt.set_pipeline_state)(cl_ptr, nyxs_non_bda_pso);
         (xvt.xbox_discovery.dispatch_x)(cl_ptr, 130, 1, 1, 0x20);
 
@@ -1489,16 +1493,65 @@ fn xbox_real_translators_distinguish_non_bda_vs_raw_va_bda_after_slot_148() {
     let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
     assert_eq!(
         delta.inline_va_dispatches_skipped, 3,
-        "all three genuine unrooted-BDA dispatches must be skipped on Xbox"
+        "all three genuine unrooted-BDA dispatches must be skipped under inline_va_dispatches_skipped"
+    );
+    assert_eq!(
+        delta.unbounded_psb_bitcast_dispatches_skipped, 1,
+        "rooted DXIL shader with unbounds-checked OpBitcast -> PSB must be skipped under unbounded_psb_bitcast_dispatches_skipped on Xbox"
     );
     assert_eq!(
         *host_impl.dispatches.lock().unwrap(),
         vec![
-            DispatchArgs::new(3, 2, 1), // post-slot-148 DXIL non-BDA
             DispatchArgs::new(2, 2, 1), // post-slot-148 SM5-DXBC non-BDA
             DispatchArgs::new(3, 1, 1), // post-slot-148 gfx10-spv non-BDA
         ]
     );
+
+    // Desktop command lists remain completely unaffected by the Xbox unbounded-PSB-bitcast guard.
+    let desktop_cl = nyxia_d3d12::cmdlist::new_command_list(
+        Arc::clone(&host),
+        Arc::clone(&dev.state.descriptors),
+        Arc::clone(&dev.state.buffer_addrs),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("desktop cmdlist");
+    let desktop_vtbl = unsafe { &*desktop_cl.vtbl };
+    let uav_host_addr = host.buffer_address(uav_buf).expect("uav host addr");
+    unsafe {
+        (desktop_vtbl.set_compute_root_signature)(desktop_cl.as_void_ptr(), rs_ptr);
+        (desktop_vtbl.set_compute_root_constant_buffer_view)(
+            desktop_cl.as_void_ptr(),
+            1,
+            uav_host_addr,
+        );
+        (desktop_vtbl.set_compute_root_unordered_access_view)(
+            desktop_cl.as_void_ptr(),
+            2,
+            uav_host_addr,
+        );
+        (desktop_vtbl.set_pipeline_state)(desktop_cl.as_void_ptr(), dxil_non_bda_pso);
+        (desktop_vtbl.dispatch)(desktop_cl.as_void_ptr(), 3, 2, 1);
+    }
+    assert_eq!(
+        unsafe { (desktop_vtbl.close)(desktop_cl.as_void_ptr()) },
+        S_OK
+    );
+    let delta_after_desktop = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(delta_after_desktop.inline_va_dispatches_skipped, 3);
+    assert_eq!(
+        delta_after_desktop.unbounded_psb_bitcast_dispatches_skipped,
+        1
+    );
+    assert_eq!(
+        *host_impl.dispatches.lock().unwrap(),
+        vec![
+            DispatchArgs::new(2, 2, 1), // post-slot-148 SM5-DXBC non-BDA (Xbox)
+            DispatchArgs::new(3, 1, 1), // post-slot-148 gfx10-spv non-BDA (Xbox)
+            DispatchArgs::new(3, 2, 1), // DXIL compute pass-through (Desktop)
+        ]
+    );
+    drop(desktop_cl);
 
     dev.state.buffer_addrs.remove_by_id(uav_buf);
     host.destroy_buffer(uav_buf);

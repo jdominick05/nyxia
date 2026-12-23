@@ -351,6 +351,17 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
         );
         return;
     }
+    if obj.state.is_xbox && rec.graphics_pso_uses_unbounded_psb_bitcast {
+        crate::trace::record_unbounded_psb_bitcast_draw_skipped();
+        crate::trace::trace_unbounded_psb_bitcast_draw_skipped(
+            "draw",
+            vertex_count_per_instance,
+            instance_count,
+            u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
+            u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
+        );
+        return;
+    }
     let Some(cmd) = rec.ensure_pass_open(&*obj.state.host) else {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "ensure_pass_open_failed");
@@ -490,6 +501,17 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
             index_count_per_instance,
             instance_count,
             u32::try_from(rec.inline_upload_blocks.len()).unwrap_or(u32::MAX),
+            u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
+            u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
+        );
+        return;
+    }
+    if obj.state.is_xbox && rec.graphics_pso_uses_unbounded_psb_bitcast {
+        crate::trace::record_unbounded_psb_bitcast_draw_skipped();
+        crate::trace::trace_unbounded_psb_bitcast_draw_skipped(
+            "draw_indexed",
+            index_count_per_instance,
+            instance_count,
             u8::try_from(rec.graphics_root.descriptors.len()).unwrap_or(u8::MAX),
             u8::try_from(rec.graphics_root.constants.len()).unwrap_or(u8::MAX),
         );
@@ -692,8 +714,19 @@ pub(super) unsafe fn cmd_dispatch_inner(
         );
         return;
     }
+    if obj.state.is_xbox && rec.compute_pso_uses_unbounded_psb_bitcast {
+        crate::trace::record_unbounded_psb_bitcast_dispatch_skipped();
+        crate::trace::trace_unbounded_psb_bitcast_dispatch_skipped(
+            gx,
+            gy,
+            gz,
+            u8::try_from(rec.compute_root.descriptors.len()).unwrap_or(u8::MAX),
+            u8::try_from(rec.compute_root.constants.len()).unwrap_or(u8::MAX),
+        );
+        return;
+    }
     rec.end_pass_if_active(&*obj.state.host);
-    let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Compute) else {
+    let Some(cmd) = rec.ensure_compute_segment_for_dispatch(&*obj.state.host) else {
         crate::trace::record_compute_dispatch_rejected();
         crate::trace::trace_cmdlist_dispatch_rejected("ensure_segment_failed");
         return;
@@ -708,6 +741,7 @@ pub(super) unsafe fn cmd_dispatch_inner(
     match &r {
         Ok(()) => {
             rec.push_replay_op(ReplayOp::Dispatch(args));
+            rec.increment_active_segment_dispatch_count();
             let ordinal = crate::trace::record_compute_dispatch_with_ordinal();
             if crate::trace::d3d12_trace_enabled() {
                 let info = rec.dispatch_diag_info(ordinal, gx, gy, gz);
@@ -935,6 +969,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.compute_root.pso_params = pso.state.root_params.clone();
             rec.compute_workgroup_size = pso.state.workgroup_size;
             rec.compute_pso_uses_unrooted_bda = pso.state.uses_unrooted_bda;
+            rec.compute_pso_uses_unbounded_psb_bitcast = pso.state.uses_unbounded_psb_bitcast;
             if rec.compute_pso != Some(id) {
                 rec.compute_pso = Some(id);
                 rec.compute_root.dirty = true;
@@ -948,6 +983,7 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.unavailable_graphics_pso = None;
             rec.graphics_root.pso_params = pso.state.root_params.clone();
             rec.graphics_pso_uses_unrooted_bda = pso.state.uses_unrooted_bda;
+            rec.graphics_pso_uses_unbounded_psb_bitcast = pso.state.uses_unbounded_psb_bitcast;
             let changed = !rec
                 .graphics_pso
                 .as_ref()
@@ -967,12 +1003,14 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 rec.compute_pso = None;
                 rec.compute_workgroup_size = [1, 1, 1];
                 rec.compute_pso_uses_unrooted_bda = false;
+                rec.compute_pso_uses_unbounded_psb_bitcast = false;
                 rec.compute_root.pso_params = None;
             }
             PsoTraceStage::Vertex | PsoTraceStage::Pixel => {
                 rec.unavailable_graphics_pso = Some(*info);
                 rec.graphics_pso = None;
                 rec.graphics_pso_uses_unrooted_bda = false;
+                rec.graphics_pso_uses_unbounded_psb_bitcast = false;
                 rec.graphics_root.pso_params = None;
                 rec.bound_graphics_variant = None;
             }

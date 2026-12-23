@@ -557,6 +557,127 @@ pub(super) fn srv_aspect_for_format(
     }
 }
 
+enum ResolvedBufferBase {
+    Ready { base: u64, avail: Option<u64> },
+    Null,
+    Unmapped,
+}
+
+/// Resolve the host base device address and available byte span for a buffer SRV/UAV.
+///
+/// - When `HostGpu::buffer_address` returns a non-zero address, `base` is
+///   `addr + res.host_buffer_offset()`. `res.desc.width` is already this resource's own byte span
+///   starting at `host_buffer_offset()` (including aliased UMA slab views covering
+///   `(host_buffer_offset .. host_buffer_offset + desc.width)`), intersected with
+///   `host.buffer_desc(buf_id).size - host_buffer_offset()` when available so the view never
+///   overruns the backing host buffer.
+/// - On Xbox auto-import fallback, `avail` intersects `rem` with `res.desc.width` when non-zero.
+/// - Otherwise (`res.gpu_address`), `avail` is `Some(res.desc.width)` when non-zero.
+fn resolve_buffer_view_base_and_avail(
+    dev: &DeviceState,
+    res: &crate::resource::ResourceInner,
+    buf_id: gantry_host_api::BufferId,
+    offset: u64,
+    requested_size: u64,
+    op_name: &'static str,
+) -> ResolvedBufferBase {
+    let res_width = res.desc.width;
+    if let Some(addr) = dev.host.buffer_address(buf_id).ok().filter(|&b| b != 0) {
+        let host_off = res.host_buffer_offset();
+        let Some(base) = addr.checked_add(host_off) else {
+            return ResolvedBufferBase::Null;
+        };
+        let host_rem = dev
+            .host
+            .buffer_desc(buf_id)
+            .ok()
+            .map(|bd| bd.size.saturating_sub(host_off));
+        let avail = match (res_width > 0, host_rem) {
+            (true, Some(rem)) => Some(res_width.min(rem)),
+            (true, None) => Some(res_width),
+            (false, Some(rem)) => Some(rem),
+            (false, None) => None,
+        };
+        ResolvedBufferBase::Ready { base, avail }
+    } else if dev.device_origin == DeviceOrigin::Xbox {
+        let requested_end = offset.saturating_add(requested_size);
+        let min_span = if res_width > 0 {
+            requested_end.min(res_width)
+        } else {
+            requested_end
+        }
+        .max(1);
+        match resolve_or_auto_import_xbox_host_address(dev, res.gpu_address, min_span) {
+            Ok((base, rem)) => {
+                let avail = Some(if res_width > 0 {
+                    res_width.min(rem)
+                } else {
+                    rem
+                });
+                ResolvedBufferBase::Ready { base, avail }
+            }
+            Err(reason) => {
+                trace_va_translate_miss_with_span(op_name, reason, min_span);
+                ResolvedBufferBase::Unmapped
+            }
+        }
+    } else {
+        ResolvedBufferBase::Ready {
+            base: res.gpu_address,
+            avail: (res_width > 0).then_some(res_width),
+        }
+    }
+}
+
+/// Clamp `(offset, requested_size)` against `avail` bytes from `base` and construct a Gantry
+/// [`BufferView`].
+///
+/// Emits `BufferView::raw(0, 0)` when `offset >= avail`, when the clamped size is `0`, or when
+/// `base + offset` overflows. Floors clamped sizes for structured/typed views to an exact multiple
+/// of their element stride/texel width so Gantry never rejects a truncated trailing element.
+fn build_clamped_buffer_view(
+    base: u64,
+    avail: Option<u64>,
+    offset: u64,
+    requested_size: u64,
+    stride: u32,
+    format: Option<Format>,
+) -> BufferView {
+    let clamped_size = match avail {
+        Some(avail_bytes) => {
+            if offset >= avail_bytes {
+                return BufferView::raw(0, 0);
+            }
+            requested_size.min(avail_bytes - offset)
+        }
+        None => requested_size,
+    };
+    let unit = if stride > 0 {
+        u64::from(stride)
+    } else if let Some(fmt) = format {
+        u64::from(fmt.bytes_per_pixel().unwrap_or(4))
+    } else {
+        1
+    };
+    let clamped_size = if unit > 1 {
+        (clamped_size / unit) * unit
+    } else {
+        clamped_size
+    };
+    if clamped_size == 0 {
+        return BufferView::raw(0, 0);
+    }
+    let Some(address) = base.checked_add(offset) else {
+        return BufferView::raw(0, 0);
+    };
+    BufferView {
+        address,
+        size: clamped_size,
+        stride,
+        format,
+    }
+}
+
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn dev_create_shader_resource_view(
     this: *mut c_void,
@@ -589,57 +710,44 @@ pub(super) unsafe extern "win64" fn dev_create_shader_resource_view(
     };
     match res.state.inner.handle {
         ResourceHandle::Buffer(buf_id) => {
-            let (offset, size, stride) = if desc.is_null() {
-                (0u64, res.state.inner.desc.width, 0u32)
+            let (offset, requested_size, stride, buf_fmt) = if desc.is_null() {
+                (0u64, res.state.inner.desc.width, 0u32, None)
             } else {
                 // SAFETY: Checked non-null.
                 let d = unsafe { &*desc };
                 let stride = d.structure_byte_stride;
-                let elem_bytes = if stride > 0 { u64::from(stride) } else { 4 };
+                let typed_fmt = if stride == 0 && d.format != DXGI_FORMAT_UNKNOWN {
+                    dxgi_to_format(d.format)
+                } else {
+                    None
+                };
+                let elem_bytes = if stride > 0 {
+                    u64::from(stride)
+                } else if let Some(fmt) = typed_fmt {
+                    u64::from(fmt.bytes_per_pixel().unwrap_or(4))
+                } else {
+                    4
+                };
                 (
                     d.first_element_or_mip.saturating_mul(elem_bytes),
                     u64::from(d.num_elements_or_mips).saturating_mul(elem_bytes),
                     stride,
+                    typed_fmt,
                 )
             };
-            let base = if let Some(addr) = dev
-                .state
-                .host
-                .buffer_address(buf_id)
-                .ok()
-                .filter(|&b| b != 0)
-            {
-                let Some(addr) = addr.checked_add(res.state.inner.host_buffer_offset()) else {
-                    return;
-                };
-                addr
-            } else if dev.state.device_origin == DeviceOrigin::Xbox {
-                let min_span = offset.saturating_add(size).max(1);
-                match resolve_or_auto_import_xbox_host_address(
-                    &dev.state,
-                    res.state.inner.gpu_address,
-                    min_span,
-                ) {
-                    Ok((addr, _)) => addr,
-                    Err(reason) => {
-                        trace_va_translate_miss_with_span(
-                            "CreateShaderResourceView",
-                            reason,
-                            min_span,
-                        );
-                        return;
-                    }
+            let bv = match resolve_buffer_view_base_and_avail(
+                &dev.state,
+                &res.state.inner,
+                buf_id,
+                offset,
+                requested_size,
+                "CreateShaderResourceView",
+            ) {
+                ResolvedBufferBase::Ready { base, avail } => {
+                    build_clamped_buffer_view(base, avail, offset, requested_size, stride, buf_fmt)
                 }
-            } else {
-                res.state.inner.gpu_address
-            };
-            let Some(address) = base.checked_add(offset) else {
-                return;
-            };
-            let bv = if stride > 0 {
-                BufferView::structured(address, size, stride)
-            } else {
-                BufferView::raw(address, size)
+                ResolvedBufferBase::Null => BufferView::raw(0, 0),
+                ResolvedBufferBase::Unmapped => return,
             };
             let _ = write_shader_descriptor(
                 &dev.state,
@@ -930,7 +1038,7 @@ pub(super) unsafe extern "win64" fn dev_create_unordered_access_view(
     };
     match res.state.inner.handle {
         ResourceHandle::Buffer(buf_id) => {
-            let (offset, size, stride, buf_fmt) = if desc.is_null() {
+            let (offset, requested_size, stride, buf_fmt) = if desc.is_null() {
                 (0u64, res.state.inner.desc.width, 0u32, None)
             } else {
                 // SAFETY: Checked non-null.
@@ -955,45 +1063,19 @@ pub(super) unsafe extern "win64" fn dev_create_unordered_access_view(
                     typed_fmt,
                 )
             };
-            let base = if let Some(addr) = dev
-                .state
-                .host
-                .buffer_address(buf_id)
-                .ok()
-                .filter(|&b| b != 0)
-            {
-                let Some(addr) = addr.checked_add(res.state.inner.host_buffer_offset()) else {
-                    return;
-                };
-                addr
-            } else if dev.state.device_origin == DeviceOrigin::Xbox {
-                let min_span = offset.saturating_add(size).max(1);
-                match resolve_or_auto_import_xbox_host_address(
-                    &dev.state,
-                    res.state.inner.gpu_address,
-                    min_span,
-                ) {
-                    Ok((addr, _)) => addr,
-                    Err(reason) => {
-                        trace_va_translate_miss_with_span(
-                            "CreateUnorderedAccessView",
-                            reason,
-                            min_span,
-                        );
-                        return;
-                    }
+            let bv = match resolve_buffer_view_base_and_avail(
+                &dev.state,
+                &res.state.inner,
+                buf_id,
+                offset,
+                requested_size,
+                "CreateUnorderedAccessView",
+            ) {
+                ResolvedBufferBase::Ready { base, avail } => {
+                    build_clamped_buffer_view(base, avail, offset, requested_size, stride, buf_fmt)
                 }
-            } else {
-                res.state.inner.gpu_address
-            };
-            let Some(address) = base.checked_add(offset) else {
-                return;
-            };
-            let bv = BufferView {
-                address,
-                size,
-                stride,
-                format: buf_fmt,
+                ResolvedBufferBase::Null => BufferView::raw(0, 0),
+                ResolvedBufferBase::Unmapped => return,
             };
             let _ = write_shader_descriptor(
                 &dev.state,

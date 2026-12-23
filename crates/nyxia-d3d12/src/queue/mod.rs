@@ -30,8 +30,8 @@ use std::time::Instant;
 
 use gantry_host_api::resource::Format;
 #[cfg(test)]
-use gantry_host_api::{BufferId, FenceId, GpuResult, command::SubmitDesc};
-use gantry_host_api::{CommandListId, GpuError, HostGpu, TextureId};
+use gantry_host_api::{BufferId, GpuResult, command::SubmitDesc};
+use gantry_host_api::{CommandListId, FenceId, GpuError, HostGpu, TextureId};
 
 #[cfg(test)]
 use crate::cmdlist::PendingBottomOfPipeWrite;
@@ -57,7 +57,7 @@ use crate::types::{
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
 };
 
-use completion::{COMPLETION_DROP_TIMEOUT, QueueTimeline};
+use completion::{COMPLETION_DROP_TIMEOUT, QueueTimeline, wait_fence_for_shutdown};
 use diag::{compute_rgba8_pixel_stats, emit_queue_diag_line};
 use vtable::{QUEUE_VTBL, QUEUE_VTBL_XBOX};
 
@@ -409,6 +409,14 @@ pub fn is_active_queue(this: *const c_void) -> bool {
         .contains(&key)
 }
 
+/// Lazily created per-queue timeline fence chaining chunks of an oversized or split-compute
+/// `ExecuteCommandLists` submission asynchronously on the GPU with zero CPU waits.
+pub(super) struct ChunkChainFence {
+    pub(super) fence: FenceId,
+    /// Highest timeline value confirmed accepted by `HostGpu::submit` on `fence`.
+    pub(super) last_submitted: u64,
+}
+
 /// Inner state of `ID3D12CommandQueue`.
 pub struct CommandQueueState {
     /// Host GPU handle.
@@ -451,6 +459,10 @@ pub struct CommandQueueState {
     timeline: Mutex<Option<QueueTimeline>>,
     /// Lock-free indicator that `timeline` has been initialized.
     has_timeline: AtomicBool,
+    /// Lazily created timeline fence chaining chunked `ExecuteCommandLists` submissions.
+    ///
+    /// Lock ordering: always acquired after `timeline` (never before).
+    chunk_chain_fence: Mutex<Option<ChunkChainFence>>,
     /// Registered COM object pointer cleared from `ACTIVE_QUEUES` on drop.
     com_this: AtomicUsize,
 }
@@ -483,6 +495,7 @@ impl Drop for CommandQueueState {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
+        let mut timeline_failed = false;
         if let Some(mut tl) = timeline {
             if let Some(mut worker) = tl.worker.take() {
                 worker.shutdown_and_join();
@@ -497,11 +510,33 @@ impl Drop for CommandQueueState {
                 tl.reaper.mark_failed();
             }
             if tl.reaper.is_failed() {
+                timeline_failed = true;
                 // Skip destroying the shared fence and any pending scratch buffers if completion
                 // could not be confirmed (e.g. device loss or stuck fence on shutdown).
                 crate::cmdlist::drop_b4g4r4a4_readbacks_for_fence(&self.host, tl.reaper.fence());
             } else {
                 tl.reaper.drain_clean_and_destroy_fence(last_ticket);
+            }
+        }
+        let chunk_chain = self
+            .chunk_chain_fence
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(chain) = chunk_chain {
+            // Destroy `chain.fence` only after every chunk referencing it (either via wait or
+            // signal) is confirmed complete: if `timeline` failed, a final timeline chunk waiting
+            // on `chain.fence` may still be in flight, so fail closed and skip destruction.
+            if !timeline_failed
+                && (chain.last_submitted == 0
+                    || wait_fence_for_shutdown(
+                        &*self.host,
+                        chain.fence,
+                        chain.last_submitted,
+                        COMPLETION_DROP_TIMEOUT,
+                    ))
+            {
+                self.host.destroy_fence(chain.fence);
             }
         }
         let this = self.com_this.load(Ordering::Acquire);
@@ -1132,6 +1167,7 @@ pub(crate) fn new_command_queue_for_device(
             sync_cmd_pool: Mutex::new(Vec::new()),
             timeline: Mutex::new(None),
             has_timeline: AtomicBool::new(false),
+            chunk_chain_fence: Mutex::new(None),
             com_this: AtomicUsize::new(0),
         },
     );

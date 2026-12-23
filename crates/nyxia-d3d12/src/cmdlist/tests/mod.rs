@@ -818,6 +818,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
     let mut rec = Recording {
         list_type: 0,
         segments: Vec::new(),
+        has_split_compute_segments: false,
         scratch_buffers: Vec::new(),
         inline_upload_blocks: Vec::new(),
         scratch_retire_tickets: Vec::new(),
@@ -841,8 +842,10 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         compute_pso: None,
         compute_workgroup_size: [1, 1, 1],
         compute_pso_uses_unrooted_bda: false,
+        compute_pso_uses_unbounded_psb_bitcast: false,
         graphics_pso: None,
         graphics_pso_uses_unrooted_bda: false,
+        graphics_pso_uses_unbounded_psb_bitcast: false,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
         bound_graphics_variant: None,
@@ -1031,6 +1034,7 @@ struct ReplayTestHost {
     created_count: AtomicUsize,
     destroyed_count: AtomicUsize,
     table_calls: Mutex<Vec<(CommandListId, u32, Vec<DescriptorRange>)>>,
+    descriptor_heap_calls: Mutex<Vec<(CommandListId, Vec<DescriptorHeapId>)>>,
     captured_copies: Mutex<Vec<(BufferTextureCopy, Vec<u8>)>>,
     captured_readbacks: Mutex<Vec<BufferTextureCopy>>,
     captured_texture_copies: Mutex<Vec<TextureCopy>>,
@@ -1066,6 +1070,7 @@ impl ReplayTestHost {
             created_count: AtomicUsize::new(0),
             destroyed_count: AtomicUsize::new(0),
             table_calls: Mutex::new(Vec::new()),
+            descriptor_heap_calls: Mutex::new(Vec::new()),
             captured_copies: Mutex::new(Vec::new()),
             captured_readbacks: Mutex::new(Vec::new()),
             captured_texture_copies: Mutex::new(Vec::new()),
@@ -1438,6 +1443,20 @@ impl HostGpu for ReplayTestHost {
             .unwrap_or_else(|p| p.into_inner())
             .push((list, min_depth, max_depth));
         self.record(list, "set_depth_bounds");
+        Ok(())
+    }
+    fn set_descriptor_heaps(
+        &self,
+        list: CommandListId,
+        heaps: &[DescriptorHeapId],
+    ) -> GpuResult<()> {
+        if !self.features.descriptor_heap_roots {
+            return Err(GpuError::Unsupported("descriptor heap roots"));
+        }
+        self.descriptor_heap_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((list, heaps.to_vec()));
         Ok(())
     }
     fn bind_graphics_pipeline(
@@ -8080,4 +8099,278 @@ fn uma_auto_importer_physical_range_never_imports_or_permanently_pins() {
     assert_eq!(no_align_acquires.load(Ordering::Acquire), 2);
     assert_eq!(no_align_live.load(Ordering::Acquire), 0);
     drop(no_align_uma);
+}
+
+#[test]
+fn compute_segment_splits_at_dispatch_budget_with_state_replay_reset_and_resubmit() {
+    use crate::pipeline::new_compute_pipeline;
+    use crate::root_sig::new_root_signature;
+    use crate::types::{
+        D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_DESCRIPTOR_HEAP_DESC,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    };
+    use gantry_host_api::descriptor::DescriptorHeapDesc;
+    use gantry_host_api::pipeline::{
+        ComputePipelineDesc, RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage,
+        TableRange,
+    };
+
+    let mut host_val = ReplayTestHost::new();
+    host_val.features.descriptor_heap_roots = true;
+    let host = Arc::new(host_val);
+    let host_dyn: Arc<dyn HostGpu> = host.clone();
+    let descriptors = Arc::new(DescriptorRegistry::new());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+
+    let host_heap = host_dyn
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            16,
+        ))
+        .expect("host descriptor heap");
+    let (storage, _) = crate::heap::try_alloc_descriptor_heap_storage(16).expect("storage");
+    let srv_heap = crate::heap::new_descriptor_heap(
+        Arc::clone(&host_dyn),
+        Arc::clone(&descriptors),
+        D3D12_DESCRIPTOR_HEAP_DESC {
+            ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 16,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            node_mask: 0,
+        },
+        Some(host_heap),
+        crate::heap::HeapCpuBacking::Owned(storage),
+        vec![CpuDescriptorSlot::Empty; 16],
+    )
+    .expect("srv heap");
+    let gpu_handle = crate::heap::encode_gpu_handle(srv_heap.state.heap_id, 2);
+
+    let cbv_buf = host_dyn
+        .create_buffer(&BufferDesc::new(256, BufferUsage::CONSTANT).in_memory(MemoryClass::Upload))
+        .expect("cbv buffer");
+    let cbv_addr = host_dyn.buffer_address(cbv_buf).expect("cbv addr");
+
+    let table_ranges = [TableRange::new(DescriptorKind::ShaderResourceView, 2)];
+    let rs_params = [
+        RootParameter::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        },
+        RootParameter::Cbv {
+            shader_register: 1,
+            register_space: 0,
+        },
+        RootParameter::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: &table_ranges,
+        },
+    ];
+    let rs_id = host_dyn
+        .create_root_signature(&RootSignatureDesc::new(&rs_params))
+        .expect("root sig");
+    let rs_com = new_root_signature(
+        Arc::clone(&host_dyn),
+        rs_id,
+        vec![
+            RootParamMeta::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+            RootParamMeta::Cbv {
+                shader_register: 1,
+                register_space: 0,
+            },
+            RootParamMeta::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: table_ranges.to_vec(),
+            },
+        ],
+        Vec::new(),
+    );
+
+    let cs_id = host_dyn
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .expect("compute pso");
+    let pso_com = new_compute_pipeline(Arc::clone(&host_dyn), cs_id);
+
+    let cl = new_command_list(
+        Arc::clone(&host_dyn),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        D3D12_COMMAND_LIST_TYPE_COMPUTE,
+        std::ptr::null_mut(),
+    )
+    .expect("compute command list");
+    let cl_ptr = cl.as_void_ptr();
+
+    let heaps = [srv_heap.as_void_ptr()];
+    let const_words = [0x1122_3344u32, 0x5566_7788u32];
+    unsafe {
+        super::roots::cmd_set_descriptor_heaps(cl_ptr, 1, heaps.as_ptr());
+        cmd_set_compute_root_signature(cl_ptr, rs_com.as_void_ptr());
+        cmd_set_pipeline_state(cl_ptr, pso_com.as_void_ptr());
+        super::roots::cmd_set_compute_root_32bit_constants(
+            cl_ptr,
+            0,
+            const_words.len() as u32,
+            const_words.as_ptr().cast(),
+            0,
+        );
+        super::roots::cmd_set_compute_root_constant_buffer_view(cl_ptr, 1, cbv_addr);
+        cmd_set_compute_root_descriptor_table(cl_ptr, 2, gpu_handle);
+    }
+
+    // Exactly COMPUTE_SEGMENT_MAX_DISPATCHES (128) dispatches stay in 1 compute segment.
+    for i in 0..COMPUTE_SEGMENT_MAX_DISPATCHES {
+        unsafe { super::draws::cmd_dispatch(cl_ptr, i + 1, 1, 1) };
+    }
+    assert!(
+        !cl.state.has_split_compute_segments(),
+        "exactly COMPUTE_SEGMENT_MAX_DISPATCHES dispatches must stay in one segment"
+    );
+    assert_eq!(cl.state.recording.lock().unwrap().segments.len(), 1);
+    assert_eq!(
+        cl.state.recording.lock().unwrap().segments[0].dispatch_count,
+        COMPUTE_SEGMENT_MAX_DISPATCHES
+    );
+
+    // Next COMPUTE_SEGMENT_MAX_DISPATCHES + 2 dispatches split across segments 2 and 3 (128 + 128 + 2).
+    let extra_dispatches = COMPUTE_SEGMENT_MAX_DISPATCHES + 2;
+    for i in 0..extra_dispatches {
+        unsafe {
+            super::draws::cmd_dispatch(cl_ptr, COMPUTE_SEGMENT_MAX_DISPATCHES + i + 1, 1, 1);
+        }
+    }
+    assert!(
+        cl.state.has_split_compute_segments(),
+        "exceeding COMPUTE_SEGMENT_MAX_DISPATCHES must split compute segments"
+    );
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
+    assert!(cl.state.last_recorded_error_op().is_none());
+
+    let closed_ids = cl.state.collect_closed_segments().expect("closed segments");
+    assert_eq!(
+        closed_ids.len(),
+        3,
+        "expected 3 split compute segments (128 + 128 + 2)"
+    );
+
+    let expected_counts = [
+        COMPUTE_SEGMENT_MAX_DISPATCHES as usize,
+        COMPUTE_SEGMENT_MAX_DISPATCHES as usize,
+        2usize,
+    ];
+    let heap_calls = host.descriptor_heap_calls.lock().unwrap().clone();
+    for (idx, (&seg_id, &expected_dispatches)) in
+        closed_ids.iter().zip(expected_counts.iter()).enumerate()
+    {
+        assert!(
+            heap_calls
+                .iter()
+                .any(|(id, hs)| *id == seg_id && hs.as_slice() == [host_heap]),
+            "segment {idx} must replay descriptor heaps"
+        );
+        let ops = host.ops_for(seg_id);
+        let first_dispatch = ops
+            .iter()
+            .position(|&op| op == "dispatch")
+            .expect("segment must contain dispatches");
+        let setup_ops = &ops[..first_dispatch];
+        assert!(
+            setup_ops.contains(&"bind_compute_pipeline"),
+            "segment {idx} must bind compute pipeline before dispatch: {setup_ops:?}"
+        );
+        assert!(
+            setup_ops.contains(&"set_root_constants"),
+            "segment {idx} must flush root constants before dispatch: {setup_ops:?}"
+        );
+        assert!(
+            setup_ops.contains(&"set_root_descriptor"),
+            "segment {idx} must flush root CBV before dispatch: {setup_ops:?}"
+        );
+        assert!(
+            setup_ops.contains(&"set_descriptor_table"),
+            "segment {idx} must flush descriptor table before dispatch: {setup_ops:?}"
+        );
+        assert_eq!(
+            ops.iter().filter(|&&op| op == "dispatch").count(),
+            expected_dispatches,
+            "segment {idx} dispatch count mismatch"
+        );
+    }
+
+    // Closed resubmission replays all 3 split segments onto fresh handles with identical state.
+    let replayed = cl
+        .state
+        .materialize_replay_segments()
+        .expect("materialize split compute replay");
+    assert_eq!(replayed.len(), 3);
+    let replay_heap_calls = host.descriptor_heap_calls.lock().unwrap().clone();
+    for (idx, (&replay_id, &expected_dispatches)) in
+        replayed.iter().zip(expected_counts.iter()).enumerate()
+    {
+        assert!(!closed_ids.contains(&replay_id));
+        assert!(
+            replay_heap_calls
+                .iter()
+                .any(|(id, hs)| *id == replay_id && hs.as_slice() == [host_heap]),
+            "replayed segment {idx} must set descriptor heaps"
+        );
+        let ops = host.ops_for(replay_id);
+        let first_dispatch = ops
+            .iter()
+            .position(|&op| op == "dispatch")
+            .expect("replayed segment must contain dispatches");
+        let setup_ops = &ops[..first_dispatch];
+        assert!(setup_ops.contains(&"bind_compute_pipeline"));
+        assert!(setup_ops.contains(&"set_root_constants"));
+        assert!(setup_ops.contains(&"set_root_descriptor"));
+        assert!(setup_ops.contains(&"set_descriptor_table"));
+        assert_eq!(
+            ops.iter().filter(|&&op| op == "dispatch").count(),
+            expected_dispatches
+        );
+        host_dyn.destroy_command_list(replay_id);
+    }
+
+    // Reset clears dispatch_count and has_split_compute_segments cleanly.
+    assert_eq!(
+        unsafe { cmd_reset_inner(cl_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    assert!(!cl.state.has_split_compute_segments());
+    {
+        let rec = cl.state.recording.lock().unwrap();
+        assert_eq!(rec.segments.len(), 1);
+        assert_eq!(rec.segments[0].dispatch_count, 0);
+    }
+    unsafe {
+        super::roots::cmd_set_descriptor_heaps(cl_ptr, 1, heaps.as_ptr());
+        cmd_set_compute_root_signature(cl_ptr, rs_com.as_void_ptr());
+        cmd_set_pipeline_state(cl_ptr, pso_com.as_void_ptr());
+        for _ in 0..COMPUTE_SEGMENT_MAX_DISPATCHES {
+            super::draws::cmd_dispatch(cl_ptr, 1, 1, 1);
+        }
+    }
+    assert!(!cl.state.has_split_compute_segments());
+    assert_eq!(cl.state.recording.lock().unwrap().segments.len(), 1);
+    assert_eq!(unsafe { cmd_close(cl_ptr) }, S_OK);
+    assert_eq!(cl.state.collect_closed_segments().expect("closed").len(), 1);
+
+    drop(cl);
+    drop(pso_com);
+    drop(rs_com);
+    drop(srv_heap);
+    host_dyn.destroy_buffer(cbv_buf);
 }

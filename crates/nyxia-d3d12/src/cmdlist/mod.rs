@@ -91,6 +91,8 @@ pub(crate) use readback::{
     flush_b4g4r4a4_readbacks_for_buffer, flush_b4g4r4a4_readbacks_for_fence,
     flush_ready_b4g4r4a4_readbacks, has_pending_b4g4r4a4_readbacks,
 };
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use recording::COMPUTE_SEGMENT_MAX_DISPATCHES;
 pub(crate) use recording::{PendingBottomOfPipeWrite, PendingGuestUmaCopy};
 #[cfg(test)]
 pub(crate) use uma::compute_uma_auto_import_window;
@@ -238,6 +240,15 @@ impl CommandListState {
     pub fn mark_submitted(&self) {
         let mut guard = self.recording.lock().unwrap_or_else(|p| p.into_inner());
         guard.submitted_since_reset = true;
+    }
+
+    /// Return whether this command list split one or more `Compute` segments after reaching
+    /// [`COMPUTE_SEGMENT_MAX_DISPATCHES`].
+    pub(crate) fn has_split_compute_segments(&self) -> bool {
+        self.recording
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_split_compute_segments
     }
 
     /// Return whether this command list holds temporary scratch buffers or slot-148 inline upload
@@ -810,8 +821,10 @@ fn new_command_list_with_vtbl_and_allocator(
             id,
             kind,
             ended: false,
+            dispatch_count: 0,
             replay_ops: Vec::new(),
         }],
+        has_split_compute_segments: false,
         scratch_buffers: Vec::new(),
         inline_upload_blocks: Vec::new(),
         scratch_retire_tickets: Vec::new(),
@@ -835,8 +848,10 @@ fn new_command_list_with_vtbl_and_allocator(
         compute_pso: None,
         compute_workgroup_size: [1, 1, 1],
         compute_pso_uses_unrooted_bda: false,
+        compute_pso_uses_unbounded_psb_bitcast: false,
         graphics_pso: None,
         graphics_pso_uses_unrooted_bda: false,
+        graphics_pso_uses_unbounded_psb_bitcast: false,
         unavailable_compute_pso: None,
         unavailable_graphics_pso: None,
         bound_graphics_variant: None,
@@ -1043,6 +1058,7 @@ unsafe fn cmd_reset_inner(
         let seg_id = if let Some(seg) = rec.segments.first_mut() {
             let _ = obj.state.host.reset_command_list(seg.id);
             seg.ended = false;
+            seg.dispatch_count = 0;
             seg.replay_ops.clear();
             seg.id
         } else {
@@ -1055,6 +1071,7 @@ unsafe fn cmd_reset_inner(
                 id,
                 kind: wanted,
                 ended: false,
+                dispatch_count: 0,
                 replay_ops: Vec::new(),
             });
             id
@@ -1072,6 +1089,7 @@ unsafe fn cmd_reset_inner(
         rec.bound_table_ranges.clear();
         let begin_err = obj.state.host.begin_command_list(seg_id).is_err();
         if !begin_err {
+            rec.has_split_compute_segments = false;
             rec.closed = false;
             rec.submitted_since_reset = false;
             rec.in_pass = false;
@@ -1085,8 +1103,10 @@ unsafe fn cmd_reset_inner(
             rec.compute_pso = None;
             rec.compute_workgroup_size = [1, 1, 1];
             rec.compute_pso_uses_unrooted_bda = false;
+            rec.compute_pso_uses_unbounded_psb_bitcast = false;
             rec.graphics_pso = None;
             rec.graphics_pso_uses_unrooted_bda = false;
+            rec.graphics_pso_uses_unbounded_psb_bitcast = false;
             rec.unavailable_compute_pso = None;
             rec.unavailable_graphics_pso = None;
             rec.bound_graphics_variant = None;
@@ -1183,8 +1203,10 @@ unsafe extern "win64" fn cmd_clear_state(this: *mut c_void, pso: *mut c_void) {
         rec.compute_pso = None;
         rec.compute_workgroup_size = [1, 1, 1];
         rec.compute_pso_uses_unrooted_bda = false;
+        rec.compute_pso_uses_unbounded_psb_bitcast = false;
         rec.graphics_pso = None;
         rec.graphics_pso_uses_unrooted_bda = false;
+        rec.graphics_pso_uses_unbounded_psb_bitcast = false;
         rec.unavailable_compute_pso = None;
         rec.unavailable_graphics_pso = None;
         rec.bound_graphics_variant = None;

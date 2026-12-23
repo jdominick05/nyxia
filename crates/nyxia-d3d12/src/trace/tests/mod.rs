@@ -1031,6 +1031,10 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
     m.inline_va_dispatches_skipped
         .fetch_add(19, Ordering::Relaxed);
     m.inline_va_draws_skipped.fetch_add(20, Ordering::Relaxed);
+    m.unbounded_psb_bitcast_dispatches_skipped
+        .fetch_add(21, Ordering::Relaxed);
+    m.unbounded_psb_bitcast_draws_skipped
+        .fetch_add(22, Ordering::Relaxed);
 
     let base = m.snapshot();
     assert_eq!(base.total_successful_psos(), 3);
@@ -1054,6 +1058,8 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
     assert_eq!(base.unavailable_pso_dispatches_skipped, 18);
     assert_eq!(base.inline_va_dispatches_skipped, 19);
     assert_eq!(base.inline_va_draws_skipped, 20);
+    assert_eq!(base.unbounded_psb_bitcast_dispatches_skipped, 21);
+    assert_eq!(base.unbounded_psb_bitcast_draws_skipped, 22);
 
     m.successful_compute_psos.fetch_add(10, Ordering::Relaxed);
     m.successful_graphics_psos.fetch_add(20, Ordering::Relaxed);
@@ -1080,6 +1086,10 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
     m.inline_va_dispatches_skipped
         .fetch_add(190, Ordering::Relaxed);
     m.inline_va_draws_skipped.fetch_add(200, Ordering::Relaxed);
+    m.unbounded_psb_bitcast_dispatches_skipped
+        .fetch_add(210, Ordering::Relaxed);
+    m.unbounded_psb_bitcast_draws_skipped
+        .fetch_add(220, Ordering::Relaxed);
 
     let delta = m.snapshot().saturating_sub(base);
     assert_eq!(
@@ -1105,6 +1115,8 @@ fn gpu_execution_milestones_snapshot_delta_and_reset() {
             unavailable_pso_dispatches_skipped: 180,
             inline_va_dispatches_skipped: 190,
             inline_va_draws_skipped: 200,
+            unbounded_psb_bitcast_dispatches_skipped: 210,
+            unbounded_psb_bitcast_draws_skipped: 220,
         }
     );
     assert_eq!(delta.total_successful_psos(), 30);
@@ -3469,4 +3481,69 @@ fn slow_upload_flush_trace_has_dedicated_cap_and_threshold() {
 
     // Disabled-path smoke call is a safe no-op.
     trace_slow_upload_flush(2, 1024, 512, SLOW_UPLOAD_FLUSH_THRESHOLD_US);
+}
+
+#[test]
+fn unbounded_psb_bitcast_skip_traces_format_cleanly_and_cap_at_32() {
+    let dispatch_line = format_unbounded_psb_bitcast_dispatch_skipped_trace(4, 2, 1, 3, 2);
+    assert_eq!(
+        dispatch_line,
+        "[nyxia-d3d12] unbounded_psb_bitcast_dispatch_skipped groups=4x2x1 root_descs=3 root_consts=2"
+    );
+    assert!(!dispatch_line.contains("0x"));
+    assert!(!dispatch_line.contains('\\'));
+    assert!(!dispatch_line.contains('/'));
+
+    let draw_line = format_unbounded_psb_bitcast_draw_skipped_trace("draw_indexed", 36, 2, 1, 4);
+    assert_eq!(
+        draw_line,
+        "[nyxia-d3d12] unbounded_psb_bitcast_draw_skipped op=draw_indexed count=36 instances=2 root_descs=1 root_consts=4"
+    );
+    assert!(!draw_line.contains("0x"));
+    assert!(!draw_line.contains('\\'));
+    assert!(!draw_line.contains('/'));
+
+    let disp_budget = AtomicU32::new(0);
+    let mut disp_lines = Vec::new();
+    for i in 0..(UNBOUNDED_PSB_BITCAST_DISPATCH_SKIPPED_TRACE_CAP + 4) {
+        let ok = emit_unbounded_psb_bitcast_dispatch_skipped_with(
+            &disp_budget,
+            UNBOUNDED_PSB_BITCAST_DISPATCH_SKIPPED_TRACE_CAP,
+            i + 1,
+            1,
+            1,
+            0,
+            0,
+            |l| disp_lines.push(l),
+        );
+        assert_eq!(ok, i < UNBOUNDED_PSB_BITCAST_DISPATCH_SKIPPED_TRACE_CAP);
+    }
+    assert_eq!(
+        disp_lines.len(),
+        UNBOUNDED_PSB_BITCAST_DISPATCH_SKIPPED_TRACE_CAP as usize
+    );
+
+    let draw_budget = AtomicU32::new(0);
+    let mut draw_lines = Vec::new();
+    for i in 0..(UNBOUNDED_PSB_BITCAST_DRAW_SKIPPED_TRACE_CAP + 4) {
+        let ok = emit_unbounded_psb_bitcast_draw_skipped_with(
+            &draw_budget,
+            UNBOUNDED_PSB_BITCAST_DRAW_SKIPPED_TRACE_CAP,
+            "draw",
+            i + 1,
+            1,
+            0,
+            0,
+            |l| draw_lines.push(l),
+        );
+        assert_eq!(ok, i < UNBOUNDED_PSB_BITCAST_DRAW_SKIPPED_TRACE_CAP);
+    }
+    assert_eq!(
+        draw_lines.len(),
+        UNBOUNDED_PSB_BITCAST_DRAW_SKIPPED_TRACE_CAP as usize
+    );
+
+    // Disabled-path smoke calls are safe no-ops.
+    trace_unbounded_psb_bitcast_dispatch_skipped(1, 1, 1, 0, 0);
+    trace_unbounded_psb_bitcast_draw_skipped("draw", 3, 1, 0, 0);
 }

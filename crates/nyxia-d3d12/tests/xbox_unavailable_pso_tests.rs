@@ -1184,6 +1184,34 @@ fn pipeline_state_layout_invariants_and_strict_windows_vs_xbox_origin_fallback()
     });
 }
 
+fn build_sm5_live_compute_dxbc() -> Vec<u8> {
+    // Minimal clean-room SM5 compute shader (`cs_5_0`: dcl_thread_group 8, 8, 1; ret) that emits
+    // no unbounds-checked `OpBitcast -> PhysicalStorageBuffer`, so it executes on Xbox command
+    // lists while #713 tracks `vsharp[2]` bounds checks for `src/dxil/emit/`.
+    let body = [0x9Bu32 | (4u32 << 24), 8, 8, 1, 0x3Eu32 | (1u32 << 24)];
+    let ver = (5u32 << 16) | (5u32 << 4);
+    let total_dwords = (2 + body.len()) as u32;
+    let mut shex = Vec::with_capacity(total_dwords as usize * 4);
+    shex.extend_from_slice(&ver.to_le_bytes());
+    shex.extend_from_slice(&total_dwords.to_le_bytes());
+    for w in body {
+        shex.extend_from_slice(&w.to_le_bytes());
+    }
+    let header_size = 36u32;
+    let total_size = header_size + 8 + shex.len() as u32;
+    let mut out = Vec::with_capacity(total_size as usize);
+    out.extend_from_slice(b"DXBC");
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&header_size.to_le_bytes());
+    out.extend_from_slice(b"SHEX");
+    out.extend_from_slice(&(shex.len() as u32).to_le_bytes());
+    out.extend_from_slice(&shex);
+    out
+}
+
 #[test]
 fn unavailable_pso_skips_draws_dispatches_and_indirect_cleanly_and_allows_live_recovery() {
     let _lock = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1191,6 +1219,7 @@ fn unavailable_pso_skips_draws_dispatches_and_indirect_cleanly_and_allows_live_r
     with_device(true, |host, dev_ptr, cs_rs, gfx_rs| {
         let dvt = unsafe { &*(*(dev_ptr as *const ID3D12Device)).vtbl };
         let junk = [0xDEu8, 0xAD, 0xBE, 0xEF];
+        let live_cs_bytes = build_sm5_live_compute_dxbc();
 
         // Create live and unavailable graphics + compute PSOs on Xbox device.
         let mut live_gfx: *mut c_void = std::ptr::null_mut();
@@ -1210,7 +1239,7 @@ fn unavailable_pso_skips_draws_dispatches_and_indirect_cleanly_and_allows_live_r
             unsafe {
                 (dvt.create_compute_pipeline_state)(
                     dev_ptr,
-                    &make_cs_desc(cs_rs, FILL_CS_DXIL),
+                    &make_cs_desc(cs_rs, &live_cs_bytes),
                     &IID_ID3D12PIPELINE_STATE,
                     &mut live_cs,
                 )
