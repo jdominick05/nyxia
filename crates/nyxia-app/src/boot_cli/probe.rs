@@ -857,6 +857,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                             recent_calls_appended = true;
                             if thread_summary_has_live_threads(&summary) {
                                 if let Some(sink) = frame_sink.as_ref() {
+                                    sink.request_stop();
                                     sink.flush_pending_readbacks();
                                 }
                                 session_host_guard.shutdown_now(false);
@@ -913,6 +914,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         fault_exception_code = Some(exception_code);
                         if thread_summary_has_live_threads(&thread_summary) {
                             if let Some(sink) = frame_sink.as_ref() {
+                                sink.request_stop();
                                 sink.flush_pending_readbacks();
                             }
                             session_host_guard.shutdown_now(false);
@@ -955,6 +957,7 @@ fn run_boot_probe_with_facts_and_dump_inner(
                         // process-global runtime locks.
                         // Do NOT call `ctx.unload_modules()` here: the live worker thread owns it.
                         if let Some(sink) = frame_sink.as_ref() {
+                            sink.request_stop();
                             sink.flush_pending_readbacks();
                         }
                         session_host_guard.shutdown_now(false);

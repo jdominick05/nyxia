@@ -445,10 +445,15 @@ impl FramePacer {
             let event_slot = state.events.get(&event).copied().unwrap_or_default();
             let delay_us = u64::from(event_slot.delay_us);
 
+            // Anchor the timeline once before sleeping so a non-zero `delay_us` on the first
+            // blocking wait cannot drift `target_us` forward on every loop iteration.
+            if state.current_origin_us == 0 {
+                state.current_origin_us = now;
+                state.current_frame_index = 0;
+            }
+
             let (advances_frame, candidate_frame, candidate_origin, target_us) =
-                if state.current_origin_us == 0 {
-                    (true, 0u64, now, now.saturating_add(delay_us))
-                } else if event_slot.last_waited_frame == Some(state.current_frame_index) {
+                if event_slot.last_waited_frame == Some(state.current_frame_index) {
                     let next_origin = state.current_origin_us.saturating_add(period);
                     let next_frame = state.current_frame_index.saturating_add(1);
                     (
@@ -467,13 +472,9 @@ impl FramePacer {
                 };
 
             if now >= target_us {
-                let resolved_origin = if state.current_origin_us == 0 {
-                    state.current_origin_us = now;
-                    state.current_frame_index = 0;
-                    now
-                } else if advances_frame {
+                let max_drift = period.saturating_mul(2);
+                let resolved_origin = if advances_frame {
                     let behind = now - target_us;
-                    let max_drift = period.saturating_mul(2);
                     if behind > max_drift {
                         // Re-anchor after a >2-frame stall to prevent catch-up bursts.
                         state.current_origin_us = now;
@@ -484,6 +485,11 @@ impl FramePacer {
                         state.current_frame_index = candidate_frame;
                         candidate_origin
                     }
+                } else if now > candidate_origin.saturating_add(max_drift) {
+                    // Re-anchor when a late-joining event observes a >2-period stall so it never
+                    // returns a stale origin timestamp.
+                    state.current_origin_us = now;
+                    now
                 } else {
                     candidate_origin
                 };
@@ -894,6 +900,33 @@ mod tests {
         assert!(outcome.timed_out);
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(stop_hook);
+    }
+
+    #[test]
+    fn unanchored_nonzero_delay_anchors_once_and_late_joiner_reanchors_after_stall() {
+        let clock = FakePacerClock::new(100_000);
+        let pacer = FramePacer::with_clock(Arc::clone(&clock) as Arc<dyn PacerClock>, None);
+        let period: u32 = 16_666;
+        pacer.configure(period, 2);
+
+        // Configure a non-zero delay before any frame origin has been anchored.
+        pacer.schedule_frame_event_for(2, 4_000, 0);
+        let first = pacer.wait_frame_event_for(2, 100, true);
+        assert!(!first.timed_out);
+        assert_eq!(first.origin_us, 100_000);
+        assert_eq!(clock.now_us(), 104_000);
+
+        // Simulate a > 2 * period stall, then join with a different event ID (event = 0).
+        clock.set_time_us(200_000);
+        let late = pacer.wait_frame_event_for(0, 100, true);
+        assert!(!late.timed_out);
+        assert_eq!(late.origin_us, 200_000);
+
+        // Next frame for event = 0 must pace one full period from the re-anchored origin.
+        let next = pacer.wait_frame_event_for(0, 100, true);
+        assert!(!next.timed_out);
+        assert_eq!(next.origin_us, 200_000 + u64::from(period));
+        assert_eq!(clock.now_us(), 200_000 + u64::from(period));
     }
 
     #[test]
