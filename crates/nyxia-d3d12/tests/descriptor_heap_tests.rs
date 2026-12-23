@@ -5682,6 +5682,9 @@ fn non_windows_valid_looking_extension_is_ignored_unplaced() {
     assert_eq!(host.created_heaps().len(), 1);
     assert!(host.destroyed_heaps().is_empty());
     assert_eq!(unsafe { com_release(heap) }, 0);
+    assert!(host.destroyed_heaps().is_empty());
+    drop(resolved);
+    drop(dev);
     assert_eq!(host.destroyed_heaps().len(), 1);
     assert!(scratch.0.iter().all(|&byte| byte == 0xA5));
 }

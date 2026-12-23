@@ -56,18 +56,27 @@ struct DeferredHostHandleReaperInner {
     root_signatures: Vec<RootSignatureId>,
     seen_root_signatures: HashSet<RootSignatureId>,
     closed: bool,
+    device_draining: bool,
     quiesce_failed: bool,
 }
 
 impl DeferredHostHandleReaperInner {
     fn clear_pending(&mut self) {
         self.graphics_pipelines.clear();
+        self.seen_graphics_pipelines.clear();
         self.compute_pipelines.clear();
+        self.seen_compute_pipelines.clear();
         self.descriptor_heaps.clear();
+        self.seen_descriptor_heaps.clear();
         self.root_signatures.clear();
+        self.seen_root_signatures.clear();
     }
 
     fn take_drained(&mut self) -> DrainedHostHandles {
+        self.seen_graphics_pipelines.clear();
+        self.seen_compute_pipelines.clear();
+        self.seen_descriptor_heaps.clear();
+        self.seen_root_signatures.clear();
         DrainedHostHandles {
             graphics_pipelines: std::mem::take(&mut self.graphics_pipelines),
             compute_pipelines: std::mem::take(&mut self.compute_pipelines),
@@ -193,14 +202,18 @@ impl DeferredHostHandleReaper {
             + inner.root_signatures.len()
     }
 
-    /// Take all pending retired handles for device teardown and mark this reaper closed.
+    /// Take all pending retired handles for device teardown and mark this reaper
+    /// closed and actively draining.
     ///
-    /// The caller must quiesce the host via [`HostGpu::wait_idle`] before calling
-    /// [`DrainedHostHandles::destroy_after_quiesce`], and call
-    /// [`Self::mark_quiesce_failed`] if `wait_idle` fails.
+    /// While `device_draining` is set, any concurrent retirement on another thread
+    /// queues into this reaper instead of self-draining so a root signature cannot
+    /// overtake and be destroyed before a dependent pipeline in the snapshot.
+    /// The caller MUST call either [`Self::finish_device_drop`] (after destroying
+    /// the snapshot under quiescence) or [`Self::mark_quiesce_failed`].
     pub(crate) fn take_for_device_drop(&self) -> DrainedHostHandles {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.closed = true;
+        inner.device_draining = true;
         if inner.quiesce_failed {
             inner.clear_pending();
             return DrainedHostHandles::default();
@@ -208,11 +221,40 @@ impl DeferredHostHandleReaper {
         inner.take_drained()
     }
 
+    /// Finish device teardown after the snapshot from [`Self::take_for_device_drop`]
+    /// has been destroyed, draining any handles that raced in while
+    /// `device_draining` was active in strict pipelines-before-root-signatures order.
+    pub(crate) fn finish_device_drop(&self, host: &dyn HostGpu) {
+        loop {
+            let late = {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if inner.quiesce_failed {
+                    inner.clear_pending();
+                    inner.device_draining = false;
+                    return;
+                }
+                let late = inner.take_drained();
+                if late.is_empty() {
+                    inner.device_draining = false;
+                    return;
+                }
+                late
+            };
+            if host.wait_idle().is_ok() {
+                late.destroy_after_quiesce(host);
+            } else {
+                self.mark_quiesce_failed();
+                return;
+            }
+        }
+    }
+
     /// Record that [`HostGpu::wait_idle`] failed during teardown so any surviving
     /// owned handles fail closed rather than destroying potentially in-flight objects.
     pub(crate) fn mark_quiesce_failed(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.quiesce_failed = true;
+        inner.device_draining = false;
         inner.clear_pending();
     }
 
@@ -237,7 +279,7 @@ impl DeferredHostHandleReaper {
                 return;
             }
             inner.push_root_signature(id);
-            if !inner.closed {
+            if !inner.closed || inner.device_draining {
                 return;
             }
             inner.take_drained()
@@ -259,7 +301,7 @@ impl DeferredHostHandleReaper {
                 return;
             }
             inner.push_compute_pipeline(id);
-            if !inner.closed {
+            if !inner.closed || inner.device_draining {
                 return;
             }
             inner.take_drained()
@@ -281,7 +323,7 @@ impl DeferredHostHandleReaper {
                 return;
             }
             inner.push_graphics_pipeline(id);
-            if !inner.closed {
+            if !inner.closed || inner.device_draining {
                 return;
             }
             inner.take_drained()
@@ -299,7 +341,7 @@ impl DeferredHostHandleReaper {
                 return;
             }
             inner.push_descriptor_heap(id);
-            if !inner.closed {
+            if !inner.closed || inner.device_draining {
                 return;
             }
             inner.take_drained()
@@ -985,5 +1027,359 @@ impl HostGpu for RetiringRootSignatureHost {
     ) -> GpuResult<()> {
         self.inner
             .clear_color_texture(list, texture, subresource, color)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gantry_host_api::mock::MockHost;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Ev {
+        Cs(ComputePipelineId),
+        Rs(RootSignatureId),
+    }
+
+    struct OrderHost {
+        inner: MockHost,
+        events: Mutex<Vec<Ev>>,
+    }
+
+    impl OrderHost {
+        fn new() -> Self {
+            Self {
+                inner: MockHost::new(),
+                events: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HostGpu for OrderHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, signature: RootSignatureId) {
+            self.events.lock().unwrap().push(Ev::Rs(signature));
+            self.inner.destroy_root_signature(signature);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.events.lock().unwrap().push(Ev::Cs(pipeline));
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(
+            &self,
+            list: CommandListId,
+            constants: RootConstants<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_root_constants(list, constants)
+        }
+        fn set_root_descriptor(
+            &self,
+            list: CommandListId,
+            descriptor: RootDescriptor,
+        ) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, descriptor)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first_slot: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first_slot, views)
+        }
+        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial_value)
+        }
+        fn destroy_fence(&self, fence: FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+        fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+            self.inner.create_heap(desc)
+        }
+        fn destroy_heap(&self, heap: HeapId) {
+            self.inner.destroy_heap(heap);
+        }
+        fn create_placed_buffer(
+            &self,
+            heap: HeapId,
+            offset: u64,
+            desc: &BufferDesc,
+        ) -> GpuResult<BufferId> {
+            self.inner.create_placed_buffer(heap, offset, desc)
+        }
+        fn create_placed_texture(
+            &self,
+            heap: HeapId,
+            offset: u64,
+            desc: &TextureDesc,
+        ) -> GpuResult<TextureId> {
+            self.inner.create_placed_texture(heap, offset, desc)
+        }
+    }
+
+    #[test]
+    fn late_root_signature_during_device_drop_cannot_overtake_snapshot_pipeline_and_clears_seen() {
+        let host = OrderHost::new();
+        let reaper = DeferredHostHandleReaper::new();
+        let cs = ComputePipelineId::new(1, 1);
+        let rs = RootSignatureId::new(2, 1);
+
+        reaper.retire_or_drain_compute_pipeline(&host, cs);
+        let snapshot = reaper.take_for_device_drop();
+        {
+            let inner = reaper.inner.lock().unwrap();
+            assert!(inner.closed);
+            assert!(inner.device_draining);
+            assert!(inner.seen_compute_pipelines.is_empty());
+        }
+
+        // Racing root-signature retirement during DeviceState::drop must queue, not self-drain.
+        reaper.retire_or_drain_root_signature(&host, rs);
+        assert!(host.events.lock().unwrap().is_empty());
+        assert_eq!(reaper.pending_count(), 1);
+
+        snapshot.destroy_after_quiesce(&host);
+        reaper.finish_device_drop(&host);
+
+        assert_eq!(*host.events.lock().unwrap(), vec![Ev::Cs(cs), Ev::Rs(rs)]);
+        assert_eq!(reaper.pending_count(), 0);
+        let inner = reaper.inner.lock().unwrap();
+        assert!(inner.closed);
+        assert!(!inner.device_draining);
+        assert!(inner.seen_root_signatures.is_empty());
     }
 }

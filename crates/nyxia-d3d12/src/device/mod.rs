@@ -482,6 +482,8 @@ impl Drop for DeviceState {
                     destroy_retired_texture(&*self.host, entry);
                 }
                 deferred_handles.destroy_after_quiesce(&*self.host);
+                self.deferred_host_handle_reaper
+                    .finish_device_drop(&*self.host);
                 if drain_uma_here {
                     self.uma_importer.drain_after_quiesce();
                 }
@@ -502,6 +504,9 @@ impl Drop for DeviceState {
                     self.uma_importer.fail_closed_on_quiesce_failure();
                 }
             }
+        } else {
+            self.deferred_host_handle_reaper
+                .finish_device_drop(&*self.host);
         }
         let reaper = self.upload_tracker.staging_reaper();
         if Arc::strong_count(&self.upload_tracker) == 1 && Arc::strong_count(reaper) == 1 {
