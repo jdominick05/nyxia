@@ -3079,6 +3079,7 @@ fn srv_x_inline_meta_and_frame_graph_traces_format_and_cap() {
         ib_cut: 0,
         rts_count: 1,
         rejected_topo: None,
+        dxil_kind: None,
         hr: E_NOTIMPL,
     };
     let r_bounds_line = format_pso_stream_reject_trace(&r_bounds);
@@ -3095,6 +3096,7 @@ fn srv_x_inline_meta_and_frame_graph_traces_format_and_cap() {
         ib_cut: 2,
         rts_count: 2,
         rejected_topo: None,
+        dxil_kind: None,
         hr: E_NOTIMPL,
     };
     let r_ib_line = format_pso_stream_reject_trace(&r_ib);
@@ -3111,6 +3113,7 @@ fn srv_x_inline_meta_and_frame_graph_traces_format_and_cap() {
         ib_cut: 0,
         rts_count: 0,
         rejected_topo: None,
+        dxil_kind: None,
         hr: E_INVALIDARG,
     };
     let r_unk_line = format_pso_stream_reject_trace(&r_unk);
@@ -3127,6 +3130,7 @@ fn srv_x_inline_meta_and_frame_graph_traces_format_and_cap() {
         ib_cut: 0,
         rts_count: 1,
         rejected_topo: None,
+        dxil_kind: None,
         hr: E_INVALIDARG,
     };
     let r_missing_ps_line = format_pso_stream_reject_trace(&r_missing_ps);
@@ -3143,12 +3147,34 @@ fn srv_x_inline_meta_and_frame_graph_traces_format_and_cap() {
         ib_cut: 0,
         rts_count: 0,
         rejected_topo: Some(19),
+        dxil_kind: None,
         hr: E_INVALIDARG,
     };
     assert_eq!(
         format_pso_stream_reject_trace(&r_topo_19),
         "[nyxia-d3d12] pso_stream_reject slot=47 reason=invalid_desc subobj=14 mask=0x4000 ds1_bounds=false ib_cut=0 rts=0 hr=0x80070057 (E_INVALIDARG) topo=19"
     );
+    let r_dxil_task = PsoStreamRejectDetail {
+        slot: 47,
+        reason: "unsupported_amp_shader",
+        subobject_type: Some(24),
+        mask: 0x1000001,
+        ds1_bounds: false,
+        ib_cut: 0,
+        rts_count: 0,
+        rejected_topo: None,
+        dxil_kind: Some(14),
+        hr: E_NOTIMPL,
+    };
+    assert_eq!(
+        format_pso_stream_reject_trace(&r_dxil_task),
+        "[nyxia-d3d12] pso_stream_reject slot=47 reason=unsupported_amp_shader subobj=24 mask=0x1000001 ds1_bounds=false ib_cut=0 rts=0 hr=0x80004001 (E_NOTIMPL) dxil_kind=14"
+    );
+    let r_dxil_none = PsoStreamRejectDetail {
+        dxil_kind: None,
+        ..r_dxil_task
+    };
+    assert!(!format_pso_stream_reject_trace(&r_dxil_none).contains("dxil_kind="));
     let r_topo_32 = PsoStreamRejectDetail {
         rejected_topo: Some(32),
         ..r_topo_19
@@ -3175,6 +3201,7 @@ fn srv_x_inline_meta_and_frame_graph_traces_format_and_cap() {
             ib_cut: 0,
             rts_count: 0,
             rejected_topo: None,
+            dxil_kind: None,
             hr: E_NOTIMPL,
         };
         emit_pso_stream_reject_with(&reject_cap_seen, &d, |_| reject_cap_emitted += 1);
@@ -3326,6 +3353,7 @@ fn pso_stream_reject_counters_increment_always_and_key_mesh_on_subobj_24_25() {
             ib_cut: 0,
             rts_count: 0,
             rejected_topo: None,
+            dxil_kind: None,
             hr,
         };
     trace_pso_stream_reject(&make("unsupported_shader_stage", Some(25), E_NOTIMPL));
