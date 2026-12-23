@@ -1665,7 +1665,8 @@ fn slot127_observed_allow_display_texture_creates_lifecycles_and_qi() {
             assert_eq!(resource_ref_count(out), 1);
         }
         assert_eq!(unsafe { com_release(out) }, 0);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
+        assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 1);
         assert!(host.destroyed_buffers.lock().unwrap().is_empty());
 
         // DEFAULT heap with zero/one node masks and HEAP_FLAG_NONE, RENDER_TARGET layout.
@@ -1705,7 +1706,8 @@ fn slot127_observed_allow_display_texture_creates_lifecycles_and_qi() {
         assert_eq!(got_hp2, hp_zero_one);
         assert_eq!(got_flags2, D3D12_HEAP_FLAG_NONE);
         assert_eq!(unsafe { com_release(out2) }, 0);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 2);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
+        assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 2);
 
         // Valid one/zero node mask variant is also accepted.
         let hp_one_zero = D3D12_HEAP_PROPERTIES {
@@ -1725,9 +1727,11 @@ fn slot127_observed_allow_display_texture_creates_lifecycles_and_qi() {
         assert!(!out3.is_null());
         assert_eq!(unsafe { com_release(out3) }, 0);
         assert_eq!(host.created_textures.lock().unwrap().len(), 3);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 3);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
+        assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 3);
         assert_eq!(dev.state.device_origin, DeviceOrigin::Xbox);
     });
+    assert_eq!(host.destroyed_textures.lock().unwrap().len(), 3);
 }
 
 #[test]
@@ -1803,7 +1807,7 @@ fn slot127_accepted_heap_flags_texture_and_buffer_backing() {
             assert_eq!(host.created_textures.lock().unwrap().len(), index + 1);
             assert_eq!(host.created_textures.lock().unwrap()[index], *expected);
             assert_eq!(unsafe { com_release(out) }, 0);
-            assert_eq!(host.destroyed_textures.lock().unwrap().len(), index + 1);
+            assert!(host.destroyed_textures.lock().unwrap().is_empty());
         }
         assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
         assert_eq!(host.created_buffers.lock().unwrap().len(), 0);
@@ -1950,6 +1954,10 @@ fn slot127_accepted_heap_flags_texture_and_buffer_backing() {
         assert_eq!(unsafe { com_release(out_u) }, 0);
         assert_eq!(host.destroyed_buffers.lock().unwrap().len(), 5);
     });
+    assert_eq!(
+        host.destroyed_textures.lock().unwrap().len(),
+        host.created_textures.lock().unwrap().len()
+    );
 }
 
 #[test]
@@ -2015,10 +2023,14 @@ fn slot127_texture_initial_layout_mapping_and_no_state_bleed() {
                 "unexpected host initial state for layout {layout}"
             );
             assert_eq!(unsafe { com_release(out) }, 0);
-            assert_eq!(host.destroyed_textures.lock().unwrap().len(), index + 1);
+            assert!(host.destroyed_textures.lock().unwrap().is_empty());
         }
         assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
     });
+    assert_eq!(
+        host.destroyed_textures.lock().unwrap().len(),
+        host.created_textures.lock().unwrap().len()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2162,7 +2174,7 @@ fn slot127_observed_console_flags_acceptance_preserves_desc_and_host_usage() {
             assert_eq!(resource_ref_count(out), 1);
         }
         assert_eq!(unsafe { com_release(out) }, 0);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
         assert!(host.destroyed_buffers.lock().unwrap().is_empty());
 
         // Capability probe: null out returns S_FALSE without reading riid/castable sentinels.
@@ -2217,7 +2229,7 @@ fn slot127_observed_console_flags_acceptance_preserves_desc_and_host_usage() {
         );
         assert_eq!(resource_desc(out_rt), observed);
         assert_eq!(unsafe { com_release(out_rt) }, 0);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 2);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
 
         // Public-only flags 0x5 yield an identical host TextureDesc and verbatim GetDesc flags.
         let mut public_only = observed;
@@ -2248,9 +2260,10 @@ fn slot127_observed_console_flags_acceptance_preserves_desc_and_host_usage() {
         );
         assert_eq!(resource_desc(out_pub).flags, 0x5);
         assert_eq!(unsafe { com_release(out_pub) }, 0);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 3);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
         assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
     });
+    assert_eq!(host.destroyed_textures.lock().unwrap().len(), 3);
 }
 
 #[test]
@@ -2333,8 +2346,12 @@ fn slot127_console_flag_subsets_map_only_public_bits_into_host_usage() {
             assert_eq!(got_hp, hp, "case {label}");
             assert_eq!(got_flags, D3D12_HEAP_FLAG_NONE, "case {label}");
             assert_eq!(unsafe { com_release(out) }, 0, "case {label}");
+            assert!(
+                host.destroyed_textures.lock().unwrap().is_empty(),
+                "case {label}"
+            );
             assert_eq!(
-                host.destroyed_textures.lock().unwrap().len(),
+                dev.state.deferred_texture_reaper.pending_count(),
                 index + 1,
                 "case {label}"
             );
@@ -2385,6 +2402,7 @@ fn slot127_console_flag_subsets_map_only_public_bits_into_host_usage() {
         assert_eq!(host.destroyed_buffers.lock().unwrap().len(), 1);
         assert_eq!(host.address_calls.load(Ordering::Relaxed), 1);
     });
+    assert_eq!(host.destroyed_textures.lock().unwrap().len(), 6);
 }
 
 #[test]
@@ -3009,7 +3027,7 @@ fn slot127_descriptor1_prefix_and_tail_behavior() {
         );
         assert_eq!(got_display_flags, D3D12_HEAP_FLAG_ALLOW_DISPLAY);
         assert_eq!(unsafe { com_release(display_out) }, 0);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
 
         // 64-byte DESC1 with a nonzero SamplerFeedbackMipRegion tail: prefix-only behavior.
         let desc1 = D3D12_RESOURCE_DESC1 {
@@ -3048,7 +3066,7 @@ fn slot127_descriptor1_prefix_and_tail_behavior() {
             expected_plain_texture(ResourceState::Common)
         );
         assert_eq!(unsafe { com_release(out) }, 0);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 2);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
 
         let trace_line = format_xbox_create_committed_resource3_trace(
             dev_ptr,
@@ -3102,7 +3120,7 @@ fn slot127_descriptor1_prefix_and_tail_behavior() {
         assert_eq!(guarded.bytes[52..56], [0xA5, 0x5A, 0xFF, 0x00]);
         assert_eq!(unsafe { com_release(out2) }, 0);
         assert_eq!(host.created_textures.lock().unwrap().len(), 3);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 3);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
 
         // Misaligned 64-byte DESC1 is handled with unaligned field loads.
         let mut misaligned_storage = [0u8; 80];
@@ -3135,7 +3153,7 @@ fn slot127_descriptor1_prefix_and_tail_behavior() {
         assert_eq!(resource_desc(out3), desc);
         assert_eq!(unsafe { com_release(out3) }, 0);
         assert_eq!(host.created_textures.lock().unwrap().len(), 4);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 4);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
 
         // Feedback-style / unknown formats are rejected with E_INVALIDARG and no host call.
         for format in [DXGI_FORMAT_UNKNOWN, 0xFFFFu32] {
@@ -3172,9 +3190,10 @@ fn slot127_descriptor1_prefix_and_tail_behavior() {
         assert_eq!(hr, E_INVALIDARG);
         assert!(bad_out.is_null());
         assert_eq!(host.created_textures.lock().unwrap().len(), 4);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 4);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
         assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
     });
+    assert_eq!(host.destroyed_textures.lock().unwrap().len(), 4);
 }
 
 // ---------------------------------------------------------------------------
@@ -4228,7 +4247,7 @@ fn slot127_clear_protected_castable_validation_and_acceptance() {
         assert!(!out.is_null());
         assert_eq!(host.created_textures.lock().unwrap().len(), 1);
         assert_eq!(unsafe { com_release(out) }, 0);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
 
         // Count 0 ignores a non-null pCastableFormats sentinel and accepts.
         for castable in [std::ptr::null(), castable_sentinel] {
@@ -4251,7 +4270,7 @@ fn slot127_clear_protected_castable_validation_and_acceptance() {
             assert_eq!(unsafe { com_release(out) }, 0);
         }
         assert_eq!(host.created_textures.lock().unwrap().len(), 3);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 3);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
 
         // Castable count 0 with sentinel array on a probe returns S_FALSE without host work.
         let hr = call_slot127(
@@ -4271,6 +4290,7 @@ fn slot127_clear_protected_castable_validation_and_acceptance() {
         assert_eq!(host.created_textures.lock().unwrap().len(), 3);
         assert_eq!(host.address_calls.load(Ordering::Relaxed), 0);
     });
+    assert_eq!(host.destroyed_textures.lock().unwrap().len(), 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -4756,8 +4776,9 @@ fn slot127_scalar_words_truncate_to_low_32_bits() {
             expected_backbuffer_texture(ResourceState::Common)
         );
         assert_eq!(unsafe { com_release(out) }, 0);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
     });
+    assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
 }
 
 // ---------------------------------------------------------------------------

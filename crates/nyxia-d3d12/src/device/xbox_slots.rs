@@ -12,10 +12,10 @@ use crate::resource::{
     DualDepthUavState, ExternalHostImportBacking, GuestVaSync, ResourceHandle,
     XboxTextureGuestBacking, compute_xbox_texture_layout, is_committed_readable_guest_range,
     new_resource, new_resource_with_aliased_host_import, new_resource_with_drop_hook,
-    new_resource_with_dual_depth_uav, new_resource_with_evictable_external_host_import,
+    new_resource_with_dual_depth_uav_and_reaper, new_resource_with_evictable_external_host_import,
     new_resource_with_external_host_import,
     new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
-    new_resource_with_xbox_texture_backing, range_touches_physical_allocation,
+    new_resource_with_xbox_texture_backing_and_reaper, range_touches_physical_allocation,
 };
 use crate::trace::{
     CreateResourceFailureDiag, DepthUavViewDiag, ResourceHeapDiag, ResourceInitialSpecDiag,
@@ -81,7 +81,7 @@ use super::resources::{
 };
 use super::{
     DeviceOrigin, ID3D12Device, TextureVaEntry, XboxVirtualMemoryMapping, is_active_device,
-    range_touches_other_physical_allocation, return_com_interface,
+    range_touches_other_physical_allocation, return_com_interface, return_com_resource,
 };
 
 nyxia_guest_fn! {
@@ -2701,7 +2701,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     texture_addrs.remove(resource_location, tex_id);
                 });
                 trace.backing = "texture-dual-depth-uav";
-                let res = new_resource_with_dual_depth_uav(
+                let res = new_resource_with_dual_depth_uav_and_reaper(
                     Arc::clone(&dev.state.host),
                     ResourceHandle::Texture { id: tex_id, format },
                     rd,
@@ -2712,6 +2712,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     &dev.state.upload_tracker,
                     dual,
                     on_drop,
+                    Arc::clone(&dev.state.deferred_texture_reaper),
                 );
                 res.state
                     .inner
@@ -2747,7 +2748,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     texture_addrs.remove(resource_location, tex_id);
                 });
                 trace.backing = "texture-xbox-uma";
-                let res = new_resource_with_xbox_texture_backing(
+                let res = new_resource_with_xbox_texture_backing_and_reaper(
                     Arc::clone(&dev.state.host),
                     ResourceHandle::Texture { id: tex_id, format },
                     rd,
@@ -2758,6 +2759,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     &dev.state.upload_tracker,
                     backing,
                     on_drop,
+                    Arc::clone(&dev.state.deferred_texture_reaper),
                 );
                 res.state
                     .inner
@@ -2778,6 +2780,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
                     resource_location,
                     &dev.state.upload_tracker,
                     on_drop,
+                    Arc::clone(&dev.state.deferred_texture_reaper),
                 );
                 res.state
                     .inner
@@ -2786,7 +2789,7 @@ unsafe fn xbox_create_placed_resource_x_inner(
             }
         }
     };
-    let hr = return_com_interface(res, riid_ptr, ppv_resource);
+    let hr = return_com_resource(res, riid_ptr, ppv_resource);
     if hr < 0 {
         return fail_resource_create(&mut diag, "com_qi_failed", hr);
     }
@@ -3110,9 +3113,10 @@ unsafe fn xbox_create_committed_resource3_inner(
         guest_allocation,
         xbox_backing,
         on_drop,
+        Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state.inner.set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_interface(res, riid_ptr, ppv_resource);
+    let hr = return_com_resource(res, riid_ptr, ppv_resource);
     if hr == S_OK {
         if let Some((addr, size, buf_id)) = buffer_registration {
             dev.state.buffer_addrs.insert(addr, size, buf_id);

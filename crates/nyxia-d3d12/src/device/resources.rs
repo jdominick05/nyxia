@@ -10,8 +10,8 @@ use crate::exports::{
 use crate::heap::{ID3D12Heap, new_memory_heap};
 use crate::resource::{
     GuestAllocation, ResourceHandle, XboxTextureGuestBacking, XboxTextureLayout,
-    XboxTextureStagingReaper, compute_xbox_texture_layout, new_reserved_resource, new_resource,
-    new_resource_with_guest_allocation_and_xbox_texture_backing,
+    XboxTextureStagingReaper, compute_xbox_texture_layout, new_reserved_resource_with_reaper,
+    new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_reaper,
 };
 use crate::trace::{
     CreateResourceFailureDiag, ResourceHeapDiag, ResourceInitialSpecDiag,
@@ -53,7 +53,7 @@ use std::sync::Arc;
 use super::descriptors::is_valid_node_mask;
 use super::{
     DEVICE_NODE_COUNT, DeviceOrigin, DeviceState, ID3D12Device, InlineTextureKey, TextureVaEntry,
-    format_support_for_dxgi, is_active_device, return_com_interface,
+    format_support_for_dxgi, is_active_device, return_com_interface, return_com_resource,
 };
 
 pub(super) enum GantryResourceDesc {
@@ -963,7 +963,7 @@ unsafe fn create_reserved_resource2_inner(
             )
         }
     };
-    let res = new_reserved_resource(
+    let res = new_reserved_resource_with_reaper(
         Arc::clone(&dev.state.host),
         handle,
         rd,
@@ -972,13 +972,14 @@ unsafe fn create_reserved_resource2_inner(
         MemoryClass::Device,
         gpu_address,
         &dev.state.upload_tracker,
+        Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state.inner.set_tracked_texture_state(initial_tex_state);
     let riid_ptr: *const GUID = match trace.riid.as_ref() {
         Some(guid) => guid as *const GUID,
         None => std::ptr::null(),
     };
-    let hr = return_com_interface(res, riid_ptr, ppv_resource);
+    let hr = return_com_resource(res, riid_ptr, ppv_resource);
     if hr < 0 {
         return fail_resource_create(&mut diag, "com_qi_failed", hr);
     }
@@ -1154,11 +1155,12 @@ pub(super) unsafe extern "win64" fn dev_create_committed_resource(
         guest_allocation,
         xbox_backing,
         on_drop,
+        Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state
         .inner
         .set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_interface(res, riid, pp_resource);
+    let hr = return_com_resource(res, riid, pp_resource);
     if hr == S_OK
         && let Some((addr, width, buf_id)) = buffer_registration
     {
@@ -1323,7 +1325,7 @@ pub(super) unsafe extern "win64" fn dev_create_placed_resource(
         }
     };
 
-    let res = new_resource(
+    let res = new_resource_with_reaper(
         Arc::clone(&dev.state.host),
         handle,
         rd,
@@ -1332,11 +1334,12 @@ pub(super) unsafe extern "win64" fn dev_create_placed_resource(
         memory_class,
         gpu_address,
         &dev.state.upload_tracker,
+        Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state
         .inner
         .set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_interface(res, riid, ppv_resource);
+    let hr = return_com_resource(res, riid, ppv_resource);
     if hr < 0 {
         return fail_resource_create(&mut diag, "com_qi_failed", hr);
     }
@@ -1715,9 +1718,10 @@ unsafe fn create_committed_resource_public_inner(
         guest_allocation,
         xbox_backing,
         on_drop,
+        Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state.inner.set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_interface(res, riid_ptr, ppv_resource);
+    let hr = return_com_resource(res, riid_ptr, ppv_resource);
     if hr == S_OK
         && let Some((addr, size, buf_id)) = buffer_registration
     {
@@ -1982,7 +1986,7 @@ unsafe fn create_placed_resource_public_inner(
             )
         }
     };
-    let res = new_resource(
+    let res = new_resource_with_reaper(
         Arc::clone(&dev.state.host),
         handle,
         rd,
@@ -1991,9 +1995,10 @@ unsafe fn create_placed_resource_public_inner(
         heap.state.memory_class,
         gpu_address,
         &dev.state.upload_tracker,
+        Arc::clone(&dev.state.deferred_texture_reaper),
     );
     res.state.inner.set_tracked_texture_state(initial_tex_state);
-    let hr = return_com_interface(res, riid_ptr, ppv_resource);
+    let hr = return_com_resource(res, riid_ptr, ppv_resource);
     if hr == S_OK
         && let Some((addr, size, buf_id)) = buffer_registration
     {

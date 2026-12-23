@@ -87,6 +87,288 @@ const _: () = {
     assert!(offset_of!(ID3D12FenceVtbl, xbox_discovery) == 0x68);
 };
 
+/// High-bit threshold for suspicious fence signal values (`1 << 56`, including `u64::MAX`).
+pub const FENCE_SIGNAL_HIGH_VALUE_THRESHOLD: u64 = 1u64 << 56;
+
+/// Process-wide per-category cap for `NYXIA_TRACE_D3D12` fence-sentinel diagnostic lines.
+pub const FENCE_DIAG_TRACE_CAP: u32 = 64;
+
+/// Pack an opaque host [`FenceId`] into a privacy-safe `u64` token.
+///
+/// Combines the generational counter (high 32 bits) and slot index (low 32 bits). Never encodes
+/// a guest pointer or virtual address.
+#[must_use]
+#[inline]
+pub const fn opaque_fence_id(id: FenceId) -> u64 {
+    ((id.generation() as u64) << 32) | (id.index() as u64)
+}
+
+/// Return `true` when `value` is `u64::MAX` (`DEVICE_REMOVED` sentinel) or has any high bit
+/// at or above `1 << 56` set.
+#[must_use]
+#[inline]
+pub const fn is_suspicious_fence_signal_value(value: u64) -> bool {
+    value == u64::MAX || value >= FENCE_SIGNAL_HIGH_VALUE_THRESHOLD
+}
+
+fn format_fence_gpu_error(err: &GpuError) -> String {
+    let sanitize = |msg: &str| -> String {
+        msg.chars()
+            .take(80)
+            .map(|c| match c {
+                '\r' | '\n' | '\t' => ' ',
+                '"' => '\'',
+                c if c.is_control() => ' ',
+                c => c,
+            })
+            .collect()
+    };
+    match err {
+        GpuError::OutOfMemory => "OutOfMemory".to_string(),
+        GpuError::DeviceLost => "DeviceLost".to_string(),
+        GpuError::InvalidHandle => "InvalidHandle".to_string(),
+        GpuError::OutOfRange => "OutOfRange".to_string(),
+        GpuError::Timeout => "Timeout".to_string(),
+        GpuError::SurfaceLost => "SurfaceLost".to_string(),
+        GpuError::OutOfDate => "OutOfDate".to_string(),
+        GpuError::InvalidArgument(msg) => format!("InvalidArgument(\"{}\")", sanitize(msg)),
+        GpuError::Unsupported(msg) => format!("Unsupported(\"{}\")", sanitize(msg)),
+        other => format!("Other(\"{}\")", sanitize(other.message())),
+    }
+}
+
+/// Format an address-free diagnostic line for a suspicious `ID3D12Fence::Signal` or
+/// `ID3D12CommandQueue::Signal` value (`u64::MAX` or `>= 1 << 56`).
+///
+/// Returns `None` for normal signal values below [`FENCE_SIGNAL_HIGH_VALUE_THRESHOLD`].
+#[must_use]
+pub fn format_fence_sentinel_signal_diag(
+    source: &'static str,
+    fence_token: u64,
+    value: u64,
+    mirror_exposed: bool,
+) -> Option<String> {
+    if !is_suspicious_fence_signal_value(value) {
+        return None;
+    }
+    let kind = if value == u64::MAX {
+        "u64_max"
+    } else {
+        "high_bit"
+    };
+    Some(format!(
+        "[nyxia-d3d12] fence_sentinel_signal source={source} fence={fence_token:#x} kind={kind} value={value:#018x} mirror_exposed={mirror_exposed}"
+    ))
+}
+
+/// Format an address-free diagnostic line when `host.fence_value(id)` returns `Ok(u64::MAX)`
+/// or `Err(err)`.
+///
+/// Returns `None` for normal `Ok(val)` results where `val != u64::MAX`.
+#[must_use]
+pub fn format_fence_value_anomaly_diag(
+    site: &'static str,
+    fence_token: u64,
+    result: Result<u64, &GpuError>,
+    mirror_exposed: bool,
+) -> Option<String> {
+    match result {
+        Ok(u64::MAX) => Some(format!(
+            "[nyxia-d3d12] fence_value_anomaly site={site} fence={fence_token:#x} kind=u64_max value=0xffffffffffffffff mirror_exposed={mirror_exposed}"
+        )),
+        Ok(_) => None,
+        Err(err) => Some(format!(
+            "[nyxia-d3d12] fence_value_anomaly site={site} fence={fence_token:#x} kind=host_error err={} mirror_exposed={mirror_exposed}",
+            format_fence_gpu_error(err)
+        )),
+    }
+}
+
+/// Format an address-free diagnostic line when `ID3D12Fence::GetCompletedValue` returns the
+/// `u64::MAX` sentinel directly (for example, on a null/invalid COM `this` pointer).
+#[must_use]
+pub fn format_fence_completed_value_sentinel_diag(
+    site: &'static str,
+    reason: &'static str,
+) -> String {
+    format!(
+        "[nyxia-d3d12] fence_completed_sentinel site={site} reason={reason} returned=0xffffffffffffffff"
+    )
+}
+
+/// Format an address-free diagnostic line when `FenceState::drop` runs while its live
+/// `GetCompletedValuePointer()` mirror was previously exposed to the guest.
+#[must_use]
+pub fn format_fence_drop_mirror_exposed_diag(
+    fence_token: u64,
+    completed: u64,
+    pending_gpu_target: u64,
+    cpu_value: u64,
+) -> String {
+    format!(
+        "[nyxia-d3d12] fence_drop_mirror_exposed fence={fence_token:#x} completed={completed:#x} pending_gpu_target={pending_gpu_target:#x} cpu_value={cpu_value:#x}"
+    )
+}
+
+fn emit_fence_sentinel_signal_with(
+    counter: &AtomicU32,
+    cap: u32,
+    source: &'static str,
+    fence_token: u64,
+    value: u64,
+    mirror_exposed: bool,
+    mut sink: impl FnMut(&str),
+) {
+    let Some(line) = format_fence_sentinel_signal_diag(source, fence_token, value, mirror_exposed)
+    else {
+        return;
+    };
+    if crate::trace::take_saturating_trace_budget(counter, cap) {
+        sink(&line);
+    }
+}
+
+fn emit_fence_value_anomaly_with(
+    counter: &AtomicU32,
+    cap: u32,
+    site: &'static str,
+    fence_token: u64,
+    result: Result<u64, &GpuError>,
+    mirror_exposed: bool,
+    mut sink: impl FnMut(&str),
+) {
+    let Some(line) = format_fence_value_anomaly_diag(site, fence_token, result, mirror_exposed)
+    else {
+        return;
+    };
+    if crate::trace::take_saturating_trace_budget(counter, cap) {
+        sink(&line);
+    }
+}
+
+fn emit_fence_completed_value_sentinel_with(
+    counter: &AtomicU32,
+    cap: u32,
+    site: &'static str,
+    reason: &'static str,
+    mut sink: impl FnMut(&str),
+) {
+    if crate::trace::take_saturating_trace_budget(counter, cap) {
+        let line = format_fence_completed_value_sentinel_diag(site, reason);
+        sink(&line);
+    }
+}
+
+fn emit_fence_drop_mirror_exposed_with(
+    counter: &AtomicU32,
+    cap: u32,
+    fence_token: u64,
+    completed: u64,
+    pending_gpu_target: u64,
+    cpu_value: u64,
+    mut sink: impl FnMut(&str),
+) {
+    if crate::trace::take_saturating_trace_budget(counter, cap) {
+        let line = format_fence_drop_mirror_exposed_diag(
+            fence_token,
+            completed,
+            pending_gpu_target,
+            cpu_value,
+        );
+        sink(&line);
+    }
+}
+
+/// Emit a bounded, address-free `NYXIA_TRACE_D3D12` diagnostic when a fence signal receives
+/// `u64::MAX` or any high-bit value `>= 1 << 56`.
+pub(crate) fn trace_fence_sentinel_signal(
+    source: &'static str,
+    id: FenceId,
+    value: u64,
+    mirror_exposed: bool,
+) {
+    if !is_suspicious_fence_signal_value(value) || !crate::trace::d3d12_trace_enabled() {
+        return;
+    }
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    emit_fence_sentinel_signal_with(
+        &COUNT,
+        FENCE_DIAG_TRACE_CAP,
+        source,
+        opaque_fence_id(id),
+        value,
+        mirror_exposed,
+        |line| eprintln!("{line}"),
+    );
+}
+
+fn trace_fence_value_anomaly(
+    site: &'static str,
+    id: FenceId,
+    result: Result<u64, &GpuError>,
+    mirror_exposed: bool,
+) {
+    if matches!(result, Ok(val) if val != u64::MAX) || !crate::trace::d3d12_trace_enabled() {
+        return;
+    }
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    emit_fence_value_anomaly_with(
+        &COUNT,
+        FENCE_DIAG_TRACE_CAP,
+        site,
+        opaque_fence_id(id),
+        result,
+        mirror_exposed,
+        |line| eprintln!("{line}"),
+    );
+}
+
+fn trace_fence_completed_value_sentinel(site: &'static str, reason: &'static str) {
+    if !crate::trace::d3d12_trace_enabled() {
+        return;
+    }
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    emit_fence_completed_value_sentinel_with(&COUNT, FENCE_DIAG_TRACE_CAP, site, reason, |line| {
+        eprintln!("{line}")
+    });
+}
+
+fn trace_fence_drop_mirror_exposed(
+    id: FenceId,
+    completed: u64,
+    pending_gpu_target: u64,
+    cpu_value: u64,
+) {
+    if !crate::trace::d3d12_trace_enabled() {
+        return;
+    }
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    emit_fence_drop_mirror_exposed_with(
+        &COUNT,
+        FENCE_DIAG_TRACE_CAP,
+        opaque_fence_id(id),
+        completed,
+        pending_gpu_target,
+        cpu_value,
+        |line| eprintln!("{line}"),
+    );
+}
+
+fn poll_host_fence_value(
+    host: &dyn HostGpu,
+    id: FenceId,
+    site: &'static str,
+    mirror_exposed: bool,
+) -> Result<u64, GpuError> {
+    let res = host.fence_value(id);
+    match &res {
+        Ok(val) if *val != u64::MAX => {}
+        Ok(val) => trace_fence_value_anomaly(site, id, Ok(*val), mirror_exposed),
+        Err(err) => trace_fence_value_anomaly(site, id, Err(err), mirror_exposed),
+    }
+    res
+}
+
 /// Optional host event callback invoked after `SetEventOnCompletion` finishes waiting.
 pub type FenceEventSignaler = Arc<dyn Fn(*mut c_void) + Send + Sync>;
 
@@ -132,6 +414,12 @@ pub struct FenceState {
 }
 
 impl FenceState {
+    /// Return whether `GetCompletedValuePointer()` has ever exposed this fence's live mirror.
+    #[must_use]
+    pub(crate) fn is_mirror_exposed(&self) -> bool {
+        self.mirror.mirror_exposed.load(Ordering::Acquire)
+    }
+
     /// Advance the CPU-side high-water mark and the live completed-value mirror.
     pub fn record_cpu_signal(&self, value: u64) {
         self.cpu_value.fetch_max(value, Ordering::AcqRel);
@@ -143,10 +431,16 @@ impl FenceState {
         self.mirror
             .pending_gpu_target
             .fetch_max(value, Ordering::AcqRel);
-        if let Ok(gpu) = self.host.fence_value(self.id) {
+        let mirror_exposed = self.mirror.mirror_exposed.load(Ordering::Acquire);
+        if let Ok(gpu) = poll_host_fence_value(
+            self.host.as_ref(),
+            self.id,
+            "notify_gpu_signal",
+            mirror_exposed,
+        ) {
             self.mirror.completed.0.fetch_max(gpu, Ordering::Release);
         }
-        if self.mirror.mirror_exposed.load(Ordering::Acquire) {
+        if mirror_exposed {
             let _guard = self
                 .mirror
                 .wake_lock
@@ -202,7 +496,10 @@ fn fence_watcher_loop(host: Arc<dyn HostGpu>, id: FenceId, mirror: Arc<FenceLive
         }
         let wait_res = host.wait_fence(id, target, Some(WAIT_TIMEOUT_NS));
         crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&host);
-        if let Ok(gpu) = host.fence_value(id) {
+        let mirror_exposed = mirror.mirror_exposed.load(Ordering::Acquire);
+        if let Ok(gpu) =
+            poll_host_fence_value(host.as_ref(), id, "fence_watcher_loop", mirror_exposed)
+        {
             mirror.completed.0.fetch_max(gpu, Ordering::Release);
         }
         match wait_res {
@@ -225,6 +522,18 @@ fn fence_watcher_loop(host: Arc<dyn HostGpu>, id: FenceId, mirror: Arc<FenceLive
 
 impl Drop for FenceState {
     fn drop(&mut self) {
+        // If `GetCompletedValuePointer()` was previously called, the guest received a raw
+        // pointer into `self.mirror.completed`. Emit a bounded, address-free diagnostic so
+        // releasing a fence whose mirror pointer was exposed can be correlated with any
+        // subsequent guest sentinel poll (such as reading `u64::MAX` from freed memory).
+        if self.mirror.mirror_exposed.load(Ordering::Acquire) {
+            trace_fence_drop_mirror_exposed(
+                self.id,
+                self.mirror.completed.0.load(Ordering::Acquire),
+                self.mirror.pending_gpu_target.load(Ordering::Acquire),
+                self.cpu_value.load(Ordering::Acquire),
+            );
+        }
         self.mirror.shutdown.store(true, Ordering::Release);
         {
             let _guard = self
@@ -323,9 +632,16 @@ nyxia_guest_fn! {
 unsafe extern "win64" fn fence_get_completed_value(this: *mut c_void) -> u64 {
     // SAFETY: Caller passes a valid `ID3D12Fence`.
     let Some(obj) = (unsafe { ID3D12Fence::from_raw(this) }) else {
+        trace_fence_completed_value_sentinel("fence_get_completed_value", "null_this");
         return u64::MAX;
     };
-    let gpu = obj.state.host.fence_value(obj.state.id).unwrap_or(0);
+    let gpu = poll_host_fence_value(
+        obj.state.host.as_ref(),
+        obj.state.id,
+        "fence_get_completed_value",
+        obj.state.is_mirror_exposed(),
+    )
+    .unwrap_or(0);
     let cpu = obj.state.cpu_value.load(Ordering::Acquire);
     let v = gpu.max(cpu);
     crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&obj.state.host);
@@ -345,7 +661,13 @@ unsafe extern "win64" fn fence_set_event_on_completion(
         return E_INVALIDARG;
     };
     let cpu = obj.state.cpu_value.load(Ordering::Acquire);
-    let gpu = obj.state.host.fence_value(obj.state.id).unwrap_or(0);
+    let gpu = poll_host_fence_value(
+        obj.state.host.as_ref(),
+        obj.state.id,
+        "fence_set_event_on_completion",
+        obj.state.is_mirror_exposed(),
+    )
+    .unwrap_or(0);
     if cpu.max(gpu) >= value {
         crate::cmdlist::flush_ready_b4g4r4a4_readbacks(&obj.state.host);
         if let Some(signaler) = &obj.state.event_signaler {
@@ -389,6 +711,12 @@ unsafe extern "win64" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT 
     let Some(obj) = (unsafe { ID3D12Fence::from_raw(this) }) else {
         return E_INVALIDARG;
     };
+    trace_fence_sentinel_signal(
+        "ID3D12Fence::Signal",
+        obj.state.id,
+        value,
+        obj.state.is_mirror_exposed(),
+    );
     obj.state.record_cpu_signal(value);
     S_OK
 }
@@ -423,7 +751,13 @@ unsafe extern "win64" fn fence_get_completed_value_pointer(this: *mut c_void) ->
     let Some(obj) = (unsafe { ID3D12Fence::from_raw(this) }) else {
         return std::ptr::null();
     };
-    let gpu = obj.state.host.fence_value(obj.state.id).unwrap_or(0);
+    let gpu = poll_host_fence_value(
+        obj.state.host.as_ref(),
+        obj.state.id,
+        "fence_get_completed_value_pointer",
+        true,
+    )
+    .unwrap_or(0);
     let cpu = obj.state.cpu_value.load(Ordering::Acquire);
     let val = gpu.max(cpu);
     let synced = obj
@@ -548,4 +882,176 @@ unsafe extern "win64" fn stub_get_device(
     }
     E_NOTIMPL
 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentinel_signal_formatter_classifies_u64_max_and_high_bit_without_addresses() {
+        let token = opaque_fence_id(FenceId::new(7, 2));
+        assert_eq!(token, (2u64 << 32) | 7);
+
+        // Normal values below 1 << 56 produce no diagnostic line.
+        assert!(!is_suspicious_fence_signal_value(0));
+        assert!(!is_suspicious_fence_signal_value(
+            FENCE_SIGNAL_HIGH_VALUE_THRESHOLD - 1
+        ));
+        assert_eq!(
+            format_fence_sentinel_signal_diag(
+                "ID3D12Fence::Signal",
+                token,
+                FENCE_SIGNAL_HIGH_VALUE_THRESHOLD - 1,
+                false,
+            ),
+            None
+        );
+
+        // Exact threshold 1 << 56 formats as high_bit without any raw pointer text.
+        let high_line = format_fence_sentinel_signal_diag(
+            "ID3D12CommandQueue::Signal",
+            token,
+            FENCE_SIGNAL_HIGH_VALUE_THRESHOLD,
+            true,
+        )
+        .expect("1 << 56 must trigger high_bit diagnostic");
+        assert!(high_line.starts_with("[nyxia-d3d12] fence_sentinel_signal "));
+        assert!(high_line.contains("source=ID3D12CommandQueue::Signal"));
+        assert!(high_line.contains("fence=0x200000007"));
+        assert!(high_line.contains("kind=high_bit"));
+        assert!(high_line.contains("value=0x0100000000000000"));
+        assert!(high_line.contains("mirror_exposed=true"));
+        assert!(!high_line.contains("this="));
+        assert!(!high_line.contains("ptr="));
+
+        // u64::MAX formats as u64_max.
+        let max_line =
+            format_fence_sentinel_signal_diag("ID3D12Fence::Signal", token, u64::MAX, false)
+                .expect("u64::MAX must trigger u64_max diagnostic");
+        assert!(max_line.contains("source=ID3D12Fence::Signal"));
+        assert!(max_line.contains("kind=u64_max"));
+        assert!(max_line.contains("value=0xffffffffffffffff"));
+        assert!(max_line.contains("mirror_exposed=false"));
+        assert!(!max_line.contains("this="));
+    }
+
+    #[test]
+    fn fence_value_anomaly_formatter_covers_u64_max_and_host_errors() {
+        let token = opaque_fence_id(FenceId::new(3, 1));
+        assert_eq!(
+            format_fence_value_anomaly_diag("fence_watcher_loop", token, Ok(42), true),
+            None
+        );
+
+        let max_line =
+            format_fence_value_anomaly_diag("fence_watcher_loop", token, Ok(u64::MAX), true)
+                .expect("Ok(u64::MAX) must format anomaly");
+        assert!(max_line.starts_with("[nyxia-d3d12] fence_value_anomaly "));
+        assert!(max_line.contains("site=fence_watcher_loop"));
+        assert!(max_line.contains("fence=0x100000003"));
+        assert!(max_line.contains("kind=u64_max"));
+        assert!(max_line.contains("value=0xffffffffffffffff"));
+        assert!(max_line.contains("mirror_exposed=true"));
+        assert!(!max_line.contains("this="));
+
+        let lost = GpuError::DeviceLost;
+        let err_line =
+            format_fence_value_anomaly_diag("fence_get_completed_value", token, Err(&lost), false)
+                .expect("Err(DeviceLost) must format anomaly");
+        assert!(err_line.contains("site=fence_get_completed_value"));
+        assert!(err_line.contains("kind=host_error"));
+        assert!(err_line.contains("err=DeviceLost"));
+        assert!(err_line.contains("mirror_exposed=false"));
+        assert!(!err_line.contains("this="));
+
+        let invalid = GpuError::InvalidArgument("bad\n\"fence\"\targ");
+        let sanitized = format_fence_value_anomaly_diag(
+            "fence_get_completed_value_pointer",
+            token,
+            Err(&invalid),
+            true,
+        )
+        .expect("Err(InvalidArgument) must format sanitized");
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\t'));
+        assert!(sanitized.contains("err=InvalidArgument(\"bad 'fence' arg\")"));
+    }
+
+    #[test]
+    fn completed_value_sentinel_and_mirror_drop_formatters_are_address_free() {
+        let sentinel =
+            format_fence_completed_value_sentinel_diag("fence_get_completed_value", "null_this");
+        assert_eq!(
+            sentinel,
+            "[nyxia-d3d12] fence_completed_sentinel site=fence_get_completed_value reason=null_this returned=0xffffffffffffffff"
+        );
+        assert!(!sentinel.contains("this="));
+
+        let token = opaque_fence_id(FenceId::new(11, 5));
+        let drop_line = format_fence_drop_mirror_exposed_diag(token, 0x10, 0x12, 0x9);
+        assert_eq!(
+            drop_line,
+            "[nyxia-d3d12] fence_drop_mirror_exposed fence=0x50000000b completed=0x10 pending_gpu_target=0x12 cpu_value=0x9"
+        );
+        assert!(!drop_line.contains("this="));
+        assert!(!drop_line.contains("ptr="));
+    }
+
+    #[test]
+    fn fence_diagnostic_emitters_enforce_strict_caps() {
+        let token = opaque_fence_id(FenceId::new(1, 1));
+
+        let sig_counter = AtomicU32::new(0);
+        let mut sig_lines = Vec::new();
+        for _ in 0..5 {
+            emit_fence_sentinel_signal_with(
+                &sig_counter,
+                2,
+                "ID3D12Fence::Signal",
+                token,
+                u64::MAX,
+                false,
+                |line| sig_lines.push(line.to_string()),
+            );
+        }
+        assert_eq!(sig_lines.len(), 2);
+
+        let val_counter = AtomicU32::new(0);
+        let mut val_lines = Vec::new();
+        for _ in 0..5 {
+            emit_fence_value_anomaly_with(
+                &val_counter,
+                3,
+                "notify_gpu_signal",
+                token,
+                Err(&GpuError::InvalidHandle),
+                true,
+                |line| val_lines.push(line.to_string()),
+            );
+        }
+        assert_eq!(val_lines.len(), 3);
+
+        let comp_counter = AtomicU32::new(0);
+        let mut comp_lines = Vec::new();
+        for _ in 0..4 {
+            emit_fence_completed_value_sentinel_with(
+                &comp_counter,
+                1,
+                "fence_get_completed_value",
+                "null_this",
+                |line| comp_lines.push(line.to_string()),
+            );
+        }
+        assert_eq!(comp_lines.len(), 1);
+
+        let drop_counter = AtomicU32::new(0);
+        let mut drop_lines = Vec::new();
+        for _ in 0..4 {
+            emit_fence_drop_mirror_exposed_with(&drop_counter, 2, token, 1, 2, 1, |line| {
+                drop_lines.push(line.to_string());
+            });
+        }
+        assert_eq!(drop_lines.len(), 2);
+    }
 }

@@ -2386,6 +2386,7 @@ fn resolve_or_auto_import_xbox_host_address_reports_granular_miss_reasons() {
             xbox_inline_textures: Mutex::new(HashMap::new()),
             xbox_inline_texture_views: Mutex::new(Vec::new()),
             deferred_view_reaper: Arc::new(DeferredTextureViewReaper::new()),
+            deferred_texture_reaper: Arc::new(DeferredTextureReaper::new()),
             event_signaler: None,
             virtual_allocation_query: query,
             resource_allocator: None,
@@ -6520,6 +6521,7 @@ fn xbox_slot133_dual_depth_uav_lifecycle_views_and_coherence() {
         let vtbl = *(ptr as *const *const crate::com::IUnknownVtbl);
         ((*vtbl).release)(ptr);
     };
+    let pending_before = xbox_dev.state.deferred_texture_reaper.pending_count();
     release_com(r32_res_ptr);
     assert_eq!(
         xbox_dev
@@ -6538,11 +6540,11 @@ fn xbox_slot133_dual_depth_uav_lifecycle_views_and_coherence() {
             .unwrap()
             .contains_key(&dual_r32.depth_id)
     );
-    {
-        let destroyed = &host.ops().destroyed_textures;
-        assert!(destroyed.contains(&r32_storage_id));
-        assert!(destroyed.contains(&dual_r32.depth_id));
-    }
+    assert!(host.ops().destroyed_textures.is_empty());
+    assert_eq!(
+        xbox_dev.state.deferred_texture_reaper.pending_count(),
+        pending_before + 1
+    );
 
     release_com(r16_res_ptr);
     assert!(xbox_dev.state.texture_addrs.resolve(va1).is_none());
@@ -6554,16 +6556,24 @@ fn xbox_slot133_dual_depth_uav_lifecycle_views_and_coherence() {
             .unwrap()
             .is_empty()
     );
-    {
-        let destroyed = &host.ops().destroyed_textures;
-        assert!(destroyed.contains(&r16_storage_id));
-        assert!(destroyed.contains(&dual_r16.depth_id));
-    }
+    assert!(host.ops().destroyed_textures.is_empty());
+    assert_eq!(
+        xbox_dev.state.deferred_texture_reaper.pending_count(),
+        pending_before + 2
+    );
 
     release_com(list_ptr);
     release_com(alloc_ptr);
     release_com(dsv_heap_ptr);
     release_com(srv_heap_ptr);
+    drop(xbox_dev);
+    {
+        let destroyed = &host.ops().destroyed_textures;
+        assert!(destroyed.contains(&r32_storage_id));
+        assert!(destroyed.contains(&dual_r32.depth_id));
+        assert!(destroyed.contains(&r16_storage_id));
+        assert!(destroyed.contains(&dual_r16.depth_id));
+    }
 }
 
 #[test]
@@ -8926,25 +8936,21 @@ fn dual_depth_stencil_uav_routing_staging_sync_and_drop() {
         host.destroy_command_list(cmd_id);
     }
 
-    // Drop destroys depth_id, storage_id, and staging_buffer.
+    // Drop retires depth_id, storage_id, and staging_buffer until DeviceState::drop quiesces.
+    let pending_before = dev.state.deferred_texture_reaper.pending_count();
     release_com(res_d32s8_depth);
     release_com(res_d16s8_stencil);
     release_com(res_d24s8);
     {
         let rec = host.rec();
-        assert!(rec.destroyed_textures.contains(&dual_d32s8_depth.depth_id));
-        assert!(rec.destroyed_textures.contains(&d32s8_storage_id));
-        assert!(rec.destroyed_buffers.contains(&staging_depth_id));
-        assert!(
-            rec.destroyed_textures
-                .contains(&dual_d16s8_stencil.depth_id)
-        );
-        assert!(rec.destroyed_textures.contains(&d16s8_storage_id));
-        assert!(rec.destroyed_buffers.contains(&staging_stencil_id));
-        assert!(rec.destroyed_textures.contains(&dual_d24s8.depth_id));
-        assert!(rec.destroyed_textures.contains(&d24s8_storage_id));
-        assert!(rec.destroyed_textures.contains(&d24s8_depth_storage_id));
+        assert!(rec.destroyed_textures.is_empty());
+        assert!(!rec.destroyed_buffers.contains(&staging_depth_id));
+        assert!(!rec.destroyed_buffers.contains(&staging_stencil_id));
     }
+    assert_eq!(
+        dev.state.deferred_texture_reaper.pending_count(),
+        pending_before + 3
+    );
 
     // 5. Lossless R16_UNORM / R16_UNORM_X8_TYPELESS -> R32Float promotion on D16_UNORM_S8_UINT.
     {
@@ -9420,7 +9426,7 @@ fn dual_depth_stencil_uav_routing_staging_sync_and_drop() {
 
     // 6. Dual-plane coexistence, independent coherence, ClearUAV routing, selective ClearDSV,
     //    and stencil-first -> depth-second staging buffer sizing (#468).
-    {
+    let deferred_plane_check = {
         use crate::types::{
             D3D12_GPU_DESCRIPTOR_HANDLE, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R8_SINT,
             DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R32_FLOAT,
@@ -10175,19 +10181,50 @@ fn dual_depth_stencil_uav_routing_staging_sync_and_drop() {
         release_com(res_r32g8_both);
         release_com(plane_heap);
 
+        (
+            dual_s_first.depth_id,
+            sf_depth_id,
+            sf_stencil_id,
+            plane_staging_id,
+            df_depth_id,
+            df_stencil_id,
+        )
+    };
+
+    release_com(list_ptr);
+    release_com(alloc_ptr);
+    release_com(dsv_heap);
+    release_com(srv_heap);
+    drop(dev);
+    {
+        let (
+            dual_s_first_id,
+            sf_depth_id,
+            sf_stencil_id,
+            plane_staging_id,
+            df_depth_id,
+            df_stencil_id,
+        ) = deferred_plane_check;
         let rec = host.rec();
-        assert!(rec.destroyed_textures.contains(&dual_s_first.depth_id));
+        assert!(rec.destroyed_textures.contains(&dual_d32s8_depth.depth_id));
+        assert!(rec.destroyed_textures.contains(&d32s8_storage_id));
+        assert!(rec.destroyed_buffers.contains(&staging_depth_id));
+        assert!(
+            rec.destroyed_textures
+                .contains(&dual_d16s8_stencil.depth_id)
+        );
+        assert!(rec.destroyed_textures.contains(&d16s8_storage_id));
+        assert!(rec.destroyed_buffers.contains(&staging_stencil_id));
+        assert!(rec.destroyed_textures.contains(&dual_d24s8.depth_id));
+        assert!(rec.destroyed_textures.contains(&d24s8_storage_id));
+        assert!(rec.destroyed_textures.contains(&d24s8_depth_storage_id));
+        assert!(rec.destroyed_textures.contains(&dual_s_first_id));
         assert!(rec.destroyed_textures.contains(&sf_depth_id));
         assert!(rec.destroyed_textures.contains(&sf_stencil_id));
         assert!(rec.destroyed_buffers.contains(&plane_staging_id));
         assert!(rec.destroyed_textures.contains(&df_depth_id));
         assert!(rec.destroyed_textures.contains(&df_stencil_id));
     }
-
-    release_com(list_ptr);
-    release_com(alloc_ptr);
-    release_com(dsv_heap);
-    release_com(srv_heap);
 }
 
 #[test]

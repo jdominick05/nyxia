@@ -1412,11 +1412,13 @@ fn slots_27_127_allocator_outcomes_and_rollback_symmetry() {
             );
             assert_eq!(host.created_textures.lock().unwrap().len(), 1);
             assert_eq!(unsafe { com_release(res) }, 0);
-            assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
+            assert!(host.destroyed_textures.lock().unwrap().is_empty());
             assert!(allocator.frees().is_empty());
             assert!(host.import_calls.lock().unwrap().is_empty());
             assert!(host.wait_idle_calls.load(Ordering::Relaxed) == 0);
             assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+            assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
+            assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 1);
         }
 
         // --- Failed: E_OUTOFMEMORY, no host resource/registry/free.
@@ -1595,23 +1597,34 @@ fn slots_27_127_allocator_outcomes_and_rollback_symmetry() {
             let allocate_pos = log.iter().position(|e| e == "allocate").unwrap();
             assert!(create_pos < allocate_pos, "log={log:?}");
             assert_eq!(unsafe { com_release(res) }, 0);
-            assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
-            assert_eq!(allocator.frees(), vec![(0x4500_0000, attrs)]);
-            let log = events.lock().unwrap().clone();
-            let destroy_pos = log.iter().position(|e| e == "destroy_texture").unwrap();
-            let free_pos = log.iter().position(|e| e == "free").unwrap();
-            assert!(destroy_pos < free_pos, "log={log:?}");
+            // Live-device texture drop defers destroy_texture + guest free until device drop.
+            assert!(host.destroyed_textures.lock().unwrap().is_empty());
+            assert!(allocator.frees().is_empty());
 
+            // Unexposed QI failure destroys and frees immediately without entering the reaper.
             let (hr, res) = call_committed(dev_ptr, xbox, &hp, &tdesc, Some(&bogus_guid()));
             assert_eq!(hr, E_NOINTERFACE);
             assert!(res.is_null());
             assert_eq!(host.created_textures.lock().unwrap().len(), 2);
+            assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
+            assert_eq!(allocator.frees(), vec![(0x4600_0000, attrs)]);
+
+            // Device drop quiesces and destroys the deferred texture before freeing its guest memory.
+            events.lock().unwrap().clear();
+            assert_eq!(unsafe { com_release(dev_ptr) }, 0);
             assert_eq!(host.destroyed_textures.lock().unwrap().len(), 2);
             assert_eq!(
                 allocator.frees(),
-                vec![(0x4500_0000, attrs), (0x4600_0000, attrs)]
+                vec![(0x4600_0000, attrs), (0x4500_0000, attrs)]
             );
-            assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+            let log = events.lock().unwrap().clone();
+            let wait_pos = log.iter().position(|e| e == "wait_idle").unwrap();
+            let destroy_pos = log.iter().position(|e| e == "destroy_texture").unwrap();
+            let free_pos = log.iter().position(|e| e == "free").unwrap();
+            assert!(
+                wait_pos < destroy_pos && destroy_pos < free_pos,
+                "log={log:?}"
+            );
         }
 
         // --- Defensive zero address from Allocated is treated as failure without free.
@@ -2126,10 +2139,13 @@ fn textures_have_single_host_allocation_no_import_or_shadow_and_free_once() {
         }
         assert!(host.copied_b2t.lock().unwrap().is_empty());
         assert_eq!(unsafe { com_release(res) }, 0);
-        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
-        assert_eq!(allocator.frees(), vec![(addr, expected_attrs)]);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
+        assert!(allocator.frees().is_empty());
         assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
         assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+        assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
+        assert_eq!(allocator.frees(), vec![(addr, expected_attrs)]);
+        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 1);
     }
 }
 
@@ -2497,21 +2513,25 @@ fn xbox_committed_texture_map_unmap_and_post_unmap_flush() {
             "{label}: clean submit must skip"
         );
 
-        // Drop destroys host texture before freeing guest allocation.
+        // Resource release defers texture destruction and guest free until DeviceState::drop.
         assert_eq!(unsafe { com_release(cl_ptr) }, 0);
         assert_eq!(unsafe { com_release(alloc_ptr) }, 0);
         assert_eq!(unsafe { com_release(queue_ptr) }, 0);
         assert_eq!(unsafe { com_release(res) }, 0);
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
+        assert!(allocator.frees().is_empty());
+        events.lock().unwrap().clear();
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
         assert_eq!(host.destroyed_textures.lock().unwrap().len(), 1);
         assert_eq!(allocator.frees(), vec![(addr, expected_attrs)]);
         let evs = events.lock().unwrap().clone();
+        let wait_pos = evs.iter().position(|e| e == "wait_idle").unwrap();
         let destroy_pos = evs.iter().position(|e| e == "destroy_texture").unwrap();
         let free_pos = evs.iter().position(|e| e == "free").unwrap();
         assert!(
-            destroy_pos < free_pos,
-            "{label}: destroy_texture must precede free"
+            wait_pos < destroy_pos && destroy_pos < free_pos,
+            "{label}: wait_idle < destroy_texture < free required, evs={evs:?}"
         );
-        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
     }
 
     // Skipped guest allocator keeps Map() returning E_INVALIDARG.
@@ -2810,19 +2830,14 @@ fn xbox_committed_textures_return_guest_va_register_texture_addrs_and_remove_bef
         drop(views);
         assert_eq!(unsafe { com_release(heap_ptr) }, 0);
 
-        // Release: on_drop removes texture_addrs BEFORE destroy_texture and BEFORE allocator.free().
-        events.lock().unwrap().clear();
+        // Release: on_drop removes texture_addrs immediately; destroy_texture + allocator.free()
+        // defer until DeviceState::drop.
         assert_eq!(unsafe { com_release(res_ptr) }, 0);
         assert!(dev.state.texture_addrs.resolve(addr_ok as u64).is_none());
-        let evs = events.lock().unwrap().clone();
-        let destroy_pos = evs.iter().position(|e| e == "destroy_texture").unwrap();
-        let free_pos = evs.iter().position(|e| e == "free").unwrap();
-        assert!(
-            destroy_pos < free_pos,
-            "slot {slot}: destroy_texture must precede free"
-        );
+        assert!(host.destroyed_textures.lock().unwrap().is_empty());
 
-        // Failed QI (bogus_guid) also removes texture_addrs BEFORE allocator.free().
+        // Failed QI (bogus_guid) is unexposed: removes texture_addrs and destroys/frees immediately.
+        events.lock().unwrap().clear();
         let (bad_hr, bad_out) =
             call_committed_slot(dev_ptr, slot, &hp, &tdesc_mip0, Some(&bogus_guid()));
         assert_eq!(bad_hr, E_NOINTERFACE, "slot {slot}");
@@ -2833,13 +2848,33 @@ fn xbox_committed_textures_return_guest_va_register_texture_addrs_and_remove_bef
                 .resolve(addr_qi_fail as u64)
                 .is_none()
         );
+        let qi_evs = events.lock().unwrap().clone();
+        let qi_destroy_pos = qi_evs.iter().position(|e| e == "destroy_texture").unwrap();
+        let qi_free_pos = qi_evs.iter().position(|e| e == "free").unwrap();
+        assert!(
+            qi_destroy_pos < qi_free_pos,
+            "slot {slot}: QI-fail destroy_texture must precede free"
+        );
 
+        // Device drop quiesces, destroys deferred texture, and frees addr_ok after destroy_texture.
+        events.lock().unwrap().clear();
+        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+        let drop_evs = events.lock().unwrap().clone();
+        let wait_pos = drop_evs.iter().position(|e| e == "wait_idle").unwrap();
+        let destroy_pos = drop_evs
+            .iter()
+            .position(|e| e == "destroy_texture")
+            .unwrap();
+        let free_pos = drop_evs.iter().position(|e| e == "free").unwrap();
+        assert!(
+            wait_pos < destroy_pos && destroy_pos < free_pos,
+            "slot {slot}: wait_idle < destroy_texture < free required, evs={drop_evs:?}"
+        );
         assert_eq!(
             *free_saw_removed.lock().unwrap(),
-            vec![(addr_ok, true), (addr_qi_fail, true)],
+            vec![(addr_qi_fail, true), (addr_ok, true)],
             "slot {slot}: texture_addrs must already be removed before allocator.free() runs"
         );
-        assert_eq!(unsafe { com_release(dev_ptr) }, 0);
         drop(backing_ok);
         drop(backing_qi_fail);
     }
@@ -3013,8 +3048,9 @@ fn committed_textures_return_zero_without_xbox_guest_allocation_and_on_windows_o
             );
             assert_eq!(unsafe { com_release(res_ptr) }, 0);
         }
-        assert_eq!(allocator.frees().len(), 3);
+        assert!(allocator.frees().is_empty());
         assert_eq!(unsafe { com_release(dev_ptr) }, 0);
+        assert_eq!(allocator.frees().len(), 3);
     }
 }
 

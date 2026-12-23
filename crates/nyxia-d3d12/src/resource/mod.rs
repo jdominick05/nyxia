@@ -2,6 +2,7 @@
 
 mod dual_depth_uav;
 pub(crate) mod gfx10_swizzle;
+mod reaper;
 mod upload;
 mod vtable;
 mod xbox_texture;
@@ -35,6 +36,8 @@ pub use dual_depth_uav::{
     DirtyState, DualDepthUavRegistry, DualDepthUavState, DualPlaneCompanions, PlaneSync,
     SubresourceSync,
 };
+pub use reaper::DeferredTextureReaper;
+pub(crate) use reaper::{RetiredTexture, destroy_retired_texture, fail_closed_retired_texture};
 #[allow(unused_imports)]
 pub(crate) use upload::is_writable_page_protection;
 pub use upload::{
@@ -56,12 +59,15 @@ pub use vtable::{
     ID3D12Resource, ID3D12ResourceVtbl, ResourceState, new_reserved_resource, new_resource,
 };
 pub(crate) use vtable::{
-    new_guest_va_sync_buffer_inner, new_resource_with_aliased_host_import,
-    new_resource_with_drop_hook, new_resource_with_dual_depth_uav,
-    new_resource_with_evictable_external_host_import, new_resource_with_external_host_import,
+    new_guest_va_sync_buffer_inner, new_reserved_resource_with_reaper,
+    new_resource_with_aliased_host_import, new_resource_with_drop_hook,
+    new_resource_with_dual_depth_uav_and_reaper, new_resource_with_evictable_external_host_import,
+    new_resource_with_external_host_import,
     new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
-    new_resource_with_xbox_texture_backing,
+    new_resource_with_reaper, new_resource_with_xbox_texture_backing_and_reaper,
 };
+#[cfg(test)]
+pub(crate) use vtable::{new_resource_with_dual_depth_uav, new_resource_with_xbox_texture_backing};
 #[allow(unused_imports)]
 pub(crate) use xbox_texture::{
     MAX_POOLED_STAGING_BUFFERS, MAX_POOLED_STAGING_BYTES, XboxTextureLayout,
@@ -168,6 +174,12 @@ pub struct ResourceInner {
     /// Optional cleanup hook invoked before the host resource handle is destroyed and before any
     /// guest allocation is freed on drop.
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+    /// Device-scoped deferred destruction queue for host textures (or a detached reaper for
+    /// standalone resources constructed without a parent device).
+    deferred_texture_reaper: Arc<DeferredTextureReaper>,
+    /// Set when resource creation fails COM `QueryInterface` before returning the object to the
+    /// caller, allowing unexposed textures to destroy immediately without entering the reaper.
+    skip_deferred_texture_reap: AtomicBool,
 }
 
 pub(super) fn estimate_d3d12_texture_bytes(desc: &D3D12_RESOURCE_DESC, format: Format) -> u64 {
@@ -234,6 +246,14 @@ impl ResourceInner {
             .tracked_texture_state
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = state;
+    }
+
+    /// Mark an unexposed resource whose creation failed before returning to the caller so drop
+    /// destroys its host texture immediately instead of retaining it in `DeferredTextureReaper`.
+    #[inline]
+    pub(crate) fn mark_unexposed_for_immediate_drop(&self) {
+        self.skip_deferred_texture_reap
+            .store(true, Ordering::Release);
     }
 
     fn is_imported(&self) -> bool {
@@ -1015,35 +1035,43 @@ impl Drop for ResourceInner {
                     on_drop();
                 }
                 unregister_trace_rtv_resource(&self.host, id);
-                let mut can_destroy_texture = true;
-                if let Some(backing) = self.xbox_texture_backing.take() {
-                    can_destroy_texture = backing.destroy_host_resources(self.host.as_ref());
+                let xbox_texture_backing = self.xbox_texture_backing.take();
+                if let Some(ref backing) = xbox_texture_backing {
+                    // Stop upload tracking immediately without calling `destroy_host_resources()`,
+                    // which could block mid-frame on `wait_for_ticket`.
+                    backing.mark_destroyed();
                 }
+                let mut companion_textures = [None; 2];
+                let mut staging_buffer = None;
                 if let Some(dual) = self.dual_depth_uav.take() {
                     let companions = {
                         let mut guard = dual.storage.lock().unwrap_or_else(|p| p.into_inner());
                         std::mem::take(&mut *guard)
                     };
-                    if let Some((depth_storage_id, _)) = companions.depth {
-                        self.host.destroy_texture(depth_storage_id);
-                    }
-                    if let Some((stencil_storage_id, _)) = companions.stencil {
-                        self.host.destroy_texture(stencil_storage_id);
-                    }
-                    if let Some(staging_id) = dual
+                    companion_textures[0] = companions
+                        .depth
+                        .map(|(depth_storage_id, _)| depth_storage_id);
+                    companion_textures[1] = companions
+                        .stencil
+                        .map(|(stencil_storage_id, _)| stencil_storage_id);
+                    staging_buffer = dual
                         .staging_buffer
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .take()
-                    {
-                        self.host.destroy_buffer(staging_id);
-                    }
+                        .take();
                 }
-                if can_destroy_texture {
-                    self.host.destroy_texture(id);
-                }
-                if let Some(allocation) = self.guest_allocation.take() {
-                    allocation.free();
+                let retired = RetiredTexture {
+                    id,
+                    companion_textures,
+                    staging_buffer,
+                    xbox_texture_backing,
+                    guest_allocation: self.guest_allocation.take(),
+                };
+                if self.skip_deferred_texture_reap.load(Ordering::Acquire) {
+                    destroy_retired_texture(self.host.as_ref(), retired);
+                } else {
+                    self.deferred_texture_reaper
+                        .retire_or_drain_on_resource_drop(self.host.as_ref(), retired);
                 }
             }
         }
