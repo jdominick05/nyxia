@@ -1659,3 +1659,800 @@ fn resolve_inline_static_samplers_folds_brev_and_unary_sop1_bit_ops() {
     let (samplers_entry, sites_entry) = run(&entry_brev);
     assert!(samplers_entry.is_empty() && sites_entry.is_empty());
 }
+
+fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn build_synthetic_sig_chunk(elements: &[(&str, u32, u32, u32, u8, u8)]) -> Vec<u8> {
+    // elements: (semantic_name, sysval, component_type, register, mask, rw_mask)
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(&(elements.len() as u32).to_le_bytes());
+    chunk.extend_from_slice(&8u32.to_le_bytes());
+    let mut str_table = Vec::new();
+    let table_start = 8 + elements.len() * 32;
+    for &(name, sysval, comp_type, register, mask, rw_mask) in elements {
+        let name_off = (table_start + str_table.len()) as u32;
+        str_table.extend_from_slice(name.as_bytes());
+        str_table.push(0);
+        chunk.extend_from_slice(&0u32.to_le_bytes()); // stream
+        chunk.extend_from_slice(&name_off.to_le_bytes());
+        chunk.extend_from_slice(&0u32.to_le_bytes()); // semantic_index
+        chunk.extend_from_slice(&sysval.to_le_bytes());
+        chunk.extend_from_slice(&comp_type.to_le_bytes());
+        chunk.extend_from_slice(&register.to_le_bytes());
+        chunk.push(mask);
+        chunk.push(rw_mask);
+        chunk.extend_from_slice(&[0u8; 6]);
+    }
+    chunk.extend_from_slice(&str_table);
+    while chunk.len() % 4 != 0 {
+        chunk.push(0);
+    }
+    chunk
+}
+
+fn build_synthetic_nobc_dxbc(
+    stage: ShaderStage,
+    isa_words: &[u32],
+    isg1_elems: &[(&str, u32, u32, u32, u8, u8)],
+    osg1_elems: &[(&str, u32, u32, u32, u8, u8)],
+) -> (Vec<u8>, Vec<u8>) {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+
+    let isa = words_to_bytes(isa_words);
+    let code_off = FSSM_MIN_HEADER_BYTES;
+    let code_size = isa.len();
+    let code_end = code_off + code_size;
+    let mut fssm = vec![0u8; code_end];
+    fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    fssm[0x08..0x0C].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
+    fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+    fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    fssm[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    fssm[code_off..code_end].copy_from_slice(&isa);
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&fssm).expect("zlib write");
+    let compressed = enc.finish().expect("zlib finish");
+
+    let mut xbch = vec![0u8; XBCH_HEADER_BYTES + compressed.len()];
+    xbch[0x00..0x04].copy_from_slice(&XBCH_MAGIC);
+    xbch[0x04..0x08].copy_from_slice(&XBCH_VERSION.to_le_bytes());
+    xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+    xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+    xbch[XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+    let stage_kind = match stage {
+        ShaderStage::Fragment => 0u32,
+        ShaderStage::Vertex => 1u32,
+        ShaderStage::Compute => 5u32,
+        _ => panic!("unsupported synthetic stage"),
+    };
+    let program_version = (stage_kind << 16) | (6u32 << 4);
+    let total_dxil_len = 24 + NOBC_MAGIC.len() + xbch.len();
+    let mut dxil = Vec::with_capacity(total_dxil_len);
+    dxil.extend_from_slice(&program_version.to_le_bytes());
+    dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+    dxil.extend_from_slice(b"DXIL");
+    dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    dxil.extend_from_slice(&16u32.to_le_bytes());
+    dxil.extend_from_slice(&(NOBC_MAGIC.len() as u32).to_le_bytes());
+    dxil.extend_from_slice(&NOBC_MAGIC);
+    dxil.extend_from_slice(&xbch);
+
+    let mut owned_chunks: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
+    if !isg1_elems.is_empty() {
+        owned_chunks.push((b"ISG1", build_synthetic_sig_chunk(isg1_elems)));
+    }
+    if !osg1_elems.is_empty() {
+        owned_chunks.push((b"OSG1", build_synthetic_sig_chunk(osg1_elems)));
+    }
+    owned_chunks.push((b"DXIL", dxil.clone()));
+
+    let header_len = 32 + 4 * owned_chunks.len();
+    let mut body = Vec::new();
+    let mut offsets = Vec::new();
+    for (fourcc, payload) in &owned_chunks {
+        offsets.push((header_len + body.len()) as u32);
+        body.extend_from_slice(*fourcc);
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(payload);
+    }
+    let mut dxbc = Vec::with_capacity(header_len + body.len());
+    dxbc.extend_from_slice(b"DXBC");
+    dxbc.extend_from_slice(&[0u8; 16]);
+    dxbc.extend_from_slice(&1u32.to_le_bytes());
+    dxbc.extend_from_slice(&((header_len + body.len()) as u32).to_le_bytes());
+    dxbc.extend_from_slice(&(owned_chunks.len() as u32).to_le_bytes());
+    for off in offsets {
+        dxbc.extend_from_slice(&off.to_le_bytes());
+    }
+    dxbc.extend_from_slice(&body);
+    (dxbc, dxil)
+}
+
+fn validate_spirv_if_available(words: &[u32]) {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    if let Ok(mut child) = Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        let bytes = words_to_bytes(words);
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(&bytes)
+            .expect("write spirv bytes");
+        let out = child.wait_with_output().expect("wait spirv-val");
+        assert!(
+            out.status.success(),
+            "spirv-val failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn vertex_scratch_vgpr_compiles_above_hw_prefix_and_rejects_low_unmapped() {
+    use crate::dxbc::parse_dxbc_container;
+    use crate::shader::SPIRV_MAGIC;
+
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let vop2 =
+        |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+    let exp_pos0_done = |v0: u32, v1: u32, v2: u32, v3: u32| {
+        [
+            0xF800_0000 | (1 << 11) | (12 << 4) | 0xF,
+            (v3 << 24) | (v2 << 16) | (v1 << 8) | v0,
+        ]
+    };
+
+    // 1. Vertex reading SV_VertexID (v0) and using high scratch VGPR v8
+    //    across a conditional phi (8 >= hardware_vgprs=4).
+    let mut isa_ok = vec![
+        0xBF88_0001,               // [0] s_cbranch_execz +1 -> [2]
+        vop1(1, 8, 0xF2),          // [1] v_mov_b32 v8, 1.0
+        vop2(0x03, 9, 256 + 8, 0), // [2] v_add_f32 v9, v8, v0
+    ];
+    isa_ok.extend_from_slice(&exp_pos0_done(9, 8, 8, 8));
+    isa_ok.push(S_ENDPGM);
+    isa_ok.push(S_CODE_END);
+
+    let (dxbc_ok, dxil_ok) = build_synthetic_nobc_dxbc(
+        ShaderStage::Vertex,
+        &isa_ok,
+        &[("SV_VertexID", 0, 1, 0, 0x1, 0x1)],
+        &[("SV_Position", 1, 3, 0, 0xF, 0xF)],
+    );
+    let container_ok = parse_dxbc_container(&dxbc_ok).expect("parse VS ok");
+    let spv = compile_nobc_fssm_to_spirv(&container_ok, &dxil_ok, ShaderStage::Vertex, None)
+        .expect("VS with high scratch VGPR should compile");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    validate_spirv_if_available(&spv);
+
+    // 2. Same pattern on v2 (below hardware_vgprs=4) must fail closed.
+    let mut isa_low = vec![
+        0xBF88_0001,               // [0] s_cbranch_execz +1 -> [2]
+        vop1(1, 2, 0xF2),          // [1] v_mov_b32 v2, 1.0
+        vop2(0x03, 9, 256 + 2, 0), // [2] v_add_f32 v9, v2, v0
+    ];
+    isa_low.extend_from_slice(&exp_pos0_done(9, 2, 2, 2));
+    isa_low.push(S_ENDPGM);
+    isa_low.push(S_CODE_END);
+
+    let (dxbc_low, dxil_low) = build_synthetic_nobc_dxbc(
+        ShaderStage::Vertex,
+        &isa_low,
+        &[("SV_VertexID", 0, 1, 0, 0x1, 0x1)],
+        &[("SV_Position", 1, 3, 0, 0xF, 0xF)],
+    );
+    let container_low = parse_dxbc_container(&dxbc_low).expect("parse VS low");
+    let err = compile_nobc_fssm_to_spirv(&container_low, &dxil_low, ShaderStage::Vertex, None)
+        .expect_err("VS unmapped low VGPR v2 must fail closed");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM vertex VGPR input mapping unavailable")
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // 3. Declared ISG1 attribute at row 1 (v8..v11) raises hardware_vgprs to 12,
+    //    so scratch v9 fails closed while scratch v12 compiles.
+    let mut isa_v12 = vec![
+        0xBF88_0001,                 // [0] s_cbranch_execz +1 -> [2]
+        vop1(1, 12, 0xF2),           // [1] v_mov_b32 v12, 1.0
+        vop2(0x03, 13, 256 + 12, 0), // [2] v_add_f32 v13, v12, v0
+    ];
+    isa_v12.extend_from_slice(&exp_pos0_done(13, 12, 12, 12));
+    isa_v12.push(S_ENDPGM);
+    isa_v12.push(S_CODE_END);
+
+    let (dxbc_v12, dxil_v12) = build_synthetic_nobc_dxbc(
+        ShaderStage::Vertex,
+        &isa_v12,
+        &[("TEXCOORD", 0, 3, 1, 0xF, 0xF)],
+        &[("SV_Position", 1, 3, 0, 0xF, 0xF)],
+    );
+    let container_v12 = parse_dxbc_container(&dxbc_v12).expect("parse VS attr1");
+    let spv_v12 = compile_nobc_fssm_to_spirv(&container_v12, &dxil_v12, ShaderStage::Vertex, None)
+        .expect("VS scratch v12 >= hw_vgprs=12 should compile");
+    assert_eq!(spv_v12[0], SPIRV_MAGIC);
+    validate_spirv_if_available(&spv_v12);
+
+    // Sparse attribute row 1 (v8..v11) with scratch v5 (< 12) must fail closed.
+    let mut isa_sparse = vec![0xBF88_0001, vop1(1, 5, 0xF2), vop2(0x03, 13, 256 + 5, 0)];
+    isa_sparse.extend_from_slice(&exp_pos0_done(13, 5, 5, 5));
+    isa_sparse.push(S_ENDPGM);
+    isa_sparse.push(S_CODE_END);
+    let (dxbc_sparse, dxil_sparse) = build_synthetic_nobc_dxbc(
+        ShaderStage::Vertex,
+        &isa_sparse,
+        &[("TEXCOORD", 0, 3, 1, 0xF, 0xF)],
+        &[("SV_Position", 1, 3, 0, 0xF, 0xF)],
+    );
+    let container_sparse = parse_dxbc_container(&dxbc_sparse).expect("parse VS sparse");
+    assert!(
+        compile_nobc_fssm_to_spirv(&container_sparse, &dxil_sparse, ShaderStage::Vertex, None)
+            .is_err(),
+        "VS sparse unmapped v5 < hw_vgprs=12 must fail closed"
+    );
+}
+
+#[test]
+fn fragment_multi_hop_phi_scratch_vgpr_compiles_and_rejects_low_or_cycle() {
+    use crate::dxbc::parse_dxbc_container;
+    use crate::shader::SPIRV_MAGIC;
+
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let exp_mrt0_done = |v0: u32, v1: u32, v2: u32, v3: u32| {
+        [
+            0xF800_0000 | (1 << 11) | (0 << 4) | 0xF,
+            (v3 << 24) | (v2 << 16) | (v1 << 8) | v0,
+        ]
+    };
+
+    // 1. Nested branch / multi-hop phi on high scratch v8 (with SV_Position.x at v2 => hw_vgprs=3).
+    //    [0] s_cbranch_execz +3 -> [4] (outer merge: phi(v8_entry, inner_phi))
+    //    [1] s_cbranch_execz +1 -> [3] (inner merge: phi(v8_entry, v8_1))
+    //    [2] v_mov_b32 v8, 1.0
+    //    [3] s_nop 0
+    //    [4] exp mrt0, v8, v2, v2, v2
+    //    [6] s_endpgm
+    let mut isa_ok = vec![
+        0xBF88_0003,      // [0] s_cbranch_execz +3 -> [4]
+        0xBF88_0001,      // [1] s_cbranch_execz +1 -> [3]
+        vop1(1, 8, 0xF2), // [2] v_mov_b32 v8, 1.0
+        S_NOP_0,          // [3] inner merge
+    ];
+    isa_ok.extend_from_slice(&exp_mrt0_done(8, 2, 2, 2)); // [4..5] outer merge
+    isa_ok.push(S_ENDPGM);
+    isa_ok.push(S_CODE_END);
+
+    let (dxbc_ok, dxil_ok) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &isa_ok,
+        &[("SV_Position", 1, 3, 0, 0x1, 0x1)],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_ok = parse_dxbc_container(&dxbc_ok).expect("parse FS multi-hop ok");
+    let spv = compile_nobc_fssm_to_spirv(&container_ok, &dxil_ok, ShaderStage::Fragment, None)
+        .expect("FS multi-hop scratch v8 should compile");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    validate_spirv_if_available(&spv);
+
+    // 2. Unmapped low VGPR v1 below hardware_vgprs=3 (SV_Position.x at v2) must fail closed.
+    let mut isa_low = vec![0xBF88_0001, vop1(1, 1, 0xF2)];
+    isa_low.extend_from_slice(&exp_mrt0_done(1, 2, 2, 2));
+    isa_low.push(S_ENDPGM);
+    isa_low.push(S_CODE_END);
+    let (dxbc_low, dxil_low) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &isa_low,
+        &[("SV_Position", 1, 3, 0, 0x1, 0x1)],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_low = parse_dxbc_container(&dxbc_low).expect("parse FS low");
+    let err = compile_nobc_fssm_to_spirv(&container_low, &dxil_low, ShaderStage::Fragment, None)
+        .expect_err("FS unmapped low VGPR v1 must fail closed");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM fragment VGPR input mapping unavailable")
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // 3. Direct read of v8 (no local write / no phi) must fail closed.
+    let mut isa_direct = Vec::new();
+    isa_direct.extend_from_slice(&exp_mrt0_done(8, 2, 2, 2));
+    isa_direct.push(S_ENDPGM);
+    isa_direct.push(S_CODE_END);
+    let (dxbc_direct, dxil_direct) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &isa_direct,
+        &[("SV_Position", 1, 3, 0, 0x1, 0x1)],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_direct = parse_dxbc_container(&dxbc_direct).expect("parse FS direct");
+    assert!(
+        compile_nobc_fssm_to_spirv(&container_direct, &dxil_direct, ShaderStage::Fragment, None)
+            .is_err(),
+        "FS direct read of unmapped v8 must fail closed"
+    );
+
+    // 4. Pure phi cycle on v8 with no local write must fail closed.
+    let mut isa_cycle = vec![
+        S_NOP_0,     // [0] entry block
+        S_NOP_0,     // [1] loop header
+        0xBF89_FFFE, // [2] s_cbranch_execnz -2 -> [1]
+    ];
+    isa_cycle.extend_from_slice(&exp_mrt0_done(8, 2, 2, 2));
+    isa_cycle.push(S_ENDPGM);
+    isa_cycle.push(S_CODE_END);
+    let (dxbc_cycle, dxil_cycle) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &isa_cycle,
+        &[("SV_Position", 1, 3, 0, 0x1, 0x1)],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_cycle = parse_dxbc_container(&dxbc_cycle).expect("parse FS cycle");
+    assert!(
+        compile_nobc_fssm_to_spirv(&container_cycle, &dxil_cycle, ShaderStage::Fragment, None)
+            .is_err(),
+        "FS pure phi cycle without local write must fail closed"
+    );
+}
+
+#[test]
+fn fragment_sv_is_front_face_maps_builtin_and_rejects_duplicate() {
+    use crate::dxbc::parse_dxbc_container;
+    use crate::shader::SPIRV_MAGIC;
+
+    let exp_mrt0_done = |v0: u32, v1: u32, v2: u32, v3: u32| {
+        [
+            0xF800_0000 | (1 << 11) | (0 << 4) | 0xF,
+            (v3 << 24) | (v2 << 16) | (v1 << 8) | v0,
+        ]
+    };
+
+    // SV_Position.xyzw at v2..v5, SV_IsFrontFace at v6 (rw_mask=0x1).
+    let mut isa_words = Vec::new();
+    isa_words.extend_from_slice(&exp_mrt0_done(2, 3, 4, 6));
+    isa_words.push(S_ENDPGM);
+    isa_words.push(S_CODE_END);
+
+    let (dxbc, dxil) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &isa_words,
+        &[
+            ("SV_Position", 1, 3, 0, 0xF, 0xF),
+            ("SV_IsFrontFace", 9, 1, 1, 0x1, 0x1),
+        ],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container = parse_dxbc_container(&dxbc).expect("parse FS FrontFace");
+    let spv = compile_nobc_fssm_to_spirv(&container, &dxil, ShaderStage::Fragment, None)
+        .expect("FS SV_Position + SV_IsFrontFace should compile");
+    assert_eq!(spv[0], SPIRV_MAGIC);
+    validate_spirv_if_available(&spv);
+
+    // Confirm SPIR-V decorates a variable with BuiltIn FrontFacing (17) and FragCoord (15).
+    const OP_DECORATE: u32 = 71;
+    const DECORATION_BUILTIN: u32 = 11;
+    const BUILTIN_FRAG_COORD: u32 = 15;
+    const BUILTIN_FRONT_FACING: u32 = 17;
+    let mut saw_frag_coord = false;
+    let mut saw_front_facing = false;
+    let mut idx = 5;
+    while idx < spv.len() {
+        let wc = (spv[idx] >> 16) as usize;
+        let op = spv[idx] & 0xFFFF;
+        let ops = &spv[idx + 1..idx + wc];
+        if op == OP_DECORATE && ops.len() >= 3 && ops[1] == DECORATION_BUILTIN {
+            if ops[2] == BUILTIN_FRAG_COORD {
+                saw_frag_coord = true;
+            }
+            if ops[2] == BUILTIN_FRONT_FACING {
+                saw_front_facing = true;
+            }
+        }
+        idx += wc;
+    }
+    assert!(saw_frag_coord, "expected BuiltIn FragCoord");
+    assert!(saw_front_facing, "expected BuiltIn FrontFacing");
+
+    // Duplicate SV_IsFrontFace must fail closed cleanly.
+    let (dxbc_dup, dxil_dup) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &isa_words,
+        &[
+            ("SV_Position", 1, 3, 0, 0xF, 0xF),
+            ("SV_IsFrontFace", 9, 1, 1, 0x1, 0x1),
+            ("sv_isfrontface", 9, 1, 2, 0x1, 0x1),
+        ],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container_dup = parse_dxbc_container(&dxbc_dup).expect("parse FS dup FrontFace");
+    let err = compile_nobc_fssm_to_spirv(&container_dup, &dxil_dup, ShaderStage::Fragment, None)
+        .expect_err("duplicate SV_IsFrontFace must fail closed");
+    assert!(
+        matches!(
+            err,
+            ShaderBridgeError::Unsupported("NOBC FSSM fragment duplicate SV_IsFrontFace input")
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn fragment_valu_f16_barycentric_detection_handles_vgpr_and_literal_src1() {
+    use crate::dxbc::parse_dxbc_container;
+
+    let unpacked_stub = UnpackedFssm {
+        stage: Some(ShaderStage::Fragment),
+        xbch_version: XBCH_VERSION,
+        fssm_version: FSSM_VERSION,
+        body_len: 0,
+        section_count: 0,
+        code_off: 0,
+        code_size: 0,
+        code_end: 0,
+        user_data: Vec::new(),
+        table1: Vec::new(),
+        raw: Vec::new(),
+        isa: Vec::new(),
+    };
+    let (dxbc_empty, _) = build_synthetic_nobc_dxbc(
+        ShaderStage::Fragment,
+        &[S_ENDPGM],
+        &[],
+        &[("SV_Target", 0, 3, 0, 0xF, 0xF)],
+    );
+    let container = parse_dxbc_container(&dxbc_empty).expect("parse empty FS container");
+    let covered = [false; FIRST_SPECIAL_SGPR as usize];
+
+    // 1. VGPR src[1] on v_interp_p1ll_f16 (v0) and v_interp_p2_f16 (v1) maps PerspectiveCenter(0, 1).
+    let isa_vec = words_to_bytes(&[
+        0xD742_0004,
+        0 | ((256 + 0) << 9), // v_interp_p1ll_f16 v4, v0, attr0.x
+        0xD75A_0004,
+        0 | ((256 + 1) << 9) | ((256 + 4) << 18), // v_interp_p2_f16 v4, v1, attr0.x, v4
+        0xF800_080F,                              // exp mrt0, v4, v4, v4, v4 done
+        0x0404_0404,
+        S_ENDPGM,
+    ]);
+    let dec_vec = gfx10::decode(&isa_vec).expect("decode f16 vec");
+    let prog_vec = ir::build(&isa_vec, false, 256).expect("ir f16 vec");
+    let reads_vec = collect_real_source_reads_inner(
+        &prog_vec,
+        &dec_vec,
+        isa_vec.len(),
+        ShaderStage::Fragment,
+        &[],
+        &covered,
+    );
+    let (inputs_vec, hw_vec) = derive_stage_inputs_with_hw_vgprs(
+        &prog_vec,
+        &container,
+        ShaderStage::Fragment,
+        &reads_vec.vgprs,
+        &reads_vec.sgprs,
+        None,
+        &unpacked_stub,
+    )
+    .expect("derive f16 vec inputs");
+    assert_eq!(hw_vec, Some(2));
+    assert!(inputs_vec.iter().any(|(_, i)| matches!(
+        i,
+        Input::Barycentric {
+            kind: Barycentric::PerspectiveCenter,
+            index: 0
+        }
+    )));
+    assert!(inputs_vec.iter().any(|(_, i)| matches!(
+        i,
+        Input::Barycentric {
+            kind: Barycentric::PerspectiveCenter,
+            index: 1
+        }
+    )));
+
+    // 2. Literal/inline src[1] on v_interp_p1ll_f16 / v_interp_p1lv_f16 / v_interp_p2_f16
+    //    must contribute NO barycentric VGPRs.
+    let isa_lit = words_to_bytes(&[
+        0xD742_0004,
+        0 | (240 << 9), // v_interp_p1ll_f16 v4, 0.5, attr0.x
+        0xD75A_0004,
+        0 | (255 << 9) | ((256 + 4) << 18), // v_interp_p2_f16 v4, 0.25, attr0.x, v4
+        0x3E80_0000,
+        0xD743_0006,
+        (0 | (1 << 8)) | (240 << 9) | (255 << 18), // v_interp_p1lv_f16 v6, 0.5, attr0.x.hi, 1.0h
+        0x3C00_3C00,
+        0xF800_080F,
+        0x0606_0404,
+        S_ENDPGM,
+    ]);
+    let dec_lit = gfx10::decode(&isa_lit).expect("decode f16 lit");
+    let prog_lit = ir::build(&isa_lit, false, 256).expect("ir f16 lit");
+    let reads_lit = collect_real_source_reads_inner(
+        &prog_lit,
+        &dec_lit,
+        isa_lit.len(),
+        ShaderStage::Fragment,
+        &[],
+        &covered,
+    );
+    let (inputs_lit, hw_lit) = derive_stage_inputs_with_hw_vgprs(
+        &prog_lit,
+        &container,
+        ShaderStage::Fragment,
+        &reads_lit.vgprs,
+        &reads_lit.sgprs,
+        None,
+        &unpacked_stub,
+    )
+    .expect("literal f16 barycentrics should contribute no VGPRs");
+    assert!(inputs_lit.is_empty());
+    assert_eq!(hw_lit, Some(0));
+}
+
+#[test]
+fn proven_scratch_sgpr_fixpoint_accepts_phi_scratch_and_rejects_uncovered() {
+    let s_mov_imm = |dst: u32, imm: u32| -> u32 { 0xBE80_0300 | (dst << 16) | (128 + imm) };
+    let s_add =
+        |dst: u32, src0: u32, src1: u32| -> u32 { 0x8000_0000 | (dst << 16) | (src1 << 8) | src0 };
+
+    let mut covered = [false; FIRST_SPECIAL_SGPR as usize];
+    for c in 0..4usize {
+        covered[c] = true;
+    }
+    let init = compute_initialized_sgprs(&covered, Some(16));
+    assert_eq!(init, Some(16));
+    assert_eq!(
+        compute_initialized_sgprs(&[false; FIRST_SPECIAL_SGPR as usize], None),
+        None
+    );
+
+    // 1. Conditional phi scratch SGPR s37 (>= 16, local write, no direct read).
+    let isa_phi = words_to_bytes(&[
+        0x7D88_0084,        // [0] v_cmp_gt_u32 vcc, 4, v0
+        0xBF88_0001,        // [1] s_cbranch_execz +1 -> [3]
+        s_mov_imm(37, 1),   // [2] s_mov_b32 s37, 1
+        s_add(38, 37, 129), // [3] s_add_u32 s38, s37, 1
+        S_ENDPGM,
+    ]);
+    let dec_phi = gfx10::decode(&isa_phi).expect("decode sgpr phi");
+    let prog_phi = ir::build(&isa_phi, false, 256).expect("ir sgpr phi");
+    let reads_phi = collect_real_source_reads_with_init(
+        &prog_phi,
+        &dec_phi,
+        isa_phi.len(),
+        ShaderStage::Compute,
+        &[],
+        &covered,
+        init,
+    );
+    assert!(reads_phi.sgprs.contains(&37));
+    assert!(
+        reads_phi.proven_scratch_sgprs.contains(&37),
+        "s37 in conditional phi with local write must be proven scratch"
+    );
+
+    // Verify `build_root_layout_and_bindings_with_scratch` accepts s37 (both empty
+    // user_data and with table1) while rejecting it without the scratch set.
+    let unpacked_stub = UnpackedFssm {
+        stage: Some(ShaderStage::Compute),
+        xbch_version: XBCH_VERSION,
+        fssm_version: FSSM_VERSION,
+        body_len: 0,
+        section_count: 0,
+        code_off: 0,
+        code_size: isa_phi.len(),
+        code_end: isa_phi.len(),
+        user_data: Vec::new(),
+        table1: Vec::new(),
+        raw: Vec::new(),
+        isa: isa_phi.clone(),
+    };
+    let diag_ctx = FssmSgprDiagCtx {
+        stage: ShaderStage::Compute,
+        program: &prog_phi,
+        unpacked: &unpacked_stub,
+        swappc_skip: None,
+        prim_skips: HashMap::new(),
+        m0_other: None,
+        suppress_diag: true,
+    };
+    let (root_block, bindings) = build_root_layout_and_bindings_with_scratch(
+        &reads_phi.sgprs,
+        &reads_phi.proven_scratch_sgprs,
+        &[],
+        &[],
+        None,
+        &diag_ctx,
+    )
+    .expect("root layout must accept proven-scratch SGPR s37");
+    assert!(bindings.is_empty());
+    assert!(
+        build_root_layout_and_bindings(&reads_phi.sgprs, &[], &[], None, &diag_ctx).is_err(),
+        "root layout without proven_scratch_sgprs must fail closed"
+    );
+
+    // With Gantry repinned to 2ddc395 (`Io::initialized_sgprs` -> `OpUndef`),
+    // emitting the proven-scratch SGPR s37 (>= 16) succeeds and validates.
+    let io_probe = Io {
+        inputs: Vec::new(),
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: init,
+    };
+    let module = emit_compute_root_with(
+        &prog_phi,
+        &io_probe,
+        &root_block,
+        &bindings,
+        [1, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .expect("Gantry 2ddc395 lowers Io::initialized_sgprs scratch SGPR s37 to OpUndef");
+    assert_eq!(module.words[0], crate::shader::SPIRV_MAGIC);
+    validate_spirv_if_available(&module.words);
+
+    // 2. Same pattern on s15 (below initialized_sgprs=16) must NOT be proven scratch.
+    let isa_low_s = words_to_bytes(&[
+        0xBF85_0001,        // [0] s_cbranch_scc1 +1 -> [2]
+        s_mov_imm(15, 1),   // [1] s_mov_b32 s15, 1
+        s_add(38, 15, 129), // [2] s_add_u32 s38, s15, 1
+        S_ENDPGM,
+    ]);
+    let dec_low_s = gfx10::decode(&isa_low_s).expect("decode low sgpr");
+    let prog_low_s = ir::build(&isa_low_s, false, 256).expect("ir low sgpr");
+    let reads_low_s = collect_real_source_reads_with_init(
+        &prog_low_s,
+        &dec_low_s,
+        isa_low_s.len(),
+        ShaderStage::Compute,
+        &[],
+        &covered,
+        init,
+    );
+    assert!(reads_low_s.sgprs.contains(&15));
+    assert!(!reads_low_s.proven_scratch_sgprs.contains(&15));
+
+    // 3. Unconditional direct read of s37 (even with a later local write) must NOT be proven scratch.
+    let isa_direct_s = words_to_bytes(&[
+        s_add(38, 37, 129), // [0] direct read of entry s37
+        s_mov_imm(37, 1),   // [1] later local write
+        S_ENDPGM,
+    ]);
+    let dec_direct_s = gfx10::decode(&isa_direct_s).expect("decode direct sgpr");
+    let prog_direct_s = ir::build(&isa_direct_s, false, 256).expect("ir direct sgpr");
+    let reads_direct_s = collect_real_source_reads_with_init(
+        &prog_direct_s,
+        &dec_direct_s,
+        isa_direct_s.len(),
+        ShaderStage::Compute,
+        &[],
+        &covered,
+        init,
+    );
+    assert!(reads_direct_s.sgprs.contains(&37));
+    assert!(!reads_direct_s.proven_scratch_sgprs.contains(&37));
+
+    // 4. Multi-hop nested phi on s38 (>= 16, local write in inner branch) IS proven scratch.
+    let isa_multi = words_to_bytes(&[
+        0xBF85_0003,        // [0] -> [4]
+        0xBF85_0001,        // [1] -> [3]
+        s_mov_imm(38, 2),   // [2] s_mov_b32 s38, 2
+        S_NOP_0,            // [3] inner merge
+        s_add(39, 38, 129), // [4] outer merge reads multi-hop phi s38
+        S_ENDPGM,
+    ]);
+    let dec_multi = gfx10::decode(&isa_multi).expect("decode multi-hop sgpr");
+    let prog_multi = ir::build(&isa_multi, false, 256).expect("ir multi-hop sgpr");
+    let reads_multi = collect_real_source_reads_with_init(
+        &prog_multi,
+        &dec_multi,
+        isa_multi.len(),
+        ShaderStage::Compute,
+        &[],
+        &covered,
+        init,
+    );
+    assert!(reads_multi.sgprs.contains(&38));
+    assert!(
+        reads_multi.proven_scratch_sgprs.contains(&38),
+        "multi-hop phi scratch s38 must be proven scratch"
+    );
+
+    // 5. Pure phi cycle on s37 with no local write must NOT be proven scratch.
+    let isa_cycle_s = words_to_bytes(&[
+        S_NOP_0,            // [0] entry block
+        S_NOP_0,            // [1] loop header
+        0xBF89_FFFE,        // [2] s_cbranch_execnz -2 -> [1]
+        s_add(39, 37, 129), // [3] reads s37
+        S_ENDPGM,
+    ]);
+    let dec_cycle_s = gfx10::decode(&isa_cycle_s).expect("decode cycle sgpr");
+    let prog_cycle_s = ir::build(&isa_cycle_s, false, 256).expect("ir cycle sgpr");
+    let reads_cycle_s = collect_real_source_reads_with_init(
+        &prog_cycle_s,
+        &dec_cycle_s,
+        isa_cycle_s.len(),
+        ShaderStage::Compute,
+        &[],
+        &covered,
+        init,
+    );
+    assert!(reads_cycle_s.sgprs.contains(&37));
+    assert!(!reads_cycle_s.proven_scratch_sgprs.contains(&37));
+
+    // 6. With `initialized_sgprs == None`, no SGPR is proven scratch.
+    let reads_no_init = collect_real_source_reads_with_init(
+        &prog_phi,
+        &dec_phi,
+        isa_phi.len(),
+        ShaderStage::Compute,
+        &[],
+        &covered,
+        None,
+    );
+    assert!(reads_no_init.proven_scratch_sgprs.is_empty());
+
+    // 7. Table 1 path: covered s0 + proven-scratch s37 succeeds; uncovered s20 fails.
+    let table1 = [FssmTable1Entry::Constants {
+        root_dword_offset: 0,
+        dword_count: 1,
+        param_index: 0,
+        sgpr_start: 0,
+    }];
+    let mut sgprs_t1_ok = BTreeSet::new();
+    sgprs_t1_ok.insert(0);
+    sgprs_t1_ok.insert(37);
+    let mut scratch_37 = BTreeSet::new();
+    scratch_37.insert(37);
+    let (_, bindings_t1) = build_root_layout_and_bindings_with_scratch(
+        &sgprs_t1_ok,
+        &scratch_37,
+        &[],
+        &table1,
+        None,
+        &diag_ctx,
+    )
+    .expect("table1 root layout must accept covered s0 + proven-scratch s37");
+    assert_eq!(bindings_t1.len(), 1);
+    assert_eq!(bindings_t1[0].0, 0);
+
+    let mut sgprs_t1_bad = sgprs_t1_ok.clone();
+    sgprs_t1_bad.insert(20);
+    assert!(
+        build_root_layout_and_bindings_with_scratch(
+            &sgprs_t1_bad,
+            &scratch_37,
+            &[],
+            &table1,
+            None,
+            &diag_ctx,
+        )
+        .is_err(),
+        "table1 root layout must reject genuinely uncovered s20"
+    );
+}

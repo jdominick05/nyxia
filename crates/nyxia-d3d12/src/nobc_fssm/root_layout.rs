@@ -99,6 +99,31 @@ pub(super) fn build_root_layout_and_bindings(
     root_sig: Option<&NyrsRootSignature>,
     diag_ctx: &FssmSgprDiagCtx<'_>,
 ) -> Result<(RootBlock, Vec<(u8, SgprBinding)>), ShaderBridgeError> {
+    let empty_scratch = BTreeSet::new();
+    build_root_layout_and_bindings_with_scratch(
+        real_sgpr_reads,
+        &empty_scratch,
+        user_data,
+        table1,
+        root_sig,
+        diag_ctx,
+    )
+}
+
+pub(super) fn build_root_layout_and_bindings_with_scratch(
+    real_sgpr_reads: &BTreeSet<u8>,
+    proven_scratch_sgprs: &BTreeSet<u8>,
+    user_data: &[FssmUserDataEntry],
+    table1: &[FssmTable1Entry],
+    root_sig: Option<&NyrsRootSignature>,
+    diag_ctx: &FssmSgprDiagCtx<'_>,
+) -> Result<(RootBlock, Vec<(u8, SgprBinding)>), ShaderBridgeError> {
+    let required_reads: BTreeSet<u8> = real_sgpr_reads
+        .iter()
+        .copied()
+        .filter(|s| !proven_scratch_sgprs.contains(s))
+        .collect();
+    let real_sgpr_reads = &required_reads;
     if real_sgpr_reads.is_empty() {
         let root_block = match root_sig {
             Some(rs) => root_block_from_nyrs(rs)?,

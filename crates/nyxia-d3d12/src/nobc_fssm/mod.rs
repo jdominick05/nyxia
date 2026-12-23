@@ -96,11 +96,15 @@ use inline_samplers::{fold_s_bfe, fold_s_bfm_b32, fold_scalar_bitwise_u32};
 #[cfg(test)]
 use isa_patch::collect_real_source_reads_inner;
 use isa_patch::{
-    collect_elidable_vs_prolog_swappcs, collect_real_source_reads, compute_covered_sgprs,
+    collect_elidable_vs_prolog_swappcs, collect_real_source_reads,
+    collect_real_source_reads_with_init, compute_covered_sgprs, compute_initialized_sgprs,
     movrel_window_has_write,
 };
-use root_layout::{build_root_layout_and_bindings, root_block_with_sampler_table};
-use stage_io::{derive_stage_inputs, validate_stage_exports};
+use root_layout::{
+    build_root_layout_and_bindings, build_root_layout_and_bindings_with_scratch,
+    root_block_with_sampler_table,
+};
+use stage_io::{derive_stage_inputs, derive_stage_inputs_with_hw_vgprs, validate_stage_exports};
 use unpack::{
     FssmComputeMeta, compute_lds_bytes, parse_fssm_compute_meta, read_u32_le,
     trim_trailing_code_end, unpack_nobc_fssm_with_diag_ctx,
@@ -320,17 +324,25 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             covered_sgprs[sgpr as usize] = true;
         }
     }
+    let init_sgprs =
+        compute_initialized_sgprs(&covered_sgprs, compute_meta.map(|m| m.system_sgpr_end));
     let (elided_swappcs, swappc_skip) =
         collect_elidable_vs_prolog_swappcs(&program, &decoded, unpacked.isa.len(), expected_stage);
-    let (real_vgpr_reads, real_sgpr_reads, prim_mask_m0_inits, m0_other, prim_skips) =
-        collect_real_source_reads(
-            &program,
-            &decoded,
-            unpacked.isa.len(),
-            expected_stage,
-            &elided_swappcs,
-            &covered_sgprs,
-        );
+    let reads = collect_real_source_reads_with_init(
+        &program,
+        &decoded,
+        unpacked.isa.len(),
+        expected_stage,
+        &elided_swappcs,
+        &covered_sgprs,
+        init_sgprs,
+    );
+    let real_vgpr_reads = reads.vgprs;
+    let real_sgpr_reads = reads.sgprs;
+    let proven_scratch_sgprs = reads.proven_scratch_sgprs;
+    let prim_mask_m0_inits = reads.prim_mask_m0_inits;
+    let m0_other = reads.m0_other;
+    let prim_skips = reads.prim_skips;
     if let Some(meta) = compute_meta
         && meta
             .tg_size_sgpr
@@ -358,8 +370,9 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
         m0_other,
         suppress_diag: false,
     };
-    let (root_block, bindings) = build_root_layout_and_bindings(
+    let (root_block, bindings) = build_root_layout_and_bindings_with_scratch(
         &user_sgpr_reads,
+        &proven_scratch_sgprs,
         &unpacked.user_data,
         &unpacked.table1,
         root_sig,
@@ -399,7 +412,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             ir::build(&patched_isa, wave64, 256).map_err(|e| spv_err("ir_build_patched", e))?;
     }
 
-    let io_inputs = derive_stage_inputs(
+    let (io_inputs, hw_vgprs) = derive_stage_inputs_with_hw_vgprs(
         &program,
         container,
         expected_stage,
@@ -412,7 +425,14 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
         inputs: io_inputs,
         interps: Vec::new(),
         exports: Vec::new(),
-        initialized_sgprs: None,
+        // Only activate Gantry's `initialized_sgprs` OpUndef lowering/gate when
+        // at least one proven-scratch SGPR needs it so Wave32 `*_b64` dead upper
+        // halves below `init_sgprs` do not regress on unrelated shaders.
+        initialized_sgprs: if proven_scratch_sgprs.is_empty() {
+            None
+        } else {
+            init_sgprs
+        },
     };
 
     // Resolve compile-time inline GFX10 `SQ_IMG_SAMP` descriptors against the
@@ -435,7 +455,10 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
         root_block
     };
 
-    let widths = ParamWidths::default();
+    let widths = match hw_vgprs {
+        Some(n) => ParamWidths::default().with_hardware_vgprs(n),
+        None => ParamWidths::default(),
+    };
 
     let module = match expected_stage {
         ShaderStage::Vertex => {
@@ -471,7 +494,10 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                     )
                 })
             });
-            let frag_widths = ParamWidths::default().with_raw_barycentrics(true);
+            let mut frag_widths = ParamWidths::default().with_raw_barycentrics(true);
+            if let Some(n) = hw_vgprs {
+                frag_widths = frag_widths.with_hardware_vgprs(n);
+            }
             let base_opts = EmitOptions::default()
                 .with_static_sampler_sites(static_sampler_sites.iter().copied());
             let opts = if has_movrel {

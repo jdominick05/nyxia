@@ -5437,8 +5437,17 @@ fn fragment_sv_position_fails_closed_for_missing_unsupported_or_unmapped() {
         ))
     ));
 
-    // 2. Unsupported SV_IsFrontFace / SV_SampleIndex in ISG1.
-    for (name, sv) in [("SV_IsFrontFace", 9u32), ("SV_SampleIndex", 10u32)] {
+    // 2. SV_IsFrontFace is supported; genuinely unsupported fragment system values fail closed.
+    let isg_ff = build_sig1_chunk_rw(&[("SV_IsFrontFace", 0, 9u32, 1, 0, 0x1, 0x1)]);
+    let mut isa_ff = vec![vop1(1, 4, 0x100 + 2)];
+    isa_ff.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
+    isa_ff.push(S_ENDPGM);
+    assert!(
+        compile_ps_with_isg(&isg_ff, &isa_ff).is_ok(),
+        "SV_IsFrontFace should map to Input::FrontFace and compile"
+    );
+
+    for (name, sv) in [("SV_SampleIndex", 10u32), ("SV_Coverage", 14u32)] {
         let isg_sv = build_sig1_chunk_rw(&[(name, 0, sv, 1, 0, 0x1, 0x1)]);
         let mut isa_sv = vec![vop1(1, 4, 0x100 + 2)];
         isa_sv.extend_from_slice(&exp_inst(0, 0x1, 4, 0, 0, 0, false, true, false));
@@ -7059,6 +7068,66 @@ fn compute_branch_phi_scratch_vgpr_compiles_and_validates() {
         validate_with_spirv_val(&spv),
         None,
         "compute phi scratch v8 spirv-val"
+    );
+}
+
+#[test]
+fn compute_branch_phi_scratch_sgpr_compiles_end_to_end_and_uncovered_fails_closed() {
+    use nyxia_d3d12::nobc_fssm::compile_nobc_fssm_to_spirv_with_options_meta;
+    use nyxia_d3d12::shader::ShaderCompileOptions;
+
+    let s_mov_imm = |dst: u32, imm: u32| -> u32 { 0xBE80_0300 | (dst << 16) | (128 + imm) };
+
+    // 1. Conditional branch where high scratch SGPR s37 (>= system_sgpr_end)
+    //    is written only in the taken branch and consumed after the merge via phi.
+    let isa_ok = [
+        0x7D88_0084,          // v_cmp_gt_u32 vcc, 4, v0
+        0xBF88_0001,          // s_cbranch_execz +1 -> skip s37 write
+        s_mov_imm(37, 7),     // s_mov_b32 s37, 7
+        sop2(0, 38, 37, 129), // s_add_u32 s38, s37, 1 (reads merged phi s37)
+        S_ENDPGM,
+    ];
+    let fssm_ok = build_compute_fssm_image(0x008A, 64, &isa_ok, &[]);
+    let dxil_ok = wrap_fssm_in_nobc_dxil(5, &fssm_ok);
+    let dxbc_ok = build_dxbc_container(&[(b"DXIL", &dxil_ok)]);
+    let container_ok = parse_dxbc_container(&dxbc_ok).expect("parse CS scratch SGPR DXBC");
+
+    let compiled = compile_nobc_fssm_to_spirv_with_options_meta(
+        &container_ok,
+        &dxil_ok,
+        ShaderStage::Compute,
+        None,
+        ShaderCompileOptions::default(),
+    )
+    .expect("compute shader with conditional-branch phi scratch s37 compiles end-to-end");
+    assert_eq!(compiled.words[0], SPIRV_MAGIC);
+    assert!(spirv_has_local_size(&compiled.words, 64, 1, 1));
+    assert_eq!(
+        validate_with_spirv_val(&compiled.words),
+        None,
+        "compute phi scratch s37 spirv-val"
+    );
+
+    // 2. Unconditional direct read of uncovered s37 must still fail closed.
+    let isa_bad = [
+        sop2(0, 38, 37, 129), // direct read of entry s37
+        s_mov_imm(37, 7),
+        S_ENDPGM,
+    ];
+    let fssm_bad = build_compute_fssm_image(0x008A, 64, &isa_bad, &[]);
+    let dxil_bad = wrap_fssm_in_nobc_dxil(5, &fssm_bad);
+    let dxbc_bad = build_dxbc_container(&[(b"DXIL", &dxil_bad)]);
+    let container_bad = parse_dxbc_container(&dxbc_bad).expect("parse CS direct uncovered DXBC");
+    assert!(
+        compile_nobc_fssm_to_spirv_with_options_meta(
+            &container_bad,
+            &dxil_bad,
+            ShaderStage::Compute,
+            None,
+            ShaderCompileOptions::default(),
+        )
+        .is_err(),
+        "unconditional direct read of uncovered s37 must fail closed"
     );
 }
 

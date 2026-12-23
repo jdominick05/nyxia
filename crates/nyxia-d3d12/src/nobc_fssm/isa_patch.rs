@@ -410,9 +410,34 @@ fn is_wave32_lane_mask_b64_op(name: &str) -> bool {
 pub(super) struct RealSourceReads {
     pub(super) vgprs: BTreeSet<u8>,
     pub(super) sgprs: BTreeSet<u8>,
+    pub(super) proven_scratch_sgprs: BTreeSet<u8>,
     pub(super) prim_mask_m0_inits: Vec<usize>,
     pub(super) m0_other: Option<&'static str>,
     pub(super) prim_skips: HashMap<u8, String>,
+}
+
+/// Compute the exclusive upper bound of the hardware-initialized GP SGPR
+/// prefix (`s0..init`) from covered user-data/Table 1 SGPRs and, for compute,
+/// `meta.system_sgpr_end`. Returns `None` when neither source declares a prefix.
+///
+/// Using one past the highest covered/system SGPR is intentionally conservative
+/// for non-contiguous coverage: any uncovered gap below that upper bound has
+/// `c < init`, so both this scratch proof and `gfx10-spv` keep it fail-closed
+/// instead of treating a potentially hardware-initialized slot as `OpUndef`.
+pub(super) fn compute_initialized_sgprs(
+    covered_sgprs: &[bool; FIRST_SPECIAL_SGPR as usize],
+    compute_system_sgpr_end: Option<u8>,
+) -> Option<u8> {
+    let covered_end = covered_sgprs
+        .iter()
+        .rposition(|&c| c)
+        .map(|idx| (idx + 1).min(FIRST_SPECIAL_SGPR as usize) as u8);
+    match (covered_end, compute_system_sgpr_end) {
+        (Some(a), Some(b)) => Some(a.max(b).min(FIRST_SPECIAL_SGPR)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b.min(FIRST_SPECIAL_SGPR)),
+        (None, None) => None,
+    }
 }
 
 pub(super) fn compute_covered_sgprs(
@@ -488,6 +513,26 @@ pub(super) fn collect_real_source_reads_inner(
     stage: ShaderStage,
     elided_swappcs: &[usize],
     covered_sgprs: &[bool; FIRST_SPECIAL_SGPR as usize],
+) -> RealSourceReads {
+    collect_real_source_reads_with_init(
+        program,
+        decoded,
+        isa_len,
+        stage,
+        elided_swappcs,
+        covered_sgprs,
+        None,
+    )
+}
+
+pub(super) fn collect_real_source_reads_with_init(
+    program: &ir::Program,
+    decoded: &[gfx10::Instruction],
+    isa_len: usize,
+    stage: ShaderStage,
+    elided_swappcs: &[usize],
+    covered_sgprs: &[bool; FIRST_SPECIAL_SGPR as usize],
+    initialized_sgprs: Option<u8>,
 ) -> RealSourceReads {
     const MAX_PRIM_MASK_FIXPOINT_ITERS: usize = 16;
 
@@ -1162,6 +1207,13 @@ pub(super) fn collect_real_source_reads_inner(
         }
     }
 
+    // Any entry GP SGPR seeded directly into `worklist` (before traversing
+    // `phi_args`) has a direct instruction read and can never be proven scratch.
+    let direct_entry_sgpr_reads: HashSet<u8> = worklist
+        .iter()
+        .filter_map(|val| entry_sgprs.get(val).copied())
+        .collect();
+
     while let Some(val) = worklist.pop() {
         if !visited.insert(val) {
             continue;
@@ -1177,13 +1229,150 @@ pub(super) fn collect_real_source_reads_inner(
         }
     }
 
+    let proven_scratch_sgprs = match initialized_sgprs {
+        Some(init_sgprs) => compute_proven_scratch_sgprs(
+            program,
+            &entry_sgprs,
+            &read_sgprs,
+            &direct_entry_sgpr_reads,
+            covered_sgprs,
+            init_sgprs,
+            elided_swappcs,
+            &prim_mask_m0_inits_set,
+        ),
+        None => BTreeSet::new(),
+    };
+
     RealSourceReads {
         vgprs: read_vgprs,
         sgprs: read_sgprs,
+        proven_scratch_sgprs,
         prim_mask_m0_inits,
         m0_other,
         prim_skips,
     }
+}
+
+/// Prove uncovered entry GP SGPRs at or above `initialized_sgprs` as
+/// uninitialized scratch registers.
+///
+/// An entry GP SGPR `s<c>` is proven scratch iff ALL hold:
+/// 1. `c >= initialized_sgprs` and `!covered_sgprs[c]`.
+/// 2. `s<c>` has at least one non-elided, non-swap local write in the shader.
+/// 3. `s<c>` has no direct (non-phi) instruction read of its entry SSA value.
+/// 4. Every phi-argument use of its entry SSA value belongs to a phi on the
+///    same register `Reg::S(c)` that has at least one sibling arm proven to
+///    depend on a local same-register write via least-fixpoint propagation
+///    (pure phi cycles with no locally-defined arm fail closed).
+#[allow(clippy::too_many_arguments)]
+fn compute_proven_scratch_sgprs(
+    program: &ir::Program,
+    entry_sgprs: &HashMap<Value, u8>,
+    read_sgprs: &BTreeSet<u8>,
+    direct_entry_sgpr_reads: &HashSet<u8>,
+    covered_sgprs: &[bool; FIRST_SPECIAL_SGPR as usize],
+    initialized_sgprs: u8,
+    elided_swappcs: &[usize],
+    prim_mask_m0_inits_set: &HashSet<usize>,
+) -> BTreeSet<u8> {
+    let has_candidate = read_sgprs.iter().any(|&c| {
+        c >= initialized_sgprs
+            && !covered_sgprs[c as usize]
+            && !direct_entry_sgpr_reads.contains(&c)
+    });
+    if !has_candidate {
+        return BTreeSet::new();
+    }
+
+    let mut entry_val_by_reg: HashMap<u8, Value> = HashMap::new();
+    for (&val, &c) in entry_sgprs {
+        entry_val_by_reg.insert(c, val);
+    }
+
+    let mut local_written_sgprs: HashSet<u8> = HashSet::new();
+    let mut has_local_def: HashSet<(Reg, Value)> = HashSet::new();
+    for block in &program.blocks {
+        for inst in &block.insts {
+            let name = inst.name();
+            if (name == "s_swappc_b64" && elided_swappcs.contains(&inst.machine.offset))
+                || (name == "s_mov_b32" && prim_mask_m0_inits_set.contains(&inst.machine.offset))
+                || name == "s_swap_b32"
+            {
+                continue;
+            }
+            for &(wreg, wval) in &inst.writes {
+                if let Reg::S(c) = wreg
+                    && c < FIRST_SPECIAL_SGPR
+                {
+                    local_written_sgprs.insert(c);
+                    has_local_def.insert((wreg, wval));
+                }
+            }
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for block in &program.blocks {
+            for phi in &block.phis {
+                let Reg::S(c) = phi.reg else {
+                    continue;
+                };
+                if c >= FIRST_SPECIAL_SGPR || has_local_def.contains(&(phi.reg, phi.value)) {
+                    continue;
+                }
+                if phi
+                    .args
+                    .iter()
+                    .any(|&a| a != phi.value && has_local_def.contains(&(phi.reg, a)))
+                {
+                    changed |= has_local_def.insert((phi.reg, phi.value));
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut saw_valid_phi_use: HashSet<Value> = HashSet::new();
+    let mut has_disallowed_use: HashSet<Value> = HashSet::new();
+    for block in &program.blocks {
+        for phi in &block.phis {
+            for &arg in &phi.args {
+                let Some(&entry_c) = entry_sgprs.get(&arg) else {
+                    continue;
+                };
+                let has_local_sibling = phi
+                    .args
+                    .iter()
+                    .any(|&a| a != arg && has_local_def.contains(&(phi.reg, a)));
+                if phi.reg == Reg::S(entry_c) && has_local_sibling {
+                    saw_valid_phi_use.insert(arg);
+                } else {
+                    has_disallowed_use.insert(arg);
+                }
+            }
+        }
+    }
+
+    let mut proven = BTreeSet::new();
+    for &c in read_sgprs {
+        if c < initialized_sgprs
+            || covered_sgprs[c as usize]
+            || !local_written_sgprs.contains(&c)
+            || direct_entry_sgpr_reads.contains(&c)
+        {
+            continue;
+        }
+        if entry_val_by_reg
+            .get(&c)
+            .is_some_and(|val| saw_valid_phi_use.contains(val) && !has_disallowed_use.contains(val))
+        {
+            proven.insert(c);
+        }
+    }
+    proven
 }
 
 /// Check whether an indexed `v_movrel*`/`v_swaprel_b32` window rooted at `base`
