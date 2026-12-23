@@ -341,6 +341,7 @@ pub struct SzvdReader {
     chunk_by_hash: HashMap<([u8; 32], u32), usize>,
     parent: Option<Arc<SzvdReader>>,
     chunk_cache: ChunkCache,
+    skip_chunk_hash_check: bool,
 }
 
 impl std::fmt::Debug for SzvdReader {
@@ -363,7 +364,25 @@ impl SzvdReader {
     /// The budget applies per reader instance, so simultaneous base and delta
     /// readers each maintain their own cap.
     pub fn open(path: impl AsRef<Path>) -> VfsResult<Self> {
-        Self::open_internal(path.as_ref(), None, default_chunk_cache_bytes())
+        Self::open_internal(path.as_ref(), None, default_chunk_cache_bytes(), false)
+    }
+
+    /// Open a standalone or base `.szvd` v1 container with opt-in fast-read
+    /// mode enabled, using the default per-reader chunk cache budget.
+    ///
+    /// # Integrity Trade-Off
+    ///
+    /// Fast-read mode skips per-chunk BLAKE3 digest re-hashing on cache-miss
+    /// reads (`read_at`). Header/footer CRC-32C, `root_hash`, metadata Zstd
+    /// checks on open, and Zstd frame/length validation on read still run, and
+    /// [`TitleVfs::verify`] / [`Self::verify_with_progress`] /
+    /// [`Self::verify_with_base`] **always** perform full BLAKE3 verification of
+    /// every chunk. Only use this on trusted live runtime mounts; if a chunk
+    /// payload is corrupted on disk while remaining valid Zstd framing of the
+    /// expected length, `read_at` may return silently corrupted bytes instead
+    /// of [`VfsError::IntegrityMismatch`].
+    pub fn open_fast_read(path: impl AsRef<Path>) -> VfsResult<Self> {
+        Self::open_internal(path.as_ref(), None, default_chunk_cache_bytes(), true)
     }
 
     /// Open a standalone or base `.szvd` v1 container with an explicit chunk cache byte budget.
@@ -374,7 +393,22 @@ impl SzvdReader {
         path: impl AsRef<Path>,
         max_cache_bytes: usize,
     ) -> VfsResult<Self> {
-        Self::open_internal(path.as_ref(), None, max_cache_bytes)
+        Self::open_internal(path.as_ref(), None, max_cache_bytes, false)
+    }
+
+    /// Open a standalone or base `.szvd` v1 container with explicit cache budget
+    /// and fast-read (skip per-chunk BLAKE3 re-hashing on cache-miss reads)
+    /// settings.
+    ///
+    /// When `skip_chunk_hash_check` is `true`, see [`Self::open_fast_read`] for
+    /// the integrity trade-off. Explicit verification methods always hash every
+    /// chunk regardless of this flag.
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        max_cache_bytes: usize,
+        skip_chunk_hash_check: bool,
+    ) -> VfsResult<Self> {
+        Self::open_internal(path.as_ref(), None, max_cache_bytes, skip_chunk_hash_check)
     }
 
     /// Open a delta `.szvd` v1 container backed by `base` for `ParentRef` chunks,
@@ -385,7 +419,18 @@ impl SzvdReader {
     /// The budget applies per reader instance, so the delta reader and its `base`
     /// reader each maintain their own cap.
     pub fn open_delta(path: impl AsRef<Path>, base: Arc<SzvdReader>) -> VfsResult<Self> {
-        Self::open_internal(path.as_ref(), Some(base), default_chunk_cache_bytes())
+        Self::open_internal(
+            path.as_ref(),
+            Some(base),
+            default_chunk_cache_bytes(),
+            false,
+        )
+    }
+
+    /// Open a delta `.szvd` v1 container backed by `base` with opt-in fast-read
+    /// mode enabled. See [`Self::open_fast_read`] for the integrity trade-off.
+    pub fn open_delta_fast_read(path: impl AsRef<Path>, base: Arc<SzvdReader>) -> VfsResult<Self> {
+        Self::open_internal(path.as_ref(), Some(base), default_chunk_cache_bytes(), true)
     }
 
     /// Open a delta `.szvd` v1 container backed by `base` with an explicit chunk cache byte budget.
@@ -394,7 +439,30 @@ impl SzvdReader {
         base: Arc<SzvdReader>,
         max_cache_bytes: usize,
     ) -> VfsResult<Self> {
-        Self::open_internal(path.as_ref(), Some(base), max_cache_bytes)
+        Self::open_internal(path.as_ref(), Some(base), max_cache_bytes, false)
+    }
+
+    /// Open a delta `.szvd` v1 container backed by `base` with explicit cache
+    /// budget and fast-read settings. See [`Self::open_fast_read`] for the
+    /// integrity trade-off.
+    pub fn open_delta_with_options(
+        path: impl AsRef<Path>,
+        base: Arc<SzvdReader>,
+        max_cache_bytes: usize,
+        skip_chunk_hash_check: bool,
+    ) -> VfsResult<Self> {
+        Self::open_internal(
+            path.as_ref(),
+            Some(base),
+            max_cache_bytes,
+            skip_chunk_hash_check,
+        )
+    }
+
+    /// Return whether cache-miss reads skip per-chunk BLAKE3 digest checks.
+    #[must_use]
+    pub const fn fast_read_enabled(&self) -> bool {
+        self.skip_chunk_hash_check
     }
 
     /// Return a snapshot of this reader's decompressed chunk cache statistics.
@@ -412,6 +480,7 @@ impl SzvdReader {
         path: &Path,
         parent: Option<Arc<SzvdReader>>,
         max_cache_bytes: usize,
+        skip_chunk_hash_check: bool,
     ) -> VfsResult<Self> {
         let file = File::open(path)?;
         let file_len = file.metadata()?.len();
@@ -553,6 +622,7 @@ impl SzvdReader {
             chunk_by_hash,
             parent,
             chunk_cache: ChunkCache::new(max_cache_bytes),
+            skip_chunk_hash_check,
         })
     }
 
@@ -820,23 +890,27 @@ impl SzvdReader {
         match chunk.kind {
             ChunkKind::Zero => {
                 let data = vec![0u8; chunk.raw_len as usize];
-                let digest = *blake3::hash(&data).as_bytes();
-                if digest != chunk.blake3 {
-                    return Err(VfsError::IntegrityMismatch(
-                        "zero chunk BLAKE3 digest mismatch".into(),
-                    ));
+                if !self.skip_chunk_hash_check {
+                    let digest = *blake3::hash(&data).as_bytes();
+                    if digest != chunk.blake3 {
+                        return Err(VfsError::IntegrityMismatch(
+                            "zero chunk BLAKE3 digest mismatch".into(),
+                        ));
+                    }
                 }
                 Ok(data)
             }
             ChunkKind::Raw => {
                 let mut data = vec![0u8; chunk.raw_len as usize];
                 pread_exact(&self.file, chunk.phys_offset, &mut data)?;
-                let digest = *blake3::hash(&data).as_bytes();
-                if digest != chunk.blake3 {
-                    return Err(VfsError::IntegrityMismatch(format!(
-                        "raw chunk BLAKE3 mismatch at offset {:#x}",
-                        chunk.phys_offset
-                    )));
+                if !self.skip_chunk_hash_check {
+                    let digest = *blake3::hash(&data).as_bytes();
+                    if digest != chunk.blake3 {
+                        return Err(VfsError::IntegrityMismatch(format!(
+                            "raw chunk BLAKE3 mismatch at offset {:#x}",
+                            chunk.phys_offset
+                        )));
+                    }
                 }
                 Ok(data)
             }
@@ -858,12 +932,14 @@ impl SzvdReader {
                         chunk.raw_len
                     )));
                 }
-                let digest = *blake3::hash(&data).as_bytes();
-                if digest != chunk.blake3 {
-                    return Err(VfsError::IntegrityMismatch(format!(
-                        "zstd chunk BLAKE3 mismatch at offset {:#x}",
-                        chunk.phys_offset
-                    )));
+                if !self.skip_chunk_hash_check {
+                    let digest = *blake3::hash(&data).as_bytes();
+                    if digest != chunk.blake3 {
+                        return Err(VfsError::IntegrityMismatch(format!(
+                            "zstd chunk BLAKE3 mismatch at offset {:#x}",
+                            chunk.phys_offset
+                        )));
+                    }
                 }
                 Ok(data)
             }

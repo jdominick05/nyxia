@@ -30,7 +30,7 @@ Adapted from Gantry (`tools/privacy_scan.py` and `tools/visual_check.py`, MIT Li
 | `clap` | `4` | MIT OR Apache-2.0 | `nyxia-pack`, `nyxia-app` |
 | `eframe` | `0.38` | MIT OR Apache-2.0 | `nyxia-app` (`clipboard` + `glow` + `default_fonts` + `x11` + `wayland`, `default-features = false`) |
 | `egui` | `0.38` | MIT OR Apache-2.0 | `nyxia-app` (`default_fonts`, `default-features = false`) |
-| `flate2` | `1` | MIT OR Apache-2.0 | `nyxia-d3d12` (`default-features = false`, `rust_backend` pure-Rust `miniz_oxide` for `XBCH` zlib unpacking) |
+| `flate2` | `1` | MIT OR Apache-2.0 | `nyxia-d3d12`, `nyxia-hle` (`default-features = false`, `zlib-rs` pure-Rust SIMD-accelerated zlib backend for `XBCH` and DirectStorage zlib unpacking) |
 | `image` | `0.25` | MIT OR Apache-2.0 | `nyxia-app` (`png`, `jpeg`, `webp`, `default-features = false`) |
 | `libc` | `0.2` | MIT OR Apache-2.0 | `nyxia-os` (`cfg(unix)`) |
 | `rfd` | `0.15` | MIT OR Apache-2.0 | `nyxia-app` (`xdg-portal`, `async-std`, `default-features = false`) |

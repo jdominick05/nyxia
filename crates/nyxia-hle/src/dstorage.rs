@@ -2,7 +2,8 @@
 //!
 //! Implemented strictly from public Microsoft DirectStorage documentation.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -2622,11 +2623,61 @@ fn refresh_physical_pages_at_submit(
     }
 }
 
-fn read_request_source_xbox(
+/// Maximum per-buffer capacity retained in thread-local DirectStorage scratch
+/// after a request finishes (prevents one-off giant requests from pinning RAM).
+const MAX_RETAINED_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of scoped worker threads spawned for a parallel `Submit` segment.
+const MAX_SUBMIT_WORKERS: usize = 12;
+
+#[derive(Default)]
+struct DStorageScratch {
+    src: Vec<u8>,
+    dst: Vec<u8>,
+}
+
+impl DStorageScratch {
+    fn trim_oversized(&mut self) {
+        if self.src.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+            self.src = Vec::new();
+        }
+        if self.dst.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+            self.dst = Vec::new();
+        }
+    }
+}
+
+#[inline]
+fn ensure_scratch_len(buf: &mut Vec<u8>, len: usize) -> &mut [u8] {
+    if buf.len() < len {
+        buf.resize(len, 0);
+    }
+    &mut buf[..len]
+}
+
+thread_local! {
+    static THREAD_DSTORAGE_SCRATCH: RefCell<DStorageScratch> =
+        RefCell::new(DStorageScratch::default());
+}
+
+fn with_thread_scratch<R>(f: impl FnOnce(&mut DStorageScratch) -> R) -> R {
+    THREAD_DSTORAGE_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let res = f(&mut guard);
+            guard.trim_oversized();
+            res
+        } else {
+            let mut local = DStorageScratch::default();
+            f(&mut local)
+        }
+    })
+}
+
+fn read_request_source_xbox<'a>(
     queued: &QueuedRequestXbox,
     src_is_phys: bool,
     src_len: usize,
-) -> Result<std::borrow::Cow<'_, [u8]>, DStorageRequestResult> {
+    src_scratch: &'a mut Vec<u8>,
+) -> Result<&'a [u8], DStorageRequestResult> {
     let req = &queued.req;
     let opts = req.options;
     if src_is_phys {
@@ -2637,22 +2688,22 @@ fn read_request_source_xbox(
                 0,
             ));
         };
-        let mut buf = vec![0u8; src_len];
-        if let Err(err) = read_physical_pages(src_pfns, queued.src_page_offset, &mut buf) {
+        let buf = ensure_scratch_len(src_scratch, src_len);
+        if let Err(err) = read_physical_pages(src_pfns, queued.src_page_offset, buf) {
             return Err(map_physical_io_error(err, false));
         }
-        return Ok(std::borrow::Cow::Owned(buf));
+        return Ok(&*buf);
     }
     match opts.source_type() {
         0 => {
             // SAFETY: `source.file` is active when `source_type == 0` and `!src_is_phys`.
             let src = unsafe { req.source.file };
-            let mut buf = vec![0u8; src_len];
-            let read_res = read_file_into_xbox(src, &mut buf);
+            let buf = ensure_scratch_len(src_scratch, src_len);
+            let read_res = read_file_into_xbox(src, buf);
             if read_res.hr != S_OK {
                 return Err(read_res);
             }
-            Ok(std::borrow::Cow::Owned(buf))
+            Ok(&*buf)
         }
         1 => {
             // SAFETY: `source.source` is active when `source_type == 1` and `!src_is_phys`.
@@ -2665,12 +2716,10 @@ fn read_request_source_xbox(
                 ));
             }
             if src_len == 0 {
-                Ok(std::borrow::Cow::Borrowed(&[]))
+                Ok(&[])
             } else {
                 // SAFETY: `src_ptr` is non-null and readable for `src_len` bytes.
-                Ok(std::borrow::Cow::Borrowed(unsafe {
-                    std::slice::from_raw_parts(src_ptr as *const u8, src_len)
-                }))
+                Ok(unsafe { std::slice::from_raw_parts(src_ptr as *const u8, src_len) })
             }
         }
         _ => Err(DStorageRequestResult::err(
@@ -2689,6 +2738,7 @@ fn execute_bcpack_request_xbox(
     src_is_phys: bool,
     dst_len: usize,
     src_len: usize,
+    scratch: &mut DStorageScratch,
 ) -> DStorageRequestResult {
     let req = &queued.req;
     let dst_ptr = if dst_is_phys {
@@ -2701,12 +2751,12 @@ fn execute_bcpack_request_xbox(
         }
         ptr
     };
-    let src_bytes = match read_request_source_xbox(queued, src_is_phys, src_len) {
+    let src_bytes = match read_request_source_xbox(queued, src_is_phys, src_len, &mut scratch.src) {
         Ok(b) => b,
         Err(err) => return err,
     };
-    let mut decompressed = vec![0u8; dst_len];
-    match crate::bcpack::decompress_with_tables(mode, &src_bytes, &mut decompressed, tables) {
+    let decompressed = ensure_scratch_len(&mut scratch.dst, dst_len);
+    match crate::bcpack::decompress_with_tables(mode, src_bytes, decompressed, tables) {
         Ok(written) if written == dst_len => {}
         Ok(_) => {
             return DStorageRequestResult::err(E_FAIL, "bcpack_decompress_failed", src_len as u64);
@@ -2740,19 +2790,22 @@ fn execute_bcpack_request_xbox(
         let Some(dst_pfns) = queued.dst_pages.as_deref() else {
             return DStorageRequestResult::err(E_POINTER, "null_dst_page_array", 0);
         };
-        match write_physical_pages(dst_pfns, queued.dst_page_offset, &decompressed) {
+        match write_physical_pages(dst_pfns, queued.dst_page_offset, decompressed) {
             Ok(()) => DStorageRequestResult::OK,
             Err(err) => map_physical_io_error(err, true),
         }
     } else {
         // SAFETY: `dst_ptr` was checked non-null and is writable for `dst_len` bytes.
         let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_len) };
-        dst_slice.copy_from_slice(&decompressed);
+        dst_slice.copy_from_slice(decompressed);
         DStorageRequestResult::OK
     }
 }
 
-fn execute_request_xbox(queued: &mut QueuedRequestXbox) -> DStorageRequestResult {
+fn execute_request_xbox(
+    queued: &mut QueuedRequestXbox,
+    scratch: &mut DStorageScratch,
+) -> DStorageRequestResult {
     if let Some(err) = queued.enqueue_error {
         return err;
     }
@@ -2871,6 +2924,7 @@ fn execute_request_xbox(queued: &mut QueuedRequestXbox) -> DStorageRequestResult
             src_is_phys,
             dst_len,
             src_len,
+            scratch,
         );
     }
 
@@ -2932,12 +2986,11 @@ fn execute_request_xbox(queued: &mut QueuedRequestXbox) -> DStorageRequestResult
                     Err(err) => map_physical_io_error(err, false),
                 };
             }
-            let mut compressed = vec![0u8; src_len];
-            if let Err(err) = read_physical_pages(src_pfns, queued.src_page_offset, &mut compressed)
-            {
+            let compressed = ensure_scratch_len(&mut scratch.src, src_len);
+            if let Err(err) = read_physical_pages(src_pfns, queued.src_page_offset, compressed) {
                 return map_physical_io_error(err, false);
             }
-            return match decompress_zlib_into(&compressed, dst_slice) {
+            return match decompress_zlib_into(compressed, dst_slice) {
                 Ok(_) => DStorageRequestResult::OK,
                 Err(hr) => DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64),
             };
@@ -2948,12 +3001,12 @@ fn execute_request_xbox(queued: &mut QueuedRequestXbox) -> DStorageRequestResult
             0 => {
                 // SAFETY: `source.file` is active when `source_type == 0` and `!src_is_phys`.
                 let src = unsafe { req.source.file };
-                let mut compressed = vec![0u8; src_len];
-                let read_res = read_file_into_xbox(src, &mut compressed);
+                let compressed = ensure_scratch_len(&mut scratch.src, src_len);
+                let read_res = read_file_into_xbox(src, compressed);
                 if read_res.hr != S_OK {
                     return read_res;
                 }
-                match decompress_zlib_into(&compressed, dst_slice) {
+                match decompress_zlib_into(compressed, dst_slice) {
                     Ok(_) => DStorageRequestResult::OK,
                     Err(hr) => {
                         DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64)
@@ -2991,61 +3044,20 @@ fn execute_request_xbox(queued: &mut QueuedRequestXbox) -> DStorageRequestResult
     let Some(dst_pfns) = queued.dst_pages.as_deref() else {
         return DStorageRequestResult::err(E_POINTER, "null_dst_page_array", 0);
     };
-    let src_bytes: std::borrow::Cow<'_, [u8]> = if src_is_phys {
-        let Some(src_pfns) = queued.src_pages.as_deref() else {
-            return DStorageRequestResult::err(E_POINTER, "null_src_page_array", 0);
-        };
-        let mut buf = vec![0u8; src_len];
-        if let Err(err) = read_physical_pages(src_pfns, queued.src_page_offset, &mut buf) {
-            return map_physical_io_error(err, false);
-        }
-        std::borrow::Cow::Owned(buf)
-    } else {
-        match opts.source_type() {
-            0 => {
-                // SAFETY: `source.file` is active when `source_type == 0` and `!src_is_phys`.
-                let src = unsafe { req.source.file };
-                let mut buf = vec![0u8; src_len];
-                let read_res = read_file_into_xbox(src, &mut buf);
-                if read_res.hr != S_OK {
-                    return read_res;
-                }
-                std::borrow::Cow::Owned(buf)
-            }
-            1 => {
-                // SAFETY: `source.source` is active when `source_type == 1` and `!src_is_phys`.
-                let src_ptr = unsafe { req.source.source };
-                if src_len > 0 && src_ptr.is_null() {
-                    return DStorageRequestResult::err(E_POINTER, "null_src_ptr", src_len as u64);
-                }
-                if src_len == 0 {
-                    std::borrow::Cow::Borrowed(&[])
-                } else {
-                    // SAFETY: `src_ptr` is non-null and readable for `src_len` bytes.
-                    std::borrow::Cow::Borrowed(unsafe {
-                        std::slice::from_raw_parts(src_ptr as *const u8, src_len)
-                    })
-                }
-            }
-            _ => {
-                return DStorageRequestResult::err(
-                    E_INVALIDARG,
-                    "invalid_source_type",
-                    u64::from(opts.source_type()),
-                );
-            }
-        }
+    let src_bytes = match read_request_source_xbox(queued, src_is_phys, src_len, &mut scratch.src) {
+        Ok(b) => b,
+        Err(err) => return err,
     };
 
     if !opts.zlib_decompress() {
-        return match write_physical_pages(dst_pfns, queued.dst_page_offset, &src_bytes) {
+        return match write_physical_pages(dst_pfns, queued.dst_page_offset, src_bytes) {
             Ok(()) => DStorageRequestResult::OK,
             Err(err) => map_physical_io_error(err, true),
         };
     }
 
-    let mut decompressed = vec![0u8; dst_len];
-    let written = match decompress_zlib_into(&src_bytes, &mut decompressed) {
+    let decompressed = ensure_scratch_len(&mut scratch.dst, dst_len);
+    let written = match decompress_zlib_into(src_bytes, decompressed) {
         Ok(n) => n,
         Err(hr) => return DStorageRequestResult::err(hr, "zlib_decompress_failed", src_len as u64),
     };
@@ -3068,6 +3080,221 @@ fn record_request_failure(obj: &DStorageQueueObject, hr: i32, cancellation_tag: 
     }
 }
 
+enum SegmentRequest {
+    Windows(DStorageRequest),
+    Xbox(QueuedRequestXbox),
+}
+
+// SAFETY: Scoped workers inside `queue_submit` execute each request once while
+// the caller is blocked inside `Submit`. Guest buffers, physical page arrays,
+// and COM file objects remain live until `queue_submit` returns.
+unsafe impl Send for SegmentRequest {}
+
+enum SegmentOutcome {
+    Windows {
+        hr: i32,
+        cancellation_tag: u64,
+    },
+    Xbox {
+        req: QueuedRequestXbox,
+        res: DStorageRequestResult,
+    },
+}
+
+// SAFETY: Moves the completed `QueuedRequestXbox` back to the submitting thread
+// solely for ordered telemetry, tracing, and `record_request_failure`.
+unsafe impl Send for SegmentOutcome {}
+
+fn execute_segment_request(req: SegmentRequest, scratch: &mut DStorageScratch) -> SegmentOutcome {
+    match req {
+        SegmentRequest::Windows(req) => SegmentOutcome::Windows {
+            hr: execute_request(&req),
+            cancellation_tag: req.cancellation_tag,
+        },
+        SegmentRequest::Xbox(mut req) => {
+            let res = execute_request_xbox(&mut req, scratch);
+            SegmentOutcome::Xbox { req, res }
+        }
+    }
+}
+
+fn apply_segment_outcome(
+    obj: &DStorageQueueObject,
+    this_addr: usize,
+    ok_count: &mut usize,
+    fail_count: &mut usize,
+    first_hr: &mut i32,
+    batch_hr: &mut i32,
+    outcome: SegmentOutcome,
+) {
+    match outcome {
+        SegmentOutcome::Windows {
+            hr,
+            cancellation_tag,
+        } => {
+            if hr == S_OK {
+                *ok_count += 1;
+            } else {
+                *fail_count += 1;
+                if *first_hr == S_OK {
+                    *first_hr = hr;
+                }
+                if *batch_hr == S_OK {
+                    *batch_hr = hr;
+                }
+                record_request_failure(obj, hr, cancellation_tag);
+            }
+        }
+        SegmentOutcome::Xbox { req, res } => {
+            let bcpack_mode = req.req.options.bcpack_mode();
+            if bcpack_mode != 0 {
+                record_bcpack_outcome(bcpack_mode as u8, &res);
+            }
+            if res.hr == S_OK {
+                *ok_count += 1;
+            } else {
+                *fail_count += 1;
+                if *first_hr == S_OK {
+                    *first_hr = res.hr;
+                }
+                if *batch_hr == S_OK {
+                    *batch_hr = res.hr;
+                }
+                let trace_cat = if matches!(
+                    res.reason,
+                    "bcpack_missing_tables"
+                        | "bcpack_decompress_failed"
+                        | "bcpack_invalid_mode"
+                        | "bcpack_combined_unsupported"
+                ) {
+                    crate::trace::HleTraceCategory::DStorageBcpackFailure
+                } else {
+                    crate::trace::HleTraceCategory::DStorageFailure
+                };
+                if crate::trace::should_trace_capped(trace_cat) {
+                    use std::fmt::Write;
+                    let opts = req.req.options;
+                    let dst_phys = opts.destination_is_physical_pages();
+                    let src_phys = opts.source_is_physical_pages();
+                    let (dst_pfn_count, first_dst_pfn, last_dst_pfn) =
+                        req.dst_pages.as_deref().map_or((0, 0, 0), |pfns| {
+                            (
+                                pfns.len(),
+                                pfns.first().copied().unwrap_or(0),
+                                pfns.last().copied().unwrap_or(0),
+                            )
+                        });
+                    let mut msg = format!(
+                        "IDStorageQueueX::RequestFailed(this={this_addr:#x}, hr={:#x}, reason={}, detail={:#x}, opts={:#x}, zlib={}, bcpack={}, dst_phys={dst_phys}, src_phys={src_phys}, dst_size={}, src_size={}, dst_page_off={:#x}, dst_pfn_count={dst_pfn_count}, first_dst_pfn={first_dst_pfn:#x}, last_dst_pfn={last_dst_pfn:#x}",
+                        res.hr,
+                        res.reason,
+                        res.detail,
+                        opts.as_u64,
+                        opts.zlib_decompress(),
+                        opts.bcpack_mode(),
+                        req.req.destination_size,
+                        req.req.source_size,
+                        req.dst_page_offset,
+                    );
+                    if src_phys {
+                        let (src_pfn_count, first_src_pfn, last_src_pfn) =
+                            req.src_pages.as_deref().map_or((0, 0, 0), |pfns| {
+                                (
+                                    pfns.len(),
+                                    pfns.first().copied().unwrap_or(0),
+                                    pfns.last().copied().unwrap_or(0),
+                                )
+                            });
+                        let _ = write!(
+                            msg,
+                            ", src_page_off={:#x}, src_pfn_count={src_pfn_count}, first_src_pfn={first_src_pfn:#x}, last_src_pfn={last_src_pfn:#x}",
+                            req.src_page_offset,
+                        );
+                    }
+                    let bad_pfn_idx = match res.reason {
+                        "dst_invalid_pfn" => req.dst_pages.as_deref().and_then(|pfns| {
+                            let start = req.dst_page_offset / XMEM_PAGE_SIZE_DEFAULT;
+                            pfns.get(start..)
+                                .and_then(|slice| slice.iter().position(|&p| p == res.detail))
+                                .map(|i| start + i)
+                        }),
+                        "src_invalid_pfn" => req.src_pages.as_deref().and_then(|pfns| {
+                            let start = req.src_page_offset / XMEM_PAGE_SIZE_DEFAULT;
+                            pfns.get(start..)
+                                .and_then(|slice| slice.iter().position(|&p| p == res.detail))
+                                .map(|i| start + i)
+                        }),
+                        _ => None,
+                    };
+                    if let Some(idx) = bad_pfn_idx {
+                        let _ = write!(msg, ", bad_pfn_idx={idx}");
+                    }
+                    msg.push(')');
+                    crate::trace::record_hle_call(msg);
+                }
+                record_request_failure(obj, res.hr, req.req.cancellation_tag);
+            }
+        }
+    }
+}
+
+fn execute_request_segment(
+    segment: Vec<SegmentRequest>,
+    parent_ctx: Option<&Arc<KernelContext>>,
+) -> Vec<SegmentOutcome> {
+    if segment.len() <= 1 {
+        return with_thread_scratch(|scratch| {
+            segment
+                .into_iter()
+                .map(|req| execute_segment_request(req, scratch))
+                .collect()
+        });
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2)
+        .clamp(2, MAX_SUBMIT_WORKERS)
+        .min(segment.len());
+    let work_queue: Mutex<VecDeque<(usize, SegmentRequest)>> =
+        Mutex::new(segment.into_iter().enumerate().collect());
+    let completed: Mutex<Vec<(usize, SegmentOutcome)>> = Mutex::new(Vec::new());
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let work_queue = &work_queue;
+            let completed = &completed;
+            scope.spawn(move || {
+                let _kernel_guard = parent_ctx.map(KernelContext::enter);
+                let mut scratch = DStorageScratch::default();
+                let mut local_done = Vec::new();
+                loop {
+                    let next = {
+                        let mut guard = work_queue.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.pop_front()
+                    };
+                    let Some((idx, req)) = next else {
+                        break;
+                    };
+                    let outcome = execute_segment_request(req, &mut scratch);
+                    scratch.trim_oversized();
+                    local_done.push((idx, outcome));
+                }
+                if !local_done.is_empty() {
+                    completed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(local_done);
+                }
+            });
+        }
+    });
+
+    let mut ordered = completed.into_inner().unwrap_or_else(|e| e.into_inner());
+    ordered.sort_unstable_by_key(|(idx, _)| *idx);
+    ordered.into_iter().map(|(_, outcome)| outcome).collect()
+}
+
 nyxia_guest_fn! {
 unsafe extern "win64" fn queue_submit(this: *mut c_void) {
     if this.is_null() {
@@ -3082,174 +3309,105 @@ unsafe extern "win64" fn queue_submit(this: *mut c_void) {
         std::mem::take(&mut *guard)
     };
     let op_count = ops.len();
+    let this_addr = this as usize;
+    let parent_ctx = KernelContext::current();
     let mut ok_count = 0usize;
     let mut fail_count = 0usize;
     let mut first_hr = S_OK;
     let mut batch_hr = S_OK;
+    let mut segment: Vec<SegmentRequest> = Vec::new();
+
     for op in ops {
         match op {
-            QueuedOp::Request(req) => {
-                let hr = execute_request(&req);
-                if hr == S_OK {
-                    ok_count += 1;
-                } else {
-                    fail_count += 1;
-                    if first_hr == S_OK {
-                        first_hr = hr;
-                    }
-                    if batch_hr == S_OK {
-                        batch_hr = hr;
-                    }
-                    record_request_failure(obj, hr, req.cancellation_tag);
-                }
-            }
-            QueuedOp::RequestXbox(mut req) => {
-                let res = execute_request_xbox(&mut req);
-                let bcpack_mode = req.req.options.bcpack_mode();
-                if bcpack_mode != 0 {
-                    record_bcpack_outcome(bcpack_mode as u8, &res);
-                }
-                if res.hr == S_OK {
-                    ok_count += 1;
-                } else {
-                    fail_count += 1;
-                    if first_hr == S_OK {
-                        first_hr = res.hr;
-                    }
-                    if batch_hr == S_OK {
-                        batch_hr = res.hr;
-                    }
-                    let trace_cat = if matches!(
-                        res.reason,
-                        "bcpack_missing_tables"
-                            | "bcpack_decompress_failed"
-                            | "bcpack_invalid_mode"
-                            | "bcpack_combined_unsupported"
-                    ) {
-                        crate::trace::HleTraceCategory::DStorageBcpackFailure
-                    } else {
-                        crate::trace::HleTraceCategory::DStorageFailure
-                    };
-                    if crate::trace::should_trace_capped(trace_cat) {
-                        use std::fmt::Write;
-                        let opts = req.req.options;
-                        let dst_phys = opts.destination_is_physical_pages();
-                        let src_phys = opts.source_is_physical_pages();
-                        let (dst_pfn_count, first_dst_pfn, last_dst_pfn) =
-                            req.dst_pages.as_deref().map_or((0, 0, 0), |pfns| {
-                                (
-                                    pfns.len(),
-                                    pfns.first().copied().unwrap_or(0),
-                                    pfns.last().copied().unwrap_or(0),
-                                )
-                            });
-                        let mut msg = format!(
-                            "IDStorageQueueX::RequestFailed(this={:#x}, hr={:#x}, reason={}, detail={:#x}, opts={:#x}, zlib={}, bcpack={}, dst_phys={dst_phys}, src_phys={src_phys}, dst_size={}, src_size={}, dst_page_off={:#x}, dst_pfn_count={dst_pfn_count}, first_dst_pfn={first_dst_pfn:#x}, last_dst_pfn={last_dst_pfn:#x}",
-                            this as usize,
-                            res.hr,
-                            res.reason,
-                            res.detail,
-                            opts.as_u64,
-                            opts.zlib_decompress(),
-                            opts.bcpack_mode(),
-                            req.req.destination_size,
-                            req.req.source_size,
-                            req.dst_page_offset,
+            QueuedOp::Request(req) => segment.push(SegmentRequest::Windows(req)),
+            QueuedOp::RequestXbox(req) => segment.push(SegmentRequest::Xbox(req)),
+            barrier => {
+                if !segment.is_empty() {
+                    let pending_seg = std::mem::take(&mut segment);
+                    for outcome in execute_request_segment(pending_seg, parent_ctx.as_ref()) {
+                        apply_segment_outcome(
+                            obj,
+                            this_addr,
+                            &mut ok_count,
+                            &mut fail_count,
+                            &mut first_hr,
+                            &mut batch_hr,
+                            outcome,
                         );
-                        if src_phys {
-                            let (src_pfn_count, first_src_pfn, last_src_pfn) =
-                                req.src_pages.as_deref().map_or((0, 0, 0), |pfns| {
-                                    (
-                                        pfns.len(),
-                                        pfns.first().copied().unwrap_or(0),
-                                        pfns.last().copied().unwrap_or(0),
-                                    )
-                                });
-                            let _ = write!(
-                                msg,
-                                ", src_page_off={:#x}, src_pfn_count={src_pfn_count}, first_src_pfn={first_src_pfn:#x}, last_src_pfn={last_src_pfn:#x}",
-                                req.src_page_offset,
-                            );
-                        }
-                        let bad_pfn_idx = match res.reason {
-                            "dst_invalid_pfn" => req.dst_pages.as_deref().and_then(|pfns| {
-                                let start = req.dst_page_offset / XMEM_PAGE_SIZE_DEFAULT;
-                                pfns.get(start..)
-                                    .and_then(|slice| slice.iter().position(|&p| p == res.detail))
-                                    .map(|i| start + i)
-                            }),
-                            "src_invalid_pfn" => req.src_pages.as_deref().and_then(|pfns| {
-                                let start = req.src_page_offset / XMEM_PAGE_SIZE_DEFAULT;
-                                pfns.get(start..)
-                                    .and_then(|slice| slice.iter().position(|&p| p == res.detail))
-                                    .map(|i| start + i)
-                            }),
-                            _ => None,
-                        };
-                        if let Some(idx) = bad_pfn_idx {
-                            let _ = write!(msg, ", bad_pfn_idx={idx}");
-                        }
-                        msg.push(')');
-                        crate::trace::record_hle_call(msg);
                     }
-                    record_request_failure(obj, res.hr, req.req.cancellation_tag);
                 }
-            }
-            QueuedOp::Status { array, index } => {
-                if array != 0 {
-                    // SAFETY: `array` is a live `DStorageStatusArrayObject`.
-                    let arr = unsafe { &*(array as *const DStorageStatusArrayObject) };
-                    let mut guard = arr.entries.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(slot) = guard.get_mut(index as usize) {
-                        slot.complete = true;
-                        slot.hresult = batch_hr;
-                        if batch_hr >= 0 {
-                            TELEMETRY_STATUS_COMPLETED_OK.fetch_add(1, Ordering::Relaxed);
+                match barrier {
+                    QueuedOp::Status { array, index } => {
+                        if array != 0 {
+                            // SAFETY: `array` is a live `DStorageStatusArrayObject`.
+                            let arr = unsafe { &*(array as *const DStorageStatusArrayObject) };
+                            let mut guard = arr.entries.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(slot) = guard.get_mut(index as usize) {
+                                slot.complete = true;
+                                slot.hresult = batch_hr;
+                                if batch_hr >= 0 {
+                                    TELEMETRY_STATUS_COMPLETED_OK.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    TELEMETRY_STATUS_COMPLETED_ERR.fetch_add(1, Ordering::Relaxed);
+                                }
+                            } else {
+                                TELEMETRY_STATUS_COMPLETED_ERR.fetch_add(1, Ordering::Relaxed);
+                            }
                         } else {
                             TELEMETRY_STATUS_COMPLETED_ERR.fetch_add(1, Ordering::Relaxed);
                         }
-                    } else {
-                        TELEMETRY_STATUS_COMPLETED_ERR.fetch_add(1, Ordering::Relaxed);
+                        batch_hr = S_OK;
                     }
-                } else {
-                    TELEMETRY_STATUS_COMPLETED_ERR.fetch_add(1, Ordering::Relaxed);
-                }
-                batch_hr = S_OK;
-            }
-            QueuedOp::Signal {
-                fence,
-                value,
-                ref_held,
-            } => {
-                // SAFETY: `fence` is held alive by the `AddRef` acquired on enqueue (when valid).
-                match unsafe { invoke_fence_signal(fence, value) } {
-                    Some(hr) if hr >= 0 => {
-                        TELEMETRY_SIGNAL_SIGNALED.fetch_add(1, Ordering::Relaxed);
+                    QueuedOp::Signal {
+                        fence,
+                        value,
+                        ref_held,
+                    } => {
+                        // SAFETY: `fence` is held alive by the `AddRef` acquired on enqueue (when valid).
+                        match unsafe { invoke_fence_signal(fence, value) } {
+                            Some(hr) if hr >= 0 => {
+                                TELEMETRY_SIGNAL_SIGNALED.fetch_add(1, Ordering::Relaxed);
+                            }
+                            _ => {
+                                TELEMETRY_SIGNAL_FAILED.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        if ref_held {
+                            // SAFETY: balances the `IUnknown::AddRef` invoked in `queue_enqueue_signal`.
+                            unsafe { invoke_com_release(fence) };
+                        }
                     }
-                    _ => {
-                        TELEMETRY_SIGNAL_FAILED.fetch_add(1, Ordering::Relaxed);
+                    QueuedOp::SetEvent(handle) => {
+                        let ok = parent_ctx
+                            .as_ref()
+                            .is_some_and(|ctx| ctx.set_event(handle as u64).is_ok());
+                        if ok {
+                            TELEMETRY_EVENT_SIGNALED.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            TELEMETRY_EVENT_FAILED.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                }
-                if ref_held {
-                    // SAFETY: balances the `IUnknown::AddRef` invoked in `queue_enqueue_signal`.
-                    unsafe { invoke_com_release(fence) };
-                }
-            }
-            QueuedOp::SetEvent(handle) => {
-                let ok =
-                    KernelContext::current().is_some_and(|ctx| ctx.set_event(handle as u64).is_ok());
-                if ok {
-                    TELEMETRY_EVENT_SIGNALED.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    TELEMETRY_EVENT_FAILED.fetch_add(1, Ordering::Relaxed);
+                    QueuedOp::Request(_) | QueuedOp::RequestXbox(_) => unreachable!(),
                 }
             }
         }
     }
+    if !segment.is_empty() {
+        for outcome in execute_request_segment(segment, parent_ctx.as_ref()) {
+            apply_segment_outcome(
+                obj,
+                this_addr,
+                &mut ok_count,
+                &mut fail_count,
+                &mut first_hr,
+                &mut batch_hr,
+                outcome,
+            );
+        }
+    }
     if crate::trace::hle_trace_stderr_enabled() {
         crate::trace::record_hle_call(format!(
-            "IDStorageQueue::Submit(this={:#x}, ops={op_count}, ok={ok_count}, fail={fail_count}, first_hr={first_hr:#x})",
-            this as usize
+            "IDStorageQueue::Submit(this={this_addr:#x}, ops={op_count}, ok={ok_count}, fail={fail_count}, first_hr={first_hr:#x})"
         ));
     }
 }
@@ -3647,6 +3805,7 @@ mod tests {
     fn execute_request_xbox_classifies_failures_and_preserves_hresults() {
         let src = [0x11u8; 64];
         let mut dst = [0u8; 64];
+        let mut scratch = DStorageScratch::default();
 
         // Combined BCPack + swizzle fails closed with E_INVALIDARG.
         let mut bcpack_swizzle = dummy_mem_req(
@@ -3657,7 +3816,7 @@ mod tests {
             src.len() as u32,
         );
         assert_eq!(
-            execute_request_xbox(&mut bcpack_swizzle),
+            execute_request_xbox(&mut bcpack_swizzle, &mut scratch),
             DStorageRequestResult::err(E_INVALIDARG, "bcpack_combined_unsupported", 3)
         );
 
@@ -3670,7 +3829,7 @@ mod tests {
             src.len() as u32,
         );
         assert_eq!(
-            execute_request_xbox(&mut bcpack_missing),
+            execute_request_xbox(&mut bcpack_missing, &mut scratch),
             DStorageRequestResult::err(E_NOTIMPL, "bcpack_missing_tables", 3)
         );
 
@@ -3683,7 +3842,7 @@ mod tests {
             src.len() as u32,
         );
         assert_eq!(
-            execute_request_xbox(&mut swizzle),
+            execute_request_xbox(&mut swizzle, &mut scratch),
             DStorageRequestResult::err(E_NOTIMPL, "swizzle_unsupported", 7)
         );
 
@@ -3739,7 +3898,7 @@ mod tests {
             16,
         );
         assert_eq!(
-            execute_request_xbox(&mut too_large),
+            execute_request_xbox(&mut too_large, &mut scratch),
             DStorageRequestResult::err(
                 E_INVALIDARG,
                 "size_too_large",
@@ -3755,7 +3914,7 @@ mod tests {
             12,
         );
         assert_eq!(
-            execute_request_xbox(&mut zero_dst),
+            execute_request_xbox(&mut zero_dst, &mut scratch),
             DStorageRequestResult::err(E_INVALIDARG, "zero_dst_nonzero_src", 12)
         );
 
@@ -3767,7 +3926,7 @@ mod tests {
             16,
         );
         assert_eq!(
-            execute_request_xbox(&mut src_gt_dst),
+            execute_request_xbox(&mut src_gt_dst, &mut scratch),
             DStorageRequestResult::err(E_INVALIDARG, "src_gt_dst", 16)
         );
 
@@ -3779,7 +3938,7 @@ mod tests {
             16,
         );
         assert_eq!(
-            execute_request_xbox(&mut null_dst),
+            execute_request_xbox(&mut null_dst, &mut scratch),
             DStorageRequestResult::err(E_POINTER, "null_dst_ptr", 0)
         );
 
@@ -3791,7 +3950,7 @@ mod tests {
             16,
         );
         assert_eq!(
-            execute_request_xbox(&mut null_src),
+            execute_request_xbox(&mut null_src, &mut scratch),
             DStorageRequestResult::err(E_POINTER, "null_src_ptr", 16)
         );
 
@@ -3804,7 +3963,7 @@ mod tests {
             16,
         );
         assert_eq!(
-            execute_request_xbox(&mut bad_zlib),
+            execute_request_xbox(&mut bad_zlib, &mut scratch),
             DStorageRequestResult::err(E_FAIL, "zlib_decompress_failed", 16)
         );
 
@@ -3835,7 +3994,7 @@ mod tests {
             bcpack_tables: None,
         };
         assert_eq!(
-            execute_request_xbox(&mut bad_dst_pfn),
+            execute_request_xbox(&mut bad_dst_pfn, &mut scratch),
             DStorageRequestResult::err(E_INVALIDARG, "dst_invalid_pfn", 0xBAD0_0010)
         );
 
@@ -3844,7 +4003,7 @@ mod tests {
             ..bad_dst_pfn
         };
         assert_eq!(
-            execute_request_xbox(&mut dst_oob),
+            execute_request_xbox(&mut dst_oob, &mut scratch),
             DStorageRequestResult::err(E_INVALIDARG, "dst_out_of_bounds", 0)
         );
 
@@ -3891,7 +4050,7 @@ mod tests {
             bcpack_tables: None,
         };
         assert_eq!(
-            execute_request_xbox(&mut closed_req),
+            execute_request_xbox(&mut closed_req, &mut scratch),
             DStorageRequestResult::err(E_INVALIDARG, "src_file_closed", 0)
         );
         file_obj.closed.store(false, Ordering::Release);
@@ -3908,7 +4067,7 @@ mod tests {
             ..closed_req
         };
         assert_eq!(
-            execute_request_xbox(&mut eof_req),
+            execute_request_xbox(&mut eof_req, &mut scratch),
             DStorageRequestResult::err(E_HANDLE_EOF, "src_eof", 16)
         );
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -5375,5 +5534,468 @@ mod tests {
         // Subsequent keys stay saturated without growing the set.
         assert!(tracker.record(50));
         assert_eq!(tracker.count_and_saturated(), (3, true));
+    }
+
+    #[test]
+    fn queue_submit_parallel_segments_preserve_outputs_barriers_and_first_failure() {
+        use std::io::Write;
+
+        let _guard = lock_and_reset_telemetry_for_test();
+        let _tables_guard = BcPackTablesGuard;
+        let (table_set, fixtures) = build_synthetic_bcpack_fixture();
+        set_bcpack_tables(Some(Arc::new(table_set)));
+
+        // Prepare temporary VFS file for file-source requests (uncompressed + zlib).
+        static PARALLEL_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "nyxia-dstorage-parallel-{}-{}",
+            std::process::id(),
+            PARALLEL_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let file_plain: Vec<u8> = (0..16_384).map(|i| (i * 31 + 7) as u8).collect();
+        let mut zlib_enc =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        let zlib_plain: Vec<u8> = (0..32_768).map(|i| ((i / 16) ^ (i * 3)) as u8).collect();
+        zlib_enc.write_all(&zlib_plain).unwrap();
+        let zlib_compressed = zlib_enc.finish().unwrap();
+
+        let mut file_blob = Vec::with_capacity(file_plain.len() + zlib_compressed.len());
+        file_blob.extend_from_slice(&file_plain);
+        file_blob.extend_from_slice(&zlib_compressed);
+        std::fs::write(temp_dir.join("bundle.bin"), &file_blob).unwrap();
+
+        let vfs: Arc<dyn TitleVfs> = Arc::new(nyxia_vfs::LooseDirVfs::open(&temp_dir).unwrap());
+        let ctx = KernelContext::new(
+            Arc::clone(&vfs),
+            Arc::from(nyxia_os::default_memory()),
+            Arc::from(nyxia_os::default_clock()),
+        );
+        let _kguard = KernelContext::enter(&ctx);
+
+        let file_handle = vfs.open("bundle.bin").unwrap();
+        let file_ptr = Box::into_raw(Box::new(DStorageFileObject {
+            lp_vtbl: dstorage_file_vtbl(),
+            refcount: AtomicU32::new(1),
+            vfs: Arc::clone(&vfs),
+            handle: file_handle,
+            file_size: file_blob.len() as u64,
+            closed: AtomicBool::new(false),
+        })) as *mut c_void;
+
+        // Allocate physical pages for physical-destination zlib & BCPack requests.
+        let mut num_pages = 2u64;
+        let mut pfns = [0u64; 2];
+        assert_eq!(
+            unsafe {
+                crate::gamecore::win64_xmem_allocate_physical_pages(
+                    0,
+                    &mut num_pages,
+                    pfns.as_mut_ptr(),
+                )
+            },
+            1
+        );
+        let pfn0_arr = [pfns[0] as usize];
+        let pfn1_arr = [pfns[1] as usize];
+
+        let queue_ptr = Box::into_raw(Box::new(DStorageQueueObject {
+            lp_vtbl: dstorage_queue_x2_vtbl() as *const IDStorageQueueX2Vtbl as *const c_void,
+            refcount: AtomicU32::new(1),
+            flavor: QueueFlavor::Xbox1,
+            desc: DStorageQueueDesc::default(),
+            options: 0,
+            closed: AtomicBool::new(false),
+            pending: Mutex::new(Vec::new()),
+            error_state: Mutex::new(QueueErrorState::default()),
+        })) as *mut c_void;
+        let status_ptr = Box::into_raw(Box::new(DStorageStatusArrayObject {
+            lp_vtbl: dstorage_status_array_vtbl(),
+            refcount: AtomicU32::new(1),
+            entries: Mutex::new(vec![
+                StatusEntry {
+                    complete: false,
+                    hresult: S_OK,
+                };
+                4
+            ]),
+        })) as *mut c_void;
+
+        let ev0 = ctx.create_event(true, false);
+        let ev1 = ctx.create_event(true, false);
+        let (fence0, fence0_log) = make_mock_fence(&MOCK_FENCE_VTBL, S_OK, None);
+        let (fence1, fence1_log) = make_mock_fence(&MOCK_FENCE_VTBL, S_OK, None);
+
+        // Segment 0: 8 mixed OK requests (file plain, mem plain, file zlib virt, mem zlib virt,
+        // mem zlib phys, bcpack bc1 virt, bcpack bc3 phys, repeated smaller zlib to test scratch reuse).
+        let mem_plain: Vec<u8> = (0..4096).map(|i| (i * 17 + 3) as u8).collect();
+        let mut dst_file_plain = vec![0xEEu8; file_plain.len()];
+        let mut dst_mem_plain = vec![0xEEu8; mem_plain.len()];
+        let mut dst_file_zlib = vec![0xEEu8; zlib_plain.len()];
+        let mut dst_mem_zlib = vec![0xEEu8; zlib_plain.len()];
+        let mut small_enc =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        let small_plain: Vec<u8> = (0..512).map(|i| (i ^ 0x5A) as u8).collect();
+        small_enc.write_all(&small_plain).unwrap();
+        let small_compressed = small_enc.finish().unwrap();
+        let mut dst_small_zlib = vec![0xEEu8; small_plain.len()];
+
+        let BcPackFixtureCase {
+            mode: bc1_mode,
+            src: bc1_src,
+            expected: bc1_exp,
+        } = &fixtures[0];
+        let BcPackFixtureCase {
+            mode: bc3_mode,
+            src: bc3_src,
+            expected: bc3_exp,
+        } = &fixtures[1];
+        let mut dst_bc1_virt = vec![0xCCu8; bc1_exp.len()];
+
+        // Segment 1: 1 OK + 2 failing requests (distinct tags/HRESULTs) -> verifies deterministic
+        // original-index `first_failure` recording even when executed in parallel.
+        let mut dst_seg1_ok = vec![0xDDu8; mem_plain.len()];
+        let mut dst_fail_a = vec![0xCCu8; 16];
+        let mut dst_fail_b = vec![0xCCu8; 16];
+        let bad_zlib = [0x78u8, 0x9Cu8, 0xFF, 0xFF, 0xFF, 0xFF];
+
+        // Segment 2: 2 OK requests after the failing segment -> verifies `batch_hr` reset at Status[1]!
+        let mut dst_seg2_a = vec![0xBBu8; mem_plain.len()];
+        let mut dst_seg2_b = vec![0xBBu8; small_plain.len()];
+
+        unsafe {
+            // Segment 0
+            queue_enqueue_request_xbox(
+                queue_ptr,
+                &DStorageRequestXbox {
+                    options: DStorageRequestOptionsXbox::new(0, false, 0, 0, false, false),
+                    destination: DStorageRequestDestinationXbox {
+                        destination: dst_file_plain.as_mut_ptr() as *mut c_void,
+                    },
+                    destination_size: dst_file_plain.len() as u32,
+                    source: DStorageRequestSourceXbox {
+                        file: DStorageRequestSourceFileXbox {
+                            file: file_ptr,
+                            file_offset: 0,
+                        },
+                    },
+                    source_size: file_plain.len() as u32,
+                    intermediate_size: 0,
+                    cancellation_tag: 0x100,
+                    name: std::ptr::null(),
+                },
+            );
+            queue_enqueue_request_xbox(
+                queue_ptr,
+                &DStorageRequestXbox {
+                    options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+                    destination: DStorageRequestDestinationXbox {
+                        destination: dst_mem_plain.as_mut_ptr() as *mut c_void,
+                    },
+                    destination_size: dst_mem_plain.len() as u32,
+                    source: DStorageRequestSourceXbox {
+                        source: mem_plain.as_ptr() as *const c_void,
+                    },
+                    source_size: mem_plain.len() as u32,
+                    intermediate_size: 0,
+                    cancellation_tag: 0x101,
+                    name: std::ptr::null(),
+                },
+            );
+            queue_enqueue_request_xbox(
+                queue_ptr,
+                &DStorageRequestXbox {
+                    options: DStorageRequestOptionsXbox::new(0, true, 0, 0, false, false),
+                    destination: DStorageRequestDestinationXbox {
+                        destination: dst_file_zlib.as_mut_ptr() as *mut c_void,
+                    },
+                    destination_size: dst_file_zlib.len() as u32,
+                    source: DStorageRequestSourceXbox {
+                        file: DStorageRequestSourceFileXbox {
+                            file: file_ptr,
+                            file_offset: file_plain.len() as u64,
+                        },
+                    },
+                    source_size: zlib_compressed.len() as u32,
+                    intermediate_size: 0,
+                    cancellation_tag: 0x102,
+                    name: std::ptr::null(),
+                },
+            );
+            queue_enqueue_request_xbox(
+                queue_ptr,
+                &DStorageRequestXbox {
+                    options: DStorageRequestOptionsXbox::new(1, true, 0, 0, false, false),
+                    destination: DStorageRequestDestinationXbox {
+                        destination: dst_mem_zlib.as_mut_ptr() as *mut c_void,
+                    },
+                    destination_size: dst_mem_zlib.len() as u32,
+                    source: DStorageRequestSourceXbox {
+                        source: zlib_compressed.as_ptr() as *const c_void,
+                    },
+                    source_size: zlib_compressed.len() as u32,
+                    intermediate_size: 0,
+                    cancellation_tag: 0x103,
+                    name: std::ptr::null(),
+                },
+            );
+            queue_enqueue_request_xbox(
+                queue_ptr,
+                &DStorageRequestXbox {
+                    options: DStorageRequestOptionsXbox::new(1, true, 0, 0, true, false),
+                    destination: DStorageRequestDestinationXbox {
+                        pages: DStorageRequestDestinationPagesXbox {
+                            destination_page_array: pfn0_arr.as_ptr(),
+                            destination_page_offset: 0,
+                        },
+                    },
+                    destination_size: zlib_plain.len() as u32,
+                    source: DStorageRequestSourceXbox {
+                        source: zlib_compressed.as_ptr() as *const c_void,
+                    },
+                    source_size: zlib_compressed.len() as u32,
+                    intermediate_size: 0,
+                    cancellation_tag: 0x104,
+                    name: std::ptr::null(),
+                },
+            );
+            queue_enqueue_request_xbox(
+                queue_ptr,
+                &DStorageRequestXbox {
+                    options: DStorageRequestOptionsXbox::new(
+                        1,
+                        false,
+                        u32::from(bc1_mode.as_raw()),
+                        0,
+                        false,
+                        false,
+                    ),
+                    destination: DStorageRequestDestinationXbox {
+                        destination: dst_bc1_virt.as_mut_ptr() as *mut c_void,
+                    },
+                    destination_size: dst_bc1_virt.len() as u32,
+                    source: DStorageRequestSourceXbox {
+                        source: bc1_src.as_ptr() as *const c_void,
+                    },
+                    source_size: bc1_src.len() as u32,
+                    intermediate_size: 0,
+                    cancellation_tag: 0x105,
+                    name: std::ptr::null(),
+                },
+            );
+            queue_enqueue_request_xbox(
+                queue_ptr,
+                &DStorageRequestXbox {
+                    options: DStorageRequestOptionsXbox::new(
+                        1,
+                        false,
+                        u32::from(bc3_mode.as_raw()),
+                        0,
+                        true,
+                        false,
+                    ),
+                    destination: DStorageRequestDestinationXbox {
+                        pages: DStorageRequestDestinationPagesXbox {
+                            destination_page_array: pfn1_arr.as_ptr(),
+                            destination_page_offset: 0,
+                        },
+                    },
+                    destination_size: bc3_exp.len() as u32,
+                    source: DStorageRequestSourceXbox {
+                        source: bc3_src.as_ptr() as *const c_void,
+                    },
+                    source_size: bc3_src.len() as u32,
+                    intermediate_size: 0,
+                    cancellation_tag: 0x106,
+                    name: std::ptr::null(),
+                },
+            );
+            queue_enqueue_request_xbox(
+                queue_ptr,
+                &DStorageRequestXbox {
+                    options: DStorageRequestOptionsXbox::new(1, true, 0, 0, false, false),
+                    destination: DStorageRequestDestinationXbox {
+                        destination: dst_small_zlib.as_mut_ptr() as *mut c_void,
+                    },
+                    destination_size: dst_small_zlib.len() as u32,
+                    source: DStorageRequestSourceXbox {
+                        source: small_compressed.as_ptr() as *const c_void,
+                    },
+                    source_size: small_compressed.len() as u32,
+                    intermediate_size: 0,
+                    cancellation_tag: 0x107,
+                    name: std::ptr::null(),
+                },
+            );
+            queue_enqueue_status(queue_ptr, status_ptr, 0);
+            queue_enqueue_set_event(queue_ptr, ev0 as usize as *mut c_void);
+            queue_enqueue_signal(queue_ptr, fence0, 11);
+
+            // Segment 1 (failure A is index 1 -> E_INVALIDARG / tag 0x201; failure B is index 2 -> E_FAIL / tag 0x202)
+            queue_enqueue_request_xbox(
+                queue_ptr,
+                &DStorageRequestXbox {
+                    options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+                    destination: DStorageRequestDestinationXbox {
+                        destination: dst_seg1_ok.as_mut_ptr() as *mut c_void,
+                    },
+                    destination_size: dst_seg1_ok.len() as u32,
+                    source: DStorageRequestSourceXbox {
+                        source: mem_plain.as_ptr() as *const c_void,
+                    },
+                    source_size: mem_plain.len() as u32,
+                    intermediate_size: 0,
+                    cancellation_tag: 0x200,
+                    name: std::ptr::null(),
+                },
+            );
+            queue_enqueue_request_xbox(
+                queue_ptr,
+                &DStorageRequestXbox {
+                    // src_len > dst_len without compression -> E_INVALIDARG
+                    options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+                    destination: DStorageRequestDestinationXbox {
+                        destination: dst_fail_a.as_mut_ptr() as *mut c_void,
+                    },
+                    destination_size: 16,
+                    source: DStorageRequestSourceXbox {
+                        source: mem_plain.as_ptr() as *const c_void,
+                    },
+                    source_size: 64,
+                    intermediate_size: 0,
+                    cancellation_tag: 0x201,
+                    name: std::ptr::null(),
+                },
+            );
+            queue_enqueue_request_xbox(
+                queue_ptr,
+                &DStorageRequestXbox {
+                    // corrupt zlib -> E_FAIL
+                    options: DStorageRequestOptionsXbox::new(1, true, 0, 0, false, false),
+                    destination: DStorageRequestDestinationXbox {
+                        destination: dst_fail_b.as_mut_ptr() as *mut c_void,
+                    },
+                    destination_size: 16,
+                    source: DStorageRequestSourceXbox {
+                        source: bad_zlib.as_ptr() as *const c_void,
+                    },
+                    source_size: bad_zlib.len() as u32,
+                    intermediate_size: 0,
+                    cancellation_tag: 0x202,
+                    name: std::ptr::null(),
+                },
+            );
+            queue_enqueue_status(queue_ptr, status_ptr, 1);
+            queue_enqueue_set_event(queue_ptr, ev1 as usize as *mut c_void);
+            queue_enqueue_signal(queue_ptr, fence1, 22);
+
+            // Segment 2 (all OK after status[1] resets batch_hr)
+            queue_enqueue_request_xbox(
+                queue_ptr,
+                &DStorageRequestXbox {
+                    options: DStorageRequestOptionsXbox::new(1, false, 0, 0, false, false),
+                    destination: DStorageRequestDestinationXbox {
+                        destination: dst_seg2_a.as_mut_ptr() as *mut c_void,
+                    },
+                    destination_size: dst_seg2_a.len() as u32,
+                    source: DStorageRequestSourceXbox {
+                        source: mem_plain.as_ptr() as *const c_void,
+                    },
+                    source_size: mem_plain.len() as u32,
+                    intermediate_size: 0,
+                    cancellation_tag: 0x300,
+                    name: std::ptr::null(),
+                },
+            );
+            queue_enqueue_request_xbox(
+                queue_ptr,
+                &DStorageRequestXbox {
+                    options: DStorageRequestOptionsXbox::new(1, true, 0, 0, false, false),
+                    destination: DStorageRequestDestinationXbox {
+                        destination: dst_seg2_b.as_mut_ptr() as *mut c_void,
+                    },
+                    destination_size: dst_seg2_b.len() as u32,
+                    source: DStorageRequestSourceXbox {
+                        source: small_compressed.as_ptr() as *const c_void,
+                    },
+                    source_size: small_compressed.len() as u32,
+                    intermediate_size: 0,
+                    cancellation_tag: 0x301,
+                    name: std::ptr::null(),
+                },
+            );
+            queue_enqueue_status(queue_ptr, status_ptr, 2);
+
+            queue_submit(queue_ptr);
+
+            assert!(status_is_complete(status_ptr, 0));
+            assert_eq!(status_get_hresult(status_ptr, 0), S_OK);
+            assert!(status_is_complete(status_ptr, 1));
+            assert_eq!(status_get_hresult(status_ptr, 1), E_INVALIDARG);
+            assert!(status_is_complete(status_ptr, 2));
+            assert_eq!(status_get_hresult(status_ptr, 2), S_OK);
+        }
+
+        // Verify exact bit-for-bit outputs across all segments.
+        assert_eq!(dst_file_plain, file_plain);
+        assert_eq!(dst_mem_plain, mem_plain);
+        assert_eq!(dst_file_zlib, zlib_plain);
+        assert_eq!(dst_mem_zlib, zlib_plain);
+        assert_eq!(dst_small_zlib, small_plain);
+        assert_eq!(&dst_bc1_virt, bc1_exp);
+        assert_eq!(dst_seg1_ok, mem_plain);
+        assert!(dst_fail_a.iter().all(|&b| b == 0xCC));
+        assert!(dst_fail_b.iter().all(|&b| b == 0xCC));
+        assert_eq!(dst_seg2_a, mem_plain);
+        assert_eq!(dst_seg2_b, small_plain);
+
+        let mut phys_zlib = vec![0u8; zlib_plain.len()];
+        read_physical_pages(&[pfns[0]], 0, &mut phys_zlib).unwrap();
+        assert_eq!(phys_zlib, zlib_plain);
+        let mut phys_bc3 = vec![0u8; bc3_exp.len()];
+        read_physical_pages(&[pfns[1]], 0, &mut phys_bc3).unwrap();
+        assert_eq!(&phys_bc3, bc3_exp);
+
+        // Verify first_failure reflects original index order (0x201 / E_INVALIDARG).
+        let mut rec = DStorageErrorRecord::default();
+        unsafe { queue_retrieve_error_record(queue_ptr, &mut rec) };
+        assert_eq!(rec.failure_count, 2);
+        assert_eq!(rec.first_failure_hresult, E_INVALIDARG);
+        assert_eq!(rec.failed_request_tag, 0x201);
+
+        // Verify barrier events and fences were signaled.
+        assert_eq!(
+            ctx.wait_for_single_object(ev0, 0),
+            crate::kernel::WAIT_OBJECT_0
+        );
+        assert_eq!(
+            ctx.wait_for_single_object(ev1, 0),
+            crate::kernel::WAIT_OBJECT_0
+        );
+        assert_eq!(fence0_log.signals(), vec![11]);
+        assert_eq!(fence1_log.signals(), vec![22]);
+
+        let snap = dstorage_telemetry_snapshot();
+        assert_eq!(snap.status_completed_ok, 2);
+        assert_eq!(snap.status_completed_err, 1);
+        assert_eq!(snap.event_signaled, 2);
+        assert_eq!(snap.signal_signaled, 2);
+
+        let _ = ctx.close_handle(ev0);
+        let _ = ctx.close_handle(ev1);
+        unsafe {
+            assert_eq!(queue_release(queue_ptr), 0);
+            assert_eq!(status_release(status_ptr), 0);
+            assert_eq!(mock_fence_release(fence0), 0);
+            assert_eq!(mock_fence_release(fence1), 0);
+            assert_eq!(file_release(file_ptr), 0);
+            assert_eq!(
+                crate::gamecore::win64_xmem_free_physical_pages(2, pfns.as_ptr()),
+                1
+            );
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

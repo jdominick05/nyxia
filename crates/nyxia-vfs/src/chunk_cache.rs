@@ -14,7 +14,33 @@ pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 384 * 1024 * 1024;
 pub const MAX_ENV_CHUNK_CACHE_MB: usize = 4096;
 
 const CHUNK_CACHE_MB_ENV: &str = "NYXIA_VFS_CHUNK_CACHE_MB";
+const FAST_READ_ENV: &str = "NYXIA_VFS_FAST_READ";
 const BYTES_PER_MIB: u64 = 1024 * 1024;
+
+/// Parse an optional `NYXIA_VFS_FAST_READ` value indicating whether cache-miss
+/// reads on the live runtime `.szvd` mount may skip per-chunk BLAKE3 digest
+/// re-verification.
+///
+/// Returns `true` only for ASCII case-insensitive `"1"`, `"true"`, `"yes"`, or
+/// `"on"` (after trimming whitespace). All other values — including unset, empty,
+/// `"0"`, and `"false"` — return `false` (strict verification enabled).
+#[must_use]
+pub fn parse_fast_read_env(value: Option<&OsStr>) -> bool {
+    let Some(text) = value.and_then(OsStr::to_str) else {
+        return false;
+    };
+    matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Return whether opt-in `.szvd` fast-read mode is requested via
+/// `NYXIA_VFS_FAST_READ` (default `false`).
+#[must_use]
+pub fn default_fast_read() -> bool {
+    parse_fast_read_env(std::env::var_os(FAST_READ_ENV).as_deref())
+}
 
 /// Parse an optional `NYXIA_VFS_CHUNK_CACHE_MB` value into a cache byte budget.
 ///
@@ -818,5 +844,22 @@ mod tests {
         };
         #[cfg(any(windows, unix))]
         assert_eq!(parse_chunk_cache_bytes_env(Some(invalid.as_os_str())), None);
+    }
+
+    #[test]
+    fn parse_fast_read_env_accepts_only_explicit_truthy_values() {
+        assert!(!parse_fast_read_env(None));
+        for truthy in ["1", "true", "TRUE", "True", "yes", "YES", "on", "  on \n"] {
+            assert!(
+                parse_fast_read_env(Some(OsStr::new(truthy))),
+                "expected truthy for {truthy:?}"
+            );
+        }
+        for falsy in ["", "   ", "0", "false", "no", "off", "2", "true1", "maybe"] {
+            assert!(
+                !parse_fast_read_env(Some(OsStr::new(falsy))),
+                "expected falsy for {falsy:?}"
+            );
+        }
     }
 }

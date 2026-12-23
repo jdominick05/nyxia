@@ -1,6 +1,7 @@
 //! Clean-room Win32 Threadpool (`kernel32` / `kernelbase`) HLE.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
@@ -123,6 +124,162 @@ struct WaitState {
     cv: Condvar,
 }
 
+struct WorkJob {
+    state: Arc<WorkState>,
+    generation: u64,
+    parent_ctx: Option<Arc<KernelContext>>,
+    catch_faults: bool,
+}
+
+const MAX_WORK_QUEUE_LEN: usize = 4096;
+const WORK_POOL_STACK_BYTES: usize = 2 * 1024 * 1024;
+
+thread_local! {
+    static IS_TP_WORK_POOL_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+struct WorkPoolInner {
+    queue: VecDeque<WorkJob>,
+    spawned_workers: usize,
+    idle_workers: usize,
+    max_workers: usize,
+}
+
+struct WorkPool {
+    inner: Mutex<WorkPoolInner>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+struct WorkerExitGuard {
+    pool: &'static WorkPool,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let mut inner = self.pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.spawned_workers = inner.spawned_workers.saturating_sub(1);
+    }
+}
+
+fn default_work_pool_max_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(4, 16)
+}
+
+static WORK_POOL: LazyLock<WorkPool> = LazyLock::new(|| WorkPool {
+    inner: Mutex::new(WorkPoolInner {
+        queue: VecDeque::new(),
+        spawned_workers: 0,
+        idle_workers: 0,
+        max_workers: default_work_pool_max_workers(),
+    }),
+    not_empty: Condvar::new(),
+    not_full: Condvar::new(),
+});
+
+fn run_work_job(job: WorkJob) {
+    let WorkJob {
+        state,
+        generation,
+        parent_ctx,
+        catch_faults,
+    } = job;
+    let _in_flight = InFlightGuard {
+        in_flight: &state.in_flight,
+        cv: &state.cv,
+    };
+    if !state.cancelled.load(Ordering::Acquire)
+        && state.generation.load(Ordering::Acquire) == generation
+        && crate::error::may_invoke_guest_callback(state.callback)
+    {
+        let mut worker_ctx = enter_tp_worker_ctx(parent_ctx.as_ref(), catch_faults);
+        // SAFETY: `state.callback` is a guest `PTP_WORK_CALLBACK`.
+        let cb: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, usize, usize)) =
+            unsafe { std::mem::transmute(state.callback) };
+        let _ = invoke_tp_callback(
+            parent_ctx.as_ref(),
+            worker_ctx.as_mut(),
+            catch_faults,
+            true,
+            "Threadpool work callback",
+            || unsafe { cb(0, state.context, state.handle) },
+        );
+    }
+    // Drop `parent_ctx` before `_in_flight` so callers returning from
+    // `WaitForThreadpoolWorkCallbacks` do not observe an extra live ref.
+    drop(parent_ctx);
+}
+
+fn work_pool_worker_loop(pool: &'static WorkPool) {
+    IS_TP_WORK_POOL_THREAD.with(|flag| flag.set(true));
+    let _exit_guard = WorkerExitGuard { pool };
+    loop {
+        let job = {
+            let mut inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.idle_workers += 1;
+            let job = loop {
+                if let Some(job) = inner.queue.pop_front() {
+                    break job;
+                }
+                inner = pool
+                    .not_empty
+                    .wait(inner)
+                    .unwrap_or_else(|e| e.into_inner());
+            };
+            inner.idle_workers = inner.idle_workers.saturating_sub(1);
+            if inner.queue.len() < MAX_WORK_QUEUE_LEN {
+                pool.not_full.notify_one();
+            }
+            job
+        };
+        run_work_job(job);
+    }
+}
+
+fn enqueue_work_job(pool: &'static WorkPool, job: WorkJob) {
+    let is_pool_worker = IS_TP_WORK_POOL_THREAD.with(Cell::get);
+    let should_spawn = {
+        let mut inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_pool_worker {
+            while inner.queue.len() >= MAX_WORK_QUEUE_LEN {
+                inner = pool.not_full.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        inner.queue.push_back(job);
+        let spawn =
+            inner.queue.len() > inner.idle_workers && inner.spawned_workers < inner.max_workers;
+        if spawn {
+            inner.spawned_workers += 1;
+        }
+        pool.not_empty.notify_one();
+        spawn
+    };
+
+    if should_spawn {
+        let spawned = std::thread::Builder::new()
+            .name("nyxia-tp-work".to_string())
+            .stack_size(WORK_POOL_STACK_BYTES)
+            .spawn(move || work_pool_worker_loop(pool));
+        if spawned.is_err() {
+            let fallback_job = {
+                let mut inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.spawned_workers = inner.spawned_workers.saturating_sub(1);
+                if inner.spawned_workers == 0 {
+                    inner.queue.pop_front()
+                } else {
+                    None
+                }
+            };
+            if let Some(job) = fallback_job {
+                run_work_job(job);
+            }
+        }
+    }
+}
+
 static NEXT_TP_HANDLE: AtomicUsize = AtomicUsize::new(0x5450_0001);
 static WORK_TABLE: LazyLock<Mutex<HashMap<usize, Arc<WorkState>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -227,29 +384,15 @@ pub extern "win64" fn win64_submit_threadpool_work(pwk: usize) {
     let catch_faults = parent_ctx
         .as_deref()
         .is_some_and(KernelContext::should_catch_worker_faults);
-    std::thread::spawn(move || {
-        let _in_flight = InFlightGuard {
-            in_flight: &state.in_flight,
-            cv: &state.cv,
-        };
-        if !state.cancelled.load(Ordering::Acquire)
-            && state.generation.load(Ordering::Acquire) == generation
-            && crate::error::may_invoke_guest_callback(state.callback)
-        {
-            let mut worker_ctx = enter_tp_worker_ctx(parent_ctx.as_ref(), catch_faults);
-            // SAFETY: `state.callback` is a guest `PTP_WORK_CALLBACK`.
-            let cb: nyxia_guest_fn_ptr!(unsafe extern "win64" fn(usize, usize, usize)) =
-                unsafe { std::mem::transmute(state.callback) };
-            let _ = invoke_tp_callback(
-                parent_ctx.as_ref(),
-                worker_ctx.as_mut(),
-                catch_faults,
-                true,
-                "Threadpool work callback",
-                || unsafe { cb(0, state.context, state.handle) },
-            );
-        }
-    });
+    enqueue_work_job(
+        &WORK_POOL,
+        WorkJob {
+            state,
+            generation,
+            parent_ctx,
+            catch_faults,
+        },
+    );
 }
 }
 
@@ -758,5 +901,160 @@ pub fn register_threadpool_exports(registry: &mut ExportRegistry) {
 
     for (name, addr) in fns {
         registry.register_fn("kernelbase", name, addr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::mpsc;
+
+    fn wait_with_timeout<F: FnOnce() + Send + 'static>(timeout: Duration, wait_fn: F) -> bool {
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            wait_fn();
+            let _ = tx.send(());
+        });
+        let completed = rx.recv_timeout(timeout).is_ok();
+        if completed {
+            let _ = handle.join();
+        }
+        completed
+    }
+
+    #[test]
+    fn pooled_work_reuses_workers_across_500_items_and_cancels_while_queued() {
+        struct StressState {
+            executed: AtomicUsize,
+            tids: Mutex<HashSet<u64>>,
+        }
+
+        nyxia_guest_fn! {
+            unsafe extern "win64" fn stress_cb(_inst: usize, ctx: usize, _work: usize) {
+                let state = unsafe { &*(ctx as *const StressState) };
+                state.executed.fetch_add(1, Ordering::Relaxed);
+                let tid = nyxia_os::current_thread_id();
+                state
+                    .tids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(tid);
+            }
+        }
+
+        let stress = Box::new(StressState {
+            executed: AtomicUsize::new(0),
+            tids: Mutex::new(HashSet::new()),
+        });
+        let ctx_ptr = (&*stress) as *const StressState as usize;
+        let work = win64_create_threadpool_work(
+            stress_cb as *const () as usize,
+            ctx_ptr,
+            std::ptr::null(),
+        );
+        assert_ne!(work, 0);
+
+        for _ in 0..500 {
+            win64_submit_threadpool_work(work);
+        }
+
+        assert!(
+            wait_with_timeout(Duration::from_secs(10), move || {
+                win64_wait_for_threadpool_work_callbacks(work, 0);
+            }),
+            "WaitForThreadpoolWorkCallbacks timed out on 500-item stress batch"
+        );
+        assert_eq!(stress.executed.load(Ordering::Acquire), 500);
+        let unique_tids = stress.tids.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let max_workers = WORK_POOL
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_workers;
+        assert!(
+            unique_tids >= 1 && unique_tids <= max_workers,
+            "expected pooled worker reuse (1..={max_workers}), saw {unique_tids} unique tids"
+        );
+
+        // Cancellation while queued: block all pool workers briefly with a gate,
+        // enqueue pending callbacks, then call WaitForThreadpoolWorkCallbacks(pwk, 1).
+        struct GateState {
+            started: AtomicUsize,
+            gate: Mutex<bool>,
+            gate_cv: Condvar,
+        }
+        nyxia_guest_fn! {
+            unsafe extern "win64" fn gate_cb(_inst: usize, ctx: usize, _work: usize) {
+                let g = unsafe { &*(ctx as *const GateState) };
+                g.started.fetch_add(1, Ordering::AcqRel);
+                let mut open = g.gate.lock().unwrap_or_else(|e| e.into_inner());
+                while !*open {
+                    open = g.gate_cv.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        let gate = Arc::new(GateState {
+            started: AtomicUsize::new(0),
+            gate: Mutex::new(false),
+            gate_cv: Condvar::new(),
+        });
+        let gate_work = win64_create_threadpool_work(
+            gate_cb as *const () as usize,
+            Arc::as_ptr(&gate) as usize,
+            std::ptr::null(),
+        );
+        for _ in 0..max_workers {
+            win64_submit_threadpool_work(gate_work);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while gate.started.load(Ordering::Acquire) < max_workers && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(gate.started.load(Ordering::Acquire), max_workers);
+
+        let cancel_hits = Box::new(AtomicUsize::new(0));
+        nyxia_guest_fn! {
+            unsafe extern "win64" fn cancel_cb(_inst: usize, ctx: usize, _work: usize) {
+                let counter = unsafe { &*(ctx as *const AtomicUsize) };
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let cancel_work = win64_create_threadpool_work(
+            cancel_cb as *const () as usize,
+            (&*cancel_hits) as *const AtomicUsize as usize,
+            std::ptr::null(),
+        );
+        for _ in 0..32 {
+            win64_submit_threadpool_work(cancel_work);
+        }
+
+        let waiter = std::thread::spawn(move || {
+            win64_wait_for_threadpool_work_callbacks(cancel_work, 1);
+        });
+        // Give WaitForThreadpoolWorkCallbacks(cancel=1) a moment to flip cancelled/generation
+        // before releasing the gate so all 32 queued items observe cancellation at dequeue.
+        std::thread::sleep(Duration::from_millis(20));
+        {
+            let mut open = gate.gate.lock().unwrap_or_else(|e| e.into_inner());
+            *open = true;
+            gate.gate_cv.notify_all();
+        }
+        assert!(
+            wait_with_timeout(Duration::from_secs(5), move || {
+                waiter.join().unwrap();
+                win64_wait_for_threadpool_work_callbacks(gate_work, 0);
+            }),
+            "cancelled queued work or gate work failed to drain"
+        );
+        assert_eq!(
+            cancel_hits.load(Ordering::Acquire),
+            0,
+            "queued work item executed after cancel"
+        );
+
+        win64_close_threadpool_work(cancel_work);
+        win64_close_threadpool_work(gate_work);
+        win64_close_threadpool_work(work);
     }
 }
