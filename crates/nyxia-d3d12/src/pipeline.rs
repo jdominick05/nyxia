@@ -331,8 +331,10 @@ pub struct ComputeSpirvMeta {
     pub uses_unrooted_bda: bool,
     /// `true` when any function reachable from the `"main"` `GLCompute` entry point performs
     /// `OpBitcast` converting a non-`PhysicalStorageBuffer` value directly to a
-    /// `PhysicalStorageBuffer` (`5349`) pointer type (without `mubuf_bounds_helper`-style
-    /// `OpConvertUToPtr` bounds checking).
+    /// `PhysicalStorageBuffer` (`5349`) pointer type that is either not guarded by an exact
+    /// `#715` overflow-safe V# byte-size bounds check or whose derived pointer reaches a
+    /// mutating memory operation or untracked consumer (only `#715`-guarded read-only `OpLoad` /
+    /// `OpAtomicLoad` bitcasts are admitted on Xbox command lists).
     pub uses_unbounded_psb_bitcast: bool,
 }
 
@@ -896,8 +898,10 @@ struct SpirvPsbFlags {
 ///   type (`OpConvertUToPtr` or `OpBitcast`).
 /// - `uses_unbounded_psb_bitcast`: whether any function reachable from `entry_ids` executes
 ///   `OpBitcast` from a non-`PhysicalStorageBuffer` value to a `PhysicalStorageBuffer` pointer
-///   type that is not function-locally guarded by an exact `#715` overflow-safe V# byte-size
-///   bounds check correlated to the bitcast address.
+///   type that is either not function-locally guarded by an exact `#715` overflow-safe V#
+///   byte-size bounds check correlated to the bitcast address, or whose derived pointer reaches
+///   a mutating memory operation (`OpStore`, `OpCopyMemory*` destination, mutating `OpAtomic*`)
+///   or an untracked consumer (only proven read-only `OpLoad` / `OpAtomicLoad` uses are admitted).
 #[allow(clippy::too_many_arguments)]
 fn analyze_psb_in_entries(
     words: &[u32],
@@ -917,10 +921,16 @@ fn analyze_psb_in_entries(
     root_params: Option<&[RootParamMeta]>,
 ) -> SpirvPsbFlags {
     const OP_UNDEF: u32 = 1;
+    const OP_EXT_INST: u32 = 12;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_PARAMETER: u32 = 55;
+    const OP_FUNCTION_END: u32 = 56;
     const OP_FUNCTION_CALL: u32 = 57;
     const OP_VARIABLE: u32 = 59;
     const OP_LOAD: u32 = 61;
     const OP_STORE: u32 = 62;
+    const OP_COPY_MEMORY: u32 = 63;
+    const OP_COPY_MEMORY_SIZED: u32 = 64;
     const OP_ACCESS_CHAIN: u32 = 65;
     const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
     const OP_PTR_ACCESS_CHAIN: u32 = 67;
@@ -928,7 +938,11 @@ fn analyze_psb_in_entries(
     const OP_VECTOR_SHUFFLE: u32 = 79;
     const OP_COMPOSITE_CONSTRUCT: u32 = 80;
     const OP_COMPOSITE_EXTRACT: u32 = 81;
+    const OP_COMPOSITE_INSERT: u32 = 82;
     const OP_COPY_OBJECT: u32 = 83;
+    const OP_LINE: u32 = 8;
+    const OP_NOP: u32 = 0;
+    const OP_NO_LINE: u32 = 317;
     const OP_U_CONVERT: u32 = 113;
     const OP_S_CONVERT: u32 = 114;
     const OP_CONVERT_PTR_TO_U: u32 = 117;
@@ -946,8 +960,37 @@ fn analyze_psb_in_entries(
     const OP_BITWISE_XOR: u32 = 198;
     const OP_BITWISE_AND: u32 = 199;
     const OP_NOT: u32 = 200;
+    const OP_ATOMIC_LOAD: u32 = 227;
+    const OP_ATOMIC_STORE: u32 = 228;
+    const OP_ATOMIC_EXCHANGE: u32 = 229;
+    const OP_ATOMIC_COMPARE_EXCHANGE: u32 = 230;
+    const OP_ATOMIC_COMPARE_EXCHANGE_WEAK: u32 = 231;
+    const OP_ATOMIC_I_INCREMENT: u32 = 232;
+    const OP_ATOMIC_I_DECREMENT: u32 = 233;
+    const OP_ATOMIC_I_ADD: u32 = 234;
+    const OP_ATOMIC_I_SUB: u32 = 235;
+    const OP_ATOMIC_S_MIN: u32 = 236;
+    const OP_ATOMIC_U_MIN: u32 = 237;
+    const OP_ATOMIC_S_MAX: u32 = 238;
+    const OP_ATOMIC_U_MAX: u32 = 239;
+    const OP_ATOMIC_AND: u32 = 240;
+    const OP_ATOMIC_OR: u32 = 241;
+    const OP_ATOMIC_XOR: u32 = 242;
     const OP_PHI: u32 = 245;
+    const OP_LOOP_MERGE: u32 = 246;
+    const OP_SELECTION_MERGE: u32 = 247;
+    const OP_LABEL: u32 = 248;
+    const OP_BRANCH: u32 = 249;
+    const OP_BRANCH_CONDITIONAL: u32 = 250;
+    const OP_SWITCH: u32 = 251;
+    const OP_KILL: u32 = 252;
+    const OP_RETURN: u32 = 253;
     const OP_RETURN_VALUE: u32 = 254;
+    const OP_UNREACHABLE: u32 = 255;
+    const OP_LIFETIME_START: u32 = 256;
+    const OP_LIFETIME_STOP: u32 = 257;
+    const OP_ATOMIC_FLAG_TEST_AND_SET: u32 = 318;
+    const OP_ATOMIC_FLAG_CLEAR: u32 = 319;
     const OP_GROUP_NON_UNIFORM_BROADCAST: u32 = 337;
     const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u32 = 338;
     const OP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 345;
@@ -956,6 +999,11 @@ fn analyze_psb_in_entries(
     const OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN: u32 = 348;
     const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u32 = 365;
     const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u32 = 366;
+    const OP_TERMINATE_INVOCATION: u32 = 4416;
+    const OP_EXT_INST_WITH_FORWARD_REFS_KHR: u32 = 4433;
+    const OP_ATOMIC_F_MIN_EXT: u32 = 5614;
+    const OP_ATOMIC_F_MAX_EXT: u32 = 5615;
+    const OP_ATOMIC_F_ADD_EXT: u32 = 6035;
     const STORAGE_CLASS_FUNCTION: u32 = 7;
 
     if psb_ptr_types.is_empty() || funcs.is_empty() || entry_ids.is_empty() {
@@ -992,15 +1040,96 @@ fn analyze_psb_in_entries(
         cond: ClauseSet,
     }
 
+    /// Provenance of a value derived from a non-PSB -> `PhysicalStorageBuffer` `OpBitcast`
+    /// or a function parameter that might receive one.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct PsbTaint {
+        bitcast: bool,
+        params: u64,
+        overflow: bool,
+    }
+
+    impl PsbTaint {
+        const EMPTY: Self = Self {
+            bitcast: false,
+            params: 0,
+            overflow: false,
+        };
+        const BITCAST: Self = Self {
+            bitcast: true,
+            params: 0,
+            overflow: false,
+        };
+
+        #[inline]
+        fn param(idx: usize) -> Self {
+            if idx < 64 {
+                Self {
+                    bitcast: false,
+                    params: 1u64 << idx,
+                    overflow: false,
+                }
+            } else {
+                Self {
+                    bitcast: false,
+                    params: 0,
+                    overflow: true,
+                }
+            }
+        }
+
+        #[inline]
+        fn is_empty(self) -> bool {
+            !self.bitcast && self.params == 0 && !self.overflow
+        }
+
+        #[inline]
+        fn union(self, other: Self) -> Self {
+            Self {
+                bitcast: self.bitcast || other.bitcast,
+                params: self.params | other.params,
+                overflow: self.overflow || other.overflow,
+            }
+        }
+
+        fn instantiate(self, arg_taints: &[Self]) -> Self {
+            let mut out = if self.bitcast {
+                Self::BITCAST
+            } else {
+                Self::EMPTY
+            };
+            let mut mask = self.params;
+            while mask != 0 {
+                let p = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(&at) = arg_taints.get(p) {
+                    out = out.union(at);
+                }
+            }
+            if self.overflow {
+                for &at in arg_taints.iter().skip(64) {
+                    out = out.union(at);
+                }
+            }
+            out
+        }
+    }
+
     // Per-function summary computed to fixed-point over return origins, then propagated across
     // `OpFunctionCall` sinks:
     // - `unrooted`: function performs a direct unrooted PSB conversion.
+    // - `unguarded_psb_bitcast`: function performs a non-PSB -> PSB `OpBitcast` not guarded by
+    //   an exact `#715` bounds check.
+    // - `psb_write_sink`: bitcast/param taint reaching any mutating memory op or untracked sink.
+    // - `psb_taint_calls`: `(callee_id, arg_taints)` for interprocedural write-sink propagation.
     // - `param_sinks`: each sink requires caller arguments satisfying `cond`.
     // - `calls`: `(callee_id, arg_origins)` for interprocedural sink propagation.
     #[derive(Default)]
     struct FuncSummary {
         unrooted: bool,
-        unbounded_psb_bitcast: bool,
+        unguarded_psb_bitcast: bool,
+        psb_write_sink: PsbTaint,
+        psb_taint_calls: Vec<(u32, Vec<PsbTaint>)>,
         param_sinks: Vec<ParamSink>,
         calls: Vec<(u32, Vec<AddrOrigin>)>,
     }
@@ -1011,6 +1140,12 @@ fn analyze_psb_in_entries(
     }
 
     let mut func_return_origins: Vec<AddrOrigin> = vec![AddrOrigin::UNROOTED; funcs.len()];
+    let mut psb_ptr_vals_by_fn: Vec<std::collections::HashSet<u32>> = (0..funcs.len())
+        .map(|_| std::collections::HashSet::new())
+        .collect();
+    let mut local_vars_by_fn: Vec<std::collections::HashSet<u32>> = (0..funcs.len())
+        .map(|_| std::collections::HashSet::new())
+        .collect();
     let mut summaries: Vec<FuncSummary> =
         (0..funcs.len()).map(|_| FuncSummary::default()).collect();
 
@@ -1638,7 +1773,7 @@ fn analyze_psb_in_entries(
                 }
             }
 
-            let unbounded_psb_bitcast = has_non_psb_bitcast
+            let unguarded_psb_bitcast = has_non_psb_bitcast
                 && has_unguarded_psb_bitcast(
                     words,
                     func,
@@ -1650,6 +1785,8 @@ fn analyze_psb_in_entries(
                     &psb_ptr_vals,
                     const_u32_words,
                 );
+            psb_ptr_vals_by_fn[idx] = psb_ptr_vals;
+            local_vars_by_fn[idx] = local_vars.into_keys().collect();
             let new_ret = ret_acc.unwrap_or(AddrOrigin::UNROOTED);
             if func_return_origins[idx] != new_ret {
                 func_return_origins[idx] = new_ret;
@@ -1657,7 +1794,9 @@ fn analyze_psb_in_entries(
             }
             summaries[idx] = FuncSummary {
                 unrooted,
-                unbounded_psb_bitcast,
+                unguarded_psb_bitcast,
+                psb_write_sink: PsbTaint::EMPTY,
+                psb_taint_calls: Vec::new(),
                 param_sinks,
                 calls,
             };
@@ -1668,12 +1807,377 @@ fn analyze_psb_in_entries(
         }
     }
 
+    // Interprocedural read-only PSB-bitcast taint analysis (#730):
+    // Even when a non-PSB -> `PhysicalStorageBuffer` `OpBitcast` passes the exact `#715`
+    // bounds check, fail closed unless every derived pointer is proven read-only (`OpLoad` /
+    // `OpAtomicLoad`).
+    let mut func_ret_taints: Vec<PsbTaint> = vec![PsbTaint::EMPTY; funcs.len()];
+    let mut ret_taint_converged = false;
+    let max_taint_ret_iters = funcs.len().min(64) + 2;
+    for _ in 0..max_taint_ret_iters {
+        let mut ret_taint_changed = false;
+        for (idx, func) in funcs.iter().enumerate() {
+            let psb_ptr_vals = &psb_ptr_vals_by_fn[idx];
+            let local_vars = &local_vars_by_fn[idx];
+            let mut val_taints: HashMap<u32, PsbTaint> = HashMap::new();
+            let mut local_var_taints: HashMap<u32, PsbTaint> = HashMap::new();
+            for (p_idx, &(_, p_id)) in func.params.iter().enumerate() {
+                val_taints.insert(p_id, PsbTaint::param(p_idx));
+            }
+            let get_taint =
+                |vt: &HashMap<u32, PsbTaint>, lvt: &HashMap<u32, PsbTaint>, id: u32| -> PsbTaint {
+                    vt.get(&id)
+                        .copied()
+                        .unwrap_or_else(|| lvt.get(&id).copied().unwrap_or(PsbTaint::EMPTY))
+                };
+            let merge_taint = |map: &mut HashMap<u32, PsbTaint>, id: u32, t: PsbTaint| -> bool {
+                if t.is_empty() {
+                    return false;
+                }
+                let prev = map.get(&id).copied().unwrap_or(PsbTaint::EMPTY);
+                let next = prev.union(t);
+                if next != prev {
+                    map.insert(id, next);
+                    true
+                } else {
+                    false
+                }
+            };
+
+            let mut intra_converged = false;
+            for _ in 0..64 {
+                let mut changed = false;
+                for inst in &func.insts {
+                    let ops = inst.ops(words);
+                    match inst.opcode {
+                        OP_VARIABLE => {
+                            if ops.len() >= 4 && local_vars.contains(&ops[1]) {
+                                let t = get_taint(&val_taints, &local_var_taints, ops[3]);
+                                changed |= merge_taint(&mut local_var_taints, ops[1], t);
+                            }
+                        }
+                        OP_LOAD if ops.len() >= 3 => {
+                            let ptr = ops[2];
+                            if local_vars.contains(&ptr) {
+                                let t = local_var_taints
+                                    .get(&ptr)
+                                    .copied()
+                                    .unwrap_or(PsbTaint::EMPTY);
+                                changed |= merge_taint(&mut val_taints, ops[1], t);
+                            }
+                        }
+                        OP_STORE if ops.len() >= 2 => {
+                            if local_vars.contains(&ops[0]) {
+                                let t = get_taint(&val_taints, &local_var_taints, ops[1]);
+                                changed |= merge_taint(&mut local_var_taints, ops[0], t);
+                            }
+                        }
+                        OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED if ops.len() >= 2 => {
+                            if local_vars.contains(&ops[0]) && local_vars.contains(&ops[1]) {
+                                let t = local_var_taints
+                                    .get(&ops[1])
+                                    .copied()
+                                    .unwrap_or(PsbTaint::EMPTY);
+                                changed |= merge_taint(&mut local_var_taints, ops[0], t);
+                            }
+                        }
+                        OP_ACCESS_CHAIN
+                        | OP_IN_BOUNDS_ACCESS_CHAIN
+                        | OP_PTR_ACCESS_CHAIN
+                        | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+                            if ops.len() >= 3 =>
+                        {
+                            let t = get_taint(&val_taints, &local_var_taints, ops[2]);
+                            changed |= merge_taint(&mut val_taints, ops[1], t);
+                        }
+                        OP_COPY_OBJECT if ops.len() == 3 => {
+                            let t = get_taint(&val_taints, &local_var_taints, ops[2]);
+                            changed |= merge_taint(&mut val_taints, ops[1], t);
+                        }
+                        OP_BITCAST if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) => {
+                            let t = if !psb_ptr_vals.contains(&ops[2]) {
+                                PsbTaint::BITCAST
+                            } else {
+                                get_taint(&val_taints, &local_var_taints, ops[2])
+                            };
+                            changed |= merge_taint(&mut val_taints, ops[1], t);
+                        }
+                        OP_PHI if ops.len() >= 4 => {
+                            let mut acc = PsbTaint::EMPTY;
+                            let mut i = 2;
+                            while i + 1 < ops.len() {
+                                acc = acc.union(get_taint(&val_taints, &local_var_taints, ops[i]));
+                                i += 2;
+                            }
+                            changed |= merge_taint(&mut val_taints, ops[1], acc);
+                        }
+                        OP_SELECT if ops.len() == 5 => {
+                            let acc = get_taint(&val_taints, &local_var_taints, ops[3])
+                                .union(get_taint(&val_taints, &local_var_taints, ops[4]));
+                            changed |= merge_taint(&mut val_taints, ops[1], acc);
+                        }
+                        OP_COMPOSITE_CONSTRUCT if ops.len() >= 3 => {
+                            let mut acc = PsbTaint::EMPTY;
+                            for &elem in &ops[2..] {
+                                acc = acc.union(get_taint(&val_taints, &local_var_taints, elem));
+                            }
+                            changed |= merge_taint(&mut val_taints, ops[1], acc);
+                        }
+                        OP_COMPOSITE_INSERT if ops.len() >= 4 => {
+                            let acc = get_taint(&val_taints, &local_var_taints, ops[2])
+                                .union(get_taint(&val_taints, &local_var_taints, ops[3]));
+                            changed |= merge_taint(&mut val_taints, ops[1], acc);
+                        }
+                        OP_COMPOSITE_EXTRACT if ops.len() >= 3 => {
+                            let t = get_taint(&val_taints, &local_var_taints, ops[2]);
+                            changed |= merge_taint(&mut val_taints, ops[1], t);
+                        }
+                        OP_VECTOR_SHUFFLE if ops.len() >= 4 => {
+                            let acc = get_taint(&val_taints, &local_var_taints, ops[2])
+                                .union(get_taint(&val_taints, &local_var_taints, ops[3]));
+                            changed |= merge_taint(&mut val_taints, ops[1], acc);
+                        }
+                        OP_FUNCTION_CALL if ops.len() >= 3 => {
+                            if let Some(&c_idx) = fn_index.get(&ops[2]) {
+                                let callee_ret = func_ret_taints[c_idx];
+                                if !callee_ret.is_empty() {
+                                    let arg_taints: Vec<PsbTaint> = ops[3..]
+                                        .iter()
+                                        .map(|&a| get_taint(&val_taints, &local_var_taints, a))
+                                        .collect();
+                                    let t = callee_ret.instantiate(&arg_taints);
+                                    changed |= merge_taint(&mut val_taints, ops[1], t);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !changed {
+                    intra_converged = true;
+                    break;
+                }
+            }
+
+            let mut write_sink = if !intra_converged {
+                // Fail closed if intraprocedural taint propagation did not converge.
+                if val_taints.values().any(|t| t.bitcast)
+                    || local_var_taints.values().any(|t| t.bitcast)
+                {
+                    PsbTaint::BITCAST
+                } else {
+                    PsbTaint::EMPTY
+                }
+            } else {
+                PsbTaint::EMPTY
+            };
+            let mut taint_calls: Vec<(u32, Vec<PsbTaint>)> = Vec::new();
+            let mut ret_taint = PsbTaint::EMPTY;
+
+            for inst in &func.insts {
+                let ops = inst.ops(words);
+                match inst.opcode {
+                    OP_NOP
+                    | OP_UNDEF
+                    | OP_LINE
+                    | OP_NO_LINE
+                    | OP_FUNCTION
+                    | OP_FUNCTION_PARAMETER
+                    | OP_FUNCTION_END
+                    | OP_LABEL
+                    | OP_LOOP_MERGE
+                    | OP_SELECTION_MERGE
+                    | OP_BRANCH
+                    | OP_KILL
+                    | OP_RETURN
+                    | OP_UNREACHABLE
+                    | OP_LIFETIME_START
+                    | OP_LIFETIME_STOP
+                    | OP_TERMINATE_INVOCATION => {}
+                    OP_VARIABLE => {
+                        if ops.len() >= 4 && !local_vars.contains(&ops[1]) {
+                            write_sink =
+                                write_sink.union(get_taint(&val_taints, &local_var_taints, ops[3]));
+                        }
+                    }
+                    OP_LOAD if ops.len() >= 3 => {
+                        if !local_vars.contains(&ops[2]) && psb_ptr_types.contains(&ops[0]) {
+                            // Loading a PSB pointer value out of tainted PSB memory is untracked.
+                            write_sink =
+                                write_sink.union(get_taint(&val_taints, &local_var_taints, ops[2]));
+                        }
+                    }
+                    OP_STORE if ops.len() >= 2 => {
+                        if !local_vars.contains(&ops[0]) {
+                            write_sink = write_sink
+                                .union(get_taint(&val_taints, &local_var_taints, ops[0]))
+                                .union(get_taint(&val_taints, &local_var_taints, ops[1]));
+                        }
+                    }
+                    OP_COPY_MEMORY if ops.len() >= 2 => {
+                        if !local_vars.contains(&ops[0]) {
+                            write_sink =
+                                write_sink.union(get_taint(&val_taints, &local_var_taints, ops[0]));
+                            if local_vars.contains(&ops[1]) {
+                                write_sink = write_sink.union(
+                                    local_var_taints
+                                        .get(&ops[1])
+                                        .copied()
+                                        .unwrap_or(PsbTaint::EMPTY),
+                                );
+                            }
+                        }
+                    }
+                    OP_COPY_MEMORY_SIZED if ops.len() >= 3 => {
+                        if !local_vars.contains(&ops[0]) {
+                            write_sink =
+                                write_sink.union(get_taint(&val_taints, &local_var_taints, ops[0]));
+                            if local_vars.contains(&ops[1]) {
+                                write_sink = write_sink.union(
+                                    local_var_taints
+                                        .get(&ops[1])
+                                        .copied()
+                                        .unwrap_or(PsbTaint::EMPTY),
+                                );
+                            }
+                        }
+                        write_sink =
+                            write_sink.union(get_taint(&val_taints, &local_var_taints, ops[2]));
+                    }
+                    OP_ACCESS_CHAIN
+                    | OP_IN_BOUNDS_ACCESS_CHAIN
+                    | OP_PTR_ACCESS_CHAIN
+                    | OP_IN_BOUNDS_PTR_ACCESS_CHAIN
+                        if ops.len() >= 3 =>
+                    {
+                        for &idx_id in &ops[3..] {
+                            write_sink =
+                                write_sink.union(get_taint(&val_taints, &local_var_taints, idx_id));
+                        }
+                    }
+                    OP_COPY_OBJECT
+                    | OP_COMPOSITE_CONSTRUCT
+                    | OP_COMPOSITE_INSERT
+                    | OP_COMPOSITE_EXTRACT
+                    | OP_VECTOR_SHUFFLE => {}
+                    OP_PHI => {}
+                    OP_SELECT if ops.len() == 5 => {
+                        write_sink =
+                            write_sink.union(get_taint(&val_taints, &local_var_taints, ops[2]));
+                    }
+                    OP_BITCAST if ops.len() == 3 => {
+                        if !psb_ptr_types.contains(&ops[0]) {
+                            write_sink =
+                                write_sink.union(get_taint(&val_taints, &local_var_taints, ops[2]));
+                        }
+                    }
+                    OP_ATOMIC_LOAD if ops.len() >= 3 => {
+                        if psb_ptr_types.contains(&ops[0]) {
+                            write_sink =
+                                write_sink.union(get_taint(&val_taints, &local_var_taints, ops[2]));
+                        }
+                        for &op_id in &ops[3..] {
+                            write_sink =
+                                write_sink.union(get_taint(&val_taints, &local_var_taints, op_id));
+                        }
+                    }
+                    OP_ATOMIC_STORE | OP_ATOMIC_FLAG_CLEAR => {
+                        for &op_id in ops {
+                            write_sink =
+                                write_sink.union(get_taint(&val_taints, &local_var_taints, op_id));
+                        }
+                    }
+                    OP_ATOMIC_EXCHANGE
+                    | OP_ATOMIC_COMPARE_EXCHANGE
+                    | OP_ATOMIC_COMPARE_EXCHANGE_WEAK
+                    | OP_ATOMIC_I_INCREMENT
+                    | OP_ATOMIC_I_DECREMENT
+                    | OP_ATOMIC_I_ADD
+                    | OP_ATOMIC_I_SUB
+                    | OP_ATOMIC_S_MIN
+                    | OP_ATOMIC_U_MIN
+                    | OP_ATOMIC_S_MAX
+                    | OP_ATOMIC_U_MAX
+                    | OP_ATOMIC_AND
+                    | OP_ATOMIC_OR
+                    | OP_ATOMIC_XOR
+                    | OP_ATOMIC_FLAG_TEST_AND_SET
+                    | OP_ATOMIC_F_MIN_EXT
+                    | OP_ATOMIC_F_MAX_EXT
+                    | OP_ATOMIC_F_ADD_EXT => {
+                        for &op_id in ops.iter().skip(2) {
+                            write_sink =
+                                write_sink.union(get_taint(&val_taints, &local_var_taints, op_id));
+                        }
+                    }
+                    OP_BRANCH_CONDITIONAL | OP_SWITCH if !ops.is_empty() => {
+                        write_sink =
+                            write_sink.union(get_taint(&val_taints, &local_var_taints, ops[0]));
+                    }
+                    OP_EXT_INST | OP_EXT_INST_WITH_FORWARD_REFS_KHR if ops.len() >= 4 => {
+                        for &op_id in &ops[4..] {
+                            write_sink =
+                                write_sink.union(get_taint(&val_taints, &local_var_taints, op_id));
+                        }
+                    }
+                    OP_FUNCTION_CALL if ops.len() >= 3 => {
+                        let callee = ops[2];
+                        let arg_taints: Vec<PsbTaint> = ops[3..]
+                            .iter()
+                            .map(|&a| get_taint(&val_taints, &local_var_taints, a))
+                            .collect();
+                        if fn_index.contains_key(&callee) {
+                            taint_calls.push((callee, arg_taints));
+                        } else {
+                            // Fail closed when any tainted value is passed to an unknown callee.
+                            for at in arg_taints {
+                                write_sink = write_sink.union(at);
+                            }
+                        }
+                    }
+                    OP_RETURN_VALUE if ops.len() == 1 => {
+                        ret_taint =
+                            ret_taint.union(get_taint(&val_taints, &local_var_taints, ops[0]));
+                    }
+                    _ => {
+                        // Any other/unhandled opcode consuming a tainted ID fails closed.
+                        for &op_id in ops {
+                            if let Some(&t) = val_taints.get(&op_id) {
+                                write_sink = write_sink.union(t);
+                            } else if let Some(&t) = local_var_taints.get(&op_id) {
+                                write_sink = write_sink.union(t);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if func_ret_taints[idx] != ret_taint {
+                func_ret_taints[idx] = ret_taint;
+                ret_taint_changed = true;
+            }
+            summaries[idx].psb_write_sink = write_sink;
+            summaries[idx].psb_taint_calls = taint_calls;
+        }
+        if !ret_taint_changed {
+            ret_taint_converged = true;
+            break;
+        }
+    }
+    if !ret_taint_converged {
+        for summary in &mut summaries {
+            summary.psb_write_sink.bitcast = true;
+        }
+    }
+
     // Interprocedural sink propagation across helper `OpFunctionCall`s (bounded fixed-point).
     let max_iters = summaries.len().min(64) + 1;
+    let mut sinks_converged = false;
     for _ in 0..max_iters {
         let mut changed = false;
         for idx in 0..summaries.len() {
             let mut new_unrooted = summaries[idx].unrooted;
+            let mut new_write_sink = summaries[idx].psb_write_sink;
             let mut add_sinks: Vec<ParamSink> = Vec::new();
             for (callee_id, arg_origins) in &summaries[idx].calls {
                 let Some(&c_idx) = fn_index.get(callee_id) else {
@@ -1698,8 +2202,21 @@ fn analyze_psb_in_entries(
                     }
                 }
             }
+            for (callee_id, arg_taints) in &summaries[idx].psb_taint_calls {
+                let Some(&c_idx) = fn_index.get(callee_id) else {
+                    continue;
+                };
+                let callee_sink = summaries[c_idx].psb_write_sink;
+                if !callee_sink.is_empty() {
+                    new_write_sink = new_write_sink.union(callee_sink.instantiate(arg_taints));
+                }
+            }
             if new_unrooted && !summaries[idx].unrooted {
                 summaries[idx].unrooted = true;
+                changed = true;
+            }
+            if new_write_sink != summaries[idx].psb_write_sink {
+                summaries[idx].psb_write_sink = new_write_sink;
                 changed = true;
             }
             if !add_sinks.is_empty() {
@@ -1708,7 +2225,15 @@ fn analyze_psb_in_entries(
             }
         }
         if !changed {
+            sinks_converged = true;
             break;
+        }
+    }
+    if !sinks_converged {
+        for summary in &mut summaries {
+            if !summary.psb_taint_calls.is_empty() {
+                summary.psb_write_sink.bitcast = true;
+            }
         }
     }
 
@@ -1718,7 +2243,9 @@ fn analyze_psb_in_entries(
             .is_some_and(|&idx| summaries[idx].unrooted)
     });
 
-    // Exact DFS reachability over the call graph from `entry_ids` for `unbounded_psb_bitcast`.
+    // Exact DFS reachability over the call graph from `entry_ids` for `unbounded_psb_bitcast`:
+    // fail closed on any reachable unguarded bitcast OR any reachable bitcast-derived mutation
+    // or untracked consumer.
     let mut visited = vec![false; summaries.len()];
     let mut stack: Vec<usize> = entry_ids
         .iter()
@@ -1730,7 +2257,7 @@ fn analyze_psb_in_entries(
             continue;
         }
         visited[idx] = true;
-        if summaries[idx].unbounded_psb_bitcast {
+        if summaries[idx].unguarded_psb_bitcast || summaries[idx].psb_write_sink.bitcast {
             uses_unbounded_psb_bitcast = true;
             break;
         }
@@ -5823,6 +6350,9 @@ mod tests {
         assert!(!gfx_guarded.state.uses_unbounded_psb_bitcast);
 
         // 11. End-to-end real DXIL fixtures compiled through `compile_dxbc_to_spirv_with_root`.
+        //     All three UAV-writing fixtures (`fill_cs_6_0.dxil`, `branch_loop_cs_6_0.dxil`,
+        //     `wave_tgsm_atomic_cs_6_0.dxil`) emit `#715`-guarded `OpStore` / mutating
+        //     `OpAtomic*` through bitcast PSB pointers and must now fail closed under #730.
         let root_uav0 = crate::root_sig::NyrsRootSignature {
             parameters: vec![RootParamMeta::Uav {
                 shader_register: 0,
@@ -5852,8 +6382,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("compile {name}: {e}"));
             let meta = parse_compute_spirv_meta_with_roots(&compiled, Some(&root_uav0.parameters));
             assert!(
-                !meta.uses_unbounded_psb_bitcast,
-                "{name} should clear uses_unbounded_psb_bitcast"
+                meta.uses_unbounded_psb_bitcast,
+                "{name} writes via PSB bitcast and must set uses_unbounded_psb_bitcast (#730)"
             );
         }
 
@@ -5877,6 +6407,742 @@ mod tests {
         let heap_meta =
             parse_compute_spirv_meta_with_roots(&heap_compiled, Some(&root_heap.parameters));
         assert!(heap_meta.uses_unbounded_psb_bitcast);
+    }
+
+    #[test]
+    fn guarded_psb_bitcast_read_only_gate_rejects_writes_and_untracked_sinks() {
+        // Common header types:
+        //   %2 = u32, %3 = uvec2, %4 = uvec4, %5 = struct { uvec4 root0 },
+        //   %6 = ptr PC struct, %7 = ptr PC uvec4, %8 = ptr PSB u32,
+        //   %9 = bool, %10 = struct { u32, u32 } (carry), %11 = f32,
+        //   %12 = ptr PSB f32, %13 = ptr Function (ptr PSB u32),
+        //   %14 = ptr PSB uvec2, %15 = const u32 0, %16 = const u32 1,
+        //   %17 = const u32 4, %18 = const u32 0xFFFF, %19 = const u32 0,
+        //   %20 = PC var, %21 = u64, %22 = Workgroup global uvec2 var,
+        //   %23 = ptr Workgroup uvec2, %24 = ptr PSB struct { u32 },
+        //   %25 = struct { u32 }, %26 = ptr PSB (ptr PSB u32),
+        //   %27 = ptr Function u32, %28 = const u32 2 (Device scope),
+        //   %29 = const u32 0 (Relaxed sem), %30 = const f32 1.0,
+        //   %31 = ptr Private (ptr PSB u32), %32 = Private var holding PSB ptr.
+        let build_compute = |body: Vec<Vec<u32>>| {
+            let mut v = vec![
+                spv_entry(5, 1, "main", &[20, 32]),
+                spv_inst(16, &[1, 17, 64, 1, 1]),
+                spv_inst(20, &[9]),             // bool
+                spv_inst(21, &[2, 32, 0]),      // u32
+                spv_inst(22, &[11, 32]),        // f32
+                spv_inst(21, &[21, 64, 0]),     // u64
+                spv_inst(23, &[3, 2, 2]),       // uvec2
+                spv_inst(23, &[4, 2, 4]),       // uvec4
+                spv_inst(30, &[5, 4]),          // struct { uvec4 }
+                spv_inst(30, &[10, 2, 2]),      // carry { u32, u32 }
+                spv_inst(30, &[25, 2]),         // struct { u32 }
+                spv_inst(32, &[6, 9, 5]),       // ptr PC struct
+                spv_inst(32, &[7, 9, 4]),       // ptr PC uvec4
+                spv_inst(32, &[8, 5349, 2]),    // ptr PSB u32
+                spv_inst(32, &[12, 5349, 11]),  // ptr PSB f32
+                spv_inst(32, &[13, 7, 8]),      // ptr Function (ptr PSB u32)
+                spv_inst(32, &[14, 5349, 3]),   // ptr PSB uvec2
+                spv_inst(32, &[23, 4, 3]),      // ptr Workgroup uvec2
+                spv_inst(32, &[24, 5349, 25]),  // ptr PSB struct { u32 }
+                spv_inst(32, &[26, 5349, 8]),   // ptr PSB (ptr PSB u32)
+                spv_inst(32, &[27, 7, 2]),      // ptr Function u32
+                spv_inst(32, &[31, 6, 8]),      // ptr Private (ptr PSB u32)
+                spv_inst(43, &[2, 15, 0]),      // 0u32
+                spv_inst(43, &[2, 16, 1]),      // 1u32 (Device scope)
+                spv_inst(43, &[2, 17, 4]),      // 4u32
+                spv_inst(43, &[2, 18, 0xFFFF]), // 0xFFFFu32
+                spv_inst(43, &[2, 28, 2]),      // 2u32
+                spv_inst(43, &[2, 29, 0]),      // 0u32 (sem)
+                spv_inst(43, &[11, 30, 1.0f32.to_bits()]),
+                spv_inst(59, &[6, 20, 9]),  // PC var
+                spv_inst(59, &[23, 22, 4]), // Workgroup var
+                spv_inst(59, &[31, 32, 6]), // Private var holding PSB ptr
+            ];
+            v.extend(body);
+            spv_module(&v)
+        };
+
+        let emit_vsharp_root = |out: &mut Vec<Vec<u32>>, next: &mut u32| -> (u32, u32) {
+            let mut alloc = || {
+                let id = *next;
+                *next += 1;
+                id
+            };
+            let pc_ptr = alloc();
+            let vsharp = alloc();
+            let lo = alloc();
+            let hi_raw = alloc();
+            let hi = alloc();
+            let base = alloc();
+            let sz = alloc();
+            out.push(spv_inst(65, &[7, pc_ptr, 20, 15]));
+            out.push(spv_inst(61, &[4, vsharp, pc_ptr]));
+            out.push(spv_inst(81, &[2, lo, vsharp, 0]));
+            out.push(spv_inst(81, &[2, hi_raw, vsharp, 1]));
+            out.push(spv_inst(199, &[2, hi, hi_raw, 18]));
+            out.push(spv_inst(80, &[3, base, lo, hi]));
+            out.push(spv_inst(81, &[2, sz, vsharp, 2]));
+            (base, sz)
+        };
+
+        let emit_bounds_cond =
+            |out: &mut Vec<Vec<u32>>, next: &mut u32, sz: u32, off: u32, access: u32| -> u32 {
+                let mut alloc = || {
+                    let id = *next;
+                    *next += 1;
+                    id
+                };
+                let fits = alloc();
+                let max_off = alloc();
+                let off_ok = alloc();
+                let cond = alloc();
+                out.push(spv_inst(178, &[9, fits, access, sz]));
+                out.push(spv_inst(130, &[2, max_off, sz, access]));
+                out.push(spv_inst(178, &[9, off_ok, off, max_off]));
+                out.push(spv_inst(167, &[9, cond, fits, off_ok]));
+                cond
+            };
+
+        let emit_add_u64 = |out: &mut Vec<Vec<u32>>, next: &mut u32, base: u32, off: u32| -> u32 {
+            let mut alloc = || {
+                let id = *next;
+                *next += 1;
+                id
+            };
+            let lo = alloc();
+            let hi = alloc();
+            let sum = alloc();
+            let new_lo = alloc();
+            let carry = alloc();
+            let new_hi = alloc();
+            let addr = alloc();
+            out.push(spv_inst(81, &[2, lo, base, 0]));
+            out.push(spv_inst(81, &[2, hi, base, 1]));
+            out.push(spv_inst(149, &[10, sum, lo, off]));
+            out.push(spv_inst(81, &[2, new_lo, sum, 0]));
+            out.push(spv_inst(81, &[2, carry, sum, 1]));
+            out.push(spv_inst(128, &[2, new_hi, hi, carry]));
+            out.push(spv_inst(80, &[3, addr, new_lo, new_hi]));
+            addr
+        };
+
+        type GuardedConsumer<'a> = dyn Fn(&mut Vec<Vec<u32>>, &mut u32, u32, u32) + 'a;
+        type MutatingEmit = Box<dyn Fn(&mut Vec<Vec<u32>>, &mut u32, u32)>;
+
+        let run_guarded = |ptr_ty: u32, consumer: &GuardedConsumer<'_>| -> SpirvPsbFlags {
+            let mut next = 100u32;
+            let mut body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next])];
+            next += 1;
+            let (base, sz) = emit_vsharp_root(&mut body, &mut next);
+            let cond = emit_bounds_cond(&mut body, &mut next, sz, sz, 17);
+            let (t, m) = (next, next + 1);
+            next += 2;
+            body.push(spv_inst(247, &[m, 0]));
+            body.push(spv_inst(250, &[cond, t, m]));
+            body.push(spv_inst(248, &[t]));
+            let addr = emit_add_u64(&mut body, &mut next, base, sz);
+            let ptr = next;
+            next += 1;
+            body.push(spv_inst(124, &[ptr_ty, ptr, addr]));
+            consumer(&mut body, &mut next, ptr, sz);
+            body.push(spv_inst(249, &[m]));
+            body.push(spv_inst(248, &[m]));
+            body.push(spv_inst(253, &[]));
+            body.push(spv_inst(56, &[]));
+            let spv = build_compute(body);
+            let meta = parse_compute_spirv_meta(&spv);
+            SpirvPsbFlags {
+                uses_unrooted_bda: meta.uses_unrooted_bda,
+                uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
+            }
+        };
+
+        // Read-only guarded OpLoad and OpAtomicLoad stay admitted (`false`).
+        assert!(
+            !run_guarded(8, &|b, n, ptr, _| {
+                let v = *n;
+                *n += 1;
+                b.push(spv_inst(61, &[2, v, ptr, 2, 4]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            !run_guarded(8, &|b, n, ptr, _| {
+                let v = *n;
+                *n += 1;
+                b.push(spv_inst(227, &[2, v, ptr, 16, 29])); // OpAtomicLoad
+            })
+            .uses_unbounded_psb_bitcast
+        );
+
+        // Guarded OpStore -> rejected (`true`).
+        assert!(
+            run_guarded(8, &|b, _, ptr, _| {
+                b.push(spv_inst(62, &[ptr, 15, 2, 4]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+
+        // Guarded OpCopyMemory / OpCopyMemorySized destinations -> rejected (`true`).
+        assert!(
+            run_guarded(8, &|b, n, ptr, _| {
+                let local = *n;
+                *n += 1;
+                b.push(spv_inst(59, &[27, local, 7]));
+                b.push(spv_inst(63, &[ptr, local, 2, 4])); // OpCopyMemory dst=ptr
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            run_guarded(8, &|b, n, ptr, _| {
+                let local = *n;
+                *n += 1;
+                b.push(spv_inst(59, &[27, local, 7]));
+                b.push(spv_inst(64, &[ptr, local, 17, 2, 4])); // OpCopyMemorySized dst=ptr
+            })
+            .uses_unbounded_psb_bitcast
+        );
+
+        // Guarded mutating atomics (int, CAS, masked sub-dword CAS loop, flag, EXT float) -> rejected.
+        let mutating_cases: Vec<(&str, u32, MutatingEmit)> = vec![
+            (
+                "OpAtomicStore",
+                8,
+                Box::new(|b, _, ptr| b.push(spv_inst(228, &[ptr, 16, 29, 15]))),
+            ),
+            (
+                "OpAtomicExchange",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(229, &[2, r, ptr, 16, 29, 15]));
+                }),
+            ),
+            (
+                "OpAtomicCompareExchange",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(230, &[2, r, ptr, 16, 29, 29, 16, 15]));
+                }),
+            ),
+            (
+                "OpAtomicCompareExchangeWeak",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(231, &[2, r, ptr, 16, 29, 29, 16, 15]));
+                }),
+            ),
+            (
+                "OpAtomicIIncrement",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(232, &[2, r, ptr, 16, 29]));
+                }),
+            ),
+            (
+                "OpAtomicIDecrement",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(233, &[2, r, ptr, 16, 29]));
+                }),
+            ),
+            (
+                "OpAtomicIAdd",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(234, &[2, r, ptr, 16, 29, 16]));
+                }),
+            ),
+            (
+                "OpAtomicISub",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(235, &[2, r, ptr, 16, 29, 16]));
+                }),
+            ),
+            (
+                "OpAtomicSMin",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(236, &[2, r, ptr, 16, 29, 16]));
+                }),
+            ),
+            (
+                "OpAtomicUMin",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(237, &[2, r, ptr, 16, 29, 16]));
+                }),
+            ),
+            (
+                "OpAtomicSMax",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(238, &[2, r, ptr, 16, 29, 16]));
+                }),
+            ),
+            (
+                "OpAtomicUMax",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(239, &[2, r, ptr, 16, 29, 16]));
+                }),
+            ),
+            (
+                "OpAtomicAnd",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(240, &[2, r, ptr, 16, 29, 16]));
+                }),
+            ),
+            (
+                "OpAtomicOr",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(241, &[2, r, ptr, 16, 29, 16]));
+                }),
+            ),
+            (
+                "OpAtomicXor",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(242, &[2, r, ptr, 16, 29, 16]));
+                }),
+            ),
+            (
+                "OpAtomicFlagTestAndSet",
+                8,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(318, &[2, r, ptr, 16, 29]));
+                }),
+            ),
+            (
+                "OpAtomicFlagClear",
+                8,
+                Box::new(|b, _, ptr| b.push(spv_inst(319, &[ptr, 16, 29]))),
+            ),
+            (
+                "OpAtomicFMinEXT",
+                12,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(5614, &[11, r, ptr, 16, 29, 30]));
+                }),
+            ),
+            (
+                "OpAtomicFMaxEXT",
+                12,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(5615, &[11, r, ptr, 16, 29, 30]));
+                }),
+            ),
+            (
+                "OpAtomicFAddEXT",
+                12,
+                Box::new(|b, n, ptr| {
+                    let r = *n;
+                    *n += 1;
+                    b.push(spv_inst(6035, &[11, r, ptr, 16, 29, 30]));
+                }),
+            ),
+            (
+                "masked sub-dword CAS loop",
+                8,
+                Box::new(|b, n, ptr| {
+                    let (old, new_v, res) = (*n, *n + 1, *n + 2);
+                    *n += 3;
+                    b.push(spv_inst(227, &[2, old, ptr, 16, 29]));
+                    b.push(spv_inst(197, &[2, new_v, old, 16]));
+                    b.push(spv_inst(230, &[2, res, ptr, 16, 29, 29, new_v, old]));
+                }),
+            ),
+        ];
+        for (name, ptr_ty, emit_op) in mutating_cases {
+            let flags = run_guarded(ptr_ty, &|b, n, ptr, _| emit_op(b, n, ptr));
+            assert!(
+                flags.uses_unbounded_psb_bitcast,
+                "{name} must set uses_unbounded_psb_bitcast"
+            );
+            assert!(
+                !flags.uses_unrooted_bda,
+                "{name} must keep uses_unrooted_bda false"
+            );
+        }
+
+        // Derived pointers reaching OpStore / untracked sinks -> rejected (`true`).
+        assert!(
+            run_guarded(8, &|b, n, ptr, _| {
+                let copy = *n;
+                *n += 1;
+                b.push(spv_inst(83, &[8, copy, ptr])); // OpCopyObject
+                b.push(spv_inst(62, &[copy, 15, 2, 4]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            run_guarded(24, &|b, n, ptr, _| {
+                let ac = *n;
+                *n += 1;
+                b.push(spv_inst(65, &[8, ac, ptr, 15])); // OpAccessChain
+                b.push(spv_inst(62, &[ac, 15, 2, 4]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            run_guarded(24, &|b, n, ptr, _| {
+                let ac = *n;
+                *n += 1;
+                b.push(spv_inst(66, &[8, ac, ptr, 15])); // OpInBoundsAccessChain
+                b.push(spv_inst(62, &[ac, 15, 2, 4]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            run_guarded(8, &|b, n, ptr, _| {
+                let pac = *n;
+                *n += 1;
+                b.push(spv_inst(67, &[8, pac, ptr, 15])); // OpPtrAccessChain
+                b.push(spv_inst(62, &[pac, 15, 2, 4]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            run_guarded(8, &|b, n, ptr, _| {
+                let pac = *n;
+                *n += 1;
+                b.push(spv_inst(70, &[8, pac, ptr, 15])); // OpInBoundsPtrAccessChain
+                b.push(spv_inst(62, &[pac, 15, 2, 4]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            run_guarded(8, &|b, n, ptr, _| {
+                let (comp, ext) = (*n, *n + 1);
+                *n += 2;
+                b.push(spv_inst(80, &[25, comp, ptr])); // OpCompositeConstruct
+                b.push(spv_inst(81, &[8, ext, comp, 0])); // OpCompositeExtract
+                b.push(spv_inst(62, &[ext, 15, 2, 4]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            run_guarded(8, &|b, n, ptr, sz| {
+                let (cond, sel) = (*n, *n + 1);
+                *n += 2;
+                b.push(spv_inst(170, &[9, cond, sz, 15]));
+                b.push(spv_inst(169, &[8, sel, cond, ptr, ptr])); // OpSelect
+                b.push(spv_inst(62, &[sel, 15, 2, 4]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            run_guarded(8, &|b, n, ptr, _| {
+                let (l1, l2, phi) = (*n, *n + 1, *n + 2);
+                *n += 3;
+                b.push(spv_inst(249, &[l1]));
+                b.push(spv_inst(248, &[l1]));
+                b.push(spv_inst(249, &[l2]));
+                b.push(spv_inst(248, &[l2]));
+                b.push(spv_inst(245, &[8, phi, ptr, l1])); // OpPhi
+                b.push(spv_inst(62, &[phi, 15, 2, 4]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            run_guarded(8, &|b, n, ptr, _| {
+                let cast = *n;
+                *n += 1;
+                b.push(spv_inst(124, &[12, cast, ptr])); // PSB -> PSB OpBitcast
+                b.push(spv_inst(62, &[cast, 30, 2, 4]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        // Function-local pointer spill/reload: write rejected, read-only admitted.
+        assert!(
+            run_guarded(8, &|b, n, ptr, _| {
+                let (slot, loaded) = (*n, *n + 1);
+                *n += 2;
+                b.push(spv_inst(59, &[13, slot, 7]));
+                b.push(spv_inst(62, &[slot, ptr]));
+                b.push(spv_inst(61, &[8, loaded, slot]));
+                b.push(spv_inst(62, &[loaded, 15, 2, 4]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            !run_guarded(8, &|b, n, ptr, _| {
+                let (slot, loaded, val) = (*n, *n + 1, *n + 2);
+                *n += 3;
+                b.push(spv_inst(59, &[13, slot, 7]));
+                b.push(spv_inst(62, &[slot, ptr]));
+                b.push(spv_inst(61, &[8, loaded, slot]));
+                b.push(spv_inst(61, &[2, val, loaded, 2, 4]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        // Untracked consumers: OpConvertPtrToU, non-PSB OpBitcast, store into Private var, OpPtrEqual.
+        assert!(
+            run_guarded(8, &|b, n, ptr, _| {
+                let u = *n;
+                *n += 1;
+                b.push(spv_inst(117, &[21, u, ptr])); // OpConvertPtrToU
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            run_guarded(8, &|b, n, ptr, _| {
+                let v = *n;
+                *n += 1;
+                b.push(spv_inst(124, &[3, v, ptr])); // non-PSB OpBitcast
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            run_guarded(8, &|b, _, ptr, _| {
+                b.push(spv_inst(62, &[32, ptr])); // store tainted ptr into Private memory
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        assert!(
+            run_guarded(8, &|b, n, ptr, _| {
+                let eq = *n;
+                *n += 1;
+                b.push(spv_inst(401, &[9, eq, ptr, ptr])); // OpPtrEqual (unhandled -> fail closed)
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        // Unknown callee consuming tainted pointer -> fail closed.
+        assert!(
+            run_guarded(8, &|b, n, ptr, _| {
+                let r = *n;
+                *n += 1;
+                b.push(spv_inst(57, &[2, r, 999, ptr]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+        // Pointer chase (loading ptr PSB from tainted ptr PSB) -> fail closed.
+        assert!(
+            run_guarded(26, &|b, n, ptr, _| {
+                let p2 = *n;
+                *n += 1;
+                b.push(spv_inst(61, &[8, p2, ptr, 2, 8]));
+            })
+            .uses_unbounded_psb_bitcast
+        );
+
+        // Interprocedural:
+        // (a) Caller passes guarded bitcast ptr to helper that writes through param -> rejected.
+        // (b) Caller passes guarded bitcast ptr to helper that only OpLoads -> admitted.
+        // (c) Callee returns guarded bitcast ptr and caller writes through it -> rejected.
+        // (d) Callee returns guarded bitcast ptr and caller only OpLoads -> admitted.
+        // (e) Dead caller writes through callee-returned bitcast ptr, entry only reads -> admitted.
+        // (f) 2-hop helper chain (`mid` -> `leaf_write`) -> rejected.
+        let build_interproc = |callee_writes: bool, two_hop: bool| {
+            let mut next = 200u32;
+            let mut funcs = vec![spv_inst(54, &[2, 50, 0, 99])]; // leaf %50(ptr PSB u32 %51) -> u32
+            funcs.push(spv_inst(55, &[8, 51]));
+            funcs.push(spv_inst(248, &[next]));
+            next += 1;
+            if callee_writes {
+                funcs.push(spv_inst(62, &[51, 15, 2, 4]));
+                funcs.push(spv_inst(254, &[15]));
+            } else {
+                let v = next;
+                next += 1;
+                funcs.push(spv_inst(61, &[2, v, 51, 2, 4]));
+                funcs.push(spv_inst(254, &[v]));
+            }
+            funcs.push(spv_inst(56, &[]));
+            let target_fn = if two_hop {
+                funcs.push(spv_inst(54, &[2, 60, 0, 99])); // mid %60(ptr PSB u32 %61) -> u32
+                funcs.push(spv_inst(55, &[8, 61]));
+                funcs.push(spv_inst(248, &[next]));
+                next += 1;
+                let r = next;
+                next += 1;
+                funcs.push(spv_inst(57, &[2, r, 50, 61]));
+                funcs.push(spv_inst(254, &[r]));
+                funcs.push(spv_inst(56, &[]));
+                60
+            } else {
+                50
+            };
+            funcs.push(spv_inst(54, &[98, 1, 0, 97]));
+            funcs.push(spv_inst(248, &[next]));
+            next += 1;
+            let (base, sz) = emit_vsharp_root(&mut funcs, &mut next);
+            let cond = emit_bounds_cond(&mut funcs, &mut next, sz, sz, 17);
+            let (t, m) = (next, next + 1);
+            next += 2;
+            funcs.push(spv_inst(247, &[m, 0]));
+            funcs.push(spv_inst(250, &[cond, t, m]));
+            funcs.push(spv_inst(248, &[t]));
+            let addr = emit_add_u64(&mut funcs, &mut next, base, sz);
+            let ptr = next;
+            let r = next + 1;
+            funcs.push(spv_inst(124, &[8, ptr, addr]));
+            funcs.push(spv_inst(57, &[2, r, target_fn, ptr]));
+            funcs.push(spv_inst(249, &[m]));
+            funcs.push(spv_inst(248, &[m]));
+            funcs.push(spv_inst(253, &[]));
+            funcs.push(spv_inst(56, &[]));
+            build_compute(funcs)
+        };
+        assert!(parse_compute_spirv_meta(&build_interproc(true, false)).uses_unbounded_psb_bitcast);
+        assert!(
+            !parse_compute_spirv_meta(&build_interproc(false, false)).uses_unbounded_psb_bitcast
+        );
+        assert!(parse_compute_spirv_meta(&build_interproc(true, true)).uses_unbounded_psb_bitcast);
+        assert!(
+            !parse_compute_spirv_meta(&build_interproc(false, true)).uses_unbounded_psb_bitcast
+        );
+
+        let build_ret_ptr = |caller_writes: bool, dead_writer: bool| {
+            let mut next = 200u32;
+            // make_ptr %70(uvec2 %71, u32 %72) -> ptr PSB u32
+            let mut funcs = vec![spv_inst(54, &[8, 70, 0, 96])];
+            funcs.push(spv_inst(55, &[3, 71]));
+            funcs.push(spv_inst(55, &[2, 72]));
+            funcs.push(spv_inst(248, &[next]));
+            next += 1;
+            let cond = emit_bounds_cond(&mut funcs, &mut next, 72, 72, 17);
+            let (t, f, m) = (next, next + 1, next + 2);
+            next += 3;
+            funcs.push(spv_inst(247, &[m, 0]));
+            funcs.push(spv_inst(250, &[cond, t, f]));
+            funcs.push(spv_inst(248, &[t]));
+            let addr = emit_add_u64(&mut funcs, &mut next, 71, 72);
+            let ptr = next;
+            next += 1;
+            funcs.push(spv_inst(124, &[8, ptr, addr]));
+            funcs.push(spv_inst(254, &[ptr]));
+            funcs.push(spv_inst(248, &[f]));
+            funcs.push(spv_inst(255, &[]));
+            funcs.push(spv_inst(248, &[m]));
+            funcs.push(spv_inst(255, &[]));
+            funcs.push(spv_inst(56, &[]));
+            if dead_writer {
+                funcs.push(spv_inst(54, &[98, 80, 0, 97]));
+                funcs.push(spv_inst(248, &[next]));
+                next += 1;
+                let (base, sz) = emit_vsharp_root(&mut funcs, &mut next);
+                let p = next;
+                next += 1;
+                funcs.push(spv_inst(57, &[8, p, 70, base, sz]));
+                funcs.push(spv_inst(62, &[p, 15, 2, 4]));
+                funcs.push(spv_inst(253, &[]));
+                funcs.push(spv_inst(56, &[]));
+            }
+            funcs.push(spv_inst(54, &[98, 1, 0, 97]));
+            funcs.push(spv_inst(248, &[next]));
+            next += 1;
+            let (base, sz) = emit_vsharp_root(&mut funcs, &mut next);
+            let p = next;
+            next += 1;
+            funcs.push(spv_inst(57, &[8, p, 70, base, sz]));
+            if caller_writes {
+                funcs.push(spv_inst(62, &[p, 15, 2, 4]));
+            } else {
+                let v = next;
+                funcs.push(spv_inst(61, &[2, v, p, 2, 4]));
+            }
+            funcs.push(spv_inst(253, &[]));
+            funcs.push(spv_inst(56, &[]));
+            build_compute(funcs)
+        };
+        assert!(parse_compute_spirv_meta(&build_ret_ptr(true, false)).uses_unbounded_psb_bitcast);
+        assert!(!parse_compute_spirv_meta(&build_ret_ptr(false, false)).uses_unbounded_psb_bitcast);
+        assert!(!parse_compute_spirv_meta(&build_ret_ptr(false, true)).uses_unbounded_psb_bitcast);
+
+        // Unguarded read-only OpLoad PSB bitcast stays rejected (`true`).
+        {
+            let mut next = 100u32;
+            let mut body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next])];
+            next += 1;
+            let (base, sz) = emit_vsharp_root(&mut body, &mut next);
+            let addr = emit_add_u64(&mut body, &mut next, base, sz);
+            let ptr = next;
+            let val = next + 1;
+            body.push(spv_inst(124, &[8, ptr, addr]));
+            body.push(spv_inst(61, &[2, val, ptr, 2, 4]));
+            body.push(spv_inst(253, &[]));
+            body.push(spv_inst(56, &[]));
+            let meta = parse_compute_spirv_meta(&build_compute(body));
+            assert!(!meta.uses_unrooted_bda);
+            assert!(meta.uses_unbounded_psb_bitcast);
+        }
+
+        // OpConvertUToPtr + PSB->PSB OpBitcast + OpStore is NOT a non-PSB->PSB bitcast.
+        {
+            let mut next = 100u32;
+            let mut body = vec![spv_inst(54, &[98, 1, 0, 97]), spv_inst(248, &[next])];
+            next += 1;
+            let (base, sz) = emit_vsharp_root(&mut body, &mut next);
+            let addr = emit_add_u64(&mut body, &mut next, base, sz);
+            let (lo, hi, lo64, hi64, sh, u64_addr, p0, p1) = (
+                next,
+                next + 1,
+                next + 2,
+                next + 3,
+                next + 4,
+                next + 5,
+                next + 6,
+                next + 7,
+            );
+            let c32 = 28u32;
+            body.push(spv_inst(81, &[2, lo, addr, 0]));
+            body.push(spv_inst(81, &[2, hi, addr, 1]));
+            body.push(spv_inst(113, &[21, lo64, lo]));
+            body.push(spv_inst(113, &[21, hi64, hi]));
+            body.push(spv_inst(196, &[21, sh, hi64, 28]));
+            body.push(spv_inst(197, &[21, u64_addr, sh, lo64]));
+            body.push(spv_inst(120, &[8, p0, u64_addr]));
+            body.push(spv_inst(124, &[14, p1, p0]));
+            body.push(spv_inst(62, &[p1, addr, 2, 8]));
+            body.push(spv_inst(253, &[]));
+            body.push(spv_inst(56, &[]));
+            // Replace %28 (2) with 32 for the shift constant.
+            let mut spv = build_compute(body);
+            let idx = spv
+                .windows(4)
+                .position(|w| w == [((4u32 << 16) | 43), 2, c32, 2])
+                .expect("const 28");
+            spv[idx + 3] = 32;
+            assert!(!parse_compute_spirv_meta(&spv).uses_unbounded_psb_bitcast);
+        }
     }
 
     #[test]
