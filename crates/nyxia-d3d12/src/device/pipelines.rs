@@ -625,11 +625,11 @@ pub(super) fn synthesize_empty_fragment_spirv(
                 at += 4;
             }
             RootParamMeta::Table { ranges, .. } => {
-                at = align_up(at, 2);
-                for i in 0..ranges.len() as u32 {
-                    members.push((4 * (at + 2 * i), PushMember::UVec2));
+                if !ranges.is_empty() {
+                    at = align_up(at, 2);
+                    members.push((4 * at, PushMember::UVec2));
+                    at += 2;
                 }
-                at += 2 * ranges.len() as u32;
             }
         }
     }
@@ -3043,6 +3043,11 @@ mod tests {
                         TableRange::new(DescriptorKind::UnorderedAccessView, 1),
                     ],
                 },
+                RootParamMeta::Table {
+                    shader_register: 4,
+                    register_space: 0,
+                    ranges: Vec::new(),
+                },
             ],
             static_samplers: Vec::new(),
         };
@@ -3057,7 +3062,8 @@ mod tests {
             }
             i += wc;
         }
-        // dword 0 (u32), align->4 dword 4 (uvec4), dword 8 (uvec2), dword 10 (uvec2), dword 12 (sampler table uvec2).
-        assert_eq!(offsets, vec![(0, 0), (1, 16), (2, 32), (3, 40), (4, 48)]);
+        // dword 0 (u32), align->4 dword 4 (uvec4), dword 8 (one coalesced uvec2 for non-empty
+        // table; empty table emits none), dword 10 (sampler table uvec2).
+        assert_eq!(offsets, vec![(0, 0), (1, 16), (2, 32), (3, 40)]);
     }
 }

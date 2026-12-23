@@ -2045,7 +2045,76 @@ fn vk_slot47_depth_only_and_depth_bounds_pass_validation() {
         unsafe { com_release(pso_ds1) };
     }
 
+    // 3. Depth-only stream with multi-range descriptor table followed by a root parameter and
+    //    static sampler table: verifies synthesized fragment PushConstant layout matches VS
+    //    member-for-member and offset-for-offset (one uvec2 per non-empty table).
+    let multi_rs_encoded = {
+        use gantry_host_api::descriptor::{DescriptorKind, SamplerDesc};
+        use gantry_host_api::pipeline::{StaticSampler, TableRange};
+        NyrsRootSignature {
+            parameters: vec![
+                RootParamMeta::Table {
+                    shader_register: 0,
+                    register_space: 0,
+                    ranges: vec![
+                        TableRange::new(DescriptorKind::ShaderResourceView, 2),
+                        TableRange::new(DescriptorKind::UnorderedAccessView, 1),
+                    ],
+                },
+                RootParamMeta::Cbv {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+                RootParamMeta::Constants {
+                    shader_register: 1,
+                    register_space: 0,
+                    dword_count: 1,
+                },
+            ],
+            static_samplers: vec![StaticSampler {
+                shader_register: 0,
+                register_space: 0,
+                desc: SamplerDesc::default(),
+            }],
+        }
+        .encode()
+    };
+    let f16: Slot16Fn = slot_fn!(dev_ptr, 16usize, Slot16Fn);
+    let mut multi_rs: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            f16(
+                dev_ptr,
+                0,
+                multi_rs_encoded.as_ptr() as *const c_void,
+                multi_rs_encoded.len(),
+                &IID_ID3D12ROOT_SIGNATURE,
+                &mut multi_rs,
+            )
+        },
+        S_OK
+    );
+    let mut multi_depth_only = StreamBuilder::new();
+    multi_depth_only
+        .push_subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, multi_rs)
+        .push_subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
+            bytecode(TRI_VS_DXIL),
+        )
+        .push_subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+            DXGI_FORMAT_D32_FLOAT,
+        );
+    let d_multi = multi_depth_only.desc();
+    let mut pso_multi: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { f47(dev_ptr, &d_multi, &IID_ID3D12PIPELINE_STATE, &mut pso_multi) },
+        S_OK
+    );
+    assert!(!pso_multi.is_null());
     unsafe {
+        com_release(pso_multi);
+        com_release(multi_rs);
         com_release(gfx_rs);
         com_release(dev_ptr);
     }
