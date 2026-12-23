@@ -918,8 +918,8 @@ fn analyze_psb_in_entries(
     const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u32 = 346;
     const OP_GROUP_NON_UNIFORM_SHUFFLE_UP: u32 = 347;
     const OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN: u32 = 348;
-    const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u32 = 363;
-    const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u32 = 364;
+    const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u32 = 365;
+    const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u32 = 366;
     const STORAGE_CLASS_FUNCTION: u32 = 7;
 
     if psb_ptr_types.is_empty() || funcs.is_empty() || entry_ids.is_empty() {
@@ -1194,6 +1194,10 @@ fn analyze_psb_in_entries(
                 }
             }
 
+            // Heuristic matching untaken-predecessor SSA arms emitted by `gfx10-spv`:
+            // `OpUndef` is ignored alongside `const_zero_ids` only in `OpPhi`/`OpSelect`
+            // (without proving branch unreachability) and stays excluded from `const_ids` /
+            // `fn_const_ids` so bitwise ops with undef remain unrooted.
             let is_zero_or_undef = |id: u32| -> bool {
                 const_zero_ids.contains(&id)
                     || undef_ids.contains(&id)
@@ -4546,8 +4550,8 @@ mod tests {
             (346, true, "OpGroupNonUniformShuffleXor"),
             (347, true, "OpGroupNonUniformShuffleUp"),
             (348, true, "OpGroupNonUniformShuffleDown"),
-            (363, true, "OpGroupNonUniformQuadBroadcast"),
-            (364, true, "OpGroupNonUniformQuadSwap"),
+            (365, true, "OpGroupNonUniformQuadBroadcast"),
+            (366, true, "OpGroupNonUniformQuadSwap"),
         ];
 
         for &(opcode, has_extra_operand, name) in subgroup_ops {
@@ -4625,6 +4629,46 @@ mod tests {
                     "{name} ({label})"
                 );
             }
+        }
+
+        // Regression guard: 363/364 are OpGroupNonUniformLogicalOr/Xor (not quad ops)
+        // and must NOT propagate ops[3] as rooted address provenance.
+        for (opcode, name) in [
+            (363, "OpGroupNonUniformLogicalOr"),
+            (364, "OpGroupNonUniformLogicalXor"),
+        ] {
+            let words = spv_module(&[
+                spv_entry(5, 1, "main", &[20]),
+                spv_inst(16, &[1, 17, 64, 1, 1]),
+                spv_inst(21, &[2, 32, 0]),
+                spv_inst(21, &[3, 64, 0]),
+                spv_inst(23, &[4, 2, 4]),
+                spv_inst(30, &[5, 4]),
+                spv_inst(32, &[6, 9, 5]),
+                spv_inst(32, &[7, 9, 4]),
+                spv_inst(32, &[9, 5349, 2]),
+                spv_inst(43, &[2, 10, 0]),
+                spv_inst(43, &[2, 13, 32]),
+                spv_inst(43, &[2, 14, 3]),
+                spv_inst(59, &[6, 20, 9]),
+                spv_inst(54, &[98, 1, 0, 97]),
+                spv_inst(65, &[7, 30, 20, 10]),
+                spv_inst(61, &[4, 31, 30]),
+                spv_inst(81, &[2, 32, 31, 0]),
+                spv_inst(81, &[2, 33, 31, 1]),
+                spv_inst(113, &[3, 34, 32]),
+                spv_inst(113, &[3, 35, 33]),
+                spv_inst(196, &[3, 36, 35, 13]),
+                spv_inst(197, &[3, 37, 36, 34]),
+                spv_inst(opcode, &[3, 38, 14, 37, 10]),
+                spv_inst(120, &[9, 39, 38]),
+                spv_inst(61, &[2, 40, 39, 2, 4]),
+                spv_inst(56, &[]),
+            ]);
+            assert!(
+                parse_compute_spirv_meta(&words).uses_unrooted_bda,
+                "{name} ({opcode}) must not be treated as a quad broadcast/swap"
+            );
         }
     }
 
