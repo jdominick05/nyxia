@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::{d3d12_trace_enabled, take_saturating_trace_budget};
 
-/// Thread-safe atomic counters for the 20 GPU execution milestones.
+/// Thread-safe atomic counters for the 22 GPU execution milestones.
 ///
 /// Always active (independent of `NYXIA_TRACE_D3D12`) so `--probe-summary-json` reports accurate
 /// counts without requiring trace stderr output.
@@ -37,6 +37,8 @@ pub struct GpuExecutionMilestones {
     pub unavailable_pso_dispatches_skipped: AtomicU64,
     pub inline_va_dispatches_skipped: AtomicU64,
     pub inline_va_draws_skipped: AtomicU64,
+    pub unbounded_psb_bitcast_dispatches_skipped: AtomicU64,
+    pub unbounded_psb_bitcast_draws_skipped: AtomicU64,
 }
 
 /// Plain-data snapshot of [`GpuExecutionMilestones`].
@@ -65,6 +67,8 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub unavailable_pso_dispatches_skipped: u64,
     pub inline_va_dispatches_skipped: u64,
     pub inline_va_draws_skipped: u64,
+    pub unbounded_psb_bitcast_dispatches_skipped: u64,
+    pub unbounded_psb_bitcast_draws_skipped: u64,
 }
 
 impl GpuExecutionMilestonesSnapshot {
@@ -139,6 +143,12 @@ impl GpuExecutionMilestonesSnapshot {
             inline_va_draws_skipped: self
                 .inline_va_draws_skipped
                 .saturating_sub(baseline.inline_va_draws_skipped),
+            unbounded_psb_bitcast_dispatches_skipped: self
+                .unbounded_psb_bitcast_dispatches_skipped
+                .saturating_sub(baseline.unbounded_psb_bitcast_dispatches_skipped),
+            unbounded_psb_bitcast_draws_skipped: self
+                .unbounded_psb_bitcast_draws_skipped
+                .saturating_sub(baseline.unbounded_psb_bitcast_draws_skipped),
         }
     }
 }
@@ -168,10 +178,12 @@ impl GpuExecutionMilestones {
             unavailable_pso_dispatches_skipped: AtomicU64::new(0),
             inline_va_dispatches_skipped: AtomicU64::new(0),
             inline_va_draws_skipped: AtomicU64::new(0),
+            unbounded_psb_bitcast_dispatches_skipped: AtomicU64::new(0),
+            unbounded_psb_bitcast_draws_skipped: AtomicU64::new(0),
         }
     }
 
-    /// Capture a plain-data snapshot of all 20 counters.
+    /// Capture a plain-data snapshot of all 22 counters.
     #[must_use]
     pub fn snapshot(&self) -> GpuExecutionMilestonesSnapshot {
         GpuExecutionMilestonesSnapshot {
@@ -199,10 +211,16 @@ impl GpuExecutionMilestones {
                 .load(Ordering::Acquire),
             inline_va_dispatches_skipped: self.inline_va_dispatches_skipped.load(Ordering::Acquire),
             inline_va_draws_skipped: self.inline_va_draws_skipped.load(Ordering::Acquire),
+            unbounded_psb_bitcast_dispatches_skipped: self
+                .unbounded_psb_bitcast_dispatches_skipped
+                .load(Ordering::Acquire),
+            unbounded_psb_bitcast_draws_skipped: self
+                .unbounded_psb_bitcast_draws_skipped
+                .load(Ordering::Acquire),
         }
     }
 
-    /// Reset all 20 counters to zero.
+    /// Reset all 22 counters to zero.
     pub fn reset(&self) {
         self.successful_compute_psos.store(0, Ordering::Release);
         self.successful_graphics_psos.store(0, Ordering::Release);
@@ -228,6 +246,10 @@ impl GpuExecutionMilestones {
         self.inline_va_dispatches_skipped
             .store(0, Ordering::Release);
         self.inline_va_draws_skipped.store(0, Ordering::Release);
+        self.unbounded_psb_bitcast_dispatches_skipped
+            .store(0, Ordering::Release);
+        self.unbounded_psb_bitcast_draws_skipped
+            .store(0, Ordering::Release);
     }
 }
 
@@ -410,6 +432,20 @@ pub fn record_inline_va_dispatch_skipped() {
 pub fn record_inline_va_draw_skipped() {
     GPU_MILESTONES
         .inline_va_draws_skipped
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `unbounded_psb_bitcast_dispatches_skipped`.
+pub fn record_unbounded_psb_bitcast_dispatch_skipped() {
+    GPU_MILESTONES
+        .unbounded_psb_bitcast_dispatches_skipped
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `unbounded_psb_bitcast_draws_skipped`.
+pub fn record_unbounded_psb_bitcast_draw_skipped() {
+    GPU_MILESTONES
+        .unbounded_psb_bitcast_draws_skipped
         .fetch_add(1, Ordering::Relaxed);
 }
 

@@ -296,6 +296,11 @@ pub struct ComputeSpirvMeta {
     /// `PhysicalStorageBuffer` pointer types or dereference host-translated root descriptors and
     /// 1-hop descriptor-table/heap entries.
     pub uses_unrooted_bda: bool,
+    /// `true` when any function reachable from the `"main"` `GLCompute` entry point performs
+    /// `OpBitcast` converting a non-`PhysicalStorageBuffer` value directly to a
+    /// `PhysicalStorageBuffer` (`5349`) pointer type (without `mubuf_bounds_helper`-style
+    /// `OpConvertUToPtr` bounds checking).
+    pub uses_unbounded_psb_bitcast: bool,
 }
 
 impl Default for ComputeSpirvMeta {
@@ -303,6 +308,7 @@ impl Default for ComputeSpirvMeta {
         Self {
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: false,
+            uses_unbounded_psb_bitcast: false,
         }
     }
 }
@@ -639,11 +645,22 @@ fn collect_heap_uvec4_members(
     heap_members
 }
 
-/// Interprocedural 2-tier SSA provenance check over SPIR-V functions determining whether any
-/// target entry point in `entry_ids` (directly or through helper `OpFunctionCall`s) converts an
-/// unrooted address to a `PhysicalStorageBuffer` pointer type (`OpConvertUToPtr` or `OpBitcast`).
+/// Combined result of the entry-reachable SPIR-V `PhysicalStorageBuffer` analysis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SpirvPsbFlags {
+    uses_unrooted_bda: bool,
+    uses_unbounded_psb_bitcast: bool,
+}
+
+/// Interprocedural 2-tier SSA provenance and reachability check over SPIR-V functions determining:
+/// - `uses_unrooted_bda`: whether any target entry point in `entry_ids` (directly or through
+///   helper `OpFunctionCall`s) converts an unrooted address to a `PhysicalStorageBuffer` pointer
+///   type (`OpConvertUToPtr` or `OpBitcast`).
+/// - `uses_unbounded_psb_bitcast`: whether any function reachable from `entry_ids` executes
+///   `OpBitcast` from a non-`PhysicalStorageBuffer` value to a `PhysicalStorageBuffer` pointer
+///   type.
 #[allow(clippy::too_many_arguments)]
-fn detect_unrooted_bda_in_entries(
+fn analyze_psb_in_entries(
     words: &[u32],
     entry_ids: &[u32],
     funcs: &[SpirvFunc],
@@ -656,7 +673,7 @@ fn detect_unrooted_bda_in_entries(
     const_ids: &std::collections::HashSet<u32>,
     const_zero_ids: &std::collections::HashSet<u32>,
     root_params: Option<&[RootParamMeta]>,
-) -> bool {
+) -> SpirvPsbFlags {
     const OP_FUNCTION_CALL: u32 = 57;
     const OP_VARIABLE: u32 = 59;
     const OP_LOAD: u32 = 61;
@@ -689,7 +706,7 @@ fn detect_unrooted_bda_in_entries(
     const STORAGE_CLASS_FUNCTION: u32 = 7;
 
     if psb_ptr_types.is_empty() || funcs.is_empty() || entry_ids.is_empty() {
-        return false;
+        return SpirvPsbFlags::default();
     }
 
     let heap_uvec4_members = collect_heap_uvec4_members(root_params);
@@ -731,6 +748,7 @@ fn detect_unrooted_bda_in_entries(
     #[derive(Default)]
     struct FuncSummary {
         unrooted: bool,
+        unbounded_psb_bitcast: bool,
         param_sinks: Vec<ParamSink>,
         calls: Vec<(u32, Vec<AddrOrigin>)>,
     }
@@ -1207,6 +1225,7 @@ fn detect_unrooted_bda_in_entries(
 
             // Collect direct PSB conversion sites, outgoing function calls, and return provenance.
             let mut unrooted = false;
+            let mut unbounded_psb_bitcast = false;
             let mut param_sinks: Vec<ParamSink> = Vec::new();
             let mut calls: Vec<(u32, Vec<AddrOrigin>)> = Vec::new();
             let mut ret_acc: Option<AddrOrigin> = None;
@@ -1235,6 +1254,7 @@ fn detect_unrooted_bda_in_entries(
                             && psb_ptr_types.contains(&ops[0])
                             && !psb_ptr_vals.contains(&ops[2]) =>
                     {
+                        unbounded_psb_bitcast = true;
                         let addr_origin = origin_of(&origins, ops[2]);
                         if addr_origin.tier == RootTier::Unrooted {
                             if addr_origin.buf_from_buf == 0 && addr_origin.buf_from_table == 0 {
@@ -1289,6 +1309,7 @@ fn detect_unrooted_bda_in_entries(
             }
             summaries[idx] = FuncSummary {
                 unrooted,
+                unbounded_psb_bitcast,
                 param_sinks,
                 calls,
             };
@@ -1362,11 +1383,41 @@ fn detect_unrooted_bda_in_entries(
         }
     }
 
-    entry_ids.iter().any(|entry_id| {
+    let uses_unrooted_bda = entry_ids.iter().any(|entry_id| {
         fn_index
             .get(entry_id)
             .is_some_and(|&idx| summaries[idx].unrooted)
-    })
+    });
+
+    // Exact DFS reachability over the call graph from `entry_ids` for `unbounded_psb_bitcast`.
+    let mut visited = vec![false; summaries.len()];
+    let mut stack: Vec<usize> = entry_ids
+        .iter()
+        .filter_map(|id| fn_index.get(id).copied())
+        .collect();
+    let mut uses_unbounded_psb_bitcast = false;
+    while let Some(idx) = stack.pop() {
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        if summaries[idx].unbounded_psb_bitcast {
+            uses_unbounded_psb_bitcast = true;
+            break;
+        }
+        for (callee_id, _) in &summaries[idx].calls {
+            if let Some(&c_idx) = fn_index.get(callee_id)
+                && !visited[c_idx]
+            {
+                stack.push(c_idx);
+            }
+        }
+    }
+
+    SpirvPsbFlags {
+        uses_unrooted_bda,
+        uses_unbounded_psb_bitcast,
+    }
 }
 
 struct ParsedSpirvModule {
@@ -1658,8 +1709,8 @@ pub fn parse_compute_spirv_meta_with_roots(
         [1, 1, 1]
     };
 
-    let uses_unrooted_bda = main_entry_id.is_some_and(|entry_id| {
-        detect_unrooted_bda_in_entries(
+    let psb_flags = main_entry_id.map_or_else(SpirvPsbFlags::default, |entry_id| {
+        analyze_psb_in_entries(
             words,
             &[entry_id],
             &parsed.funcs,
@@ -1677,26 +1728,18 @@ pub fn parse_compute_spirv_meta_with_roots(
 
     ComputeSpirvMeta {
         workgroup_size,
-        uses_unrooted_bda,
+        uses_unrooted_bda: psb_flags.uses_unrooted_bda,
+        uses_unbounded_psb_bitcast: psb_flags.uses_unbounded_psb_bitcast,
     }
 }
 
-/// Scan compiled SPIR-V `words` across `Vertex` (`0`), `Fragment` (`4`), and `GLCompute` (`5`)
-/// `"main"` entry points to determine whether any entry converts an unrooted address to a
-/// `PhysicalStorageBuffer` (`5349`) pointer.
-///
-/// Uses 2-tier host-rooted provenance with optional `root_params` so 1-hop loads from `uvec2`
-/// descriptor tables and `ResourceHeap`/`SamplerHeap` `uvec4` roots are classified as
-/// `BufferRooted`, while 2-hop buffer pointer chases, root constants, and constants remain
-/// `Unrooted`. Fails closed to `false` on malformed or truncated SPIR-V.
-#[must_use]
-pub fn parse_spirv_unrooted_bda(words: &[u32], root_params: Option<&[RootParamMeta]>) -> bool {
+fn parse_spirv_psb_flags(words: &[u32], root_params: Option<&[RootParamMeta]>) -> SpirvPsbFlags {
     const EXEC_MODEL_VERTEX: u32 = 0;
     const EXEC_MODEL_FRAGMENT: u32 = 4;
     const EXEC_MODEL_GL_COMPUTE: u32 = 5;
 
     let Some(parsed) = parse_spirv_module_for_meta(words) else {
-        return false;
+        return SpirvPsbFlags::default();
     };
 
     let entry_ids: Vec<u32> = parsed
@@ -1711,7 +1754,7 @@ pub fn parse_spirv_unrooted_bda(words: &[u32], root_params: Option<&[RootParamMe
         })
         .collect();
 
-    detect_unrooted_bda_in_entries(
+    analyze_psb_in_entries(
         words,
         &entry_ids,
         &parsed.funcs,
@@ -1725,6 +1768,30 @@ pub fn parse_spirv_unrooted_bda(words: &[u32], root_params: Option<&[RootParamMe
         &parsed.const_zero_ids,
         root_params,
     )
+}
+
+/// Scan compiled SPIR-V `words` across `Vertex` (`0`), `Fragment` (`4`), and `GLCompute` (`5`)
+/// `"main"` entry points to determine whether any entry converts an unrooted address to a
+/// `PhysicalStorageBuffer` (`5349`) pointer.
+///
+/// Uses 2-tier host-rooted provenance with optional `root_params` so 1-hop loads from `uvec2`
+/// descriptor tables and `ResourceHeap`/`SamplerHeap` `uvec4` roots are classified as
+/// `BufferRooted`, while 2-hop buffer pointer chases, root constants, and constants remain
+/// `Unrooted`. Fails closed to `false` on malformed or truncated SPIR-V.
+#[must_use]
+pub fn parse_spirv_unrooted_bda(words: &[u32], root_params: Option<&[RootParamMeta]>) -> bool {
+    parse_spirv_psb_flags(words, root_params).uses_unrooted_bda
+}
+
+/// Scan compiled SPIR-V `words` across `Vertex` (`0`), `Fragment` (`4`), and `GLCompute` (`5`)
+/// `"main"` entry points to determine whether any reachable function executes `OpBitcast`
+/// converting a non-`PhysicalStorageBuffer` value directly to a `PhysicalStorageBuffer` (`5349`)
+/// pointer type.
+///
+/// Fails closed to `false` on malformed or truncated SPIR-V.
+#[must_use]
+pub fn parse_spirv_unbounded_psb_bitcast(words: &[u32]) -> bool {
+    parse_spirv_psb_flags(words, None).uses_unbounded_psb_bitcast
 }
 
 /// Inner state of `ID3D12PipelineState`.
@@ -1749,6 +1816,9 @@ pub struct PipelineState {
     /// Whether the pipeline (compute, vertex, or fragment stage) converts unrooted addresses to
     /// `PhysicalStorageBuffer` (`5349`).
     pub(crate) uses_unrooted_bda: bool,
+    /// Whether the pipeline (compute, vertex, or fragment stage) executes `OpBitcast` from a
+    /// non-`PhysicalStorageBuffer` value directly to a `PhysicalStorageBuffer` (`5349`) pointer.
+    pub(crate) uses_unbounded_psb_bitcast: bool,
 }
 
 impl Drop for PipelineState {
@@ -1821,6 +1891,7 @@ pub fn new_compute_pipeline_with_meta(
             root_params: None,
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
         },
     )
 }
@@ -1857,6 +1928,7 @@ pub fn new_compute_pipeline_with_root_params_and_meta(
             root_params: Some(Arc::new(root_params)),
             workgroup_size: sanitize_workgroup_size(meta.workgroup_size),
             uses_unrooted_bda: meta.uses_unrooted_bda,
+            uses_unbounded_psb_bitcast: meta.uses_unbounded_psb_bitcast,
         },
     )
 }
@@ -1866,8 +1938,11 @@ pub fn new_graphics_pipeline(
     host: Arc<dyn HostGpu>,
     template: GraphicsPipelineTemplate,
 ) -> ComPtr<ID3D12PipelineState> {
-    let uses_unrooted_bda = parse_spirv_unrooted_bda(&template.vs_words, None)
-        || parse_spirv_unrooted_bda(&template.ps_words, None);
+    let vs_flags = parse_spirv_psb_flags(&template.vs_words, None);
+    let ps_flags = parse_spirv_psb_flags(&template.ps_words, None);
+    let uses_unrooted_bda = vs_flags.uses_unrooted_bda || ps_flags.uses_unrooted_bda;
+    let uses_unbounded_psb_bitcast =
+        vs_flags.uses_unbounded_psb_bitcast || ps_flags.uses_unbounded_psb_bitcast;
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
@@ -1877,6 +1952,7 @@ pub fn new_graphics_pipeline(
             root_params: None,
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda,
+            uses_unbounded_psb_bitcast,
         },
     )
 }
@@ -1888,8 +1964,11 @@ pub fn new_graphics_pipeline_with_root_params(
     template: GraphicsPipelineTemplate,
     root_params: Vec<RootParamMeta>,
 ) -> ComPtr<ID3D12PipelineState> {
-    let uses_unrooted_bda = parse_spirv_unrooted_bda(&template.vs_words, Some(&root_params))
-        || parse_spirv_unrooted_bda(&template.ps_words, Some(&root_params));
+    let vs_flags = parse_spirv_psb_flags(&template.vs_words, Some(&root_params));
+    let ps_flags = parse_spirv_psb_flags(&template.ps_words, Some(&root_params));
+    let uses_unrooted_bda = vs_flags.uses_unrooted_bda || ps_flags.uses_unrooted_bda;
+    let uses_unbounded_psb_bitcast =
+        vs_flags.uses_unbounded_psb_bitcast || ps_flags.uses_unbounded_psb_bitcast;
     ComObject::new(
         &PSO_VTBL,
         PipelineState {
@@ -1899,6 +1978,7 @@ pub fn new_graphics_pipeline_with_root_params(
             root_params: Some(Arc::new(root_params)),
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda,
+            uses_unbounded_psb_bitcast,
         },
     )
 }
@@ -1917,6 +1997,7 @@ pub fn new_unavailable_pipeline(
             root_params: None,
             workgroup_size: [1, 1, 1],
             uses_unrooted_bda: false,
+            uses_unbounded_psb_bitcast: false,
         },
     )
 }
@@ -2879,6 +2960,7 @@ mod tests {
             ComputeSpirvMeta {
                 workgroup_size: [64, 1, 1],
                 uses_unrooted_bda: false,
+                uses_unbounded_psb_bitcast: false,
             }
         );
 
@@ -2894,6 +2976,7 @@ mod tests {
             ComputeSpirvMeta {
                 workgroup_size: [24, 3, 5],
                 uses_unrooted_bda: false,
+                uses_unbounded_psb_bitcast: false,
             }
         );
 
@@ -2939,6 +3022,7 @@ mod tests {
             ComputeSpirvMeta {
                 workgroup_size: [64, 1, 1],
                 uses_unrooted_bda: false,
+                uses_unbounded_psb_bitcast: false,
             }
         );
 
@@ -2987,6 +3071,7 @@ mod tests {
             ComputeSpirvMeta {
                 workgroup_size: [64, 1, 1],
                 uses_unrooted_bda: true,
+                uses_unbounded_psb_bitcast: false,
             }
         );
 
@@ -3018,6 +3103,7 @@ mod tests {
             ComputeSpirvMeta {
                 workgroup_size: [8, 8, 1],
                 uses_unrooted_bda: true,
+                uses_unbounded_psb_bitcast: true,
             }
         );
 
@@ -3124,6 +3210,7 @@ mod tests {
             ComputeSpirvMeta {
                 workgroup_size: [32, 4, 2],
                 uses_unrooted_bda: false,
+                uses_unbounded_psb_bitcast: false,
             }
         );
 
@@ -3719,5 +3806,201 @@ mod tests {
             spv_inst(56, &[]),
         ]);
         assert!(!parse_compute_spirv_meta(&uvec4_to_ivec4_lanes01).uses_unrooted_bda);
+        assert!(parse_compute_spirv_meta(&uvec4_to_ivec4_lanes01).uses_unbounded_psb_bitcast);
+    }
+
+    #[test]
+    fn unbounded_psb_bitcast_detects_non_psb_bitcasts_and_respects_reachability() {
+        // 1. Positive: rooted `uvec2 -> PSB` OpBitcast in `"main"` sets
+        //    `uses_unbounded_psb_bitcast == true` while `uses_unrooted_bda` remains `false`.
+        let rooted_v2uint_bitcast = spv_module(&[
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),   // u32
+            spv_inst(23, &[3, 2, 2]),    // uvec2
+            spv_inst(30, &[4, 3]),       // struct { uvec2 table0 }
+            spv_inst(32, &[5, 9, 4]),    // ptr PushConstant struct
+            spv_inst(32, &[6, 9, 3]),    // ptr PushConstant uvec2
+            spv_inst(32, &[7, 5349, 2]), // ptr PSB u32
+            spv_inst(43, &[2, 10, 0]),   // const 0
+            spv_inst(59, &[5, 20, 9]),   // PushConstant var
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[6, 30, 20, 10]),
+            spv_inst(61, &[3, 31, 30]),  // rooted uvec2
+            spv_inst(124, &[7, 32, 31]), // OpBitcast uvec2 -> PSB u32*
+            spv_inst(61, &[2, 33, 32, 2, 4]),
+            spv_inst(56, &[]),
+        ]);
+        let meta = parse_compute_spirv_meta(&rooted_v2uint_bitcast);
+        assert!(!meta.uses_unrooted_bda);
+        assert!(meta.uses_unbounded_psb_bitcast);
+        assert!(parse_spirv_unbounded_psb_bitcast(&rooted_v2uint_bitcast));
+
+        // 2. Positive: `v2uint -> PSB` OpBitcast in a reachable helper function (2 hops from main).
+        let reachable_helper_bitcast = spv_module(&[
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),
+            spv_inst(23, &[3, 2, 2]),
+            spv_inst(30, &[4, 3]),
+            spv_inst(32, &[5, 9, 4]),
+            spv_inst(32, &[6, 9, 3]),
+            spv_inst(32, &[7, 5349, 2]),
+            spv_inst(43, &[2, 10, 0]),
+            spv_inst(59, &[5, 20, 9]),
+            // Leaf helper %30(uvec2 %31) -> OpBitcast %7 %32 %31
+            spv_inst(54, &[2, 30, 0, 99]),
+            spv_inst(55, &[3, 31]),
+            spv_inst(124, &[7, 32, 31]),
+            spv_inst(61, &[2, 33, 32, 2, 4]),
+            spv_inst(254, &[33]),
+            spv_inst(56, &[]),
+            // Mid helper %40(uvec2 %41) -> calls %30(%41)
+            spv_inst(54, &[2, 40, 0, 99]),
+            spv_inst(55, &[3, 41]),
+            spv_inst(57, &[2, 42, 30, 41]),
+            spv_inst(254, &[42]),
+            spv_inst(56, &[]),
+            // Main %1 -> calls %40(rooted uvec2)
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[6, 50, 20, 10]),
+            spv_inst(61, &[3, 51, 50]),
+            spv_inst(57, &[2, 52, 40, 51]),
+            spv_inst(56, &[]),
+        ]);
+        let helper_meta = parse_compute_spirv_meta(&reachable_helper_bitcast);
+        assert!(!helper_meta.uses_unrooted_bda);
+        assert!(helper_meta.uses_unbounded_psb_bitcast);
+
+        // 3. Negative: `OpConvertUToPtr` (`u64 -> PSB`) followed by `PSB -> PSB` `OpBitcast`
+        //    (`ptr PSB u32 -> ptr PSB uvec4`) must NOT flag `uses_unbounded_psb_bitcast`.
+        let convert_and_psb_to_psb_bitcast = spv_module(&[
+            spv_entry(5, 1, "main", &[20]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),   // u32
+            spv_inst(21, &[3, 64, 0]),   // u64
+            spv_inst(23, &[4, 2, 4]),    // uvec4
+            spv_inst(30, &[5, 4]),       // struct { uvec4 root }
+            spv_inst(32, &[6, 9, 5]),    // ptr PushConstant struct
+            spv_inst(32, &[7, 9, 4]),    // ptr PushConstant uvec4
+            spv_inst(32, &[8, 5349, 2]), // ptr PSB u32
+            spv_inst(32, &[9, 5349, 4]), // ptr PSB uvec4
+            spv_inst(43, &[2, 10, 0]),
+            spv_inst(43, &[2, 11, 32]),
+            spv_inst(59, &[6, 20, 9]),
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(65, &[7, 30, 20, 10]),
+            spv_inst(61, &[4, 31, 30]),
+            spv_inst(81, &[2, 32, 31, 0]),
+            spv_inst(81, &[2, 33, 31, 1]),
+            spv_inst(113, &[3, 34, 32]),
+            spv_inst(113, &[3, 35, 33]),
+            spv_inst(196, &[3, 36, 35, 11]),
+            spv_inst(197, &[3, 37, 36, 34]),
+            spv_inst(120, &[8, 38, 37]), // OpConvertUToPtr u64 -> PSB u32*
+            spv_inst(124, &[9, 39, 38]), // OpBitcast PSB u32* -> PSB uvec4* (PSB -> PSB!)
+            spv_inst(61, &[4, 40, 39, 2, 16]),
+            spv_inst(56, &[]),
+        ]);
+        let psb_to_psb_meta = parse_compute_spirv_meta(&convert_and_psb_to_psb_bitcast);
+        assert!(!psb_to_psb_meta.uses_unrooted_bda);
+        assert!(!psb_to_psb_meta.uses_unbounded_psb_bitcast);
+        assert!(!parse_spirv_unbounded_psb_bitcast(
+            &convert_and_psb_to_psb_bitcast
+        ));
+
+        // 4. Negative: `v2uint -> PSB` `OpBitcast` inside an unreachable dead helper is ignored.
+        let unreachable_helper = spv_module(&[
+            spv_entry(5, 1, "main", &[]),
+            spv_inst(16, &[1, 17, 64, 1, 1]),
+            spv_inst(21, &[2, 32, 0]),
+            spv_inst(23, &[3, 2, 2]),
+            spv_inst(32, &[7, 5349, 2]),
+            // Dead helper %30 never called from %1.
+            spv_inst(54, &[2, 30, 0, 99]),
+            spv_inst(55, &[3, 31]),
+            spv_inst(124, &[7, 32, 31]),
+            spv_inst(61, &[2, 33, 32, 2, 4]),
+            spv_inst(254, &[33]),
+            spv_inst(56, &[]),
+            // Empty main %1.
+            spv_inst(54, &[98, 1, 0, 97]),
+            spv_inst(56, &[]),
+        ]);
+        assert!(!parse_compute_spirv_meta(&unreachable_helper).uses_unbounded_psb_bitcast);
+        assert!(!parse_spirv_unbounded_psb_bitcast(&unreachable_helper));
+
+        // 5. Graphics Vertex / Fragment wiring in `parse_spirv_unbounded_psb_bitcast` and
+        //    `new_graphics_pipeline*`.
+        let make_gfx_stage = |exec_model: u32, with_bitcast: bool| {
+            let mut insts = vec![
+                spv_entry(exec_model, 1, "main", &[20]),
+                spv_inst(21, &[2, 32, 0]),
+                spv_inst(23, &[3, 2, 2]),
+                spv_inst(30, &[4, 3]),
+                spv_inst(32, &[5, 9, 4]),
+                spv_inst(32, &[6, 9, 3]),
+                spv_inst(32, &[7, 5349, 2]),
+                spv_inst(43, &[2, 10, 0]),
+                spv_inst(59, &[5, 20, 9]),
+                spv_inst(54, &[98, 1, 0, 97]),
+            ];
+            if with_bitcast {
+                insts.push(spv_inst(65, &[6, 30, 20, 10]));
+                insts.push(spv_inst(61, &[3, 31, 30]));
+                insts.push(spv_inst(124, &[7, 32, 31]));
+                insts.push(spv_inst(61, &[2, 33, 32, 2, 4]));
+            }
+            insts.push(spv_inst(56, &[]));
+            spv_module(&insts)
+        };
+        let vs_bitcast = make_gfx_stage(0, true);
+        let vs_clean = make_gfx_stage(0, false);
+        let ps_bitcast = make_gfx_stage(4, true);
+        let ps_clean = make_gfx_stage(4, false);
+
+        assert!(parse_spirv_unbounded_psb_bitcast(&vs_bitcast));
+        assert!(!parse_spirv_unbounded_psb_bitcast(&vs_clean));
+        assert!(parse_spirv_unbounded_psb_bitcast(&ps_bitcast));
+        assert!(!parse_spirv_unbounded_psb_bitcast(&ps_clean));
+        assert!(!parse_spirv_unbounded_psb_bitcast(&[]));
+
+        let host: Arc<dyn HostGpu> = Arc::new(MockHost::new());
+        let rs_id = host
+            .create_root_signature(&RootSignatureDesc::new(&[]))
+            .expect("rs");
+        let make_tmpl = |vs: &[u32], ps: &[u32]| GraphicsPipelineTemplate {
+            root_signature: rs_id,
+            augmented_root_signature: None,
+            vs_words: Arc::new(vs.to_vec()),
+            ps_words: Arc::new(ps.to_vec()),
+            vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
+            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: Mutex::new(None),
+            fragment_subgroup_size: None,
+            variants: Mutex::new(HashMap::new()),
+        };
+
+        let gfx_clean = new_graphics_pipeline(Arc::clone(&host), make_tmpl(&vs_clean, &ps_clean));
+        assert!(!gfx_clean.state.uses_unrooted_bda);
+        assert!(!gfx_clean.state.uses_unbounded_psb_bitcast);
+
+        let gfx_vs = new_graphics_pipeline(Arc::clone(&host), make_tmpl(&vs_bitcast, &ps_clean));
+        assert!(!gfx_vs.state.uses_unrooted_bda);
+        assert!(gfx_vs.state.uses_unbounded_psb_bitcast);
+
+        let gfx_ps = new_graphics_pipeline_with_root_params(
+            Arc::clone(&host),
+            make_tmpl(&vs_clean, &ps_bitcast),
+            Vec::new(),
+        );
+        assert!(!gfx_ps.state.uses_unrooted_bda);
+        assert!(gfx_ps.state.uses_unbounded_psb_bitcast);
     }
 }

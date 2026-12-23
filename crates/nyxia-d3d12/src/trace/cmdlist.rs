@@ -210,6 +210,152 @@ pub fn trace_inline_va_draw_skipped(
     );
 }
 
+/// Process-wide cap for `unbounded_psb_bitcast_dispatch_skipped` trace lines.
+pub const UNBOUNDED_PSB_BITCAST_DISPATCH_SKIPPED_TRACE_CAP: u32 = 32;
+
+/// Pure single-line, address-free formatter for a compute dispatch skipped by the
+/// Xbox unbounded `OpBitcast -> PhysicalStorageBuffer` guard.
+///
+/// Emits only scalar counts and group dimensions; never formats guest addresses,
+/// pointers, or host paths.
+#[must_use]
+pub fn format_unbounded_psb_bitcast_dispatch_skipped_trace(
+    groups_x: u32,
+    groups_y: u32,
+    groups_z: u32,
+    root_descriptors: u8,
+    root_constants: u8,
+) -> String {
+    format!(
+        "[nyxia-d3d12] unbounded_psb_bitcast_dispatch_skipped groups={groups_x}x{groups_y}x{groups_z} root_descs={root_descriptors} root_consts={root_constants}"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_unbounded_psb_bitcast_dispatch_skipped_with(
+    budget: &AtomicU32,
+    cap: u32,
+    groups_x: u32,
+    groups_y: u32,
+    groups_z: u32,
+    root_descriptors: u8,
+    root_constants: u8,
+    emit: impl FnOnce(String),
+) -> bool {
+    if !take_saturating_trace_budget(budget, cap) {
+        return false;
+    }
+    emit(format_unbounded_psb_bitcast_dispatch_skipped_trace(
+        groups_x,
+        groups_y,
+        groups_z,
+        root_descriptors,
+        root_constants,
+    ));
+    true
+}
+
+/// Emit one capped, address-free `unbounded_psb_bitcast_dispatch_skipped` trace line when
+/// `NYXIA_TRACE_D3D12` is enabled (first [`UNBOUNDED_PSB_BITCAST_DISPATCH_SKIPPED_TRACE_CAP`]
+/// occurrences per process).
+///
+/// The disabled path returns immediately before formatting, touching atomics, or allocating.
+pub fn trace_unbounded_psb_bitcast_dispatch_skipped(
+    groups_x: u32,
+    groups_y: u32,
+    groups_z: u32,
+    root_descriptors: u8,
+    root_constants: u8,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    let _ = emit_unbounded_psb_bitcast_dispatch_skipped_with(
+        &EMITTED,
+        UNBOUNDED_PSB_BITCAST_DISPATCH_SKIPPED_TRACE_CAP,
+        groups_x,
+        groups_y,
+        groups_z,
+        root_descriptors,
+        root_constants,
+        |line| eprintln!("{line}"),
+    );
+}
+
+/// Process-wide cap for `unbounded_psb_bitcast_draw_skipped` trace lines.
+pub const UNBOUNDED_PSB_BITCAST_DRAW_SKIPPED_TRACE_CAP: u32 = 32;
+
+/// Pure single-line, address-free formatter for a graphics draw skipped by the
+/// Xbox unbounded `OpBitcast -> PhysicalStorageBuffer` guard.
+///
+/// Emits only static op labels and scalar counts; never formats guest addresses,
+/// pointers, or host paths.
+#[must_use]
+pub fn format_unbounded_psb_bitcast_draw_skipped_trace(
+    op: &'static str,
+    count: u32,
+    instances: u32,
+    root_descriptors: u8,
+    root_constants: u8,
+) -> String {
+    format!(
+        "[nyxia-d3d12] unbounded_psb_bitcast_draw_skipped op={op} count={count} instances={instances} root_descs={root_descriptors} root_consts={root_constants}"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_unbounded_psb_bitcast_draw_skipped_with(
+    budget: &AtomicU32,
+    cap: u32,
+    op: &'static str,
+    count: u32,
+    instances: u32,
+    root_descriptors: u8,
+    root_constants: u8,
+    emit: impl FnOnce(String),
+) -> bool {
+    if !take_saturating_trace_budget(budget, cap) {
+        return false;
+    }
+    emit(format_unbounded_psb_bitcast_draw_skipped_trace(
+        op,
+        count,
+        instances,
+        root_descriptors,
+        root_constants,
+    ));
+    true
+}
+
+/// Emit one capped, address-free `unbounded_psb_bitcast_draw_skipped` trace line when
+/// `NYXIA_TRACE_D3D12` is enabled (first [`UNBOUNDED_PSB_BITCAST_DRAW_SKIPPED_TRACE_CAP`]
+/// occurrences per process).
+///
+/// The disabled path returns immediately before formatting, touching atomics, or allocating.
+pub fn trace_unbounded_psb_bitcast_draw_skipped(
+    op: &'static str,
+    count: u32,
+    instances: u32,
+    root_descriptors: u8,
+    root_constants: u8,
+) {
+    if !d3d12_trace_enabled() {
+        return;
+    }
+    static EMITTED: AtomicU32 = AtomicU32::new(0);
+    let _ = emit_unbounded_psb_bitcast_draw_skipped_with(
+        &EMITTED,
+        UNBOUNDED_PSB_BITCAST_DRAW_SKIPPED_TRACE_CAP,
+        op,
+        count,
+        instances,
+        root_descriptors,
+        root_constants,
+        |line| eprintln!("{line}"),
+    );
+}
+
 /// Pure formatter for an `ExecuteIndirect` call trace line.
 #[must_use]
 pub fn format_cmdlist_execute_indirect_trace(

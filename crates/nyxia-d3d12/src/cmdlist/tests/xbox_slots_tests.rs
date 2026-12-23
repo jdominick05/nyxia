@@ -1420,6 +1420,7 @@ fn xbox_slot_80_dispatch_x_flag_matrix_div_ceil_zero_axes_no_pso_and_replay() {
         ComputeSpirvMeta {
             workgroup_size: [64, 8, 4],
             uses_unrooted_bda: false,
+            uses_unbounded_psb_bitcast: false,
         },
     );
 
@@ -1610,6 +1611,7 @@ fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
         ComputeSpirvMeta {
             workgroup_size: [64, 1, 1],
             uses_unrooted_bda: true,
+            uses_unbounded_psb_bitcast: false,
         },
     );
     let non_bda_cs_id = dyn_host
@@ -1628,6 +1630,7 @@ fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
         ComputeSpirvMeta {
             workgroup_size: [64, 1, 1],
             uses_unrooted_bda: false,
+            uses_unbounded_psb_bitcast: false,
         },
     );
 
@@ -2168,6 +2171,365 @@ fn xbox_direct_graphics_unrooted_bda_guard_and_desktop_unaffected() {
             .saturating_sub(before)
             .inline_va_draws_skipped,
         2
+    );
+    assert_eq!(unsafe { cmd_close(desktop_ptr) }, S_OK);
+
+    buffer_addrs.remove_by_id(ib_buf);
+    dyn_host.destroy_buffer(ib_buf);
+    dyn_host.destroy_texture_view(rtv_view);
+    dyn_host.destroy_texture(rtv_tex);
+}
+
+#[test]
+fn xbox_unbounded_psb_bitcast_guard_skips_xbox_and_preserves_desktop() {
+    let _milestone_guard = crate::device::tests::GPU_MILESTONE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    use crate::pipeline::{
+        GraphicsPipelineTemplate, new_graphics_pipeline, new_unavailable_pipeline,
+    };
+    use crate::trace::PsoTraceStage;
+    use crate::types::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, DXGI_FORMAT_R16_UINT};
+    use gantry_host_api::pipeline::{DepthState, RasterState, RenderTargetState};
+    use gantry_host_api::resource::{
+        TextureDesc, TextureUsage, TextureViewDesc, TextureViewDimension,
+    };
+
+    fn spv_inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(operands.len() + 1);
+        out.push((((operands.len() + 1) as u32) << 16) | (opcode & 0xFFFF));
+        out.extend_from_slice(operands);
+        out
+    }
+
+    fn make_rooted_bitcast_stage_spv(model: u32, with_bitcast: bool) -> Vec<u32> {
+        let mut w = vec![0x0723_0203, 0x0001_0600, 0, 48, 0];
+        w.extend(spv_inst(
+            15,
+            &[model, 1, u32::from_le_bytes(*b"main"), 0, 20],
+        ));
+        w.extend(spv_inst(19, &[4]));
+        w.extend(spv_inst(33, &[5, 4]));
+        w.extend(spv_inst(21, &[2, 32, 0])); // u32
+        w.extend(spv_inst(23, &[3, 2, 2])); // uvec2
+        w.extend(spv_inst(30, &[6, 3])); // struct { uvec2 table }
+        w.extend(spv_inst(32, &[7, 9, 6])); // ptr PushConstant struct
+        w.extend(spv_inst(32, &[8, 9, 3])); // ptr PushConstant uvec2
+        w.extend(spv_inst(32, &[9, 5349, 2])); // ptr PSB u32
+        w.extend(spv_inst(43, &[2, 10, 0]));
+        w.extend(spv_inst(59, &[7, 20, 9]));
+        w.extend(spv_inst(54, &[4, 1, 0, 5]));
+        w.extend(spv_inst(248, &[11]));
+        if with_bitcast {
+            w.extend(spv_inst(65, &[8, 30, 20, 10]));
+            w.extend(spv_inst(61, &[3, 31, 30]));
+            w.extend(spv_inst(124, &[9, 32, 31])); // OpBitcast uvec2 -> PSB u32* (rooted!)
+            w.extend(spv_inst(61, &[2, 33, 32, 2, 4]));
+        }
+        w.extend(spv_inst(253, &[]));
+        w.extend(spv_inst(56, &[]));
+        w
+    }
+
+    let host = Arc::new(ReplayTestHost::new());
+    let dyn_host: Arc<dyn HostGpu> = host.clone();
+    let descriptors = Arc::new(DescriptorRegistry::default());
+    let buffer_addrs = Arc::new(BufferAddressRegistry::default());
+    let rs_id = dyn_host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .expect("rs");
+    let rs_com = new_root_signature(Arc::clone(&dyn_host), rs_id, Vec::new(), Vec::new());
+
+    let cs_id = dyn_host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            rs_id,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&[0x0723_0203]),
+                "main",
+            ),
+        ))
+        .expect("cs");
+    let bitcast_cs_pso = new_compute_pipeline_with_meta(
+        Arc::clone(&dyn_host),
+        cs_id,
+        ComputeSpirvMeta {
+            workgroup_size: [64, 1, 1],
+            uses_unrooted_bda: false,
+            uses_unbounded_psb_bitcast: true,
+        },
+    );
+    let clean_cs_pso =
+        new_compute_pipeline_with_meta(Arc::clone(&dyn_host), cs_id, ComputeSpirvMeta::default());
+    let bitcast_gfx_pso = new_graphics_pipeline(
+        Arc::clone(&dyn_host),
+        GraphicsPipelineTemplate {
+            root_signature: rs_id,
+            augmented_root_signature: None,
+            vs_words: Arc::new(make_rooted_bitcast_stage_spv(0, true)),
+            ps_words: Arc::new(make_rooted_bitcast_stage_spv(4, false)),
+            vertices: Vec::new(),
+            per_instance_slots: Vec::new(),
+            render_targets: vec![RenderTargetState::new(Format::R8G8B8A8Unorm)],
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: Mutex::new(None),
+            fragment_subgroup_size: None,
+            variants: Mutex::new(HashMap::new()),
+        },
+    );
+    assert!(!bitcast_gfx_pso.state.uses_unrooted_bda);
+    assert!(bitcast_gfx_pso.state.uses_unbounded_psb_bitcast);
+
+    let unavail_cs = new_unavailable_pipeline(
+        Arc::clone(&dyn_host),
+        UnavailablePsoInfo {
+            stage: PsoTraceStage::Compute,
+            ordinal: Some(1),
+            reason: "test",
+        },
+    );
+    let unavail_gfx = new_unavailable_pipeline(
+        Arc::clone(&dyn_host),
+        UnavailablePsoInfo {
+            stage: PsoTraceStage::Vertex,
+            ordinal: Some(2),
+            reason: "test",
+        },
+    );
+
+    let rtv_tex = dyn_host
+        .create_texture(&TextureDesc::texture_2d(
+            32,
+            32,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                render_target: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .expect("rtv");
+    let rtv_view = dyn_host
+        .create_texture_view(&TextureViewDesc {
+            texture: rtv_tex,
+            format: Format::R8G8B8A8Unorm,
+            dimension: TextureViewDimension::D2,
+            aspect: TextureAspect::Color,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        })
+        .expect("rtv view");
+    let ib_buf = dyn_host
+        .create_buffer(
+            &BufferDesc::new(
+                64,
+                BufferUsage {
+                    index: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Upload),
+        )
+        .expect("ib");
+    let ib_va = 0x0000_0025_0000_0000u64;
+    buffer_addrs.insert(ib_va, 64, ib_buf);
+    let ibv = D3D12_INDEX_BUFFER_VIEW {
+        buffer_location: ib_va,
+        size_in_bytes: 12,
+        format: DXGI_FORMAT_R16_UINT,
+    };
+
+    // 1. Xbox command list skips direct Dispatch/DispatchX and Draw/DrawIndexed under rooted
+    //    `uses_unbounded_psb_bitcast` PSOs, incrementing only the distinct bitcast counters.
+    let xbox_cl = new_xbox_command_list(
+        Arc::clone(&dyn_host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        Arc::new(RwLock::new(HashMap::new())),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("xbox cl");
+    let xbox_ptr = xbox_cl.as_void_ptr();
+    let vtbl_words = unsafe { *(xbox_ptr as *const *const usize) };
+    let slot80: DispatchXFn = unsafe { std::mem::transmute(*vtbl_words.add(80)) };
+    xbox_cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .bound_rtvs
+        .push(rtv_view);
+
+    let before = snapshot_gpu_execution_milestones();
+    unsafe {
+        super::roots::cmd_set_compute_root_signature(xbox_ptr, rs_com.as_void_ptr());
+        super::roots::cmd_set_graphics_root_signature(xbox_ptr, rs_com.as_void_ptr());
+        super::draws::cmd_ia_set_primitive_topology(xbox_ptr, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        super::draws::cmd_ia_set_index_buffer(xbox_ptr, &ibv);
+
+        cmd_set_pipeline_state(xbox_ptr, bitcast_cs_pso.as_void_ptr());
+        super::draws::cmd_dispatch(xbox_ptr, 2, 1, 1);
+        slot80(xbox_ptr, 4, 1, 1, 0);
+
+        cmd_set_pipeline_state(xbox_ptr, bitcast_gfx_pso.as_void_ptr());
+        cmd_draw_instanced(xbox_ptr, 3, 1, 0, 0);
+        super::draws::cmd_draw_indexed_instanced(xbox_ptr, 6, 1, 0, 0, 0);
+    }
+    let delta_xbox = snapshot_gpu_execution_milestones().saturating_sub(before);
+    assert_eq!(delta_xbox.unbounded_psb_bitcast_dispatches_skipped, 2);
+    assert_eq!(delta_xbox.unbounded_psb_bitcast_draws_skipped, 2);
+    assert_eq!(delta_xbox.inline_va_dispatches_skipped, 0);
+    assert_eq!(delta_xbox.inline_va_draws_skipped, 0);
+    assert!(host.captured_dispatches.lock().unwrap().is_empty());
+    assert!(
+        host.ops
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .all(|&op| op != "draw" && op != "draw_indexed" && op != "begin_render_pass")
+    );
+
+    // Clean PSO on Xbox dispatches normally.
+    unsafe {
+        cmd_set_pipeline_state(xbox_ptr, clean_cs_pso.as_void_ptr());
+        super::draws::cmd_dispatch(xbox_ptr, 1, 1, 1);
+    }
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
+    assert_eq!(unsafe { cmd_close(xbox_ptr) }, S_OK);
+
+    // Unavailable PSO, ClearState, and Reset clear both `*_uses_unbounded_psb_bitcast` flags.
+    assert_eq!(
+        unsafe { cmd_reset_inner(xbox_ptr, std::ptr::null_mut(), bitcast_cs_pso.as_void_ptr(),) },
+        S_OK
+    );
+    assert!(
+        xbox_cl
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .compute_pso_uses_unbounded_psb_bitcast
+    );
+    unsafe { cmd_set_pipeline_state(xbox_ptr, unavail_cs.as_void_ptr()) };
+    assert!(
+        !xbox_cl
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .compute_pso_uses_unbounded_psb_bitcast
+    );
+    unsafe {
+        cmd_set_pipeline_state(xbox_ptr, bitcast_cs_pso.as_void_ptr());
+        cmd_set_pipeline_state(xbox_ptr, bitcast_gfx_pso.as_void_ptr());
+    }
+    assert!(
+        xbox_cl
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .graphics_pso_uses_unbounded_psb_bitcast
+    );
+    unsafe { cmd_set_pipeline_state(xbox_ptr, unavail_gfx.as_void_ptr()) };
+    assert!(
+        !xbox_cl
+            .state
+            .recording
+            .lock()
+            .unwrap()
+            .graphics_pso_uses_unbounded_psb_bitcast
+    );
+    unsafe {
+        cmd_set_pipeline_state(xbox_ptr, bitcast_cs_pso.as_void_ptr());
+        cmd_set_pipeline_state(xbox_ptr, bitcast_gfx_pso.as_void_ptr());
+        cmd_clear_state(xbox_ptr, std::ptr::null_mut());
+    }
+    {
+        let rec = xbox_cl.state.recording.lock().unwrap();
+        assert!(!rec.compute_pso_uses_unbounded_psb_bitcast);
+        assert!(!rec.graphics_pso_uses_unbounded_psb_bitcast);
+    }
+    unsafe {
+        cmd_set_pipeline_state(xbox_ptr, bitcast_cs_pso.as_void_ptr());
+        cmd_set_pipeline_state(xbox_ptr, bitcast_gfx_pso.as_void_ptr());
+    }
+    assert_eq!(
+        unsafe { cmd_reset_inner(xbox_ptr, std::ptr::null_mut(), std::ptr::null_mut()) },
+        S_OK
+    );
+    {
+        let rec = xbox_cl.state.recording.lock().unwrap();
+        assert!(!rec.compute_pso_uses_unbounded_psb_bitcast);
+        assert!(!rec.graphics_pso_uses_unbounded_psb_bitcast);
+    }
+
+    // 2. Desktop command list (`is_xbox == false`) is completely unaffected.
+    let desktop_cl = new_command_list(
+        Arc::clone(&dyn_host),
+        Arc::clone(&descriptors),
+        Arc::clone(&buffer_addrs),
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::ptr::null_mut(),
+    )
+    .expect("desktop cl");
+    let desktop_ptr = desktop_cl.as_void_ptr();
+    desktop_cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .bound_rtvs
+        .push(rtv_view);
+    host.captured_dispatches.lock().unwrap().clear();
+    let before_desktop = snapshot_gpu_execution_milestones();
+    unsafe {
+        super::roots::cmd_set_compute_root_signature(desktop_ptr, rs_com.as_void_ptr());
+        super::roots::cmd_set_graphics_root_signature(desktop_ptr, rs_com.as_void_ptr());
+        super::draws::cmd_ia_set_primitive_topology(
+            desktop_ptr,
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        );
+        super::draws::cmd_ia_set_index_buffer(desktop_ptr, &ibv);
+        cmd_set_pipeline_state(desktop_ptr, bitcast_cs_pso.as_void_ptr());
+        super::draws::cmd_dispatch(desktop_ptr, 2, 1, 1);
+        cmd_set_pipeline_state(desktop_ptr, bitcast_gfx_pso.as_void_ptr());
+        cmd_draw_instanced(desktop_ptr, 3, 1, 0, 0);
+        super::draws::cmd_draw_indexed_instanced(desktop_ptr, 6, 1, 0, 0, 0);
+    }
+    let delta_desktop = snapshot_gpu_execution_milestones().saturating_sub(before_desktop);
+    assert_eq!(delta_desktop.unbounded_psb_bitcast_dispatches_skipped, 0);
+    assert_eq!(delta_desktop.unbounded_psb_bitcast_draws_skipped, 0);
+    assert_eq!(host.captured_dispatches.lock().unwrap().len(), 1);
+    let desktop_seg = desktop_cl
+        .state
+        .recording
+        .lock()
+        .unwrap()
+        .active_segment()
+        .unwrap()
+        .id;
+    let desktop_ops = host
+        .ops
+        .lock()
+        .unwrap()
+        .get(&desktop_seg)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(desktop_ops.iter().filter(|&&op| op == "draw").count(), 1);
+    assert_eq!(
+        desktop_ops
+            .iter()
+            .filter(|&&op| op == "draw_indexed")
+            .count(),
+        1
     );
     assert_eq!(unsafe { cmd_close(desktop_ptr) }, S_OK);
 

@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use gantry_host_api::GpuError;
 use gantry_host_api::command::SubmitDesc;
+use gantry_host_api::{CommandListId, FenceId, GpuError, GpuResult};
 
 use crate::cmdlist::ID3D12GraphicsCommandList;
 use crate::com::{E_FAIL, E_INVALIDARG, HRESULT, S_OK};
@@ -23,7 +23,102 @@ use super::diag::{
     QueueDiagOperation, QueueDiagStage, report_queue_diag_failure, trace_execute_command_lists_x,
     trace_queue_submit_ok, trace_resume_x, trace_suspend_x,
 };
-use super::{ID3D12CommandQueue, QUEUE_TIMESTAMP_FREQUENCY_HZ, active_queues, is_active_queue};
+use super::{
+    ChunkChainFence, CommandQueueState, ID3D12CommandQueue, QUEUE_TIMESTAMP_FREQUENCY_HZ,
+    active_queues, is_active_queue,
+};
+
+/// Maximum segment count submitted in a single `HostGpu::submit` call before chunking
+/// asynchronously via the queue's persistent timeline chain fence.
+pub(super) const SUBMIT_CHUNK_MAX_SEGMENTS: usize = 8;
+
+/// Segments per chunk for oversized multi-command-list submissions when no command list split
+/// compute segments.
+pub(super) const SUBMIT_CHUNK_SIZE: usize = 4;
+
+/// Submit `ids` either in a single `HostGpu::submit` call (normal batches with
+/// `ids.len() <= SUBMIT_CHUNK_MAX_SEGMENTS` and no split compute command lists) or in bounded
+/// chunks chained asynchronously via `state.chunk_chain_fence` with zero CPU `wait_fence` stalls.
+///
+/// When chunking:
+/// - Each chunk with `chunk_idx > 0` waits on `(chain_fence, prev)` where `prev` is the timeline
+///   value signalled by `chunk_idx - 1`.
+/// - Each non-final chunk signals `(chain_fence, next)`.
+/// - The final chunk attaches `final_signal` (`(reaper_fence, ticket)`) when present, or signals
+///   `(chain_fence, next)` when `final_signal` is `None` so queue teardown always has a fence
+///   covering the final chunk's wait reference to `chain_fence`.
+/// - `chain.last_submitted` advances only after `host.submit` returns `Ok(())`; on the first chunk
+///   error submission stops immediately without submitting subsequent chunks or signalling
+///   `final_signal`.
+fn submit_ids_possibly_chunked(
+    state: &CommandQueueState,
+    ids: &[CommandListId],
+    any_split_compute: bool,
+    final_signal: Option<(FenceId, u64)>,
+) -> GpuResult<()> {
+    let use_chunked = ids.len() > 1 && (ids.len() > SUBMIT_CHUNK_MAX_SEGMENTS || any_split_compute);
+    if !use_chunked {
+        let mut submit_desc = SubmitDesc::new(ids);
+        if let Some((fence, value)) = final_signal {
+            submit_desc = submit_desc.signalling(fence, value);
+        }
+        return state.host.submit(&submit_desc);
+    }
+
+    let chunk_size = if any_split_compute {
+        1
+    } else {
+        SUBMIT_CHUNK_SIZE
+    };
+    let mut chain_guard = state
+        .chunk_chain_fence
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if chain_guard.is_none() {
+        let fence = state.host.create_fence(0)?;
+        *chain_guard = Some(ChunkChainFence {
+            fence,
+            last_submitted: 0,
+        });
+    }
+    let Some(chain) = chain_guard.as_mut() else {
+        return Err(GpuError::InvalidHandle);
+    };
+    let chain_fence = chain.fence;
+    let total_chunks = ids.len().div_ceil(chunk_size);
+    for (chunk_idx, chunk) in ids.chunks(chunk_size).enumerate() {
+        let is_last = chunk_idx + 1 == total_chunks;
+        let mut submit_desc = SubmitDesc::new(chunk);
+        if chunk_idx > 0 {
+            submit_desc = submit_desc.waiting_on(chain_fence, chain.last_submitted);
+        }
+        let next_chain_val = if is_last {
+            if let Some((reaper_fence, ticket)) = final_signal {
+                submit_desc = submit_desc.signalling(reaper_fence, ticket);
+                None
+            } else {
+                let next = chain
+                    .last_submitted
+                    .checked_add(1)
+                    .ok_or(GpuError::OutOfRange)?;
+                submit_desc = submit_desc.signalling(chain_fence, next);
+                Some(next)
+            }
+        } else {
+            let next = chain
+                .last_submitted
+                .checked_add(1)
+                .ok_or(GpuError::OutOfRange)?;
+            submit_desc = submit_desc.signalling(chain_fence, next);
+            Some(next)
+        };
+        state.host.submit(&submit_desc)?;
+        if let Some(next) = next_chain_val {
+            chain.last_submitted = next;
+        }
+    }
+    Ok(())
+}
 
 nyxia_guest_fn! {
 /// Xbox `ID3D12CommandQueue::SuspendX` handler (vtable slot `23`, discovery index `4`,
@@ -259,6 +354,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             })
             .collect();
 
+        let any_split_compute = validated_lists
+            .iter()
+            .any(|cl| cl.state.has_split_compute_segments());
         let has_scratch_flags: Vec<bool> = validated_lists
             .iter()
             .map(|cl| cl.state.has_scratch_buffers())
@@ -349,20 +447,24 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                 }
             }
             let ticket = tl.next_ticket;
-            tl.next_ticket = tl.next_ticket.saturating_add(1);
             let fence = tl.reaper.fence();
             for cl in &validated_lists {
                 cl.state.mark_submitted();
             }
             crate::trace::record_command_list_submission();
-            let submit_desc = SubmitDesc::new(&ids).signalling(fence, ticket);
-            let submit_res = obj.state.host.submit(&submit_desc);
-            // Destroy one-shot replay handles immediately after `submit` returns (Ok or Err);
-            // `HostGpu::destroy_command_list` defers Vulkan pool destruction until the GPU
-            // timeline passes the submission.
+            let submit_res = submit_ids_possibly_chunked(
+                &obj.state,
+                &ids,
+                any_split_compute,
+                Some((fence, ticket)),
+            );
+            // Destroy one-shot replay handles immediately after submission returns (Ok or Err);
+            // `HostGpu::destroy_command_list` defers Vulkan pool destruction for already-submitted
+            // chunks until GPU completion and immediately frees any unsubmitted chunks on error.
             destroy_pending_replays(pending_replays);
             match submit_res {
                 Ok(()) => {
+                    tl.next_ticket = tl.next_ticket.saturating_add(1);
                     tl.reaper.record_submitted(ticket);
                     for (cl, has_scratch) in validated_lists
                         .iter()
@@ -437,12 +539,12 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
             cl.state.mark_submitted();
         }
         crate::trace::record_command_list_submission();
-        let submit_desc = SubmitDesc::new(&ids);
-        let submit_res = obj.state.host.submit(&submit_desc);
-        // Destroy one-shot replay handles immediately after `submit` returns (Ok or Err);
-        // `HostGpu::destroy_command_list` defers Vulkan pool destruction until the GPU
-        // timeline passes the submission, preventing unbounded command-pool retention when
-        // a closed command list is resubmitted without `Reset`.
+        let submit_res = submit_ids_possibly_chunked(&obj.state, &ids, any_split_compute, None);
+        // Destroy one-shot replay handles immediately after submission returns (Ok or Err);
+        // `HostGpu::destroy_command_list` defers Vulkan pool destruction for already-submitted
+        // chunks until GPU completion and immediately frees any unsubmitted chunks on error,
+        // preventing unbounded command-pool retention when a closed command list is resubmitted
+        // without `Reset`.
         destroy_pending_replays(pending_replays);
         match submit_res {
             Ok(()) => {

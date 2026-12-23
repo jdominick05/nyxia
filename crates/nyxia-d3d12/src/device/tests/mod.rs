@@ -16418,3 +16418,769 @@ fn create_graphics_pso_wires_isg1_vertex_locations_and_rejects_null_semantic() {
         ]
     );
 }
+
+#[test]
+fn buffer_srv_uav_typed_element_sizing_clamping_and_oob_null_views() {
+    use crate::heap::{CpuDescriptorSlot, DESCRIPTOR_HANDLE_INCREMENT};
+    use crate::resource::{ResourceHandle, new_resource, new_resource_with_aliased_host_import};
+    use crate::types::{
+        D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC,
+        D3D12_SRV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_BUFFER, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_UINT,
+        DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN,
+    };
+    use gantry_host_api::descriptor::{BufferView, Descriptor};
+    use gantry_host_api::resource::{BufferDesc, BufferUsage, Format, MemoryClass};
+
+    // Custom host wrapper allowing selective zero `buffer_address` to exercise the Xbox UMA
+    // auto-import fallback (`Ok((addr, rem))`) branch directly.
+    struct ZeroAddrFallbackHost {
+        inner: MockHost,
+        zero_addr_buf: Mutex<Option<BufferId>>,
+    }
+
+    impl ZeroAddrFallbackHost {
+        fn new() -> Self {
+            Self {
+                inner: MockHost::new(),
+                zero_addr_buf: Mutex::new(None),
+            }
+        }
+    }
+
+    impl HostGpu for ZeroAddrFallbackHost {
+        fn adapter_info(&self) -> &AdapterInfo {
+            self.inner.adapter_info()
+        }
+        fn device_info(&self) -> DeviceInfo {
+            self.inner.device_info()
+        }
+        fn features(&self) -> &Features {
+            self.inner.features()
+        }
+        fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+            self.inner.create_buffer(desc)
+        }
+        fn destroy_buffer(&self, buffer: BufferId) {
+            self.inner.destroy_buffer(buffer);
+        }
+        fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
+            self.inner.buffer_desc(buffer)
+        }
+        fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
+            if *self.zero_addr_buf.lock().unwrap() == Some(buffer) {
+                return Ok(0);
+            }
+            self.inner.buffer_address(buffer)
+        }
+        fn map_buffer(
+            &self,
+            buffer: BufferId,
+            offset: u64,
+            size: u64,
+        ) -> GpuResult<MappedRange<'_>> {
+            self.inner.map_buffer(buffer, offset, size)
+        }
+        fn unmap_buffer(&self, range: MappedRange<'_>) {
+            self.inner.unmap_buffer(range);
+        }
+        fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+            self.inner.create_texture(desc)
+        }
+        fn destroy_texture(&self, texture: TextureId) {
+            self.inner.destroy_texture(texture);
+        }
+        fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
+            self.inner.texture_desc(texture)
+        }
+        fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
+            self.inner.create_texture_view(desc)
+        }
+        fn destroy_texture_view(&self, view: TextureViewId) {
+            self.inner.destroy_texture_view(view);
+        }
+        fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
+            self.inner.create_descriptor_heap(desc)
+        }
+        fn destroy_descriptor_heap(&self, heap: DescriptorHeapId) {
+            self.inner.destroy_descriptor_heap(heap);
+        }
+        fn write_descriptors(
+            &self,
+            heap: DescriptorHeapId,
+            first: u32,
+            descriptors: &[Descriptor],
+        ) -> GpuResult<()> {
+            self.inner.write_descriptors(heap, first, descriptors)
+        }
+        fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+            self.inner.copy_descriptors(copies)
+        }
+        fn descriptors_written(&self, range: DescriptorRange) {
+            self.inner.descriptors_written(range);
+        }
+        fn create_root_signature(
+            &self,
+            desc: &RootSignatureDesc<'_>,
+        ) -> GpuResult<RootSignatureId> {
+            self.inner.create_root_signature(desc)
+        }
+        fn destroy_root_signature(&self, root: RootSignatureId) {
+            self.inner.destroy_root_signature(root);
+        }
+        fn create_graphics_pipeline(
+            &self,
+            desc: &GraphicsPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            self.inner.create_graphics_pipeline(desc)
+        }
+        fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
+            self.inner.destroy_graphics_pipeline(pipeline);
+        }
+        fn create_compute_pipeline(
+            &self,
+            desc: &ComputePipelineDesc<'_>,
+        ) -> GpuResult<ComputePipelineId> {
+            self.inner.create_compute_pipeline(desc)
+        }
+        fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
+            self.inner.destroy_compute_pipeline(pipeline);
+        }
+        fn create_command_list(&self, kind: CommandListKind) -> GpuResult<CommandListId> {
+            self.inner.create_command_list(kind)
+        }
+        fn destroy_command_list(&self, list: CommandListId) {
+            self.inner.destroy_command_list(list);
+        }
+        fn begin_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.begin_command_list(list)
+        }
+        fn end_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_command_list(list)
+        }
+        fn reset_command_list(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.reset_command_list(list)
+        }
+        fn barriers(&self, list: CommandListId, barriers: &[Barrier]) -> GpuResult<()> {
+            self.inner.barriers(list, barriers)
+        }
+        fn clear_render_target(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            color: [f32; 4],
+        ) -> GpuResult<()> {
+            self.inner.clear_render_target(list, view, color)
+        }
+        fn clear_depth_stencil(
+            &self,
+            list: CommandListId,
+            view: TextureViewId,
+            depth: f32,
+            stencil: u8,
+        ) -> GpuResult<()> {
+            self.inner.clear_depth_stencil(list, view, depth, stencil)
+        }
+        fn copy_buffer(&self, list: CommandListId, copy: &BufferCopy) -> GpuResult<()> {
+            self.inner.copy_buffer(list, copy)
+        }
+        fn copy_texture(&self, list: CommandListId, copy: &TextureCopy) -> GpuResult<()> {
+            self.inner.copy_texture(list, copy)
+        }
+        fn copy_buffer_to_texture(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_buffer_to_texture(list, copy)
+        }
+        fn copy_texture_to_buffer(
+            &self,
+            list: CommandListId,
+            copy: &BufferTextureCopy,
+        ) -> GpuResult<()> {
+            self.inner.copy_texture_to_buffer(list, copy)
+        }
+        fn begin_render_pass(
+            &self,
+            list: CommandListId,
+            desc: &RenderPassDesc<'_>,
+        ) -> GpuResult<()> {
+            self.inner.begin_render_pass(list, desc)
+        }
+        fn end_render_pass(&self, list: CommandListId) -> GpuResult<()> {
+            self.inner.end_render_pass(list)
+        }
+        fn bind_graphics_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: GraphicsPipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_graphics_pipeline(list, pipeline)
+        }
+        fn bind_compute_pipeline(
+            &self,
+            list: CommandListId,
+            pipeline: ComputePipelineId,
+        ) -> GpuResult<()> {
+            self.inner.bind_compute_pipeline(list, pipeline)
+        }
+        fn set_root_constants(&self, list: CommandListId, rc: RootConstants<'_>) -> GpuResult<()> {
+            self.inner.set_root_constants(list, rc)
+        }
+        fn set_root_descriptor(&self, list: CommandListId, rd: RootDescriptor) -> GpuResult<()> {
+            self.inner.set_root_descriptor(list, rd)
+        }
+        fn set_descriptor_table(
+            &self,
+            list: CommandListId,
+            table: DescriptorTable<'_>,
+        ) -> GpuResult<()> {
+            self.inner.set_descriptor_table(list, table)
+        }
+        fn set_viewports(&self, list: CommandListId, viewports: &[Viewport]) -> GpuResult<()> {
+            self.inner.set_viewports(list, viewports)
+        }
+        fn set_scissors(&self, list: CommandListId, scissors: &[ScissorRect]) -> GpuResult<()> {
+            self.inner.set_scissors(list, scissors)
+        }
+        fn set_vertex_buffers(
+            &self,
+            list: CommandListId,
+            first: u32,
+            views: &[VertexBufferView],
+        ) -> GpuResult<()> {
+            self.inner.set_vertex_buffers(list, first, views)
+        }
+        fn set_index_buffer(&self, list: CommandListId, view: IndexBufferView) -> GpuResult<()> {
+            self.inner.set_index_buffer(list, view)
+        }
+        fn draw(&self, list: CommandListId, args: DrawArgs) -> GpuResult<()> {
+            self.inner.draw(list, args)
+        }
+        fn draw_indexed(&self, list: CommandListId, args: DrawIndexedArgs) -> GpuResult<()> {
+            self.inner.draw_indexed(list, args)
+        }
+        fn dispatch(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
+            self.inner.dispatch(list, args)
+        }
+        fn create_fence(&self, initial: u64) -> GpuResult<FenceId> {
+            self.inner.create_fence(initial)
+        }
+        fn destroy_fence(&self, fence: FenceId) {
+            self.inner.destroy_fence(fence);
+        }
+        fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
+            self.inner.fence_value(fence)
+        }
+        fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
+            self.inner.wait_fence(fence, value, timeout_ns)
+        }
+        fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
+            self.inner.submit(desc)
+        }
+        fn wait_idle(&self) -> GpuResult<()> {
+            self.inner.wait_idle()
+        }
+        fn create_swapchain(&self, desc: &SwapchainDesc) -> GpuResult<SwapchainId> {
+            self.inner.create_swapchain(desc)
+        }
+        fn destroy_swapchain(&self, swapchain: SwapchainId) {
+            self.inner.destroy_swapchain(swapchain);
+        }
+        fn swapchain_info(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
+            self.inner.swapchain_info(swapchain)
+        }
+        fn acquire_next_image(
+            &self,
+            swapchain: SwapchainId,
+            timeout_ns: Option<u64>,
+        ) -> GpuResult<AcquiredImage> {
+            self.inner.acquire_next_image(swapchain, timeout_ns)
+        }
+        fn present(
+            &self,
+            swapchain: SwapchainId,
+            image: AcquiredImage,
+        ) -> GpuResult<PresentResult> {
+            self.inner.present(swapchain, image)
+        }
+        fn resize_swapchain(
+            &self,
+            swapchain: SwapchainId,
+            width: u32,
+            height: u32,
+        ) -> GpuResult<SwapchainInfo> {
+            self.inner.resize_swapchain(swapchain, width, height)
+        }
+    }
+
+    let host_impl = Arc::new(ZeroAddrFallbackHost::new());
+    let host: Arc<dyn HostGpu> = host_impl.clone();
+    let dev = create_device_with_callbacks_and_origin(
+        Arc::clone(&host),
+        None,
+        None,
+        None,
+        None,
+        None,
+        DeviceOrigin::Xbox,
+    );
+    let dvt = unsafe { &*dev.vtbl };
+
+    // Create a 32-slot CBV/SRV/UAV descriptor heap.
+    use crate::com::IID_ID3D12DESCRIPTOR_HEAP;
+    let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        num_descriptors: 32,
+        flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        node_mask: 0,
+    };
+    let mut heap_raw: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            (dvt.create_descriptor_heap)(
+                dev.as_void_ptr(),
+                &heap_desc,
+                &IID_ID3D12DESCRIPTOR_HEAP,
+                &mut heap_raw,
+            )
+        },
+        S_OK
+    );
+    let heap = unsafe { ComPtr::from_raw_owned(heap_raw as *mut ID3D12DescriptorHeap) };
+    let heap_vtbl = unsafe { &*heap.vtbl };
+    let base_cpu = unsafe { (heap_vtbl.get_cpu_handle)(heap.as_void_ptr()) };
+    let cpu = |slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: base_cpu.ptr + slot * DESCRIPTOR_HANDLE_INCREMENT,
+    };
+    let read_bv = |slot: usize| -> BufferView {
+        let resolved = dev
+            .state
+            .descriptors
+            .resolve_cpu_handle(cpu(slot))
+            .expect("resolve slot");
+        let guard = resolved.entry.slots.read().unwrap();
+        match guard[resolved.slot as usize] {
+            CpuDescriptorSlot::Shader(Descriptor::Buffer(bv)) => bv,
+            other => panic!("expected Buffer descriptor in slot {slot}, got {other:?}"),
+        }
+    };
+
+    // 1. Committed 64-byte buffer: verify 1-byte (`R8Uint`, `R8Unorm`) and 2-byte
+    //    (`R16Uint`, `R16Float`) typed buffer SRVs use element byte size (NOT hardcoded 4) and
+    //    preserve `format: Some(...)`.
+    let buf64_id = host
+        .create_buffer(&BufferDesc::new(
+            64,
+            BufferUsage {
+                shader_read: true,
+                unordered_access: true,
+                ..BufferUsage::NONE
+            },
+        ))
+        .expect("buf64");
+    let buf64_addr = host.buffer_address(buf64_id).expect("buf64 addr");
+    let buf64 = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(buf64_id),
+        D3D12_RESOURCE_DESC::buffer(64, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        buf64_addr,
+        &dev.state.upload_tracker,
+    );
+
+    let srv_r8_uint = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_R8_UINT,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 3,
+        num_elements_or_mips: 16,
+        structure_byte_stride: 0,
+    };
+    let srv_r8_unorm = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_R8_UNORM,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 0,
+        num_elements_or_mips: 64,
+        structure_byte_stride: 0,
+    };
+    let srv_r16_uint = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_R16_UINT,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 5,
+        num_elements_or_mips: 10,
+        structure_byte_stride: 0,
+    };
+    let srv_r16_float = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_R16_FLOAT,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 1,
+        num_elements_or_mips: 100, // 200 bytes requested -> clamped to 64 - 2 = 62 bytes
+        structure_byte_stride: 0,
+    };
+    let srv_raw_clamped = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_R32_TYPELESS,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 4,   // offset = 16
+        num_elements_or_mips: 100, // requested 400 -> clamped to 48
+        structure_byte_stride: 0,
+    };
+    let srv_struct_floor = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 1,  // offset = 24
+        num_elements_or_mips: 10, // requested 240 -> remaining 40, floored to 24 (1 whole element)
+        structure_byte_stride: 24,
+    };
+    let uav_r16_clamped = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R16_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 2,    // offset = 4
+        num_elements_or_plane: 100, // requested 200 -> clamped to 60
+        structure_byte_stride: 0,
+    };
+
+    unsafe {
+        (dvt.create_shader_resource_view)(
+            dev.as_void_ptr(),
+            buf64.as_void_ptr(),
+            &srv_r8_uint,
+            cpu(0),
+        );
+        (dvt.create_shader_resource_view)(
+            dev.as_void_ptr(),
+            buf64.as_void_ptr(),
+            &srv_r8_unorm,
+            cpu(1),
+        );
+        (dvt.create_shader_resource_view)(
+            dev.as_void_ptr(),
+            buf64.as_void_ptr(),
+            &srv_r16_uint,
+            cpu(2),
+        );
+        (dvt.create_shader_resource_view)(
+            dev.as_void_ptr(),
+            buf64.as_void_ptr(),
+            &srv_r16_float,
+            cpu(3),
+        );
+        (dvt.create_shader_resource_view)(
+            dev.as_void_ptr(),
+            buf64.as_void_ptr(),
+            &srv_raw_clamped,
+            cpu(4),
+        );
+        (dvt.create_shader_resource_view)(
+            dev.as_void_ptr(),
+            buf64.as_void_ptr(),
+            &srv_struct_floor,
+            cpu(5),
+        );
+        (dvt.create_unordered_access_view)(
+            dev.as_void_ptr(),
+            buf64.as_void_ptr(),
+            std::ptr::null_mut(),
+            &uav_r16_clamped,
+            cpu(6),
+        );
+    }
+
+    assert_eq!(
+        read_bv(0),
+        BufferView {
+            address: buf64_addr + 3,
+            size: 16,
+            stride: 0,
+            format: Some(Format::R8Uint),
+        }
+    );
+    assert_eq!(
+        read_bv(1),
+        BufferView {
+            address: buf64_addr,
+            size: 64,
+            stride: 0,
+            format: Some(Format::R8Unorm),
+        }
+    );
+    assert_eq!(
+        read_bv(2),
+        BufferView {
+            address: buf64_addr + 10,
+            size: 20,
+            stride: 0,
+            format: Some(Format::R16Uint),
+        }
+    );
+    assert_eq!(
+        read_bv(3),
+        BufferView {
+            address: buf64_addr + 2,
+            size: 62,
+            stride: 0,
+            format: Some(Format::R16Float),
+        }
+    );
+    assert_eq!(read_bv(4), BufferView::raw(buf64_addr + 16, 48));
+    assert_eq!(read_bv(5), BufferView::structured(buf64_addr + 24, 24, 24));
+    assert_eq!(
+        read_bv(6),
+        BufferView {
+            address: buf64_addr + 4,
+            size: 60,
+            stride: 0,
+            format: Some(Format::R16Uint),
+        }
+    );
+
+    // 2. OOB `offset >= avail` and `clamped_size == 0` MUST overwrite existing slots with
+    //    `BufferView::raw(0, 0)` (not silently skip writing the slot).
+    let srv_oob = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_R8_UINT,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 64, // offset == avail
+        num_elements_or_mips: 8,
+        structure_byte_stride: 0,
+    };
+    let uav_oob = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R32_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 16, // offset == 64 == avail
+        num_elements_or_plane: 4,
+        structure_byte_stride: 0,
+    };
+    let srv_zero_count = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_R16_UINT,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 0,
+        num_elements_or_mips: 0,
+        structure_byte_stride: 0,
+    };
+    unsafe {
+        // Pre-populate slots 7, 8, 9 with valid non-null views, then overwrite with OOB/zero views.
+        (dvt.create_shader_resource_view)(
+            dev.as_void_ptr(),
+            buf64.as_void_ptr(),
+            &srv_r8_unorm,
+            cpu(7),
+        );
+        (dvt.create_shader_resource_view)(
+            dev.as_void_ptr(),
+            buf64.as_void_ptr(),
+            &srv_r8_unorm,
+            cpu(8),
+        );
+        (dvt.create_shader_resource_view)(
+            dev.as_void_ptr(),
+            buf64.as_void_ptr(),
+            &srv_r8_unorm,
+            cpu(9),
+        );
+        assert_ne!(read_bv(7), BufferView::raw(0, 0));
+        assert_ne!(read_bv(8), BufferView::raw(0, 0));
+        assert_ne!(read_bv(9), BufferView::raw(0, 0));
+
+        (dvt.create_shader_resource_view)(dev.as_void_ptr(), buf64.as_void_ptr(), &srv_oob, cpu(7));
+        (dvt.create_unordered_access_view)(
+            dev.as_void_ptr(),
+            buf64.as_void_ptr(),
+            std::ptr::null_mut(),
+            &uav_oob,
+            cpu(8),
+        );
+        (dvt.create_shader_resource_view)(
+            dev.as_void_ptr(),
+            buf64.as_void_ptr(),
+            &srv_zero_count,
+            cpu(9),
+        );
+    }
+    assert_eq!(read_bv(7), BufferView::raw(0, 0));
+    assert_eq!(read_bv(8), BufferView::raw(0, 0));
+    assert_eq!(read_bv(9), BufferView::raw(0, 0));
+
+    // 3. Aliased host buffer (`host_buffer_offset = 0x100 > desc.width = 48` inside a 512-byte
+    //    slab): `desc.width` is already this resource's own byte span from `host_buffer_offset()`,
+    //    so `avail = 48` (NOT `48 - 0x100 = 0`), while `host_rem` also caps if slab is shorter.
+    let slab_id = host
+        .create_buffer(&BufferDesc::new(
+            512,
+            BufferUsage {
+                shader_read: true,
+                unordered_access: true,
+                ..BufferUsage::NONE
+            },
+        ))
+        .expect("slab");
+    let slab_addr = host.buffer_address(slab_id).expect("slab addr");
+    let aliased = new_resource_with_aliased_host_import(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(slab_id),
+        0x100,
+        D3D12_RESOURCE_DESC::buffer(48, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Upload,
+        0x7000_0000,
+        &dev.state.upload_tracker,
+        0x1000,
+        Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>,
+    );
+    let aliased_oversized_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_R8_UINT,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 8,
+        num_elements_or_mips: 128, // clamped to 48 - 8 = 40
+        structure_byte_stride: 0,
+    };
+    unsafe {
+        (dvt.create_shader_resource_view)(
+            dev.as_void_ptr(),
+            aliased.as_void_ptr(),
+            &aliased_oversized_srv,
+            cpu(10),
+        );
+    }
+    assert_eq!(
+        read_bv(10),
+        BufferView {
+            address: slab_addr + 0x100 + 8,
+            size: 40,
+            stride: 0,
+            format: Some(Format::R8Uint),
+        }
+    );
+
+    // 4. Xbox auto-import `Ok((addr, rem))` branch: intersects `rem` with `desc.width` for BOTH
+    //    SRV and UAV, and writes null `BufferView::raw(0, 0)` when `offset >= avail`.
+    let backing_buf = host
+        .create_buffer(&BufferDesc::new(
+            128,
+            BufferUsage {
+                shader_read: true,
+                unordered_access: true,
+                ..BufferUsage::NONE
+            },
+        ))
+        .expect("backing");
+    let backing_addr = host.buffer_address(backing_buf).expect("backing addr");
+    let guest_base_va = 0x0000_0030_0000_0000u64;
+    // Register `[guest_base_va .. guest_base_va + 128)`, then place a resource at `+96` so
+    // `rem == 32` while `desc.width == 64` -> `avail = min(64, 32) = 32`!
+    dev.state
+        .buffer_addrs
+        .insert(guest_base_va, 128, backing_buf);
+    let dummy_buf = host
+        .create_buffer(&BufferDesc::new(
+            64,
+            BufferUsage {
+                shader_read: true,
+                unordered_access: true,
+                ..BufferUsage::NONE
+            },
+        ))
+        .expect("dummy");
+    *host_impl.zero_addr_buf.lock().unwrap() = Some(dummy_buf);
+    let xbox_res = new_resource(
+        Arc::clone(&host),
+        ResourceHandle::Buffer(dummy_buf),
+        D3D12_RESOURCE_DESC::buffer(64, 0),
+        D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+        D3D12_HEAP_FLAG_NONE,
+        MemoryClass::Device,
+        guest_base_va + 96,
+        &dev.state.upload_tracker,
+    );
+    let xbox_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        format: DXGI_FORMAT_R16_UINT,
+        view_dimension: D3D12_SRV_DIMENSION_BUFFER,
+        shader_4_component_mapping: 0x1688,
+        first_element_or_mip: 2,  // offset = 4
+        num_elements_or_mips: 30, // requested 60 -> clamped to rem(32) - 4 = 28
+        structure_byte_stride: 0,
+    };
+    let xbox_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R8_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 4,   // offset = 4
+        num_elements_or_plane: 60, // requested 60 -> clamped to rem(32) - 4 = 28
+        structure_byte_stride: 0,
+    };
+    let xbox_uav_oob = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        format: DXGI_FORMAT_R8_UINT,
+        view_dimension: D3D12_UAV_DIMENSION_BUFFER,
+        first_element_or_mip: 32, // offset == rem(32) -> null view
+        num_elements_or_plane: 8,
+        structure_byte_stride: 0,
+    };
+    unsafe {
+        (dvt.create_shader_resource_view)(
+            dev.as_void_ptr(),
+            xbox_res.as_void_ptr(),
+            &xbox_srv,
+            cpu(11),
+        );
+        (dvt.create_unordered_access_view)(
+            dev.as_void_ptr(),
+            xbox_res.as_void_ptr(),
+            std::ptr::null_mut(),
+            &xbox_uav,
+            cpu(12),
+        );
+        // Pre-populate slot 13, then overwrite with OOB UAV.
+        (dvt.create_shader_resource_view)(
+            dev.as_void_ptr(),
+            xbox_res.as_void_ptr(),
+            &xbox_srv,
+            cpu(13),
+        );
+        assert_ne!(read_bv(13), BufferView::raw(0, 0));
+        (dvt.create_unordered_access_view)(
+            dev.as_void_ptr(),
+            xbox_res.as_void_ptr(),
+            std::ptr::null_mut(),
+            &xbox_uav_oob,
+            cpu(13),
+        );
+    }
+    assert_eq!(
+        read_bv(11),
+        BufferView {
+            address: backing_addr + 96 + 4,
+            size: 28,
+            stride: 0,
+            format: Some(Format::R16Uint),
+        }
+    );
+    assert_eq!(
+        read_bv(12),
+        BufferView {
+            address: backing_addr + 96 + 4,
+            size: 28,
+            stride: 0,
+            format: Some(Format::R8Uint),
+        }
+    );
+    assert_eq!(read_bv(13), BufferView::raw(0, 0));
+
+    drop(aliased);
+    drop(xbox_res);
+    drop(buf64);
+    drop(heap);
+    host.destroy_buffer(slab_id);
+    host.destroy_buffer(backing_buf);
+}
