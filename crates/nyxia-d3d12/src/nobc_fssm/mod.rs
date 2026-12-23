@@ -47,12 +47,13 @@ use gfx10_spv::gfx10::{self, Fields, Operand};
 use gfx10_spv::io::{Barycentric, Input, Io};
 use gfx10_spv::ir::{self, Reg, Value};
 use gfx10_spv::spirv::{
-    BvhMode, EmitOptions, HeapBinding, HeapKind, HelperLanePolicy, RootBlock, RootField, RootShape,
-    SgprBinding, SpirvModule, StaticSamplerSite, VertexOptions, emit_compute_root_with,
-    emit_fragment_root_with_options, emit_vertex_root_with_options,
+    BvhMode, EmitOptions, HeapBinding, HeapKind, HelperLanePolicy, MeshOptions, MeshShape,
+    RootBlock, RootField, RootShape, SgprBinding, SpirvModule, StaticSamplerSite, VertexOptions,
+    emit_compute_root_with, emit_fragment_root_with_options, emit_mesh_root_with_options,
+    emit_vertex_root_with_options,
 };
 
-use crate::dxbc::{DxbcContainer, DxbcSignatureElement};
+use crate::dxbc::{DxbcContainer, DxbcSignatureElement, parse_dxbc_psv0_mesh_info};
 use crate::dxil::parse_dxil_program_header_raw;
 use crate::root_sig::{NyrsRootSignature, RootParamMeta};
 use crate::shader::{CompiledSpirv, InlineStaticSampler, ShaderBridgeError, ShaderCompileOptions};
@@ -94,8 +95,9 @@ use diag::{
 use diag::{
     FSSM_T1_COUNT_OFFSET, FssmComputeW64EmitCtx, FssmEmitMode, FssmSgprDiagCtx, SGPR_DIAG_DEDUPER,
     emit_compute_with_fallback, is_helper_lane_approx_refusal, is_recognized_preamble_hdr,
-    maybe_emit_fssm_compute_hdr_diag, maybe_emit_fssm_hdr_diag, maybe_emit_fssm_sgpr_diag,
-    maybe_emit_fssm_spv_err_diag, maybe_emit_fssm_vgpr_diag, record_fssm_emit_success,
+    maybe_emit_fssm_compute_hdr_diag, maybe_emit_fssm_hdr_diag, maybe_emit_fssm_mesh_hdr_diag,
+    maybe_emit_fssm_sgpr_diag, maybe_emit_fssm_spv_err_diag, maybe_emit_fssm_vgpr_diag,
+    record_fssm_emit_success,
 };
 #[cfg(test)]
 use gfx10_spv::spirv::ParamWidths;
@@ -117,8 +119,8 @@ use root_layout::{
 use stage_io::derive_stage_inputs_with_hw_vgprs;
 use stage_io::{derive_stage_inputs, validate_stage_exports};
 use unpack::{
-    FssmComputeMeta, compute_lds_bytes, parse_fssm_compute_meta, read_u32_le,
-    trim_trailing_code_end, unpack_nobc_fssm_with_diag_ctx,
+    FssmComputeMeta, compute_lds_bytes, has_unrecognized_fssm_preamble, parse_fssm_compute_meta,
+    read_u32_le, trim_trailing_code_end, unpack_nobc_fssm_with_diag_ctx,
 };
 
 /// 4-byte sentinel indicating stripped DXIL bitcode (`b"NOBC"`).
@@ -277,7 +279,7 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
     }
     if !matches!(
         expected_stage,
-        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
+        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute | ShaderStage::Mesh
     ) {
         maybe_emit_fssm_hdr_diag(
             Some(expected_stage),
@@ -295,6 +297,49 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
 
     let compute_meta = if expected_stage == ShaderStage::Compute {
         Some(parse_fssm_compute_meta(&unpacked, root_sig)?)
+    } else {
+        None
+    };
+
+    let mesh_psv = if expected_stage == ShaderStage::Mesh {
+        let trimmed = unpacked
+            .raw
+            .get(unpacked.code_off..unpacked.code_end.min(unpacked.raw.len()))
+            .map(trim_trailing_code_end)
+            .unwrap_or(&[]);
+        if has_unrecognized_fssm_preamble(trimmed, Some(ShaderStage::Mesh)) {
+            maybe_emit_fssm_mesh_hdr_diag(
+                "NOBC FSSM mesh preamble header unrecognized",
+                &unpacked,
+                container.psv0_bytes.is_some(),
+                root_sig,
+            );
+            return Err(ShaderBridgeError::Malformed(
+                "NOBC FSSM mesh preamble header unrecognized",
+            ));
+        }
+        let Some(psv0) = container.psv0_bytes else {
+            maybe_emit_fssm_mesh_hdr_diag(
+                "NOBC FSSM mesh missing PSV0 metadata",
+                &unpacked,
+                false,
+                root_sig,
+            );
+            return Err(ShaderBridgeError::Unsupported(
+                "NOBC FSSM mesh missing PSV0 metadata",
+            ));
+        };
+        match parse_dxbc_psv0_mesh_info(psv0) {
+            Ok(info) => Some(info),
+            Err(err) => {
+                let reason = match err {
+                    ShaderBridgeError::Malformed(msg) | ShaderBridgeError::Unsupported(msg) => msg,
+                    _ => "NOBC FSSM mesh PSV0 parse error",
+                };
+                maybe_emit_fssm_mesh_hdr_diag(reason, &unpacked, true, root_sig);
+                return Err(err);
+            }
+        }
     } else {
         None
     };
@@ -330,10 +375,18 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
     validate_stage_exports(&program, expected_stage)?;
 
     let mut covered_sgprs = compute_covered_sgprs(&unpacked.user_data, &unpacked.table1);
+    if expected_stage == ShaderStage::Mesh && covered_sgprs[3] {
+        return Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM mesh user-data SGPR overlaps system SGPR",
+        ));
+    }
     if let Some(meta) = compute_meta {
         for sgpr in meta.user_sgpr..meta.system_sgpr_end {
             covered_sgprs[sgpr as usize] = true;
         }
+    } else if expected_stage == ShaderStage::Mesh {
+        // Hardware supplies `MergedWaveInfo` in `s3` for mesh shaders.
+        covered_sgprs[3] = true;
     }
     let init_sgprs =
         compute_initialized_sgprs(&covered_sgprs, compute_meta.map(|m| m.system_sgpr_end));
@@ -369,6 +422,12 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
             .copied()
             .filter(|&sgpr| !meta.is_system_sgpr(sgpr))
             .collect()
+    } else if expected_stage == ShaderStage::Mesh {
+        real_sgpr_reads
+            .iter()
+            .copied()
+            .filter(|&sgpr| sgpr != 3)
+            .collect()
     } else {
         real_sgpr_reads.clone()
     };
@@ -394,6 +453,11 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
     {
         return Err(ShaderBridgeError::Malformed(
             "NOBC FSSM compute user-data SGPR overlaps system SGPR",
+        ));
+    }
+    if expected_stage == ShaderStage::Mesh && bindings.iter().any(|&(sgpr, _)| sgpr == 3) {
+        return Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM mesh user-data SGPR overlaps system SGPR",
         ));
     }
 
@@ -574,6 +638,57 @@ pub fn compile_nobc_fssm_to_spirv_with_options_meta(
                 }
                 Err(err) => return Err(spv_err("emit_fragment", err)),
             }
+        }
+        ShaderStage::Mesh => {
+            let psv = mesh_psv.expect("mesh PSV0 metadata validated");
+            let has_lds = program
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|inst| matches!(inst.fields, Fields::Ds { .. }));
+            let lds_bytes = if !has_lds {
+                0
+            } else if psv.group_shared_bytes_used == 0 {
+                return Err(ShaderBridgeError::Malformed(
+                    "NOBC FSSM mesh uses LDS without PSV0 GroupSharedBytesUsed",
+                ));
+            } else {
+                let rounded = psv
+                    .group_shared_bytes_used
+                    .checked_add(3)
+                    .map(|n| n & !3)
+                    .ok_or(ShaderBridgeError::Unsupported(
+                        "NOBC FSSM mesh LDS size exceeds 64 KiB",
+                    ))?;
+                if rounded > MAX_COMPUTE_LDS_BYTES {
+                    return Err(ShaderBridgeError::Unsupported(
+                        "NOBC FSSM mesh LDS size exceeds 64 KiB",
+                    ));
+                }
+                rounded
+            };
+            let shape = MeshShape {
+                group_size: psv.group_size,
+                max_vertices: u32::from(psv.max_output_vertices),
+                max_primitives: u32::from(psv.max_output_primitives),
+                topology: psv.topology,
+                lds_bytes,
+            };
+            let mesh_opts = EmitOptions::default()
+                .with_static_sampler_sites(static_sampler_sites.iter().copied());
+            let module = emit_mesh_root_with_options(
+                &program,
+                &io,
+                &root_block,
+                &bindings,
+                shape,
+                MeshOptions { flip_y: true },
+                &widths,
+                mesh_opts,
+            )
+            .map_err(|e| spv_err("emit_mesh", e))?;
+            record_fssm_emit_success(expected_stage, FssmEmitMode::Strict, None);
+            module
         }
         ShaderStage::Compute => {
             let meta = compute_meta.expect("compute metadata validated");

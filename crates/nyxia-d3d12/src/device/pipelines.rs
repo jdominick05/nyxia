@@ -5,18 +5,19 @@ use crate::host_handle::{
     OwnedComputePipeline, OwnedGraphicsPipeline, OwnedRootSignature, RetiringRootSignatureHost,
 };
 use crate::pipeline::{
-    GraphicsPipelineTemplate, ID3D12PipelineState, UnavailablePsoInfo,
-    create_host_graphics_pipeline, new_compute_pipeline_with_owner,
-    new_graphics_pipeline_with_root_params, new_unavailable_pipeline,
-    parse_compute_spirv_meta_with_roots,
+    GraphicsPipelineTemplate, ID3D12PipelineState, MeshPipelineState, UnavailablePsoInfo,
+    create_host_graphics_pipeline, create_host_mesh_pipeline, new_compute_pipeline_with_owner,
+    new_graphics_pipeline_with_root_params, new_mesh_pipeline_with_root_params,
+    new_unavailable_pipeline, parse_compute_spirv_meta_with_roots,
 };
 use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, RootParamMeta, new_root_signature};
 use crate::shader::{InlineStaticSampler, ParamWidthsSpec, ShaderCompileOptions};
 use crate::trace::{
     PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoStreamRejectDetail, PsoTraceStage,
     classify_host_pipeline_error, classify_shader_bridge_error, d3d12_trace_enabled,
-    next_pso_ordinal, record_successful_compute_pso, record_successful_graphics_pso,
-    record_unavailable_pso_created, snapshot_gpu_execution_milestones, trace_create_pipeline_state,
+    next_pso_ordinal, record_mesh_as_hash, record_mesh_ms_hash, record_successful_compute_pso,
+    record_successful_graphics_pso, record_successful_mesh_pso, record_unavailable_pso_created,
+    snapshot_gpu_execution_milestones, trace_create_pipeline_state,
     trace_create_root_signature_failure, trace_device_slot, trace_pso_diag,
     trace_pso_host_err_detail, trace_pso_slow_compile, trace_pso_spirv_budget_exceeded,
     trace_pso_stream_reject,
@@ -1606,6 +1607,575 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     ))
 }
 
+/// Create an MS-only mesh pipeline COM object (`MS` + optional `PS`),
+/// supporting depth-only mesh pipelines (empty synthesized fragment SPIR-V)
+/// and `DEPTH_STENCIL1` depth-bounds state.
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
+    dev: &ID3D12Device,
+    root_signature_ptr: *mut c_void,
+    ms: D3D12_SHADER_BYTECODE,
+    ps: D3D12_SHADER_BYTECODE,
+    blend_state: &D3D12_BLEND_DESC,
+    rasterizer_state: &D3D12_RASTERIZER_DESC,
+    depth_stencil_state: &D3D12_DEPTH_STENCIL_DESC,
+    rt_formats: &D3D12_RT_FORMAT_ARRAY,
+    dsv_format_raw: DXGI_FORMAT,
+    sample_desc: &DXGI_SAMPLE_DESC,
+    max_spirv_words: usize,
+    slot: u32,
+    depth_bounds_test: bool,
+) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
+    if ms.shader_bytecode.is_null() || ms.byte_length == 0 {
+        trace_pso_stream_reject(&PsoStreamRejectDetail {
+            slot,
+            reason: "missing_ms",
+            subobject_type: Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS),
+            mask: 0,
+            ds1_bounds: depth_bounds_test,
+            ib_cut: 0,
+            rts_count: rt_formats.num_render_targets,
+            rejected_topo: None,
+            hr: E_INVALIDARG,
+        });
+        return Err(E_INVALIDARG);
+    }
+    if ps.shader_bytecode.is_null() && ps.byte_length != 0 {
+        trace_pso_stream_reject(&PsoStreamRejectDetail {
+            slot,
+            reason: "invalid_desc",
+            subobject_type: Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS),
+            mask: 0,
+            ds1_bounds: depth_bounds_test,
+            ib_cut: 0,
+            rts_count: rt_formats.num_render_targets,
+            rejected_topo: None,
+            hr: E_INVALIDARG,
+        });
+        return Err(E_INVALIDARG);
+    }
+    let ps_absent = ps.shader_bytecode.is_null() || ps.byte_length == 0;
+    if ps_absent
+        && (!is_valid_depth_dsv_format(dsv_format_raw) || rt_formats.num_render_targets > 0)
+    {
+        trace_pso_stream_reject(&PsoStreamRejectDetail {
+            slot,
+            reason: "missing_ps",
+            subobject_type: None,
+            mask: 0,
+            ds1_bounds: depth_bounds_test,
+            ib_cut: 0,
+            rts_count: rt_formats.num_render_targets,
+            rejected_topo: None,
+            hr: E_INVALIDARG,
+        });
+        return Err(E_INVALIDARG);
+    }
+    // SAFETY: Valid `ID3D12RootSignature` pointer.
+    let Some(rs) = (unsafe { ID3D12RootSignature::from_raw(root_signature_ptr) }) else {
+        trace_pso_stream_reject(&PsoStreamRejectDetail {
+            slot,
+            reason: "invalid_desc",
+            subobject_type: None,
+            mask: 0,
+            ds1_bounds: depth_bounds_test,
+            ib_cut: 0,
+            rts_count: rt_formats.num_render_targets,
+            rejected_topo: None,
+            hr: E_INVALIDARG,
+        });
+        return Err(E_INVALIDARG);
+    };
+    // SAFETY: Caller passes valid MS bytecode slice.
+    let ms_bytes =
+        unsafe { std::slice::from_raw_parts(ms.shader_bytecode as *const u8, ms.byte_length) };
+    // SAFETY: When `!ps_absent`, caller passes valid non-empty PS bytecode slice.
+    let ps_bytes = (!ps_absent).then(|| unsafe {
+        std::slice::from_raw_parts(ps.shader_bytecode as *const u8, ps.byte_length)
+    });
+    let rs_meta = NyrsRootSignature {
+        parameters: rs.state.parameters.clone(),
+        static_samplers: rs.state.static_samplers.clone(),
+    };
+    let trace_on = d3d12_trace_enabled();
+    let ordinal = (trace_on || crate::frame_inspect::is_enabled()).then(next_pso_ordinal);
+
+    let mut ps_compiled = None;
+    let mut ps_duration_us = None;
+    let mut ps_cache_hit = false;
+    if let Some(ps_bytes) = ps_bytes {
+        let ps_started = trace_on.then(std::time::Instant::now);
+        let compiled = match dev
+            .state
+            .shader_cache
+            .get_or_compile_with_root_options_and_budget(
+                ps_bytes,
+                ShaderStage::Fragment,
+                Some(&rs_meta),
+                ShaderCompileOptions::default(),
+                max_spirv_words,
+            ) {
+            Ok(res) => res,
+            Err(err) => {
+                let (category, error) = classify_shader_bridge_error(&err);
+                if let (Some(ord), Some(t0)) = (ordinal, ps_started) {
+                    let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                    let ps_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    trace_pso_diag(PsoDiagEvent {
+                        ordinal: ord,
+                        stage: PsoTraceStage::Pixel,
+                        duration_us: ps_us,
+                        cache_hit: false,
+                        category,
+                        error,
+                        ok_count,
+                    });
+                }
+                return xbox_unavailable_or_fail(dev, PsoTraceStage::Mesh, ordinal, error);
+            }
+        };
+        ps_duration_us =
+            ps_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        ps_cache_hit = compiled.cache_hit;
+        let ps_exceeded = compiled.exceeded_budget_words.or_else(|| {
+            exceeds_host_spirv_word_budget(compiled.words.len(), max_spirv_words)
+                .then_some(compiled.words.len())
+        });
+        if let Some(word_count) = ps_exceeded {
+            if let (Some(ord), Some(ps_us)) = (ordinal, ps_duration_us) {
+                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                trace_pso_spirv_budget_exceeded(
+                    ord,
+                    PsoTraceStage::Pixel,
+                    word_count,
+                    max_spirv_words,
+                );
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Pixel,
+                    duration_us: ps_us,
+                    cache_hit: ps_cache_hit,
+                    category: PsoFailureCategory::UnsupportedShader,
+                    error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+                    ok_count,
+                });
+            }
+            return xbox_unavailable_or_fail(
+                dev,
+                PsoTraceStage::Mesh,
+                ordinal,
+                COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+            );
+        }
+        ps_compiled = Some(compiled);
+    }
+
+    let ps_has_table = !rs_meta.static_samplers.is_empty()
+        || ps_compiled
+            .as_ref()
+            .is_some_and(|c| !c.inline_static_samplers.is_empty());
+    let ps_inline_count = ps_compiled
+        .as_ref()
+        .map_or(0, |c| c.inline_static_samplers.len());
+    let inline_sampler_base_offset = u32::try_from(
+        rs_meta
+            .static_samplers
+            .len()
+            .saturating_add(ps_inline_count),
+    )
+    .ok();
+    let ps_pw = match ps_compiled.as_ref() {
+        Some(ps_c) => match ps_c.param_widths {
+            Some(pw) => pw,
+            None => match ps_bytes {
+                Some(ps_b) => {
+                    match crate::dxbc::infer_dxbc_param_widths(ps_b, ShaderStage::Fragment) {
+                        Ok(pw) => {
+                            ps_c.memoize_param_widths(pw);
+                            pw
+                        }
+                        Err(err) => {
+                            let (_, error) = classify_shader_bridge_error(&err);
+                            return xbox_unavailable_or_fail(
+                                dev,
+                                PsoTraceStage::Mesh,
+                                ordinal,
+                                error,
+                            );
+                        }
+                    }
+                }
+                None => ParamWidthsSpec::default(),
+            },
+        },
+        None => ParamWidthsSpec::default(),
+    };
+    let ps_for_ms_pw = ps_bytes.is_some().then_some(ps_pw);
+
+    let ms_started = trace_on.then(std::time::Instant::now);
+    let ms_opts = ShaderCompileOptions {
+        force_sampler_table: ps_has_table,
+        inline_sampler_base_offset,
+        param_widths: ps_for_ms_pw,
+    };
+    let ms_compiled = match dev
+        .state
+        .shader_cache
+        .get_or_compile_with_root_options_and_budget(
+            ms_bytes,
+            ShaderStage::Mesh,
+            Some(&rs_meta),
+            ms_opts,
+            max_spirv_words,
+        ) {
+        Ok(res) => res,
+        Err(err) => {
+            let (category, error) = classify_shader_bridge_error(&err);
+            if let (Some(ord), Some(t0)) = (ordinal, ms_started) {
+                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                let ms_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if let Some(ps_us) = ps_duration_us {
+                    trace_pso_diag(PsoDiagEvent {
+                        ordinal: ord,
+                        stage: PsoTraceStage::Pixel,
+                        duration_us: ps_us,
+                        cache_hit: ps_cache_hit,
+                        category: PsoFailureCategory::Ok,
+                        error: "none",
+                        ok_count,
+                    });
+                }
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Mesh,
+                    duration_us: ms_us,
+                    cache_hit: false,
+                    category,
+                    error,
+                    ok_count,
+                });
+            }
+            return xbox_unavailable_or_fail(dev, PsoTraceStage::Mesh, ordinal, error);
+        }
+    };
+    let ms_duration_us =
+        ms_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+    let ms_cache_hit = ms_compiled.cache_hit;
+    let ms_exceeded = ms_compiled.exceeded_budget_words.or_else(|| {
+        exceeds_host_spirv_word_budget(ms_compiled.words.len(), max_spirv_words)
+            .then_some(ms_compiled.words.len())
+    });
+    if let Some(word_count) = ms_exceeded {
+        if let (Some(ord), Some(ms_us)) = (ordinal, ms_duration_us) {
+            let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+            trace_pso_spirv_budget_exceeded(ord, PsoTraceStage::Mesh, word_count, max_spirv_words);
+            trace_pso_diag(PsoDiagEvent {
+                ordinal: ord,
+                stage: PsoTraceStage::Mesh,
+                duration_us: ms_us,
+                cache_hit: ms_cache_hit,
+                category: PsoFailureCategory::UnsupportedShader,
+                error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+                ok_count,
+            });
+        }
+        return xbox_unavailable_or_fail(
+            dev,
+            PsoTraceStage::Mesh,
+            ordinal,
+            COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+        );
+    }
+
+    let ms_effective_pw = match ms_compiled.param_widths {
+        Some(pw) => pw,
+        None => match crate::dxbc::infer_dxbc_param_widths(ms_bytes, ShaderStage::Mesh) {
+            Ok(ms_own) => {
+                let effective = ps_for_ms_pw.map_or(ms_own, |paired| paired.merge(ms_own));
+                ms_compiled.memoize_param_widths(effective);
+                effective
+            }
+            Err(err) => {
+                let (_, error) = classify_shader_bridge_error(&err);
+                return xbox_unavailable_or_fail(dev, PsoTraceStage::Mesh, ordinal, error);
+            }
+        },
+    };
+    let retry_force_sampler = !ps_has_table && !ms_compiled.inline_static_samplers.is_empty();
+    let retry_param_widths = if ps_bytes.is_some() && ms_effective_pw.has_half() {
+        let merged_pw = ps_pw.merge(ms_effective_pw);
+        match (
+            ps_pw.to_gfx10_param_widths(),
+            merged_pw.to_gfx10_param_widths(),
+        ) {
+            (Ok(a), Ok(b)) if a != b => Some(merged_pw),
+            (Err(_), _) | (_, Err(_)) => Some(merged_pw),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(ps_bytes) = ps_bytes
+        && (retry_force_sampler || retry_param_widths.is_some())
+    {
+        let ps_retry_started = trace_on.then(std::time::Instant::now);
+        let ps_retry_opts = ShaderCompileOptions {
+            force_sampler_table: ps_has_table || retry_force_sampler,
+            inline_sampler_base_offset: None,
+            param_widths: retry_param_widths,
+        };
+        let compiled = match dev
+            .state
+            .shader_cache
+            .get_or_compile_with_root_options_and_budget(
+                ps_bytes,
+                ShaderStage::Fragment,
+                Some(&rs_meta),
+                ps_retry_opts,
+                max_spirv_words,
+            ) {
+            Ok(res) => res,
+            Err(err) => {
+                let (_, error) = classify_shader_bridge_error(&err);
+                return xbox_unavailable_or_fail(dev, PsoTraceStage::Mesh, ordinal, error);
+            }
+        };
+        ps_duration_us =
+            ps_retry_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        ps_cache_hit = compiled.cache_hit;
+        let ps_retry_exceeded = compiled.exceeded_budget_words.or_else(|| {
+            exceeds_host_spirv_word_budget(compiled.words.len(), max_spirv_words)
+                .then_some(compiled.words.len())
+        });
+        if ps_retry_exceeded.is_some() {
+            return xbox_unavailable_or_fail(
+                dev,
+                PsoTraceStage::Mesh,
+                ordinal,
+                COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+            );
+        }
+        ps_compiled = Some(compiled);
+    }
+
+    let mut combined_inline_samplers = Vec::with_capacity(
+        ps_compiled
+            .as_ref()
+            .map_or(0, |c| c.inline_static_samplers.len())
+            + ms_compiled.inline_static_samplers.len(),
+    );
+    if let Some(ps_c) = &ps_compiled {
+        combined_inline_samplers.extend_from_slice(&ps_c.inline_static_samplers);
+    }
+    combined_inline_samplers.extend_from_slice(&ms_compiled.inline_static_samplers);
+    let effective_has_sampler_table =
+        !rs_meta.static_samplers.is_empty() || !combined_inline_samplers.is_empty();
+
+    let ms_subgroup_size = ms_compiled.required_subgroup_size;
+    let ms_words = ms_compiled.words;
+    let (ps_subgroup_size, ps_words) = match ps_compiled {
+        Some(ps_c) => (ps_c.required_subgroup_size, ps_c.words),
+        None => (
+            None,
+            Arc::new(synthesize_empty_fragment_spirv(
+                &rs_meta,
+                effective_has_sampler_table,
+            )),
+        ),
+    };
+
+    let rt_count = (rt_formats.num_render_targets as usize).min(8);
+    let mut render_targets = Vec::with_capacity(rt_count);
+    for (i, &rt_fmt) in rt_formats.rt_formats.iter().enumerate().take(rt_count) {
+        let Some(fmt) = dxgi_to_format(rt_fmt) else {
+            trace_graphics_pso_validation_failure(
+                ordinal,
+                ms_duration_us,
+                ms_cache_hit,
+                ps_duration_us,
+                ps_cache_hit,
+                "unsupported_rtv_format",
+            );
+            return Err(E_INVALIDARG);
+        };
+        let blend_idx = if blend_state.independent_blend_enable != 0 {
+            i
+        } else {
+            0
+        };
+        let (blend, write_mask) = d3d12_rt_blend_to_gantry(&blend_state.render_target[blend_idx]);
+        render_targets.push(
+            RenderTargetState::new(fmt)
+                .with_blend(blend)
+                .with_write_mask(write_mask),
+        );
+    }
+
+    let depth_format = if dsv_format_raw == DXGI_FORMAT_UNKNOWN {
+        None
+    } else {
+        match dxgi_to_format(dsv_format_raw) {
+            Some(f) => Some(f),
+            None => {
+                trace_graphics_pso_validation_failure(
+                    ordinal,
+                    ms_duration_us,
+                    ms_cache_hit,
+                    ps_duration_us,
+                    ps_cache_hit,
+                    "unsupported_dsv_format",
+                );
+                return Err(E_INVALIDARG);
+            }
+        }
+    };
+
+    let depth = sanitize_d3d12_depth_state(
+        d3d12_depth_to_gantry(depth_stencil_state).with_depth_bounds_test(depth_bounds_test),
+        depth_format,
+    );
+    let raster = d3d12_raster_to_gantry(rasterizer_state);
+    let sample_count = sample_desc.count.max(1);
+
+    let (effective_root_signature, augmented_root_signature) =
+        match get_or_create_augmented_root_signature(
+            dev,
+            rs.state.id,
+            &rs_meta,
+            &combined_inline_samplers,
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                let err_name = classify_host_pipeline_error(&err);
+                return xbox_unavailable_or_fail(dev, PsoTraceStage::Mesh, ordinal, err_name);
+            }
+        };
+
+    let ps_words = if ps_absent {
+        ps_words
+    } else {
+        match crate::spirv_rt_adapt::adapt_fragment_outputs_for_render_targets(
+            &ps_words,
+            &render_targets,
+        ) {
+            std::borrow::Cow::Borrowed(_) => ps_words,
+            std::borrow::Cow::Owned(adapted) => Arc::new(adapted),
+        }
+    };
+
+    let mesh_desc = gantry_host_api::pipeline::MeshPipelineDesc {
+        root_signature: effective_root_signature,
+        task: None,
+        mesh: ShaderDesc::new(ShaderStage::Mesh, ShaderCode::Spirv(&ms_words), "main"),
+        fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&ps_words), "main"),
+        render_targets: &render_targets,
+        depth_format,
+        depth,
+        raster,
+        sample_count,
+    };
+
+    let created_id = match create_host_mesh_pipeline(
+        dev.state.host.as_ref(),
+        &mesh_desc,
+        ms_subgroup_size,
+        ps_subgroup_size,
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            let err_name = classify_host_pipeline_error(&err);
+            if let (Some(ord), Some(ms_us)) = (ordinal, ms_duration_us) {
+                let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                let mut rt_fmt_names = [""; 8];
+                let rt_len = render_targets.len().min(rt_fmt_names.len());
+                for (dst, rt) in rt_fmt_names[..rt_len]
+                    .iter_mut()
+                    .zip(&render_targets[..rt_len])
+                {
+                    *dst = format_name(rt.format);
+                }
+                trace_pso_host_err_detail(&PsoHostErrDetail {
+                    ordinal: ord,
+                    vs_sg: ms_subgroup_size,
+                    ps_sg: ps_subgroup_size,
+                    rt_formats: &rt_fmt_names[..rt_len],
+                    dsv_format: depth_format.map(format_name),
+                    err: err_name,
+                });
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Mesh,
+                    duration_us: ms_us,
+                    cache_hit: ms_cache_hit,
+                    category: PsoFailureCategory::HostPipelineError,
+                    error: err_name,
+                    ok_count,
+                });
+            }
+            return xbox_unavailable_or_fail(dev, PsoTraceStage::Mesh, ordinal, err_name);
+        }
+    };
+
+    let ok_count = record_successful_mesh_pso();
+    if let (Some(ord), Some(ms_us)) = (ordinal, ms_duration_us) {
+        trace_pso_diag(PsoDiagEvent {
+            ordinal: ord,
+            stage: PsoTraceStage::Mesh,
+            duration_us: ms_us,
+            cache_hit: ms_cache_hit,
+            category: PsoFailureCategory::Ok,
+            error: "none",
+            ok_count,
+        });
+        if let Some(ps_us) = ps_duration_us {
+            trace_pso_diag(PsoDiagEvent {
+                ordinal: ord,
+                stage: PsoTraceStage::Pixel,
+                duration_us: ps_us,
+                cache_hit: ps_cache_hit,
+                category: PsoFailureCategory::Ok,
+                error: "none",
+                ok_count,
+            });
+        }
+    }
+
+    let effective_rs_owner =
+        augmented_root_signature.or_else(|| lookup_root_signature_owner(dev, rs.state.id));
+    let (blend0_enabled, write_mask0) = render_targets.first().map_or((None, None), |rt| {
+        (Some(rt.blend.enabled), Some(rt.write_mask.bits()))
+    });
+    crate::frame_inspect::register_graphics_pso_if_enabled(
+        &dev.state.host,
+        created_id,
+        crate::frame_inspect::PsoInspectMeta {
+            ordinal,
+            stage: "mesh",
+            depth_test: Some(depth.test),
+            depth_write: Some(depth.write),
+            blend0_enabled,
+            write_mask0,
+        },
+    );
+    let owned_pipeline = Arc::new(OwnedGraphicsPipeline::new(
+        Arc::clone(&dev.state.host),
+        created_id,
+        Arc::clone(&dev.state.deferred_host_handle_reaper),
+    ));
+    let mesh_state = MeshPipelineState {
+        owned_pipeline,
+        owned_root_signature: effective_rs_owner,
+    };
+    Ok(new_mesh_pipeline_with_root_params(
+        Arc::clone(&dev.state.host),
+        mesh_state,
+        &ms_words,
+        &ps_words,
+        rs_meta.parameters,
+    ))
+}
+
 nyxia_guest_fn! {
 pub(super) unsafe extern "win64" fn dev_create_graphics_pipeline_state(
     this: *mut c_void,
@@ -1736,6 +2306,8 @@ pub(super) struct ParsedPipelineStateStream {
     vs: Option<D3D12_SHADER_BYTECODE>,
     ps: Option<D3D12_SHADER_BYTECODE>,
     cs: Option<D3D12_SHADER_BYTECODE>,
+    as_shader: Option<D3D12_SHADER_BYTECODE>,
+    ms: Option<D3D12_SHADER_BYTECODE>,
     blend: Option<D3D12_BLEND_DESC>,
     sample_mask: Option<u32>,
     rasterizer: Option<D3D12_RASTERIZER_DESC>,
@@ -1773,6 +2345,8 @@ pub(super) unsafe fn parse_pipeline_state_stream(
         vs: None,
         ps: None,
         cs: None,
+        as_shader: None,
+        ms: None,
         blend: None,
         sample_mask: None,
         rasterizer: None,
@@ -1974,9 +2548,7 @@ pub(super) unsafe fn parse_pipeline_state_stream(
                 }
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS
                 | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS
-                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS
-                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS
-                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS => {
+                | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS => {
                     let bc = std::ptr::read_unaligned(ptr.cast::<D3D12_SHADER_BYTECODE>());
                     if bc.shader_bytecode.is_null() && bc.byte_length != 0 {
                         trace.set_reject("invalid_desc", Some(subobject_type));
@@ -1986,6 +2558,40 @@ pub(super) unsafe fn parse_pipeline_state_stream(
                         out.effective_shader_mask |= bit;
                         trace.note_first_unsupported("unsupported_shader_stage", subobject_type);
                         out.saw_unsupported = true;
+                    }
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS => {
+                    let bc = std::ptr::read_unaligned(ptr.cast::<D3D12_SHADER_BYTECODE>());
+                    if bc.shader_bytecode.is_null() && bc.byte_length != 0 {
+                        trace.set_reject("invalid_desc", Some(subobject_type));
+                        return Err(E_INVALIDARG);
+                    }
+                    if bc.byte_length != 0 {
+                        out.effective_shader_mask |= bit;
+                        out.as_shader = Some(bc);
+                        let bytes = std::slice::from_raw_parts(
+                            bc.shader_bytecode as *const u8,
+                            bc.byte_length,
+                        );
+                        record_mesh_as_hash(bytes);
+                        trace.note_first_unsupported("unsupported_amp_shader", subobject_type);
+                        out.saw_unsupported = true;
+                    }
+                }
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS => {
+                    let bc = std::ptr::read_unaligned(ptr.cast::<D3D12_SHADER_BYTECODE>());
+                    if bc.shader_bytecode.is_null() && bc.byte_length != 0 {
+                        trace.set_reject("invalid_desc", Some(subobject_type));
+                        return Err(E_INVALIDARG);
+                    }
+                    if bc.byte_length != 0 {
+                        out.effective_shader_mask |= bit;
+                        out.ms = Some(bc);
+                        let bytes = std::slice::from_raw_parts(
+                            bc.shader_bytecode as *const u8,
+                            bc.byte_length,
+                        );
+                        record_mesh_ms_hash(bytes);
                     }
                 }
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT
@@ -2131,6 +2737,11 @@ pub(super) unsafe fn create_pipeline_state_inner(
         );
         return E_NOTIMPL;
     }
+    if parsed.ms.is_some() && parsed.vs.is_some_and(|b| b.byte_length != 0) {
+        trace.kind = "mixed";
+        trace.emit_reject(slot, "mixed_vs_ms", E_INVALIDARG);
+        return E_INVALIDARG;
+    }
     if parsed.depth_bounds_test {
         let has_valid_depth =
             is_valid_depth_dsv_format(parsed.dsv_format.unwrap_or(DXGI_FORMAT_UNKNOWN));
@@ -2173,6 +2784,61 @@ pub(super) unsafe fn create_pipeline_state_inner(
             }
         };
         match unsafe { create_compute_pipeline_state_object(dev, &cs_desc, root_sig, &rs_meta) } {
+            Ok(pso) => pso,
+            Err(hr) => return hr,
+        }
+    } else if let Some(ms) = parsed.ms {
+        trace.kind = "mesh";
+        if !dev.state.host.features().mesh_shaders {
+            trace.kind = "unsupported";
+            trace.set_reject(
+                "unsupported_mesh_shaders",
+                Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS),
+            );
+            trace.emit_reject(slot, "unsupported_mesh_shaders", E_NOTIMPL);
+            return E_NOTIMPL;
+        }
+        let ps = match parsed.ps {
+            Some(ps) => {
+                if ps.shader_bytecode.is_null() && ps.byte_length != 0 {
+                    trace.emit_reject(slot, "invalid_desc", E_INVALIDARG);
+                    return E_INVALIDARG;
+                }
+                ps
+            }
+            None => D3D12_SHADER_BYTECODE {
+                shader_bytecode: std::ptr::null(),
+                byte_length: 0,
+            },
+        };
+        let ps_absent = ps.shader_bytecode.is_null() || ps.byte_length == 0;
+        let has_valid_depth =
+            is_valid_depth_dsv_format(parsed.dsv_format.unwrap_or(DXGI_FORMAT_UNKNOWN));
+        if ps_absent && (!has_valid_depth || parsed.rt_formats.num_render_targets > 0) {
+            trace.emit_reject(slot, "missing_ps", E_INVALIDARG);
+            return E_INVALIDARG;
+        }
+        let blend = parsed.blend.unwrap_or_default();
+        let rasterizer = parsed.rasterizer.unwrap_or_default();
+        let depth_stencil = parsed.depth_stencil.unwrap_or_default();
+        let sample_desc = parsed.sample_desc.unwrap_or_default();
+        match unsafe {
+            create_mesh_pipeline_state_object_with_budget_slot(
+                dev,
+                parsed.root_signature.unwrap_or(std::ptr::null_mut()),
+                ms,
+                ps,
+                &blend,
+                &rasterizer,
+                &depth_stencil,
+                &parsed.rt_formats,
+                parsed.dsv_format.unwrap_or(DXGI_FORMAT_UNKNOWN),
+                &sample_desc,
+                max_host_spirv_words(),
+                slot,
+                parsed.depth_bounds_test,
+            )
+        } {
             Ok(pso) => pso,
             Err(hr) => return hr,
         }
@@ -2323,18 +2989,40 @@ mod tests {
         ps_words: Vec<u32>,
     }
 
+    type RecordedMeshCall = (bool, Option<u32>, Option<u32>);
+
     struct PipelineRecordingHost {
         inner: MockHost,
         reject_vs_subgroup: bool,
+        features: Features,
         calls: Mutex<Vec<RecordedGfxCall>>,
+        mesh_calls: Mutex<Vec<RecordedMeshCall>>,
     }
 
     impl PipelineRecordingHost {
         fn new(reject_vs_subgroup: bool) -> Self {
+            let inner = MockHost::new();
+            let features = *inner.features();
             Self {
-                inner: MockHost::new(),
+                inner,
                 reject_vs_subgroup,
+                features,
                 calls: Mutex::new(Vec::new()),
+                mesh_calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn with_mesh_features(mesh_shaders: bool, depth_bounds: bool) -> Self {
+            let inner = MockHost::new();
+            let mut features = *inner.features();
+            features.mesh_shaders = mesh_shaders;
+            features.depth_bounds = depth_bounds;
+            Self {
+                inner,
+                reject_vs_subgroup: false,
+                features,
+                calls: Mutex::new(Vec::new()),
+                mesh_calls: Mutex::new(Vec::new()),
             }
         }
 
@@ -2358,7 +3046,7 @@ mod tests {
             self.inner.device_info()
         }
         fn features(&self) -> &Features {
-            self.inner.features()
+            &self.features
         }
         fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
             self.inner.create_buffer(desc)
@@ -2455,6 +3143,73 @@ mod tests {
                 return Err(GpuError::Unsupported("subgroup size"));
             }
             self.inner.create_graphics_pipeline(&desc.base)
+        }
+        fn create_mesh_pipeline(
+            &self,
+            desc: &gantry_host_api::pipeline::MeshPipelineDesc<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            if !self.features.mesh_shaders {
+                return Err(GpuError::Unsupported("mesh shaders"));
+            }
+            self.mesh_calls.lock().unwrap().push((false, None, None));
+            let gfx = GraphicsPipelineDesc {
+                root_signature: desc.root_signature,
+                vertex: ShaderDesc::new(ShaderStage::Vertex, desc.mesh.code, "main"),
+                fragment: desc.fragment,
+                vertices: &[],
+                topology: PrimitiveTopology::TriangleList,
+                render_targets: desc.render_targets,
+                depth_format: desc.depth_format,
+                depth: desc.depth,
+                raster: desc.raster,
+                sample_count: desc.sample_count,
+            };
+            self.inner.create_graphics_pipeline(&gfx)
+        }
+        fn create_mesh_pipeline_ex(
+            &self,
+            desc: &gantry_host_api::pipeline::MeshPipelineDescEx<'_>,
+        ) -> GpuResult<GraphicsPipelineId> {
+            if !self.features.mesh_shaders {
+                return Err(GpuError::Unsupported("mesh shaders"));
+            }
+            self.mesh_calls.lock().unwrap().push((
+                true,
+                desc.subgroup_size,
+                desc.fragment_subgroup_size,
+            ));
+            let base = &desc.base;
+            let gfx = GraphicsPipelineDesc {
+                root_signature: base.root_signature,
+                vertex: ShaderDesc::new(ShaderStage::Vertex, base.mesh.code, "main"),
+                fragment: base.fragment,
+                vertices: &[],
+                topology: PrimitiveTopology::TriangleList,
+                render_targets: base.render_targets,
+                depth_format: base.depth_format,
+                depth: base.depth,
+                raster: base.raster,
+                sample_count: base.sample_count,
+            };
+            self.inner.create_graphics_pipeline(&gfx)
+        }
+        fn draw_mesh_tasks(&self, _list: CommandListId, _args: DispatchArgs) -> GpuResult<()> {
+            if self.features.mesh_shaders {
+                Ok(())
+            } else {
+                Err(GpuError::Unsupported("mesh shaders"))
+            }
+        }
+        fn draw_mesh_tasks_indirect(
+            &self,
+            _list: CommandListId,
+            _args: gantry_host_api::command::IndirectArgs,
+        ) -> GpuResult<()> {
+            if self.features.mesh_shaders {
+                Ok(())
+            } else {
+                Err(GpuError::Unsupported("mesh shaders"))
+            }
         }
         fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
             self.inner.destroy_graphics_pipeline(pipeline);
@@ -3567,6 +4322,475 @@ mod tests {
             (rs_vt.unknown.release)(rs_ptr);
             let rrs_vt = &*(*(r_rs_ptr as *const ID3D12RootSignature)).vtbl;
             (rrs_vt.unknown.release)(r_rs_ptr);
+        }
+    }
+
+    fn build_mesh_dxbc_for_pso(with_psv0: bool) -> Vec<u8> {
+        use std::io::Write as _;
+
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+
+        let isa_words: [u32; 12] = [
+            0xBEFC_03FF,
+            0x0000_1003, // s_mov_b32 m0, (1 << 12) | 3
+            0xBF90_0009, // s_sendmsg MSG_GS_ALLOC_REQ
+            0x7E00_02FF,
+            0x0002_0100, // v_mov_b32 v0, (0, 1, 2)
+            0x7E02_02FF,
+            0x3F80_0000, // v_mov_b32 v1, 1.0f
+            0xF800_0141,
+            0x0000_0000, // exp prim v0
+            0xF800_08CF,
+            0x0101_0101, // exp pos0 v1..v1 done
+            0xBF81_0000, // s_endpgm
+        ];
+        let mut isa = Vec::with_capacity(isa_words.len() * 4);
+        for w in isa_words {
+            isa.extend_from_slice(&w.to_le_bytes());
+        }
+        let code_off = 0x100usize;
+        let code_end = code_off + isa.len();
+        let mut fssm = vec![0u8; code_end];
+        fssm[0..4].copy_from_slice(b"FSSM");
+        fssm[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+        fssm[8..12].copy_from_slice(&((code_end - 16) as u32).to_le_bytes());
+        fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+        fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+        fssm[0xC8..0xCC].copy_from_slice(&(isa.len() as u32).to_le_bytes());
+        fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+        fssm[0xF0..0xF4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        fssm[code_off..code_end].copy_from_slice(&isa);
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&fssm).expect("zlib write");
+        let compressed = enc.finish().expect("zlib finish");
+        let mut xbch = vec![0u8; 0x18 + compressed.len()];
+        xbch[0..4].copy_from_slice(b"XBCH");
+        xbch[4..8].copy_from_slice(&3u32.to_le_bytes());
+        xbch[8..12].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+        xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+        xbch[0x18..].copy_from_slice(&compressed);
+
+        let program_version = (13u32 << 16) | (6u32 << 4);
+        let dxil_len = 24 + 4 + xbch.len();
+        let mut dxil = Vec::with_capacity(dxil_len);
+        dxil.extend_from_slice(&program_version.to_le_bytes());
+        dxil.extend_from_slice(&(dxil_len.div_ceil(4) as u32).to_le_bytes());
+        dxil.extend_from_slice(b"DXIL");
+        dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        dxil.extend_from_slice(&16u32.to_le_bytes());
+        dxil.extend_from_slice(&4u32.to_le_bytes());
+        dxil.extend_from_slice(b"NOBC");
+        dxil.extend_from_slice(&xbch);
+
+        let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"DXIL", dxil)];
+        if with_psv0 {
+            let mut psv0 = vec![0u8; 4 + 48];
+            psv0[0..4].copy_from_slice(&48u32.to_le_bytes());
+            psv0[16..18].copy_from_slice(&3u16.to_le_bytes());
+            psv0[18..20].copy_from_slice(&1u16.to_le_bytes());
+            psv0[4 + 0x18] = 13;
+            psv0[4 + 0x1B] = 2; // Triangle
+            psv0[4 + 0x24..4 + 0x28].copy_from_slice(&32u32.to_le_bytes());
+            psv0[4 + 0x28..4 + 0x2C].copy_from_slice(&1u32.to_le_bytes());
+            psv0[4 + 0x2C..4 + 0x30].copy_from_slice(&1u32.to_le_bytes());
+            chunks.push((b"PSV0", psv0));
+        }
+
+        let header_len = 32 + 4 * chunks.len();
+        let mut body = Vec::new();
+        let mut offsets = Vec::new();
+        for (fourcc, payload) in &chunks {
+            offsets.push((header_len + body.len()) as u32);
+            body.extend_from_slice(*fourcc);
+            body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            body.extend_from_slice(payload);
+        }
+        let total = header_len + body.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 20]);
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        for off in offsets {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn push_stream_subobj<T: Copy>(stream: &mut Vec<u8>, ty: u32, payload: T) {
+        let align = stream.len() % 8;
+        if align != 0 {
+            stream.resize(stream.len() + (8 - align), 0);
+        }
+        stream.extend_from_slice(&ty.to_le_bytes());
+        let p_align = std::mem::align_of::<T>().max(4);
+        let pad = stream.len() % p_align;
+        if pad != 0 {
+            stream.resize(stream.len() + (p_align - pad), 0);
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&payload as *const T).cast::<u8>(),
+                std::mem::size_of::<T>(),
+            )
+        };
+        stream.extend_from_slice(bytes);
+    }
+
+    fn minimal_spirv_bytes() -> Vec<u8> {
+        let words: [u32; 5] = [crate::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0];
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn create_empty_rs(dev_ptr: *mut c_void, dvt: &crate::device::ID3D12DeviceVtbl) -> *mut c_void {
+        let nyrs = NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+        }
+        .encode();
+        let mut rs_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dvt.create_root_signature)(
+                    dev_ptr,
+                    0,
+                    nyrs.as_ptr().cast(),
+                    nyrs.len(),
+                    &IID_ID3D12ROOT_SIGNATURE,
+                    &mut rs_ptr,
+                )
+            },
+            S_OK
+        );
+        rs_ptr
+    }
+
+    #[test]
+    fn create_pipeline_state_ms_only_depth_only_and_reject_splits() {
+        let ms_dxbc = build_mesh_dxbc_for_pso(true);
+        let ps_bytes = {
+            let rs_empty = NyrsRootSignature {
+                parameters: Vec::new(),
+                static_samplers: Vec::new(),
+            };
+            let words = synthesize_empty_fragment_spirv(&rs_empty, false);
+            let mut out = Vec::with_capacity(words.len() * 4);
+            for w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+        let vs_bytes = minimal_spirv_bytes();
+        let cs_bytes = minimal_spirv_bytes();
+        let as_bytes = b"synthetic-amp-shader-blob".to_vec();
+
+        // Host WITH mesh_shaders + depth_bounds enabled.
+        let host = Arc::new(PipelineRecordingHost::with_mesh_features(true, true));
+        let dev = create_device(Arc::clone(&host) as Arc<dyn HostGpu>);
+        let dev_ptr = dev.as_void_ptr();
+        let dev_vt = unsafe { &*dev.vtbl };
+        let rs_ptr = create_empty_rs(dev_ptr, dev_vt);
+        let ms_bc = D3D12_SHADER_BYTECODE {
+            shader_bytecode: ms_dxbc.as_ptr().cast(),
+            byte_length: ms_dxbc.len(),
+        };
+        let ps_bc = D3D12_SHADER_BYTECODE {
+            shader_bytecode: ps_bytes.as_ptr().cast(),
+            byte_length: ps_bytes.len(),
+        };
+        let vs_bc = D3D12_SHADER_BYTECODE {
+            shader_bytecode: vs_bytes.as_ptr().cast(),
+            byte_length: vs_bytes.len(),
+        };
+        let cs_bc = D3D12_SHADER_BYTECODE {
+            shader_bytecode: cs_bytes.as_ptr().cast(),
+            byte_length: cs_bytes.len(),
+        };
+        let as_bc = D3D12_SHADER_BYTECODE {
+            shader_bytecode: as_bytes.as_ptr().cast(),
+            byte_length: as_bytes.len(),
+        };
+
+        let call_stream =
+            |d: *mut c_void, stream: &mut Vec<u8>, out: &mut *mut c_void| -> HRESULT {
+                let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                    size_in_bytes: stream.len(),
+                    p_pipeline_state_subobject_stream: stream.as_mut_ptr().cast(),
+                };
+                let mut trace = CreatePipelineStateTrace::default();
+                unsafe {
+                    create_pipeline_state_inner(
+                        d,
+                        &desc,
+                        &IID_ID3D12PIPELINE_STATE,
+                        out,
+                        &mut trace,
+                        47,
+                    )
+                }
+            };
+
+        let before = snapshot_gpu_execution_milestones();
+
+        // 1. MS + PS succeeds (no INPUT_LAYOUT or PRIMITIVE_TOPOLOGY required).
+        let mut rts = D3D12_RT_FORMAT_ARRAY {
+            rt_formats: [DXGI_FORMAT_UNKNOWN; 8],
+            num_render_targets: 1,
+        };
+        rts.rt_formats[0] = crate::types::DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut s1 = Vec::new();
+        push_stream_subobj(
+            &mut s1,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            rs_ptr,
+        );
+        push_stream_subobj(&mut s1, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms_bc);
+        push_stream_subobj(&mut s1, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps_bc);
+        push_stream_subobj(
+            &mut s1,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            rts,
+        );
+        let mut pso_ms_ps: *mut c_void = std::ptr::null_mut();
+        assert_eq!(call_stream(dev_ptr, &mut s1, &mut pso_ms_ps), S_OK);
+        assert!(!pso_ms_ps.is_null());
+        let pso_obj = unsafe { ID3D12PipelineState::from_raw(pso_ms_ps) }.unwrap();
+        assert!(matches!(pso_obj.state.kind, PipelineKind::Mesh(_)));
+
+        // 2. Depth-only MS + DEPTH_STENCIL1 depth bounds succeeds.
+        let ds1 = D3D12_DEPTH_STENCIL_DESC1 {
+            depth_enable: 1,
+            depth_write_mask: 1,
+            depth_func: 4,
+            stencil_enable: 0,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_face: Default::default(),
+            back_face: Default::default(),
+            depth_bounds_test_enable: 1,
+        };
+        let mut s2 = Vec::new();
+        push_stream_subobj(
+            &mut s2,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            rs_ptr,
+        );
+        push_stream_subobj(&mut s2, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms_bc);
+        push_stream_subobj(
+            &mut s2,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+            ds1,
+        );
+        push_stream_subobj(
+            &mut s2,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+            crate::types::DXGI_FORMAT_D32_FLOAT,
+        );
+        let mut pso_depth: *mut c_void = std::ptr::null_mut();
+        assert_eq!(call_stream(dev_ptr, &mut s2, &mut pso_depth), S_OK);
+        assert!(!pso_depth.is_null());
+
+        // 3. Depth-only MS with color RT present returns E_INVALIDARG (missing_ps).
+        let mut s3 = Vec::new();
+        push_stream_subobj(
+            &mut s3,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            rs_ptr,
+        );
+        push_stream_subobj(&mut s3, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms_bc);
+        push_stream_subobj(
+            &mut s3,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            rts,
+        );
+        let mut pso_bad: *mut c_void = std::ptr::null_mut();
+        assert_eq!(call_stream(dev_ptr, &mut s3, &mut pso_bad), E_INVALIDARG);
+
+        // 4. AS + MS returns E_NOTIMPL and bumps pso_stream_rejects_amp_mesh.
+        let mut s4 = Vec::new();
+        push_stream_subobj(
+            &mut s4,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            rs_ptr,
+        );
+        push_stream_subobj(&mut s4, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, as_bc);
+        push_stream_subobj(&mut s4, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms_bc);
+        push_stream_subobj(&mut s4, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps_bc);
+        assert_eq!(call_stream(dev_ptr, &mut s4, &mut pso_bad), E_NOTIMPL);
+
+        // 5. Mixed VS + MS returns E_INVALIDARG.
+        let mut s5 = Vec::new();
+        push_stream_subobj(
+            &mut s5,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            rs_ptr,
+        );
+        push_stream_subobj(&mut s5, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, vs_bc);
+        push_stream_subobj(&mut s5, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms_bc);
+        assert_eq!(call_stream(dev_ptr, &mut s5, &mut pso_bad), E_INVALIDARG);
+
+        // 6. Mixed CS + MS returns E_INVALIDARG.
+        let mut s6 = Vec::new();
+        push_stream_subobj(
+            &mut s6,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            rs_ptr,
+        );
+        push_stream_subobj(&mut s6, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, cs_bc);
+        push_stream_subobj(&mut s6, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms_bc);
+        assert_eq!(call_stream(dev_ptr, &mut s6, &mut pso_bad), E_INVALIDARG);
+
+        // 7. MS-only on host WITHOUT mesh_shaders returns E_NOTIMPL + mesh_only reject.
+        let no_mesh_host = Arc::new(PipelineRecordingHost::with_mesh_features(false, false));
+        let nm_dev = create_device(Arc::clone(&no_mesh_host) as Arc<dyn HostGpu>);
+        let nm_dev_ptr = nm_dev.as_void_ptr();
+        let nm_dev_vt = unsafe { &*nm_dev.vtbl };
+        let nm_rs_ptr = create_empty_rs(nm_dev_ptr, nm_dev_vt);
+        let mut s7 = Vec::new();
+        push_stream_subobj(
+            &mut s7,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            nm_rs_ptr,
+        );
+        push_stream_subobj(&mut s7, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms_bc);
+        push_stream_subobj(&mut s7, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps_bc);
+        push_stream_subobj(
+            &mut s7,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            rts,
+        );
+        assert_eq!(call_stream(nm_dev_ptr, &mut s7, &mut pso_bad), E_NOTIMPL);
+
+        let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
+        assert_eq!(delta.successful_mesh_psos, 2);
+        assert_eq!(delta.successful_graphics_psos, 2);
+        assert_eq!(delta.pso_stream_rejects_amp_mesh, 1);
+        assert_eq!(delta.pso_stream_rejects_mesh_only, 1);
+        assert_eq!(delta.pso_stream_rejects_mesh_stage, 2);
+        assert!(delta.mesh_pso_unique_ms_hashes >= 1);
+        assert!(delta.mesh_pso_unique_as_hashes >= 1);
+
+        // 8. End-to-end SetPipelineState(Mesh) + DrawInstanced fail-closed + ExecuteIndirect(DispatchMesh).
+        let bind_before = snapshot_gpu_execution_milestones();
+        let mut alloc: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dev_vt.create_command_allocator)(
+                    dev_ptr,
+                    0,
+                    &crate::com::IID_ID3D12COMMAND_ALLOCATOR,
+                    &mut alloc,
+                )
+            },
+            S_OK
+        );
+        let mut cl_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dev_vt.create_command_list)(
+                    dev_ptr,
+                    0,
+                    0,
+                    alloc,
+                    pso_ms_ps,
+                    &crate::com::IID_ID3D12GRAPHICS_COMMAND_LIST,
+                    &mut cl_ptr,
+                )
+            },
+            S_OK
+        );
+        let cl_vt =
+            unsafe { &*(*(cl_ptr as *const crate::cmdlist::ID3D12GraphicsCommandList)).vtbl };
+        unsafe {
+            (cl_vt.set_pipeline_state)(cl_ptr, pso_ms_ps);
+            (cl_vt.draw_instanced)(cl_ptr, 3, 1, 0, 0);
+            (cl_vt.draw_indexed_instanced)(cl_ptr, 3, 1, 0, 0, 0);
+        }
+        let arg_desc = crate::types::D3D12_INDIRECT_ARGUMENT_DESC {
+            ty: crate::types::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+            data: crate::types::D3D12_INDIRECT_ARGUMENT_UNION::default(),
+        };
+        let sig_desc = crate::types::D3D12_COMMAND_SIGNATURE_DESC {
+            byte_stride: 12,
+            num_argument_descs: 1,
+            p_argument_descs: &arg_desc,
+            node_mask: 0,
+        };
+        let mut sig_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (dev_vt.create_command_signature)(
+                    dev_ptr,
+                    &sig_desc,
+                    std::ptr::null_mut(),
+                    &crate::com::IID_ID3D12COMMAND_SIGNATURE,
+                    &mut sig_ptr,
+                )
+            },
+            S_OK
+        );
+        let buf_id = host
+            .create_buffer(&BufferDesc {
+                size: 64,
+                usage: gantry_host_api::resource::BufferUsage {
+                    indirect: true,
+                    copy_dest: true,
+                    ..Default::default()
+                },
+                memory: gantry_host_api::resource::MemoryClass::Upload,
+                initial_state: gantry_host_api::resource::ResourceState::Common,
+            })
+            .expect("arg buf");
+        let tracker = crate::resource::UploadTracker::default();
+        let arg_res = crate::resource::new_resource(
+            Arc::clone(&host) as Arc<dyn HostGpu>,
+            crate::resource::ResourceHandle::Buffer(buf_id),
+            crate::types::D3D12_RESOURCE_DESC::buffer(64, 0),
+            crate::types::D3D12_HEAP_PROPERTIES::new(crate::types::D3D12_HEAP_TYPE_UPLOAD),
+            crate::types::D3D12_HEAP_FLAG_NONE,
+            gantry_host_api::resource::MemoryClass::Upload,
+            0x1000_0000,
+            &tracker,
+        );
+        unsafe {
+            (cl_vt.execute_indirect)(
+                cl_ptr,
+                sig_ptr,
+                1,
+                arg_res.as_void_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+            (cl_vt.close)(cl_ptr);
+        }
+        let bind_delta = snapshot_gpu_execution_milestones().saturating_sub(bind_before);
+        assert!(bind_delta.mesh_pso_binds >= 1);
+        assert!(bind_delta.draw_calls_rejected >= 2);
+        assert_eq!(bind_delta.mesh_draws_recorded, 1);
+
+        unsafe {
+            (cl_vt.unknown.release)(cl_ptr);
+            let sig_vt =
+                &*(*(sig_ptr as *const crate::command_signature::ID3D12CommandSignature)).vtbl;
+            (sig_vt.unknown.release)(sig_ptr);
+            let pso_vt = &*(*(pso_ms_ps as *const ID3D12PipelineState)).vtbl;
+            (pso_vt.unknown.release)(pso_ms_ps);
+            let d_pso_vt = &*(*(pso_depth as *const ID3D12PipelineState)).vtbl;
+            (d_pso_vt.unknown.release)(pso_depth);
+            let rs_vt = &*(*(rs_ptr as *const ID3D12RootSignature)).vtbl;
+            (rs_vt.unknown.release)(rs_ptr);
+            let nm_rs_vt = &*(*(nm_rs_ptr as *const ID3D12RootSignature)).vtbl;
+            (nm_rs_vt.unknown.release)(nm_rs_ptr);
+            let alloc_vt = &*(*(alloc as *const crate::allocator::ID3D12CommandAllocator)).vtbl;
+            (alloc_vt.unknown.release)(alloc);
         }
     }
 }

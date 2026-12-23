@@ -2916,3 +2916,346 @@ fn param_widths_vs_ps_pairing_end_to_end_and_cache_isolation() {
     assert_eq!(collect_spirv_io_locations(&res_a.words, 3), vec![0, 1]);
     assert_eq!(collect_spirv_io_locations(&res_b.words, 3), vec![0, 2]);
 }
+
+fn make_synthetic_psv0_mesh(
+    group_shared_bytes: u32,
+    max_verts: u16,
+    max_prims: u16,
+    threads: [u32; 3],
+) -> Vec<u8> {
+    let info_size = 48usize;
+    let mut buf = vec![0u8; 4 + info_size];
+    buf[0..4].copy_from_slice(&(info_size as u32).to_le_bytes());
+    buf[4..8].copy_from_slice(&group_shared_bytes.to_le_bytes());
+    buf[16..18].copy_from_slice(&max_verts.to_le_bytes());
+    buf[18..20].copy_from_slice(&max_prims.to_le_bytes());
+    buf[4 + 0x18] = 13; // Mesh
+    buf[4 + 0x1A] = 0; // sig_prim_vectors
+    buf[4 + 0x1B] = 2; // Triangle
+    buf[4 + 0x24..4 + 0x28].copy_from_slice(&threads[0].to_le_bytes());
+    buf[4 + 0x28..4 + 0x2C].copy_from_slice(&threads[1].to_le_bytes());
+    buf[4 + 0x2C..4 + 0x30].copy_from_slice(&threads[2].to_le_bytes());
+    buf
+}
+
+fn build_synthetic_mesh_nobc_dxbc(
+    isa_words: &[u32],
+    psv0: Option<&[u8]>,
+    user_data_entries: &[FssmUserDataEntry],
+) -> Vec<u8> {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+
+    let isa = words_to_bytes(isa_words);
+    let code_off = FSSM_USER_DATA_HEADER_BYTES;
+    let code_size = isa.len();
+    let code_end = code_off + code_size;
+    let ud_off = if user_data_entries.is_empty() {
+        FSSM_NO_USER_DATA_OFFSET
+    } else {
+        code_end as u32
+    };
+    let ud_bytes = user_data_entries.len() * FSSM_USER_DATA_ENTRY_BYTES;
+    let total_fssm = code_end + ud_bytes;
+    let mut fssm = vec![0u8; total_fssm];
+    fssm[0x00..0x04].copy_from_slice(&FSSM_MAGIC);
+    fssm[0x04..0x08].copy_from_slice(&FSSM_VERSION.to_le_bytes());
+    fssm[0x08..0x0C].copy_from_slice(&((total_fssm - 16) as u32).to_le_bytes());
+    fssm[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+    fssm[0xC0..0xC4].copy_from_slice(&(code_off as u32).to_le_bytes());
+    fssm[0xC8..0xCC].copy_from_slice(&(code_size as u32).to_le_bytes());
+    fssm[0xE8..0xEC].copy_from_slice(&(code_end as u32).to_le_bytes());
+    fssm[0xF0..0xF4].copy_from_slice(&ud_off.to_le_bytes());
+    fssm[0xFC..0x100].copy_from_slice(&(user_data_entries.len() as u32).to_le_bytes());
+    fssm[code_off..code_end].copy_from_slice(&isa);
+    for (i, e) in user_data_entries.iter().enumerate() {
+        let base = code_end + i * FSSM_USER_DATA_ENTRY_BYTES;
+        fssm[base..base + 4].copy_from_slice(&e.param_index.to_le_bytes());
+        fssm[base + 4..base + 8].copy_from_slice(&e.dword_count.to_le_bytes());
+        fssm[base + 8..base + 12].copy_from_slice(&e.root_dword_offset.to_le_bytes());
+        fssm[base + 12..base + 16].copy_from_slice(&e.sgpr_start.to_le_bytes());
+        fssm[base + 16..base + 20].copy_from_slice(&e.flags.to_le_bytes());
+    }
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&fssm).expect("zlib write");
+    let compressed = enc.finish().expect("zlib finish");
+
+    let mut xbch = vec![0u8; XBCH_HEADER_BYTES + compressed.len()];
+    xbch[0x00..0x04].copy_from_slice(&XBCH_MAGIC);
+    xbch[0x04..0x08].copy_from_slice(&XBCH_VERSION.to_le_bytes());
+    xbch[0x08..0x0C].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
+    xbch[0x10..0x14].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+    xbch[XBCH_HEADER_BYTES..].copy_from_slice(&compressed);
+
+    let program_version = (13u32 << 16) | (6u32 << 4);
+    let total_dxil_len = 24 + NOBC_MAGIC.len() + xbch.len();
+    let mut dxil = Vec::with_capacity(total_dxil_len);
+    dxil.extend_from_slice(&program_version.to_le_bytes());
+    dxil.extend_from_slice(&(total_dxil_len.div_ceil(4) as u32).to_le_bytes());
+    dxil.extend_from_slice(b"DXIL");
+    dxil.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    dxil.extend_from_slice(&16u32.to_le_bytes());
+    dxil.extend_from_slice(&(NOBC_MAGIC.len() as u32).to_le_bytes());
+    dxil.extend_from_slice(&NOBC_MAGIC);
+    dxil.extend_from_slice(&xbch);
+
+    let mut chunks: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"DXIL", dxil)];
+    if let Some(psv) = psv0 {
+        chunks.push((b"PSV0", psv.to_vec()));
+    }
+    let header_len = 32 + 4 * chunks.len();
+    let mut body = Vec::new();
+    let mut offsets = Vec::new();
+    for (fourcc, payload) in &chunks {
+        offsets.push((header_len + body.len()) as u32);
+        body.extend_from_slice(*fourcc);
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(payload);
+    }
+    let total_len = header_len + body.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"DXBC");
+    out.extend_from_slice(&[0u8; 20]);
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for off in offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    out.extend_from_slice(&body);
+    out
+}
+
+fn minimal_mesh_triangle_isa() -> Vec<u32> {
+    vec![
+        0xBEFC_03FF,
+        0x0000_1003, // s_mov_b32 m0, (1 << 12) | 3
+        0xBF90_0009, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+        0x7E00_02FF,
+        0x0002_0100, // v_mov_b32 v0, packed triangle indices (0, 1, 2)
+        0x7E02_02FF,
+        0x3F80_0000, // v_mov_b32 v1, 1.0f
+        0xF800_0141,
+        0x0000_0000, // exp prim v0, off, off, off en=1
+        0xF800_08CF,
+        0x0101_0101, // exp pos0 v1, v1, v1, v1 done en=0xF
+        S_ENDPGM,
+    ]
+}
+
+fn spirv_has_exec_model(words: &[u32], expected_model: u32) -> bool {
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        if op == 15 && wc >= 2 && words[i + 1] == expected_model {
+            return true;
+        }
+        i += wc;
+    }
+    false
+}
+
+#[test]
+fn nobc_fssm_mesh_triangle_compiles_and_round_trips_disk_cache() {
+    let isa = minimal_mesh_triangle_isa();
+    let psv0 = make_synthetic_psv0_mesh(0, 3, 1, [32, 1, 1]);
+    let dxbc = build_synthetic_mesh_nobc_dxbc(&isa, Some(&psv0), &[]);
+    let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse mesh dxbc");
+    let dxil = container.dxil_bytes.expect("dxil chunk");
+
+    let compiled = compile_nobc_fssm_to_spirv_with_meta(&container, dxil, ShaderStage::Mesh, None)
+        .expect("compile synthetic triangle mesh shader");
+    assert_eq!(compiled.words[0], crate::SPIRV_MAGIC);
+    assert!(
+        spirv_has_exec_model(&compiled.words, 5365),
+        "expected OpEntryPoint MeshEXT (5365)"
+    );
+
+    // Verify shader disk cache round-trips ShaderStage::Mesh (stage_key == 4).
+    let dir = std::env::temp_dir().join(format!("nyxia-mesh-cache-rt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let cache_path = dir.join("mesh.spvcache");
+
+    let cache = crate::shader::ShaderCache::new();
+    let first = cache
+        .get_or_compile_with_root_options_and_budget(
+            &dxbc,
+            ShaderStage::Mesh,
+            None,
+            ShaderCompileOptions::default(),
+            0,
+        )
+        .expect("compile mesh into cache");
+    assert!(!first.cache_hit);
+    cache.save_to_path(&cache_path).expect("save mesh cache");
+
+    let (reloaded, outcome) = crate::shader::ShaderCache::load_from_path(&cache_path);
+    assert_eq!(
+        outcome.status,
+        crate::shader_disk_cache::ShaderDiskCacheLoadStatus::Loaded
+    );
+    let second = reloaded
+        .get_or_compile_with_root_options_and_budget(
+            &dxbc,
+            ShaderStage::Mesh,
+            None,
+            ShaderCompileOptions::default(),
+            0,
+        )
+        .expect("mesh cache hit after reload");
+    assert!(second.cache_hit);
+    assert_eq!(second.words, first.words);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nobc_fssm_mesh_fail_closed_cases_and_hdr_diag() {
+    let isa = minimal_mesh_triangle_isa();
+    let psv0 = make_synthetic_psv0_mesh(0, 3, 1, [32, 1, 1]);
+
+    // 1. Missing PSV0 fails closed.
+    let no_psv = build_synthetic_mesh_nobc_dxbc(&isa, None, &[]);
+    let c_no_psv = crate::dxbc::parse_dxbc_container(&no_psv).expect("parse");
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv_with_meta(
+            &c_no_psv,
+            c_no_psv.dxil_bytes.unwrap(),
+            ShaderStage::Mesh,
+            None,
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM mesh missing PSV0 metadata"
+        ))
+    ));
+
+    // 2. user_data overlapping hardware s3 (MergedWaveInfo) fails closed.
+    let ud_s3 = [FssmUserDataEntry {
+        param_index: 0,
+        dword_count: 2,
+        root_dword_offset: 0,
+        sgpr_start: 2, // covers s2..=s3
+        flags: 0,
+    }];
+    let s3_overlap = build_synthetic_mesh_nobc_dxbc(&isa, Some(&psv0), &ud_s3);
+    let c_s3 = crate::dxbc::parse_dxbc_container(&s3_overlap).expect("parse");
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv_with_meta(
+            &c_s3,
+            c_s3.dxil_bytes.unwrap(),
+            ShaderStage::Mesh,
+            None,
+        ),
+        Err(ShaderBridgeError::Malformed(
+            "NOBC FSSM mesh user-data SGPR overlaps system SGPR"
+        ))
+    ));
+
+    // 3. Unsupported export target (null = 9) fails closed.
+    let bad_exp_isa = vec![
+        0xBEFC_03FF,
+        0x0000_1003,
+        0xBF90_0009,
+        0x7E00_02FF,
+        0x0000_0000,
+        0xF800_0891, // exp null (target 9) done en=1
+        0x0000_0000,
+        S_ENDPGM,
+    ];
+    let bad_exp = build_synthetic_mesh_nobc_dxbc(&bad_exp_isa, Some(&psv0), &[]);
+    let c_bad_exp = crate::dxbc::parse_dxbc_container(&bad_exp).expect("parse");
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv_with_meta(
+            &c_bad_exp,
+            c_bad_exp.dxil_bytes.unwrap(),
+            ShaderStage::Mesh,
+            None,
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM unsupported exp target for stage"
+        ))
+    ));
+
+    // 4. Unmapped entry VGPR (v4) fails closed.
+    let bad_vgpr_isa = vec![
+        0xBEFC_03FF,
+        0x0000_1003,
+        0xBF90_0009,
+        0x7E00_0304, // v_mov_b32 v0, v4 (v4 is unmapped on mesh)
+        0xF800_0141,
+        0x0000_0000,
+        0xF800_08CF,
+        0x0000_0000,
+        S_ENDPGM,
+    ];
+    let bad_vgpr = build_synthetic_mesh_nobc_dxbc(&bad_vgpr_isa, Some(&psv0), &[]);
+    let c_bad_vgpr = crate::dxbc::parse_dxbc_container(&bad_vgpr).expect("parse");
+    assert!(matches!(
+        compile_nobc_fssm_to_spirv_with_meta(
+            &c_bad_vgpr,
+            c_bad_vgpr.dxil_bytes.unwrap(),
+            ShaderStage::Mesh,
+            None,
+        ),
+        Err(ShaderBridgeError::Unsupported(
+            "NOBC FSSM mesh VGPR input mapping unavailable"
+        ))
+    ));
+
+    // 5. fssm_hdr_diag for mesh includes has_psv0, pre_hdr, hdr_04_10, hdr_nz, hdr_ext.
+    let unpacked = unpack_nobc_fssm(c_no_psv.dxil_bytes.unwrap()).expect("unpack");
+    let hdr = FssmDiagHeader::from_raw(
+        &unpacked.raw,
+        unpacked.section_count,
+        unpacked.code_off,
+        unpacked.code_end,
+    );
+    let diag_line =
+        diag::format_fssm_mesh_hdr_diag("missing_psv0", hdr, &unpacked.raw, false, None);
+    for needle in [
+        "stage=mesh",
+        "has_psv0=false",
+        "pre_hdr=[",
+        "hdr_04_10=[",
+        "hdr_nz=[",
+        "hdr_ext=[",
+    ] {
+        assert!(
+            diag_line.contains(needle),
+            "expected {needle:?} in {diag_line:?}"
+        );
+    }
+
+    // 6. param_widths treats Mesh identically to Vertex for compressed exports.
+    let compr_exp = Fields::Exp {
+        target: 32,
+        src: [
+            Some(Operand::Vector { reg: 0, dwords: 1 }),
+            None,
+            Some(Operand::Vector { reg: 1, dwords: 1 }),
+            None,
+        ],
+        done: false,
+        compr: true,
+        vm: false,
+    };
+    let vs_pw = infer_param_widths_from_fields([("exp", &compr_exp)], ShaderStage::Vertex).unwrap();
+    let ms_pw = infer_param_widths_from_fields([("exp", &compr_exp)], ShaderStage::Mesh).unwrap();
+    assert_eq!(ms_pw, vs_pw);
+    assert!(ms_pw.has_half());
+
+    // 7. Diag deduper bucket for Mesh is independent of Vertex/Fragment/Compute.
+    let deduper: StagedDiagDeduper<u32> = StagedDiagDeduper::new(4);
+    for i in 0..4 {
+        assert!(deduper.try_acquire(Some(ShaderStage::Mesh), i));
+    }
+    assert!(deduper.is_full(Some(ShaderStage::Mesh)));
+    assert!(!deduper.is_full(None));
+    assert_eq!(stage_label(Some(ShaderStage::Mesh)), "mesh");
+}

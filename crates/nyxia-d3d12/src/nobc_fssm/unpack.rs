@@ -830,7 +830,7 @@ fn parse_fssm_user_data_inner(
     Ok(FssmUserDataSource::Legacy(entries))
 }
 
-fn has_unrecognized_fssm_preamble(code: &[u8], stage: Option<ShaderStage>) -> bool {
+pub(super) fn has_unrecognized_fssm_preamble(code: &[u8], stage: Option<ShaderStage>) -> bool {
     if code.len() <= FSSM_CODE_PREAMBLE_BYTES {
         return false;
     }

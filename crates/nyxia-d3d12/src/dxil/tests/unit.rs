@@ -527,3 +527,60 @@ fn inliner_enforces_expansion_budget_on_actual_path() {
         ))
     ));
 }
+
+#[test]
+fn dxil_header_maps_mesh_and_task_kinds_and_compile_explicitly_rejects_them() {
+    let make_dxil = |kind: u32| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(28);
+        let ver = (kind << 16) | (6 << 4) | 5;
+        buf.extend_from_slice(&ver.to_le_bytes());
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.extend_from_slice(&DXIL_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&0x0001_0005u32.to_le_bytes());
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&LLVM_BITCODE_MAGIC);
+        buf
+    };
+
+    let mesh_bytes = make_dxil(13);
+    let task_bytes = make_dxil(14);
+    let (mesh_raw, _) = parse_dxil_program_header_raw(&mesh_bytes).expect("parse mesh header");
+    let (task_raw, _) = parse_dxil_program_header_raw(&task_bytes).expect("parse task header");
+    assert_eq!(mesh_raw.stage, Some(ShaderStage::Mesh));
+    assert_eq!(task_raw.stage, Some(ShaderStage::Task));
+
+    let empty_container = DxbcContainer {
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        shader_bytes: None,
+        has_dxil: true,
+        has_priv: false,
+        dxil_bytes: Some(&mesh_bytes),
+        priv_bytes: None,
+        rdef_bytes: None,
+        psv0_bytes: None,
+    };
+    assert!(matches!(
+        compile_dxil_to_spirv_with_container(
+            &empty_container,
+            &mesh_bytes,
+            ShaderStage::Mesh,
+            None
+        ),
+        Err(ShaderBridgeError::UnsupportedDxil(
+            "unsupported DXIL shader kind"
+        ))
+    ));
+    assert!(matches!(
+        compile_dxil_to_spirv_with_container(
+            &empty_container,
+            &task_bytes,
+            ShaderStage::Task,
+            None
+        ),
+        Err(ShaderBridgeError::UnsupportedDxil(
+            "unsupported DXIL shader kind"
+        ))
+    ));
+}

@@ -308,6 +308,7 @@ pub(crate) fn milestones_summary_from_snapshot(
     BootGpuMilestonesSummary {
         successful_compute_psos: snapshot.successful_compute_psos,
         successful_graphics_psos: snapshot.successful_graphics_psos,
+        successful_mesh_psos: snapshot.successful_mesh_psos,
         compute_dispatches: snapshot.compute_dispatches,
         draw_calls: snapshot.draw_calls,
         command_list_submissions: snapshot.command_list_submissions,
@@ -330,8 +331,15 @@ pub(crate) fn milestones_summary_from_snapshot(
         unbounded_psb_bitcast_draws_skipped: snapshot.unbounded_psb_bitcast_draws_skipped,
         pso_stream_rejects: snapshot.pso_stream_rejects,
         pso_stream_rejects_mesh_stage: snapshot.pso_stream_rejects_mesh_stage,
+        pso_stream_rejects_mesh_only: snapshot.pso_stream_rejects_mesh_only,
+        pso_stream_rejects_amp_mesh: snapshot.pso_stream_rejects_amp_mesh,
         pso_stream_rejects_depth_bounds: snapshot.pso_stream_rejects_depth_bounds,
         pso_stream_rejects_missing_ps: snapshot.pso_stream_rejects_missing_ps,
+        mesh_pso_unique_ms_hashes: snapshot.mesh_pso_unique_ms_hashes,
+        mesh_pso_unique_as_hashes: snapshot.mesh_pso_unique_as_hashes,
+        mesh_pso_binds: snapshot.mesh_pso_binds,
+        mesh_draws_recorded: snapshot.mesh_draws_recorded,
+        mesh_draws_skipped: snapshot.mesh_draws_skipped,
     }
 }
 

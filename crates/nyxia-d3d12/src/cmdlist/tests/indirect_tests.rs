@@ -1,6 +1,7 @@
 //! Unit tests (mock-host) and Vulkan/Lavapipe end-to-end tests for
 //! `ID3D12GraphicsCommandList::ExecuteIndirect`.
 
+use crate::cmdlist::recording::BoundGraphicsPso;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -800,6 +801,41 @@ fn execute_indirect_single_arg_draw_draw_indexed_mesh_and_replay() {
         &[arg_simple(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)],
         std::ptr::null_mut(),
     );
+    let mesh_pipe_id = {
+        use gantry_host_api::pipeline::{
+            DepthState, GraphicsPipelineDesc, PrimitiveTopology, RasterState, ShaderCode,
+            ShaderDesc, ShaderStage,
+        };
+        let pso_dummy = [crate::SPIRV_MAGIC, 0x0001_0600, 0, 1, 0];
+        let desc = GraphicsPipelineDesc {
+            root_signature: host_rs,
+            vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&pso_dummy), "main"),
+            fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&pso_dummy), "main"),
+            vertices: &[],
+            topology: PrimitiveTopology::TriangleList,
+            render_targets: &[gantry_host_api::pipeline::RenderTargetState::new(
+                gantry_host_api::resource::Format::R8G8B8A8Unorm,
+            )],
+            depth_format: None,
+            depth: DepthState::default(),
+            raster: RasterState::default(),
+            sample_count: 1,
+        };
+        host.create_graphics_pipeline(&desc).expect("mesh pipe id")
+    };
+    let mesh_pso = crate::pipeline::new_mesh_pipeline_with_root_params(
+        Arc::clone(&host),
+        crate::pipeline::MeshPipelineState {
+            owned_pipeline: Arc::new(crate::host_handle::OwnedGraphicsPipeline::new_detached(
+                Arc::clone(&host),
+                mesh_pipe_id,
+            )),
+            owned_root_signature: None,
+        },
+        &[],
+        &[],
+        Vec::new(),
+    );
 
     let before = snapshot_execute_indirect_telemetry();
     unsafe {
@@ -825,7 +861,8 @@ fn execute_indirect_single_arg_draw_draw_indexed_mesh_and_replay() {
             cnt_res.as_void_ptr(),
             12,
         );
-        // 3. Supported DispatchMesh with count buffer.
+        // 3. Supported DispatchMesh with count buffer (bind Mesh PSO first).
+        (vt.set_pipeline_state)(cp, mesh_pso.as_void_ptr());
         (vt.execute_indirect)(
             cp,
             mesh_sig,
@@ -5088,7 +5125,7 @@ fn multi_arg_execute_indirect_records_local_skip_events() {
             let mut rec = cl.state.recording.lock().unwrap();
             rec.unavailable_graphics_pso = None;
             if let crate::pipeline::PipelineKind::Graphics(ref tmpl) = gfx_pso.state.kind {
-                rec.graphics_pso = Some(Arc::clone(tmpl));
+                rec.graphics_pso = Some(BoundGraphicsPso::Vertex(Arc::clone(tmpl)));
             }
             rec.graphics_pso_uses_unrooted_bda = true;
             rec.graphics_pso_uses_unbounded_psb_bitcast = false;

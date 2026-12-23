@@ -885,12 +885,12 @@ pub(super) struct Recording {
     /// Whether `compute_pso`'s `"main"` entry (or a reachable helper) executes `OpBitcast` from a
     /// non-PSB value directly to `PhysicalStorageBuffer`.
     pub(super) compute_pso_uses_unbounded_psb_bitcast: bool,
-    pub(super) graphics_pso: Option<Arc<GraphicsPipelineTemplate>>,
-    /// Whether `graphics_pso`'s vertex or fragment `"main"` entry converts unrooted addresses to
-    /// `PhysicalStorageBuffer`.
+    pub(super) graphics_pso: Option<BoundGraphicsPso>,
+    /// Whether `graphics_pso`'s vertex/mesh or fragment `"main"` entry converts unrooted addresses
+    /// to `PhysicalStorageBuffer`.
     pub(super) graphics_pso_uses_unrooted_bda: bool,
-    /// Whether `graphics_pso`'s vertex or fragment `"main"` entry (or a reachable helper) executes
-    /// `OpBitcast` from a non-PSB value directly to `PhysicalStorageBuffer`.
+    /// Whether `graphics_pso`'s vertex/mesh or fragment `"main"` entry (or a reachable helper)
+    /// executes `OpBitcast` from a non-PSB value directly to `PhysicalStorageBuffer`.
     pub(super) graphics_pso_uses_unbounded_psb_bitcast: bool,
     pub(super) unavailable_compute_pso: Option<UnavailablePsoInfo>,
     pub(super) unavailable_graphics_pso: Option<UnavailablePsoInfo>,
@@ -902,6 +902,8 @@ pub(super) struct Recording {
     pub(super) retained_compute_pipelines: Vec<Arc<OwnedComputePipeline>>,
     /// Every graphics pipeline template bound on this command list since creation/`Reset`.
     pub(super) retained_graphics_pipelines: Vec<Arc<GraphicsPipelineTemplate>>,
+    /// Every mesh pipeline bound on this command list since creation/`Reset`.
+    pub(super) retained_mesh_pipelines: Vec<Arc<crate::pipeline::MeshPipelineState>>,
     /// Every descriptor heap bound on this command list since creation/`Reset`.
     pub(super) retained_descriptor_heaps: Vec<Arc<OwnedDescriptorHeap>>,
     /// Every effective root signature referenced by bound PSOs since creation/`Reset`.
@@ -943,6 +945,26 @@ pub(super) struct Recording {
     pub(super) local_skip_events: Vec<crate::frame_inspect::LocalSkipEvent>,
 }
 
+/// Bound graphics-phase pipeline state (`Vertex` template or `Mesh` pipeline).
+#[derive(Clone)]
+pub(super) enum BoundGraphicsPso {
+    Vertex(Arc<GraphicsPipelineTemplate>),
+    Mesh(Arc<crate::pipeline::MeshPipelineState>),
+}
+
+impl BoundGraphicsPso {
+    pub(super) fn as_vertex(&self) -> Option<&Arc<GraphicsPipelineTemplate>> {
+        match self {
+            Self::Vertex(tmpl) => Some(tmpl),
+            Self::Mesh(_) => None,
+        }
+    }
+
+    pub(super) fn is_mesh(&self) -> bool {
+        matches!(self, Self::Mesh(_))
+    }
+}
+
 impl Recording {
     pub(super) fn descriptor_heap_ids(&self) -> Vec<DescriptorHeapId> {
         self.descriptor_heaps.iter().map(|h| h.id()).collect()
@@ -965,6 +987,16 @@ impl Recording {
             .any(|cur| Arc::ptr_eq(cur, tmpl))
         {
             self.retained_graphics_pipelines.push(Arc::clone(tmpl));
+        }
+    }
+
+    pub(super) fn retain_mesh_pipeline(&mut self, pso: &Arc<crate::pipeline::MeshPipelineState>) {
+        if !self
+            .retained_mesh_pipelines
+            .iter()
+            .any(|cur| Arc::ptr_eq(cur, pso))
+        {
+            self.retained_mesh_pipelines.push(Arc::clone(pso));
         }
     }
 
@@ -1128,12 +1160,30 @@ impl Recording {
     }
 
     pub(super) fn ensure_graphics_variant(&mut self, host: &dyn HostGpu, cmd: CommandListId) {
-        let Some(tmpl) = &self.graphics_pso else {
+        let Some(bound) = &self.graphics_pso else {
             return;
         };
-        let wanted_topo = self.topology.unwrap_or(tmpl.base_topology);
-        match tmpl.get_or_create(host, wanted_topo) {
-            Ok(pipe_id) => {
+        match bound {
+            BoundGraphicsPso::Vertex(tmpl) => {
+                let wanted_topo = self.topology.unwrap_or(tmpl.base_topology);
+                match tmpl.get_or_create(host, wanted_topo) {
+                    Ok(pipe_id) => {
+                        if self.bound_graphics_variant != Some(pipe_id) {
+                            let r = host.bind_graphics_pipeline(cmd, pipe_id);
+                            if r.is_ok() {
+                                self.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
+                                self.bound_graphics_variant = Some(pipe_id);
+                                self.graphics_root.dirty = true;
+                            } else {
+                                self.record_err_for("SetPipelineState", r);
+                            }
+                        }
+                    }
+                    Err(e) => self.record_err_for("SetPipelineState", Err(e)),
+                }
+            }
+            BoundGraphicsPso::Mesh(mesh) => {
+                let pipe_id = mesh.owned_pipeline.id();
                 if self.bound_graphics_variant != Some(pipe_id) {
                     let r = host.bind_graphics_pipeline(cmd, pipe_id);
                     if r.is_ok() {
@@ -1145,7 +1195,6 @@ impl Recording {
                     }
                 }
             }
-            Err(e) => self.record_err_for("SetPipelineState", Err(e)),
         }
     }
 
@@ -1434,7 +1483,11 @@ impl Recording {
         base_vertex: i32,
     ) -> crate::trace::DrawDiagInfo {
         let (cull, front_ccw, depth_test, stencil_test, blend0, wmask0, int_vfmt) =
-            if let Some(pso) = self.graphics_pso.as_ref() {
+            if let Some(pso) = self
+                .graphics_pso
+                .as_ref()
+                .and_then(BoundGraphicsPso::as_vertex)
+            {
                 let cull = match pso.raster.cull {
                     gantry_host_api::pipeline::CullMode::None => "none",
                     gantry_host_api::pipeline::CullMode::Front => "front",
@@ -1553,7 +1606,11 @@ impl Recording {
     }
 
     fn collect_rectlist_vb_slots(&self) -> (Vec<u32>, Vec<VertexElement>) {
-        let Some(pso) = self.graphics_pso.as_ref() else {
+        let Some(pso) = self
+            .graphics_pso
+            .as_ref()
+            .and_then(BoundGraphicsPso::as_vertex)
+        else {
             return (Vec::new(), Vec::new());
         };
         let mut slots = Vec::new();

@@ -6,8 +6,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use gantry_host_api::pipeline::{
-    DepthState, GraphicsPipelineDesc, GraphicsPipelineDescEx, PrimitiveTopology, RasterState,
-    RenderTargetState, ShaderCode, ShaderDesc, ShaderStage, VertexElement,
+    DepthState, GraphicsPipelineDesc, GraphicsPipelineDescEx, MeshPipelineDesc, MeshPipelineDescEx,
+    PrimitiveTopology, RasterState, RenderTargetState, ShaderCode, ShaderDesc, ShaderStage,
+    VertexElement,
 };
 use gantry_host_api::resource::Format;
 use gantry_host_api::{
@@ -311,6 +312,46 @@ pub struct UnavailablePsoInfo {
     pub reason: &'static str,
 }
 
+/// Owned mesh-only pipeline state (`MS` + `PS`, no vertex stage or IA).
+///
+/// Field declaration order guarantees `owned_pipeline` drops (retiring the host
+/// `GraphicsPipelineId`) before `owned_root_signature` drops (retiring the
+/// effective host `RootSignatureId`).
+pub struct MeshPipelineState {
+    /// Owning host graphics pipeline handle for this mesh pipeline.
+    pub owned_pipeline: Arc<OwnedGraphicsPipeline>,
+    /// Shared ownership of the effective root signature (`base` or augmented with
+    /// inline static samplers), dropping strictly after `owned_pipeline`.
+    pub owned_root_signature: Option<Arc<OwnedRootSignature>>,
+}
+
+/// Create a host mesh pipeline, calling [`HostGpu::create_mesh_pipeline_ex`] when
+/// either stage requests an explicit subgroup size or any extended field differs
+/// from [`MeshPipelineDescEx::new`]'s defaults.
+pub(crate) fn create_host_mesh_pipeline(
+    host: &dyn HostGpu,
+    desc: &MeshPipelineDesc<'_>,
+    mesh_subgroup_size: Option<u32>,
+    fragment_subgroup_size: Option<u32>,
+) -> GpuResult<GraphicsPipelineId> {
+    let mut ex = MeshPipelineDescEx::new(*desc);
+    if let Some(size) = mesh_subgroup_size {
+        ex = ex.with_subgroup_size(size);
+    }
+    if let Some(size) = fragment_subgroup_size {
+        ex = ex.with_fragment_subgroup_size(size);
+    }
+    let uses_default_ex = ex.subgroup_size.is_none()
+        && ex.fragment_subgroup_size.is_none()
+        && ex.depth_bias == gantry_host_api::pipeline::DepthBias::NONE
+        && ex.render_target_slots.is_none();
+    if uses_default_ex {
+        host.create_mesh_pipeline(desc)
+    } else {
+        host.create_mesh_pipeline_ex(&ex)
+    }
+}
+
 /// Pipeline kind stored in [`PipelineState`].
 #[derive(Clone)]
 pub enum PipelineKind {
@@ -318,6 +359,8 @@ pub enum PipelineKind {
     Compute(ComputePipelineId),
     /// Graphics pipeline (supports per-topology variants via `IASetPrimitiveTopology`).
     Graphics(Arc<GraphicsPipelineTemplate>),
+    /// Mesh-only graphics pipeline (`MS` + `PS`, no vertex stage).
+    Mesh(Arc<MeshPipelineState>),
     /// Observable Xbox-origin fallback when shader translation, SPIR-V word
     /// budget, or host pipeline creation failed.
     Unavailable(UnavailablePsoInfo),
@@ -3317,6 +3360,7 @@ fn parse_spirv_psb_flags(words: &[u32], root_params: Option<&[RootParamMeta]>) -
     const EXEC_MODEL_VERTEX: u32 = 0;
     const EXEC_MODEL_FRAGMENT: u32 = 4;
     const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+    const EXEC_MODEL_MESH_EXT: u32 = 5365;
 
     let Some(parsed) = parse_spirv_module_for_meta(words) else {
         return SpirvPsbFlags::default();
@@ -3328,7 +3372,10 @@ fn parse_spirv_psb_flags(words: &[u32], root_params: Option<&[RootParamMeta]>) -
         .filter_map(|&(model, id)| {
             matches!(
                 model,
-                EXEC_MODEL_VERTEX | EXEC_MODEL_FRAGMENT | EXEC_MODEL_GL_COMPUTE
+                EXEC_MODEL_VERTEX
+                    | EXEC_MODEL_FRAGMENT
+                    | EXEC_MODEL_GL_COMPUTE
+                    | EXEC_MODEL_MESH_EXT
             )
             .then_some(id)
         })
@@ -3603,6 +3650,37 @@ pub fn new_graphics_pipeline_with_root_params(
             inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
             host,
             kind: PipelineKind::Graphics(Arc::new(template)),
+            owned_compute_pipeline: None,
+            owned_root_signature,
+            root_params: Some(Arc::new(root_params)),
+            workgroup_size: [1, 1, 1],
+            uses_unrooted_bda,
+            uses_unbounded_psb_bitcast,
+        },
+    )
+}
+
+/// Wrap a [`MeshPipelineState`] together with its root-signature parameter metadata and
+/// SPIR-V bytecode slices (for PSB/BDA provenance scanning) in an `ID3D12PipelineState`.
+pub fn new_mesh_pipeline_with_root_params(
+    host: Arc<dyn HostGpu>,
+    mesh: MeshPipelineState,
+    ms_words: &[u32],
+    ps_words: &[u32],
+    root_params: Vec<RootParamMeta>,
+) -> ComPtr<ID3D12PipelineState> {
+    let ms_flags = parse_spirv_psb_flags(ms_words, Some(&root_params));
+    let ps_flags = parse_spirv_psb_flags(ps_words, Some(&root_params));
+    let uses_unrooted_bda = ms_flags.uses_unrooted_bda || ps_flags.uses_unrooted_bda;
+    let uses_unbounded_psb_bitcast =
+        ms_flags.uses_unbounded_psb_bitcast || ps_flags.uses_unbounded_psb_bitcast;
+    let owned_root_signature = mesh.owned_root_signature.clone();
+    ComObject::new(
+        &PSO_VTBL,
+        PipelineState {
+            inline_header_pad: std::array::from_fn(|_| AtomicU64::new(0)),
+            host,
+            kind: PipelineKind::Mesh(Arc::new(mesh)),
             owned_compute_pipeline: None,
             owned_root_signature,
             root_params: Some(Arc::new(root_params)),

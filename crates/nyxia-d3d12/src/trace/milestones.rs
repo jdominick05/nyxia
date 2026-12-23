@@ -1,11 +1,16 @@
 //! Always-on GPU execution milestone counters, guest resource memory profile, and upload-flush
 //! profiling statistics.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use super::{d3d12_trace_enabled, take_saturating_trace_budget};
 
-/// Thread-safe atomic counters for the 26 GPU execution milestones.
+/// Hard upper bound on in-memory distinct shader digest sets tracked for mesh/amplification PSOs.
+pub const MAX_MESH_PSO_HASH_SET_LEN: usize = 65_536;
+
+/// Thread-safe atomic counters for GPU execution milestones.
 ///
 /// Always active (independent of `NYXIA_TRACE_D3D12`) so `--probe-summary-json` reports accurate
 /// counts without requiring trace stderr output.
@@ -13,6 +18,7 @@ use super::{d3d12_trace_enabled, take_saturating_trace_budget};
 pub struct GpuExecutionMilestones {
     pub successful_compute_psos: AtomicU64,
     pub successful_graphics_psos: AtomicU64,
+    pub successful_mesh_psos: AtomicU64,
     pub compute_dispatches: AtomicU64,
     pub draw_calls: AtomicU64,
     pub command_list_submissions: AtomicU64,
@@ -41,8 +47,17 @@ pub struct GpuExecutionMilestones {
     pub unbounded_psb_bitcast_draws_skipped: AtomicU64,
     pub pso_stream_rejects: AtomicU64,
     pub pso_stream_rejects_mesh_stage: AtomicU64,
+    pub pso_stream_rejects_mesh_only: AtomicU64,
+    pub pso_stream_rejects_amp_mesh: AtomicU64,
     pub pso_stream_rejects_depth_bounds: AtomicU64,
     pub pso_stream_rejects_missing_ps: AtomicU64,
+    /// Distinct MS bytecode digests seen at `CreatePipelineState` (capped at `MAX_MESH_PSO_HASH_SET_LEN`; count only).
+    pub mesh_pso_unique_ms_hashes: AtomicU64,
+    /// Distinct AS bytecode digests seen at `CreatePipelineState` (capped at `MAX_MESH_PSO_HASH_SET_LEN`; count only).
+    pub mesh_pso_unique_as_hashes: AtomicU64,
+    pub mesh_pso_binds: AtomicU64,
+    pub mesh_draws_recorded: AtomicU64,
+    pub mesh_draws_skipped: AtomicU64,
 }
 
 /// Plain-data snapshot of [`GpuExecutionMilestones`].
@@ -50,6 +65,7 @@ pub struct GpuExecutionMilestones {
 pub struct GpuExecutionMilestonesSnapshot {
     pub successful_compute_psos: u64,
     pub successful_graphics_psos: u64,
+    pub successful_mesh_psos: u64,
     pub compute_dispatches: u64,
     pub draw_calls: u64,
     pub command_list_submissions: u64,
@@ -75,8 +91,15 @@ pub struct GpuExecutionMilestonesSnapshot {
     pub unbounded_psb_bitcast_draws_skipped: u64,
     pub pso_stream_rejects: u64,
     pub pso_stream_rejects_mesh_stage: u64,
+    pub pso_stream_rejects_mesh_only: u64,
+    pub pso_stream_rejects_amp_mesh: u64,
     pub pso_stream_rejects_depth_bounds: u64,
     pub pso_stream_rejects_missing_ps: u64,
+    pub mesh_pso_unique_ms_hashes: u64,
+    pub mesh_pso_unique_as_hashes: u64,
+    pub mesh_pso_binds: u64,
+    pub mesh_draws_recorded: u64,
+    pub mesh_draws_skipped: u64,
 }
 
 impl GpuExecutionMilestonesSnapshot {
@@ -99,6 +122,9 @@ impl GpuExecutionMilestonesSnapshot {
             successful_graphics_psos: self
                 .successful_graphics_psos
                 .saturating_sub(baseline.successful_graphics_psos),
+            successful_mesh_psos: self
+                .successful_mesh_psos
+                .saturating_sub(baseline.successful_mesh_psos),
             compute_dispatches: self
                 .compute_dispatches
                 .saturating_sub(baseline.compute_dispatches),
@@ -163,12 +189,31 @@ impl GpuExecutionMilestonesSnapshot {
             pso_stream_rejects_mesh_stage: self
                 .pso_stream_rejects_mesh_stage
                 .saturating_sub(baseline.pso_stream_rejects_mesh_stage),
+            pso_stream_rejects_mesh_only: self
+                .pso_stream_rejects_mesh_only
+                .saturating_sub(baseline.pso_stream_rejects_mesh_only),
+            pso_stream_rejects_amp_mesh: self
+                .pso_stream_rejects_amp_mesh
+                .saturating_sub(baseline.pso_stream_rejects_amp_mesh),
             pso_stream_rejects_depth_bounds: self
                 .pso_stream_rejects_depth_bounds
                 .saturating_sub(baseline.pso_stream_rejects_depth_bounds),
             pso_stream_rejects_missing_ps: self
                 .pso_stream_rejects_missing_ps
                 .saturating_sub(baseline.pso_stream_rejects_missing_ps),
+            mesh_pso_unique_ms_hashes: self
+                .mesh_pso_unique_ms_hashes
+                .saturating_sub(baseline.mesh_pso_unique_ms_hashes),
+            mesh_pso_unique_as_hashes: self
+                .mesh_pso_unique_as_hashes
+                .saturating_sub(baseline.mesh_pso_unique_as_hashes),
+            mesh_pso_binds: self.mesh_pso_binds.saturating_sub(baseline.mesh_pso_binds),
+            mesh_draws_recorded: self
+                .mesh_draws_recorded
+                .saturating_sub(baseline.mesh_draws_recorded),
+            mesh_draws_skipped: self
+                .mesh_draws_skipped
+                .saturating_sub(baseline.mesh_draws_skipped),
         }
     }
 }
@@ -180,6 +225,7 @@ impl GpuExecutionMilestones {
         Self {
             successful_compute_psos: AtomicU64::new(0),
             successful_graphics_psos: AtomicU64::new(0),
+            successful_mesh_psos: AtomicU64::new(0),
             compute_dispatches: AtomicU64::new(0),
             draw_calls: AtomicU64::new(0),
             command_list_submissions: AtomicU64::new(0),
@@ -202,17 +248,25 @@ impl GpuExecutionMilestones {
             unbounded_psb_bitcast_draws_skipped: AtomicU64::new(0),
             pso_stream_rejects: AtomicU64::new(0),
             pso_stream_rejects_mesh_stage: AtomicU64::new(0),
+            pso_stream_rejects_mesh_only: AtomicU64::new(0),
+            pso_stream_rejects_amp_mesh: AtomicU64::new(0),
             pso_stream_rejects_depth_bounds: AtomicU64::new(0),
             pso_stream_rejects_missing_ps: AtomicU64::new(0),
+            mesh_pso_unique_ms_hashes: AtomicU64::new(0),
+            mesh_pso_unique_as_hashes: AtomicU64::new(0),
+            mesh_pso_binds: AtomicU64::new(0),
+            mesh_draws_recorded: AtomicU64::new(0),
+            mesh_draws_skipped: AtomicU64::new(0),
         }
     }
 
-    /// Capture a plain-data snapshot of all 26 counters.
+    /// Capture a plain-data snapshot of all milestone counters.
     #[must_use]
     pub fn snapshot(&self) -> GpuExecutionMilestonesSnapshot {
         GpuExecutionMilestonesSnapshot {
             successful_compute_psos: self.successful_compute_psos.load(Ordering::Acquire),
             successful_graphics_psos: self.successful_graphics_psos.load(Ordering::Acquire),
+            successful_mesh_psos: self.successful_mesh_psos.load(Ordering::Acquire),
             compute_dispatches: self.compute_dispatches.load(Ordering::Acquire),
             draw_calls: self.draw_calls.load(Ordering::Acquire),
             command_list_submissions: self.command_list_submissions.load(Ordering::Acquire),
@@ -245,19 +299,27 @@ impl GpuExecutionMilestones {
             pso_stream_rejects_mesh_stage: self
                 .pso_stream_rejects_mesh_stage
                 .load(Ordering::Acquire),
+            pso_stream_rejects_mesh_only: self.pso_stream_rejects_mesh_only.load(Ordering::Acquire),
+            pso_stream_rejects_amp_mesh: self.pso_stream_rejects_amp_mesh.load(Ordering::Acquire),
             pso_stream_rejects_depth_bounds: self
                 .pso_stream_rejects_depth_bounds
                 .load(Ordering::Acquire),
             pso_stream_rejects_missing_ps: self
                 .pso_stream_rejects_missing_ps
                 .load(Ordering::Acquire),
+            mesh_pso_unique_ms_hashes: self.mesh_pso_unique_ms_hashes.load(Ordering::Acquire),
+            mesh_pso_unique_as_hashes: self.mesh_pso_unique_as_hashes.load(Ordering::Acquire),
+            mesh_pso_binds: self.mesh_pso_binds.load(Ordering::Acquire),
+            mesh_draws_recorded: self.mesh_draws_recorded.load(Ordering::Acquire),
+            mesh_draws_skipped: self.mesh_draws_skipped.load(Ordering::Acquire),
         }
     }
 
-    /// Reset all 26 counters to zero.
+    /// Reset all milestone counters to zero.
     pub fn reset(&self) {
         self.successful_compute_psos.store(0, Ordering::Release);
         self.successful_graphics_psos.store(0, Ordering::Release);
+        self.successful_mesh_psos.store(0, Ordering::Release);
         self.compute_dispatches.store(0, Ordering::Release);
         self.draw_calls.store(0, Ordering::Release);
         self.command_list_submissions.store(0, Ordering::Release);
@@ -287,14 +349,66 @@ impl GpuExecutionMilestones {
         self.pso_stream_rejects.store(0, Ordering::Release);
         self.pso_stream_rejects_mesh_stage
             .store(0, Ordering::Release);
+        self.pso_stream_rejects_mesh_only
+            .store(0, Ordering::Release);
+        self.pso_stream_rejects_amp_mesh.store(0, Ordering::Release);
         self.pso_stream_rejects_depth_bounds
             .store(0, Ordering::Release);
         self.pso_stream_rejects_missing_ps
             .store(0, Ordering::Release);
+        self.mesh_pso_unique_ms_hashes.store(0, Ordering::Release);
+        self.mesh_pso_unique_as_hashes.store(0, Ordering::Release);
+        self.mesh_pso_binds.store(0, Ordering::Release);
+        self.mesh_draws_recorded.store(0, Ordering::Release);
+        self.mesh_draws_skipped.store(0, Ordering::Release);
     }
 }
 
 static GPU_MILESTONES: GpuExecutionMilestones = GpuExecutionMilestones::new();
+
+static MESH_MS_HASHES: OnceLock<Mutex<HashSet<[u8; 32]>>> = OnceLock::new();
+static MESH_AS_HASHES: OnceLock<Mutex<HashSet<[u8; 32]>>> = OnceLock::new();
+
+fn record_capped_shader_hash(
+    set_cell: &OnceLock<Mutex<HashSet<[u8; 32]>>>,
+    counter: &AtomicU64,
+    bytes: &[u8],
+) {
+    let digest: [u8; 32] = *blake3::hash(bytes).as_bytes();
+    let set = set_cell.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() >= MAX_MESH_PSO_HASH_SET_LEN || guard.contains(&digest) {
+        return;
+    }
+    guard.insert(digest);
+    let len = guard.len() as u64;
+    drop(guard);
+    counter.store(len, Ordering::Release);
+}
+
+/// Record a non-empty MS shader bytecode digest in the bounded distinct-hash set (count only).
+pub fn record_mesh_ms_hash(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    record_capped_shader_hash(
+        &MESH_MS_HASHES,
+        &GPU_MILESTONES.mesh_pso_unique_ms_hashes,
+        bytes,
+    );
+}
+
+/// Record a non-empty AS shader bytecode digest in the bounded distinct-hash set (count only).
+pub fn record_mesh_as_hash(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    record_capped_shader_hash(
+        &MESH_AS_HASHES,
+        &GPU_MILESTONES.mesh_pso_unique_as_hashes,
+        bytes,
+    );
+}
 
 /// Access the process-global [`GpuExecutionMilestones`] counters.
 #[must_use]
@@ -311,6 +425,12 @@ pub fn snapshot_gpu_execution_milestones() -> GpuExecutionMilestonesSnapshot {
 /// Reset the process-global [`GpuExecutionMilestones`] counters to zero.
 pub fn reset_gpu_execution_milestones() {
     GPU_MILESTONES.reset();
+    if let Some(set) = MESH_MS_HASHES.get() {
+        set.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+    if let Some(set) = MESH_AS_HASHES.get() {
+        set.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
 }
 
 /// Increment `successful_compute_psos` and return the combined cumulative successful PSO count.
@@ -333,6 +453,36 @@ pub fn record_successful_graphics_pso() -> u64 {
         .successful_compute_psos
         .load(Ordering::Acquire);
     prev.saturating_add(1).saturating_add(comp)
+}
+
+/// Increment `successful_mesh_psos` AND `successful_graphics_psos`, returning the combined
+/// cumulative successful PSO count.
+pub fn record_successful_mesh_pso() -> u64 {
+    GPU_MILESTONES
+        .successful_mesh_psos
+        .fetch_add(1, Ordering::Relaxed);
+    record_successful_graphics_pso()
+}
+
+/// Increment `mesh_pso_binds`.
+pub fn record_mesh_pso_bind() {
+    GPU_MILESTONES
+        .mesh_pso_binds
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `mesh_draws_recorded`.
+pub fn record_mesh_draw_recorded() {
+    GPU_MILESTONES
+        .mesh_draws_recorded
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment `mesh_draws_skipped`.
+pub fn record_mesh_draw_skipped() {
+    GPU_MILESTONES
+        .mesh_draws_skipped
+        .fetch_add(1, Ordering::Relaxed);
 }
 
 /// Increment `compute_dispatches`.
@@ -503,17 +653,42 @@ pub(crate) fn record_pso_stream_reject_into(
     milestones
         .pso_stream_rejects
         .fetch_add(1, Ordering::Relaxed);
-    if reason == "unsupported_shader_stage"
-        && matches!(
-            subobject_type,
-            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS | D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS)
-        )
-    {
-        milestones
-            .pso_stream_rejects_mesh_stage
-            .fetch_add(1, Ordering::Relaxed);
-    }
     match reason {
+        "unsupported_mesh_shaders" => {
+            milestones
+                .pso_stream_rejects_mesh_stage
+                .fetch_add(1, Ordering::Relaxed);
+            milestones
+                .pso_stream_rejects_mesh_only
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        "unsupported_amp_shader" => {
+            milestones
+                .pso_stream_rejects_mesh_stage
+                .fetch_add(1, Ordering::Relaxed);
+            milestones
+                .pso_stream_rejects_amp_mesh
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        "unsupported_shader_stage" => match subobject_type {
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) => {
+                milestones
+                    .pso_stream_rejects_mesh_stage
+                    .fetch_add(1, Ordering::Relaxed);
+                milestones
+                    .pso_stream_rejects_mesh_only
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS) => {
+                milestones
+                    .pso_stream_rejects_mesh_stage
+                    .fetch_add(1, Ordering::Relaxed);
+                milestones
+                    .pso_stream_rejects_amp_mesh
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        },
         "unsupported_depth_bounds" => {
             milestones
                 .pso_stream_rejects_depth_bounds

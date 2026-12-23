@@ -128,8 +128,11 @@ pub(crate) struct BootD3d12Summary {
 pub(crate) struct BootGpuMilestonesSummary {
     /// Number of compute pipeline state objects created successfully.
     pub(crate) successful_compute_psos: u64,
-    /// Number of graphics pipeline state objects created successfully.
+    /// Number of graphics pipeline state objects created successfully (including mesh PSOs).
     pub(crate) successful_graphics_psos: u64,
+    /// Number of MS-only mesh pipeline state objects created successfully.
+    #[serde(default)]
+    pub(crate) successful_mesh_psos: u64,
     /// Number of recorded compute dispatches that succeeded on the host command list.
     pub(crate) compute_dispatches: u64,
     /// Number of recorded draw and indexed-draw calls that succeeded on the host command list.
@@ -196,12 +199,33 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// `CreatePipelineState` rejections for non-empty `AS`/`MS` mesh-stage subobjects (`24`/`25`).
     #[serde(default)]
     pub(crate) pso_stream_rejects_mesh_stage: u64,
+    /// `CreatePipelineState` rejections for MS-only mesh streams (e.g. host lacks `mesh_shaders`).
+    #[serde(default)]
+    pub(crate) pso_stream_rejects_mesh_only: u64,
+    /// `CreatePipelineState` rejections for AS+MS or AS-only streams (`E_NOTIMPL`).
+    #[serde(default)]
+    pub(crate) pso_stream_rejects_amp_mesh: u64,
     /// `CreatePipelineState` rejections for `unsupported_depth_bounds`.
     #[serde(default)]
     pub(crate) pso_stream_rejects_depth_bounds: u64,
     /// `CreatePipelineState` / graphics PSO rejections for `missing_ps`.
     #[serde(default)]
     pub(crate) pso_stream_rejects_missing_ps: u64,
+    /// Count of distinct MS bytecode digests seen at `CreatePipelineState` (bounded; count only).
+    #[serde(default)]
+    pub(crate) mesh_pso_unique_ms_hashes: u64,
+    /// Count of distinct AS bytecode digests seen at `CreatePipelineState` (bounded; count only).
+    #[serde(default)]
+    pub(crate) mesh_pso_unique_as_hashes: u64,
+    /// Number of `SetPipelineState` binds targeting a mesh PSO (live or unavailable).
+    #[serde(default)]
+    pub(crate) mesh_pso_binds: u64,
+    /// Number of `ExecuteIndirect(DispatchMesh)` draws recorded.
+    #[serde(default)]
+    pub(crate) mesh_draws_recorded: u64,
+    /// Number of `ExecuteIndirect(DispatchMesh)` draws skipped or rejected.
+    #[serde(default)]
+    pub(crate) mesh_draws_skipped: u64,
 }
 
 /// Live, peak, and cumulative lifecycle counters for a single host resource kind.
@@ -1584,14 +1608,22 @@ mod tests {
                     "execute_indirect_calls",
                     "inline_va_dispatches_skipped",
                     "inline_va_draws_skipped",
+                    "mesh_draws_recorded",
+                    "mesh_draws_skipped",
+                    "mesh_pso_binds",
+                    "mesh_pso_unique_as_hashes",
+                    "mesh_pso_unique_ms_hashes",
                     "presented_frames",
                     "pso_stream_rejects",
+                    "pso_stream_rejects_amp_mesh",
                     "pso_stream_rejects_depth_bounds",
+                    "pso_stream_rejects_mesh_only",
                     "pso_stream_rejects_mesh_stage",
                     "pso_stream_rejects_missing_ps",
                     "render_target_clears",
                     "successful_compute_psos",
                     "successful_graphics_psos",
+                    "successful_mesh_psos",
                     "unavailable_pso_dispatches_skipped",
                     "unavailable_pso_draws_skipped",
                     "unavailable_psos_created",
@@ -1790,8 +1822,16 @@ mod tests {
             unbounded_psb_bitcast_draws_skipped: 22,
             pso_stream_rejects: 23,
             pso_stream_rejects_mesh_stage: 24,
+            pso_stream_rejects_mesh_only: 27,
+            pso_stream_rejects_amp_mesh: 28,
             pso_stream_rejects_depth_bounds: 25,
             pso_stream_rejects_missing_ps: 26,
+            successful_mesh_psos: 29,
+            mesh_pso_unique_ms_hashes: 30,
+            mesh_pso_unique_as_hashes: 31,
+            mesh_pso_binds: 32,
+            mesh_draws_recorded: 33,
+            mesh_draws_skipped: 34,
         };
         let rich_json = render_boot_summary_json(&rich).unwrap();
         let rich_decoded: BootProbeSummary = serde_json::from_str(&rich_json).unwrap();

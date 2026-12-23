@@ -1,5 +1,6 @@
 //! Pipeline binds, IA/OM/RS state, `RECTLIST`/`QUADLIST` lowering, and draw/dispatch handlers.
 
+use super::recording::BoundGraphicsPso;
 use crate::heap::CpuDescriptorSlot;
 use crate::pipeline::{ID3D12PipelineState, PipelineKind};
 use crate::resource::DirtyState;
@@ -342,6 +343,11 @@ pub(super) unsafe extern "win64" fn cmd_draw_instanced(
         crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "no_graphics_pipeline");
         return;
     }
+    if rec.graphics_pso.as_ref().is_some_and(BoundGraphicsPso::is_mesh) {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected("DrawInstanced", "mesh_pipeline_bound");
+        return;
+    }
     if obj.state.is_xbox && rec.graphics_pso_uses_unrooted_bda {
         crate::trace::record_inline_va_draw_skipped();
         crate::trace::trace_inline_va_draw_skipped(
@@ -514,6 +520,11 @@ pub(super) unsafe extern "win64" fn cmd_draw_indexed_instanced(
     if rec.graphics_pso.is_none() {
         crate::trace::record_draw_call_rejected();
         crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", "no_graphics_pipeline");
+        return;
+    }
+    if rec.graphics_pso.as_ref().is_some_and(BoundGraphicsPso::is_mesh) {
+        crate::trace::record_draw_call_rejected();
+        crate::trace::trace_cmdlist_draw_rejected("DrawIndexedInstanced", "mesh_pipeline_bound");
         return;
     }
     if obj.state.is_xbox && rec.graphics_pso_uses_unrooted_bda {
@@ -1054,10 +1065,10 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             if rec.closed {
                 return;
             }
-            let pso_changed = !rec
-                .graphics_pso
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, tmpl));
+            let pso_changed = !matches!(
+                rec.graphics_pso.as_ref(),
+                Some(BoundGraphicsPso::Vertex(cur)) if Arc::ptr_eq(cur, tmpl)
+            );
             if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
             {
                 let wanted_topo = rec.topology.unwrap_or(tmpl.base_topology);
@@ -1093,9 +1104,47 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
             rec.graphics_pso_uses_unrooted_bda = pso.state.uses_unrooted_bda;
             rec.graphics_pso_uses_unbounded_psb_bitcast = pso.state.uses_unbounded_psb_bitcast;
             if pso_changed {
-                rec.graphics_pso = Some(Arc::clone(tmpl));
+                rec.graphics_pso = Some(BoundGraphicsPso::Vertex(Arc::clone(tmpl)));
             }
             rec.retain_graphics_pipeline(tmpl);
+            if let Some(rs_owner) = pso.state.owned_root_signature.as_ref() {
+                rec.retain_root_signature(rs_owner);
+            }
+        }
+        PipelineKind::Mesh(mesh) => {
+            if rec.closed {
+                return;
+            }
+            crate::trace::record_mesh_pso_bind();
+            let pipe_id = mesh.owned_pipeline.id();
+            let pso_changed = !matches!(
+                rec.graphics_pso.as_ref(),
+                Some(BoundGraphicsPso::Mesh(cur)) if Arc::ptr_eq(cur, mesh)
+            );
+            if let Some(cmd) = rec.ensure_segment_kind(&*obj.state.host, CommandListKind::Graphics)
+            {
+                let variant_changed = rec.bound_graphics_variant != Some(pipe_id);
+                if pso_changed || variant_changed {
+                    let r = obj.state.host.bind_graphics_pipeline(cmd, pipe_id);
+                    if r.is_err() {
+                        rec.record_err_for("SetPipelineState", r);
+                        return;
+                    }
+                    rec.push_replay_op(ReplayOp::BindGraphicsPipeline(pipe_id));
+                    rec.bound_graphics_variant = Some(pipe_id);
+                    rec.graphics_root.dirty = true;
+                }
+            } else if pso_changed {
+                rec.bound_graphics_variant = None;
+            }
+            rec.unavailable_graphics_pso = None;
+            rec.graphics_root.pso_params = pso.state.root_params.clone();
+            rec.graphics_pso_uses_unrooted_bda = pso.state.uses_unrooted_bda;
+            rec.graphics_pso_uses_unbounded_psb_bitcast = pso.state.uses_unbounded_psb_bitcast;
+            if pso_changed {
+                rec.graphics_pso = Some(BoundGraphicsPso::Mesh(Arc::clone(mesh)));
+            }
+            rec.retain_mesh_pipeline(mesh);
             if let Some(rs_owner) = pso.state.owned_root_signature.as_ref() {
                 rec.retain_root_signature(rs_owner);
             }
@@ -1109,7 +1158,10 @@ pub(super) unsafe extern "win64" fn cmd_set_pipeline_state(this: *mut c_void, ps
                 rec.compute_pso_uses_unbounded_psb_bitcast = false;
                 rec.compute_root.pso_params = None;
             }
-            PsoTraceStage::Vertex | PsoTraceStage::Pixel => {
+            PsoTraceStage::Vertex | PsoTraceStage::Pixel | PsoTraceStage::Mesh => {
+                if info.stage == PsoTraceStage::Mesh {
+                    crate::trace::record_mesh_pso_bind();
+                }
                 rec.unavailable_graphics_pso = Some(*info);
                 rec.graphics_pso = None;
                 rec.graphics_pso_uses_unrooted_bda = false;

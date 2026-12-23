@@ -16,6 +16,7 @@ use super::draws::{
     cmd_rs_set_scissor_rects, cmd_rs_set_viewports, cmd_set_pipeline_state,
     expand_rectlist_vertex_data, f16_to_f32, f32_to_f16,
 };
+use super::recording::BoundGraphicsPso;
 use super::recording::{BoundTable, PhaseRootState, Recording};
 use super::roots::{
     MAX_VIEWPORTS_PER_PIPELINE, RootDescriptorKind, checked_ffi_slice_len,
@@ -854,6 +855,7 @@ fn recording_draw_diag_info_snapshots_bound_state() {
         descriptor_heaps: Vec::new(),
         retained_compute_pipelines: Vec::new(),
         retained_graphics_pipelines: Vec::new(),
+        retained_mesh_pipelines: Vec::new(),
         retained_descriptor_heaps: Vec::new(),
         retained_root_signatures: Vec::new(),
         viewports: Vec::new(),
@@ -923,37 +925,39 @@ fn recording_draw_diag_info_snapshots_bound_state() {
     rec.bound_rtv0_dims = Some((3840, 2160));
     rec.bound_rtv0_tex_id = Some(TextureId::new(11, 1));
     rec.stencil_ref = Some(0x5a);
-    rec.graphics_pso = Some(Arc::new(GraphicsPipelineTemplate {
-        root_signature: gantry_host_api::RootSignatureId::new(1, 0),
-        vs_words: Arc::new(Vec::new()),
-        ps_words: Arc::new(Vec::new()),
-        vertices: vec![gantry_host_api::pipeline::VertexElement {
-            location: 0,
-            buffer_slot: 0,
-            offset: 0,
-            format: gantry_host_api::pipeline::VertexFormat::Uint32x2,
-        }],
-        per_instance_slots: Vec::new(),
-        render_targets: vec![gantry_host_api::pipeline::RenderTargetState {
-            format: Format::R8G8B8A8Unorm,
-            blend: gantry_host_api::pipeline::BlendState::alpha(),
-            write_mask: gantry_host_api::pipeline::ColorWriteMask::from_bits(0x7).unwrap(),
-        }],
-        depth_format: Some(Format::D24UnormS8Uint),
-        depth: gantry_host_api::pipeline::DepthState::default()
-            .with_stencil(gantry_host_api::pipeline::StencilState::default()),
-        raster: gantry_host_api::pipeline::RasterState {
-            cull: gantry_host_api::pipeline::CullMode::Back,
-            front_face: gantry_host_api::pipeline::FrontFace::CounterClockwise,
-            ..Default::default()
+    rec.graphics_pso = Some(BoundGraphicsPso::Vertex(Arc::new(
+        GraphicsPipelineTemplate {
+            root_signature: gantry_host_api::RootSignatureId::new(1, 0),
+            vs_words: Arc::new(Vec::new()),
+            ps_words: Arc::new(Vec::new()),
+            vertices: vec![gantry_host_api::pipeline::VertexElement {
+                location: 0,
+                buffer_slot: 0,
+                offset: 0,
+                format: gantry_host_api::pipeline::VertexFormat::Uint32x2,
+            }],
+            per_instance_slots: Vec::new(),
+            render_targets: vec![gantry_host_api::pipeline::RenderTargetState {
+                format: Format::R8G8B8A8Unorm,
+                blend: gantry_host_api::pipeline::BlendState::alpha(),
+                write_mask: gantry_host_api::pipeline::ColorWriteMask::from_bits(0x7).unwrap(),
+            }],
+            depth_format: Some(Format::D24UnormS8Uint),
+            depth: gantry_host_api::pipeline::DepthState::default()
+                .with_stencil(gantry_host_api::pipeline::StencilState::default()),
+            raster: gantry_host_api::pipeline::RasterState {
+                cull: gantry_host_api::pipeline::CullMode::Back,
+                front_face: gantry_host_api::pipeline::FrontFace::CounterClockwise,
+                ..Default::default()
+            },
+            sample_count: 1,
+            base_topology: PrimitiveTopology::TriangleList,
+            vertex_subgroup_size: Mutex::new(None),
+            fragment_subgroup_size: None,
+            owned_root_signature: None,
+            variants: Mutex::new(HashMap::new()),
         },
-        sample_count: 1,
-        base_topology: PrimitiveTopology::TriangleList,
-        vertex_subgroup_size: Mutex::new(None),
-        fragment_subgroup_size: None,
-        owned_root_signature: None,
-        variants: Mutex::new(HashMap::new()),
-    }));
+    )));
     rec.bound_dsv = Some(TextureViewId::new(3, 0));
     rec.viewports.push(Viewport {
         x: 0.0,

@@ -929,6 +929,7 @@ fn new_command_list_with_vtbl_and_allocator(
         descriptor_heaps: Vec::new(),
         retained_compute_pipelines: Vec::new(),
         retained_graphics_pipelines: Vec::new(),
+        retained_mesh_pipelines: Vec::new(),
         retained_descriptor_heaps: Vec::new(),
         retained_root_signatures: Vec::new(),
         viewports: Vec::new(),
@@ -1190,6 +1191,7 @@ unsafe fn cmd_reset_inner(
             rec.descriptor_heaps.clear();
             rec.retained_compute_pipelines.clear();
             rec.retained_graphics_pipelines.clear();
+            rec.retained_mesh_pipelines.clear();
             rec.retained_descriptor_heaps.clear();
             rec.retained_root_signatures.clear();
             rec.viewports.clear();
