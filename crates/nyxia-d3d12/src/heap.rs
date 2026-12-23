@@ -18,9 +18,13 @@ use crate::com::{
     IID_ID3D12DESCRIPTOR_HEAP, IID_ID3D12DEVICE_CHILD, IID_ID3D12HEAP, IID_ID3D12OBJECT,
     IID_ID3D12PAGEABLE, IUnknownVtbl, S_OK, unknown_vtbl,
 };
-use crate::exports::{GuestMemoryPinner, VirtualAllocationQueryCallback};
+use crate::exports::{
+    DirtyPagePoll, GuestMemoryPinner, VirtualAllocationQueryCallback, WatchedBufferMemory,
+};
 use crate::placement::PlacementBacking;
-use crate::resource::{is_committed_writable_guest_range, is_readable_page_protection};
+use crate::resource::{
+    coalesce_dirty_pages, is_committed_writable_guest_range, is_readable_page_protection,
+};
 use crate::trace::trace_xbox_desc_mirror;
 use crate::types::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
@@ -528,10 +532,130 @@ pub enum CpuDescriptorSlot {
     Shader(Descriptor),
 }
 
+/// Host-owned CPU descriptor backing: either write-watched OS pages (when available for Xbox
+/// shader-visible heaps) or a plain heap allocation.
+pub(crate) enum OwnedHeapBacking {
+    Heap(Box<[CpuDescriptorSlotStorage]>),
+    Watched {
+        memory: Box<dyn WatchedBufferMemory>,
+        num_descriptors: usize,
+    },
+}
+
+impl OwnedHeapBacking {
+    #[inline]
+    pub(crate) fn as_ptr(&self) -> *const CpuDescriptorSlotStorage {
+        match self {
+            Self::Heap(storage) => storage.as_ptr(),
+            Self::Watched { memory, .. } => memory.base_addr() as *const CpuDescriptorSlotStorage,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Heap(storage) => storage.len(),
+            Self::Watched {
+                num_descriptors, ..
+            } => *num_descriptors,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<&CpuDescriptorSlotStorage> {
+        self.as_slice().get(index)
+    }
+
+    #[inline]
+    pub(crate) fn get_range(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<&[CpuDescriptorSlotStorage]> {
+        self.as_slice().get(range)
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[CpuDescriptorSlotStorage] {
+        match self {
+            Self::Heap(storage) => storage,
+            Self::Watched {
+                memory,
+                num_descriptors,
+            } => {
+                if *num_descriptors == 0 {
+                    return &[];
+                }
+                // SAFETY: `OwnedHeapBacking::Watched` is constructed only when
+                // `memory.base_addr()` is non-null, 32-byte aligned, and
+                // `memory.capacity() >= num_descriptors * 32`, remaining committed until dropped.
+                unsafe {
+                    std::slice::from_raw_parts(
+                        memory.base_addr() as *const CpuDescriptorSlotStorage,
+                        *num_descriptors,
+                    )
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_watched(&self) -> bool {
+        matches!(self, Self::Watched { .. })
+    }
+
+    /// Poll dirty OS pages with reset-before-read and coalesce them into merged `(start_slot,
+    /// count)` descriptor ranges. Returns `None` on unwatched heaps or dirty-tracking overflow
+    /// (signalling the caller to perform a full scan).
+    pub(crate) fn poll_dirty_slot_ranges(&self, total_slots: u32) -> Option<Vec<(u32, u32)>> {
+        let Self::Watched {
+            memory,
+            num_descriptors,
+        } = self
+        else {
+            return None;
+        };
+        let logical_bytes = (*num_descriptors).checked_mul(DESCRIPTOR_HANDLE_INCREMENT)?;
+        let mut addrs = match memory.poll_dirty_pages(true) {
+            DirtyPagePoll::Pages(addrs) => addrs,
+            DirtyPagePoll::Overflow => return None,
+        };
+        if addrs.is_empty() {
+            return Some(Vec::new());
+        }
+        let spans = coalesce_dirty_pages(
+            &mut addrs,
+            memory.base_addr(),
+            memory.capacity(),
+            memory.page_size(),
+            logical_bytes,
+        )?;
+        let total = total_slots as usize;
+        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+        for span in spans {
+            let start_slot = (span.start / DESCRIPTOR_HANDLE_INCREMENT).min(total);
+            let end_slot = span.end.div_ceil(DESCRIPTOR_HANDLE_INCREMENT).min(total);
+            if start_slot >= end_slot {
+                continue;
+            }
+            let s = start_slot as u32;
+            let e = end_slot as u32;
+            if let Some(last) = ranges.last_mut() {
+                let last_end = last.0.saturating_add(last.1);
+                if s <= last_end {
+                    last.1 = last_end.max(e).saturating_sub(last.0);
+                    continue;
+                }
+            }
+            ranges.push((s, e - s));
+        }
+        Some(ranges)
+    }
+}
+
 /// Mutually exclusive CPU backing for one descriptor heap entry.
 pub(crate) enum HeapCpuBacking {
     /// Host-owned, zero-initialized 32-byte descriptor slots allocated by Nyxia.
-    Owned(Box<[CpuDescriptorSlotStorage]>),
+    Owned(OwnedHeapBacking),
     /// Guest-owned placement address/range registered by value; never read/written/freed.
     Placed(PlacementBacking),
 }
@@ -562,12 +686,12 @@ pub struct HeapEntry {
     /// CPU-side slot mirror (used for RTV/DSV and descriptor validation).
     pub slots: RwLock<Vec<CpuDescriptorSlot>>,
     /// Sparse per-slot subresource metadata for `TEXTURE2D` / `TEXTURE2DARRAY` UAV views.
-    uav_subresources: RwLock<HashMap<u32, UavTextureSubresource>>,
+    pub(crate) uav_subresources: RwLock<HashMap<u32, UavTextureSubresource>>,
     /// Compact packed `(token_id | (generation << 32))` mirror state for Xbox shader-visible
     /// CBV/SRV/UAV and Sampler heaps; empty (0 bytes) for CPU-only, RTV/DSV, and Windows heaps.
-    last_synced: Mutex<Vec<u64>>,
-    cpu_backing: HeapCpuBacking,
-    com_ptr: AtomicUsize,
+    pub(crate) last_synced: Mutex<Vec<u64>>,
+    pub(crate) cpu_backing: HeapCpuBacking,
+    pub(crate) com_ptr: AtomicUsize,
 }
 
 impl HeapEntry {
@@ -705,7 +829,7 @@ impl HeapEntry {
             slots: RwLock::new(Vec::new()),
             uav_subresources: RwLock::new(HashMap::new()),
             last_synced: Mutex::new(Vec::new()),
-            cpu_backing: HeapCpuBacking::Owned(Box::new([])),
+            cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(Box::new([]))),
             com_ptr: AtomicUsize::new(0),
         }
     }
@@ -1053,7 +1177,7 @@ impl DescriptorRegistry {
                 let s = start_slot as usize;
                 let e = end_slot as usize;
                 let last_synced = entry.last_synced.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(slice) = storage.get(s..e) {
+                if let Some(slice) = storage.get_range(s..e) {
                     // SAFETY: `CpuDescriptorSlotStorage` is `#[repr(C, align(32))]` wrapping
                     // `[AtomicU64; 4]` with identical size and alignment.
                     let ptr = slice.as_ptr().cast::<[AtomicU64; 4]>();
@@ -1363,8 +1487,15 @@ impl DescriptorRegistry {
     /// Scan all live shader-visible `CBV_SRV_UAV` and `SAMPLER` heaps for raw-copied Xbox CPU
     /// descriptor tokens and mirror changed/cleared slots into `host`.
     ///
+    /// For write-watched `Owned` heaps, polls OS dirty pages (reset-before-read) and scans only
+    /// modified slot ranges (falling back to a full scan on overflow). `Placed` and unwatched
+    /// heaps always perform a full scan.
+    ///
+    /// Returns the set of watched `HeapEntry` pointers already fully covered by this submit's
+    /// dirty-page sync so callers can skip redundant bound-table pre-sync for those heaps only.
+    ///
     /// Snapshots heap entries and drops the `heaps` lock before scanning or invoking `host`.
-    pub(crate) fn sync_all_shader_visible_heaps(&self, host: &dyn HostGpu) {
+    pub(crate) fn sync_all_shader_visible_heaps(&self, host: &dyn HostGpu) -> HashSet<usize> {
         let snapshot: Vec<Arc<HeapEntry>> = {
             let heaps = self.heaps.read().unwrap_or_else(|p| p.into_inner());
             heaps
@@ -1379,9 +1510,24 @@ impl DescriptorRegistry {
                 .cloned()
                 .collect()
         };
+        let mut covered_watched = HashSet::new();
         for entry in snapshot {
-            self.sync_heap_range(host, &entry, 0, entry.desc.num_descriptors, "heap_scan");
+            if let HeapCpuBacking::Owned(ref backing) = entry.cpu_backing
+                && backing.is_watched()
+            {
+                if let Some(ranges) = backing.poll_dirty_slot_ranges(entry.desc.num_descriptors) {
+                    for (start_slot, count) in ranges {
+                        self.sync_heap_range(host, &entry, start_slot, count, "dirty_page");
+                    }
+                } else {
+                    self.sync_heap_range(host, &entry, 0, entry.desc.num_descriptors, "heap_scan");
+                }
+                covered_watched.insert(Arc::as_ptr(&entry) as usize);
+            } else {
+                self.sync_heap_range(host, &entry, 0, entry.desc.num_descriptors, "heap_scan");
+            }
         }
+        covered_watched
     }
 
     /// Scrub every live `CBV_SRV_UAV` descriptor slot and Xbox descriptor token referencing any
@@ -2530,7 +2676,7 @@ mod tests {
             slots: RwLock::new(slots),
             uav_subresources: RwLock::new(HashMap::new()),
             last_synced: Mutex::new(Vec::new()),
-            cpu_backing: HeapCpuBacking::Owned(storage),
+            cpu_backing: HeapCpuBacking::Owned(OwnedHeapBacking::Heap(storage)),
             com_ptr: AtomicUsize::new(0),
         })
     }

@@ -2499,6 +2499,10 @@ fn pending_tiled_scan_caps_at_256_round_robin_and_always_scans_linear() {
     );
     let tiled_layout = compute_xbox_texture_layout(&rd_tiled).unwrap();
     let lin_layout = compute_xbox_texture_layout(&rd_lin).unwrap();
+    // Bound background pending discovery to exactly 256 textures of this size via the byte cap.
+    tracker.set_pending_budget_bytes(
+        MAX_PENDING_TILED_SCANS_PER_SUBMIT as u64 * tiled_layout.total_size as u64,
+    );
 
     // 150 placed + 150 inline = 300 pending tiled textures (> 256 cap).
     let placed_guests: Vec<Vec<u8>> = (0..150)
@@ -3650,7 +3654,10 @@ fn pending_tiled_demotes_to_cold_budget_repromotes_and_respects_force_full() {
         );
     }
 
-    // After demotion, each submit scans at most MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT (16).
+    // After demotion, apply a 16-texture byte budget and verify each submit scans at most 16.
+    tracker.set_pending_budget_bytes(
+        MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT as u64 * tiled_layout.total_size as u64,
+    );
     let cold_skipped = tracker.flush_all_mapped_skipped_clean().unwrap();
     assert_eq!(cold_skipped, MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT as u64);
 
@@ -4098,7 +4105,7 @@ fn staging_pool_reuse_size_matching_caps_and_full_drain() {
         .ensure_fence_and_reap(&byte_host)
         .unwrap()
         .unwrap();
-    let chunk = 16 * 1024 * 1024u64; // 16 MiB; 4 fit in 64 MiB.
+    let chunk = 32 * 1024 * 1024u64; // 32 MiB; 4 fit in 128 MiB.
     let mut chunk_ids = Vec::new();
     let mut last_t = 0u64;
     for _ in 0..5 {
@@ -4311,7 +4318,7 @@ fn staging_backpressure_count_watermark_reaps_older_half_and_bounds_allocations(
     use crate::resource::xbox_texture::{MAX_INFLIGHT_STAGING_BUFFERS, MAX_INFLIGHT_STAGING_BYTES};
 
     assert_eq!(MAX_INFLIGHT_STAGING_BUFFERS, 64);
-    assert_eq!(MAX_INFLIGHT_STAGING_BYTES, 128 * 1024 * 1024);
+    assert_eq!(MAX_INFLIGHT_STAGING_BYTES, 256 * 1024 * 1024);
 
     let (concrete_host, track) = FenceTrackHost::new();
     track.lock().unwrap().override_fence_value = Some(0);

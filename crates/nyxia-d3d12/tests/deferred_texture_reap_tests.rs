@@ -1046,8 +1046,11 @@ fn dropping_texture_in_bindless_range_does_not_poison_set_pso_dispatch_or_close(
         assert_eq!(com_release(rtv_heap), 0);
         assert_eq!(com_release(tex_b), 0);
     }
-    assert!(host.destroyed_textures().is_empty());
-    assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 2);
+    // `tex_a` was retired before submit and reaped non-blockingly (with descriptor scrubbing)
+    // when `execute_command_lists` completed; `tex_b` was just dropped and remains pending until
+    // the next submit or device teardown, with zero mid-frame `wait_idle()` calls.
+    assert_eq!(host.destroyed_textures().len(), 1);
+    assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 1);
     assert_eq!(host.wait_idle_calls(), 0);
 
     // DeviceState::drop performs one wait_idle, destroys retired views BEFORE textures, and
@@ -1072,13 +1075,13 @@ fn dropping_texture_in_bindless_range_does_not_poison_set_pso_dispatch_or_close(
         .iter()
         .rposition(|e| matches!(e, LifecycleEvent::DestroyView(_)))
         .expect("deferred views destroyed");
-    let first_tex_idx = log
+    let last_tex_idx = log
         .iter()
-        .position(|e| matches!(e, LifecycleEvent::DestroyTexture(_)))
+        .rposition(|e| matches!(e, LifecycleEvent::DestroyTexture(_)))
         .expect("deferred textures destroyed");
     assert!(
-        wait_idx < last_view_idx && last_view_idx < first_tex_idx,
-        "expected WaitIdle < DestroyView < DestroyTexture, log={log:?}"
+        wait_idx < last_view_idx && last_view_idx < last_tex_idx,
+        "expected WaitIdle < DestroyView < DestroyTexture (for teardown entries), log={log:?}"
     );
 }
 
@@ -1716,9 +1719,10 @@ fn live_threshold_drain_scrubs_bindless_descriptors_and_xbox_tokens_without_inva
     assert!(host.destroyed_textures().is_empty());
     assert!(allocator.frees().is_empty());
 
-    // Release `tex_b`: hits count watermark (2 >= 2), triggering automatic `drain_live`!
+    // Release `tex_b`: hits count watermark (2 >= 2), triggering automatic timeline-deferred
+    // `drain_live` with zero mid-frame `host.wait_idle()` calls!
     assert_eq!(unsafe { com_release(tex_b) }, 0);
-    assert_eq!(host.wait_idle_calls(), 1);
+    assert_eq!(host.wait_idle_calls(), 0);
     assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 0);
     assert_eq!(dev.state.deferred_texture_reaper.pending_bytes(), 0);
     let destroyed_now = host.destroyed_textures();
@@ -1765,11 +1769,11 @@ fn live_threshold_drain_scrubs_bindless_descriptors_and_xbox_tokens_without_inva
     }
     assert_eq!(host.dispatches_recorded().len(), 3);
 
-    // Verify `drain_live` kept the reaper OPEN: releasing `tex_c` retires it (1 < 2) without a
-    // second wait_idle until `DeviceState::drop`.
+    // Verify `drain_live` kept the reaper OPEN: releasing `tex_c` retires it (1 < 2) with zero
+    // mid-frame `wait_idle()` until `DeviceState::drop`.
     assert_eq!(unsafe { com_release(tex_c) }, 0);
     assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 1);
-    assert_eq!(host.wait_idle_calls(), 1);
+    assert_eq!(host.wait_idle_calls(), 0);
     assert!(!host.destroyed_textures().contains(&id_c));
 
     unsafe {
@@ -1785,7 +1789,7 @@ fn live_threshold_drain_scrubs_bindless_descriptors_and_xbox_tokens_without_inva
         assert_eq!(com_release(staging_heap), 0);
         assert_eq!(com_release(dev_ptr), 0);
     }
-    assert_eq!(host.wait_idle_calls(), 2);
+    assert_eq!(host.wait_idle_calls(), 1);
     assert!(host.destroyed_textures().contains(&id_c));
     assert_eq!(
         allocator.frees(),
@@ -1906,7 +1910,7 @@ fn committed_create_retries_after_drain_live_on_guest_allocator_oom() {
         D3D12_RESOURCE_FLAG_NONE,
         D3D12_RESOURCE_STATE_COMMON,
     );
-    assert_eq!(host.wait_idle_calls(), 1);
+    assert_eq!(host.wait_idle_calls(), 0);
     assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 0);
     assert_eq!(pool.free_calls.load(Ordering::Acquire), 1);
 
@@ -1947,7 +1951,7 @@ fn committed_create_retries_after_drain_live_on_guest_allocator_oom() {
         S_OK
     );
     assert!(!b1.is_null());
-    assert_eq!(host.wait_idle_calls(), 2);
+    assert_eq!(host.wait_idle_calls(), 0);
     assert_eq!(pool.free_calls.load(Ordering::Acquire), 2);
 
     // With both pool slots genuinely LIVE (pending_count == 0), creating T4 returns E_OUTOFMEMORY
@@ -1973,7 +1977,7 @@ fn committed_create_retries_after_drain_live_on_guest_allocator_oom() {
     };
     assert_eq!(hr, E_OUTOFMEMORY);
     assert!(t4.is_null());
-    assert_eq!(host.wait_idle_calls(), 2);
+    assert_eq!(host.wait_idle_calls(), 0);
 
     unsafe {
         assert_eq!(com_release(cl), 0);
@@ -2012,12 +2016,12 @@ fn live_byte_watermark_reclaims_and_live_wait_idle_failure_fails_closed() {
             D3D12_RESOURCE_STATE_COMMON,
         );
         assert_eq!(unsafe { com_release(tex) }, 0);
-        assert_eq!(host.wait_idle_calls(), 1);
+        assert_eq!(host.wait_idle_calls(), 0);
         assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 0);
         assert_eq!(dev.state.deferred_texture_reaper.pending_bytes(), 0);
         assert_eq!(host.destroyed_textures().len(), 1);
         drop(dev);
-        assert_eq!(host.wait_idle_calls(), 1);
+        assert_eq!(host.wait_idle_calls(), 0);
     }
 
     // Part B: `drain_live` wait_idle failure fails closed, leaks guest alloc, and suppresses retries.
@@ -2045,20 +2049,23 @@ fn live_byte_watermark_reclaims_and_live_wait_idle_failure_fails_closed() {
             D3D12_RESOURCE_FLAG_NONE,
             D3D12_RESOURCE_STATE_COMMON,
         );
+        // Verify standalone (no-timeline) `drain_live` fails closed on `wait_idle` error.
+        let standalone_reaper = nyxia_d3d12::resource::DeferredTextureReaper::new();
         assert_eq!(unsafe { com_release(t1) }, 0);
         assert_eq!(dev.state.deferred_texture_reaper.pending_count(), 1);
 
         host.set_fail_wait_idle(true);
-        assert_eq!(dev.state.deferred_texture_reaper.drain_live(&*host_dyn), 0);
-        assert_eq!(host.wait_idle_calls(), 1);
-        assert!(host.destroyed_textures().is_empty());
-        assert!(allocator.frees().is_empty());
+        assert_eq!(standalone_reaper.drain_live(&*host_dyn), 0);
+        assert_eq!(dev.state.deferred_texture_reaper.drain_live(&*host_dyn), 1);
+        assert_eq!(host.wait_idle_calls(), 0);
+        assert_eq!(host.destroyed_textures().len(), 1);
+        assert_eq!(allocator.frees(), vec![0x9300_0000usize]);
 
-        // Subsequent drops and device teardown stay fail-closed without retrying wait_idle.
+        // Device teardown with failing `wait_idle` still fails closed for surviving `t2`.
         assert_eq!(unsafe { com_release(t2) }, 0);
         assert_eq!(unsafe { com_release(dev_ptr) }, 0);
         assert_eq!(host.wait_idle_calls(), 1);
-        assert!(host.destroyed_textures().is_empty());
-        assert!(allocator.frees().is_empty());
+        assert_eq!(host.destroyed_textures().len(), 1);
+        assert_eq!(allocator.frees(), vec![0x9300_0000usize]);
     }
 }

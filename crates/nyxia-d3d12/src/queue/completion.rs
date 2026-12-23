@@ -342,7 +342,7 @@ pub(super) fn wait_fence_for_shutdown(
 }
 
 impl ScratchBufferReaper {
-    pub(super) fn new(host: Arc<dyn HostGpu>, fence: FenceId) -> Self {
+    pub(crate) fn new(host: Arc<dyn HostGpu>, fence: FenceId) -> Self {
         Self {
             host,
             fence,
@@ -366,13 +366,71 @@ impl ScratchBufferReaper {
         self.failed.store(true, Ordering::Release);
     }
 
-    pub(super) fn record_submitted(&self, ticket: u64) {
+    pub(crate) fn record_submitted(&self, ticket: u64) {
         self.last_submitted_ticket
             .fetch_max(ticket, Ordering::AcqRel);
     }
 
-    pub(super) fn last_submitted_ticket(&self) -> u64 {
+    pub(crate) fn last_submitted_ticket(&self) -> u64 {
         self.last_submitted_ticket.load(Ordering::Acquire)
+    }
+
+    /// Non-blockingly test whether `ticket` has completed on this queue's timeline fence.
+    ///
+    /// Holds `drained_clean.read()` so `CommandQueueState::drop` cannot destroy `self.fence`
+    /// while polling. Returns `Err(())` if this queue's fence failed.
+    pub(crate) fn is_ticket_completed(&self, ticket: u64) -> Result<bool, ()> {
+        if ticket == 0 {
+            return Ok(true);
+        }
+        if self.is_failed() {
+            return Err(());
+        }
+        let drained_clean = self.drained_clean.read().unwrap_or_else(|p| p.into_inner());
+        if self.is_failed() {
+            return Err(());
+        }
+        if *drained_clean {
+            return Ok(true);
+        }
+        match self.host.fence_value(self.fence) {
+            Ok(completed) => Ok(completed >= ticket),
+            Err(_) => {
+                self.mark_failed();
+                Err(())
+            }
+        }
+    }
+
+    /// Wait with a bounded timeout for `ticket` to complete on this queue's timeline fence.
+    ///
+    /// Holds `drained_clean.read()` so `CommandQueueState::drop` cannot destroy `self.fence`
+    /// while waiting. Returns `Err(())` on timeout or fence failure.
+    pub(crate) fn wait_for_ticket_bounded(&self, ticket: u64, timeout: Duration) -> Result<(), ()> {
+        if ticket == 0 {
+            return Ok(());
+        }
+        if self.is_failed() {
+            return Err(());
+        }
+        let drained_clean = self.drained_clean.read().unwrap_or_else(|p| p.into_inner());
+        if self.is_failed() {
+            return Err(());
+        }
+        if *drained_clean {
+            return Ok(());
+        }
+        if let Ok(completed) = self.host.fence_value(self.fence)
+            && completed >= ticket
+        {
+            return Ok(());
+        }
+        if wait_fence_for_shutdown(&*self.host, self.fence, ticket, timeout) {
+            Ok(())
+        } else {
+            self.mark_failed();
+            Err(())
+        }
     }
 
     pub(super) fn has_pending(&self) -> bool {

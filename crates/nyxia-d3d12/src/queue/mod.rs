@@ -511,6 +511,9 @@ impl Drop for CommandQueueState {
             }
             if tl.reaper.is_failed() {
                 timeline_failed = true;
+                if let Some(device_timeline) = self.upload_tracker.device_timeline() {
+                    device_timeline.mark_queue_failed();
+                }
                 // Skip destroying the shared fence and any pending scratch buffers if completion
                 // could not be confirmed (e.g. device loss or stuck fence on shutdown).
                 crate::cmdlist::drop_b4g4r4a4_readbacks_for_fence(&self.host, tl.reaper.fence());

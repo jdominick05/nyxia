@@ -1494,8 +1494,7 @@ fn slots_27_127_allocator_outcomes_and_rollback_symmetry() {
             assert_eq!(unsafe { com_release(res) }, 0);
             assert_eq!(host.destroyed_buffers.lock().unwrap().len(), 1);
             assert_eq!(allocator.frees(), vec![(0x4200_0000, attrs)]);
-            assert!(dev.state.buffer_addrs.resolve(gpu_va).is_some());
-            // Drop ordering: host destroy before guest free.
+            assert!(dev.state.buffer_addrs.resolve(gpu_va).is_none());
             let log = events.lock().unwrap().clone();
             let destroy_pos = log.iter().position(|e| e == "destroy_buffer").unwrap();
             let free_pos = log.iter().position(|e| e == "free").unwrap();
@@ -1753,20 +1752,17 @@ fn zero_copy_import_map_direct_flush_noop_and_wait_idle_ordering() {
         assert!(res_obj.state.inner.flush_upload_if_mapped().is_ok());
         assert_eq!(host.map_buffer_calls.load(Ordering::Relaxed), 0);
 
-        // Releasing the last reference waits for idle, destroys host, then frees guest.
+        // Releasing the last reference retires via the device timeline with zero mid-frame
+        // `host.wait_idle()` calls, destroying host before freeing guest.
         events.lock().unwrap().clear();
         assert_eq!(unsafe { com_release(res) }, 0);
         assert_eq!(host.destroyed_buffers.lock().unwrap().len(), 1);
         assert_eq!(allocator.frees(), vec![(addr, attrs)]);
         let log = events.lock().unwrap().clone();
-        let wait_pos = log.iter().position(|e| e == "wait_idle").unwrap();
         let destroy_pos = log.iter().position(|e| e == "destroy_buffer").unwrap();
         let free_pos = log.iter().position(|e| e == "free").unwrap();
-        assert!(
-            wait_pos < destroy_pos && destroy_pos < free_pos,
-            "log={log:?}"
-        );
-        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 1);
+        assert!(destroy_pos < free_pos, "log={log:?}");
+        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
         assert_eq!(unsafe { com_release(dev_ptr) }, 0);
     }
 }
@@ -2084,13 +2080,13 @@ fn imported_wait_idle_failure_skips_destroy_and_free_without_uaf() {
             Some(&IID_ID3D12RESOURCE),
         );
         assert_eq!(hr, S_OK);
+        let dev = unsafe { &*(dev_ptr as *const nyxia_d3d12::device::ID3D12Device) };
+        dev.state.device_timeline.mark_queue_failed();
         events.lock().unwrap().clear();
         assert_eq!(unsafe { com_release(res) }, 0);
-        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(host.wait_idle_calls.load(Ordering::Relaxed), 0);
         assert!(host.destroyed_buffers.lock().unwrap().is_empty());
         assert!(allocator.frees().is_empty());
-        let log = events.lock().unwrap().clone();
-        assert_eq!(log, vec!["wait_idle".to_string()]);
         // Release device cleanly; the intentionally leaked host handle remains tracked only
         // in the test host map.
         host.set_fail_wait_idle(false);

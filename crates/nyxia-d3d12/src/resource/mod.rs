@@ -1,5 +1,6 @@
 //! `ID3D12Resource` COM object and sound `Map`/`Unmap` shadow-buffer staging.
 
+mod buffer_reaper;
 mod dual_depth_uav;
 pub(crate) mod gfx10_swizzle;
 mod reaper;
@@ -32,6 +33,14 @@ use crate::types::{
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS, is_linear_texture_layout,
 };
 
+pub use buffer_reaper::{
+    DEFAULT_LIVE_BUFFER_RECLAIM_BYTES_WATERMARK, DEFAULT_LIVE_BUFFER_RECLAIM_COUNT_WATERMARK,
+    DeferredBufferReaper, DeviceTimeline,
+};
+pub(crate) use buffer_reaper::{
+    DEFAULT_TIMELINE_RECLAIM_TIMEOUT, RetiredBuffer, TimelineTicketSnapshot,
+    destroy_retired_buffer, fail_closed_retired_buffer,
+};
 pub use dual_depth_uav::{
     DirtyState, DualDepthUavRegistry, DualDepthUavState, DualPlaneCompanions, PlaneSync,
     SubresourceSync,
@@ -44,12 +53,13 @@ pub(crate) use reaper::{RetiredTexture, destroy_retired_texture, fail_closed_ret
 #[allow(unused_imports)]
 pub(crate) use upload::is_writable_page_protection;
 pub use upload::{
-    ActiveHostImportRegistry, DIRTY_PAGE_WATCH_MIN_BYTES,
+    ActiveHostImportRegistry, DEFAULT_PENDING_TILED_BUDGET_BYTES, DIRTY_PAGE_WATCH_MIN_BYTES,
     DYNAMIC_XBOX_TEXTURE_COLD_STREAK_THRESHOLD, GUEST_VA_SYNC_COLD_MIN_BYTES,
     GUEST_VA_SYNC_COLD_STREAK_THRESHOLD, HostImportRangeGuard, LINEAR_COLD_STREAK_THRESHOLD,
     MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT, MAX_COLD_LINEAR_SCANS_PER_SUBMIT,
     MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT, MAX_PENDING_TILED_SCANS_PER_SUBMIT, UploadTracker,
-    parse_force_full_flush_env, upload_force_full_flush,
+    parse_force_full_flush_env, parse_upload_pending_budget_bytes, upload_force_full_flush,
+    upload_pending_budget_bytes,
 };
 pub(crate) use upload::{
     GuestAllocation, GuestVaSync, UploadFlushOutcome, coalesce_dirty_pages,
@@ -62,10 +72,11 @@ pub use vtable::{
     ID3D12Resource, ID3D12ResourceVtbl, ResourceState, new_reserved_resource, new_resource,
 };
 pub(crate) use vtable::{
-    new_guest_va_sync_buffer_inner, new_reserved_resource_with_reaper,
-    new_resource_with_aliased_host_import, new_resource_with_drop_hook,
-    new_resource_with_dual_depth_uav_and_reaper, new_resource_with_evictable_external_host_import,
-    new_resource_with_external_host_import,
+    new_guest_va_sync_buffer_inner, new_guest_va_sync_buffer_inner_with_drop_hook,
+    new_reserved_resource_with_reaper_and_drop_hook, new_resource_with_aliased_host_import,
+    new_resource_with_drop_hook, new_resource_with_dual_depth_uav_and_reaper,
+    new_resource_with_evictable_external_host_import,
+    new_resource_with_external_host_import_and_drop_hook,
     new_resource_with_guest_allocation_and_xbox_texture_backing, new_resource_with_guest_va_sync,
     new_resource_with_reaper, new_resource_with_xbox_texture_backing_and_reaper,
 };
@@ -73,8 +84,9 @@ pub(crate) use vtable::{
 pub(crate) use vtable::{new_resource_with_dual_depth_uav, new_resource_with_xbox_texture_backing};
 #[allow(unused_imports)]
 pub(crate) use xbox_texture::{
-    MAX_POOLED_STAGING_BUFFERS, MAX_POOLED_STAGING_BYTES, XboxTextureLayout,
-    XboxTextureStagingReaper, XboxTextureSubresourceLayout,
+    BATCH_STAGING_CHUNK_BYTES, MAX_POOLED_STAGING_BUFFERS, MAX_POOLED_STAGING_BYTES,
+    PreparedTextureUpload, TextureUploadBatch, XboxTextureLayout, XboxTextureStagingReaper,
+    XboxTextureSubresourceLayout,
 };
 pub(crate) use xbox_texture::{XboxTextureGuestBacking, compute_xbox_texture_layout};
 
@@ -180,6 +192,9 @@ pub struct ResourceInner {
     /// Device-scoped deferred destruction queue for host textures (or a detached reaper for
     /// standalone resources constructed without a parent device).
     deferred_texture_reaper: Arc<DeferredTextureReaper>,
+    /// Device-scoped timeline-deferred destruction queue for imported host buffers (or a detached
+    /// reaper for standalone resources constructed without a parent device).
+    deferred_buffer_reaper: Arc<DeferredBufferReaper>,
     /// Set when resource creation fails COM `QueryInterface` before returning the object to the
     /// caller, allowing unexposed textures to destroy immediately without entering the reaper.
     skip_deferred_texture_reap: AtomicBool,
@@ -405,6 +420,55 @@ impl ResourceInner {
             guest_va_sync_bytes: uploaded_bytes,
             skipped_clean: 0,
         })
+    }
+
+    pub(super) fn prepare_xbox_texture_upload(
+        self: &Arc<Self>,
+    ) -> GpuResult<Option<PreparedTextureUpload>> {
+        let Some(backing) = self.xbox_texture_backing.as_ref() else {
+            return Ok(None);
+        };
+        if backing.is_destroyed() {
+            return Ok(None);
+        }
+        let is_non_writable = self.is_non_writable_xbox_texture();
+        let is_actively_mapped = backing.map_count.load(Ordering::Acquire) > 0;
+        let is_ever_mapped = backing.ever_mapped.load(Ordering::Acquire);
+        let is_tiled = backing.layout.is_tiled();
+        if !is_actively_mapped && !is_non_writable {
+            return Ok(None);
+        }
+        let force_full = self.force_full_flush.load(Ordering::Relaxed);
+        if force_full {
+            let eligible = is_actively_mapped
+                || is_ever_mapped
+                || is_linear_texture_layout(self.desc.layout)
+                || (is_tiled && backing.has_pending_unpopulated());
+            if !eligible {
+                return Ok(None);
+            }
+            let all_subs: Vec<usize> = (0..backing.layout.subresources.len()).collect();
+            backing.prepare_upload_from_subs(
+                &self.host,
+                &all_subs,
+                None,
+                false,
+                Some(Arc::clone(self)),
+            )
+        } else if is_tiled {
+            if is_actively_mapped || is_ever_mapped {
+                backing.prepare_dirty_upload(&self.host, false, Some(Arc::clone(self)))
+            } else if backing.has_pending_unpopulated() {
+                backing.prepare_pending_upload(&self.host, false, Some(Arc::clone(self)))
+            } else {
+                Ok(None)
+            }
+        } else if is_actively_mapped || is_linear_texture_layout(self.desc.layout) || is_ever_mapped
+        {
+            backing.prepare_dirty_upload(&self.host, false, Some(Arc::clone(self)))
+        } else {
+            Ok(None)
+        }
     }
 
     pub(crate) fn flush_upload_detailed(&self) -> GpuResult<UploadFlushOutcome> {
@@ -653,6 +717,7 @@ impl ResourceInner {
                 backing.map_count.fetch_add(1, Ordering::AcqRel);
                 backing.ever_mapped.store(true, Ordering::Release);
                 backing.record_dirty_upload();
+                backing.wake_from_dormant();
                 if !pp_data.is_null() {
                     // SAFETY: `is_committed_readable_guest_range` verified that
                     // `[base_addr .. base_addr + total_size)` is committed and CPU-readable,
@@ -977,53 +1042,45 @@ impl Drop for ResourceInner {
             ResourceHandle::Buffer(id) => {
                 crate::trace::resource_memory_profile()
                     .record_buffer_destroyed(self.tracked_live_bytes, self.reserved);
+                if let Some(on_drop) = self.on_drop.take() {
+                    on_drop();
+                }
                 if !self.owns_host_buffer {
-                    if let Some(on_drop) = self.on_drop.take() {
-                        on_drop();
-                    }
                     // Shared host buffer is owned by `aliased_host_import_owner`, which drops
                     // after `Drop::drop` finishes so the slab strictly outlives this resource.
                 } else if let Some(evictable) = self.evictable_external_host_import.take() {
-                    if let Some(on_drop) = self.on_drop.take() {
-                        on_drop();
-                    }
-                    // Hold `evictable` across `wait_idle()` + `destroy_buffer()` + pin release so
-                    // a racing `UpdatePageMappingsX` cannot proceed into `apply_page_mappings`
-                    // before the pin is dropped (and skips teardown cleanly if already evicted).
-                    let mut slot = evictable.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(backing) = slot.take() {
-                        if self.host.wait_idle().is_ok() {
-                            self.host.destroy_buffer(backing.buf_id);
-                            drop(backing.pin);
-                            drop(backing.range_guard);
-                        } else {
-                            std::mem::forget(backing.pin);
-                            std::mem::forget(backing.range_guard);
-                        }
+                    // Hold `evictable` across taking `backing` so a racing `UpdatePageMappingsX`
+                    // skips teardown cleanly if already evicted (or vice versa).
+                    let taken = {
+                        let mut slot = evictable.lock().unwrap_or_else(|p| p.into_inner());
+                        slot.take()
+                    };
+                    if let Some(backing) = taken {
+                        let retired = RetiredBuffer {
+                            buf_id: backing.buf_id,
+                            estimated_bytes: self.tracked_live_bytes,
+                            pin: Some(backing.pin),
+                            range_guard: Some(backing.range_guard),
+                            guest_allocation: None,
+                            tickets: Vec::new(),
+                        };
+                        self.deferred_buffer_reaper
+                            .retire_or_drain_on_resource_drop(self.host.as_ref(), retired);
                     }
                 } else if self.is_imported() {
-                    // The imported host range must stay valid through `destroy_buffer` and
-                    // every GPU submission that could access it; conservatively quiesce the
-                    // device first and skip both teardown steps (and leak the pin rather than
-                    // unpinning live GPU memory) on wait failure.
-                    if self.host.wait_idle().is_ok() {
-                        self.host.destroy_buffer(id);
-                        drop(self.external_host_import_pin.take());
-                        drop(self.external_host_import_range.take());
-                        if let Some(allocation) = self.guest_allocation.take() {
-                            allocation.free();
-                        }
-                    } else {
-                        if let Some(pin) = self.external_host_import_pin.take() {
-                            std::mem::forget(pin);
-                        }
-                        if let Some(range) = self.external_host_import_range.take() {
-                            std::mem::forget(range);
-                        }
-                        if let Some(allocation) = self.guest_allocation.take() {
-                            std::mem::forget(allocation);
-                        }
-                    }
+                    // Retire the imported buffer, its pin, its active-import range guard, and any
+                    // owned guest allocation against the device timeline fence so steady-state
+                    // drops never stall mid-frame with `host.wait_idle()`.
+                    let retired = RetiredBuffer {
+                        buf_id: id,
+                        estimated_bytes: self.tracked_live_bytes,
+                        pin: self.external_host_import_pin.take(),
+                        range_guard: self.external_host_import_range.take(),
+                        guest_allocation: self.guest_allocation.take(),
+                        tickets: Vec::new(),
+                    };
+                    self.deferred_buffer_reaper
+                        .retire_or_drain_on_resource_drop(self.host.as_ref(), retired);
                 } else {
                     self.host.destroy_buffer(id);
                     if let Some(allocation) = self.guest_allocation.take() {
@@ -1070,6 +1127,7 @@ impl Drop for ResourceInner {
                     staging_buffer,
                     xbox_texture_backing,
                     guest_allocation: self.guest_allocation.take(),
+                    tickets: Vec::new(),
                 };
                 if self.skip_deferred_texture_reap.load(Ordering::Acquire) {
                     destroy_retired_texture(self.host.as_ref(), retired);

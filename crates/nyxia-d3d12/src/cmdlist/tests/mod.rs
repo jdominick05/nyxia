@@ -1732,7 +1732,7 @@ fn materialize_replay_copies_ops_and_cleans_up_on_error_and_reset() {
             node_mask: 0,
         },
         None,
-        crate::heap::HeapCpuBacking::Owned(rtv_storage),
+        crate::heap::HeapCpuBacking::Owned(crate::heap::OwnedHeapBacking::Heap(rtv_storage)),
         vec![CpuDescriptorSlot::Rtv {
             view: rt_view,
             texture: rt_tex,
@@ -1899,7 +1899,7 @@ fn set_root_descriptor_table_coalesces_multi_range_graphics_and_compute() {
             node_mask: 0,
         },
         Some(host_heap),
-        crate::heap::HeapCpuBacking::Owned(storage),
+        crate::heap::HeapCpuBacking::Owned(crate::heap::OwnedHeapBacking::Heap(storage)),
         vec![CpuDescriptorSlot::Empty; 16],
     )
     .expect("srv heap");
@@ -2683,7 +2683,7 @@ fn xbox_cmdlist_uma_auto_imports_ib_vb_and_root_descriptors() {
             node_mask: 0,
         },
         None,
-        crate::heap::HeapCpuBacking::Owned(rtv_storage),
+        crate::heap::HeapCpuBacking::Owned(crate::heap::OwnedHeapBacking::Heap(rtv_storage)),
         vec![CpuDescriptorSlot::Rtv {
             view: rt_view,
             texture: rt_tex,
@@ -8145,7 +8145,7 @@ fn compute_segment_splits_at_dispatch_budget_with_state_replay_reset_and_resubmi
             node_mask: 0,
         },
         Some(host_heap),
-        crate::heap::HeapCpuBacking::Owned(storage),
+        crate::heap::HeapCpuBacking::Owned(crate::heap::OwnedHeapBacking::Heap(storage)),
         vec![CpuDescriptorSlot::Empty; 16],
     )
     .expect("srv heap");

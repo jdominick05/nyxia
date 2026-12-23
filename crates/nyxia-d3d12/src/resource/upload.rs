@@ -3,15 +3,20 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use gantry_host_api::resource::MemoryClass;
 use gantry_host_api::{GpuError, GpuResult, HostGpu};
 
-use super::ResourceInner;
-use super::xbox_texture::{XboxTextureGuestBacking, XboxTextureStagingReaper};
+use super::xbox_texture::{
+    BATCH_STAGING_CHUNK_BYTES, TextureUploadBatch, XboxTextureGuestBacking,
+    XboxTextureStagingReaper,
+};
+use super::{
+    DeferredBufferReaper, DeferredTextureReaper, DeviceTimeline, ResourceHandle, ResourceInner,
+};
 use crate::exports::{
     DirtyPageTracker, GuestMemoryPin, GuestMemoryPinner, GuestResourceAllocator,
     VirtualAllocationQueryCallback, WatchedBufferMemory,
@@ -60,6 +65,37 @@ pub const GUEST_VA_SYNC_COLD_STREAK_THRESHOLD: u32 = 8;
 /// Maximum number of cold unmapped large `GuestVaSync` buffers scanned per
 /// [`UploadTracker::flush_all_mapped`] submission.
 pub const MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT: usize = 16;
+
+/// Default per-submit guest byte budget for background `pending_tiled_*` discovery (`8 MiB`).
+///
+/// Explicitly mapped or draw-referenced textures bypass this budget completely.
+pub const DEFAULT_PENDING_TILED_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Parse the `NYXIA_UPLOAD_PENDING_BUDGET_BYTES` env value (defaulting to
+/// [`DEFAULT_PENDING_TILED_BUDGET_BYTES`] when unset, empty, zero, or invalid).
+#[must_use]
+pub fn parse_upload_pending_budget_bytes(value: Option<&OsStr>) -> u64 {
+    let Some(raw) = value.and_then(|v| v.to_str()) else {
+        return DEFAULT_PENDING_TILED_BUDGET_BYTES;
+    };
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_PENDING_TILED_BUDGET_BYTES)
+}
+
+/// Process-wide cached background pending-tiled discovery byte budget read from
+/// `NYXIA_UPLOAD_PENDING_BUDGET_BYTES`.
+#[must_use]
+pub fn upload_pending_budget_bytes() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        parse_upload_pending_budget_bytes(
+            std::env::var_os("NYXIA_UPLOAD_PENDING_BUDGET_BYTES").as_deref(),
+        )
+    })
+}
 
 /// Parse the `NYXIA_UPLOAD_FORCE_FULL_FLUSH` kill-switch value (`"1"` enables full-range flushes).
 #[must_use]
@@ -762,12 +798,20 @@ impl Drop for GuestVaSync {
 /// Device-wide tracker of live Upload resources for persistent-map flushing on submit.
 pub struct UploadTracker {
     pub(super) uploads: Mutex<Vec<Weak<ResourceInner>>>,
+    dormant_uploads: Mutex<Vec<Weak<ResourceInner>>>,
+    dormant_dirty: Arc<AtomicBool>,
     inline_xbox_textures: Mutex<Vec<(Weak<XboxTextureGuestBacking>, Weak<dyn HostGpu>)>>,
     staging_reaper: Arc<XboxTextureStagingReaper>,
+    host: Weak<dyn HostGpu>,
+    device_timeline: Option<Arc<DeviceTimeline>>,
+    deferred_buffer_reaper: Arc<DeferredBufferReaper>,
+    deferred_texture_reaper: Mutex<Option<Weak<DeferredTextureReaper>>>,
     pending_tiled_cursor: AtomicUsize,
     cold_pending_tiled_cursor: AtomicUsize,
     cold_linear_cursor: AtomicUsize,
     cold_guest_va_sync_cursor: AtomicUsize,
+    pending_budget_bytes: AtomicU64,
+    batch_chunk_bytes: AtomicU64,
     dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
     force_full_flush: Arc<AtomicBool>,
 }
@@ -784,12 +828,20 @@ impl UploadTracker {
     pub fn with_dirty_page_tracker(dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>) -> Self {
         Self {
             uploads: Mutex::new(Vec::new()),
+            dormant_uploads: Mutex::new(Vec::new()),
+            dormant_dirty: Arc::new(AtomicBool::new(false)),
             inline_xbox_textures: Mutex::new(Vec::new()),
             staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(None)),
+            host: Weak::<gantry_host_api::mock::MockHost>::new(),
+            device_timeline: None,
+            deferred_buffer_reaper: Arc::new(DeferredBufferReaper::new_detached()),
+            deferred_texture_reaper: Mutex::new(None),
             pending_tiled_cursor: AtomicUsize::new(0),
             cold_pending_tiled_cursor: AtomicUsize::new(0),
             cold_linear_cursor: AtomicUsize::new(0),
             cold_guest_va_sync_cursor: AtomicUsize::new(0),
+            pending_budget_bytes: AtomicU64::new(upload_pending_budget_bytes()),
+            batch_chunk_bytes: AtomicU64::new(BATCH_STAGING_CHUNK_BYTES),
             dirty_page_tracker,
             force_full_flush: Arc::new(AtomicBool::new(upload_force_full_flush())),
         }
@@ -797,22 +849,87 @@ impl UploadTracker {
 
     /// Construct an [`UploadTracker`] bound to a device [`HostGpu`] for its shared Xbox texture
     /// staging reaper and an optional OS dirty-page tracker factory.
+    #[cfg(test)]
     pub(crate) fn with_host_and_dirty_page_tracker(
         host: &Arc<dyn HostGpu>,
         dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
     ) -> Self {
+        let timeline = Arc::new(DeviceTimeline::new());
+        let buffer_reaper = Arc::new(DeferredBufferReaper::with_timeline(Arc::clone(&timeline)));
+        Self::with_device_reapers(host, dirty_page_tracker, timeline, buffer_reaper)
+    }
+
+    /// Construct an [`UploadTracker`] wired to the owning device's [`DeviceTimeline`] and
+    /// [`DeferredBufferReaper`].
+    pub(crate) fn with_device_reapers(
+        host: &Arc<dyn HostGpu>,
+        dirty_page_tracker: Option<Arc<dyn DirtyPageTracker>>,
+        device_timeline: Arc<DeviceTimeline>,
+        deferred_buffer_reaper: Arc<DeferredBufferReaper>,
+    ) -> Self {
         Self {
             uploads: Mutex::new(Vec::new()),
+            dormant_uploads: Mutex::new(Vec::new()),
+            dormant_dirty: Arc::new(AtomicBool::new(false)),
             inline_xbox_textures: Mutex::new(Vec::new()),
             staging_reaper: Arc::new(XboxTextureStagingReaper::new_shared(Some(Arc::downgrade(
                 host,
             )))),
+            host: Arc::downgrade(host),
+            device_timeline: Some(device_timeline),
+            deferred_buffer_reaper,
+            deferred_texture_reaper: Mutex::new(None),
             pending_tiled_cursor: AtomicUsize::new(0),
             cold_pending_tiled_cursor: AtomicUsize::new(0),
             cold_linear_cursor: AtomicUsize::new(0),
             cold_guest_va_sync_cursor: AtomicUsize::new(0),
+            pending_budget_bytes: AtomicU64::new(upload_pending_budget_bytes()),
+            batch_chunk_bytes: AtomicU64::new(BATCH_STAGING_CHUNK_BYTES),
             dirty_page_tracker,
             force_full_flush: Arc::new(AtomicBool::new(upload_force_full_flush())),
+        }
+    }
+
+    /// Link the device's [`DeferredTextureReaper`] weakly so flush/submit boundaries reap
+    /// completed textures non-blockingly.
+    pub(crate) fn attach_deferred_texture_reaper(&self, reaper: &Arc<DeferredTextureReaper>) {
+        *self
+            .deferred_texture_reaper
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(reaper));
+    }
+
+    /// Return `true` when this tracker is attached to a device timeline.
+    #[inline]
+    pub(crate) fn has_device_timeline(&self) -> bool {
+        self.device_timeline.is_some()
+    }
+
+    /// Return the owning device's [`DeviceTimeline`], if bound.
+    #[inline]
+    pub(crate) fn device_timeline(&self) -> Option<&Arc<DeviceTimeline>> {
+        self.device_timeline.as_ref()
+    }
+
+    /// Return the owning device's [`DeferredBufferReaper`] (or a detached reaper for standalone
+    /// trackers).
+    #[inline]
+    pub(crate) fn deferred_buffer_reaper(&self) -> Arc<DeferredBufferReaper> {
+        Arc::clone(&self.deferred_buffer_reaper)
+    }
+
+    /// Non-blockingly reap any retired imported buffers or textures whose timeline submission
+    /// tickets have completed.
+    pub(crate) fn reap_deferred(&self, host: &dyn HostGpu) {
+        let _ = self.deferred_buffer_reaper.reap_completed(host);
+        let tex_reaper = self
+            .deferred_texture_reaper
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(reaper) = tex_reaper {
+            let _ = reaper.reap_completed(host);
         }
     }
 
@@ -825,6 +942,37 @@ impl UploadTracker {
     #[cfg(test)]
     pub(crate) fn tracked_upload_count(&self) -> usize {
         self.uploads.lock().unwrap_or_else(|p| p.into_inner()).len()
+            + self
+                .dormant_uploads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_active_upload_count(&self) -> usize {
+        self.uploads.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_dormant_upload_count(&self) -> usize {
+        self.dormant_uploads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pending_budget_bytes(&self, bytes: u64) {
+        self.pending_budget_bytes
+            .store(bytes.max(1), Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)]
+    #[cfg(test)]
+    pub(crate) fn set_batch_chunk_bytes(&self, bytes: u64) {
+        self.batch_chunk_bytes
+            .store(bytes.max(1), Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -851,6 +999,10 @@ impl UploadTracker {
     /// Register an Upload resource or an Xbox UMA placed texture with guest backing.
     pub fn register(&self, res: &Arc<ResourceInner>) {
         if res.memory_class == MemoryClass::Upload || res.xbox_texture_backing.is_some() {
+            if let Some(backing) = res.xbox_texture_backing.as_ref() {
+                backing.set_dormant_wake(&self.dormant_dirty);
+                backing.set_in_dormant(false);
+            }
             self.uploads
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -890,6 +1042,9 @@ impl UploadTracker {
         // Reap completed staging buffers from prior one-shot static uploads even when no new
         // textures upload during this submission.
         self.staging_reaper.reap_completed();
+        if let Some(host) = self.host.upgrade() {
+            self.reap_deferred(&*host);
+        }
 
         let force_full = self.force_full_flush.load(Ordering::Relaxed);
         enum DeferredXboxEntry {
@@ -920,8 +1075,45 @@ impl UploadTracker {
         let mut pending_tiled_cold: Vec<DeferredXboxEntry> = Vec::new();
         let mut cold_xbox_textures: Vec<DeferredXboxEntry> = Vec::new();
         let mut cold_guest_va_sync: Vec<Arc<ResourceInner>> = Vec::new();
+        let mut newly_dormant: Vec<Weak<ResourceInner>> = Vec::new();
+        let reactivated: Vec<Weak<ResourceInner>> =
+            if self.dormant_dirty.swap(false, Ordering::AcqRel) || force_full {
+                let mut dormant = self
+                    .dormant_uploads
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let mut woke = Vec::new();
+                dormant.retain(|weak| {
+                    let Some(res) = weak.upgrade() else {
+                        return false;
+                    };
+                    let Some(backing) = res.xbox_texture_backing.as_ref() else {
+                        woke.push(weak.clone());
+                        return false;
+                    };
+                    if backing.is_destroyed() {
+                        return false;
+                    }
+                    if force_full
+                        || !is_static_unmapped_tiled(backing)
+                        || backing.has_pending_unpopulated()
+                    {
+                        backing.set_in_dormant(false);
+                        woke.push(weak.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                woke
+            } else {
+                Vec::new()
+            };
         let snapshot: Vec<Arc<ResourceInner>> = {
             let mut guard = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
+            if !reactivated.is_empty() {
+                guard.extend(reactivated);
+            }
             let mut alive = Vec::with_capacity(guard.len());
             guard.retain(|weak| {
                 if let Some(res) = weak.upgrade() {
@@ -931,9 +1123,22 @@ impl UploadTracker {
                         }
                         if is_static_unmapped_tiled(backing) {
                             if !backing.has_pending_unpopulated() {
-                                // Keep the Weak handle so a later Map() (which sets ever_mapped
-                                // without re-registering) resumes flushing automatically, while
-                                // skipping the per-submit flush snapshot while static.
+                                if !force_full && backing.has_dormant_wake() {
+                                    // Move dormant placed textures out of the active per-submit
+                                    // walk while keeping the `Weak` handle so a later `Map()` or
+                                    // pending transition wakes it via `dormant_dirty`.
+                                    backing.set_in_dormant(true);
+                                    if !is_static_unmapped_tiled(backing)
+                                        || backing.has_pending_unpopulated()
+                                    {
+                                        // Concurrent wake raced with demotion; keep active.
+                                        backing.set_in_dormant(false);
+                                        alive.push(res);
+                                        return true;
+                                    }
+                                    newly_dormant.push(weak.clone());
+                                    return false;
+                                }
                                 return true;
                             }
                             if !force_full {
@@ -966,6 +1171,13 @@ impl UploadTracker {
             });
             alive
         };
+        if !newly_dormant.is_empty() {
+            let mut dormant = self
+                .dormant_uploads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            dormant.extend(newly_dormant);
+        }
         let inline_snapshot: Vec<(Arc<XboxTextureGuestBacking>, Arc<dyn HostGpu>)> = {
             let mut guard = self
                 .inline_xbox_textures
@@ -1003,96 +1215,199 @@ impl UploadTracker {
             });
             alive
         };
-        let mut buffers = 0u64;
-        let mut shadow_bytes = 0u64;
-        let mut guest_va_sync_bytes = 0u64;
-        let mut skipped_clean = 0u64;
-        let mut largest_single_buffer_bytes = 0u64;
-        let mut first_err: Option<GpuError> = None;
-        let flush_inline = |backing: &XboxTextureGuestBacking,
-                            host: &Arc<dyn HostGpu>|
-         -> GpuResult<UploadFlushOutcome> {
-            let uploaded_bytes = backing.upload_pending_subresources(host)?;
-            if uploaded_bytes > 0 {
-                let (w, h) = backing.trace_dims();
-                crate::trace::trace_xbox_uma_tex_flush(
-                    crate::trace::opaque_texture_id(backing.tex_id),
-                    w,
-                    h,
-                    backing.guest_dxgi_format,
-                    uploaded_bytes,
-                    true,
-                );
-                Ok(UploadFlushOutcome {
-                    buffers: 1,
-                    shadow_bytes: 0,
-                    guest_va_sync_bytes: uploaded_bytes,
-                    skipped_clean: 0,
-                })
-            } else {
-                Ok(UploadFlushOutcome::skipped_clean())
-            }
-        };
-        let mut record_outcome = |res: GpuResult<UploadFlushOutcome>| match res {
-            Ok(outcome) => {
-                buffers = buffers.saturating_add(outcome.buffers);
-                shadow_bytes = shadow_bytes.saturating_add(outcome.shadow_bytes);
-                guest_va_sync_bytes =
-                    guest_va_sync_bytes.saturating_add(outcome.guest_va_sync_bytes);
-                skipped_clean = skipped_clean.saturating_add(outcome.skipped_clean);
-                largest_single_buffer_bytes =
-                    largest_single_buffer_bytes.max(outcome.largest_single_buffer_bytes());
-            }
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
-        };
-        for res in snapshot {
-            record_outcome(res.flush_upload_detailed());
+        #[derive(Default)]
+        struct FlushAccum {
+            buffers: u64,
+            shadow_bytes: u64,
+            guest_va_sync_bytes: u64,
+            skipped_clean: u64,
+            largest_single_buffer_bytes: u64,
+            first_err: Option<GpuError>,
         }
-        for (backing, host) in inline_snapshot {
-            record_outcome(flush_inline(&backing, &host));
-        }
-        let mut drain_bounded =
-            |entries: &[DeferredXboxEntry], cursor: &AtomicUsize, budget: usize| {
-                let total = entries.len();
-                if total == 0 {
-                    return;
-                }
-                let (start, count) = if total <= budget {
-                    (0, total)
-                } else {
-                    let raw = cursor.fetch_add(budget, Ordering::Relaxed);
-                    (raw % total, budget)
-                };
-                for offset in 0..count {
-                    match &entries[(start + offset) % total] {
-                        DeferredXboxEntry::Placed(res) => {
-                            record_outcome(res.flush_upload_detailed());
-                        }
-                        DeferredXboxEntry::Inline(backing, host) => {
-                            record_outcome(flush_inline(backing, host));
+        impl FlushAccum {
+            fn record_outcome(&mut self, res: GpuResult<UploadFlushOutcome>) {
+                match res {
+                    Ok(outcome) => {
+                        self.buffers = self.buffers.saturating_add(outcome.buffers);
+                        self.shadow_bytes = self.shadow_bytes.saturating_add(outcome.shadow_bytes);
+                        self.guest_va_sync_bytes = self
+                            .guest_va_sync_bytes
+                            .saturating_add(outcome.guest_va_sync_bytes);
+                        self.skipped_clean =
+                            self.skipped_clean.saturating_add(outcome.skipped_clean);
+                        self.largest_single_buffer_bytes = self
+                            .largest_single_buffer_bytes
+                            .max(outcome.largest_single_buffer_bytes());
+                    }
+                    Err(err) => {
+                        if self.first_err.is_none() {
+                            self.first_err = Some(err);
                         }
                     }
                 }
+            }
+            fn record_chunk(&mut self, res: GpuResult<(u64, u64, u64)>) {
+                match res {
+                    Ok((count, total_bytes, largest)) => {
+                        self.buffers = self.buffers.saturating_add(count);
+                        self.guest_va_sync_bytes =
+                            self.guest_va_sync_bytes.saturating_add(total_bytes);
+                        self.largest_single_buffer_bytes =
+                            self.largest_single_buffer_bytes.max(largest);
+                    }
+                    Err(err) => {
+                        if self.first_err.is_none() {
+                            self.first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            fn push_placed(&mut self, batch: &mut TextureUploadBatch, res: Arc<ResourceInner>) {
+                if matches!(res.handle, ResourceHandle::Texture { .. }) {
+                    match res.prepare_xbox_texture_upload() {
+                        Ok(Some(prepared)) => batch.push(prepared, |r| self.record_chunk(r)),
+                        Ok(None) => {
+                            if res.xbox_texture_backing.as_ref().is_some_and(|b| {
+                                if b.is_destroyed() {
+                                    return false;
+                                }
+                                let mapped = b.map_count.load(Ordering::Acquire) > 0;
+                                let ever_mapped = b.ever_mapped.load(Ordering::Acquire);
+                                let tiled = b.layout.is_tiled();
+                                let eligible = if res.force_full_flush.load(Ordering::Relaxed) {
+                                    mapped
+                                        || ever_mapped
+                                        || is_linear_texture_layout(res.desc.layout)
+                                        || (tiled && b.has_pending_unpopulated())
+                                } else if tiled {
+                                    mapped || ever_mapped || b.has_pending_unpopulated()
+                                } else {
+                                    mapped
+                                        || ever_mapped
+                                        || is_linear_texture_layout(res.desc.layout)
+                                };
+                                eligible && (mapped || res.is_non_writable_xbox_texture())
+                            }) {
+                                self.skipped_clean = self.skipped_clean.saturating_add(1);
+                            }
+                        }
+                        Err(err) => {
+                            if self.first_err.is_none() {
+                                self.first_err = Some(err);
+                            }
+                        }
+                    }
+                } else {
+                    self.record_outcome(res.flush_upload_detailed());
+                }
+            }
+            fn push_inline(
+                &mut self,
+                batch: &mut TextureUploadBatch,
+                backing: &Arc<XboxTextureGuestBacking>,
+                host: &Arc<dyn HostGpu>,
+            ) {
+                match backing.prepare_pending_upload(host, true, None) {
+                    Ok(Some(prepared)) => batch.push(prepared, |r| self.record_chunk(r)),
+                    Ok(None) => self.skipped_clean = self.skipped_clean.saturating_add(1),
+                    Err(err) => {
+                        if self.first_err.is_none() {
+                            self.first_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+        let mut accum = FlushAccum::default();
+        let mut batch = TextureUploadBatch::new(self.batch_chunk_bytes.load(Ordering::Relaxed));
+        for res in snapshot {
+            accum.push_placed(&mut batch, res);
+        }
+        for (backing, host) in inline_snapshot {
+            accum.push_inline(&mut batch, &backing, &host);
+        }
+        let pending_budget = self.pending_budget_bytes.load(Ordering::Relaxed);
+        let drain_pending_budgeted = |accum: &mut FlushAccum,
+                                      batch: &mut TextureUploadBatch,
+                                      entries: &[DeferredXboxEntry],
+                                      cursor: &AtomicUsize,
+                                      budget_bytes: u64| {
+            let total = entries.len();
+            if total == 0 {
+                return;
+            }
+            let start = cursor.load(Ordering::Relaxed) % total;
+            let mut scanned = 0usize;
+            let mut spent_bytes = 0u64;
+            while scanned < total {
+                let entry = &entries[(start + scanned) % total];
+                let entry_bytes = match entry {
+                    DeferredXboxEntry::Placed(res) => res
+                        .xbox_texture_backing
+                        .as_ref()
+                        .map_or(0, |b| b.pending_scan_bytes()),
+                    DeferredXboxEntry::Inline(backing, _) => backing.pending_scan_bytes(),
+                };
+                if scanned > 0 && spent_bytes.saturating_add(entry_bytes) > budget_bytes {
+                    break;
+                }
+                spent_bytes = spent_bytes.saturating_add(entry_bytes);
+                scanned += 1;
+                match entry {
+                    DeferredXboxEntry::Placed(res) => accum.push_placed(batch, Arc::clone(res)),
+                    DeferredXboxEntry::Inline(backing, host) => {
+                        accum.push_inline(batch, backing, host);
+                    }
+                }
+            }
+            cursor.store((start + scanned) % total, Ordering::Relaxed);
+        };
+        let drain_bounded_count = |accum: &mut FlushAccum,
+                                   batch: &mut TextureUploadBatch,
+                                   entries: &[DeferredXboxEntry],
+                                   cursor: &AtomicUsize,
+                                   budget: usize| {
+            let total = entries.len();
+            if total == 0 {
+                return;
+            }
+            let (start, count) = if total <= budget {
+                (0, total)
+            } else {
+                let raw = cursor.fetch_add(budget, Ordering::Relaxed);
+                (raw % total, budget)
             };
-        drain_bounded(
+            for offset in 0..count {
+                match &entries[(start + offset) % total] {
+                    DeferredXboxEntry::Placed(res) => accum.push_placed(batch, Arc::clone(res)),
+                    DeferredXboxEntry::Inline(backing, host) => {
+                        accum.push_inline(batch, backing, host);
+                    }
+                }
+            }
+        };
+        drain_pending_budgeted(
+            &mut accum,
+            &mut batch,
             &pending_tiled_hot,
             &self.pending_tiled_cursor,
-            MAX_PENDING_TILED_SCANS_PER_SUBMIT,
+            pending_budget,
         );
-        drain_bounded(
+        drain_pending_budgeted(
+            &mut accum,
+            &mut batch,
             &pending_tiled_cold,
             &self.cold_pending_tiled_cursor,
-            MAX_COLD_PENDING_TILED_SCANS_PER_SUBMIT,
+            pending_budget,
         );
-        drain_bounded(
+        drain_bounded_count(
+            &mut accum,
+            &mut batch,
             &cold_xbox_textures,
             &self.cold_linear_cursor,
             MAX_COLD_LINEAR_SCANS_PER_SUBMIT,
         );
+        batch.flush(|r| accum.record_chunk(r));
         if !cold_guest_va_sync.is_empty() {
             let total = cold_guest_va_sync.len();
             let (start, count) = if total <= MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT {
@@ -1104,11 +1419,19 @@ impl UploadTracker {
                 (raw % total, MAX_COLD_GUEST_VA_SYNC_SCANS_PER_SUBMIT)
             };
             for offset in 0..count {
-                record_outcome(
+                accum.record_outcome(
                     cold_guest_va_sync[(start + offset) % total].flush_upload_detailed(),
                 );
             }
         }
+        let FlushAccum {
+            buffers,
+            shadow_bytes,
+            guest_va_sync_bytes,
+            skipped_clean,
+            largest_single_buffer_bytes,
+            first_err,
+        } = accum;
         if buffers > 0 || skipped_clean > 0 {
             let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             let total_bytes = shadow_bytes.saturating_add(guest_va_sync_bytes);

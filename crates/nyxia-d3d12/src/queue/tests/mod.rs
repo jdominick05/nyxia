@@ -1011,7 +1011,7 @@ fn record_sample_graphics_commands(
             node_mask: 0,
         },
         None,
-        crate::heap::HeapCpuBacking::Owned(rtv_storage),
+        crate::heap::HeapCpuBacking::Owned(crate::heap::OwnedHeapBacking::Heap(rtv_storage)),
         vec![crate::heap::CpuDescriptorSlot::Rtv {
             view: rt_view,
             texture: rt_tex,

@@ -1668,7 +1668,7 @@ fn xbox_inline_upload_raw_va_compute_dispatch_guard_matrix() {
             node_mask: 0,
         },
         Some(host_heap),
-        HeapCpuBacking::Owned(heap_storage),
+        HeapCpuBacking::Owned(crate::heap::OwnedHeapBacking::Heap(heap_storage)),
         vec![CpuDescriptorSlot::Empty; 4],
     )
     .expect("cbv_srv_uav heap");

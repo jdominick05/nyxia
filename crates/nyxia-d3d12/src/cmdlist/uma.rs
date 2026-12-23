@@ -7,15 +7,59 @@ use crate::resource::{
 };
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{BufferId, GpuError, HostGpu};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use super::copy::align_up_u64;
+
+/// Entries with `size > BUFFER_ADDR_LARGE_THRESHOLD` are stored in a side list so giant UMA slabs
+/// (e.g. 4 GiB) never widen the `BTreeMap` predecessor search window for small buffers.
+const BUFFER_ADDR_LARGE_THRESHOLD: u64 = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct BufferAddressRegistryInner {
+    /// Small/normal ranges (`size <= BUFFER_ADDR_LARGE_THRESHOLD`) keyed by base VA.
+    /// Each bucket stores `(seq, size, id)` in ascending insertion order.
+    by_base: BTreeMap<u64, Vec<(u64, u64, BufferId)>>,
+    /// Global maximum size of any entry currently in `by_base` (monotonically bounded by
+    /// `BUFFER_ADDR_LARGE_THRESHOLD` unless empty).
+    small_max_size: u64,
+    /// Large ranges (`size > BUFFER_ADDR_LARGE_THRESHOLD`): `(seq, base, size, id)`.
+    large: Vec<(u64, u64, u64, BufferId)>,
+    /// Reverse index from `BufferId` to `(base, is_large)` for O(log N) drop removal.
+    by_id: HashMap<BufferId, Vec<(u64, bool)>>,
+    /// Monotonic sequence counter preserving LIFO newest-covering-entry resolution.
+    next_seq: u64,
+}
+
+impl BufferAddressRegistryInner {
+    fn for_each_covering<F>(&self, address: u64, mut f: F)
+    where
+        F: FnMut(u64, u64, u64, BufferId),
+    {
+        if self.small_max_size > 0 {
+            let min_base = address.saturating_sub(self.small_max_size.saturating_sub(1));
+            for (&base, bucket) in self.by_base.range(min_base..=address).rev() {
+                for &(seq, size, id) in bucket.iter().rev() {
+                    if address >= base && address < base.saturating_add(size) {
+                        f(seq, base, size, id);
+                    }
+                }
+            }
+        }
+        for &(seq, base, size, id) in self.large.iter().rev() {
+            if address >= base && address < base.saturating_add(size) {
+                f(seq, base, size, id);
+            }
+        }
+    }
+}
 
 /// Registry of live buffer GPU virtual address ranges for `IASetVertexBuffers`,
 /// `IASetIndexBuffer`, and `Set*Root*View` resolution.
 #[derive(Default)]
 pub struct BufferAddressRegistry {
-    entries: RwLock<Vec<(u64, u64, BufferId)>>,
+    entries: RwLock<BufferAddressRegistryInner>,
     backing_alias_resolver: Option<BackingAliasResolver>,
 }
 
@@ -26,7 +70,7 @@ impl BufferAddressRegistry {
         backing_alias_resolver: Option<BackingAliasResolver>,
     ) -> Self {
         Self {
-            entries: RwLock::new(Vec::new()),
+            entries: RwLock::new(BufferAddressRegistryInner::default()),
             backing_alias_resolver,
         }
     }
@@ -54,34 +98,83 @@ impl BufferAddressRegistry {
 
     /// Register a buffer's `(gpu_address, size, id)`.
     pub fn insert(&self, address: u64, size: u64, id: BufferId) {
-        if address != 0 && size != 0 {
-            self.entries
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .push((address, size, id));
+        if address == 0 || size == 0 {
+            return;
         }
+        let mut inner = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        inner.next_seq = inner.next_seq.wrapping_add(1);
+        let seq = inner.next_seq;
+        let is_large = size > BUFFER_ADDR_LARGE_THRESHOLD;
+        if is_large {
+            inner.large.push((seq, address, size, id));
+        } else {
+            if size > inner.small_max_size {
+                inner.small_max_size = size;
+            }
+            inner
+                .by_base
+                .entry(address)
+                .or_default()
+                .push((seq, size, id));
+        }
+        inner.by_id.entry(id).or_default().push((address, is_large));
     }
 
     /// Remove all registered VA entries referencing `id`.
     ///
-    /// Called when evicting an auto-imported UMA slab so no stale `BufferId` remains resolvable
-    /// after `destroy_buffer(id)`.
+    /// Called on `ID3D12Resource::Release` and when evicting an auto-imported UMA slab so no
+    /// stale `BufferId` remains resolvable after `destroy_buffer(id)`.
     pub fn remove_by_id(&self, id: BufferId) {
+        let mut inner = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        let Some(locations) = inner.by_id.remove(&id) else {
+            return;
+        };
+        let mut had_large = false;
+        for (base, is_large) in locations {
+            if is_large {
+                had_large = true;
+            } else if let Some(bucket) = inner.by_base.get_mut(&base) {
+                bucket.retain(|&(_, _, entry_id)| entry_id != id);
+                if bucket.is_empty() {
+                    inner.by_base.remove(&base);
+                }
+            }
+        }
+        if had_large {
+            inner.large.retain(|&(_, _, _, entry_id)| entry_id != id);
+        }
+        if inner.by_base.is_empty() {
+            inner.small_max_size = 0;
+        }
+    }
+
+    /// Number of distinct live `BufferId`s currently tracked.
+    #[cfg(test)]
+    pub(crate) fn live_id_count(&self) -> usize {
         self.entries
-            .write()
+            .read()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|&(_, _, entry_id)| entry_id != id);
+            .by_id
+            .len()
+    }
+
+    /// Number of non-empty base buckets + large entries currently tracked.
+    #[cfg(test)]
+    pub(crate) fn live_entry_count(&self) -> usize {
+        let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        inner.by_base.values().map(Vec::len).sum::<usize>() + inner.large.len()
     }
 
     pub(super) fn resolve_raw(&self, address: u64) -> Option<(BufferId, u64, u64)> {
-        let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        for &(base, size, id) in guard.iter().rev() {
-            if address >= base && address < base.saturating_add(size) {
+        let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let mut best: Option<(u64, BufferId, u64, u64)> = None;
+        inner.for_each_covering(address, |seq, base, size, id| {
+            if best.is_none_or(|(best_seq, _, _, _)| seq > best_seq) {
                 let offset = address - base;
-                return Some((id, offset, size - offset));
+                best = Some((seq, id, offset, size - offset));
             }
-        }
-        None
+        });
+        best.map(|(_, id, offset, rem)| (id, offset, rem))
     }
 
     pub(super) fn resolve_covering_raw(
@@ -89,17 +182,16 @@ impl BufferAddressRegistry {
         address: u64,
         min_span: u64,
     ) -> Option<(BufferId, u64, u64)> {
-        let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        for &(base, size, id) in guard.iter().rev() {
-            if address >= base && address < base.saturating_add(size) {
-                let offset = address - base;
-                let rem = size - offset;
-                if rem >= min_span {
-                    return Some((id, offset, rem));
-                }
+        let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let mut best: Option<(u64, BufferId, u64, u64)> = None;
+        inner.for_each_covering(address, |seq, base, size, id| {
+            let offset = address - base;
+            let rem = size - offset;
+            if rem >= min_span && best.is_none_or(|(best_seq, _, _, _)| seq > best_seq) {
+                best = Some((seq, id, offset, rem));
             }
-        }
-        None
+        });
+        best.map(|(_, id, offset, rem)| (id, offset, rem))
     }
 
     pub(super) fn resolve_host_address_raw(
@@ -118,21 +210,23 @@ impl BufferAddressRegistry {
         gpu_va: u64,
         min_span: u64,
     ) -> Option<(u64, u64)> {
-        let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
-        for &(base, size, id) in guard.iter().rev() {
-            if gpu_va >= base && gpu_va < base.saturating_add(size) {
-                let offset = gpu_va - base;
-                let rem = size - offset;
-                if rem >= min_span
-                    && let Ok(host_base) = host.buffer_address(id)
-                    && host_base != 0
-                    && let Some(addr) = host_base.checked_add(offset)
-                {
-                    return Some((addr, rem));
-                }
+        let inner = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let mut best: Option<(u64, u64, u64)> = None;
+        inner.for_each_covering(gpu_va, |seq, base, size, id| {
+            if best.is_some_and(|(best_seq, _, _)| seq <= best_seq) {
+                return;
             }
-        }
-        None
+            let offset = gpu_va - base;
+            let rem = size - offset;
+            if rem >= min_span
+                && let Ok(host_base) = host.buffer_address(id)
+                && host_base != 0
+                && let Some(addr) = host_base.checked_add(offset)
+            {
+                best = Some((seq, addr, rem));
+            }
+        });
+        best.map(|(_, addr, rem)| (addr, rem))
     }
 
     /// Resolve a GPU virtual address to `(BufferId, offset, remaining_size)`.
@@ -536,6 +630,7 @@ pub struct UmaAutoImporter {
     pub(super) max_window: u64,
     pub(super) active_host_imports: Arc<crate::resource::ActiveHostImportRegistry>,
     pub(super) upload_tracker: Option<Arc<crate::resource::UploadTracker>>,
+    pub(super) device_timeline: Option<Arc<crate::resource::DeviceTimeline>>,
     pub(super) backing_alias_resolver: Option<BackingAliasResolver>,
     /// Host buffers auto-imported from committed guest UMA regions on Xbox VA miss, paired
     /// with their base/size, lifetime pins, and non-overlap range reservations, plus bounded
@@ -572,9 +667,20 @@ impl UmaAutoImporter {
             max_window,
             active_host_imports: Arc::new(crate::resource::ActiveHostImportRegistry::default()),
             upload_tracker: None,
+            device_timeline: None,
             backing_alias_resolver: None,
             imported_regions: Mutex::new(UmaImporterState::default()),
         }
+    }
+
+    /// Wire the owning device's [`crate::resource::DeviceTimeline`] so `UpdatePageMappingsX`
+    /// slab eviction uses bounded `wait_fence` instead of `host.wait_idle()`.
+    pub(crate) fn with_device_timeline(
+        mut self,
+        device_timeline: Arc<crate::resource::DeviceTimeline>,
+    ) -> Self {
+        self.device_timeline = Some(device_timeline);
+        self
     }
 
     /// Share a device-level [`crate::resource::ActiveHostImportRegistry`] so auto-imported
@@ -740,7 +846,15 @@ impl UmaAutoImporter {
         if evicted_count == 0 {
             return 0;
         }
-        if self.host.wait_idle().is_ok() {
+        let quiesced = if let Some(ref timeline) = self.device_timeline {
+            let tickets = timeline.snapshot_tickets();
+            timeline
+                .wait_tickets_bounded(&tickets, crate::resource::DEFAULT_TIMELINE_RECLAIM_TIMEOUT)
+                .is_ok()
+        } else {
+            self.host.wait_idle().is_ok()
+        };
+        if quiesced {
             for slab in evicted_slabs {
                 self.host.destroy_buffer(slab.buf_id);
                 drop(slab.pin);
@@ -1090,13 +1204,18 @@ impl UmaAutoImporter {
                 Some(Arc::clone(pinner)),
             ),
         };
-        let resource_inner = crate::resource::new_guest_va_sync_buffer_inner(
+        let buffer_addrs = Arc::clone(&self.buffer_addrs);
+        let on_drop: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+            buffer_addrs.remove_by_id(buf_id);
+        });
+        let resource_inner = crate::resource::new_guest_va_sync_buffer_inner_with_drop_hook(
             Arc::clone(&self.host),
             buf_id,
             fb_size,
             fb_start,
             upload_tracker,
             guest_va_sync,
+            Some(on_drop),
         );
         state.fallback_buffers.push(OverlapFallbackBuffer {
             base: fb_start,

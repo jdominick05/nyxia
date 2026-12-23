@@ -411,9 +411,9 @@ pub fn new_reserved_resource(
 }
 
 /// Create an `ID3D12Resource` COM object marked as a reserved resource wired to a device-scoped
-/// [`DeferredTextureReaper`].
+/// [`DeferredTextureReaper`] and an optional drop hook invoked before host teardown.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn new_reserved_resource_with_reaper(
+pub(crate) fn new_reserved_resource_with_reaper_and_drop_hook(
     host: Arc<dyn HostGpu>,
     handle: ResourceHandle,
     desc: D3D12_RESOURCE_DESC,
@@ -422,6 +422,7 @@ pub(crate) fn new_reserved_resource_with_reaper(
     memory_class: MemoryClass,
     gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
     upload_tracker: &UploadTracker,
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
     deferred_texture_reaper: Arc<DeferredTextureReaper>,
 ) -> ComPtr<ID3D12Resource> {
     new_resource_inner(
@@ -445,6 +446,34 @@ pub(crate) fn new_reserved_resource_with_reaper(
         None,
         None,
         None,
+        on_drop,
+        deferred_texture_reaper,
+    )
+}
+
+/// Create an `ID3D12Resource` COM object marked as a reserved resource wired to a device-scoped
+/// [`DeferredTextureReaper`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_reserved_resource_with_reaper(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    deferred_texture_reaper: Arc<DeferredTextureReaper>,
+) -> ComPtr<ID3D12Resource> {
+    new_reserved_resource_with_reaper_and_drop_hook(
+        host,
+        handle,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
         None,
         deferred_texture_reaper,
     )
@@ -495,9 +524,9 @@ pub(crate) fn new_resource_with_guest_allocation_and_xbox_texture_backing(
 }
 
 /// Create an `ID3D12Resource` COM object backed by a non-owning external host-memory import
-/// guarded by a live [`GuestMemoryPin`] and [`HostImportRangeGuard`].
+/// guarded by a live [`GuestMemoryPin`] and [`HostImportRangeGuard`], with an optional drop hook.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn new_resource_with_external_host_import(
+pub(crate) fn new_resource_with_external_host_import_and_drop_hook(
     host: Arc<dyn HostGpu>,
     handle: ResourceHandle,
     desc: D3D12_RESOURCE_DESC,
@@ -509,6 +538,7 @@ pub(crate) fn new_resource_with_external_host_import(
     host_import_addr: usize,
     host_import_pin: Box<dyn GuestMemoryPin>,
     host_import_range: HostImportRangeGuard,
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 ) -> ComPtr<ID3D12Resource> {
     new_resource_inner(
         host,
@@ -531,8 +561,42 @@ pub(crate) fn new_resource_with_external_host_import(
         None,
         None,
         None,
-        None,
+        on_drop,
         Arc::new(DeferredTextureReaper::new_detached()),
+    )
+}
+
+/// Create an `ID3D12Resource` COM object backed by a non-owning external host-memory import
+/// guarded by a live [`GuestMemoryPin`] and [`HostImportRangeGuard`].
+#[allow(dead_code)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_resource_with_external_host_import(
+    host: Arc<dyn HostGpu>,
+    handle: ResourceHandle,
+    desc: D3D12_RESOURCE_DESC,
+    heap_props: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    memory_class: MemoryClass,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    host_import_addr: usize,
+    host_import_pin: Box<dyn GuestMemoryPin>,
+    host_import_range: HostImportRangeGuard,
+) -> ComPtr<ID3D12Resource> {
+    new_resource_with_external_host_import_and_drop_hook(
+        host,
+        handle,
+        desc,
+        heap_props,
+        heap_flags,
+        memory_class,
+        gpu_address,
+        upload_tracker,
+        host_import_addr,
+        host_import_pin,
+        host_import_range,
+        None,
     )
 }
 
@@ -640,6 +704,26 @@ pub(crate) fn new_guest_va_sync_buffer_inner(
     upload_tracker: &UploadTracker,
     guest_va_sync: GuestVaSync,
 ) -> Arc<ResourceInner> {
+    new_guest_va_sync_buffer_inner_with_drop_hook(
+        host,
+        buf_id,
+        size,
+        gpu_address,
+        upload_tracker,
+        guest_va_sync,
+        None,
+    )
+}
+
+pub(crate) fn new_guest_va_sync_buffer_inner_with_drop_hook(
+    host: Arc<dyn HostGpu>,
+    buf_id: BufferId,
+    size: u64,
+    gpu_address: D3D12_GPU_VIRTUAL_ADDRESS,
+    upload_tracker: &UploadTracker,
+    guest_va_sync: GuestVaSync,
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+) -> Arc<ResourceInner> {
     let desc = D3D12_RESOURCE_DESC {
         dimension: crate::types::D3D12_RESOURCE_DIMENSION_BUFFER,
         alignment: 0,
@@ -682,8 +766,9 @@ pub(crate) fn new_guest_va_sync_buffer_inner(
         tracked_texture_state: Mutex::new(GpuResourceState::Common),
         dirty_page_tracker: upload_tracker.dirty_page_tracker(),
         force_full_flush: upload_tracker.force_full_flush_flag(),
-        on_drop: None,
+        on_drop,
         deferred_texture_reaper: Arc::new(DeferredTextureReaper::new_detached()),
+        deferred_buffer_reaper: upload_tracker.deferred_buffer_reaper(),
         skip_deferred_texture_reap: AtomicBool::new(false),
     });
     crate::trace::resource_memory_profile().record_buffer_created(tracked_live_bytes, false);
@@ -797,6 +882,7 @@ fn new_resource_inner(
         force_full_flush: upload_tracker.force_full_flush_flag(),
         on_drop,
         deferred_texture_reaper,
+        deferred_buffer_reaper: upload_tracker.deferred_buffer_reaper(),
         skip_deferred_texture_reap: AtomicBool::new(false),
     });
     match handle {

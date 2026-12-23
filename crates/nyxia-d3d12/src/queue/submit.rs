@@ -291,8 +291,15 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
     }
     if !ids.is_empty() {
         if obj.state.device_origin == DeviceOrigin::Xbox {
+            let covered_watched = obj
+                .state
+                .descriptors
+                .sync_all_shader_visible_heaps(&*obj.state.host);
             for cl in &validated_lists {
                 for (heap, start_slot, count) in cl.state.snapshot_bound_table_ranges() {
+                    if covered_watched.contains(&(Arc::as_ptr(&heap) as usize)) {
+                        continue;
+                    }
                     obj.state.descriptors.sync_heap_range(
                         &*obj.state.host,
                         &heap,
@@ -302,9 +309,6 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     );
                 }
             }
-            obj.state
-                .descriptors
-                .sync_all_shader_visible_heaps(&*obj.state.host);
         }
         let pending_rbs: Vec<_> = validated_lists
             .iter()
@@ -365,7 +369,10 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
         let needs_worker = !pending_bop_writes.is_empty()
             || !pending_uma_copies.is_empty()
             || !pending_query_resolves.is_empty();
-        let needs_timeline = any_scratch || needs_worker || !pending_rbs.is_empty();
+        let needs_timeline = any_scratch
+            || needs_worker
+            || !pending_rbs.is_empty()
+            || obj.state.upload_tracker.has_device_timeline();
 
         if needs_timeline {
             // Hold `timeline` across lazy-init, ticket allocation, submit, and FIFO enqueue so
@@ -381,6 +388,9 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     Ok(fence) => {
                         let reaper =
                             Arc::new(ScratchBufferReaper::new(Arc::clone(&obj.state.host), fence));
+                        if let Some(device_timeline) = obj.state.upload_tracker.device_timeline() {
+                            device_timeline.register_queue(&reaper);
+                        }
                         *tl_guard = Some(QueueTimeline {
                             reaper,
                             next_ticket: 1,
@@ -517,6 +527,7 @@ pub(super) unsafe extern "win64" fn queue_execute_command_lists(
                     let reaper = Arc::clone(&tl.reaper);
                     drop(tl_guard);
                     reaper.reap_completed();
+                    obj.state.upload_tracker.reap_deferred(&*obj.state.host);
                     crate::trace::record_completed_gpu_submission();
                     trace_queue_submit_ok(
                         QueueDiagOperation::ExecuteCommandLists,

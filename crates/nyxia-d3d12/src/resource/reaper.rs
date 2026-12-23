@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex, Weak};
 
 use gantry_host_api::{BufferId, HostGpu, TextureId, TextureViewId};
 
-use super::{GuestAllocation, XboxTextureGuestBacking};
+use super::{
+    DEFAULT_TIMELINE_RECLAIM_TIMEOUT, DeviceTimeline, GuestAllocation, TimelineTicketSnapshot,
+    XboxTextureGuestBacking,
+};
 use crate::heap::DescriptorRegistry;
 
 /// Default retired-texture byte watermark triggering automatic live quiesce-and-reclaim
@@ -27,6 +30,7 @@ pub(crate) struct RetiredTexture {
     pub(crate) staging_buffer: Option<BufferId>,
     pub(crate) xbox_texture_backing: Option<Arc<XboxTextureGuestBacking>>,
     pub(crate) guest_allocation: Option<GuestAllocation>,
+    pub(crate) tickets: TimelineTicketSnapshot,
 }
 
 /// Destroy the host GPU handles of a single retired texture and return any owned
@@ -156,6 +160,7 @@ pub struct DeferredTextureReaper {
     drain_lock: Mutex<()>,
     reclaim_epoch: AtomicU64,
     descriptors: Option<Weak<DescriptorRegistry>>,
+    timeline: Option<Arc<DeviceTimeline>>,
     inner: Mutex<DeferredTextureReaperInner>,
 }
 
@@ -184,22 +189,39 @@ impl DeferredTextureReaper {
     /// Create a new device-scoped deferred texture reaper without a descriptor registry hook.
     #[must_use]
     pub fn new() -> Self {
-        Self::new_with_descriptors(None)
+        Self::new_with_descriptors(None, None)
     }
 
     /// Create a new device-scoped deferred texture reaper linked weakly to `descriptors` so
     /// live reclamation scrubs child views and invalidates Xbox descriptor tokens before
     /// destroying retired host textures.
+    #[allow(dead_code)]
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn with_descriptors(descriptors: Weak<DescriptorRegistry>) -> Self {
-        Self::new_with_descriptors(Some(descriptors))
+        Self::new_with_descriptors(Some(descriptors), None)
     }
 
-    fn new_with_descriptors(descriptors: Option<Weak<DescriptorRegistry>>) -> Self {
+    /// Create a new device-scoped deferred texture reaper linked weakly to `descriptors` and
+    /// gated on `timeline` so live reclamation uses non-blocking timeline polling / bounded
+    /// `wait_fence` instead of mid-frame `host.wait_idle()`.
+    #[must_use]
+    pub(crate) fn with_descriptors_and_timeline(
+        descriptors: Weak<DescriptorRegistry>,
+        timeline: Arc<DeviceTimeline>,
+    ) -> Self {
+        Self::new_with_descriptors(Some(descriptors), Some(timeline))
+    }
+
+    fn new_with_descriptors(
+        descriptors: Option<Weak<DescriptorRegistry>>,
+        timeline: Option<Arc<DeviceTimeline>>,
+    ) -> Self {
         Self {
             drain_lock: Mutex::new(()),
             reclaim_epoch: AtomicU64::new(0),
             descriptors,
+            timeline,
             inner: Mutex::new(DeferredTextureReaperInner {
                 retired: Vec::new(),
                 retired_bytes: 0,
@@ -222,6 +244,7 @@ impl DeferredTextureReaper {
             drain_lock: Mutex::new(()),
             reclaim_epoch: AtomicU64::new(0),
             descriptors: None,
+            timeline: None,
             inner: Mutex::new(DeferredTextureReaperInner {
                 retired: Vec::new(),
                 retired_bytes: 0,
@@ -319,6 +342,86 @@ impl DeferredTextureReaper {
         reclaimed > 0 || epoch_after > epoch_before
     }
 
+    /// Non-blockingly scrub and destroy all retired textures whose timeline submission tickets
+    /// have completed. Never calls `host.wait_idle()` or `host.wait_fence()`.
+    pub fn reap_completed(&self, host: &dyn HostGpu) -> usize {
+        let (reclaimed, to_free) = {
+            let Ok(_drain_guard) = self.drain_lock.try_lock() else {
+                return 0;
+            };
+            let Some(ref timeline) = self.timeline else {
+                return 0;
+            };
+            let (ready, dead_views, failed_entries) = {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if inner.quiesce_failed
+                    || inner.closed
+                    || inner.detached
+                    || inner.retired.is_empty()
+                {
+                    return 0;
+                }
+                let mut ready = Vec::new();
+                let mut failed = Vec::new();
+                let mut i = 0;
+                while i < inner.retired.len() {
+                    match timeline.tickets_completed(&inner.retired[i].tickets) {
+                        Ok(true) => {
+                            let entry = inner.retired.swap_remove(i);
+                            inner.retired_bytes =
+                                inner.retired_bytes.saturating_sub(entry.estimated_bytes);
+                            inner.seen.remove(&entry.id);
+                            ready.push(entry);
+                        }
+                        Ok(false) => {
+                            i += 1;
+                        }
+                        Err(()) => {
+                            inner.quiesce_failed = true;
+                            inner.retired_bytes = 0;
+                            inner.child_views.clear();
+                            failed = std::mem::take(&mut inner.retired);
+                            break;
+                        }
+                    }
+                }
+                let dead_views = if ready.is_empty() {
+                    HashSet::new()
+                } else {
+                    inner.take_dead_views_for_entries(&ready)
+                };
+                (ready, dead_views, failed)
+            };
+            if !failed_entries.is_empty() {
+                for entry in failed_entries {
+                    fail_closed_retired_texture(entry);
+                }
+                return 0;
+            }
+            if ready.is_empty() {
+                return 0;
+            }
+            if !dead_views.is_empty()
+                && let Some(descriptors) = self.descriptors.as_ref().and_then(Weak::upgrade)
+            {
+                let _ = descriptors.scrub_texture_views(host, &dead_views);
+            }
+            let count = ready.len();
+            let mut to_free = Vec::new();
+            for entry in ready {
+                if let Some(allocation) = destroy_retired_texture_host_resources(host, entry) {
+                    to_free.push(allocation);
+                }
+            }
+            self.reclaim_epoch.fetch_add(1, Ordering::AcqRel);
+            (count, to_free)
+        };
+        for allocation in to_free {
+            allocation.free();
+        }
+        reclaimed
+    }
+
     fn drain_live_locked(&self, host: &dyn HostGpu) -> (usize, Vec<GuestAllocation>) {
         let (entries, dead_views) = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -334,7 +437,16 @@ impl DeferredTextureReaper {
             (entries, dead_views)
         };
         let count = entries.len();
-        if host.wait_idle().is_err() {
+        let quiesced = if let Some(ref timeline) = self.timeline {
+            entries.iter().all(|entry| {
+                timeline
+                    .wait_tickets_bounded(&entry.tickets, DEFAULT_TIMELINE_RECLAIM_TIMEOUT)
+                    .is_ok()
+            })
+        } else {
+            host.wait_idle().is_ok()
+        };
+        if !quiesced {
             self.mark_quiesce_failed();
             for entry in entries {
                 fail_closed_retired_texture(entry);
@@ -421,10 +533,12 @@ impl DeferredTextureReaper {
     pub(crate) fn retire_or_drain_on_resource_drop(
         &self,
         host: &dyn HostGpu,
-        entry: RetiredTexture,
+        mut entry: RetiredTexture,
     ) {
         enum Action {
-            Retired,
+            Retired {
+                try_reap: bool,
+            },
             DrainLive,
             DestroyImmediate(RetiredTexture),
             QuiesceAndDestroy(Vec<RetiredTexture>),
@@ -432,6 +546,9 @@ impl DeferredTextureReaper {
                 abandoned: Vec<RetiredTexture>,
                 entry: RetiredTexture,
             },
+        }
+        if let Some(ref timeline) = self.timeline {
+            entry.tickets = timeline.snapshot_tickets();
         }
         let action = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -450,7 +567,7 @@ impl DeferredTextureReaper {
                 if inner.seen.insert(entry.id) {
                     Action::DestroyImmediate(entry)
                 } else {
-                    Action::Retired
+                    Action::Retired { try_reap: false }
                 }
             } else if !inner.closed {
                 if inner.seen.insert(entry.id) {
@@ -460,7 +577,7 @@ impl DeferredTextureReaper {
                 if inner.exceeds_live_watermark() {
                     Action::DrainLive
                 } else {
-                    Action::Retired
+                    Action::Retired { try_reap: false }
                 }
             } else {
                 let mut out = std::mem::take(&mut inner.retired);
@@ -476,9 +593,25 @@ impl DeferredTextureReaper {
             }
         };
         match action {
-            Action::Retired => {}
+            Action::Retired { try_reap } => {
+                if try_reap {
+                    let _ = self.reap_completed(host);
+                }
+            }
             Action::DrainLive => {
-                let _ = self.drain_live(host);
+                if self.timeline.is_some() {
+                    let _ = self.reap_completed(host);
+                    let still_over = self
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .exceeds_live_watermark();
+                    if still_over {
+                        let _ = self.drain_live(host);
+                    }
+                } else {
+                    let _ = self.drain_live(host);
+                }
             }
             Action::DestroyImmediate(item) => destroy_retired_texture(host, item),
             Action::FailClosed { abandoned, entry } => {
@@ -937,6 +1070,7 @@ mod tests {
             staging_buffer: Some(staging_id),
             xbox_texture_backing: Some(backing),
             guest_allocation: Some(allocation),
+            tickets: Vec::new(),
         };
         destroy_retired_texture(&*host_dyn, entry);
 
@@ -988,6 +1122,7 @@ mod tests {
                             staging_buffer: None,
                             xbox_texture_backing: None,
                             guest_allocation: None,
+                            tickets: Vec::new(),
                         },
                     );
                     let reclaimed = self.reaper.drain_live(&*self.host);
@@ -1039,6 +1174,7 @@ mod tests {
                     0,
                     false,
                 )),
+                tickets: Vec::new(),
             },
         );
         assert_eq!(reaper.drain_live(&*host_dyn), 1);
@@ -1074,6 +1210,7 @@ mod tests {
                     0,
                     false,
                 )),
+                tickets: Vec::new(),
             },
         );
         assert!(reaper.drain_live_for_oom(&*host_dyn));
