@@ -23,7 +23,7 @@ pub use self::xg_types::{
 };
 pub(crate) use self::xmem::{
     PhysicalPageIoError, XMEM_PAGE_SIZE_DEFAULT, read_physical_pages, validate_physical_pages,
-    write_physical_pages,
+    win64_xmem_allocate_physical_pages, win64_xmem_free_physical_pages, write_physical_pages,
 };
 pub use self::xmem::{
     XMemTitleHookAllocOutcome, XMemWorkingSetStatistics, xmem_alloc_guest,
@@ -36,8 +36,7 @@ use self::d3d12_xs::{
 };
 use self::xg_xs::{win64_xg_create_texture_computer, win64_xg_suggest_swizzle_mode};
 use self::xmem::{
-    win64_xmem_alloc, win64_xmem_alloc_default, win64_xmem_allocate_physical_pages,
-    win64_xmem_free, win64_xmem_free_default, win64_xmem_free_physical_pages,
+    win64_xmem_alloc, win64_xmem_alloc_default, win64_xmem_free, win64_xmem_free_default,
     win64_xmem_get_working_set_statistics, win64_xmem_is_tools_mem_available,
     win64_xmem_map_physical_pages, win64_xmem_map_physical_pages_scatter,
     win64_xmem_transfer_memory, win64_xmem_virtual_alloc, win64_xmem_virtual_query,

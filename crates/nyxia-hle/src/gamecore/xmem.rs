@@ -867,7 +867,7 @@ pub(super) unsafe extern "win64" fn win64_xmem_free_default(address: *mut c_void
 }
 
 nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn win64_xmem_allocate_physical_pages(
+pub(crate) unsafe extern "win64" fn win64_xmem_allocate_physical_pages(
     flags: u32,
     num_pages: *mut u64,
     page_numbers: *mut u64,
@@ -960,7 +960,7 @@ pub(super) unsafe extern "win64" fn win64_xmem_allocate_physical_pages(
 }
 
 nyxia_guest_fn! {
-pub(super) unsafe extern "win64" fn win64_xmem_free_physical_pages(
+pub(crate) unsafe extern "win64" fn win64_xmem_free_physical_pages(
     num_pages: usize,
     page_numbers: *const u64,
 ) -> i32 {

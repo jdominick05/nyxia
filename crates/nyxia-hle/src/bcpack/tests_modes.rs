@@ -23,7 +23,7 @@ use super::{
     decompress_bc6h, decompress_bc7, decompress_with_tables,
 };
 
-fn zig_u8(delta: i32, bits: u32) -> u8 {
+pub(crate) fn zig_u8(delta: i32, bits: u32) -> u8 {
     let modulus = 1i32 << bits;
     let mut d = delta.rem_euclid(modulus);
     if d >= modulus / 2 {
@@ -58,7 +58,7 @@ fn ref_codes(ep_dist: usize, ix_dist: usize) -> (u8, u8) {
     (zig_u8(ep_dist as i32 - ix_dist as i32, 8), ix_dist as u8)
 }
 
-fn encode_chunk_from_lanes(mode: BcPackMode, lane_data: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn encode_chunk_from_lanes(mode: BcPackMode, lane_data: &[Vec<u8>]) -> Vec<u8> {
     let params = mode.codec_params().expect("valid mode params");
     let units = lane_data[0].len();
     let lane_streams: Vec<Vec<u8>> = lane_data
@@ -71,11 +71,11 @@ fn encode_chunk_from_lanes(mode: BcPackMode, lane_data: &[Vec<u8>]) -> Vec<u8> {
     interleave_lanes(&params, &lane_streams, units)
 }
 
-fn synthetic_pair_table() -> [Option<[u8; 2]>; BCN_PAIR_TABLE_LEN] {
+pub(crate) fn synthetic_pair_table() -> [Option<[u8; 2]>; BCN_PAIR_TABLE_LEN] {
     std::array::from_fn(|s| Some([(s & 7) as u8, ((s >> 3) & 7) as u8]))
 }
 
-fn synthetic_quad_table() -> [Option<[u8; 4]>; BCN_QUAD_TABLE_LEN] {
+pub(crate) fn synthetic_quad_table() -> [Option<[u8; 4]>; BCN_QUAD_TABLE_LEN] {
     std::array::from_fn(|s| {
         Some([
             (s & 3) as u8,
@@ -86,7 +86,7 @@ fn synthetic_quad_table() -> [Option<[u8; 4]>; BCN_QUAD_TABLE_LEN] {
     })
 }
 
-fn synthetic_bc4_dict() -> [Option<BcnState>; DICTIONARY_LEN] {
+pub(crate) fn synthetic_bc4_dict() -> [Option<BcnState>; DICTIONARY_LEN] {
     let mut dict = [None; DICTIONARY_LEN];
     let mut s0 = BcnState::default();
     s0.ep[0] = 200; // stored = 200 ^ 0x80 = 72
@@ -104,7 +104,7 @@ fn synthetic_bc4_dict() -> [Option<BcnState>; DICTIONARY_LEN] {
     dict
 }
 
-fn synthetic_bc5_dict() -> [Option<BcnState>; DICTIONARY_LEN] {
+pub(crate) fn synthetic_bc5_dict() -> [Option<BcnState>; DICTIONARY_LEN] {
     let mut dict = [None; DICTIONARY_LEN];
     let mut s0 = BcnState::default();
     s0.ep[0..4].copy_from_slice(&[12, 34, 56, 78]);
@@ -115,7 +115,7 @@ fn synthetic_bc5_dict() -> [Option<BcnState>; DICTIONARY_LEN] {
     dict
 }
 
-fn synthetic_bc3_dict() -> [Option<BcnState>; DICTIONARY_LEN] {
+pub(crate) fn synthetic_bc3_dict() -> [Option<BcnState>; DICTIONARY_LEN] {
     let mut dict = [None; DICTIONARY_LEN];
     let mut s0 = BcnState {
         ep: [100, 150, 5, 20, 10, 25, 40, 30],
@@ -129,7 +129,7 @@ fn synthetic_bc3_dict() -> [Option<BcnState>; DICTIONARY_LEN] {
     dict
 }
 
-fn synthetic_bc7_controls() -> [Option<Bc7Control>; BC7_CONTROL_TABLE_LEN] {
+pub(crate) fn synthetic_bc7_controls() -> [Option<Bc7Control>; BC7_CONTROL_TABLE_LEN] {
     let mut table = [None; BC7_CONTROL_TABLE_LEN];
     let mut slot = 0usize;
     for mode in 0..8u8 {
