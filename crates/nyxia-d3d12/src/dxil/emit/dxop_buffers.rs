@@ -46,7 +46,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     .get(&h_vid)
                     .cloned()
                     .ok_or(ShaderBridgeError::Malformed("bufferLoad bad handle"))?;
-                let base_va = self.load_handle_base_va(&h, false)?;
+                let (base_va, byte_size) = self.load_handle_base_va(&h, false)?;
                 let idx_vid = *args
                     .get(2)
                     .ok_or(ShaderBridgeError::Malformed("bufferLoad missing index"))?;
@@ -60,52 +60,74 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     | DxilVal::HeapHandle { kind, stride, .. } => (kind, stride),
                     _ => (0, 0),
                 };
-                let byte_off = if dxop == DXOP_RAW_BUFFER_LOAD
-                    || handle_kind == 11
-                    || handle_stride > 0
-                {
-                    let elem_off_vid = args.get(3).copied();
-                    let elem_is_undef = elem_off_vid.is_none_or(|ev| {
-                        matches!(
-                            self.func
-                                .consts
-                                .get(&ev)
-                                .or_else(|| self.module.global_consts.get(&ev)),
-                            Some(LlvmConst::Undef(_))
-                        )
-                    });
-                    let scaled = if handle_kind != 11 && handle_stride > 0 {
-                        let sc = self.get_u32_const(handle_stride);
-                        let o = self.b.alloc();
-                        SpvBuilder::emit(&mut self.b.body, OP_I_MUL, &[self.ty_u32, o, idx_u, sc]);
-                        o
-                    } else {
-                        idx_u
-                    };
-                    if elem_is_undef {
-                        scaled
-                    } else {
-                        let DxilVal::Scalar(e_id, e_s) = self.resolve_val(elem_off_vid.unwrap())?
-                        else {
-                            return Err(ShaderBridgeError::Malformed(
-                                "rawBufferLoad non-scalar elementOffset",
-                            ));
+                let carry_ty = self.ensure_carry_struct();
+                let (byte_off, extra_ok) =
+                    if dxop == DXOP_RAW_BUFFER_LOAD || handle_kind == 11 || handle_stride > 0 {
+                        let elem_off_vid = args.get(3).copied();
+                        let elem_is_undef = elem_off_vid.is_none_or(|ev| {
+                            matches!(
+                                self.func
+                                    .consts
+                                    .get(&ev)
+                                    .or_else(|| self.module.global_consts.get(&ev)),
+                                Some(LlvmConst::Undef(_))
+                            )
+                        });
+                        let (scaled, mul_ok) = if handle_kind != 11 && handle_stride > 0 {
+                            let sc = self.get_u32_const(handle_stride);
+                            let (lo, ok) = crate::dxil_console_mem::emit_u32_mul_checked(
+                                &mut self.b,
+                                self.ty_bool,
+                                self.ty_u32,
+                                carry_ty,
+                                self.c_u32_0,
+                                idx_u,
+                                sc,
+                            );
+                            (lo, Some(ok))
+                        } else {
+                            (idx_u, None)
                         };
-                        reject_u64_dxop(e_s)?;
-                        let e_u = self.coerce_scalar(e_id, e_s, SpirvScalarTy::U32)?;
-                        let total = self.b.alloc();
-                        SpvBuilder::emit(
-                            &mut self.b.body,
-                            OP_I_ADD,
-                            &[self.ty_u32, total, scaled, e_u],
-                        );
-                        total
-                    }
-                } else {
-                    return Err(ShaderBridgeError::UnsupportedDxil(
-                        "typed bufferLoad requires known element stride",
-                    ));
-                };
+                        if elem_is_undef {
+                            (scaled, mul_ok)
+                        } else {
+                            let DxilVal::Scalar(e_id, e_s) =
+                                self.resolve_val(elem_off_vid.unwrap())?
+                            else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "rawBufferLoad non-scalar elementOffset",
+                                ));
+                            };
+                            reject_u64_dxop(e_s)?;
+                            let e_u = self.coerce_scalar(e_id, e_s, SpirvScalarTy::U32)?;
+                            let (total, add_ok) = crate::dxil_console_mem::emit_u32_add_checked(
+                                &mut self.b,
+                                self.ty_bool,
+                                self.ty_u32,
+                                carry_ty,
+                                self.c_u32_0,
+                                scaled,
+                                e_u,
+                            );
+                            let ok = match mul_ok {
+                                Some(m) => {
+                                    let both = self.b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut self.b.body,
+                                        OP_LOGICAL_AND,
+                                        &[self.ty_bool, both, m, add_ok],
+                                    );
+                                    both
+                                }
+                                None => add_ok,
+                            };
+                            (total, Some(ok))
+                        }
+                    } else {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "typed bufferLoad requires known element stride",
+                        ));
+                    };
                 if let Some(elem_kind) = raw_elem {
                     let mut ctx = crate::dxil_console_mem::ConsoleMemCtx {
                         b: &mut self.b,
@@ -122,7 +144,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                         op_types: &self.dxil_op_types,
                     };
                     let loaded = crate::dxil_console_mem::emit_raw_buffer_load(
-                        &mut ctx, elem_kind, *ty, args, base_va, byte_off,
+                        &mut ctx, elem_kind, *ty, args, base_va, byte_size, byte_off, extra_ok,
                     )?;
                     self.vals.insert(*res_id, loaded);
                 } else {
@@ -142,31 +164,64 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                             self.c_u32_0,
                         )
                     };
+                    let ty_bool = self.ty_bool;
+                    let ty_u32 = self.ty_u32;
+                    let ty_v2u32 = self.ty_v2u32;
                     let mut fields = Vec::with_capacity(5);
                     for ch in 0..4u32 {
-                        let addr = if ch == 0 {
-                            self.add_u64_offset(base_va, byte_off)
+                        let ch_off_c = if ch == 0 {
+                            0
                         } else {
-                            let ch_off = self.get_u32_const(ch * 4);
-                            let total_off = self.b.alloc();
-                            SpvBuilder::emit(
-                                &mut self.b.body,
-                                OP_I_ADD,
-                                &[self.ty_u32, total_off, byte_off, ch_off],
-                            );
-                            self.add_u64_offset(base_va, total_off)
+                            self.get_u32_const(ch * 4)
                         };
-                        let elem_ptr = self.b.alloc();
-                        SpvBuilder::emit(&mut self.b.body, OP_BITCAST, &[ptr_ty, elem_ptr, addr]);
-                        let loaded = self.b.alloc();
-                        SpvBuilder::emit(
-                            &mut self.b.body,
-                            OP_LOAD,
-                            &[elem_ty, loaded, elem_ptr, MEM_ACCESS_ALIGNED, 4],
+                        let access_bytes_c = self.get_u32_const(ch * 4 + 4);
+                        let cond = crate::dxil_console_mem::emit_bounds_check_cond(
+                            &mut self.b,
+                            ty_bool,
+                            ty_u32,
+                            byte_size,
+                            byte_off,
+                            access_bytes_c,
+                            extra_ok,
+                        );
+                        let loaded = crate::dxil_console_mem::emit_psb_guarded_value(
+                            &mut self.b,
+                            &mut self.cur_block_lbl,
+                            cond,
+                            elem_ty,
+                            zero_id,
+                            |b, _| {
+                                let off = if ch == 0 {
+                                    byte_off
+                                } else {
+                                    let total_off = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_I_ADD,
+                                        &[ty_u32, total_off, byte_off, ch_off_c],
+                                    );
+                                    total_off
+                                };
+                                let addr = crate::dxil_console_mem::add_u64_offset_raw(
+                                    b, ty_u32, ty_v2u32, carry_ty, base_va, off,
+                                );
+                                let elem_ptr = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_BITCAST,
+                                    &[ptr_ty, elem_ptr, addr],
+                                );
+                                let v = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_LOAD,
+                                    &[elem_ty, v, elem_ptr, MEM_ACCESS_ALIGNED, 4],
+                                );
+                                v
+                            },
                         );
                         fields.push((loaded, scalar_ty));
                     }
-                    let _ = zero_id;
                     fields.push((self.c_i32_0, SpirvScalarTy::I32));
                     self.vals.insert(*res_id, DxilVal::scalar_aggregate(fields));
                 }
@@ -191,7 +246,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     .get(&h_vid)
                     .cloned()
                     .ok_or(ShaderBridgeError::Malformed("bufferStore bad handle"))?;
-                let base_va = self.load_handle_base_va(&h, true)?;
+                let (base_va, byte_size) = self.load_handle_base_va(&h, true)?;
                 let idx_vid = *args
                     .get(2)
                     .ok_or(ShaderBridgeError::Malformed("bufferStore missing index"))?;
@@ -205,52 +260,74 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     | DxilVal::HeapHandle { kind, stride, .. } => (kind, stride),
                     _ => (0, 0),
                 };
-                let base_byte_off = if dxop == DXOP_RAW_BUFFER_STORE
-                    || handle_kind == 11
-                    || handle_stride > 0
-                {
-                    let elem_off_vid = args.get(3).copied();
-                    let elem_is_undef = elem_off_vid.is_none_or(|ev| {
-                        matches!(
-                            self.func
-                                .consts
-                                .get(&ev)
-                                .or_else(|| self.module.global_consts.get(&ev)),
-                            Some(LlvmConst::Undef(_))
-                        )
-                    });
-                    let scaled = if handle_kind != 11 && handle_stride > 0 {
-                        let sc = self.get_u32_const(handle_stride);
-                        let o = self.b.alloc();
-                        SpvBuilder::emit(&mut self.b.body, OP_I_MUL, &[self.ty_u32, o, idx_u, sc]);
-                        o
-                    } else {
-                        idx_u
-                    };
-                    if elem_is_undef {
-                        scaled
-                    } else {
-                        let DxilVal::Scalar(e_id, e_s) = self.resolve_val(elem_off_vid.unwrap())?
-                        else {
-                            return Err(ShaderBridgeError::Malformed(
-                                "rawBufferStore non-scalar elementOffset",
-                            ));
+                let carry_ty = self.ensure_carry_struct();
+                let (base_byte_off, extra_ok) =
+                    if dxop == DXOP_RAW_BUFFER_STORE || handle_kind == 11 || handle_stride > 0 {
+                        let elem_off_vid = args.get(3).copied();
+                        let elem_is_undef = elem_off_vid.is_none_or(|ev| {
+                            matches!(
+                                self.func
+                                    .consts
+                                    .get(&ev)
+                                    .or_else(|| self.module.global_consts.get(&ev)),
+                                Some(LlvmConst::Undef(_))
+                            )
+                        });
+                        let (scaled, mul_ok) = if handle_kind != 11 && handle_stride > 0 {
+                            let sc = self.get_u32_const(handle_stride);
+                            let (lo, ok) = crate::dxil_console_mem::emit_u32_mul_checked(
+                                &mut self.b,
+                                self.ty_bool,
+                                self.ty_u32,
+                                carry_ty,
+                                self.c_u32_0,
+                                idx_u,
+                                sc,
+                            );
+                            (lo, Some(ok))
+                        } else {
+                            (idx_u, None)
                         };
-                        reject_u64_dxop(e_s)?;
-                        let e_u = self.coerce_scalar(e_id, e_s, SpirvScalarTy::U32)?;
-                        let total = self.b.alloc();
-                        SpvBuilder::emit(
-                            &mut self.b.body,
-                            OP_I_ADD,
-                            &[self.ty_u32, total, scaled, e_u],
-                        );
-                        total
-                    }
-                } else {
-                    return Err(ShaderBridgeError::UnsupportedDxil(
-                        "typed bufferStore requires known element stride",
-                    ));
-                };
+                        if elem_is_undef {
+                            (scaled, mul_ok)
+                        } else {
+                            let DxilVal::Scalar(e_id, e_s) =
+                                self.resolve_val(elem_off_vid.unwrap())?
+                            else {
+                                return Err(ShaderBridgeError::Malformed(
+                                    "rawBufferStore non-scalar elementOffset",
+                                ));
+                            };
+                            reject_u64_dxop(e_s)?;
+                            let e_u = self.coerce_scalar(e_id, e_s, SpirvScalarTy::U32)?;
+                            let (total, add_ok) = crate::dxil_console_mem::emit_u32_add_checked(
+                                &mut self.b,
+                                self.ty_bool,
+                                self.ty_u32,
+                                carry_ty,
+                                self.c_u32_0,
+                                scaled,
+                                e_u,
+                            );
+                            let ok = match mul_ok {
+                                Some(m) => {
+                                    let both = self.b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut self.b.body,
+                                        OP_LOGICAL_AND,
+                                        &[self.ty_bool, both, m, add_ok],
+                                    );
+                                    both
+                                }
+                                None => add_ok,
+                            };
+                            (total, Some(ok))
+                        }
+                    } else {
+                        return Err(ShaderBridgeError::UnsupportedDxil(
+                            "typed bufferStore requires known element stride",
+                        ));
+                    };
                 if let Some(elem_kind) = raw_elem {
                     let mut ctx = crate::dxil_console_mem::ConsoleMemCtx {
                         b: &mut self.b,
@@ -271,13 +348,19 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                         elem_kind,
                         args,
                         base_va,
+                        byte_size,
                         base_byte_off,
+                        extra_ok,
                     )?;
                 } else {
                     let mask = args
                         .get(8)
                         .and_then(|&a| self.get_const_u32(a))
                         .unwrap_or(1);
+                    let ty_bool = self.ty_bool;
+                    let ty_u32 = self.ty_u32;
+                    let ty_v2u32 = self.ty_v2u32;
+                    let ptr_psb_u32 = self.ptr_psb_u32;
                     for ch in 0..4u32 {
                         if (mask & (1 << ch)) == 0 {
                             continue;
@@ -292,28 +375,52 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                         };
                         reject_u64_dxop(v_s)?;
                         let v_u = self.coerce_scalar(v_id, v_s, SpirvScalarTy::U32)?;
-                        let addr = if ch == 0 {
-                            self.add_u64_offset(base_va, base_byte_off)
+                        let ch_off_c = if ch == 0 {
+                            0
                         } else {
-                            let ch_off = self.get_u32_const(ch * 4);
-                            let total_off = self.b.alloc();
-                            SpvBuilder::emit(
-                                &mut self.b.body,
-                                OP_I_ADD,
-                                &[self.ty_u32, total_off, base_byte_off, ch_off],
-                            );
-                            self.add_u64_offset(base_va, total_off)
+                            self.get_u32_const(ch * 4)
                         };
-                        let ptr = self.b.alloc();
-                        SpvBuilder::emit(
-                            &mut self.b.body,
-                            OP_BITCAST,
-                            &[self.ptr_psb_u32, ptr, addr],
+                        let access_bytes_c = self.get_u32_const(ch * 4 + 4);
+                        let cond = crate::dxil_console_mem::emit_bounds_check_cond(
+                            &mut self.b,
+                            ty_bool,
+                            ty_u32,
+                            byte_size,
+                            base_byte_off,
+                            access_bytes_c,
+                            extra_ok,
                         );
-                        SpvBuilder::emit(
-                            &mut self.b.body,
-                            OP_STORE,
-                            &[ptr, v_u, MEM_ACCESS_ALIGNED, 4],
+                        crate::dxil_console_mem::emit_psb_guarded_void(
+                            &mut self.b,
+                            &mut self.cur_block_lbl,
+                            cond,
+                            |b, _| {
+                                let off = if ch == 0 {
+                                    base_byte_off
+                                } else {
+                                    let total_off = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_I_ADD,
+                                        &[ty_u32, total_off, base_byte_off, ch_off_c],
+                                    );
+                                    total_off
+                                };
+                                let addr = crate::dxil_console_mem::add_u64_offset_raw(
+                                    b, ty_u32, ty_v2u32, carry_ty, base_va, off,
+                                );
+                                let ptr = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_BITCAST,
+                                    &[ptr_psb_u32, ptr, addr],
+                                );
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_STORE,
+                                    &[ptr, v_u, MEM_ACCESS_ALIGNED, 4],
+                                );
+                            },
                         );
                     }
                 }
@@ -327,7 +434,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     .get(&h_vid)
                     .cloned()
                     .ok_or(ShaderBridgeError::Malformed("atomicOp bad handle"))?;
-                let base_va = self.load_handle_base_va(&h, true)?;
+                let (base_va, byte_size) = self.load_handle_base_va(&h, true)?;
                 let (handle_kind, handle_stride) = match h {
                     DxilVal::Handle { kind, stride, .. }
                     | DxilVal::HeapHandle { kind, stride, .. } => (kind, stride),
@@ -342,14 +449,22 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                 };
                 reject_u64_dxop(c0_s)?;
                 let c0_u = self.coerce_scalar(c0_id, c0_s, SpirvScalarTy::U32)?;
-                let byte_off = if handle_kind == 11 {
+                let carry_ty = self.ensure_carry_struct();
+                let (byte_off, extra_ok) = if handle_kind == 11 {
                     // RawBuffer (RWByteAddressBuffer): coord0 is already byte offset
-                    c0_u
+                    (c0_u, None)
                 } else if handle_stride > 0 {
                     // StructuredBuffer: coord0 * stride + coord1
                     let sc = self.get_u32_const(handle_stride);
-                    let scaled = self.b.alloc();
-                    SpvBuilder::emit(&mut self.b.body, OP_I_MUL, &[self.ty_u32, scaled, c0_u, sc]);
+                    let (scaled, mul_ok) = crate::dxil_console_mem::emit_u32_mul_checked(
+                        &mut self.b,
+                        self.ty_bool,
+                        self.ty_u32,
+                        carry_ty,
+                        self.c_u32_0,
+                        c0_u,
+                        sc,
+                    );
                     let coord1_vid = args.get(coord0_idx + 1).copied();
                     let c1_undef = coord1_vid.is_none_or(|cv| {
                         matches!(
@@ -361,7 +476,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                         )
                     });
                     if c1_undef {
-                        scaled
+                        (scaled, Some(mul_ok))
                     } else {
                         let DxilVal::Scalar(c1_id, c1_s) = self.resolve_val(coord1_vid.unwrap())?
                         else {
@@ -369,28 +484,53 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                         };
                         reject_u64_dxop(c1_s)?;
                         let c1_u = self.coerce_scalar(c1_id, c1_s, SpirvScalarTy::U32)?;
-                        let total = self.b.alloc();
+                        let (total, add_ok) = crate::dxil_console_mem::emit_u32_add_checked(
+                            &mut self.b,
+                            self.ty_bool,
+                            self.ty_u32,
+                            carry_ty,
+                            self.c_u32_0,
+                            scaled,
+                            c1_u,
+                        );
+                        let both = self.b.alloc();
                         SpvBuilder::emit(
                             &mut self.b.body,
-                            OP_I_ADD,
-                            &[self.ty_u32, total, scaled, c1_u],
+                            OP_LOGICAL_AND,
+                            &[self.ty_bool, both, mul_ok, add_ok],
                         );
-                        total
+                        (total, Some(both))
                     }
                 } else {
                     // TypedBuffer (RWBuffer<uint>): element index * 4
                     let c4 = self.get_u32_const(4);
-                    let off = self.b.alloc();
-                    SpvBuilder::emit(&mut self.b.body, OP_I_MUL, &[self.ty_u32, off, c0_u, c4]);
-                    off
+                    let (off, mul_ok) = crate::dxil_console_mem::emit_u32_mul_checked(
+                        &mut self.b,
+                        self.ty_bool,
+                        self.ty_u32,
+                        carry_ty,
+                        self.c_u32_0,
+                        c0_u,
+                        c4,
+                    );
+                    (off, Some(mul_ok))
                 };
-                let addr = self.add_u64_offset(base_va, byte_off);
-                let ptr = self.b.alloc();
-                SpvBuilder::emit(&mut self.b.body, OP_BITCAST, &[self.ptr_psb_u32, ptr, addr]);
                 let dev_scope = self.get_u32_const(1); // Scope::Device
                 let sem_none = self.get_u32_const(0); // Relaxed/None
-                let res = self.b.alloc();
-                if dxop == DXOP_ATOMIC_BIN_OP {
+                let access_bytes_c = self.get_u32_const(4);
+                let cond = crate::dxil_console_mem::emit_bounds_check_cond(
+                    &mut self.b,
+                    self.ty_bool,
+                    self.ty_u32,
+                    byte_size,
+                    byte_off,
+                    access_bytes_c,
+                    extra_ok,
+                );
+                let ty_u32 = self.ty_u32;
+                let ty_v2u32 = self.ty_v2u32;
+                let ptr_psb_u32 = self.ptr_psb_u32;
+                let res = if dxop == DXOP_ATOMIC_BIN_OP {
                     let bin_op = args
                         .get(2)
                         .and_then(|&a| self.get_const_u32(a))
@@ -421,11 +561,27 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                             ));
                         }
                     };
-                    SpvBuilder::emit(
-                        &mut self.b.body,
-                        spv_op,
-                        &[self.ty_u32, res, ptr, dev_scope, sem_none, nv_u],
-                    );
+                    crate::dxil_console_mem::emit_psb_guarded_value(
+                        &mut self.b,
+                        &mut self.cur_block_lbl,
+                        cond,
+                        ty_u32,
+                        self.c_u32_0,
+                        |b, _| {
+                            let addr = crate::dxil_console_mem::add_u64_offset_raw(
+                                b, ty_u32, ty_v2u32, carry_ty, base_va, byte_off,
+                            );
+                            let ptr = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, ptr, addr]);
+                            let out = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                spv_op,
+                                &[ty_u32, out, ptr, dev_scope, sem_none, nv_u],
+                            );
+                            out
+                        },
+                    )
                 } else {
                     let cmp_vid = *args.get(5).ok_or(ShaderBridgeError::Malformed(
                         "atomicCompareExchange missing compareValue",
@@ -447,21 +603,28 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     reject_u64_dxop(nv_s)?;
                     let cv_u = self.coerce_scalar(cv_id, cv_s, SpirvScalarTy::U32)?;
                     let nv_u = self.coerce_scalar(nv_id, nv_s, SpirvScalarTy::U32)?;
-                    SpvBuilder::emit(
-                        &mut self.b.body,
-                        OP_ATOMIC_COMPARE_EXCHANGE,
-                        &[
-                            self.ty_u32,
-                            res,
-                            ptr,
-                            dev_scope,
-                            sem_none,
-                            sem_none,
-                            nv_u,
-                            cv_u,
-                        ],
-                    );
-                }
+                    crate::dxil_console_mem::emit_psb_guarded_value(
+                        &mut self.b,
+                        &mut self.cur_block_lbl,
+                        cond,
+                        ty_u32,
+                        self.c_u32_0,
+                        |b, _| {
+                            let addr = crate::dxil_console_mem::add_u64_offset_raw(
+                                b, ty_u32, ty_v2u32, carry_ty, base_va, byte_off,
+                            );
+                            let ptr = b.alloc();
+                            SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, ptr, addr]);
+                            let out = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_ATOMIC_COMPARE_EXCHANGE,
+                                &[ty_u32, out, ptr, dev_scope, sem_none, sem_none, nv_u, cv_u],
+                            );
+                            out
+                        },
+                    )
+                };
                 let ret_s = self.llvm_ty_to_scalar(*ty);
                 reject_u64_dxop(ret_s)?;
                 let final_id = self.coerce_scalar(res, SpirvScalarTy::U32, ret_s)?;

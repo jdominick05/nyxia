@@ -419,8 +419,115 @@ pub(super) fn build_root_block(
 }
 
 impl<'a, 'b> DxilEmitter<'a, 'b> {
-    pub(super) fn load_buffer_base_va(&mut self, src: BufferSource) -> u32 {
-        let vsharp = match src {
+    /// Extracts `(base_va: uvec2, byte_size: u32)` from a 4-dword V#.
+    ///
+    /// When `normalize_stride` is `true` (descriptor tables and heaps),
+    /// normalizes `vsharp[2]` (`NUM_RECORDS`) using the 14-bit `STRIDE` field in
+    /// `vsharp[1][29:16]`:
+    /// - Raw views (`stride == 0`): `vsharp[2]` is already in bytes.
+    /// - Structured / typed views and Xbox CBVs (`stride > 0`):
+    ///   `byte_size = min(vsharp[2] * stride, u32::MAX)`.
+    ///
+    /// When `normalize_stride` is `false` (root descriptors, which Gantry always
+    /// encodes with `stride == 0`), `vsharp[2]` is returned directly in bytes.
+    fn extract_vsharp_base_and_size(&mut self, vsharp: u32, normalize_stride: bool) -> (u32, u32) {
+        let lo = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[self.ty_u32, lo, vsharp, 0],
+        );
+        let hi_raw = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[self.ty_u32, hi_raw, vsharp, 1],
+        );
+        let mask_const = self.get_u32_const(0xFFFF);
+        let hi = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_BITWISE_AND,
+            &[self.ty_u32, hi, hi_raw, mask_const],
+        );
+        let base = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[self.ty_v2u32, base, lo, hi],
+        );
+        let num_records = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[self.ty_u32, num_records, vsharp, 2],
+        );
+        if !normalize_stride {
+            return (base, num_records);
+        }
+        let c_16 = self.get_u32_const(16);
+        let stride_shifted = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[self.ty_u32, stride_shifted, hi_raw, c_16],
+        );
+        let stride_mask = self.get_u32_const(0x3FFF);
+        let stride = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_BITWISE_AND,
+            &[self.ty_u32, stride, stride_shifted, stride_mask],
+        );
+        let carry_ty = self.ensure_carry_struct();
+        let mul_ext = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_U_MUL_EXTENDED,
+            &[carry_ty, mul_ext, num_records, stride],
+        );
+        let mul_lo = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[self.ty_u32, mul_lo, mul_ext, 0],
+        );
+        let mul_hi = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[self.ty_u32, mul_hi, mul_ext, 1],
+        );
+        let mul_overflow = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_I_NOT_EQUAL,
+            &[self.ty_bool, mul_overflow, mul_hi, self.c_u32_0],
+        );
+        let c_u32_max = self.get_u32_const(u32::MAX);
+        let struct_bytes = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_SELECT,
+            &[self.ty_u32, struct_bytes, mul_overflow, c_u32_max, mul_lo],
+        );
+        let is_raw = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_I_EQUAL,
+            &[self.ty_bool, is_raw, stride, self.c_u32_0],
+        );
+        let byte_size = self.b.alloc();
+        SpvBuilder::emit(
+            &mut self.b.body,
+            OP_SELECT,
+            &[self.ty_u32, byte_size, is_raw, num_records, struct_bytes],
+        );
+        (base, byte_size)
+    }
+
+    pub(super) fn load_buffer_base_va(&mut self, src: BufferSource) -> (u32, u32) {
+        let (vsharp, normalize_stride) = match src {
             BufferSource::RootDescriptor { member_idx } => {
                 let m_const = self.get_u32_const(member_idx as u32);
                 let ptr = self.b.alloc();
@@ -431,7 +538,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                 );
                 let v = self.b.alloc();
                 SpvBuilder::emit(&mut self.b.body, OP_LOAD, &[self.ty_v4u32, v, ptr]);
-                v
+                (v, false)
             }
             BufferSource::TableSlot {
                 member_idx,
@@ -464,35 +571,10 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     OP_LOAD,
                     &[self.ty_v4u32, v, psb_ptr, MEM_ACCESS_ALIGNED, 16],
                 );
-                v
+                (v, true)
             }
         };
-        let lo = self.b.alloc();
-        SpvBuilder::emit(
-            &mut self.b.body,
-            OP_COMPOSITE_EXTRACT,
-            &[self.ty_u32, lo, vsharp, 0],
-        );
-        let hi_raw = self.b.alloc();
-        SpvBuilder::emit(
-            &mut self.b.body,
-            OP_COMPOSITE_EXTRACT,
-            &[self.ty_u32, hi_raw, vsharp, 1],
-        );
-        let mask_const = self.get_u32_const(0xFFFF);
-        let hi = self.b.alloc();
-        SpvBuilder::emit(
-            &mut self.b.body,
-            OP_BITWISE_AND,
-            &[self.ty_u32, hi, hi_raw, mask_const],
-        );
-        let base = self.b.alloc();
-        SpvBuilder::emit(
-            &mut self.b.body,
-            OP_COMPOSITE_CONSTRUCT,
-            &[self.ty_v2u32, base, lo, hi],
-        );
-        base
+        self.extract_vsharp_base_and_size(vsharp, normalize_stride)
     }
 
     pub(super) fn load_heap_vsharp(
@@ -573,7 +655,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
         &mut self,
         handle: &DxilVal,
         is_uav: bool,
-    ) -> Result<u32, ShaderBridgeError> {
+    ) -> Result<(u32, u32), ShaderBridgeError> {
         match *handle {
             DxilVal::Handle {
                 class, register, ..
@@ -594,32 +676,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                 ..
             } => {
                 let vsharp = self.load_heap_vsharp(index_id, is_sampler)?;
-                let lo = self.b.alloc();
-                SpvBuilder::emit(
-                    &mut self.b.body,
-                    OP_COMPOSITE_EXTRACT,
-                    &[self.ty_u32, lo, vsharp, 0],
-                );
-                let hi_raw = self.b.alloc();
-                SpvBuilder::emit(
-                    &mut self.b.body,
-                    OP_COMPOSITE_EXTRACT,
-                    &[self.ty_u32, hi_raw, vsharp, 1],
-                );
-                let mask_const = self.get_u32_const(0xFFFF);
-                let hi = self.b.alloc();
-                SpvBuilder::emit(
-                    &mut self.b.body,
-                    OP_BITWISE_AND,
-                    &[self.ty_u32, hi, hi_raw, mask_const],
-                );
-                let base = self.b.alloc();
-                SpvBuilder::emit(
-                    &mut self.b.body,
-                    OP_COMPOSITE_CONSTRUCT,
-                    &[self.ty_v2u32, base, lo, hi],
-                );
-                Ok(base)
+                Ok(self.extract_vsharp_base_and_size(vsharp, true))
             }
             _ => Err(ShaderBridgeError::Malformed("expected handle")),
         }

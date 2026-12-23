@@ -199,7 +199,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     .get(&h_vid)
                     .cloned()
                     .ok_or(ShaderBridgeError::Malformed("TypedLoad.i32 bad handle"))?;
-                let base_va = self.load_handle_base_va(&h, false)?;
+                let (base_va, byte_size) = self.load_handle_base_va(&h, false)?;
                 let (handle_kind, handle_stride) = match h {
                     DxilVal::Handle { kind, stride, .. }
                     | DxilVal::HeapHandle { kind, stride, .. } => (kind, stride),
@@ -224,6 +224,7 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                     *res_id,
                     args,
                     base_va,
+                    byte_size,
                     handle_kind,
                     handle_stride,
                 )?;

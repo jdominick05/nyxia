@@ -2354,7 +2354,7 @@ fn end_to_end_raw_load_i64_plus_insertval_plus_dwordx4_store() {
     assert_psb64_triple(&spv);
     assert_no_int64(&spv);
     assert_eq!(count_op(&spv, OP_STORE), 4);
-    assert_eq!(count_op(&spv, OP_I_ADD_CARRY), 3 + 2); // 3 from dwordx4 + 2 from rawBufferLoad.i64 ch0
+    assert_eq!(count_op(&spv, OP_I_ADD_CARRY), 3 + 2 + 1); // 3 from dwordx4 + 2 from rawBufferLoad.i64 ch0 + 1 from checked offset add
 }
 
 #[test]
