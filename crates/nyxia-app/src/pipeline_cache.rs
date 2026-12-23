@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -477,6 +478,7 @@ fn default_platform_cache_path(
 pub(crate) struct PipelineCacheSaver {
     path: PathBuf,
     max_bytes: usize,
+    pipeline_creations: Option<Arc<AtomicU64>>,
     fetch_fn: Option<PipelineCacheFetchFn>,
     warn_fn: PipelineCacheWarnFn,
 }
@@ -499,9 +501,16 @@ impl PipelineCacheSaver {
         Self {
             path,
             max_bytes: MAX_PIPELINE_CACHE_BYTES,
+            pipeline_creations: None,
             fetch_fn: Some(Box::new(move || vk_host.pipeline_cache_data())),
             warn_fn: Box::new(warn),
         }
+    }
+
+    /// Attach a shared pipeline-creation counter so clean exits with `0` new pipelines
+    /// skip `vkGetPipelineCacheData` and disk rewrite entirely.
+    pub(crate) fn set_pipeline_creations(&mut self, counter: Arc<AtomicU64>) {
+        self.pipeline_creations = Some(counter);
     }
 
     #[cfg(test)]
@@ -522,6 +531,7 @@ impl PipelineCacheSaver {
         Self {
             path,
             max_bytes,
+            pipeline_creations: None,
             fetch_fn: Some(Box::new(fetch)),
             warn_fn: Box::new(warn),
         }
@@ -529,12 +539,20 @@ impl PipelineCacheSaver {
 
     /// Persist the cache at most once, releasing the captured `Arc<VkHost>` immediately after.
     ///
+    /// When a pipeline-creation counter is attached and still `0`, skips fetching and writing
+    /// (the existing on-disk seed remains a valid superset for the next run).
     /// Never panics or propagates errors; failures emit a privacy-safe warning via the configured
     /// callback.
     pub(crate) fn save_once(&mut self) {
         let Some(fetch) = self.fetch_fn.take() else {
             return;
         };
+        if let Some(counter) = self.pipeline_creations.take()
+            && counter.load(Ordering::Acquire) == 0
+        {
+            drop(fetch);
+            return;
+        }
         let bytes = match fetch() {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -734,7 +752,7 @@ impl ShaderCacheSaver {
                         continue;
                     }
                     drop(stopped);
-                    match bg_cache.save_to_path(&bg_path) {
+                    match bg_cache.checkpoint_to_path(&bg_path) {
                         Ok(outcome) => {
                             if outcome.saved {
                                 *bg_last.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome);
@@ -784,7 +802,7 @@ impl ShaderCacheSaver {
         }
         self.did_save = true;
         self.stop_checkpoint_thread();
-        match self.cache.save_to_path(&self.path) {
+        match self.cache.checkpoint_to_path(&self.path) {
             Ok(outcome) => {
                 if outcome.saved {
                     *self
@@ -861,13 +879,17 @@ pub(crate) fn inspect_disk_caches(
         .map_or(0, |m| m.len());
     let (shader_bytes, shader_entries, shader_matches_build) = match shader_path {
         Some(p) => {
-            let bytes = std::fs::metadata(p)
+            let base_bytes = std::fs::metadata(p)
+                .ok()
+                .filter(|m| m.is_file())
+                .map_or(0, |m| m.len());
+            let wal_bytes = std::fs::metadata(nyxia_d3d12::sibling_shader_cache_wal_path(p))
                 .ok()
                 .filter(|m| m.is_file())
                 .map_or(0, |m| m.len());
             let info = nyxia_d3d12::inspect_shader_cache_header(p);
             (
-                bytes,
+                base_bytes.saturating_add(wal_bytes),
                 info.map(|i| i.entry_count),
                 info.map(|i| i.matches_current_build),
             )
@@ -884,14 +906,19 @@ pub(crate) fn inspect_disk_caches(
     }
 }
 
-/// Delete existing pipeline cache and SPIR-V shader cache files, returning `(files_removed, bytes_freed)`.
+/// Delete existing pipeline cache, SPIR-V shader cache, and sibling `.wal` files,
+/// returning `(files_removed, bytes_freed)`.
 pub(crate) fn clear_disk_caches(
     pipeline_path: Option<&Path>,
     shader_path: Option<&Path>,
 ) -> std::result::Result<(usize, u64), String> {
+    let wal_path = shader_path.map(nyxia_d3d12::sibling_shader_cache_wal_path);
     let mut removed = 0usize;
     let mut freed = 0u64;
-    for path in [pipeline_path, shader_path].into_iter().flatten() {
+    for path in [pipeline_path, shader_path, wal_path.as_deref()]
+        .into_iter()
+        .flatten()
+    {
         let meta = match std::fs::metadata(path) {
             Ok(m) => m,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
@@ -1827,18 +1854,22 @@ mod shader_cache_helper_tests {
         let saved = cache.save_to_path(&sc_path).expect("save shader cache");
         assert!(saved.saved);
 
+        let wal_path = nyxia_d3d12::sibling_shader_cache_wal_path(&sc_path);
+        fs::write(&wal_path, vec![0xBBu8; 512]).expect("write fake wal");
+
         let snap = inspect_disk_caches(Some(&pc_path), Some(&sc_path));
         assert_eq!(snap.pipeline_bytes, 2048);
-        assert_eq!(snap.shader_bytes, saved.saved_bytes);
+        assert_eq!(snap.shader_bytes, saved.saved_bytes + 512);
         assert_eq!(snap.shader_entries, Some(1));
         assert_eq!(snap.shader_matches_build, Some(true));
 
         let (removed, freed) =
             clear_disk_caches(Some(&pc_path), Some(&sc_path)).expect("clear caches");
-        assert_eq!(removed, 2);
-        assert_eq!(freed, 2048 + saved.saved_bytes);
+        assert_eq!(removed, 3);
+        assert_eq!(freed, 2048 + saved.saved_bytes + 512);
         assert!(!pc_path.exists());
         assert!(!sc_path.exists());
+        assert!(!wal_path.exists());
 
         // Clearing again when files are missing is a clean no-op.
         let (removed2, freed2) =
@@ -1851,6 +1882,47 @@ mod shader_cache_helper_tests {
         assert_eq!(format_bytes_human(2048), "2.0 KiB");
         assert_eq!(format_bytes_human(5 * 1024 * 1024), "5.0 MiB");
         assert_eq!(format_bytes_human(2 * 1024 * 1024 * 1024), "2.00 GiB");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saver_save_once_skips_when_zero_pipelines_created_and_saves_when_nonzero() {
+        let dir = unique_temp_dir("clean-exit-skip");
+        let path = dir.join("vk_cache.bin");
+        save_pipeline_cache_atomic_with_cap(&path, b"seed-bytes", 64).unwrap();
+
+        let zero_counter = Arc::new(AtomicU64::new(0));
+        let zero_calls = Arc::new(AtomicUsize::new(0));
+        let zero_calls_bg = Arc::clone(&zero_calls);
+        let mut skip_saver = PipelineCacheSaver::with_fetcher(
+            path.clone(),
+            move || {
+                zero_calls_bg.fetch_add(1, Ordering::Relaxed);
+                Ok(b"new-bytes".to_vec())
+            },
+            |_| {},
+        );
+        skip_saver.set_pipeline_creations(zero_counter);
+        skip_saver.save_once();
+        assert_eq!(zero_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(fs::read(&path).unwrap(), b"seed-bytes");
+
+        let nonzero_counter = Arc::new(AtomicU64::new(1));
+        let nonzero_calls = Arc::new(AtomicUsize::new(0));
+        let nonzero_calls_bg = Arc::clone(&nonzero_calls);
+        let mut save_saver = PipelineCacheSaver::with_fetcher(
+            path.clone(),
+            move || {
+                nonzero_calls_bg.fetch_add(1, Ordering::Relaxed);
+                Ok(b"updated-bytes".to_vec())
+            },
+            |_| {},
+        );
+        save_saver.set_pipeline_creations(nonzero_counter);
+        save_saver.save_once();
+        assert_eq!(nonzero_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"updated-bytes");
 
         let _ = fs::remove_dir_all(&dir);
     }

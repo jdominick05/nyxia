@@ -295,158 +295,187 @@ pub(super) fn run_session_thread(
     let logs_for_cache = Arc::clone(&logs);
     let logs_for_shader_cache = Arc::clone(&logs);
     let telemetry_for_pipeline = Arc::clone(&telemetry);
-    let shader_cache_setup = shader_cache_path.map(|sp| {
-        let (loaded, outcome) = nyxia_d3d12::ShaderCache::load_from_path(&sp);
-        telemetry_for_pipeline
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .shader_cache_load_outcome = Some(outcome);
-        let diag = format_shader_cache_load_diagnostic(outcome);
-        if std::env::var_os("NYXIA_TRACE").is_none() {
-            eprintln!("{diag}");
-        }
-        push_log(&logs_for_shader_cache, diag);
-        let cache = Arc::new(loaded);
-        let logs_for_saver = Arc::clone(&logs_for_shader_cache);
-        let saver = ShaderCacheSaver::with_warn(sp, Arc::clone(&cache), outcome, move |msg| {
-            push_log(&logs_for_saver, format!("Shader cache warning: {msg}"));
-        });
-        (cache, saver)
-    });
-    let (shader_cache, shader_cache_saver) = match shader_cache_setup {
-        Some((cache, saver)) => (Some(cache), Some(saver)),
-        None => (None, None),
-    };
     let wiring_target = native_wiring.as_ref().map(|w| Arc::clone(&w.target));
     let wiring_fallback = native_wiring.as_ref().map(|w| Arc::clone(&w.fallback_slot));
-    run_session_thread_with_init_and_shader_cache(
+    run_session_thread_with_init(
         title_path,
         entry_override,
         move || {
-            let requested_target = wiring_target
-                .as_ref()
-                .and_then(|slot| *slot.lock().unwrap_or_else(|p| p.into_inner()));
-            let (vk_ctx, active_hwnd) = match requested_target {
-                #[cfg(windows)]
-                Some(target) => {
-                    match GantryContext::new(
-                        validation,
-                        device,
-                        Some(target.to_gantry_window_target()),
-                    ) {
-                        Ok(ctx) => (ctx, target.hwnd),
-                        Err(err) => {
-                            push_log(
-                                &logs_for_cache,
-                                format!(
-                                    "Native Vulkan surface init failed ({err}); falling back to readback."
-                                ),
-                            );
+            let (host_res, shader_loaded) = std::thread::scope(|s| {
+                let sc_handle = shader_cache_path
+                    .as_deref()
+                    .map(|sp| s.spawn(move || nyxia_d3d12::ShaderCache::load_from_path(sp)));
+                let host_res = (|| -> Result<_> {
+                    let requested_target = wiring_target
+                        .as_ref()
+                        .and_then(|slot| *slot.lock().unwrap_or_else(|p| p.into_inner()));
+                    let (vk_ctx, active_hwnd) = match requested_target {
+                        #[cfg(windows)]
+                        Some(target) => {
+                            match GantryContext::new(
+                                validation,
+                                device,
+                                Some(target.to_gantry_window_target()),
+                            ) {
+                                Ok(ctx) => (ctx, target.hwnd),
+                                Err(err) => {
+                                    push_log(
+                                        &logs_for_cache,
+                                        format!(
+                                            "Native Vulkan surface init failed ({err}); falling back to readback."
+                                        ),
+                                    );
+                                    if let Some(slot) = &wiring_target {
+                                        *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                                    }
+                                    if let Some(slot) = &wiring_fallback {
+                                        *slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                                            Some(NativePresentStatus::FallbackCreateFailed);
+                                    }
+                                    let fallback_ctx = GantryContext::new(validation, device, None)
+                                        .map_err(|e| {
+                                            anyhow!("Vulkan 1.3 initialization failed: {e}")
+                                        })?;
+                                    (fallback_ctx, 0)
+                                }
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        Some(_) => {
                             if let Some(slot) = &wiring_target {
                                 *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
                             }
                             if let Some(slot) = &wiring_fallback {
                                 *slot.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some(NativePresentStatus::FallbackCreateFailed);
+                                    Some(NativePresentStatus::FallbackNoWindowTarget);
                             }
                             let fallback_ctx = GantryContext::new(validation, device, None)
                                 .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
                             (fallback_ctx, 0)
                         }
+                        None => {
+                            let ctx = GantryContext::new(validation, device, None)
+                                .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
+                            (ctx, 0)
+                        }
+                    };
+                    if let Some(cache_path) = pipeline_cache_path {
+                        let (initial_bytes, load_outcome, load_warn) =
+                            load_pipeline_cache_bytes_with_outcome(&cache_path);
+                        if let Some(warn) = load_warn {
+                            push_log(&logs_for_cache, format!("Pipeline cache warning: {warn}"));
+                        }
+                        let vk_host = Arc::new(
+                            VkHost::with_pipeline_cache(vk_ctx, &initial_bytes)
+                                .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
+                        );
+                        let renderdoc_target_guard = nyxia_d3d12::register_renderdoc_vulkan_target(
+                            extract_raw_vk_instance(&vk_host),
+                            active_hwnd,
+                        );
+                        let cache_init_status = vk_host.pipeline_cache_init_status();
+                        let cache_summary =
+                            PipelineCacheSummary::from_init_status(cache_init_status, load_outcome);
+                        let diag = format_pipeline_cache_init_diagnostic(&cache_summary);
+                        telemetry_for_pipeline
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .pipeline_cache_summary = Some(cache_summary);
+                        if std::env::var_os("NYXIA_TRACE").is_none() {
+                            eprintln!("{diag}");
+                        }
+                        push_log(&logs_for_cache, diag);
+                        let logs_for_saver = Arc::clone(&logs_for_cache);
+                        let saver = PipelineCacheSaver::for_vk_host_with_warn(
+                            cache_path,
+                            Arc::clone(&vk_host),
+                            move |msg| {
+                                push_log(&logs_for_saver, format!("Pipeline cache warning: {msg}"));
+                            },
+                        );
+                        Ok((
+                            vk_host as Arc<dyn HostGpu>,
+                            Some(saver),
+                            Some(renderdoc_target_guard),
+                        ))
+                    } else {
+                        let vk_host = Arc::new(
+                            VkHost::new(vk_ctx)
+                                .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
+                        );
+                        let renderdoc_target_guard = nyxia_d3d12::register_renderdoc_vulkan_target(
+                            extract_raw_vk_instance(&vk_host),
+                            active_hwnd,
+                        );
+                        let cache_init_status = vk_host.pipeline_cache_init_status();
+                        if cache_init_status.was_replaced_with_empty() {
+                            let cache_summary = PipelineCacheSummary::from_init_status(
+                                cache_init_status,
+                                PipelineCacheLoadOutcome::Missing,
+                            );
+                            let diag = format_pipeline_cache_init_diagnostic(&cache_summary);
+                            telemetry_for_pipeline
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .pipeline_cache_summary = Some(cache_summary);
+                            if std::env::var_os("NYXIA_TRACE").is_none() {
+                                eprintln!("{diag}");
+                            }
+                            push_log(&logs_for_cache, diag);
+                        }
+                        Ok((
+                            vk_host as Arc<dyn HostGpu>,
+                            None,
+                            Some(renderdoc_target_guard),
+                        ))
                     }
-                }
-                #[cfg(not(windows))]
-                Some(_) => {
-                    if let Some(slot) = &wiring_target {
-                        *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                    }
-                    if let Some(slot) = &wiring_fallback {
-                        *slot.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some(NativePresentStatus::FallbackNoWindowTarget);
-                    }
-                    let fallback_ctx = GantryContext::new(validation, device, None)
-                        .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
-                    (fallback_ctx, 0)
-                }
-                None => {
-                    let ctx = GantryContext::new(validation, device, None)
-                        .map_err(|e| anyhow!("Vulkan 1.3 initialization failed: {e}"))?;
-                    (ctx, 0)
-                }
-            };
-            if let Some(cache_path) = pipeline_cache_path {
-                let (initial_bytes, load_outcome, load_warn) =
-                    load_pipeline_cache_bytes_with_outcome(&cache_path);
-                if let Some(warn) = load_warn {
-                    push_log(&logs_for_cache, format!("Pipeline cache warning: {warn}"));
-                }
-                let vk_host = Arc::new(
-                    VkHost::with_pipeline_cache(vk_ctx, &initial_bytes)
-                        .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
-                );
-                let renderdoc_target_guard = nyxia_d3d12::register_renderdoc_vulkan_target(
-                    extract_raw_vk_instance(&vk_host),
-                    active_hwnd,
-                );
-                let cache_init_status = vk_host.pipeline_cache_init_status();
-                let cache_summary =
-                    PipelineCacheSummary::from_init_status(cache_init_status, load_outcome);
-                let diag = format_pipeline_cache_init_diagnostic(&cache_summary);
-                telemetry_for_pipeline
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .pipeline_cache_summary = Some(cache_summary);
-                if std::env::var_os("NYXIA_TRACE").is_none() {
-                    eprintln!("{diag}");
-                }
-                push_log(&logs_for_cache, diag);
-                let logs_for_saver = Arc::clone(&logs_for_cache);
-                let saver = PipelineCacheSaver::for_vk_host_with_warn(
-                    cache_path,
-                    Arc::clone(&vk_host),
-                    move |msg| {
-                        push_log(&logs_for_saver, format!("Pipeline cache warning: {msg}"));
-                    },
-                );
-                Ok((
-                    vk_host as Arc<dyn HostGpu>,
-                    Some(saver),
-                    Some(renderdoc_target_guard),
-                ))
-            } else {
-                let vk_host = Arc::new(
-                    VkHost::new(vk_ctx)
-                        .map_err(|e| anyhow!("Gantry VkHost creation failed: {e}"))?,
-                );
-                let renderdoc_target_guard = nyxia_d3d12::register_renderdoc_vulkan_target(
-                    extract_raw_vk_instance(&vk_host),
-                    active_hwnd,
-                );
-                let cache_init_status = vk_host.pipeline_cache_init_status();
-                if cache_init_status.was_replaced_with_empty() {
-                    let cache_summary = PipelineCacheSummary::from_init_status(
-                        cache_init_status,
-                        PipelineCacheLoadOutcome::Missing,
-                    );
-                    let diag = format_pipeline_cache_init_diagnostic(&cache_summary);
+                })();
+                let shader_loaded = sc_handle.map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        (
+                            nyxia_d3d12::ShaderCache::new(),
+                            nyxia_d3d12::ShaderDiskCacheLoadOutcome {
+                                status: nyxia_d3d12::ShaderDiskCacheLoadStatus::ReadFailed,
+                                loaded_compiled: 0,
+                                loaded_exceeded_budget: 0,
+                                loaded_failed: 0,
+                                file_bytes: 0,
+                            },
+                        )
+                    })
+                });
+                (host_res, shader_loaded)
+            });
+            let (raw_host, pipeline_cache_saver, renderdoc_target_guard) = host_res?;
+            let (shader_cache, shader_cache_saver) = match (shader_cache_path, shader_loaded) {
+                (Some(sp), Some((loaded, outcome))) => {
                     telemetry_for_pipeline
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .pipeline_cache_summary = Some(cache_summary);
+                        .shader_cache_load_outcome = Some(outcome);
+                    let diag = format_shader_cache_load_diagnostic(outcome);
                     if std::env::var_os("NYXIA_TRACE").is_none() {
                         eprintln!("{diag}");
                     }
-                    push_log(&logs_for_cache, diag);
+                    push_log(&logs_for_shader_cache, diag);
+                    let cache = Arc::new(loaded);
+                    let logs_for_saver = Arc::clone(&logs_for_shader_cache);
+                    let saver =
+                        ShaderCacheSaver::with_warn(sp, Arc::clone(&cache), outcome, move |msg| {
+                            push_log(&logs_for_saver, format!("Shader cache warning: {msg}"));
+                        });
+                    (Some(cache), Some(saver))
                 }
-                Ok((
-                    vk_host as Arc<dyn HostGpu>,
-                    None,
-                    Some(renderdoc_target_guard),
-                ))
-            }
+                _ => (None, None),
+            };
+            Ok(SessionHostInit {
+                raw_host,
+                pipeline_cache_saver,
+                shader_cache,
+                shader_cache_saver,
+                renderdoc_target_guard,
+            })
         },
-        shader_cache,
-        shader_cache_saver,
         save_dir,
         native_wiring,
         frame_sink,
@@ -460,6 +489,14 @@ pub(super) fn run_session_thread(
         cache_savers,
         telemetry,
     );
+}
+
+struct SessionHostInit {
+    raw_host: Arc<dyn HostGpu>,
+    pipeline_cache_saver: Option<PipelineCacheSaver>,
+    shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
+    shader_cache_saver: Option<ShaderCacheSaver>,
+    renderdoc_target_guard: Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
 }
 
 #[cfg(test)]
@@ -478,12 +515,18 @@ pub(super) fn run_session_with_host(
     let shader_cache_slot = Arc::new(Mutex::new(None));
     let cache_savers = CacheSaverSlots::new();
     let telemetry = Arc::new(Mutex::new(LaunchSessionTelemetry::default()));
-    run_session_thread_with_init_and_shader_cache(
+    run_session_thread_with_init(
         title_path,
         None,
-        move || Ok((raw_host, None, None)),
-        None,
-        None,
+        move || {
+            Ok(SessionHostInit {
+                raw_host,
+                pipeline_cache_saver: None,
+                shader_cache: None,
+                shader_cache_saver: None,
+                renderdoc_target_guard: None,
+            })
+        },
         None,
         None,
         frame_sink,
@@ -500,12 +543,10 @@ pub(super) fn run_session_with_host(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_session_thread_with_init_and_shader_cache<F>(
+fn run_session_thread_with_init<F>(
     title_path: Option<PathBuf>,
     entry_override: Option<String>,
     init_host: F,
-    shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
-    shader_cache_saver: Option<ShaderCacheSaver>,
     save_dir: Option<PathBuf>,
     native_wiring: Option<NativePresentWiring>,
     frame_sink: Arc<FrameSink>,
@@ -519,19 +560,13 @@ fn run_session_thread_with_init_and_shader_cache<F>(
     cache_savers: Arc<CacheSaverSlots>,
     telemetry: Arc<Mutex<LaunchSessionTelemetry>>,
 ) where
-    F: FnOnce() -> Result<(
-        Arc<dyn HostGpu>,
-        Option<PipelineCacheSaver>,
-        Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
-    )>,
+    F: FnOnce() -> Result<SessionHostInit>,
 {
     let baseline = validation_errors();
     let res = run_session_inner(
         title_path,
         entry_override,
         init_host,
-        shader_cache,
-        shader_cache_saver,
         save_dir,
         native_wiring,
         &frame_sink,
@@ -617,8 +652,6 @@ fn run_session_inner<F>(
     title_path: Option<PathBuf>,
     entry_override: Option<String>,
     init_host: F,
-    shader_cache: Option<Arc<nyxia_d3d12::ShaderCache>>,
-    shader_cache_saver: Option<ShaderCacheSaver>,
     save_dir: Option<PathBuf>,
     native_wiring: Option<NativePresentWiring>,
     frame_sink: &Arc<FrameSink>,
@@ -632,11 +665,7 @@ fn run_session_inner<F>(
     telemetry: &Arc<Mutex<LaunchSessionTelemetry>>,
 ) -> Result<()>
 where
-    F: FnOnce() -> Result<(
-        Arc<dyn HostGpu>,
-        Option<PipelineCacheSaver>,
-        Option<nyxia_d3d12::RenderDocVulkanTargetGuard>,
-    )>,
+    F: FnOnce() -> Result<SessionHostInit>,
 {
     let is_homebrew = title_path.is_none();
     let _temp_guard: Option<TempDir>;
@@ -706,7 +735,13 @@ where
     nyxia_d3d12::set_com_vtable_slot_wrapper(nyxia_hle::tls_bridge::wrap_host_thunk);
 
     push_log(logs, "Initializing GPU host...");
-    let (raw_host, pipeline_cache_saver, renderdoc_target_guard) = init_host()?;
+    let SessionHostInit {
+        raw_host,
+        pipeline_cache_saver,
+        shader_cache,
+        shader_cache_saver,
+        renderdoc_target_guard,
+    } = init_host()?;
     telemetry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -714,7 +749,8 @@ where
     let session_host = Arc::new(SessionHostGpu::new(raw_host));
     // Populate shared cache savers BEFORE publishing `session_host_slot` so any `stop()` that
     // observes the host also observes both savers.
-    if let Some(saver) = pipeline_cache_saver {
+    if let Some(mut saver) = pipeline_cache_saver {
+        saver.set_pipeline_creations(session_host.pipeline_creations_counter());
         cache_savers.set_pipeline(saver);
     }
     if let Some(saver) = shader_cache_saver {

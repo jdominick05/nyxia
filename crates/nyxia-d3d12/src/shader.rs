@@ -1366,8 +1366,10 @@ impl LeaderGuard<'_> {
                 .get(&self.key)
                 .is_none_or(|e| matches!(e, CachedShaderEntry::ExceededBudget { .. }))
             {
+                let delta_entry = new_entry.clone();
                 guard.insert(self.key, new_entry.clone());
-                self.cache.dirty_gen.fetch_add(1, Ordering::AcqRel);
+                let generation = self.cache.dirty_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                self.cache.push_delta(generation, self.key, delta_entry);
             }
             let out = match guard.get(&self.key) {
                 Some(CachedShaderEntry::Compiled {
@@ -1446,8 +1448,11 @@ impl LeaderGuard<'_> {
                 }
             };
             if should_store {
-                guard.insert(self.key, CachedShaderEntry::ExceededBudget { word_count });
-                self.cache.dirty_gen.fetch_add(1, Ordering::AcqRel);
+                let entry = CachedShaderEntry::ExceededBudget { word_count };
+                let delta_entry = entry.clone();
+                guard.insert(self.key, entry);
+                let generation = self.cache.dirty_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                self.cache.push_delta(generation, self.key, delta_entry);
             }
             drop(guard);
             in_flight.remove(&self.in_flight_key);
@@ -1501,8 +1506,10 @@ impl LeaderGuard<'_> {
                 .get(&self.key)
                 .is_none_or(|existing| matches!(existing, CachedShaderEntry::ExceededBudget { .. }))
             {
+                let delta_entry = entry.clone();
                 guard.insert(self.key, entry);
-                self.cache.dirty_gen.fetch_add(1, Ordering::AcqRel);
+                let generation = self.cache.dirty_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                self.cache.push_delta(generation, self.key, delta_entry);
             }
             drop(guard);
             in_flight.remove(&self.in_flight_key);
@@ -1530,13 +1537,29 @@ impl Drop for LeaderGuard<'_> {
     }
 }
 
+/// Persistent base/WAL file linkage tracked by [`ShaderCache`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WalFileState {
+    /// `base_generation` of the v4 base file on disk (`0` when no v4 base exists yet,
+    /// e.g. fresh cache or loaded from a legacy v3 file pending migration).
+    pub(crate) base_generation: u64,
+    /// Byte length of the valid prefix of `<path>.wal` observed at load or last append.
+    pub(crate) wal_valid_len: u64,
+    /// `true` if `<path>.wal` has a truncated, corrupt, or stale tail past `wal_valid_len`
+    /// that must be truncated before the next append.
+    pub(crate) wal_needs_truncate: bool,
+}
+
 /// In-memory BLAKE3-keyed cache of compiled SPIR-V modules and deterministic rejections.
 ///
-/// Lock ordering invariant: `self.in_flight` is always acquired before `self.modules`.
-/// Neither lock is held while running shader translation or waiting on `InFlightSlot::outcome`.
+/// Lock ordering invariant: `self.in_flight` -> `self.modules` -> `self.delta_queue`.
+/// Neither lock is held while running shader translation, disk I/O, or waiting on
+/// `InFlightSlot::outcome`.
 pub struct ShaderCache {
     modules: RwLock<HashMap<ShaderCacheKey, CachedShaderEntry>>,
     in_flight: Mutex<HashMap<InFlightKey, Arc<InFlightSlot>>>,
+    delta_queue: Mutex<Vec<(u64, ShaderCacheKey, CachedShaderEntry)>>,
+    wal_state: Mutex<WalFileState>,
     hits: AtomicU64,
     misses: AtomicU64,
     negative_hits: AtomicU64,
@@ -1560,6 +1583,8 @@ impl ShaderCache {
         Self {
             modules: RwLock::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
+            delta_queue: Mutex::new(Vec::new()),
+            wal_state: Mutex::new(WalFileState::default()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             negative_hits: AtomicU64::new(0),
@@ -1572,15 +1597,34 @@ impl ShaderCache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_loaded_entries(
         map: HashMap<ShaderCacheKey, CachedShaderEntry>,
         loaded_compiled: u64,
         loaded_exceeded_budget: u64,
         loaded_failed: u64,
     ) -> Self {
+        Self::from_loaded_entries_with_wal(
+            map,
+            loaded_compiled,
+            loaded_exceeded_budget,
+            loaded_failed,
+            WalFileState::default(),
+        )
+    }
+
+    pub(crate) fn from_loaded_entries_with_wal(
+        map: HashMap<ShaderCacheKey, CachedShaderEntry>,
+        loaded_compiled: u64,
+        loaded_exceeded_budget: u64,
+        loaded_failed: u64,
+        wal_state: WalFileState,
+    ) -> Self {
         Self {
             modules: RwLock::new(map),
             in_flight: Mutex::new(HashMap::new()),
+            delta_queue: Mutex::new(Vec::new()),
+            wal_state: Mutex::new(wal_state),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             negative_hits: AtomicU64::new(0),
@@ -1593,8 +1637,9 @@ impl ShaderCache {
         }
     }
 
-    /// Load a persistent [`ShaderCache`] from `path`, falling back cleanly to an empty cache
-    /// on missing, corrupt, version-mismatched, fingerprint-mismatched, or checksum-mismatched files.
+    /// Load a persistent [`ShaderCache`] from `path` (plus any valid sibling `.wal`), falling
+    /// back cleanly to an empty cache on missing, corrupt, version-mismatched,
+    /// fingerprint-mismatched, or checksum-mismatched base files.
     #[must_use]
     pub fn load_from_path(
         path: &Path,
@@ -1602,12 +1647,22 @@ impl ShaderCache {
         crate::shader_disk_cache::load_shader_cache_from_path(path)
     }
 
-    /// Atomically persist this cache to `path` if dirty (new entries added since load/save).
+    /// Atomically persist this cache as a full chunked v4 base file at `path` if dirty.
     pub fn save_to_path(
         &self,
         path: &Path,
     ) -> std::io::Result<crate::shader_disk_cache::ShaderDiskCacheSaveOutcome> {
         crate::shader_disk_cache::save_shader_cache_to_path(self, path)
+    }
+
+    /// Persist pending cache deltas incrementally to `<path>.wal`, compacting into a fresh
+    /// chunked v4 base file only when no matching v4 base exists or the WAL reaches the
+    /// compaction threshold.
+    pub fn checkpoint_to_path(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<crate::shader_disk_cache::ShaderDiskCacheSaveOutcome> {
+        crate::shader_disk_cache::checkpoint_shader_cache_to_path(self, path)
     }
 
     /// Number of distinct entries (compiled + negative) currently cached.
@@ -1627,6 +1682,36 @@ impl ShaderCache {
 
     pub(crate) fn mark_saved(&self, generation: u64) {
         self.saved_gen.fetch_max(generation, Ordering::AcqRel);
+    }
+
+    fn push_delta(&self, generation: u64, key: ShaderCacheKey, entry: CachedShaderEntry) {
+        self.delta_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((generation, key, entry));
+    }
+
+    pub(crate) fn snapshot_deltas(&self) -> (u64, Vec<(ShaderCacheKey, CachedShaderEntry)>) {
+        let guard = self.delta_queue.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_empty() {
+            return (0, Vec::new());
+        }
+        let max_gen = guard.last().map_or(0, |(g, _, _)| *g);
+        let items = guard.iter().map(|(_, k, e)| (*k, e.clone())).collect();
+        (max_gen, items)
+    }
+
+    pub(crate) fn drain_deltas_up_to(&self, generation: u64) {
+        let mut guard = self.delta_queue.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|(g, _, _)| *g > generation);
+    }
+
+    pub(crate) fn wal_state(&self) -> WalFileState {
+        *self.wal_state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn set_wal_state(&self, state: WalFileState) {
+        *self.wal_state.lock().unwrap_or_else(|p| p.into_inner()) = state;
     }
 
     pub(crate) fn snapshot_entries_with_gen(
