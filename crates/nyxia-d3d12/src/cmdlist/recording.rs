@@ -917,10 +917,12 @@ pub(super) struct Recording {
     /// so stale bounds are never replayed. Replayed on graphics-segment creation and render-pass
     /// open when `host.features().depth_bounds` is enabled, and cleared on `Reset`/`ClearState`.
     ///
-    /// Residual limitation: graphics PSO streams whose `DEPTH_STENCIL1` sets
-    /// `depth_bounds_test_enable != 0` are still rejected as `unsupported_depth_bounds` in
-    /// `device::pipelines`, so end-to-end depth-bounds clipping (including fail-all blanking for
-    /// inverted ranges) awaits that follow-up PSO work.
+    /// Graphics PSO streams whose `DEPTH_STENCIL1` sets `depth_bounds_test_enable != 0` enable
+    /// `DepthState::depth_bounds_test` when `host.features().depth_bounds` is enabled and a valid
+    /// depth format is attached; otherwise stream creation fails closed with `E_NOTIMPL`.
+    ///
+    /// Residual limitation: inverted post-conversion ranges (`min > max`) still clear this field
+    /// rather than performing fail-all draw blanking, because Gantry refuses `min > max`.
     pub(super) depth_bounds: Option<(f32, f32)>,
     pub(super) vertex_buffers: Vec<(u32, Vec<VertexBufferView>)>,
     pub(super) guest_vertex_buffers: BTreeMap<u32, (VertexBufferView, D3D12_VERTEX_BUFFER_VIEW)>,

@@ -328,6 +328,10 @@ pub(crate) fn milestones_summary_from_snapshot(
         inline_va_draws_skipped: snapshot.inline_va_draws_skipped,
         unbounded_psb_bitcast_dispatches_skipped: snapshot.unbounded_psb_bitcast_dispatches_skipped,
         unbounded_psb_bitcast_draws_skipped: snapshot.unbounded_psb_bitcast_draws_skipped,
+        pso_stream_rejects: snapshot.pso_stream_rejects,
+        pso_stream_rejects_mesh_stage: snapshot.pso_stream_rejects_mesh_stage,
+        pso_stream_rejects_depth_bounds: snapshot.pso_stream_rejects_depth_bounds,
+        pso_stream_rejects_missing_ps: snapshot.pso_stream_rejects_missing_ps,
     }
 }
 

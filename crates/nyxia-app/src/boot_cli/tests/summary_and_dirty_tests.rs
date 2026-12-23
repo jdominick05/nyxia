@@ -1321,3 +1321,19 @@ fn wave67_delta_guards_finalize_on_drop_and_noop_when_baseline_none() {
         }
     );
 }
+
+#[test]
+fn milestones_summary_from_snapshot_propagates_stream_reject_counters() {
+    let snap = nyxia_d3d12::trace::GpuExecutionMilestonesSnapshot {
+        pso_stream_rejects: 11,
+        pso_stream_rejects_mesh_stage: 3,
+        pso_stream_rejects_depth_bounds: 2,
+        pso_stream_rejects_missing_ps: 4,
+        ..Default::default()
+    };
+    let summary = milestones_summary_from_snapshot(snap);
+    assert_eq!(summary.pso_stream_rejects, 11);
+    assert_eq!(summary.pso_stream_rejects_mesh_stage, 3);
+    assert_eq!(summary.pso_stream_rejects_depth_bounds, 2);
+    assert_eq!(summary.pso_stream_rejects_missing_ps, 4);
+}

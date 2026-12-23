@@ -1094,11 +1094,13 @@ nyxia_guest_fn! {
 ///   stale previously-persisted bounds from being retained or replayed) without calling `HostGpu`
 ///   or latching `rec.last_error`.
 ///
-/// Residual limitation: pipelines whose `DEPTH_STENCIL1` stream subobject sets
-/// `depth_bounds_test_enable != 0` are still rejected as `unsupported_depth_bounds` in
-/// `device::pipelines`, and Gantry's `set_depth_bounds` takes effect only when the bound pipeline
-/// enables the depth-bounds test; end-to-end depth-bounds clipping (including fail-all draw
-/// blanking for inverted ranges) awaits that follow-up PSO work.
+/// Graphics PSO streams whose `DEPTH_STENCIL1` subobject sets `depth_bounds_test_enable != 0`
+/// enable `DepthState::depth_bounds_test` when `host.features().depth_bounds` is enabled and a
+/// valid depth format is attached; otherwise stream creation fails closed with `E_NOTIMPL`.
+///
+/// Residual limitation: inverted post-conversion ranges (`min > max`) still clear
+/// `Recording::depth_bounds = None` rather than performing fail-all draw blanking, because Gantry
+/// refuses `min > max`.
 pub(super) unsafe extern "win64" fn xbox_cmdlist_ext_slot_70(
     this: *mut c_void,
     min_depth: f32,

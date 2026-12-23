@@ -190,6 +190,18 @@ pub(crate) struct BootGpuMilestonesSummary {
     /// cleanly skipped by the Xbox guard.
     #[serde(default)]
     pub(crate) unbounded_psb_bitcast_draws_skipped: u64,
+    /// Total `CreatePipelineState` / graphics PSO stream rejections recorded (always-on).
+    #[serde(default)]
+    pub(crate) pso_stream_rejects: u64,
+    /// `CreatePipelineState` rejections for non-empty `AS`/`MS` mesh-stage subobjects (`24`/`25`).
+    #[serde(default)]
+    pub(crate) pso_stream_rejects_mesh_stage: u64,
+    /// `CreatePipelineState` rejections for `unsupported_depth_bounds`.
+    #[serde(default)]
+    pub(crate) pso_stream_rejects_depth_bounds: u64,
+    /// `CreatePipelineState` / graphics PSO rejections for `missing_ps`.
+    #[serde(default)]
+    pub(crate) pso_stream_rejects_missing_ps: u64,
 }
 
 /// Live, peak, and cumulative lifecycle counters for a single host resource kind.
@@ -1573,6 +1585,10 @@ mod tests {
                     "inline_va_dispatches_skipped",
                     "inline_va_draws_skipped",
                     "presented_frames",
+                    "pso_stream_rejects",
+                    "pso_stream_rejects_depth_bounds",
+                    "pso_stream_rejects_mesh_stage",
+                    "pso_stream_rejects_missing_ps",
                     "render_target_clears",
                     "successful_compute_psos",
                     "successful_graphics_psos",
@@ -1772,6 +1788,10 @@ mod tests {
             inline_va_draws_skipped: 20,
             unbounded_psb_bitcast_dispatches_skipped: 21,
             unbounded_psb_bitcast_draws_skipped: 22,
+            pso_stream_rejects: 23,
+            pso_stream_rejects_mesh_stage: 24,
+            pso_stream_rejects_depth_bounds: 25,
+            pso_stream_rejects_missing_ps: 26,
         };
         let rich_json = render_boot_summary_json(&rich).unwrap();
         let rich_decoded: BootProbeSummary = serde_json::from_str(&rich_json).unwrap();

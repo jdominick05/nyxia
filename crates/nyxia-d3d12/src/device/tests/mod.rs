@@ -12608,7 +12608,8 @@ fn parse_pipeline_state_stream_records_reject_reasons() {
     assert_eq!(t.reject_reason, Some("unknown_subobject"));
     assert_eq!(t.reject_subobj, Some(23));
 
-    // Unsupported DEPTH_STENCIL1 with depth_bounds_test_enable != 0.
+    // DEPTH_STENCIL1 with depth_bounds_test_enable != 0 now parses and defers host/DSV gating
+    // to `create_pipeline_state_inner`.
     let mut ds1 = D3D12_DEPTH_STENCIL_DESC1::default();
     ds1.depth_bounds_test_enable = 1;
     let mut bounds_stream = Vec::new();
@@ -12634,14 +12635,12 @@ fn parse_pipeline_state_stream_records_reject_reasons() {
             &mut t,
         )
     }
-    .expect("parses with saw_unsupported");
-    assert!(parsed.saw_unsupported);
+    .expect("parses DS1 prefix and defers depth-bounds gate");
+    assert!(!parsed.saw_unsupported);
+    assert!(parsed.depth_bounds_test);
     assert!(t.ds1_bounds);
-    assert_eq!(t.reject_reason, Some("unsupported_depth_bounds"));
-    assert_eq!(
-        t.reject_subobj,
-        Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)
-    );
+    assert_eq!(t.reject_reason, None);
+    assert_eq!(t.reject_subobj, None);
 
     // Unsupported IB_STRIP_CUT_VALUE.
     let mut ib_stream = Vec::new();

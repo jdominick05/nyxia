@@ -144,7 +144,8 @@ pub struct D3D12_DEPTH_STENCIL_DESC1 {
     pub front_face: D3D12_DEPTH_STENCILOP_DESC,
     /// Back face stencil op.
     pub back_face: D3D12_DEPTH_STENCILOP_DESC,
-    /// Depth bounds test enable (`0` = disabled; non-zero unsupported).
+    /// Depth bounds test enable (`0` = disabled; non-zero requires host `depth_bounds` support
+    /// and a valid depth attachment format).
     pub depth_bounds_test_enable: i32,
 }
 

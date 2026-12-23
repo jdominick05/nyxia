@@ -756,10 +756,13 @@ pub(super) fn emit_pso_stream_reject_with(
     emit(format_pso_stream_reject_trace(detail));
 }
 
-/// Emit one `pso_stream_reject` trace line, deduplicated up to 64 unique signatures.
+/// Record always-on stream rejection counters and emit one `pso_stream_reject` trace line,
+/// deduplicated up to 64 unique signatures.
 ///
-/// The disabled path returns before formatting, touching locks, or allocating.
+/// Always increments the milestone counters before checking `NYXIA_TRACE_D3D12`; when tracing is
+/// disabled, returns immediately afterward without formatting, touching locks, or allocating.
 pub(crate) fn trace_pso_stream_reject(detail: &PsoStreamRejectDetail) {
+    super::record_pso_stream_reject(detail.reason, detail.subobject_type);
     if !d3d12_trace_enabled() {
         return;
     }

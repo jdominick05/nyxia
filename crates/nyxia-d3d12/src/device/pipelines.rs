@@ -10,7 +10,7 @@ use crate::pipeline::{
     new_graphics_pipeline_with_root_params, new_unavailable_pipeline,
     parse_compute_spirv_meta_with_roots,
 };
-use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, new_root_signature};
+use crate::root_sig::{ID3D12RootSignature, NyrsRootSignature, RootParamMeta, new_root_signature};
 use crate::shader::{InlineStaticSampler, ShaderCompileOptions};
 use crate::trace::{
     PsoDiagEvent, PsoFailureCategory, PsoHostErrDetail, PsoStreamRejectDetail, PsoTraceStage,
@@ -542,27 +542,182 @@ fn trace_graphics_pso_validation_failure(
     ps_cache_hit: bool,
     error: &'static str,
 ) {
-    if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us) {
+    if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
         let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-        for event in graphics_pso_validation_failure_events(
-            ord,
-            vs_us,
-            vs_cache_hit,
-            ps_us,
-            ps_cache_hit,
-            error,
-            ok_count,
-        ) {
-            trace_pso_diag(event);
+        if let Some(ps_us) = ps_duration_us {
+            for event in graphics_pso_validation_failure_events(
+                ord,
+                vs_us,
+                vs_cache_hit,
+                ps_us,
+                ps_cache_hit,
+                error,
+                ok_count,
+            ) {
+                trace_pso_diag(event);
+            }
+        } else {
+            trace_pso_diag(PsoDiagEvent {
+                ordinal: ord,
+                stage: PsoTraceStage::Vertex,
+                duration_us: vs_us,
+                cache_hit: vs_cache_hit,
+                category: PsoFailureCategory::InvalidDescriptor,
+                error,
+                ok_count,
+            });
         }
     }
+}
+
+/// Returns `true` when `dsv_format` is non-`UNKNOWN` and maps to a valid Gantry depth format.
+fn is_valid_depth_dsv_format(dsv_format: DXGI_FORMAT) -> bool {
+    dsv_format != DXGI_FORMAT_UNKNOWN && dxgi_to_format(dsv_format).is_some_and(Format::is_depth)
+}
+
+/// Synthesize a minimal valid Vulkan SPIR-V 1.3 fragment shader module with zero outputs
+/// (`OpExecutionMode OriginUpperLeft`) and a `PushConstant` block matching `rs_meta` (plus the
+/// optional sampler-table `uvec2`) for depth-only graphics pipelines with an absent/empty PS.
+pub(super) fn synthesize_empty_fragment_spirv(
+    rs_meta: &NyrsRootSignature,
+    has_sampler_table: bool,
+) -> Vec<u32> {
+    #[derive(Clone, Copy)]
+    enum PushMember {
+        U32,
+        UVec2,
+        UVec4,
+    }
+
+    const SPIRV_MAGIC: u32 = 0x0723_0203;
+    const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
+    const CAP_SHADER: u32 = 1;
+    const ADDR_LOGICAL: u32 = 0;
+    const MEM_GLSL450: u32 = 1;
+    const EXEC_MODEL_FRAGMENT: u32 = 4;
+    const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+    const DECOR_BLOCK: u32 = 2;
+    const DECOR_OFFSET: u32 = 35;
+    const STORAGE_PUSH_CONSTANT: u32 = 9;
+
+    const fn op(opcode: u32, word_count: u32) -> u32 {
+        (word_count << 16) | opcode
+    }
+
+    let align_up = |v: u32, a: u32| -> u32 { v.div_ceil(a) * a };
+    let mut members: Vec<(u32, PushMember)> = Vec::new();
+    let mut at: u32 = 0;
+    for param in &rs_meta.parameters {
+        match param {
+            RootParamMeta::Constants { dword_count, .. } => {
+                for i in 0..*dword_count {
+                    members.push((4 * (at + i), PushMember::U32));
+                }
+                at += *dword_count;
+            }
+            RootParamMeta::Cbv { .. }
+            | RootParamMeta::Srv { .. }
+            | RootParamMeta::Uav { .. }
+            | RootParamMeta::ResourceHeap
+            | RootParamMeta::SamplerHeap => {
+                at = align_up(at, 4);
+                members.push((4 * at, PushMember::UVec4));
+                at += 4;
+            }
+            RootParamMeta::Table { ranges, .. } => {
+                if !ranges.is_empty() {
+                    at = align_up(at, 2);
+                    members.push((4 * at, PushMember::UVec2));
+                    at += 2;
+                }
+            }
+        }
+    }
+    if has_sampler_table {
+        at = align_up(at, 2);
+        members.push((4 * at, PushMember::UVec2));
+    }
+    if members.is_empty() {
+        members.push((0, PushMember::U32));
+    }
+
+    let needs_uvec2 = members.iter().any(|(_, m)| matches!(m, PushMember::UVec2));
+    let needs_uvec4 = members.iter().any(|(_, m)| matches!(m, PushMember::UVec4));
+
+    let mut next_id = 1u32;
+    let alloc = |counter: &mut u32| {
+        let id = *counter;
+        *counter += 1;
+        id
+    };
+    let void_id = alloc(&mut next_id);
+    let fn_void_id = alloc(&mut next_id);
+    let u32_id = alloc(&mut next_id);
+    let uvec2_id = needs_uvec2.then(|| alloc(&mut next_id));
+    let uvec4_id = needs_uvec4.then(|| alloc(&mut next_id));
+    let pc_struct_id = alloc(&mut next_id);
+    let pc_ptr_id = alloc(&mut next_id);
+    let pc_var_id = alloc(&mut next_id);
+    let main_id = alloc(&mut next_id);
+    let entry_id = alloc(&mut next_id);
+
+    let mut words = Vec::with_capacity(64 + members.len() * 6);
+    // Header.
+    words.extend_from_slice(&[SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, next_id, 0]);
+    // OpCapability Shader.
+    words.extend_from_slice(&[op(17, 2), CAP_SHADER]);
+    // OpMemoryModel Logical GLSL450.
+    words.extend_from_slice(&[op(14, 3), ADDR_LOGICAL, MEM_GLSL450]);
+    // OpEntryPoint Fragment %main "main".
+    words.extend_from_slice(&[
+        op(15, 5),
+        EXEC_MODEL_FRAGMENT,
+        main_id,
+        u32::from_le_bytes(*b"main"),
+        0,
+    ]);
+    // OpExecutionMode %main OriginUpperLeft.
+    words.extend_from_slice(&[op(16, 3), main_id, EXEC_MODE_ORIGIN_UPPER_LEFT]);
+    // Annotations.
+    words.extend_from_slice(&[op(71, 3), pc_struct_id, DECOR_BLOCK]);
+    for (idx, &(byte_off, _)) in members.iter().enumerate() {
+        words.extend_from_slice(&[op(72, 5), pc_struct_id, idx as u32, DECOR_OFFSET, byte_off]);
+    }
+    // Types and global PushConstant variable.
+    words.extend_from_slice(&[op(19, 2), void_id]);
+    words.extend_from_slice(&[op(33, 3), fn_void_id, void_id]);
+    words.extend_from_slice(&[op(21, 4), u32_id, 32, 0]);
+    if let Some(id) = uvec2_id {
+        words.extend_from_slice(&[op(23, 4), id, u32_id, 2]);
+    }
+    if let Some(id) = uvec4_id {
+        words.extend_from_slice(&[op(23, 4), id, u32_id, 4]);
+    }
+    words.push(op(30, (2 + members.len()) as u32));
+    words.push(pc_struct_id);
+    for &(_, member) in &members {
+        let ty_id = match member {
+            PushMember::U32 => u32_id,
+            PushMember::UVec2 => uvec2_id.unwrap(),
+            PushMember::UVec4 => uvec4_id.unwrap(),
+        };
+        words.push(ty_id);
+    }
+    words.extend_from_slice(&[op(32, 4), pc_ptr_id, STORAGE_PUSH_CONSTANT, pc_struct_id]);
+    words.extend_from_slice(&[op(59, 4), pc_ptr_id, pc_var_id, STORAGE_PUSH_CONSTANT]);
+    // Entry point body: void main() {}
+    words.extend_from_slice(&[op(54, 5), void_id, main_id, 0, fn_void_id]);
+    words.extend_from_slice(&[op(248, 2), entry_id]);
+    words.push(op(253, 1));
+    words.push(op(56, 1));
+    words
 }
 
 /// Normalize a translated D3D12 [`DepthState`] against the pipeline's depth attachment format.
 ///
 /// Per D3D12 pipeline semantics:
 /// - With no depth/stencil attachment (`None` / `DXGI_FORMAT_UNKNOWN`), depth testing, depth
-///   writes, and stencil testing are all inactive.
+///   writes, depth-bounds testing, and stencil testing are all inactive.
 /// - With a depth-only attachment (`!format.has_stencil()`), stencil testing is inactive.
 /// - With a combined depth/stencil attachment (`format.has_stencil()`), the state is preserved.
 pub(crate) fn sanitize_d3d12_depth_state(
@@ -574,6 +729,7 @@ pub(crate) fn sanitize_d3d12_depth_state(
             depth.test = false;
             depth.write = false;
             depth.stencil = None;
+            depth.depth_bounds_test = false;
         }
         Some(fmt) if !fmt.has_stencil() => {
             depth.stencil = None;
@@ -752,7 +908,9 @@ pub(super) unsafe fn create_graphics_pipeline_state_object_with_budget(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     max_spirv_words: usize,
 ) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
-    unsafe { create_graphics_pipeline_state_object_with_budget_slot(dev, d, max_spirv_words, 10) }
+    unsafe {
+        create_graphics_pipeline_state_object_with_budget_slot(dev, d, max_spirv_words, 10, false)
+    }
 }
 
 unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
@@ -760,6 +918,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     max_spirv_words: usize,
     slot: u32,
+    depth_bounds_test: bool,
 ) -> Result<ComPtr<ID3D12PipelineState>, HRESULT> {
     if d.vs.shader_bytecode.is_null() || d.vs.byte_length == 0 {
         trace_pso_stream_reject(&PsoStreamRejectDetail {
@@ -767,7 +926,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             reason: "missing_vs",
             subobject_type: None,
             mask: 0,
-            ds1_bounds: false,
+            ds1_bounds: depth_bounds_test,
             ib_cut: 0,
             rts_count: d.num_render_targets,
             rejected_topo: None,
@@ -775,13 +934,28 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         });
         return Err(E_INVALIDARG);
     }
-    if d.ps.shader_bytecode.is_null() || d.ps.byte_length == 0 {
+    if d.ps.shader_bytecode.is_null() && d.ps.byte_length != 0 {
+        trace_pso_stream_reject(&PsoStreamRejectDetail {
+            slot,
+            reason: "invalid_desc",
+            subobject_type: None,
+            mask: 0,
+            ds1_bounds: depth_bounds_test,
+            ib_cut: 0,
+            rts_count: d.num_render_targets,
+            rejected_topo: None,
+            hr: E_INVALIDARG,
+        });
+        return Err(E_INVALIDARG);
+    }
+    let ps_absent = d.ps.shader_bytecode.is_null() || d.ps.byte_length == 0;
+    if ps_absent && (!is_valid_depth_dsv_format(d.dsv_format) || d.num_render_targets > 0) {
         trace_pso_stream_reject(&PsoStreamRejectDetail {
             slot,
             reason: "missing_ps",
             subobject_type: None,
             mask: 0,
-            ds1_bounds: false,
+            ds1_bounds: depth_bounds_test,
             ib_cut: 0,
             rts_count: d.num_render_targets,
             rejected_topo: None,
@@ -796,7 +970,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             reason: "invalid_desc",
             subobject_type: None,
             mask: 0,
-            ds1_bounds: false,
+            ds1_bounds: depth_bounds_test,
             ib_cut: 0,
             rts_count: d.num_render_targets,
             rejected_topo: None,
@@ -807,84 +981,98 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     // SAFETY: Caller passes valid VS bytecode slice.
     let vs_bytes =
         unsafe { std::slice::from_raw_parts(d.vs.shader_bytecode as *const u8, d.vs.byte_length) };
-    // SAFETY: Caller passes valid PS bytecode slice.
-    let ps_bytes =
-        unsafe { std::slice::from_raw_parts(d.ps.shader_bytecode as *const u8, d.ps.byte_length) };
+    // SAFETY: When `!ps_absent`, caller passes valid non-empty PS bytecode slice.
+    let ps_bytes = (!ps_absent).then(|| unsafe {
+        std::slice::from_raw_parts(d.ps.shader_bytecode as *const u8, d.ps.byte_length)
+    });
     let rs_meta = NyrsRootSignature {
         parameters: rs.state.parameters.clone(),
         static_samplers: rs.state.static_samplers.clone(),
     };
     let trace_on = d3d12_trace_enabled();
     let ordinal = (trace_on || crate::frame_inspect::is_enabled()).then(next_pso_ordinal);
-    // Compile PS first so VS receives exact `force_sampler_table` and a
+    // Compile PS first (when present) so VS receives exact `force_sampler_table` and a
     // non-overlapping `inline_sampler_base_offset`; if PS had no sampler table
     // and VS discovers inline samplers, recompile PS with `force_sampler_table = true`
     // so both stages emit strictly identical push-constant blocks.
-    let ps_started = trace_on.then(std::time::Instant::now);
-    let mut ps_compiled = match dev
-        .state
-        .shader_cache
-        .get_or_compile_with_root_options_and_budget(
-            ps_bytes,
-            ShaderStage::Fragment,
-            Some(&rs_meta),
-            ShaderCompileOptions::default(),
-            max_spirv_words,
-        ) {
-        Ok(res) => res,
-        Err(err) => {
-            let (category, error) = classify_shader_bridge_error(&err);
-            if let (Some(ord), Some(t0)) = (ordinal, ps_started) {
+    let mut ps_compiled = None;
+    let mut ps_duration_us = None;
+    let mut ps_cache_hit = false;
+    if let Some(ps_bytes) = ps_bytes {
+        let ps_started = trace_on.then(std::time::Instant::now);
+        let compiled = match dev
+            .state
+            .shader_cache
+            .get_or_compile_with_root_options_and_budget(
+                ps_bytes,
+                ShaderStage::Fragment,
+                Some(&rs_meta),
+                ShaderCompileOptions::default(),
+                max_spirv_words,
+            ) {
+            Ok(res) => res,
+            Err(err) => {
+                let (category, error) = classify_shader_bridge_error(&err);
+                if let (Some(ord), Some(t0)) = (ordinal, ps_started) {
+                    let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
+                    let ps_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    trace_pso_diag(PsoDiagEvent {
+                        ordinal: ord,
+                        stage: PsoTraceStage::Pixel,
+                        duration_us: ps_us,
+                        cache_hit: false,
+                        category,
+                        error,
+                        ok_count,
+                    });
+                }
+                return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, error);
+            }
+        };
+        ps_duration_us =
+            ps_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        ps_cache_hit = compiled.cache_hit;
+        let ps_exceeded = compiled.exceeded_budget_words.or_else(|| {
+            exceeds_host_spirv_word_budget(compiled.words.len(), max_spirv_words)
+                .then_some(compiled.words.len())
+        });
+        if let Some(word_count) = ps_exceeded {
+            if let (Some(ord), Some(ps_us)) = (ordinal, ps_duration_us) {
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-                let ps_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                trace_pso_spirv_budget_exceeded(
+                    ord,
+                    PsoTraceStage::Pixel,
+                    word_count,
+                    max_spirv_words,
+                );
                 trace_pso_diag(PsoDiagEvent {
                     ordinal: ord,
                     stage: PsoTraceStage::Pixel,
                     duration_us: ps_us,
-                    cache_hit: false,
-                    category,
-                    error,
+                    cache_hit: ps_cache_hit,
+                    category: PsoFailureCategory::UnsupportedShader,
+                    error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
                     ok_count,
                 });
             }
-            return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, error);
+            return xbox_unavailable_or_fail(
+                dev,
+                PsoTraceStage::Pixel,
+                ordinal,
+                COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
+            );
         }
-    };
-    let mut ps_duration_us =
-        ps_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
-    let mut ps_cache_hit = ps_compiled.cache_hit;
-    let ps_exceeded = ps_compiled.exceeded_budget_words.or_else(|| {
-        exceeds_host_spirv_word_budget(ps_compiled.words.len(), max_spirv_words)
-            .then_some(ps_compiled.words.len())
-    });
-    if let Some(word_count) = ps_exceeded {
-        if let (Some(ord), Some(ps_us)) = (ordinal, ps_duration_us) {
-            let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
-            trace_pso_spirv_budget_exceeded(ord, PsoTraceStage::Pixel, word_count, max_spirv_words);
-            trace_pso_diag(PsoDiagEvent {
-                ordinal: ord,
-                stage: PsoTraceStage::Pixel,
-                duration_us: ps_us,
-                cache_hit: ps_cache_hit,
-                category: PsoFailureCategory::UnsupportedShader,
-                error: COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
-                ok_count,
-            });
-        }
-        return xbox_unavailable_or_fail(
-            dev,
-            PsoTraceStage::Pixel,
-            ordinal,
-            COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
-        );
+        ps_compiled = Some(compiled);
     }
 
-    let ps_has_table =
-        !rs_meta.static_samplers.is_empty() || !ps_compiled.inline_static_samplers.is_empty();
+    let ps_inline_len = ps_compiled
+        .as_ref()
+        .map_or(0, |c| c.inline_static_samplers.len());
+    let ps_has_table = !rs_meta.static_samplers.is_empty() || ps_inline_len != 0;
     let Some(vs_base_offset) = rs_meta
         .static_samplers
         .len()
-        .checked_add(ps_compiled.inline_static_samplers.len())
+        .checked_add(ps_inline_len)
         .and_then(|n| u32::try_from(n).ok())
     else {
         return xbox_unavailable_or_fail(
@@ -912,18 +1100,20 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         Ok(res) => res,
         Err(err) => {
             let (category, error) = classify_shader_bridge_error(&err);
-            if let (Some(ord), Some(ps_us), Some(t0)) = (ordinal, ps_duration_us, vs_started) {
+            if let (Some(ord), Some(t0)) = (ordinal, vs_started) {
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                 let vs_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                trace_pso_diag(PsoDiagEvent {
-                    ordinal: ord,
-                    stage: PsoTraceStage::Pixel,
-                    duration_us: ps_us,
-                    cache_hit: ps_cache_hit,
-                    category: PsoFailureCategory::Ok,
-                    error: "none",
-                    ok_count,
-                });
+                if let Some(ps_us) = ps_duration_us {
+                    trace_pso_diag(PsoDiagEvent {
+                        ordinal: ord,
+                        stage: PsoTraceStage::Pixel,
+                        duration_us: ps_us,
+                        cache_hit: ps_cache_hit,
+                        category: PsoFailureCategory::Ok,
+                        error: "none",
+                        ok_count,
+                    });
+                }
                 trace_pso_diag(PsoDiagEvent {
                     ordinal: ord,
                     stage: PsoTraceStage::Vertex,
@@ -945,7 +1135,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             .then_some(vs_compiled.words.len())
     });
     if let Some(word_count) = vs_exceeded {
-        if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us) {
+        if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
             let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
             trace_pso_spirv_budget_exceeded(
                 ord,
@@ -953,15 +1143,17 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                 word_count,
                 max_spirv_words,
             );
-            trace_pso_diag(PsoDiagEvent {
-                ordinal: ord,
-                stage: PsoTraceStage::Pixel,
-                duration_us: ps_us,
-                cache_hit: ps_cache_hit,
-                category: PsoFailureCategory::Ok,
-                error: "none",
-                ok_count,
-            });
+            if let Some(ps_us) = ps_duration_us {
+                trace_pso_diag(PsoDiagEvent {
+                    ordinal: ord,
+                    stage: PsoTraceStage::Pixel,
+                    duration_us: ps_us,
+                    cache_hit: ps_cache_hit,
+                    category: PsoFailureCategory::Ok,
+                    error: "none",
+                    ok_count,
+                });
+            }
             trace_pso_diag(PsoDiagEvent {
                 ordinal: ord,
                 stage: PsoTraceStage::Vertex,
@@ -980,13 +1172,16 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         );
     }
 
-    if !ps_has_table && !vs_compiled.inline_static_samplers.is_empty() {
+    if let Some(ps_bytes) = ps_bytes
+        && !ps_has_table
+        && !vs_compiled.inline_static_samplers.is_empty()
+    {
         let ps_retry_started = trace_on.then(std::time::Instant::now);
         let ps_retry_opts = ShaderCompileOptions {
             force_sampler_table: true,
             inline_sampler_base_offset: None,
         };
-        ps_compiled = match dev
+        let compiled = match dev
             .state
             .shader_cache
             .get_or_compile_with_root_options_and_budget(
@@ -1028,10 +1223,10 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         };
         ps_duration_us =
             ps_retry_started.map(|t0| u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
-        ps_cache_hit = ps_compiled.cache_hit;
-        let ps_retry_exceeded = ps_compiled.exceeded_budget_words.or_else(|| {
-            exceeds_host_spirv_word_budget(ps_compiled.words.len(), max_spirv_words)
-                .then_some(ps_compiled.words.len())
+        ps_cache_hit = compiled.cache_hit;
+        let ps_retry_exceeded = compiled.exceeded_budget_words.or_else(|| {
+            exceeds_host_spirv_word_budget(compiled.words.len(), max_spirv_words)
+                .then_some(compiled.words.len())
         });
         if let Some(word_count) = ps_retry_exceeded {
             if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us)
@@ -1069,18 +1264,34 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                 COMPILED_SPIRV_EXCEEDS_BUDGET_ERROR,
             );
         }
+        ps_compiled = Some(compiled);
     }
 
     let mut combined_inline_samplers = Vec::with_capacity(
-        ps_compiled.inline_static_samplers.len() + vs_compiled.inline_static_samplers.len(),
+        ps_compiled
+            .as_ref()
+            .map_or(0, |c| c.inline_static_samplers.len())
+            + vs_compiled.inline_static_samplers.len(),
     );
-    combined_inline_samplers.extend_from_slice(&ps_compiled.inline_static_samplers);
+    if let Some(ps) = &ps_compiled {
+        combined_inline_samplers.extend_from_slice(&ps.inline_static_samplers);
+    }
     combined_inline_samplers.extend_from_slice(&vs_compiled.inline_static_samplers);
+    let effective_has_sampler_table =
+        !rs_meta.static_samplers.is_empty() || !combined_inline_samplers.is_empty();
 
     let vs_subgroup_size = vs_compiled.required_subgroup_size;
-    let ps_subgroup_size = ps_compiled.required_subgroup_size;
     let vs_words = vs_compiled.words;
-    let ps_words = ps_compiled.words;
+    let (ps_subgroup_size, ps_words) = match ps_compiled {
+        Some(ps) => (ps.required_subgroup_size, ps.words),
+        None => (
+            None,
+            Arc::new(synthesize_empty_fragment_spirv(
+                &rs_meta,
+                effective_has_sampler_table,
+            )),
+        ),
+    };
 
     let (vertices, per_instance_slots) =
         if d.input_layout.num_elements > 0 && !d.input_layout.input_element_descs.is_null() {
@@ -1156,8 +1367,10 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
     };
 
     let base_topology = d3d12_topology_type_to_gantry(d.primitive_topology_type);
-    let depth =
-        sanitize_d3d12_depth_state(d3d12_depth_to_gantry(&d.depth_stencil_state), depth_format);
+    let depth = sanitize_d3d12_depth_state(
+        d3d12_depth_to_gantry(&d.depth_stencil_state).with_depth_bounds_test(depth_bounds_test),
+        depth_format,
+    );
     let raster = d3d12_raster_to_gantry(&d.rasterizer_state);
     let sample_count = d.sample_desc.count.max(1);
 
@@ -1171,9 +1384,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             Ok(id) => id,
             Err(err) => {
                 let err_name = classify_host_pipeline_error(&err);
-                if let (Some(ord), Some(vs_us), Some(ps_us)) =
-                    (ordinal, vs_duration_us, ps_duration_us)
-                {
+                if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
                     let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                     trace_pso_diag(PsoDiagEvent {
                         ordinal: ord,
@@ -1184,26 +1395,32 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                         error: "none",
                         ok_count,
                     });
-                    trace_pso_diag(PsoDiagEvent {
-                        ordinal: ord,
-                        stage: PsoTraceStage::Pixel,
-                        duration_us: ps_us,
-                        cache_hit: ps_cache_hit,
-                        category: PsoFailureCategory::HostPipelineError,
-                        error: err_name,
-                        ok_count,
-                    });
+                    if let Some(ps_us) = ps_duration_us {
+                        trace_pso_diag(PsoDiagEvent {
+                            ordinal: ord,
+                            stage: PsoTraceStage::Pixel,
+                            duration_us: ps_us,
+                            cache_hit: ps_cache_hit,
+                            category: PsoFailureCategory::HostPipelineError,
+                            error: err_name,
+                            ok_count,
+                        });
+                    }
                 }
                 return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, err_name);
             }
         };
 
-    let ps_words = match crate::spirv_rt_adapt::adapt_fragment_outputs_for_render_targets(
-        &ps_words,
-        &render_targets,
-    ) {
-        std::borrow::Cow::Borrowed(_) => ps_words,
-        std::borrow::Cow::Owned(adapted) => Arc::new(adapted),
+    let ps_words = if ps_absent {
+        ps_words
+    } else {
+        match crate::spirv_rt_adapt::adapt_fragment_outputs_for_render_targets(
+            &ps_words,
+            &render_targets,
+        ) {
+            std::borrow::Cow::Borrowed(_) => ps_words,
+            std::borrow::Cow::Owned(adapted) => Arc::new(adapted),
+        }
     };
 
     let pipe_desc = GraphicsPipelineDesc {
@@ -1228,8 +1445,7 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
         Ok(created) => created,
         Err(err) => {
             let err_name = classify_host_pipeline_error(&err);
-            if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us)
-            {
+            if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
                 let ok_count = snapshot_gpu_execution_milestones().total_successful_psos();
                 let mut rt_fmt_names = [""; 8];
                 let rt_len = render_targets.len().min(rt_fmt_names.len());
@@ -1256,21 +1472,23 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
                     error: "none",
                     ok_count,
                 });
-                trace_pso_diag(PsoDiagEvent {
-                    ordinal: ord,
-                    stage: PsoTraceStage::Pixel,
-                    duration_us: ps_us,
-                    cache_hit: ps_cache_hit,
-                    category: PsoFailureCategory::HostPipelineError,
-                    error: err_name,
-                    ok_count,
-                });
+                if let Some(ps_us) = ps_duration_us {
+                    trace_pso_diag(PsoDiagEvent {
+                        ordinal: ord,
+                        stage: PsoTraceStage::Pixel,
+                        duration_us: ps_us,
+                        cache_hit: ps_cache_hit,
+                        category: PsoFailureCategory::HostPipelineError,
+                        error: err_name,
+                        ok_count,
+                    });
+                }
             }
             return xbox_unavailable_or_fail(dev, PsoTraceStage::Pixel, ordinal, err_name);
         }
     };
     let ok_count = record_successful_graphics_pso();
-    if let (Some(ord), Some(vs_us), Some(ps_us)) = (ordinal, vs_duration_us, ps_duration_us) {
+    if let (Some(ord), Some(vs_us)) = (ordinal, vs_duration_us) {
         trace_pso_diag(PsoDiagEvent {
             ordinal: ord,
             stage: PsoTraceStage::Vertex,
@@ -1280,15 +1498,17 @@ unsafe fn create_graphics_pipeline_state_object_with_budget_slot(
             error: "none",
             ok_count,
         });
-        trace_pso_diag(PsoDiagEvent {
-            ordinal: ord,
-            stage: PsoTraceStage::Pixel,
-            duration_us: ps_us,
-            cache_hit: ps_cache_hit,
-            category: PsoFailureCategory::Ok,
-            error: "none",
-            ok_count,
-        });
+        if let Some(ps_us) = ps_duration_us {
+            trace_pso_diag(PsoDiagEvent {
+                ordinal: ord,
+                stage: PsoTraceStage::Pixel,
+                duration_us: ps_us,
+                cache_hit: ps_cache_hit,
+                category: PsoFailureCategory::Ok,
+                error: "none",
+                ok_count,
+            });
+        }
     }
     let effective_rs_owner =
         augmented_root_signature.or_else(|| lookup_root_signature_owner(dev, rs.state.id));
@@ -1474,6 +1694,7 @@ pub(super) struct ParsedPipelineStateStream {
     sample_mask: Option<u32>,
     rasterizer: Option<D3D12_RASTERIZER_DESC>,
     depth_stencil: Option<D3D12_DEPTH_STENCIL_DESC>,
+    pub(super) depth_bounds_test: bool,
     input_layout: Option<D3D12_INPUT_LAYOUT_DESC>,
     pub(super) primitive_topology: Option<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     rt_formats: D3D12_RT_FORMAT_ARRAY,
@@ -1510,6 +1731,7 @@ pub(super) unsafe fn parse_pipeline_state_stream(
         sample_mask: None,
         rasterizer: None,
         depth_stencil: None,
+        depth_bounds_test: false,
         input_layout: None,
         primitive_topology: None,
         rt_formats: D3D12_RT_FORMAT_ARRAY::default(),
@@ -1698,12 +1920,10 @@ pub(super) unsafe fn parse_pipeline_state_stream(
                 }
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 => {
                     let ds1 = std::ptr::read_unaligned(ptr.cast::<D3D12_DEPTH_STENCIL_DESC1>());
+                    out.depth_stencil = Some(ds1.prefix());
                     if ds1.depth_bounds_test_enable != 0 {
                         trace.ds1_bounds = true;
-                        trace.note_first_unsupported("unsupported_depth_bounds", subobject_type);
-                        out.saw_unsupported = true;
-                    } else {
-                        out.depth_stencil = Some(ds1.prefix());
+                        out.depth_bounds_test = true;
                     }
                 }
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS
@@ -1865,6 +2085,19 @@ pub(super) unsafe fn create_pipeline_state_inner(
         );
         return E_NOTIMPL;
     }
+    if parsed.depth_bounds_test {
+        let has_valid_depth =
+            is_valid_depth_dsv_format(parsed.dsv_format.unwrap_or(DXGI_FORMAT_UNKNOWN));
+        if !dev.state.host.features().depth_bounds || !has_valid_depth {
+            trace.kind = "unsupported";
+            trace.set_reject(
+                "unsupported_depth_bounds",
+                Some(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1),
+            );
+            trace.emit_reject(slot, "unsupported_depth_bounds", E_NOTIMPL);
+            return E_NOTIMPL;
+        }
+    }
 
     let pso = if has_cs {
         trace.kind = "compute";
@@ -1903,10 +2136,26 @@ pub(super) unsafe fn create_pipeline_state_inner(
             trace.emit_reject(slot, "missing_vs", E_INVALIDARG);
             return E_INVALIDARG;
         };
-        let Some(ps) = parsed.ps else {
+        let ps = match parsed.ps {
+            Some(ps) => {
+                if ps.shader_bytecode.is_null() && ps.byte_length != 0 {
+                    trace.emit_reject(slot, "invalid_desc", E_INVALIDARG);
+                    return E_INVALIDARG;
+                }
+                ps
+            }
+            None => D3D12_SHADER_BYTECODE {
+                shader_bytecode: std::ptr::null(),
+                byte_length: 0,
+            },
+        };
+        let ps_absent = ps.shader_bytecode.is_null() || ps.byte_length == 0;
+        let has_valid_depth =
+            is_valid_depth_dsv_format(parsed.dsv_format.unwrap_or(DXGI_FORMAT_UNKNOWN));
+        if ps_absent && (!has_valid_depth || parsed.rt_formats.num_render_targets > 0) {
             trace.emit_reject(slot, "missing_ps", E_INVALIDARG);
             return E_INVALIDARG;
-        };
+        }
         let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             root_signature: parsed.root_signature.unwrap_or(std::ptr::null_mut()),
             vs,
@@ -1932,6 +2181,7 @@ pub(super) unsafe fn create_pipeline_state_inner(
                 &gfx_desc,
                 max_host_spirv_words(),
                 slot,
+                parsed.depth_bounds_test,
             )
         } {
             Ok(pso) => pso,
@@ -2722,5 +2972,98 @@ mod tests {
                 (rs_vt.unknown.release)(rs_ptr);
             }
         }
+    }
+
+    #[test]
+    fn sanitize_depth_state_clears_depth_bounds_without_depth_format() {
+        let bounded = DepthState::default().with_depth_bounds_test(true);
+        let cleared = sanitize_d3d12_depth_state(bounded, None);
+        assert!(!cleared.test);
+        assert!(!cleared.write);
+        assert!(cleared.stencil.is_none());
+        assert!(!cleared.depth_bounds_test);
+
+        let kept = sanitize_d3d12_depth_state(bounded, Some(Format::D32Float));
+        assert!(kept.depth_bounds_test);
+    }
+
+    #[test]
+    fn synthesize_empty_fragment_spirv_has_origin_upper_left_and_matching_push_block() {
+        use gantry_host_api::descriptor::DescriptorKind;
+        use gantry_host_api::pipeline::TableRange;
+
+        let empty_rs = NyrsRootSignature {
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+        };
+        let words = synthesize_empty_fragment_spirv(&empty_rs, false);
+        assert_eq!(words[0], 0x0723_0203);
+        assert_eq!(words[1], 0x0001_0300);
+        assert!(words[3] > 1);
+
+        let has_opcode = |module: &[u32], op: u32, check: &dyn Fn(&[u32]) -> bool| -> bool {
+            let mut i = 5usize;
+            while i < module.len() {
+                let wc = (module[i] >> 16) as usize;
+                assert!(wc >= 1 && i + wc <= module.len());
+                if (module[i] & 0xFFFF) == op && check(&module[i..i + wc]) {
+                    return true;
+                }
+                i += wc;
+            }
+            false
+        };
+        assert!(has_opcode(&words, 16, &|inst| {
+            inst.len() == 3 && inst[2] == 7
+        }));
+        assert!(!has_opcode(&words, 59, &|inst| {
+            inst.len() >= 4 && inst[3] == 3 // StorageClass Output
+        }));
+        assert!(has_opcode(&words, 59, &|inst| {
+            inst.len() >= 4 && inst[3] == 9 // StorageClass PushConstant
+        }));
+
+        // Complex root sig: Constants(1), Cbv (aligned to 4), Table(2), sampler table.
+        let complex_rs = NyrsRootSignature {
+            parameters: vec![
+                RootParamMeta::Constants {
+                    shader_register: 0,
+                    register_space: 0,
+                    dword_count: 1,
+                },
+                RootParamMeta::Cbv {
+                    shader_register: 1,
+                    register_space: 0,
+                },
+                RootParamMeta::Table {
+                    shader_register: 0,
+                    register_space: 0,
+                    ranges: vec![
+                        TableRange::new(DescriptorKind::ShaderResourceView, 2),
+                        TableRange::new(DescriptorKind::UnorderedAccessView, 1),
+                    ],
+                },
+                RootParamMeta::Table {
+                    shader_register: 4,
+                    register_space: 0,
+                    ranges: Vec::new(),
+                },
+            ],
+            static_samplers: Vec::new(),
+        };
+        let complex_words = synthesize_empty_fragment_spirv(&complex_rs, true);
+        let mut offsets = Vec::new();
+        let mut i = 5usize;
+        while i < complex_words.len() {
+            let wc = (complex_words[i] >> 16) as usize;
+            let op = complex_words[i] & 0xFFFF;
+            if op == 72 && complex_words[i + 3] == 35 {
+                offsets.push((complex_words[i + 2], complex_words[i + 4]));
+            }
+            i += wc;
+        }
+        // dword 0 (u32), align->4 dword 4 (uvec4), dword 8 (one coalesced uvec2 for non-empty
+        // table; empty table emits none), dword 10 (sampler table uvec2).
+        assert_eq!(offsets, vec![(0, 0), (1, 16), (2, 32), (3, 40)]);
     }
 }
