@@ -402,6 +402,8 @@ pub struct DeviceState {
     pub xbox_frame_event_count: AtomicU32,
     /// Monotonic counter backing Xbox-origin slot-80 `WaitFrameEventX` pipeline tokens.
     pub(crate) frame_pipeline_token: AtomicU64,
+    /// Clock-injected console frame pacer backing slots 78/79/80 and `PresentX`.
+    pub frame_pacer: Arc<crate::frame_pacer::FramePacer>,
     /// Virtual memory ranges registered via Xbox-origin slot 74.
     pub xbox_virtual_mappings: Mutex<Vec<XboxVirtualMemoryMapping>>,
     /// Shared Xbox UMA guest-VA auto-importer retaining pins until after `wait_idle()` and
@@ -660,7 +662,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             deferred_texture_reaper,
             deferred_host_handle_reaper: Arc::new(DeferredHostHandleReaper::new()),
             root_sig_owners: Arc::new(Mutex::new(HashMap::new())),
-            event_signaler,
+            event_signaler: event_signaler.clone(),
             virtual_allocation_query,
             resource_allocator,
             memory_pinner,
@@ -669,6 +671,7 @@ pub(crate) fn create_device_with_callbacks_and_origin_and_shader_cache(
             xbox_frame_latency: AtomicU32::new(0),
             xbox_frame_event_count: AtomicU32::new(0),
             frame_pipeline_token: AtomicU64::new(0),
+            frame_pacer: Arc::new(crate::frame_pacer::FramePacer::new(event_signaler)),
             xbox_virtual_mappings: Mutex::new(Vec::new()),
             uma_importer,
             backing_alias_resolver,

@@ -84,13 +84,7 @@ extern "win64" fn guest_paced_sleep(ms: u32) {
         *next_deadline += interval;
         let now = clock.now_nanos();
         if now < *next_deadline {
-            let rem = *next_deadline - now;
-            if rem > 2_000_000 {
-                std::thread::sleep(Duration::from_nanos(rem - 2_000_000));
-            }
-            while clock.now_nanos() < *next_deadline {
-                std::hint::spin_loop();
-            }
+            clock.sleep_until_nanos(*next_deadline);
         } else {
             *next_deadline = now;
         }

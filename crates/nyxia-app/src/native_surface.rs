@@ -113,6 +113,7 @@ impl NativePresentStatus {
 pub struct ReadbackGateInputs {
     pub has_native_presenter: bool,
     pub native_enabled_in_config: bool,
+    pub capture_first_nonblack: bool,
     pub first_nonblack_seen: bool,
     pub runtime_is_running_or_starting: bool,
     pub overlay_open: bool,
@@ -159,7 +160,7 @@ pub const fn evaluate_native_present_gate(inputs: &ReadbackGateInputs) -> Native
             status: NativePresentStatus::ReadbackRuntimeState,
         };
     }
-    if !inputs.first_nonblack_seen {
+    if inputs.capture_first_nonblack && !inputs.first_nonblack_seen {
         return NativePresentDecision {
             show_native_surface: false,
             hold_readback_guard: true,
@@ -898,6 +899,7 @@ mod tests {
         ReadbackGateInputs {
             has_native_presenter: true,
             native_enabled_in_config: true,
+            capture_first_nonblack: false,
             first_nonblack_seen: true,
             runtime_is_running_or_starting: true,
             overlay_open: false,
@@ -941,6 +943,7 @@ mod tests {
             ),
             (
                 ReadbackGateInputs {
+                    capture_first_nonblack: true,
                     first_nonblack_seen: false,
                     ..active_inputs()
                 },
@@ -994,6 +997,19 @@ mod tests {
             assert_eq!(d.status, expect_status, "{inp:?}");
             assert!(!d.status.is_native_active());
         }
+    }
+
+    #[test]
+    fn gate_shows_native_immediately_when_first_nonblack_capture_disabled() {
+        let d = evaluate_native_present_gate(&ReadbackGateInputs {
+            capture_first_nonblack: false,
+            first_nonblack_seen: false,
+            ..active_inputs()
+        });
+        assert!(d.show_native_surface);
+        assert!(!d.hold_readback_guard);
+        assert_eq!(d.status, NativePresentStatus::Active);
+        assert!(d.status.is_native_active());
     }
 
     #[test]

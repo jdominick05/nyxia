@@ -86,6 +86,9 @@ pub(super) unsafe extern "win64" fn xbox_queue_present_x(
     };
     // SAFETY: `present_resource_ptr` rejects null and misaligned resource pointers.
     let hr = unsafe { queue.state.present_resource_ptr(res_ptr) };
+    if hr == crate::com::S_OK {
+        queue.state.notify_present_x_completed(plane0.token);
+    }
     if let Some(call) = trace_call {
         emit_queue_diag_line(&format_present_x_trace(
             call,

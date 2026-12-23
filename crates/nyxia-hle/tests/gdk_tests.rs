@@ -495,7 +495,19 @@ fn xaudio2_pcm16_stereo_and_f32_mono_mix_into_ring_buffer() {
         assert_eq!(samples_played, 0);
 
         assert_eq!((src1_vtbl.start)(src1_ptr, 0, 0), S_OK);
-        (src1_vtbl.get_state)(src1_ptr, &mut state, 0);
+        // Samples play out in real time (2 frames @ 48 kHz = ~42 us).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        loop {
+            (src1_vtbl.get_state)(src1_ptr, &mut state, 0);
+            if state.buffers_queued == 0 && state.samples_played == 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for voice 1 paced playback"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let (buffers_queued, samples_played) = (state.buffers_queued, state.samples_played);
         assert_eq!(buffers_queued, 0);
         assert_eq!(samples_played, 2);
@@ -548,7 +560,18 @@ fn xaudio2_pcm16_stereo_and_f32_mono_mix_into_ring_buffer() {
             S_OK
         );
         assert_eq!((src2_vtbl.start)(src2_ptr, 0, 0), S_OK);
-        (src2_vtbl.get_state)(src2_ptr, &mut state, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        loop {
+            (src2_vtbl.get_state)(src2_ptr, &mut state, 0);
+            if state.buffers_queued == 0 && state.samples_played == 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for voice 2 paced playback"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let samples_played = state.samples_played;
         assert_eq!(samples_played, 2);
     }

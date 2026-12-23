@@ -1455,6 +1455,82 @@ impl HostClock for WindowsClock {
     }
 }
 
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+static HIGH_RES_TIMER_REFCOUNT: Mutex<usize> = Mutex::new(0);
+
+fn acquire_high_res_timer_with(count: &Mutex<usize>, on_enter: impl FnOnce() -> bool) -> bool {
+    let mut guard = count.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == 0 {
+        if !on_enter() {
+            return false;
+        }
+        *guard = 1;
+        true
+    } else {
+        *guard = guard.saturating_add(1);
+        true
+    }
+}
+
+fn release_high_res_timer_with(count: &Mutex<usize>, on_exit: impl FnOnce()) {
+    let mut guard = count.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == 0 {
+        return;
+    }
+    *guard -= 1;
+    if *guard == 0 {
+        on_exit();
+    }
+}
+
+/// Refcounted RAII guard requesting a 1 ms Windows multimedia timer resolution
+/// (`timeBeginPeriod(1)` / `timeEndPeriod(1)`) while active.
+///
+/// The first active guard raises timer resolution; the last guard restores it.
+/// Calls serialize through an internal mutex so concurrent acquire/drop pairs
+/// cannot race on the OS timer period.
+#[derive(Debug)]
+pub struct HighResTimerGuard {
+    active: bool,
+}
+
+impl HighResTimerGuard {
+    /// Acquire a high-resolution timer period guard.
+    #[must_use]
+    pub fn acquire() -> Self {
+        let active = acquire_high_res_timer_with(&HIGH_RES_TIMER_REFCOUNT, || {
+            // SAFETY: `timeBeginPeriod(1)` is a documented `winmm.dll` call with no pointer args.
+            unsafe { timeBeginPeriod(1) == 0 }
+        });
+        Self { active }
+    }
+
+    /// Return whether this guard actively holds a timer-resolution reference.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            release_high_res_timer_with(&HIGH_RES_TIMER_REFCOUNT, || {
+                // SAFETY: Paired 1:1 with the `0 -> 1` `timeBeginPeriod(1)` transition above.
+                unsafe {
+                    let _ = timeEndPeriod(1);
+                }
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1897,5 +1973,60 @@ mod tests {
 
         mem.free(region).unwrap();
         assert!(mem.placeholders.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn high_res_timer_guard_refcounts_begin_and_end() {
+        let count = std::sync::Mutex::new(0usize);
+        let mut begins = 0usize;
+        let mut ends = 0usize;
+
+        assert!(super::acquire_high_res_timer_with(&count, || {
+            begins += 1;
+            true
+        }));
+        assert_eq!(*count.lock().unwrap(), 1);
+        assert_eq!(begins, 1);
+
+        // Second acquire increments without re-entering OS call.
+        assert!(super::acquire_high_res_timer_with(&count, || {
+            begins += 1;
+            true
+        }));
+        assert_eq!(*count.lock().unwrap(), 2);
+        assert_eq!(begins, 1);
+
+        // First release decrements without exiting OS call.
+        super::release_high_res_timer_with(&count, || {
+            ends += 1;
+        });
+        assert_eq!(*count.lock().unwrap(), 1);
+        assert_eq!(ends, 0);
+
+        // Last release exits OS call exactly once.
+        super::release_high_res_timer_with(&count, || {
+            ends += 1;
+        });
+        assert_eq!(*count.lock().unwrap(), 0);
+        assert_eq!(ends, 1);
+
+        // Extra release is a safe no-op.
+        super::release_high_res_timer_with(&count, || {
+            ends += 1;
+        });
+        assert_eq!(*count.lock().unwrap(), 0);
+        assert_eq!(ends, 1);
+
+        // Failed acquire leaves refcount unchanged at 0.
+        assert!(!super::acquire_high_res_timer_with(&count, || false));
+        assert_eq!(*count.lock().unwrap(), 0);
+
+        // Real OS guard acquire/drop succeeds cleanly.
+        let g1 = super::HighResTimerGuard::acquire();
+        let g2 = super::HighResTimerGuard::acquire();
+        assert!(g1.is_active());
+        assert!(g2.is_active());
+        drop(g1);
+        drop(g2);
     }
 }

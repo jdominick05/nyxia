@@ -48,7 +48,27 @@ pub use linux::{LinuxClock, LinuxMemory, LinuxPageWatch};
 #[cfg(target_os = "macos")]
 pub use macos::{DarwinClock, DarwinMemory, DarwinPageWatch};
 #[cfg(windows)]
-pub use windows::{WindowsClock, WindowsMemory, WindowsPageWatch};
+pub use windows::{HighResTimerGuard, WindowsClock, WindowsMemory, WindowsPageWatch};
+
+/// No-op high-resolution timer period guard on non-Windows platforms.
+#[cfg(not(windows))]
+#[derive(Debug, Default)]
+pub struct HighResTimerGuard;
+
+#[cfg(not(windows))]
+impl HighResTimerGuard {
+    /// Acquire a no-op guard on non-Windows platforms.
+    #[must_use]
+    pub const fn acquire() -> Self {
+        Self
+    }
+
+    /// Always returns `true` on non-Windows platforms (no OS timer-period call needed).
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        true
+    }
+}
 
 /// Return the default platform [`HostMemory`] implementation.
 #[must_use]

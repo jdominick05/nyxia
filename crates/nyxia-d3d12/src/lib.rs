@@ -33,6 +33,7 @@ pub mod enhanced_barriers;
 pub mod exports;
 pub mod fence;
 pub mod frame_inspect;
+pub mod frame_pacer;
 pub mod heap;
 pub mod host_handle;
 pub mod native_present;

@@ -234,6 +234,9 @@ pub struct NyxiaConfig {
     pub align_4k: bool,
     /// Preferred Vulkan physical device index.
     pub selected_device: usize,
+    /// Enable Vulkan validation layers for GUI-launched sessions (off by default for performance).
+    #[serde(default)]
+    pub vulkan_validation: bool,
     /// Active temporal upscaling backend.
     #[serde(default)]
     pub upscaler_backend: UpscalerBackend,
@@ -284,6 +287,7 @@ impl Default for NyxiaConfig {
             default_threads: default_thread_count(),
             align_4k: false,
             selected_device: 0,
+            vulkan_validation: false,
             upscaler_backend: UpscalerBackend::default(),
             upscaler_quality: UpscalerQuality::default(),
             upscaler_sharpness: default_sharpness(),
@@ -468,6 +472,7 @@ mod tests {
             default_threads: 8,
             align_4k: true,
             selected_device: 1,
+            vulkan_validation: true,
             upscaler_backend: UpscalerBackend::Fsr315,
             upscaler_quality: UpscalerQuality::Balanced,
             upscaler_sharpness: 0.5,
@@ -520,6 +525,7 @@ mod tests {
         assert_eq!(cfg.theme, ThemeId::EmeraldDark);
         assert!(cfg.library_files.is_empty());
         assert!(cfg.allow_online_art);
+        assert!(!cfg.vulkan_validation);
         assert!(cfg.check_updates_on_startup);
         assert!(cfg.include_prereleases);
         assert!(cfg.shader_cache_enabled);
