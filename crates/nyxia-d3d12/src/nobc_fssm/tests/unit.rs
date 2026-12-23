@@ -3259,3 +3259,54 @@ fn nobc_fssm_mesh_fail_closed_cases_and_hdr_diag() {
     assert!(!deduper.is_full(None));
     assert_eq!(stage_label(Some(ShaderStage::Mesh)), "mesh");
 }
+
+#[test]
+fn nobc_fssm_mesh_reads_v5_mesh_group_input() {
+    let isa = vec![
+        0xBEFC_03FF,
+        0x0000_1003, // s_mov_b32 m0, (1 << 12) | 3
+        0xBF90_0009, // s_sendmsg MSG_GS_ALLOC_REQ
+        0x7E00_02FF,
+        0x0002_0100, // v_mov_b32 v0, packed triangle indices (0, 1, 2)
+        0x7E02_0305, // v_mov_b32 v1, v5 (Input::MeshGroup)
+        0xF800_0141,
+        0x0000_0000, // exp prim v0, off, off, off en=1
+        0xF800_08CF,
+        0x0101_0101, // exp pos0 v1, v1, v1, v1 done en=0xF
+        S_ENDPGM,
+    ];
+    let psv0 = make_synthetic_psv0_mesh(0, 3, 1, [32, 1, 1]);
+    let dxbc = build_synthetic_mesh_nobc_dxbc(&isa, Some(&psv0), &[]);
+    let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse mesh dxbc");
+    let dxil = container.dxil_bytes.expect("dxil chunk");
+
+    let compiled = compile_nobc_fssm_to_spirv_with_meta(&container, dxil, ShaderStage::Mesh, None)
+        .expect("mesh shader reading v5 MeshGroup should compile");
+    assert_eq!(compiled.words[0], crate::SPIRV_MAGIC);
+    assert!(
+        spirv_has_exec_model(&compiled.words, 5365),
+        "expected OpEntryPoint MeshEXT (5365)"
+    );
+    // Verify OpDecorate BuiltIn WorkgroupId (26) was emitted for v5 -> Input::MeshGroup.
+    let has_workgroup_id = {
+        let mut found = false;
+        let mut i = 5usize;
+        while i < compiled.words.len() {
+            let wc = (compiled.words[i] >> 16) as usize;
+            let op = compiled.words[i] & 0xFFFF;
+            if wc == 0 || i + wc > compiled.words.len() {
+                break;
+            }
+            if op == 71 && wc >= 4 && compiled.words[i + 2] == 11 && compiled.words[i + 3] == 26 {
+                found = true;
+                break;
+            }
+            i += wc;
+        }
+        found
+    };
+    assert!(
+        has_workgroup_id,
+        "expected BuiltIn WorkgroupId (26) for v5 -> Input::MeshGroup"
+    );
+}

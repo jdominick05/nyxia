@@ -1621,7 +1621,14 @@ impl DxilScanner {
             });
         }
 
-        if let Some(stage) = raw_hdr.stage {
+        if let Some(stage) = raw_hdr.stage
+            && matches!(
+                stage,
+                gantry_host_api::pipeline::ShaderStage::Vertex
+                    | gantry_host_api::pipeline::ShaderStage::Fragment
+                    | gantry_host_api::pipeline::ShaderStage::Compute
+            )
+        {
             if rs_blocked_compile {
                 outcome = CompileOutcomeKind::SkippedRootSigBlocked;
             } else {

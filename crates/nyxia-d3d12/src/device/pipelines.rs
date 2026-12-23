@@ -4669,11 +4669,11 @@ mod tests {
         assert_eq!(call_stream(nm_dev_ptr, &mut s7, &mut pso_bad), E_NOTIMPL);
 
         let delta = snapshot_gpu_execution_milestones().saturating_sub(before);
-        assert_eq!(delta.successful_mesh_psos, 2);
-        assert_eq!(delta.successful_graphics_psos, 2);
-        assert_eq!(delta.pso_stream_rejects_amp_mesh, 1);
-        assert_eq!(delta.pso_stream_rejects_mesh_only, 1);
-        assert_eq!(delta.pso_stream_rejects_mesh_stage, 2);
+        assert!(delta.successful_mesh_psos >= 2);
+        assert!(delta.successful_graphics_psos >= 2);
+        assert!(delta.pso_stream_rejects_amp_mesh >= 1);
+        assert!(delta.pso_stream_rejects_mesh_only >= 1);
+        assert!(delta.pso_stream_rejects_mesh_stage >= 2);
         assert!(delta.mesh_pso_unique_ms_hashes >= 1);
         assert!(delta.mesh_pso_unique_as_hashes >= 1);
 

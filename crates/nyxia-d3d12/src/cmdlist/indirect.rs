@@ -1286,6 +1286,7 @@ fn execute_multi_arg_cpu_expanded(
                         read_u32_le(&snapshot, cursor + 4),
                         read_u32_le(&snapshot, cursor + 8),
                     ) else {
+                        crate::trace::record_mesh_draw_skipped();
                         reject_indirect(
                             action_kind,
                             "argument_buffer_oob",

@@ -2857,7 +2857,7 @@ mod tests {
         let wrong_stage = make_psv0_mesh(48, 0, 3, 1, 1, 2, [1, 1, 1]);
         assert!(parse_dxbc_psv0_mesh_info(&wrong_stage).is_err());
 
-        // Unsupported/undefined topologies (0 = undefined, 3 = points).
+        // Unsupported/undefined topologies (0 = undefined, 3 = LastEntry sentinel).
         let undef_topo = make_psv0_mesh(48, 0, 3, 1, 13, 0, [1, 1, 1]);
         assert!(matches!(
             parse_dxbc_psv0_mesh_info(&undef_topo),
