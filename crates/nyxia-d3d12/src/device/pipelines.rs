@@ -1689,6 +1689,7 @@ unsafe fn create_mesh_pipeline_state_object_with_budget_slot(
     // SAFETY: Caller passes valid MS bytecode slice.
     let ms_bytes =
         unsafe { std::slice::from_raw_parts(ms.shader_bytecode as *const u8, ms.byte_length) };
+    record_mesh_ms_hash(ms_bytes);
     // SAFETY: When `!ps_absent`, caller passes valid non-empty PS bytecode slice.
     let ps_bytes = (!ps_absent).then(|| unsafe {
         std::slice::from_raw_parts(ps.shader_bytecode as *const u8, ps.byte_length)
@@ -2569,11 +2570,6 @@ pub(super) unsafe fn parse_pipeline_state_stream(
                     if bc.byte_length != 0 {
                         out.effective_shader_mask |= bit;
                         out.as_shader = Some(bc);
-                        let bytes = std::slice::from_raw_parts(
-                            bc.shader_bytecode as *const u8,
-                            bc.byte_length,
-                        );
-                        record_mesh_as_hash(bytes);
                         trace.note_first_unsupported("unsupported_amp_shader", subobject_type);
                         out.saw_unsupported = true;
                     }
@@ -2587,11 +2583,6 @@ pub(super) unsafe fn parse_pipeline_state_stream(
                     if bc.byte_length != 0 {
                         out.effective_shader_mask |= bit;
                         out.ms = Some(bc);
-                        let bytes = std::slice::from_raw_parts(
-                            bc.shader_bytecode as *const u8,
-                            bc.byte_length,
-                        );
-                        record_mesh_ms_hash(bytes);
                     }
                 }
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT
@@ -2728,7 +2719,42 @@ pub(super) unsafe fn create_pipeline_state_inner(
         trace.emit_reject(slot, "mixed_cs_gfx", E_INVALIDARG);
         return E_INVALIDARG;
     }
+    const MAX_MESH_HASH_BYTECODE_BYTES: usize = 64 * 1024 * 1024;
+    let has_live_root_sig = parsed
+        .root_signature
+        .is_some_and(|rs_ptr| unsafe { ID3D12RootSignature::from_raw(rs_ptr) }.is_some());
+
     if parsed.saw_unsupported {
+        if has_live_root_sig {
+            if let Some(as_bc) = parsed.as_shader
+                && !as_bc.shader_bytecode.is_null()
+                && as_bc.byte_length != 0
+                && as_bc.byte_length <= MAX_MESH_HASH_BYTECODE_BYTES
+            {
+                // SAFETY: Live root signature is present and AS bytecode slice is non-null and bounded.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        as_bc.shader_bytecode as *const u8,
+                        as_bc.byte_length,
+                    )
+                };
+                record_mesh_as_hash(bytes);
+            }
+            if let Some(ms_bc) = parsed.ms
+                && !ms_bc.shader_bytecode.is_null()
+                && ms_bc.byte_length != 0
+                && ms_bc.byte_length <= MAX_MESH_HASH_BYTECODE_BYTES
+            {
+                // SAFETY: Live root signature is present and MS bytecode slice is non-null and bounded.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        ms_bc.shader_bytecode as *const u8,
+                        ms_bc.byte_length,
+                    )
+                };
+                record_mesh_ms_hash(bytes);
+            }
+        }
         trace.kind = "unsupported";
         trace.emit_reject(
             slot,
@@ -2790,6 +2816,17 @@ pub(super) unsafe fn create_pipeline_state_inner(
     } else if let Some(ms) = parsed.ms {
         trace.kind = "mesh";
         if !dev.state.host.features().mesh_shaders {
+            if has_live_root_sig
+                && !ms.shader_bytecode.is_null()
+                && ms.byte_length != 0
+                && ms.byte_length <= MAX_MESH_HASH_BYTECODE_BYTES
+            {
+                // SAFETY: Live root signature is present and MS bytecode slice is non-null and bounded.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(ms.shader_bytecode as *const u8, ms.byte_length)
+                };
+                record_mesh_ms_hash(bytes);
+            }
             trace.kind = "unsupported";
             trace.set_reject(
                 "unsupported_mesh_shaders",
