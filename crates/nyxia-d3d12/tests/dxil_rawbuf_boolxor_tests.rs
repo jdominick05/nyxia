@@ -1109,7 +1109,7 @@ fn bool_xor_not_and_pair_emit_op_logical_not_equal() {
     let ty_bool = find_bool_type_id(&insts).expect("OpTypeBool must exist");
 
     assert_eq!(count_op(&insts, OP_LOGICAL_NOT_EQUAL), 3);
-    assert_eq!(count_op(&insts, OP_LOGICAL_AND), 1);
+    assert_eq!(count_op(&insts, OP_LOGICAL_AND), 1 + 3); // 1 from bool and + 3 from bufferStore bounds guards
     assert_eq!(count_op(&insts, OP_LOGICAL_OR), 1);
     assert_eq!(count_op(&insts, OP_BITWISE_XOR), 1);
 

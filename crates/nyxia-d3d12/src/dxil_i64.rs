@@ -9,8 +9,7 @@ use crate::dxil::{
     OP_GROUP_NON_UNIFORM_BITWISE_OR, OP_GROUP_NON_UNIFORM_BITWISE_XOR,
     OP_GROUP_NON_UNIFORM_BROADCAST_FIRST, OP_GROUP_NON_UNIFORM_SHUFFLE, OP_I_ADD, OP_I_ADD_CARRY,
     OP_I_EQUAL, OP_I_MUL, OP_I_SUB, OP_LABEL, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_LOOP_MERGE, OP_PHI,
-    OP_S_GREATER_THAN, OP_S_LESS_THAN, OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL,
-    OP_U_GREATER_THAN, OP_U_LESS_THAN,
+    OP_S_GREATER_THAN, OP_S_LESS_THAN, OP_SELECT, OP_U_GREATER_THAN, OP_U_LESS_THAN,
 };
 use crate::shader::ShaderBridgeError;
 
@@ -64,48 +63,6 @@ pub(crate) fn emit_add_u64_pair(
     let hi = b.alloc();
     SpvBuilder::emit(&mut b.body, OP_I_ADD, &[ty_u32, hi, hi_ab, carry]);
     (lo, hi)
-}
-
-/// Adds a `(off_lo, off_hi)` 64-bit byte offset to a `v2u32` base address.
-pub(crate) fn emit_add_u64_lohi(
-    b: &mut SpvBuilder,
-    ty_u32: u32,
-    ty_v2u32: u32,
-    carry_ty: u32,
-    base_uvec2: u32,
-    off_lo: u32,
-    off_hi: u32,
-) -> u32 {
-    let base = split_u64(b, ty_u32, base_uvec2);
-    let (lo, hi) = emit_add_u64_pair(b, ty_u32, carry_ty, base, (off_lo, off_hi));
-    pack_u64(b, ty_v2u32, lo, hi)
-}
-
-/// Adds `zext(reg_u32) << 4` to a `v2u32` CBV base address without 32-bit overflow.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_add_u64_dynamic_row_offset(
-    b: &mut SpvBuilder,
-    ty_u32: u32,
-    ty_v2u32: u32,
-    carry_ty: u32,
-    base_uvec2: u32,
-    reg_u32: u32,
-    c_4: u32,
-    c_28: u32,
-) -> u32 {
-    let off_lo = b.alloc();
-    SpvBuilder::emit(
-        &mut b.body,
-        OP_SHIFT_LEFT_LOGICAL,
-        &[ty_u32, off_lo, reg_u32, c_4],
-    );
-    let off_hi = b.alloc();
-    SpvBuilder::emit(
-        &mut b.body,
-        OP_SHIFT_RIGHT_LOGICAL,
-        &[ty_u32, off_hi, reg_u32, c_28],
-    );
-    emit_add_u64_lohi(b, ty_u32, ty_v2u32, carry_ty, base_uvec2, off_lo, off_hi)
 }
 
 /// Multiplies two `(lo, hi)` 64-bit integer pairs modulo `2^64` using `OpUMulExtended`.

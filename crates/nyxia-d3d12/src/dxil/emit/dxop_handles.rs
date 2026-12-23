@@ -327,23 +327,76 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                 ))?;
                 match cb_src {
                     CbvSource::Buffer(buf_src) => {
-                        let cb_base = self.load_buffer_base_va(buf_src);
-                        let elem_addr = if let Some(reg_idx) = self.get_const_u32(reg_idx_vid) {
-                            if reg_idx == 0 {
-                                cb_base
+                        let (cb_base, cb_byte_size) = self.load_buffer_base_va(buf_src);
+                        let (ptr_ty, vec_ty, elem_ty, elem_zero) = match elem_kind {
+                            CbvElemTy::F32 => {
+                                (self.ptr_psb_v4f32, self.ty_v4f32, self.ty_f32, self.c_f32_0)
+                            }
+                            CbvElemTy::U32 | CbvElemTy::I64 => {
+                                (self.ptr_psb_v4u32, self.ty_v4u32, self.ty_u32, self.c_u32_0)
+                            }
+                        };
+                        let zero_vec = if let Some(&cached) = self.null_consts.get(&vec_ty) {
+                            cached
+                        } else {
+                            let id = self.b.alloc();
+                            SpvBuilder::emit(
+                                &mut self.b.types_consts,
+                                OP_CONSTANT_COMPOSITE,
+                                &[vec_ty, id, elem_zero, elem_zero, elem_zero, elem_zero],
+                            );
+                            self.null_consts.insert(vec_ty, id);
+                            id
+                        };
+                        let c_16 = self.get_u32_const(16);
+                        let carry_ty = self.ensure_carry_struct();
+                        let ty_bool = self.ty_bool;
+                        let ty_u32 = self.ty_u32;
+                        let ty_v2u32 = self.ty_v2u32;
+                        let vec = if let Some(reg_idx) = self.get_const_u32(reg_idx_vid) {
+                            let byte_off_u64 = u64::from(reg_idx) << 4;
+                            if byte_off_u64 > u64::from(u32::MAX - 16) {
+                                zero_vec
                             } else {
-                                let byte_off = u64::from(reg_idx) << 4;
-                                let off_lo = self.get_u32_const(byte_off as u32);
-                                let off_hi = self.get_u32_const((byte_off >> 32) as u32);
-                                let carry_ty = self.ensure_carry_struct();
-                                crate::dxil_i64::emit_add_u64_lohi(
+                                let byte_off = byte_off_u64 as u32;
+                                let byte_off_c = self.get_u32_const(byte_off);
+                                let cond = crate::dxil_console_mem::emit_bounds_check_cond(
                                     &mut self.b,
-                                    self.ty_u32,
-                                    self.ty_v2u32,
-                                    carry_ty,
-                                    cb_base,
-                                    off_lo,
-                                    off_hi,
+                                    ty_bool,
+                                    ty_u32,
+                                    cb_byte_size,
+                                    byte_off_c,
+                                    c_16,
+                                    None,
+                                );
+                                crate::dxil_console_mem::emit_psb_guarded_value(
+                                    &mut self.b,
+                                    &mut self.cur_block_lbl,
+                                    cond,
+                                    vec_ty,
+                                    zero_vec,
+                                    |b, _| {
+                                        let elem_addr = if byte_off == 0 {
+                                            cb_base
+                                        } else {
+                                            crate::dxil_console_mem::add_u64_offset_raw(
+                                                b, ty_u32, ty_v2u32, carry_ty, cb_base, byte_off_c,
+                                            )
+                                        };
+                                        let elem_ptr = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_BITCAST,
+                                            &[ptr_ty, elem_ptr, elem_addr],
+                                        );
+                                        let loaded = b.alloc();
+                                        SpvBuilder::emit(
+                                            &mut b.body,
+                                            OP_LOAD,
+                                            &[vec_ty, loaded, elem_ptr, MEM_ACCESS_ALIGNED, 16],
+                                        );
+                                        loaded
+                                    },
                                 )
                             }
                         } else {
@@ -357,36 +410,59 @@ impl<'a, 'b> DxilEmitter<'a, 'b> {
                             let reg_u = self.coerce_scalar(reg_raw, reg_s, SpirvScalarTy::U32)?;
                             let c_4 = self.get_u32_const(4);
                             let c_28 = self.get_u32_const(28);
-                            let carry_ty = self.ensure_carry_struct();
-                            crate::dxil_i64::emit_add_u64_dynamic_row_offset(
+                            let off_lo = self.b.alloc();
+                            SpvBuilder::emit(
+                                &mut self.b.body,
+                                OP_SHIFT_LEFT_LOGICAL,
+                                &[ty_u32, off_lo, reg_u, c_4],
+                            );
+                            let off_hi = self.b.alloc();
+                            SpvBuilder::emit(
+                                &mut self.b.body,
+                                OP_SHIFT_RIGHT_LOGICAL,
+                                &[ty_u32, off_hi, reg_u, c_28],
+                            );
+                            let hi_is_zero = self.b.alloc();
+                            SpvBuilder::emit(
+                                &mut self.b.body,
+                                OP_I_EQUAL,
+                                &[ty_bool, hi_is_zero, off_hi, self.c_u32_0],
+                            );
+                            let cond = crate::dxil_console_mem::emit_bounds_check_cond(
                                 &mut self.b,
-                                self.ty_u32,
-                                self.ty_v2u32,
-                                carry_ty,
-                                cb_base,
-                                reg_u,
-                                c_4,
-                                c_28,
+                                ty_bool,
+                                ty_u32,
+                                cb_byte_size,
+                                off_lo,
+                                c_16,
+                                Some(hi_is_zero),
+                            );
+                            crate::dxil_console_mem::emit_psb_guarded_value(
+                                &mut self.b,
+                                &mut self.cur_block_lbl,
+                                cond,
+                                vec_ty,
+                                zero_vec,
+                                |b, _| {
+                                    let elem_addr = crate::dxil_console_mem::add_u64_offset_raw(
+                                        b, ty_u32, ty_v2u32, carry_ty, cb_base, off_lo,
+                                    );
+                                    let elem_ptr = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_BITCAST,
+                                        &[ptr_ty, elem_ptr, elem_addr],
+                                    );
+                                    let loaded = b.alloc();
+                                    SpvBuilder::emit(
+                                        &mut b.body,
+                                        OP_LOAD,
+                                        &[vec_ty, loaded, elem_ptr, MEM_ACCESS_ALIGNED, 16],
+                                    );
+                                    loaded
+                                },
                             )
                         };
-                        let (ptr_ty, vec_ty, elem_ty) = match elem_kind {
-                            CbvElemTy::F32 => (self.ptr_psb_v4f32, self.ty_v4f32, self.ty_f32),
-                            CbvElemTy::U32 | CbvElemTy::I64 => {
-                                (self.ptr_psb_v4u32, self.ty_v4u32, self.ty_u32)
-                            }
-                        };
-                        let elem_ptr = self.b.alloc();
-                        SpvBuilder::emit(
-                            &mut self.b.body,
-                            OP_BITCAST,
-                            &[ptr_ty, elem_ptr, elem_addr],
-                        );
-                        let vec = self.b.alloc();
-                        SpvBuilder::emit(
-                            &mut self.b.body,
-                            OP_LOAD,
-                            &[vec_ty, vec, elem_ptr, MEM_ACCESS_ALIGNED, 16],
-                        );
                         let mut raw = [0u32; 4];
                         for (ch, slot) in raw.iter_mut().enumerate() {
                             let c = self.b.alloc();

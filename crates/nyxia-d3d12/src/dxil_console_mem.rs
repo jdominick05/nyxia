@@ -17,10 +17,11 @@ use crate::dxil::{
     OP_ATOMIC_I_ADD, OP_ATOMIC_OR, OP_ATOMIC_S_MAX, OP_ATOMIC_S_MIN, OP_ATOMIC_U_MAX,
     OP_ATOMIC_U_MIN, OP_ATOMIC_XOR, OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_BRANCH,
     OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONSTANT, OP_EXT_INST,
-    OP_F_ORD_GREATER_THAN, OP_F_ORD_LESS_THAN, OP_I_ADD, OP_I_ADD_CARRY, OP_I_EQUAL, OP_I_MUL,
-    OP_I_SUB, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_LOOP_MERGE, OP_PHI, OP_SELECT,
-    OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_TYPE_STRUCT, SpirvScalarTy,
-    llvm_function_type, reject_u64_dxop, resolve_dxil_val, types_compatible,
+    OP_F_ORD_GREATER_THAN, OP_F_ORD_LESS_THAN, OP_I_ADD, OP_I_ADD_CARRY, OP_I_EQUAL, OP_I_SUB,
+    OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_LOOP_MERGE, OP_PHI, OP_SELECT,
+    OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_TYPE_STRUCT,
+    OP_U_LESS_THAN_EQUAL, OP_U_MUL_EXTENDED, SpirvScalarTy, llvm_function_type, reject_u64_dxop,
+    resolve_dxil_val, types_compatible,
 };
 use crate::shader::ShaderBridgeError;
 
@@ -80,7 +81,8 @@ pub(crate) fn console_mem_kind(name: &str) -> Option<ConsoleMemIntrinsic> {
 }
 
 /// Returns `true` if `block` contains any instruction whose lowering may emit
-/// a mid-block structured CAS loop (changing the active SPIR-V block label).
+/// mid-block structured control flow (a CAS loop or a PSB bounds-check selection,
+/// changing the active SPIR-V block label).
 ///
 /// Tightened so masked-out `rawBufferStore` calls whose constant mask has zero
 /// active lanes (`mask & 0xF == 0`) do not trigger unnecessary header splits or
@@ -106,31 +108,237 @@ pub(crate) fn block_may_emit_cas_loop(
             let cname = module.function_name(*callee).unwrap_or("");
             if matches!(
                 console_mem_kind(cname),
-                Some(ConsoleMemIntrinsic::GlobalAtomicFMax | ConsoleMemIntrinsic::GlobalAtomicFMin)
+                Some(
+                    ConsoleMemIntrinsic::GlobalAtomicFMax
+                        | ConsoleMemIntrinsic::GlobalAtomicFMin
+                        | ConsoleMemIntrinsic::TypedLoadI32
+                )
             ) {
                 return true;
             }
-            if cname.starts_with("dx.op.rawBufferStore.")
-                && matches!(
-                    RawBufferElemTy::from_symbol(cname),
-                    Some(
-                        RawBufferElemTy::I16
-                            | RawBufferElemTy::U16
-                            | RawBufferElemTy::F16
-                            | RawBufferElemTy::I8
-                            | RawBufferElemTy::U8
-                    )
-                )
-            {
+            if cname.starts_with("dx.op.rawBufferStore.") {
                 return match args.get(8).and_then(|&a| get_const_u32(a)) {
                     Some(m) => (m & 0xF) != 0,
                     None => true,
                 };
             }
+            if cname.starts_with("dx.op.bufferLoad.")
+                || cname.starts_with("dx.op.bufferStore.")
+                || cname.starts_with("dx.op.rawBufferLoad.")
+                || cname.starts_with("dx.op.atomicBinOp.")
+                || cname.starts_with("dx.op.atomicCompareExchange.")
+                || cname.starts_with("dx.op.cbufferLoadLegacy.")
+            {
+                return true;
+            }
             false
         }
         _ => false,
     })
+}
+
+/// Computes `lhs * rhs` in `u32` along with an `i1` flag that is `true` iff the
+/// product did not overflow 32 bits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_u32_mul_checked(
+    b: &mut SpvBuilder,
+    ty_bool: u32,
+    ty_u32: u32,
+    carry_ty: u32,
+    c_u32_0: u32,
+    lhs: u32,
+    rhs: u32,
+) -> (u32, u32) {
+    let prod = b.alloc();
+    SpvBuilder::emit(&mut b.body, OP_U_MUL_EXTENDED, &[carry_ty, prod, lhs, rhs]);
+    let lo = b.alloc();
+    SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, lo, prod, 0]);
+    let hi = b.alloc();
+    SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, hi, prod, 1]);
+    let ok = b.alloc();
+    SpvBuilder::emit(&mut b.body, OP_I_EQUAL, &[ty_bool, ok, hi, c_u32_0]);
+    (lo, ok)
+}
+
+/// Computes `lhs + rhs` in `u32` along with an `i1` flag that is `true` iff the
+/// sum did not overflow 32 bits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_u32_add_checked(
+    b: &mut SpvBuilder,
+    ty_bool: u32,
+    ty_u32: u32,
+    carry_ty: u32,
+    c_u32_0: u32,
+    lhs: u32,
+    rhs: u32,
+) -> (u32, u32) {
+    let sum = b.alloc();
+    SpvBuilder::emit(&mut b.body, OP_I_ADD_CARRY, &[carry_ty, sum, lhs, rhs]);
+    let lo = b.alloc();
+    SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, lo, sum, 0]);
+    let carry = b.alloc();
+    SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, carry, sum, 1]);
+    let ok = b.alloc();
+    SpvBuilder::emit(&mut b.body, OP_I_EQUAL, &[ty_bool, ok, carry, c_u32_0]);
+    (lo, ok)
+}
+
+/// Adds a 32-bit unsigned offset to a `(lo, hi)` `uvec2` base address without
+/// borrowing a full emitter context.
+pub(crate) fn add_u64_offset_raw(
+    b: &mut SpvBuilder,
+    ty_u32: u32,
+    ty_v2u32: u32,
+    carry_ty: u32,
+    base_uvec2: u32,
+    offset_id: u32,
+) -> u32 {
+    let lo = b.alloc();
+    SpvBuilder::emit(
+        &mut b.body,
+        OP_COMPOSITE_EXTRACT,
+        &[ty_u32, lo, base_uvec2, 0],
+    );
+    let hi = b.alloc();
+    SpvBuilder::emit(
+        &mut b.body,
+        OP_COMPOSITE_EXTRACT,
+        &[ty_u32, hi, base_uvec2, 1],
+    );
+    let sum = b.alloc();
+    SpvBuilder::emit(&mut b.body, OP_I_ADD_CARRY, &[carry_ty, sum, lo, offset_id]);
+    let new_lo = b.alloc();
+    SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, new_lo, sum, 0]);
+    let carry = b.alloc();
+    SpvBuilder::emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_u32, carry, sum, 1]);
+    let new_hi = b.alloc();
+    SpvBuilder::emit(&mut b.body, OP_I_ADD, &[ty_u32, new_hi, hi, carry]);
+    let out = b.alloc();
+    SpvBuilder::emit(
+        &mut b.body,
+        OP_COMPOSITE_CONSTRUCT,
+        &[ty_v2u32, out, new_lo, new_hi],
+    );
+    out
+}
+
+/// Emits the overflow-safe unsigned bounds condition:
+/// `access_bytes <= byte_size && byte_off <= byte_size - access_bytes`,
+/// optionally conjoined with `extra_in_bounds` (e.g. no offset-math overflow).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_bounds_check_cond(
+    b: &mut SpvBuilder,
+    ty_bool: u32,
+    ty_u32: u32,
+    byte_size: u32,
+    byte_off: u32,
+    access_bytes: u32,
+    extra_in_bounds: Option<u32>,
+) -> u32 {
+    let fits_size = b.alloc();
+    SpvBuilder::emit(
+        &mut b.body,
+        OP_U_LESS_THAN_EQUAL,
+        &[ty_bool, fits_size, access_bytes, byte_size],
+    );
+    let max_off = b.alloc();
+    SpvBuilder::emit(
+        &mut b.body,
+        OP_I_SUB,
+        &[ty_u32, max_off, byte_size, access_bytes],
+    );
+    let off_ok = b.alloc();
+    SpvBuilder::emit(
+        &mut b.body,
+        OP_U_LESS_THAN_EQUAL,
+        &[ty_bool, off_ok, byte_off, max_off],
+    );
+    let base_ok = b.alloc();
+    SpvBuilder::emit(
+        &mut b.body,
+        OP_LOGICAL_AND,
+        &[ty_bool, base_ok, fits_size, off_ok],
+    );
+    if let Some(extra) = extra_in_bounds {
+        let combined = b.alloc();
+        SpvBuilder::emit(
+            &mut b.body,
+            OP_LOGICAL_AND,
+            &[ty_bool, combined, base_ok, extra],
+        );
+        combined
+    } else {
+        base_ok
+    }
+}
+
+/// Opens a structured `OpSelectionMerge` + `OpBranchConditional` guarding a
+/// single `then` region whose false edge skips straight to `merge_lbl`.
+/// Returns `(pre_lbl, merge_lbl)`.
+pub(crate) fn emit_selection_begin(
+    b: &mut SpvBuilder,
+    cur_block_lbl: &mut u32,
+    cond_id: u32,
+) -> (u32, u32) {
+    let pre_lbl = *cur_block_lbl;
+    let then_lbl = b.alloc();
+    let merge_lbl = b.alloc();
+    SpvBuilder::emit(&mut b.body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+    SpvBuilder::emit(
+        &mut b.body,
+        OP_BRANCH_CONDITIONAL,
+        &[cond_id, then_lbl, merge_lbl],
+    );
+    SpvBuilder::emit(&mut b.body, OP_LABEL, &[then_lbl]);
+    *cur_block_lbl = then_lbl;
+    (pre_lbl, merge_lbl)
+}
+
+/// Closes a void guarded region opened by [`emit_selection_begin`].
+pub(crate) fn emit_selection_end_void(b: &mut SpvBuilder, cur_block_lbl: &mut u32, merge_lbl: u32) {
+    SpvBuilder::emit(&mut b.body, OP_BRANCH, &[merge_lbl]);
+    SpvBuilder::emit(&mut b.body, OP_LABEL, &[merge_lbl]);
+    *cur_block_lbl = merge_lbl;
+}
+
+/// Emits a structured `OpSelectionMerge` + `OpBranchConditional` that executes
+/// `emit_then` only when `cond_id` is true (skipping it when out of bounds).
+pub(crate) fn emit_psb_guarded_void(
+    b: &mut SpvBuilder,
+    cur_block_lbl: &mut u32,
+    cond_id: u32,
+    emit_then: impl FnOnce(&mut SpvBuilder, &mut u32),
+) {
+    let (_, merge_lbl) = emit_selection_begin(b, cur_block_lbl, cond_id);
+    emit_then(b, cur_block_lbl);
+    emit_selection_end_void(b, cur_block_lbl, merge_lbl);
+}
+
+/// Emits a structured `OpSelectionMerge` + `OpBranchConditional` + `OpPhi` that
+/// evaluates `emit_then` only when `cond_id` is true and yields `default_id`
+/// otherwise (never evaluating faulting loads or atomics out of bounds).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_psb_guarded_value(
+    b: &mut SpvBuilder,
+    cur_block_lbl: &mut u32,
+    cond_id: u32,
+    val_ty: u32,
+    default_id: u32,
+    emit_then: impl FnOnce(&mut SpvBuilder, &mut u32) -> u32,
+) -> u32 {
+    let (pre_lbl, merge_lbl) = emit_selection_begin(b, cur_block_lbl, cond_id);
+    let then_val = emit_then(b, cur_block_lbl);
+    let then_exit_lbl = *cur_block_lbl;
+    SpvBuilder::emit(&mut b.body, OP_BRANCH, &[merge_lbl]);
+    SpvBuilder::emit(&mut b.body, OP_LABEL, &[merge_lbl]);
+    *cur_block_lbl = merge_lbl;
+    let merged = b.alloc();
+    SpvBuilder::emit(
+        &mut b.body,
+        OP_PHI,
+        &[val_ty, merged, then_val, then_exit_lbl, default_id, pre_lbl],
+    );
+    merged
 }
 
 /// Explicit element-type allowlist for `dx.op.rawBufferLoad` (139) and
@@ -539,16 +747,6 @@ impl ConsoleMemCtx<'_> {
             &mut self.b.body,
             OP_BITCAST,
             &[self.types.ptr_psb_u32, ptr, addr_uvec2],
-        );
-        ptr
-    }
-
-    fn emit_psb_ptr_f32(&mut self, addr_uvec2: u32) -> u32 {
-        let ptr = self.b.alloc();
-        SpvBuilder::emit(
-            &mut self.b.body,
-            OP_BITCAST,
-            &[self.types.ptr_psb_f32, ptr, addr_uvec2],
         );
         ptr
     }
@@ -1191,16 +1389,19 @@ pub(crate) fn emit_console_mem_intrinsic(
 }
 
 /// Lowers `xbox.TypedLoad.i32(opcode, handle, index, flags) -> %dx.types.ResRet.i32`.
-/// Reuses `load_handle_base_va` from `dxil.rs` and loads 4 consecutive `i32`
-/// words at `byte_off + ch * 4` with status `0`. For `RawBuffer` handles
+/// Reuses `load_handle_base_va` and bounds-checks each of the 4 consecutive
+/// `i32` words at `byte_off + ch * 4` against `byte_size` (defaulting
+/// out-of-bounds lanes to `0`), with status `0`. For `RawBuffer` handles
 /// (`handle_kind == 11`), `index` is used directly as `byte_off` without stride
 /// scaling; for strided buffers (`handle_stride > 0`), `byte_off` is
-/// `index * handle_stride`. Other zero-stride handles fail closed.
+/// `index * handle_stride` (overflow-checked). Other zero-stride handles fail closed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_typed_load_i32(
     ctx: &mut ConsoleMemCtx<'_>,
     res_id: usize,
     args: &[usize],
     base_va: u32,
+    byte_size: u32,
     handle_kind: u32,
     handle_stride: u32,
 ) -> Result<(), ShaderBridgeError> {
@@ -1221,65 +1422,96 @@ pub(crate) fn emit_typed_load_i32(
     };
     reject_u64_dxop(idx_s)?;
     let idx_u = ctx.coerce_32bit(idx_id, idx_s, SpirvScalarTy::U32)?;
-    let byte_off = if handle_kind == 11 {
-        idx_u
+    let carry_ty = ctx.ensure_carry_struct();
+    let (byte_off, extra_ok) = if handle_kind == 11 {
+        (idx_u, None)
     } else if handle_stride > 0 {
         let stride_c = ctx.get_u32_const(handle_stride);
-        let scaled = ctx.b.alloc();
-        SpvBuilder::emit(
-            &mut ctx.b.body,
-            OP_I_MUL,
-            &[ctx.types.ty_u32, scaled, idx_u, stride_c],
+        let (scaled, mul_ok) = emit_u32_mul_checked(
+            ctx.b,
+            ctx.types.ty_bool,
+            ctx.types.ty_u32,
+            carry_ty,
+            ctx.types.c_u32_0,
+            idx_u,
+            stride_c,
         );
-        scaled
+        (scaled, Some(mul_ok))
     } else {
         return Err(ShaderBridgeError::UnsupportedDxil(
             "typed bufferLoad requires known element stride",
         ));
     };
+    let ty_bool = ctx.types.ty_bool;
+    let ty_u32 = ctx.types.ty_u32;
+    let ty_i32 = ctx.types.ty_i32;
+    let ty_v2u32 = ctx.types.ty_v2u32;
+    let ptr_psb_u32 = ctx.types.ptr_psb_u32;
+    let c_i32_0 = ctx.types.c_i32_0;
     let mut fields = Vec::with_capacity(5);
     for ch in 0..4u32 {
-        let addr = if ch == 0 {
-            ctx.add_u64_offset(base_va, byte_off)
+        let access_bytes_c = ctx.get_u32_const(ch * 4 + 4);
+        let ch_off_c = if ch == 0 {
+            0
         } else {
-            let ch_off = ctx.get_u32_const(ch * 4);
-            let total_off = ctx.b.alloc();
-            SpvBuilder::emit(
-                &mut ctx.b.body,
-                OP_I_ADD,
-                &[ctx.types.ty_u32, total_off, byte_off, ch_off],
-            );
-            ctx.add_u64_offset(base_va, total_off)
+            ctx.get_u32_const(ch * 4)
         };
-        let ptr = ctx.emit_psb_ptr_u32(addr);
-        let w_u32 = ctx.b.alloc();
-        SpvBuilder::emit(
-            &mut ctx.b.body,
-            OP_LOAD,
-            &[ctx.types.ty_u32, w_u32, ptr, MEM_ACCESS_ALIGNED, 4],
+        let cond = emit_bounds_check_cond(
+            ctx.b,
+            ty_bool,
+            ty_u32,
+            byte_size,
+            byte_off,
+            access_bytes_c,
+            extra_ok,
         );
-        let w_i32 = ctx.b.alloc();
-        SpvBuilder::emit(
-            &mut ctx.b.body,
-            OP_BITCAST,
-            &[ctx.types.ty_i32, w_i32, w_u32],
-        );
+        let w_i32 =
+            emit_psb_guarded_value(ctx.b, ctx.cur_block_lbl, cond, ty_i32, c_i32_0, |b, _| {
+                let off = if ch == 0 {
+                    byte_off
+                } else {
+                    let total_off = b.alloc();
+                    SpvBuilder::emit(
+                        &mut b.body,
+                        OP_I_ADD,
+                        &[ty_u32, total_off, byte_off, ch_off_c],
+                    );
+                    total_off
+                };
+                let addr = add_u64_offset_raw(b, ty_u32, ty_v2u32, carry_ty, base_va, off);
+                let ptr = b.alloc();
+                SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, ptr, addr]);
+                let w_u32 = b.alloc();
+                SpvBuilder::emit(
+                    &mut b.body,
+                    OP_LOAD,
+                    &[ty_u32, w_u32, ptr, MEM_ACCESS_ALIGNED, 4],
+                );
+                let loaded_i32 = b.alloc();
+                SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ty_i32, loaded_i32, w_u32]);
+                loaded_i32
+            });
         fields.push((w_i32, SpirvScalarTy::I32));
     }
-    fields.push((ctx.types.c_i32_0, SpirvScalarTy::I32));
+    fields.push((c_i32_0, SpirvScalarTy::I32));
     ctx.vals.insert(res_id, DxilVal::scalar_aggregate(fields));
     Ok(())
 }
 
 /// Validates and lowers `dx.op.rawBufferLoad` (139) for all allowlisted element types.
+/// Bounds-checks each enabled component against `byte_size` at exact element width,
+/// returning `0` for out-of-bounds lanes.
 /// Returns a 5-field `{ T, T, T, T, i32 }` `DxilVal` ready for `vals.insert`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_raw_buffer_load(
     ctx: &mut ConsoleMemCtx<'_>,
     elem_kind: RawBufferElemTy,
     ret_ty: usize,
     args: &[usize],
     base_va: u32,
+    byte_size: u32,
     byte_off: u32,
+    extra_in_bounds: Option<u32>,
 ) -> Result<DxilVal, ShaderBridgeError> {
     // Validate return struct field types for extended element widths.
     let field_ty_ok: Option<fn(Option<&LlvmType>) -> bool> = match elem_kind {
@@ -1351,6 +1583,17 @@ pub(crate) fn emit_raw_buffer_load(
         ctx.check_raw_u16_static_offset(args, "unsupported rawBufferLoad alignment in DXIL")?;
     }
 
+    let carry_ty = ctx.ensure_carry_struct();
+    let ty_bool = ctx.types.ty_bool;
+    let ty_u32 = ctx.types.ty_u32;
+    let ty_i32 = ctx.types.ty_i32;
+    let ty_f32 = ctx.types.ty_f32;
+    let ty_v2u32 = ctx.types.ty_v2u32;
+    let ty_v2f32 = ctx.types.ty_v2f32;
+    let ptr_psb_u32 = ctx.types.ptr_psb_u32;
+    let ptr_psb_f32 = ctx.types.ptr_psb_f32;
+    let glsl_ext = ctx.types.glsl_ext;
+
     match elem_kind {
         RawBufferElemTy::I64 => {
             let mut fields = Vec::with_capacity(5);
@@ -1359,45 +1602,78 @@ pub(crate) fn emit_raw_buffer_load(
                     fields.push(DxilAggElem::Scalar(ctx.types.c_v2u32_0, SpirvScalarTy::U64));
                     continue;
                 }
-                let lo_addr = if ch == 0 {
-                    ctx.add_u64_offset(base_va, byte_off)
+                let ch_off_c = if ch == 0 {
+                    0
                 } else {
-                    let ch_off = ctx.get_u32_const(ch * 8);
-                    let total_off = ctx.b.alloc();
-                    SpvBuilder::emit(
-                        &mut ctx.b.body,
-                        OP_I_ADD,
-                        &[ctx.types.ty_u32, total_off, byte_off, ch_off],
-                    );
-                    ctx.add_u64_offset(base_va, total_off)
+                    ctx.get_u32_const(ch * 8)
                 };
                 let hi_ch_off = ctx.get_u32_const(ch * 8 + 4);
-                let hi_total_off = ctx.b.alloc();
-                SpvBuilder::emit(
-                    &mut ctx.b.body,
-                    OP_I_ADD,
-                    &[ctx.types.ty_u32, hi_total_off, byte_off, hi_ch_off],
+                let access_bytes_c = ctx.get_u32_const(ch * 8 + 8);
+                let cond = emit_bounds_check_cond(
+                    ctx.b,
+                    ty_bool,
+                    ty_u32,
+                    byte_size,
+                    byte_off,
+                    access_bytes_c,
+                    extra_in_bounds,
                 );
-                let hi_addr = ctx.add_u64_offset(base_va, hi_total_off);
-                let lo_ptr = ctx.emit_psb_ptr_u32(lo_addr);
-                let lo_word = ctx.b.alloc();
-                SpvBuilder::emit(
-                    &mut ctx.b.body,
-                    OP_LOAD,
-                    &[ctx.types.ty_u32, lo_word, lo_ptr, MEM_ACCESS_ALIGNED, 4],
-                );
-                let hi_ptr = ctx.emit_psb_ptr_u32(hi_addr);
-                let hi_word = ctx.b.alloc();
-                SpvBuilder::emit(
-                    &mut ctx.b.body,
-                    OP_LOAD,
-                    &[ctx.types.ty_u32, hi_word, hi_ptr, MEM_ACCESS_ALIGNED, 4],
-                );
-                let val64 = ctx.b.alloc();
-                SpvBuilder::emit(
-                    &mut ctx.b.body,
-                    OP_COMPOSITE_CONSTRUCT,
-                    &[ctx.types.ty_v2u32, val64, lo_word, hi_word],
+                let val64 = emit_psb_guarded_value(
+                    ctx.b,
+                    ctx.cur_block_lbl,
+                    cond,
+                    ty_v2u32,
+                    ctx.types.c_v2u32_0,
+                    |b, _| {
+                        let lo_addr = if ch == 0 {
+                            add_u64_offset_raw(b, ty_u32, ty_v2u32, carry_ty, base_va, byte_off)
+                        } else {
+                            let total_off = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_I_ADD,
+                                &[ty_u32, total_off, byte_off, ch_off_c],
+                            );
+                            add_u64_offset_raw(b, ty_u32, ty_v2u32, carry_ty, base_va, total_off)
+                        };
+                        let hi_total_off = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_I_ADD,
+                            &[ty_u32, hi_total_off, byte_off, hi_ch_off],
+                        );
+                        let hi_addr = add_u64_offset_raw(
+                            b,
+                            ty_u32,
+                            ty_v2u32,
+                            carry_ty,
+                            base_va,
+                            hi_total_off,
+                        );
+                        let lo_ptr = b.alloc();
+                        SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, lo_ptr, lo_addr]);
+                        let lo_word = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_LOAD,
+                            &[ty_u32, lo_word, lo_ptr, MEM_ACCESS_ALIGNED, 4],
+                        );
+                        let hi_ptr = b.alloc();
+                        SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, hi_ptr, hi_addr]);
+                        let hi_word = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_LOAD,
+                            &[ty_u32, hi_word, hi_ptr, MEM_ACCESS_ALIGNED, 4],
+                        );
+                        let packed = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[ty_v2u32, packed, lo_word, hi_word],
+                        );
+                        packed
+                    },
                 );
                 fields.push(DxilAggElem::Scalar(val64, SpirvScalarTy::U64));
             }
@@ -1406,10 +1682,10 @@ pub(crate) fn emit_raw_buffer_load(
         }
         RawBufferElemTy::U32 | RawBufferElemTy::F32 => {
             let is_f32 = matches!(elem_kind, RawBufferElemTy::F32);
-            let (elem_ty, scalar_ty, zero_id) = if is_f32 {
-                (ctx.types.ty_f32, SpirvScalarTy::F32, ctx.types.c_f32_0)
+            let (elem_ty, ptr_ty, scalar_ty, zero_id) = if is_f32 {
+                (ty_f32, ptr_psb_f32, SpirvScalarTy::F32, ctx.types.c_f32_0)
             } else {
-                (ctx.types.ty_u32, SpirvScalarTy::U32, ctx.types.c_u32_0)
+                (ty_u32, ptr_psb_u32, SpirvScalarTy::U32, ctx.types.c_u32_0)
             };
             let mut fields = Vec::with_capacity(5);
             for ch in 0..4u32 {
@@ -1417,28 +1693,50 @@ pub(crate) fn emit_raw_buffer_load(
                     fields.push((zero_id, scalar_ty));
                     continue;
                 }
-                let addr = if ch == 0 {
-                    ctx.add_u64_offset(base_va, byte_off)
+                let ch_off_c = if ch == 0 {
+                    0
                 } else {
-                    let ch_off = ctx.get_u32_const(ch * 4);
-                    let total_off = ctx.b.alloc();
-                    SpvBuilder::emit(
-                        &mut ctx.b.body,
-                        OP_I_ADD,
-                        &[ctx.types.ty_u32, total_off, byte_off, ch_off],
-                    );
-                    ctx.add_u64_offset(base_va, total_off)
+                    ctx.get_u32_const(ch * 4)
                 };
-                let elem_ptr = if is_f32 {
-                    ctx.emit_psb_ptr_f32(addr)
-                } else {
-                    ctx.emit_psb_ptr_u32(addr)
-                };
-                let loaded = ctx.b.alloc();
-                SpvBuilder::emit(
-                    &mut ctx.b.body,
-                    OP_LOAD,
-                    &[elem_ty, loaded, elem_ptr, MEM_ACCESS_ALIGNED, 4],
+                let access_bytes_c = ctx.get_u32_const(ch * 4 + 4);
+                let cond = emit_bounds_check_cond(
+                    ctx.b,
+                    ty_bool,
+                    ty_u32,
+                    byte_size,
+                    byte_off,
+                    access_bytes_c,
+                    extra_in_bounds,
+                );
+                let loaded = emit_psb_guarded_value(
+                    ctx.b,
+                    ctx.cur_block_lbl,
+                    cond,
+                    elem_ty,
+                    zero_id,
+                    |b, _| {
+                        let off = if ch == 0 {
+                            byte_off
+                        } else {
+                            let total_off = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_I_ADD,
+                                &[ty_u32, total_off, byte_off, ch_off_c],
+                            );
+                            total_off
+                        };
+                        let addr = add_u64_offset_raw(b, ty_u32, ty_v2u32, carry_ty, base_va, off);
+                        let elem_ptr = b.alloc();
+                        SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_ty, elem_ptr, addr]);
+                        let v = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_LOAD,
+                            &[elem_ty, v, elem_ptr, MEM_ACCESS_ALIGNED, 4],
+                        );
+                        v
+                    },
                 );
                 fields.push((loaded, scalar_ty));
             }
@@ -1459,12 +1757,12 @@ pub(crate) fn emit_raw_buffer_load(
             let sub_mask_c = ctx.get_u32_const(sub_mask);
             let c_3 = ctx.get_u32_const(3);
             let width_c = ctx.get_u32_const(bit_width);
-            let (zero_id, scalar_ty) = match elem_kind {
-                RawBufferElemTy::F16 => (ctx.types.c_f32_0, SpirvScalarTy::F32),
+            let (zero_id, val_ty, scalar_ty) = match elem_kind {
+                RawBufferElemTy::F16 => (ctx.types.c_f32_0, ty_f32, SpirvScalarTy::F32),
                 RawBufferElemTy::I16 | RawBufferElemTy::I8 => {
-                    (ctx.types.c_i32_0, SpirvScalarTy::I32)
+                    (ctx.types.c_i32_0, ty_i32, SpirvScalarTy::I32)
                 }
-                _ => (ctx.types.c_u32_0, SpirvScalarTy::U32),
+                _ => (ctx.types.c_u32_0, ty_u32, SpirvScalarTy::U32),
             };
             let mut fields = Vec::with_capacity(5);
             for ch in 0..4u32 {
@@ -1472,98 +1770,113 @@ pub(crate) fn emit_raw_buffer_load(
                     fields.push((zero_id, scalar_ty));
                     continue;
                 }
-                let total_off = if ch == 0 {
-                    byte_off
+                let ch_off_c = if ch == 0 {
+                    0
                 } else {
-                    let ch_off = ctx.get_u32_const(ch * stride);
-                    let sum = ctx.b.alloc();
-                    SpvBuilder::emit(
-                        &mut ctx.b.body,
-                        OP_I_ADD,
-                        &[ctx.types.ty_u32, sum, byte_off, ch_off],
-                    );
-                    sum
+                    ctx.get_u32_const(ch * stride)
                 };
-                let word_off = ctx.b.alloc();
-                SpvBuilder::emit(
-                    &mut ctx.b.body,
-                    OP_BITWISE_AND,
-                    &[ctx.types.ty_u32, word_off, total_off, align_down_mask],
+                let access_bytes_c = ctx.get_u32_const(ch * stride + stride);
+                let cond = emit_bounds_check_cond(
+                    ctx.b,
+                    ty_bool,
+                    ty_u32,
+                    byte_size,
+                    byte_off,
+                    access_bytes_c,
+                    extra_in_bounds,
                 );
-                let sub_off = ctx.b.alloc();
-                SpvBuilder::emit(
-                    &mut ctx.b.body,
-                    OP_BITWISE_AND,
-                    &[ctx.types.ty_u32, sub_off, total_off, sub_mask_c],
+                let val_id = emit_psb_guarded_value(
+                    ctx.b,
+                    ctx.cur_block_lbl,
+                    cond,
+                    val_ty,
+                    zero_id,
+                    |b, _| {
+                        let total_off = if ch == 0 {
+                            byte_off
+                        } else {
+                            let sum = b.alloc();
+                            SpvBuilder::emit(
+                                &mut b.body,
+                                OP_I_ADD,
+                                &[ty_u32, sum, byte_off, ch_off_c],
+                            );
+                            sum
+                        };
+                        let word_off = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_BITWISE_AND,
+                            &[ty_u32, word_off, total_off, align_down_mask],
+                        );
+                        let sub_off = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_BITWISE_AND,
+                            &[ty_u32, sub_off, total_off, sub_mask_c],
+                        );
+                        let shift_bits = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_SHIFT_LEFT_LOGICAL,
+                            &[ty_u32, shift_bits, sub_off, c_3],
+                        );
+                        let addr =
+                            add_u64_offset_raw(b, ty_u32, ty_v2u32, carry_ty, base_va, word_off);
+                        let word_ptr = b.alloc();
+                        SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, word_ptr, addr]);
+                        let word = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_LOAD,
+                            &[ty_u32, word, word_ptr, MEM_ACCESS_ALIGNED, 4],
+                        );
+                        match elem_kind {
+                            RawBufferElemTy::U16 | RawBufferElemTy::U8 => {
+                                let ext = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_BIT_FIELD_U_EXTRACT,
+                                    &[ty_u32, ext, word, shift_bits, width_c],
+                                );
+                                ext
+                            }
+                            RawBufferElemTy::I16 | RawBufferElemTy::I8 => {
+                                let word_i = b.alloc();
+                                SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ty_i32, word_i, word]);
+                                let ext = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_BIT_FIELD_S_EXTRACT,
+                                    &[ty_i32, ext, word_i, shift_bits, width_c],
+                                );
+                                ext
+                            }
+                            RawBufferElemTy::F16 => {
+                                let shifted = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_SHIFT_RIGHT_LOGICAL,
+                                    &[ty_u32, shifted, word, shift_bits],
+                                );
+                                let pair = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_EXT_INST,
+                                    &[ty_v2f32, pair, glsl_ext, GLSL_UNPACK_HALF_2X16, shifted],
+                                );
+                                let fval = b.alloc();
+                                SpvBuilder::emit(
+                                    &mut b.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[ty_f32, fval, pair, 0],
+                                );
+                                fval
+                            }
+                            _ => unreachable!(),
+                        }
+                    },
                 );
-                let shift_bits = ctx.b.alloc();
-                SpvBuilder::emit(
-                    &mut ctx.b.body,
-                    OP_SHIFT_LEFT_LOGICAL,
-                    &[ctx.types.ty_u32, shift_bits, sub_off, c_3],
-                );
-                let addr = ctx.add_u64_offset(base_va, word_off);
-                let word_ptr = ctx.emit_psb_ptr_u32(addr);
-                let word = ctx.b.alloc();
-                SpvBuilder::emit(
-                    &mut ctx.b.body,
-                    OP_LOAD,
-                    &[ctx.types.ty_u32, word, word_ptr, MEM_ACCESS_ALIGNED, 4],
-                );
-                let val_id = match elem_kind {
-                    RawBufferElemTy::U16 | RawBufferElemTy::U8 => {
-                        let ext = ctx.b.alloc();
-                        SpvBuilder::emit(
-                            &mut ctx.b.body,
-                            OP_BIT_FIELD_U_EXTRACT,
-                            &[ctx.types.ty_u32, ext, word, shift_bits, width_c],
-                        );
-                        ext
-                    }
-                    RawBufferElemTy::I16 | RawBufferElemTy::I8 => {
-                        let word_i = ctx.b.alloc();
-                        SpvBuilder::emit(
-                            &mut ctx.b.body,
-                            OP_BITCAST,
-                            &[ctx.types.ty_i32, word_i, word],
-                        );
-                        let ext = ctx.b.alloc();
-                        SpvBuilder::emit(
-                            &mut ctx.b.body,
-                            OP_BIT_FIELD_S_EXTRACT,
-                            &[ctx.types.ty_i32, ext, word_i, shift_bits, width_c],
-                        );
-                        ext
-                    }
-                    RawBufferElemTy::F16 => {
-                        let shifted = ctx.b.alloc();
-                        SpvBuilder::emit(
-                            &mut ctx.b.body,
-                            OP_SHIFT_RIGHT_LOGICAL,
-                            &[ctx.types.ty_u32, shifted, word, shift_bits],
-                        );
-                        let pair = ctx.b.alloc();
-                        SpvBuilder::emit(
-                            &mut ctx.b.body,
-                            OP_EXT_INST,
-                            &[
-                                ctx.types.ty_v2f32,
-                                pair,
-                                ctx.types.glsl_ext,
-                                GLSL_UNPACK_HALF_2X16,
-                                shifted,
-                            ],
-                        );
-                        let fval = ctx.b.alloc();
-                        SpvBuilder::emit(
-                            &mut ctx.b.body,
-                            OP_COMPOSITE_EXTRACT,
-                            &[ctx.types.ty_f32, fval, pair, 0],
-                        );
-                        fval
-                    }
-                    _ => unreachable!(),
-                };
                 fields.push((val_id, scalar_ty));
             }
             fields.push((ctx.types.c_i32_0, SpirvScalarTy::I32));
@@ -1573,13 +1886,18 @@ pub(crate) fn emit_raw_buffer_load(
 }
 
 /// Validates and lowers `dx.op.rawBufferStore` (140) for all allowlisted element types.
-/// Sub-dword stores (`.i16`/`.u16`/`.f16`/`.i8`/`.u8`) use race-free CAS loops.
+/// Bounds-checks each enabled component against `byte_size` at exact element width,
+/// skipping out-of-bounds stores. Sub-dword stores (`.i16`/`.u16`/`.f16`/`.i8`/`.u8`)
+/// use race-free CAS loops inside the bounds guard.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_raw_buffer_store(
     ctx: &mut ConsoleMemCtx<'_>,
     elem_kind: RawBufferElemTy,
     args: &[usize],
     base_va: u32,
+    byte_size: u32,
     base_byte_off: u32,
+    extra_in_bounds: Option<u32>,
 ) -> Result<(), ShaderBridgeError> {
     let mask = if matches!(elem_kind, RawBufferElemTy::U32 | RawBufferElemTy::F32) {
         let m = args.get(8).and_then(|&a| ctx.get_const_u32(a)).unwrap_or(1);
@@ -1617,6 +1935,12 @@ pub(crate) fn emit_raw_buffer_store(
         ctx.check_raw_u16_static_offset(args, "unsupported rawBufferStore alignment in DXIL")?;
     }
 
+    let carry_ty = ctx.ensure_carry_struct();
+    let ty_bool = ctx.types.ty_bool;
+    let ty_u32 = ctx.types.ty_u32;
+    let ty_v2u32 = ctx.types.ty_v2u32;
+    let ptr_psb_u32 = ctx.types.ptr_psb_u32;
+
     match elem_kind {
         RawBufferElemTy::U32 | RawBufferElemTy::F32 => {
             for ch in 0..4u32 {
@@ -1631,24 +1955,38 @@ pub(crate) fn emit_raw_buffer_store(
                 };
                 reject_u64_dxop(v_s)?;
                 let v_u = ctx.coerce_32bit(v_id, v_s, SpirvScalarTy::U32)?;
-                let addr = if ch == 0 {
-                    ctx.add_u64_offset(base_va, base_byte_off)
+                let ch_off_c = if ch == 0 {
+                    0
                 } else {
-                    let ch_off = ctx.get_u32_const(ch * 4);
-                    let total_off = ctx.b.alloc();
-                    SpvBuilder::emit(
-                        &mut ctx.b.body,
-                        OP_I_ADD,
-                        &[ctx.types.ty_u32, total_off, base_byte_off, ch_off],
-                    );
-                    ctx.add_u64_offset(base_va, total_off)
+                    ctx.get_u32_const(ch * 4)
                 };
-                let ptr = ctx.emit_psb_ptr_u32(addr);
-                SpvBuilder::emit(
-                    &mut ctx.b.body,
-                    OP_STORE,
-                    &[ptr, v_u, MEM_ACCESS_ALIGNED, 4],
+                let access_bytes_c = ctx.get_u32_const(ch * 4 + 4);
+                let cond = emit_bounds_check_cond(
+                    ctx.b,
+                    ty_bool,
+                    ty_u32,
+                    byte_size,
+                    base_byte_off,
+                    access_bytes_c,
+                    extra_in_bounds,
                 );
+                emit_psb_guarded_void(ctx.b, ctx.cur_block_lbl, cond, |b, _| {
+                    let off = if ch == 0 {
+                        base_byte_off
+                    } else {
+                        let total_off = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_I_ADD,
+                            &[ty_u32, total_off, base_byte_off, ch_off_c],
+                        );
+                        total_off
+                    };
+                    let addr = add_u64_offset_raw(b, ty_u32, ty_v2u32, carry_ty, base_va, off);
+                    let ptr = b.alloc();
+                    SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, ptr, addr]);
+                    SpvBuilder::emit(&mut b.body, OP_STORE, &[ptr, v_u, MEM_ACCESS_ALIGNED, 4]);
+                });
             }
             Ok(())
         }
@@ -1669,46 +2007,57 @@ pub(crate) fn emit_raw_buffer_store(
                 SpvBuilder::emit(
                     &mut ctx.b.body,
                     OP_COMPOSITE_EXTRACT,
-                    &[ctx.types.ty_u32, lo, v_id, 0],
+                    &[ty_u32, lo, v_id, 0],
                 );
                 let hi = ctx.b.alloc();
                 SpvBuilder::emit(
                     &mut ctx.b.body,
                     OP_COMPOSITE_EXTRACT,
-                    &[ctx.types.ty_u32, hi, v_id, 1],
+                    &[ty_u32, hi, v_id, 1],
                 );
-                let lo_addr = if ch == 0 {
-                    ctx.add_u64_offset(base_va, base_byte_off)
+                let ch_off_c = if ch == 0 {
+                    0
                 } else {
-                    let ch_off = ctx.get_u32_const(ch * 8);
-                    let total_off = ctx.b.alloc();
-                    SpvBuilder::emit(
-                        &mut ctx.b.body,
-                        OP_I_ADD,
-                        &[ctx.types.ty_u32, total_off, base_byte_off, ch_off],
-                    );
-                    ctx.add_u64_offset(base_va, total_off)
+                    ctx.get_u32_const(ch * 8)
                 };
                 let hi_ch_off = ctx.get_u32_const(ch * 8 + 4);
-                let hi_total_off = ctx.b.alloc();
-                SpvBuilder::emit(
-                    &mut ctx.b.body,
-                    OP_I_ADD,
-                    &[ctx.types.ty_u32, hi_total_off, base_byte_off, hi_ch_off],
+                let access_bytes_c = ctx.get_u32_const(ch * 8 + 8);
+                let cond = emit_bounds_check_cond(
+                    ctx.b,
+                    ty_bool,
+                    ty_u32,
+                    byte_size,
+                    base_byte_off,
+                    access_bytes_c,
+                    extra_in_bounds,
                 );
-                let hi_addr = ctx.add_u64_offset(base_va, hi_total_off);
-                let lo_ptr = ctx.emit_psb_ptr_u32(lo_addr);
-                SpvBuilder::emit(
-                    &mut ctx.b.body,
-                    OP_STORE,
-                    &[lo_ptr, lo, MEM_ACCESS_ALIGNED, 4],
-                );
-                let hi_ptr = ctx.emit_psb_ptr_u32(hi_addr);
-                SpvBuilder::emit(
-                    &mut ctx.b.body,
-                    OP_STORE,
-                    &[hi_ptr, hi, MEM_ACCESS_ALIGNED, 4],
-                );
+                emit_psb_guarded_void(ctx.b, ctx.cur_block_lbl, cond, |b, _| {
+                    let lo_addr = if ch == 0 {
+                        add_u64_offset_raw(b, ty_u32, ty_v2u32, carry_ty, base_va, base_byte_off)
+                    } else {
+                        let total_off = b.alloc();
+                        SpvBuilder::emit(
+                            &mut b.body,
+                            OP_I_ADD,
+                            &[ty_u32, total_off, base_byte_off, ch_off_c],
+                        );
+                        add_u64_offset_raw(b, ty_u32, ty_v2u32, carry_ty, base_va, total_off)
+                    };
+                    let hi_total_off = b.alloc();
+                    SpvBuilder::emit(
+                        &mut b.body,
+                        OP_I_ADD,
+                        &[ty_u32, hi_total_off, base_byte_off, hi_ch_off],
+                    );
+                    let hi_addr =
+                        add_u64_offset_raw(b, ty_u32, ty_v2u32, carry_ty, base_va, hi_total_off);
+                    let lo_ptr = b.alloc();
+                    SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, lo_ptr, lo_addr]);
+                    SpvBuilder::emit(&mut b.body, OP_STORE, &[lo_ptr, lo, MEM_ACCESS_ALIGNED, 4]);
+                    let hi_ptr = b.alloc();
+                    SpvBuilder::emit(&mut b.body, OP_BITCAST, &[ptr_psb_u32, hi_ptr, hi_addr]);
+                    SpvBuilder::emit(&mut b.body, OP_STORE, &[hi_ptr, hi, MEM_ACCESS_ALIGNED, 4]);
+                });
             }
             Ok(())
         }
@@ -1762,15 +2111,30 @@ pub(crate) fn emit_raw_buffer_store(
                 } else {
                     ctx.coerce_32bit(v_id, v_s, SpirvScalarTy::U32)?
                 };
+                let ch_off_c = if ch == 0 {
+                    0
+                } else {
+                    ctx.get_u32_const(ch * stride)
+                };
+                let access_bytes_c = ctx.get_u32_const(ch * stride + stride);
+                let cond = emit_bounds_check_cond(
+                    ctx.b,
+                    ty_bool,
+                    ty_u32,
+                    byte_size,
+                    base_byte_off,
+                    access_bytes_c,
+                    extra_in_bounds,
+                );
+                let (_, merge_lbl) = emit_selection_begin(ctx.b, ctx.cur_block_lbl, cond);
                 let total_off = if ch == 0 {
                     base_byte_off
                 } else {
-                    let ch_off = ctx.get_u32_const(ch * stride);
                     let sum = ctx.b.alloc();
                     SpvBuilder::emit(
                         &mut ctx.b.body,
                         OP_I_ADD,
-                        &[ctx.types.ty_u32, sum, base_byte_off, ch_off],
+                        &[ty_u32, sum, base_byte_off, ch_off_c],
                     );
                     sum
                 };
@@ -1778,23 +2142,24 @@ pub(crate) fn emit_raw_buffer_store(
                 SpvBuilder::emit(
                     &mut ctx.b.body,
                     OP_BITWISE_AND,
-                    &[ctx.types.ty_u32, word_off, total_off, align_down_mask],
+                    &[ty_u32, word_off, total_off, align_down_mask],
                 );
                 let sub_off = ctx.b.alloc();
                 SpvBuilder::emit(
                     &mut ctx.b.body,
                     OP_BITWISE_AND,
-                    &[ctx.types.ty_u32, sub_off, total_off, sub_mask_c],
+                    &[ty_u32, sub_off, total_off, sub_mask_c],
                 );
                 let shift_bits = ctx.b.alloc();
                 SpvBuilder::emit(
                     &mut ctx.b.body,
                     OP_SHIFT_LEFT_LOGICAL,
-                    &[ctx.types.ty_u32, shift_bits, sub_off, c_3],
+                    &[ty_u32, shift_bits, sub_off, c_3],
                 );
                 let addr = ctx.add_u64_offset(base_va, word_off);
                 let ptr = ctx.emit_psb_ptr_u32(addr);
                 emit_cas_masked_update_u32(ctx, ptr, shift_bits, width_mask, new_bits);
+                emit_selection_end_void(ctx.b, ctx.cur_block_lbl, merge_lbl);
             }
             Ok(())
         }
