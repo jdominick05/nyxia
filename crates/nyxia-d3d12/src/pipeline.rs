@@ -366,95 +366,357 @@ fn resolve_local_size_id(
     Some(out)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RootTier {
-    Unrooted = 0,
-    Buffer = 1,
-    Table = 2,
+    Buffer,
+    Table,
+}
+
+const MAX_DNF_CLAUSES: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParamClause {
+    /// Bit `i`: caller argument `i` must be `>= Buffer` (`Buffer` or `Table`).
+    /// Invariant: `table_all` is always a subset of `buf_all`.
+    buf_all: u32,
+    /// Bit `i`: caller argument `i` must be `Table`.
+    table_all: u32,
+}
+
+impl ParamClause {
+    const TRUE: Self = Self {
+        buf_all: 0,
+        table_all: 0,
+    };
+
+    #[inline]
+    const fn new(buf_all: u32, table_all: u32) -> Self {
+        Self {
+            buf_all: buf_all | table_all,
+            table_all,
+        }
+    }
+
+    #[inline]
+    const fn is_true(self) -> bool {
+        self.buf_all == 0 && self.table_all == 0
+    }
+
+    #[inline]
+    const fn weight(self) -> u32 {
+        self.buf_all.count_ones() + self.table_all.count_ones()
+    }
+
+    /// `true` when `self` is weaker than or equal to `other` (i.e. `other` implies `self`).
+    #[inline]
+    const fn subsumes(self, other: Self) -> bool {
+        (self.buf_all & other.buf_all) == self.buf_all
+            && (self.table_all & other.table_all) == self.table_all
+    }
+
+    /// Logical conjunction (`self && other`).
+    #[inline]
+    const fn conjoin(self, other: Self) -> Self {
+        Self::new(
+            self.buf_all | other.buf_all,
+            self.table_all | other.table_all,
+        )
+    }
+
+    #[inline]
+    const fn cmp_canonical(self, other: Self) -> std::cmp::Ordering {
+        let wa = self.weight();
+        let wb = other.weight();
+        if wa < wb {
+            std::cmp::Ordering::Less
+        } else if wa > wb {
+            std::cmp::Ordering::Greater
+        } else if self.buf_all < other.buf_all {
+            std::cmp::Ordering::Less
+        } else if self.buf_all > other.buf_all {
+            std::cmp::Ordering::Greater
+        } else if self.table_all < other.table_all {
+            std::cmp::Ordering::Less
+        } else if self.table_all > other.table_all {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    }
+}
+
+impl PartialOrd for ParamClause {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ParamClause {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp_canonical(*other)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CondEval {
+    top: bool,
+    cond: ClauseSet,
+}
+
+impl CondEval {
+    const FALSE: Self = Self {
+        top: false,
+        cond: ClauseSet::EMPTY,
+    };
+    const TRUE: Self = Self {
+        top: false,
+        cond: ClauseSet::TRUE,
+    };
+    const TOP: Self = Self {
+        top: true,
+        cond: ClauseSet::TRUE,
+    };
+
+    #[inline]
+    fn union(self, other: Self) -> Self {
+        if self.top || other.top {
+            Self::TOP
+        } else {
+            Self {
+                top: false,
+                cond: self.cond.union(other.cond),
+            }
+        }
+    }
+
+    #[inline]
+    fn intersect(self, other: Self) -> Self {
+        if self.top {
+            other
+        } else if other.top {
+            self
+        } else {
+            Self {
+                top: false,
+                cond: self.cond.intersect(other.cond),
+            }
+        }
+    }
+}
+
+/// Canonical, canonically sorted, subsumption-pruned DNF formula of at most
+/// [`MAX_DNF_CLAUSES`] conjunctive [`ParamClause`]s.
+///
+/// Unused trailing slots are always normalized to [`ParamClause::TRUE`].
+/// Overflow past [`MAX_DNF_CLAUSES`] drops the heaviest clauses (shrinking the
+/// rooted set), which is always fail-closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClauseSet {
+    len: u8,
+    clauses: [ParamClause; MAX_DNF_CLAUSES],
+}
+
+impl ClauseSet {
+    const EMPTY: Self = Self {
+        len: 0,
+        clauses: [ParamClause::TRUE; MAX_DNF_CLAUSES],
+    };
+
+    const TRUE: Self = Self {
+        len: 1,
+        clauses: [ParamClause::TRUE; MAX_DNF_CLAUSES],
+    };
+
+    #[inline]
+    const fn single(clause: ParamClause) -> Self {
+        Self {
+            len: 1,
+            clauses: [
+                clause,
+                ParamClause::TRUE,
+                ParamClause::TRUE,
+                ParamClause::TRUE,
+            ],
+        }
+    }
+
+    #[inline]
+    const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    const fn is_true(self) -> bool {
+        self.len == 1 && self.clauses[0].is_true()
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[ParamClause] {
+        &self.clauses[..self.len as usize]
+    }
+
+    fn insert(&mut self, clause: ParamClause) {
+        let cur_len = self.len as usize;
+        // 1. Already subsumed by (or equal to) an existing clause.
+        let mut i = 0;
+        while i < cur_len {
+            if self.clauses[i].subsumes(clause) {
+                return;
+            }
+            i += 1;
+        }
+        // 2. Remove existing clauses subsumed by `clause` (preserving canonical order).
+        let mut write = 0;
+        let mut read = 0;
+        while read < cur_len {
+            if !clause.subsumes(self.clauses[read]) {
+                self.clauses[write] = self.clauses[read];
+                write += 1;
+            }
+            read += 1;
+        }
+        // 3. Find canonical sorted insertion position.
+        let mut pos = 0;
+        while pos < write && self.clauses[pos] < clause {
+            pos += 1;
+        }
+        // 4. Overflow past MAX_DNF_CLAUSES drops heaviest clause(s) (fail-closed).
+        if pos >= MAX_DNF_CLAUSES {
+            let mut k = write;
+            while k < MAX_DNF_CLAUSES {
+                self.clauses[k] = ParamClause::TRUE;
+                k += 1;
+            }
+            self.len = write as u8;
+            return;
+        }
+        let new_len = (write + 1).min(MAX_DNF_CLAUSES);
+        let mut j = new_len - 1;
+        while j > pos {
+            self.clauses[j] = self.clauses[j - 1];
+            j -= 1;
+        }
+        self.clauses[pos] = clause;
+        let mut k = new_len;
+        while k < MAX_DNF_CLAUSES {
+            self.clauses[k] = ParamClause::TRUE;
+            k += 1;
+        }
+        self.len = new_len as u8;
+    }
+
+    fn union(self, other: Self) -> Self {
+        let mut out = self;
+        for &clause in other.as_slice() {
+            out.insert(clause);
+        }
+        out
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return Self::EMPTY;
+        }
+        let mut out = Self::EMPTY;
+        for &a in self.as_slice() {
+            for &b in other.as_slice() {
+                out.insert(a.conjoin(b));
+            }
+        }
+        out
+    }
+
+    fn eval_with_origins(self, arg_origins: &[AddrOrigin]) -> CondEval {
+        let mut out = CondEval::FALSE;
+        for &clause in self.as_slice() {
+            let mut c_eval: Option<CondEval> = None;
+            let mut m = clause.buf_all;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let Some(&ao) = arg_origins.get(bit) else {
+                    c_eval = Some(CondEval::FALSE);
+                    break;
+                };
+                let lit = if ao.top {
+                    CondEval::TOP
+                } else if (clause.table_all & (1u32 << bit)) != 0 {
+                    CondEval {
+                        top: false,
+                        cond: ao.table_cond,
+                    }
+                } else {
+                    CondEval {
+                        top: false,
+                        cond: ao.buf_cond,
+                    }
+                };
+                let next = match c_eval {
+                    Some(cur) => cur.intersect(lit),
+                    None => lit,
+                };
+                c_eval = Some(next);
+                if !next.top && next.cond.is_empty() {
+                    break;
+                }
+            }
+            let c_eval = c_eval.unwrap_or(CondEval::TRUE);
+            out = out.union(c_eval);
+            if out.top || out.cond.is_true() {
+                return out;
+            }
+        }
+        out
+    }
+
+    fn instantiate(self, arg_origins: &[AddrOrigin]) -> Self {
+        self.eval_with_origins(arg_origins).cond
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AddrOrigin {
     /// Optimistic lattice top used during fixed-point iteration over loops/Phis.
     top: bool,
-    /// Concrete host-root tier independent of function parameters (`Unrooted < Buffer < Table`).
-    tier: RootTier,
-    /// Bit `i`: if caller passes `Table` for param `i`, this value is at least `Table`.
-    table_from_table: u32,
-    /// Bit `i`: if caller passes `>= Buffer` for param `i`, this value is at least `Buffer`.
-    buf_from_buf: u32,
-    /// Bit `i`: if caller passes `Table` for param `i`, this value is at least `Buffer`
-    /// (e.g. a 1-hop `OpLoad` from a `PhysicalStorageBuffer` pointer derived from param `i`).
-    buf_from_table: u32,
+    /// DNF condition under which this value is guaranteed `>= Table`.
+    table_cond: ClauseSet,
+    /// DNF condition under which this value is guaranteed `>= Buffer`.
+    buf_cond: ClauseSet,
 }
 
 impl AddrOrigin {
     const UNROOTED: Self = Self {
         top: false,
-        tier: RootTier::Unrooted,
-        table_from_table: 0,
-        buf_from_buf: 0,
-        buf_from_table: 0,
+        table_cond: ClauseSet::EMPTY,
+        buf_cond: ClauseSet::EMPTY,
     };
     const BUFFER_ROOTED: Self = Self {
         top: false,
-        tier: RootTier::Buffer,
-        table_from_table: 0,
-        buf_from_buf: 0,
-        buf_from_table: 0,
+        table_cond: ClauseSet::EMPTY,
+        buf_cond: ClauseSet::TRUE,
     };
     const TABLE_ROOTED: Self = Self {
         top: false,
-        tier: RootTier::Table,
-        table_from_table: 0,
-        buf_from_buf: 0,
-        buf_from_table: 0,
+        table_cond: ClauseSet::TRUE,
+        buf_cond: ClauseSet::TRUE,
     };
     const TOP: Self = Self {
         top: true,
-        tier: RootTier::Table,
-        table_from_table: u32::MAX,
-        buf_from_buf: u32::MAX,
-        buf_from_table: u32::MAX,
+        table_cond: ClauseSet::TRUE,
+        buf_cond: ClauseSet::TRUE,
     };
 
     #[inline]
     const fn from_tier(tier: RootTier) -> Self {
         match tier {
-            RootTier::Unrooted => Self::UNROOTED,
             RootTier::Buffer => Self::BUFFER_ROOTED,
             RootTier::Table => Self::TABLE_ROOTED,
         }
     }
 
     #[inline]
-    const fn canonical(
-        tier: RootTier,
-        table_from_table: u32,
-        buf_from_buf: u32,
-        buf_from_table: u32,
-    ) -> Self {
-        match tier {
-            RootTier::Table => Self::TABLE_ROOTED,
-            RootTier::Buffer => Self {
-                top: false,
-                tier: RootTier::Buffer,
-                table_from_table,
-                buf_from_buf: 0,
-                buf_from_table: 0,
-            },
-            RootTier::Unrooted => {
-                let b_b = buf_from_buf | table_from_table;
-                let b_t = buf_from_table | b_b;
-                Self {
-                    top: false,
-                    tier: RootTier::Unrooted,
-                    table_from_table,
-                    buf_from_buf: b_b,
-                    buf_from_table: b_t,
-                }
-            }
-        }
+    const fn is_concretely_rooted(self) -> bool {
+        self.top || self.buf_cond.is_true() || self.table_cond.is_true()
     }
 
     #[inline]
@@ -463,10 +725,8 @@ impl AddrOrigin {
             let bit = 1u32 << idx;
             Self {
                 top: false,
-                tier: RootTier::Unrooted,
-                table_from_table: bit,
-                buf_from_buf: bit,
-                buf_from_table: bit,
+                table_cond: ClauseSet::single(ParamClause::new(bit, bit)),
+                buf_cond: ClauseSet::single(ParamClause::new(bit, 0)),
             }
         } else {
             Self::UNROOTED
@@ -474,117 +734,62 @@ impl AddrOrigin {
     }
 
     #[inline]
-    const fn union(self, other: Self) -> Self {
+    fn union(self, other: Self) -> Self {
         if self.top || other.top {
             return Self::TOP;
         }
-        let tier = if (self.tier as u8) >= (other.tier as u8) {
-            self.tier
-        } else {
-            other.tier
-        };
-        Self::canonical(
-            tier,
-            self.table_from_table | other.table_from_table,
-            self.buf_from_buf | other.buf_from_buf,
-            self.buf_from_table | other.buf_from_table,
-        )
+        Self {
+            top: false,
+            table_cond: self.table_cond.union(other.table_cond),
+            buf_cond: self.buf_cond.union(other.buf_cond),
+        }
     }
 
     #[inline]
-    const fn intersect(self, other: Self) -> Self {
+    fn intersect(self, other: Self) -> Self {
         if self.top {
             return other;
         }
         if other.top {
             return self;
         }
-        let tier = if (self.tier as u8) <= (other.tier as u8) {
-            self.tier
-        } else {
-            other.tier
-        };
-        let a_tt = if matches!(self.tier, RootTier::Table) {
-            u32::MAX
-        } else {
-            self.table_from_table
-        };
-        let b_tt = if matches!(other.tier, RootTier::Table) {
-            u32::MAX
-        } else {
-            other.table_from_table
-        };
-        let a_bb = if matches!(self.tier, RootTier::Unrooted) {
-            self.buf_from_buf
-        } else {
-            u32::MAX
-        };
-        let b_bb = if matches!(other.tier, RootTier::Unrooted) {
-            other.buf_from_buf
-        } else {
-            u32::MAX
-        };
-        let a_bt = if matches!(self.tier, RootTier::Unrooted) {
-            self.buf_from_table
-        } else {
-            u32::MAX
-        };
-        let b_bt = if matches!(other.tier, RootTier::Unrooted) {
-            other.buf_from_table
-        } else {
-            u32::MAX
-        };
-        Self::canonical(tier, a_tt & b_tt, a_bb & b_bb, a_bt & b_bt)
+        Self {
+            top: false,
+            table_cond: self.table_cond.intersect(other.table_cond),
+            buf_cond: self.buf_cond.intersect(other.buf_cond),
+        }
     }
 
     /// 1-hop `OpLoad` from a `PhysicalStorageBuffer` pointer with provenance `self`:
-    /// `Table -> Buffer`, `Buffer -> Unrooted`, `Unrooted -> Unrooted`, and `param(Table) -> Buffer`.
+    /// `Table -> Buffer`, `Buffer -> Unrooted`, `Unrooted -> Unrooted`, and `table_cond -> buf_cond`.
     #[inline]
     const fn demote_load(self) -> Self {
         if self.top {
             return Self::TOP;
         }
-        match self.tier {
-            RootTier::Table => Self::BUFFER_ROOTED,
-            RootTier::Buffer | RootTier::Unrooted => {
-                Self::canonical(RootTier::Unrooted, 0, 0, self.table_from_table)
-            }
+        Self {
+            top: false,
+            table_cond: ClauseSet::EMPTY,
+            buf_cond: self.table_cond,
         }
     }
 
-    /// Instantiate a callee's return provenance with caller argument provenances.
+    /// Instantiate a callee's return provenance with caller argument provenances
+    /// (intersect within each clause, union across clauses).
     fn instantiate(self, arg_origins: &[Self]) -> Self {
         if self.top {
             return Self::TOP;
         }
-        let mut out = Self::from_tier(self.tier);
-        let mut tt = self.table_from_table;
-        while tt != 0 {
-            let bit = tt.trailing_zeros() as usize;
-            tt &= tt - 1;
-            if let Some(&ao) = arg_origins.get(bit) {
-                out = out.union(ao);
-            }
+        let table_eval = self.table_cond.eval_with_origins(arg_origins);
+        let buf_eval = self.buf_cond.eval_with_origins(arg_origins);
+        if table_eval.top || buf_eval.top {
+            return Self::TOP;
         }
-        if matches!(self.tier, RootTier::Unrooted) {
-            let mut bb = self.buf_from_buf & !self.table_from_table;
-            while bb != 0 {
-                let bit = bb.trailing_zeros() as usize;
-                bb &= bb - 1;
-                if let Some(&ao) = arg_origins.get(bit) {
-                    out = out.union(ao.intersect(Self::BUFFER_ROOTED));
-                }
-            }
-            let mut bt = self.buf_from_table & !self.buf_from_buf;
-            while bt != 0 {
-                let bit = bt.trailing_zeros() as usize;
-                bt &= bt - 1;
-                if let Some(&ao) = arg_origins.get(bit) {
-                    out = out.union(ao.demote_load());
-                }
-            }
+        Self {
+            top: false,
+            table_cond: table_eval.cond,
+            buf_cond: buf_eval.cond.union(table_eval.cond),
         }
-        out
     }
 }
 
@@ -672,8 +877,10 @@ fn analyze_psb_in_entries(
     const_u32_words: &HashMap<u32, (u32, u32)>,
     const_ids: &std::collections::HashSet<u32>,
     const_zero_ids: &std::collections::HashSet<u32>,
+    undef_ids: &std::collections::HashSet<u32>,
     root_params: Option<&[RootParamMeta]>,
 ) -> SpirvPsbFlags {
+    const OP_UNDEF: u32 = 1;
     const OP_FUNCTION_CALL: u32 = 57;
     const OP_VARIABLE: u32 = 59;
     const OP_LOAD: u32 = 61;
@@ -700,9 +907,19 @@ fn analyze_psb_in_entries(
     const OP_SHIFT_RIGHT_ARITHMETIC: u32 = 195;
     const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
     const OP_BITWISE_OR: u32 = 197;
+    const OP_BITWISE_XOR: u32 = 198;
     const OP_BITWISE_AND: u32 = 199;
+    const OP_NOT: u32 = 200;
     const OP_PHI: u32 = 245;
     const OP_RETURN_VALUE: u32 = 254;
+    const OP_GROUP_NON_UNIFORM_BROADCAST: u32 = 337;
+    const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u32 = 338;
+    const OP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 345;
+    const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u32 = 346;
+    const OP_GROUP_NON_UNIFORM_SHUFFLE_UP: u32 = 347;
+    const OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN: u32 = 348;
+    const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u32 = 365;
+    const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u32 = 366;
     const STORAGE_CLASS_FUNCTION: u32 = 7;
 
     if psb_ptr_types.is_empty() || funcs.is_empty() || entry_ids.is_empty() {
@@ -734,16 +951,15 @@ fn analyze_psb_in_entries(
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct ParamSink {
-        /// Satisfied if any parameter in this mask is `>= Buffer` (`Buffer` or `Table`).
-        req_buf_mask: u32,
-        /// Satisfied if any parameter in this mask is `Table`.
-        req_table_mask: u32,
+        /// DNF condition over callee parameters that must hold for the converted
+        /// address to be at least `Buffer`-rooted.
+        cond: ClauseSet,
     }
 
     // Per-function summary computed to fixed-point over return origins, then propagated across
     // `OpFunctionCall` sinks:
     // - `unrooted`: function performs a direct unrooted PSB conversion.
-    // - `param_sinks`: each sink requires caller arguments satisfying `req_buf_mask` or `req_table_mask`.
+    // - `param_sinks`: each sink requires caller arguments satisfying `cond`.
     // - `calls`: `(callee_id, arg_origins)` for interprocedural sink propagation.
     #[derive(Default)]
     struct FuncSummary {
@@ -783,6 +999,8 @@ fn analyze_psb_in_entries(
             let mut pc_vec_ptr_tiers: HashMap<u32, RootTier> = HashMap::new();
             let mut local_vars: HashMap<u32, Option<u32>> = HashMap::new();
             let mut local_stores: HashMap<u32, Vec<u32>> = HashMap::new();
+            let mut fn_undef_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            let mut fn_const_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
 
             for (p_idx, &(p_ty, p_id)) in func.params.iter().enumerate() {
                 val_types.insert(p_id, p_ty);
@@ -800,6 +1018,11 @@ fn analyze_psb_in_entries(
             for inst in &func.insts {
                 let ops = inst.ops(words);
                 match inst.opcode {
+                    OP_UNDEF => {
+                        if ops.len() == 2 {
+                            fn_undef_ids.insert(ops[1]);
+                        }
+                    }
                     OP_VARIABLE => {
                         if ops.len() >= 3 && ops[2] == STORAGE_CLASS_FUNCTION {
                             let init = ops.get(3).copied();
@@ -891,7 +1114,15 @@ fn analyze_psb_in_entries(
                     | OP_COMPOSITE_CONSTRUCT
                     | OP_COMPOSITE_EXTRACT
                     | OP_VECTOR_SHUFFLE
-                    | OP_FUNCTION_CALL => {
+                    | OP_FUNCTION_CALL
+                    | OP_GROUP_NON_UNIFORM_BROADCAST
+                    | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
+                    | OP_GROUP_NON_UNIFORM_SHUFFLE
+                    | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+                    | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+                    | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
+                    | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
+                    | OP_GROUP_NON_UNIFORM_QUAD_SWAP => {
                         if ops.len() >= 2 {
                             let res_ty = ops[0];
                             let res_id = ops[1];
@@ -919,6 +1150,61 @@ fn analyze_psb_in_entries(
                     _ => {}
                 }
             }
+
+            // Derive pure constant expressions inside the function (never including `OpUndef`).
+            for _ in 0..16 {
+                let mut const_changed = false;
+                for inst in &func.insts {
+                    let ops = inst.ops(words);
+                    let derived_id = match inst.opcode {
+                        OP_COPY_OBJECT | OP_U_CONVERT | OP_S_CONVERT | OP_BITCAST | OP_NOT
+                            if ops.len() == 3
+                                && !psb_ptr_types.contains(&ops[0])
+                                && (const_ids.contains(&ops[2])
+                                    || fn_const_ids.contains(&ops[2])) =>
+                        {
+                            Some(ops[1])
+                        }
+                        OP_I_ADD
+                        | OP_I_SUB
+                        | OP_SHIFT_RIGHT_LOGICAL
+                        | OP_SHIFT_RIGHT_ARITHMETIC
+                        | OP_SHIFT_LEFT_LOGICAL
+                        | OP_BITWISE_OR
+                        | OP_BITWISE_XOR
+                        | OP_BITWISE_AND
+                            if ops.len() == 4
+                                && (const_ids.contains(&ops[2])
+                                    || fn_const_ids.contains(&ops[2]))
+                                && (const_ids.contains(&ops[3])
+                                    || fn_const_ids.contains(&ops[3])) =>
+                        {
+                            Some(ops[1])
+                        }
+                        _ => None,
+                    };
+                    if let Some(id) = derived_id
+                        && fn_const_ids.insert(id)
+                    {
+                        const_changed = true;
+                    }
+                }
+                if !const_changed {
+                    break;
+                }
+            }
+
+            // Heuristic matching untaken-predecessor SSA arms emitted by `gfx10-spv`:
+            // `OpUndef` is ignored alongside `const_zero_ids` only in `OpPhi`/`OpSelect`
+            // (without proving branch unreachability) and stays excluded from `const_ids` /
+            // `fn_const_ids` so bitwise ops with undef remain unrooted.
+            let is_zero_or_undef = |id: u32| -> bool {
+                const_zero_ids.contains(&id)
+                    || undef_ids.contains(&id)
+                    || fn_undef_ids.contains(&id)
+            };
+            let is_const_expr =
+                |id: u32| -> bool { const_ids.contains(&id) || fn_const_ids.contains(&id) };
 
             // Fixed-point provenance propagation inside the function (bounded iterations).
             for _ in 0..16 {
@@ -993,6 +1279,22 @@ fn analyze_psb_in_entries(
                                 next_val = Some((ops[1], origin_of(&origins, ops[2])));
                             }
                         }
+                        OP_GROUP_NON_UNIFORM_BROADCAST
+                        | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
+                        | OP_GROUP_NON_UNIFORM_SHUFFLE
+                        | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+                        | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+                        | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
+                        | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
+                        | OP_GROUP_NON_UNIFORM_QUAD_SWAP
+                            if ops.len() >= 4 =>
+                        {
+                            if psb_ptr_types.contains(&ops[0]) {
+                                next_psb = Some((ops[1], origin_of(&psb_ptr_origins, ops[3])));
+                            } else {
+                                next_val = Some((ops[1], origin_of(&origins, ops[3])));
+                            }
+                        }
                         OP_U_CONVERT | OP_S_CONVERT if ops.len() == 3 => {
                             next_val = Some((ops[1], origin_of(&origins, ops[2])));
                         }
@@ -1036,9 +1338,9 @@ fn analyze_psb_in_entries(
                         OP_BITWISE_AND | OP_BITWISE_OR if ops.len() == 4 => {
                             let a = ops[2];
                             let b = ops[3];
-                            let o = if const_ids.contains(&b) {
+                            let o = if is_const_expr(b) {
                                 origin_of(&origins, a)
-                            } else if const_ids.contains(&a) {
+                            } else if is_const_expr(a) {
                                 origin_of(&origins, b)
                             } else {
                                 origin_of(&origins, a).intersect(origin_of(&origins, b))
@@ -1125,9 +1427,9 @@ fn analyze_psb_in_entries(
                             let b = ops[4];
                             let is_psb = psb_ptr_types.contains(&ops[0]);
                             let map = if is_psb { &psb_ptr_origins } else { &origins };
-                            let a_zero = const_zero_ids.contains(&a);
-                            let b_zero = const_zero_ids.contains(&b);
-                            let o = match (a_zero, b_zero) {
+                            let a_ignored = is_zero_or_undef(a);
+                            let b_ignored = is_zero_or_undef(b);
+                            let o = match (a_ignored, b_ignored) {
                                 (true, true) => AddrOrigin::UNROOTED,
                                 (true, false) => origin_of(map, b),
                                 (false, true) => origin_of(map, a),
@@ -1146,7 +1448,7 @@ fn analyze_psb_in_entries(
                             let mut i = 2;
                             while i + 1 < ops.len() {
                                 let val_id = ops[i];
-                                if !const_zero_ids.contains(&val_id) {
+                                if !is_zero_or_undef(val_id) {
                                     let vo = origin_of(map, val_id);
                                     acc = Some(match acc {
                                         Some(cur) => cur.intersect(vo),
@@ -1235,13 +1537,12 @@ fn analyze_psb_in_entries(
                 match inst.opcode {
                     OP_CONVERT_U_TO_PTR if ops.len() == 3 && psb_ptr_types.contains(&ops[0]) => {
                         let addr_origin = origin_of(&origins, ops[2]);
-                        if addr_origin.tier == RootTier::Unrooted {
-                            if addr_origin.buf_from_buf == 0 && addr_origin.buf_from_table == 0 {
+                        if !addr_origin.is_concretely_rooted() {
+                            if addr_origin.buf_cond.is_empty() {
                                 unrooted = true;
                             } else {
                                 let sink = ParamSink {
-                                    req_buf_mask: addr_origin.buf_from_buf,
-                                    req_table_mask: addr_origin.buf_from_table,
+                                    cond: addr_origin.buf_cond,
                                 };
                                 if !param_sinks.contains(&sink) {
                                     param_sinks.push(sink);
@@ -1256,13 +1557,12 @@ fn analyze_psb_in_entries(
                     {
                         unbounded_psb_bitcast = true;
                         let addr_origin = origin_of(&origins, ops[2]);
-                        if addr_origin.tier == RootTier::Unrooted {
-                            if addr_origin.buf_from_buf == 0 && addr_origin.buf_from_table == 0 {
+                        if !addr_origin.is_concretely_rooted() {
+                            if addr_origin.buf_cond.is_empty() {
                                 unrooted = true;
                             } else {
                                 let sink = ParamSink {
-                                    req_buf_mask: addr_origin.buf_from_buf,
-                                    req_table_mask: addr_origin.buf_from_table,
+                                    cond: addr_origin.buf_cond,
                                 };
                                 if !param_sinks.contains(&sink) {
                                     param_sinks.push(sink);
@@ -1335,31 +1635,12 @@ fn analyze_psb_in_entries(
                     new_unrooted = true;
                 }
                 for &sink in &summaries[c_idx].param_sinks {
-                    let mut combined = AddrOrigin::UNROOTED;
-                    let mut m = sink.req_buf_mask;
-                    while m != 0 {
-                        let bit = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        if let Some(&ao) = arg_origins.get(bit) {
-                            combined = combined.union(ao);
-                        }
-                    }
-                    let mut t = sink.req_table_mask & !sink.req_buf_mask;
-                    while t != 0 {
-                        let bit = t.trailing_zeros() as usize;
-                        t &= t - 1;
-                        if let Some(&ao) = arg_origins.get(bit) {
-                            combined = combined.union(ao.demote_load());
-                        }
-                    }
-                    if combined.tier == RootTier::Unrooted {
-                        if combined.buf_from_buf == 0 && combined.buf_from_table == 0 {
+                    let combined = sink.cond.instantiate(arg_origins);
+                    if !combined.is_true() {
+                        if combined.is_empty() {
                             new_unrooted = true;
                         } else {
-                            let propagated = ParamSink {
-                                req_buf_mask: combined.buf_from_buf,
-                                req_table_mask: combined.buf_from_table,
-                            };
+                            let propagated = ParamSink { cond: combined };
                             if !summaries[idx].param_sinks.contains(&propagated)
                                 && !add_sinks.contains(&propagated)
                             {
@@ -1432,12 +1713,14 @@ struct ParsedSpirvModule {
     const_u32_words: HashMap<u32, (u32, u32)>,
     const_ids: std::collections::HashSet<u32>,
     const_zero_ids: std::collections::HashSet<u32>,
+    undef_ids: std::collections::HashSet<u32>,
     funcs: Vec<SpirvFunc>,
 }
 
 fn parse_spirv_module_for_meta(words: &[u32]) -> Option<ParsedSpirvModule> {
     const SPIRV_MAGIC: u32 = 0x0723_0203;
     const SPIRV_HEADER_WORDS: usize = 5;
+    const OP_UNDEF: u32 = 1;
     const OP_ENTRY_POINT: u32 = 15;
     const OP_EXECUTION_MODE: u32 = 16;
     const OP_TYPE_INT: u32 = 21;
@@ -1482,6 +1765,7 @@ fn parse_spirv_module_for_meta(words: &[u32]) -> Option<ParsedSpirvModule> {
     let mut const_u32_words: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut const_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut const_zero_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut undef_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut funcs: Vec<SpirvFunc> = Vec::new();
     let mut cur_func: Option<SpirvFunc> = None;
 
@@ -1582,6 +1866,11 @@ fn parse_spirv_module_for_meta(words: &[u32]) -> Option<ParsedSpirvModule> {
                         psb_ptr_types.insert(ops[0]);
                     }
                 }
+                OP_UNDEF => {
+                    if ops.len() == 2 {
+                        undef_ids.insert(ops[1]);
+                    }
+                }
                 OP_CONSTANT => {
                     if ops.len() >= 2 {
                         const_ids.insert(ops[1]);
@@ -1652,6 +1941,7 @@ fn parse_spirv_module_for_meta(words: &[u32]) -> Option<ParsedSpirvModule> {
         const_u32_words,
         const_ids,
         const_zero_ids,
+        undef_ids,
         funcs,
     })
 }
@@ -1722,6 +2012,7 @@ pub fn parse_compute_spirv_meta_with_roots(
             &parsed.const_u32_words,
             &parsed.const_ids,
             &parsed.const_zero_ids,
+            &parsed.undef_ids,
             root_params,
         )
     });
@@ -1766,6 +2057,7 @@ fn parse_spirv_psb_flags(words: &[u32], root_params: Option<&[RootParamMeta]>) -
         &parsed.const_u32_words,
         &parsed.const_ids,
         &parsed.const_zero_ids,
+        &parsed.undef_ids,
         root_params,
     )
 }
@@ -4002,5 +4294,596 @@ mod tests {
         );
         assert!(!gfx_ps.state.uses_unrooted_bda);
         assert!(gfx_ps.state.uses_unbounded_psb_bitcast);
+    }
+
+    #[test]
+    fn dnf_clause_set_subsumption_canonical_equality_and_overflow_fail_closed() {
+        let p0_b = ParamClause::new(1 << 0, 0);
+        let p0_t = ParamClause::new(1 << 0, 1 << 0);
+        let p1_b = ParamClause::new(1 << 1, 0);
+        let p2_b = ParamClause::new(1 << 2, 0);
+        let p3_b = ParamClause::new(1 << 3, 0);
+        let p4_b = ParamClause::new(1 << 4, 0);
+        let p01_b = ParamClause::new((1 << 0) | (1 << 1), 0);
+        let p0t_p1b = ParamClause::new((1 << 0) | (1 << 1), 1 << 0);
+
+        // Subsumption: weaker clause dominates stronger clause.
+        assert!(p0_b.subsumes(p0_t));
+        assert!(p0_b.subsumes(p01_b));
+        assert!(p0_b.subsumes(p0t_p1b));
+        assert!(ParamClause::TRUE.subsumes(p0t_p1b));
+        assert!(!p0_t.subsumes(p0_b));
+        assert!(!p01_b.subsumes(p0_b));
+
+        // Canonical equality across insertion orders and subsumption pruning.
+        let mut s1 = ClauseSet::EMPTY;
+        s1.insert(p0t_p1b);
+        s1.insert(p1_b);
+        s1.insert(p0_t);
+        s1.insert(p0_b);
+        s1.insert(p01_b);
+
+        let mut s2 = ClauseSet::EMPTY;
+        s2.insert(p0_b);
+        s2.insert(p1_b);
+        s2.insert(p01_b);
+        s2.insert(p0_t);
+
+        assert_eq!(s1, s2);
+        assert_eq!(s1.as_slice(), &[p0_b, p1_b]);
+
+        // TRUE absorbs everything into a single canonical clause.
+        let mut s_true = s1;
+        s_true.insert(ParamClause::TRUE);
+        assert_eq!(s_true, ClauseSet::TRUE);
+        assert!(s_true.is_true());
+
+        // >4-clause overflow drops the heaviest/trailing clause (fail-closed!).
+        let mut s_full = ClauseSet::EMPTY;
+        s_full.insert(p4_b);
+        s_full.insert(p2_b);
+        s_full.insert(p0_b);
+        s_full.insert(p3_b);
+        s_full.insert(p1_b);
+        assert_eq!(s_full.as_slice(), &[p0_b, p1_b, p2_b, p3_b]);
+
+        // Dropping p4 means evaluating with ONLY arg4 rooted fails closed to EMPTY.
+        let only_p4 = [
+            AddrOrigin::UNROOTED,
+            AddrOrigin::UNROOTED,
+            AddrOrigin::UNROOTED,
+            AddrOrigin::UNROOTED,
+            AddrOrigin::BUFFER_ROOTED,
+        ];
+        assert!(s_full.instantiate(&only_p4).is_empty());
+        let only_p2 = [
+            AddrOrigin::UNROOTED,
+            AddrOrigin::UNROOTED,
+            AddrOrigin::BUFFER_ROOTED,
+        ];
+        assert!(s_full.instantiate(&only_p2).is_true());
+
+        // Conjunctive reassembly of param0 and param1 via intersect preserves BOTH requirements.
+        let conj = AddrOrigin::param(0).intersect(AddrOrigin::param(1));
+        assert_eq!(
+            conj.instantiate(&[AddrOrigin::BUFFER_ROOTED, AddrOrigin::BUFFER_ROOTED]),
+            AddrOrigin::BUFFER_ROOTED
+        );
+        assert_eq!(
+            conj.instantiate(&[AddrOrigin::BUFFER_ROOTED, AddrOrigin::UNROOTED]),
+            AddrOrigin::UNROOTED
+        );
+        assert_eq!(
+            conj.instantiate(&[AddrOrigin::UNROOTED, AddrOrigin::TABLE_ROOTED]),
+            AddrOrigin::UNROOTED
+        );
+        assert_eq!(
+            conj.instantiate(&[AddrOrigin::TABLE_ROOTED, AddrOrigin::TABLE_ROOTED]),
+            AddrOrigin::TABLE_ROOTED
+        );
+        assert_eq!(
+            conj.demote_load()
+                .instantiate(&[AddrOrigin::TABLE_ROOTED, AddrOrigin::TABLE_ROOTED]),
+            AddrOrigin::BUFFER_ROOTED
+        );
+        assert_eq!(
+            conj.demote_load()
+                .instantiate(&[AddrOrigin::TABLE_ROOTED, AddrOrigin::BUFFER_ROOTED]),
+            AddrOrigin::UNROOTED
+        );
+
+        // TOP stays identity for intersect and absorber for union during instantiation.
+        assert_eq!(
+            conj.instantiate(&[AddrOrigin::TOP, AddrOrigin::BUFFER_ROOTED]),
+            AddrOrigin::BUFFER_ROOTED
+        );
+        assert_eq!(
+            conj.instantiate(&[AddrOrigin::TOP, AddrOrigin::TOP]),
+            AddrOrigin::TOP
+        );
+        assert_eq!(
+            AddrOrigin::param(0)
+                .union(AddrOrigin::param(1))
+                .instantiate(&[AddrOrigin::TOP, AddrOrigin::UNROOTED]),
+            AddrOrigin::TOP
+        );
+    }
+
+    #[test]
+    fn conjunctive_two_param_helper_and_nested_sink_propagation() {
+        // Builds a shader with:
+        //   PushConstant struct { uvec4 root_cbv (0), uvec2 table0 (1), u32 c0 (2), u32 c1 (3) }
+        //   leaf %30(u32 lo %31, u32 hi %32): OpBitwiseOr(u64(hi) << 32, u64(lo)) -> OpConvertUToPtr -> OpLoad
+        //   mid  %40(u32 lo %41, u32 hi %42): calls leaf(lo, hi) (tests ParamSink DNF propagation!)
+        //   guarded_load %50(u64 addr %51) -> u32: 1-hop load helper
+        let build_shader = |via_mid: bool, mode: u32| {
+            let callee = if via_mid { 40 } else { 30 };
+            let mut insts = vec![
+                spv_entry(5, 1, "main", &[20]),
+                spv_inst(16, &[1, 17, 64, 1, 1]),
+                spv_inst(21, &[2, 32, 0]),      // u32
+                spv_inst(21, &[3, 64, 0]),      // u64
+                spv_inst(23, &[4, 2, 4]),       // uvec4
+                spv_inst(23, &[5, 2, 2]),       // uvec2
+                spv_inst(30, &[6, 4, 5, 2, 2]), // struct { uvec4, uvec2, u32, u32 }
+                spv_inst(32, &[7, 9, 6]),       // ptr PushConstant struct
+                spv_inst(32, &[8, 9, 4]),       // ptr PushConstant uvec4
+                spv_inst(32, &[9, 9, 5]),       // ptr PushConstant uvec2
+                spv_inst(32, &[10, 9, 2]),      // ptr PushConstant u32
+                spv_inst(32, &[11, 5349, 2]),   // ptr PSB u32
+                spv_inst(43, &[2, 12, 0]),      // 0u32
+                spv_inst(43, &[2, 13, 1]),      // 1u32
+                spv_inst(43, &[2, 14, 2]),      // 2u32
+                spv_inst(43, &[2, 15, 3]),      // 3u32
+                spv_inst(43, &[2, 16, 32]),     // 32u32
+                spv_inst(43, &[3, 17, 4, 0]),   // 4u64
+                spv_inst(59, &[7, 20, 9]),      // PushConstant var
+                // leaf %30(u32 lo %31, u32 hi %32) -> u32
+                spv_inst(54, &[2, 30, 0, 99]),
+                spv_inst(55, &[2, 31]),
+                spv_inst(55, &[2, 32]),
+                spv_inst(113, &[3, 33, 31]),     // u64(lo)
+                spv_inst(113, &[3, 34, 32]),     // u64(hi)
+                spv_inst(196, &[3, 35, 34, 16]), // u64(hi) << 32
+                spv_inst(197, &[3, 36, 35, 33]), // (hi << 32) | lo (CONJUNCTIVE: p0 && p1!)
+                spv_inst(120, &[11, 37, 36]),    // OpConvertUToPtr
+                spv_inst(61, &[2, 38, 37, 2, 4]),
+                spv_inst(254, &[38]),
+                spv_inst(56, &[]),
+                // mid %40(u32 lo %41, u32 hi %42) -> u32
+                spv_inst(54, &[2, 40, 0, 99]),
+                spv_inst(55, &[2, 41]),
+                spv_inst(55, &[2, 42]),
+                spv_inst(57, &[2, 43, 30, 41, 42]),
+                spv_inst(254, &[43]),
+                spv_inst(56, &[]),
+                // guarded_load %50(u64 addr %51) -> u32
+                spv_inst(54, &[2, 50, 0, 98]),
+                spv_inst(55, &[3, 51]),
+                spv_inst(120, &[11, 52, 51]),
+                spv_inst(61, &[2, 53, 52, 2, 4]),
+                spv_inst(254, &[53]),
+                spv_inst(56, &[]),
+                // main %1
+                spv_inst(54, &[97, 1, 0, 96]),
+                spv_inst(65, &[8, 60, 20, 12]), // root_cbv ptr
+                spv_inst(61, &[4, 61, 60]),     // root_cbv (BufferRooted)
+                spv_inst(81, &[2, 62, 61, 0]),  // cbv_lo
+                spv_inst(81, &[2, 63, 61, 1]),  // cbv_hi
+                spv_inst(65, &[9, 64, 20, 13]), // table0 ptr
+                spv_inst(61, &[5, 65, 64]),     // table0 (TableRooted)
+                spv_inst(81, &[2, 66, 65, 0]),  // tbl_lo
+                spv_inst(81, &[2, 67, 65, 1]),  // tbl_hi
+                spv_inst(113, &[3, 68, 66]),
+                spv_inst(113, &[3, 69, 67]),
+                spv_inst(196, &[3, 70, 69, 16]),
+                spv_inst(197, &[3, 71, 70, 68]), // table_va (TableRooted)
+                spv_inst(65, &[10, 72, 20, 14]),
+                spv_inst(61, &[2, 73, 72]), // unrooted c0
+                spv_inst(65, &[10, 74, 20, 15]),
+                spv_inst(61, &[2, 75, 74]), // unrooted c1
+            ];
+            match mode {
+                // 0: both rooted from uvec4 root descriptor -> SAFE
+                0 => insts.push(spv_inst(57, &[2, 80, callee, 62, 63])),
+                // 1: only lo rooted, hi unrooted -> UNROOTED
+                1 => insts.push(spv_inst(57, &[2, 80, callee, 62, 75])),
+                // 2: only hi rooted, lo unrooted -> UNROOTED
+                2 => insts.push(spv_inst(57, &[2, 80, callee, 73, 63])),
+                // 3: both 1-hop loads from TableRooted uvec2 -> SAFE
+                3 => {
+                    insts.push(spv_inst(57, &[2, 76, 50, 71])); // v_lo (BufferRooted)
+                    insts.push(spv_inst(128, &[3, 77, 71, 17]));
+                    insts.push(spv_inst(57, &[2, 78, 50, 77])); // v_hi (BufferRooted)
+                    insts.push(spv_inst(57, &[2, 80, callee, 76, 78]));
+                }
+                // 4: 2-hop chase through TableRooted uvec2 -> UNROOTED
+                4 => {
+                    insts.push(spv_inst(57, &[2, 76, 50, 71])); // v_lo (BufferRooted)
+                    insts.push(spv_inst(128, &[3, 77, 71, 17]));
+                    insts.push(spv_inst(57, &[2, 78, 50, 77])); // v_hi (BufferRooted)
+                    insts.push(spv_inst(113, &[3, 81, 76]));
+                    insts.push(spv_inst(113, &[3, 82, 78]));
+                    insts.push(spv_inst(196, &[3, 83, 82, 16]));
+                    insts.push(spv_inst(197, &[3, 84, 83, 81])); // buf_va (BufferRooted)
+                    insts.push(spv_inst(57, &[2, 85, 50, 84])); // raw_lo (Unrooted!)
+                    insts.push(spv_inst(128, &[3, 86, 84, 17]));
+                    insts.push(spv_inst(57, &[2, 87, 50, 86])); // raw_hi (Unrooted!)
+                    insts.push(spv_inst(57, &[2, 80, callee, 85, 87]));
+                }
+                _ => unreachable!(),
+            }
+            insts.push(spv_inst(56, &[]));
+            spv_module(&insts)
+        };
+
+        for via_mid in [false, true] {
+            assert!(
+                !parse_compute_spirv_meta(&build_shader(via_mid, 0)).uses_unrooted_bda,
+                "both rooted (via_mid={via_mid})"
+            );
+            assert!(
+                parse_compute_spirv_meta(&build_shader(via_mid, 1)).uses_unrooted_bda,
+                "only lo rooted (via_mid={via_mid})"
+            );
+            assert!(
+                parse_compute_spirv_meta(&build_shader(via_mid, 2)).uses_unrooted_bda,
+                "only hi rooted (via_mid={via_mid})"
+            );
+            assert!(
+                !parse_compute_spirv_meta(&build_shader(via_mid, 3)).uses_unrooted_bda,
+                "1-hop table rooted (via_mid={via_mid})"
+            );
+            assert!(
+                parse_compute_spirv_meta(&build_shader(via_mid, 4)).uses_unrooted_bda,
+                "2-hop chase (via_mid={via_mid})"
+            );
+        }
+    }
+
+    #[test]
+    fn subgroup_broadcast_shuffle_and_quad_ops_preserve_provenance() {
+        let subgroup_ops: &[(u32, bool, &str)] = &[
+            (337, true, "OpGroupNonUniformBroadcast"),
+            (338, false, "OpGroupNonUniformBroadcastFirst"),
+            (345, true, "OpGroupNonUniformShuffle"),
+            (346, true, "OpGroupNonUniformShuffleXor"),
+            (347, true, "OpGroupNonUniformShuffleUp"),
+            (348, true, "OpGroupNonUniformShuffleDown"),
+            (365, true, "OpGroupNonUniformQuadBroadcast"),
+            (366, true, "OpGroupNonUniformQuadSwap"),
+        ];
+
+        for &(opcode, has_extra_operand, name) in subgroup_ops {
+            // Test both scalar u64 value and PSB pointer result routing, rooted and unrooted.
+            for (as_psb_ptr, rooted, label) in [
+                (false, true, "u64 rooted"),
+                (false, false, "u64 unrooted"),
+                (true, true, "psb rooted"),
+                (true, false, "psb unrooted"),
+            ] {
+                let mut insts = vec![
+                    spv_entry(5, 1, "main", &[20]),
+                    spv_inst(16, &[1, 17, 64, 1, 1]),
+                    spv_inst(21, &[2, 32, 0]),   // u32
+                    spv_inst(21, &[3, 64, 0]),   // u64
+                    spv_inst(23, &[4, 2, 4]),    // uvec4
+                    spv_inst(30, &[5, 4, 2, 2]), // struct { uvec4, u32 c0, u32 c1 }
+                    spv_inst(32, &[6, 9, 5]),    // ptr PushConstant struct
+                    spv_inst(32, &[7, 9, 4]),    // ptr PushConstant uvec4
+                    spv_inst(32, &[8, 9, 2]),    // ptr PushConstant u32
+                    spv_inst(32, &[9, 5349, 2]), // ptr PSB u32
+                    spv_inst(43, &[2, 10, 0]),   // member 0 / lane 0
+                    spv_inst(43, &[2, 11, 1]),   // member 1
+                    spv_inst(43, &[2, 12, 2]),   // member 2
+                    spv_inst(43, &[2, 13, 32]),  // shift 32
+                    spv_inst(43, &[2, 14, 3]),   // subgroup scope
+                    spv_inst(59, &[6, 20, 9]),   // PushConstant var
+                    spv_inst(54, &[98, 1, 0, 97]),
+                ];
+                if rooted {
+                    insts.extend([
+                        spv_inst(65, &[7, 30, 20, 10]),
+                        spv_inst(61, &[4, 31, 30]),
+                        spv_inst(81, &[2, 32, 31, 0]),
+                        spv_inst(81, &[2, 33, 31, 1]),
+                    ]);
+                } else {
+                    insts.extend([
+                        spv_inst(65, &[8, 30, 20, 11]),
+                        spv_inst(61, &[2, 32, 30]),
+                        spv_inst(65, &[8, 31, 20, 12]),
+                        spv_inst(61, &[2, 33, 31]),
+                    ]);
+                }
+                insts.extend([
+                    spv_inst(113, &[3, 34, 32]),
+                    spv_inst(113, &[3, 35, 33]),
+                    spv_inst(196, &[3, 36, 35, 13]),
+                    spv_inst(197, &[3, 37, 36, 34]), // u64 address
+                ]);
+                if as_psb_ptr {
+                    insts.push(spv_inst(120, &[9, 38, 37])); // OpConvertUToPtr
+                    let ops: Vec<u32> = if has_extra_operand {
+                        vec![9, 39, 14, 38, 10]
+                    } else {
+                        vec![9, 39, 14, 38]
+                    };
+                    insts.push(spv_inst(opcode, &ops));
+                    insts.push(spv_inst(61, &[2, 40, 39, 2, 4]));
+                } else {
+                    let ops: Vec<u32> = if has_extra_operand {
+                        vec![3, 38, 14, 37, 10]
+                    } else {
+                        vec![3, 38, 14, 37]
+                    };
+                    insts.push(spv_inst(opcode, &ops));
+                    insts.push(spv_inst(120, &[9, 39, 38]));
+                    insts.push(spv_inst(61, &[2, 40, 39, 2, 4]));
+                }
+                insts.push(spv_inst(56, &[]));
+                let words = spv_module(&insts);
+                assert_eq!(
+                    parse_compute_spirv_meta(&words).uses_unrooted_bda,
+                    !rooted,
+                    "{name} ({label})"
+                );
+            }
+        }
+
+        // Regression guard: 363/364 are OpGroupNonUniformLogicalOr/Xor (not quad ops)
+        // and must NOT propagate ops[3] as rooted address provenance.
+        for (opcode, name) in [
+            (363, "OpGroupNonUniformLogicalOr"),
+            (364, "OpGroupNonUniformLogicalXor"),
+        ] {
+            let words = spv_module(&[
+                spv_entry(5, 1, "main", &[20]),
+                spv_inst(16, &[1, 17, 64, 1, 1]),
+                spv_inst(21, &[2, 32, 0]),
+                spv_inst(21, &[3, 64, 0]),
+                spv_inst(23, &[4, 2, 4]),
+                spv_inst(30, &[5, 4]),
+                spv_inst(32, &[6, 9, 5]),
+                spv_inst(32, &[7, 9, 4]),
+                spv_inst(32, &[9, 5349, 2]),
+                spv_inst(43, &[2, 10, 0]),
+                spv_inst(43, &[2, 13, 32]),
+                spv_inst(43, &[2, 14, 3]),
+                spv_inst(59, &[6, 20, 9]),
+                spv_inst(54, &[98, 1, 0, 97]),
+                spv_inst(65, &[7, 30, 20, 10]),
+                spv_inst(61, &[4, 31, 30]),
+                spv_inst(81, &[2, 32, 31, 0]),
+                spv_inst(81, &[2, 33, 31, 1]),
+                spv_inst(113, &[3, 34, 32]),
+                spv_inst(113, &[3, 35, 33]),
+                spv_inst(196, &[3, 36, 35, 13]),
+                spv_inst(197, &[3, 37, 36, 34]),
+                spv_inst(opcode, &[3, 38, 14, 37, 10]),
+                spv_inst(120, &[9, 39, 38]),
+                spv_inst(61, &[2, 40, 39, 2, 4]),
+                spv_inst(56, &[]),
+            ]);
+            assert!(
+                parse_compute_spirv_meta(&words).uses_unrooted_bda,
+                "{name} ({opcode}) must not be treated as a quad broadcast/swap"
+            );
+        }
+    }
+
+    #[test]
+    fn op_undef_ignored_only_in_phi_and_select_not_in_bitwise_or() {
+        let build_undef_shader = |global_undef: bool, mode: &str| {
+            let mut insts = vec![
+                spv_entry(5, 1, "main", &[20]),
+                spv_inst(16, &[1, 17, 64, 1, 1]),
+                spv_inst(21, &[2, 32, 0]),    // u32
+                spv_inst(21, &[3, 64, 0]),    // u64
+                spv_inst(23, &[4, 2, 4]),     // uvec4
+                spv_inst(30, &[5, 4]),        // struct { uvec4 }
+                spv_inst(32, &[6, 9, 5]),     // ptr PushConstant struct
+                spv_inst(32, &[7, 9, 4]),     // ptr PushConstant uvec4
+                spv_inst(32, &[8, 5349, 2]),  // ptr PSB u32
+                spv_inst(43, &[2, 10, 0]),    // 0u32
+                spv_inst(43, &[3, 11, 0, 0]), // 0u64
+                spv_inst(43, &[2, 12, 32]),   // 32u32
+                spv_inst(41, &[9, 13]),       // bool true
+            ];
+            if global_undef {
+                insts.push(spv_inst(1, &[3, 14])); // module-global OpUndef u64
+                insts.push(spv_inst(1, &[8, 15])); // module-global OpUndef PSB ptr
+            }
+            insts.extend([spv_inst(59, &[6, 20, 9]), spv_inst(54, &[98, 1, 0, 97])]);
+            if !global_undef {
+                insts.push(spv_inst(1, &[3, 14])); // per-function OpUndef u64
+                insts.push(spv_inst(1, &[8, 15])); // per-function OpUndef PSB ptr
+            }
+            insts.extend([
+                spv_inst(65, &[7, 30, 20, 10]),
+                spv_inst(61, &[4, 31, 30]),
+                spv_inst(81, &[2, 32, 31, 0]),
+                spv_inst(81, &[2, 33, 31, 1]),
+                spv_inst(113, &[3, 34, 32]),
+                spv_inst(113, &[3, 35, 33]),
+                spv_inst(196, &[3, 36, 35, 12]),
+                spv_inst(197, &[3, 37, 36, 34]), // rooted u64
+            ]);
+            match mode {
+                "phi_rooted_undef" => {
+                    insts.push(spv_inst(245, &[3, 40, 37, 100, 14, 101]));
+                    insts.push(spv_inst(120, &[8, 41, 40]));
+                }
+                "select_undef_rooted" => {
+                    insts.push(spv_inst(169, &[3, 40, 13, 14, 37]));
+                    insts.push(spv_inst(120, &[8, 41, 40]));
+                }
+                "phi_all_undef" => {
+                    insts.push(spv_inst(245, &[3, 40, 14, 100, 14, 101]));
+                    insts.push(spv_inst(120, &[8, 41, 40]));
+                }
+                "phi_undef_zero" => {
+                    insts.push(spv_inst(245, &[3, 40, 14, 100, 11, 101]));
+                    insts.push(spv_inst(120, &[8, 41, 40]));
+                }
+                "select_all_undef" => {
+                    insts.push(spv_inst(169, &[3, 40, 13, 14, 14]));
+                    insts.push(spv_inst(120, &[8, 41, 40]));
+                }
+                "or_rooted_undef" => {
+                    insts.push(spv_inst(197, &[3, 40, 37, 14]));
+                    insts.push(spv_inst(120, &[8, 41, 40]));
+                }
+                "and_rooted_undef" => {
+                    insts.push(spv_inst(199, &[3, 40, 37, 14]));
+                    insts.push(spv_inst(120, &[8, 41, 40]));
+                }
+                "or_rooted_derived_undef" => {
+                    insts.push(spv_inst(197, &[3, 39, 14, 11])); // undef | 0 must NOT enter fn_const_ids
+                    insts.push(spv_inst(197, &[3, 40, 37, 39]));
+                    insts.push(spv_inst(120, &[8, 41, 40]));
+                }
+                _ => unreachable!(),
+            }
+            insts.push(spv_inst(61, &[2, 42, 41, 2, 4]));
+            insts.push(spv_inst(56, &[]));
+            spv_module(&insts)
+        };
+
+        for global_undef in [true, false] {
+            assert!(
+                !parse_compute_spirv_meta(&build_undef_shader(global_undef, "phi_rooted_undef"))
+                    .uses_unrooted_bda,
+                "phi_rooted_undef (global={global_undef})"
+            );
+            assert!(
+                !parse_compute_spirv_meta(&build_undef_shader(global_undef, "select_undef_rooted"))
+                    .uses_unrooted_bda,
+                "select_undef_rooted (global={global_undef})"
+            );
+            assert!(
+                parse_compute_spirv_meta(&build_undef_shader(global_undef, "phi_all_undef"))
+                    .uses_unrooted_bda,
+                "phi_all_undef (global={global_undef})"
+            );
+            assert!(
+                parse_compute_spirv_meta(&build_undef_shader(global_undef, "phi_undef_zero"))
+                    .uses_unrooted_bda,
+                "phi_undef_zero (global={global_undef})"
+            );
+            assert!(
+                parse_compute_spirv_meta(&build_undef_shader(global_undef, "select_all_undef"))
+                    .uses_unrooted_bda,
+                "select_all_undef (global={global_undef})"
+            );
+            assert!(
+                parse_compute_spirv_meta(&build_undef_shader(global_undef, "or_rooted_undef"))
+                    .uses_unrooted_bda,
+                "or_rooted_undef (global={global_undef})"
+            );
+            assert!(
+                parse_compute_spirv_meta(&build_undef_shader(global_undef, "and_rooted_undef"))
+                    .uses_unrooted_bda,
+                "and_rooted_undef (global={global_undef})"
+            );
+            assert!(
+                parse_compute_spirv_meta(&build_undef_shader(
+                    global_undef,
+                    "or_rooted_derived_undef"
+                ))
+                .uses_unrooted_bda,
+                "or_rooted_derived_undef (global={global_undef})"
+            );
+        }
+    }
+
+    #[test]
+    fn derived_constant_masks_preserve_provenance_while_non_constants_intersect() {
+        let build_mask_shader = |mode: &str| {
+            let mut insts = vec![
+                spv_entry(5, 1, "main", &[20]),
+                spv_inst(16, &[1, 17, 64, 1, 1]),
+                spv_inst(21, &[2, 32, 0]),   // u32
+                spv_inst(21, &[3, 64, 0]),   // u64
+                spv_inst(23, &[4, 2, 4]),    // uvec4
+                spv_inst(30, &[5, 4, 2]),    // struct { uvec4 root, u32 non_const }
+                spv_inst(32, &[6, 9, 5]),    // ptr PushConstant struct
+                spv_inst(32, &[7, 9, 4]),    // ptr PushConstant uvec4
+                spv_inst(32, &[8, 9, 2]),    // ptr PushConstant u32
+                spv_inst(32, &[9, 5349, 2]), // ptr PSB u32
+                spv_inst(43, &[2, 10, 0]),   // 0u32
+                spv_inst(43, &[2, 11, 1]),   // 1u32
+                spv_inst(43, &[2, 12, 16]),  // 16u32
+                spv_inst(43, &[2, 13, 31]),  // 31u32
+                spv_inst(43, &[2, 14, 32]),  // 32u32
+                spv_inst(59, &[6, 20, 9]),
+                spv_inst(54, &[98, 1, 0, 97]),
+                spv_inst(65, &[7, 30, 20, 10]),
+                spv_inst(61, &[4, 31, 30]),
+                spv_inst(81, &[2, 32, 31, 0]), // lo (BufferRooted)
+                spv_inst(81, &[2, 33, 31, 1]), // hi (BufferRooted)
+                spv_inst(65, &[8, 34, 20, 11]),
+                spv_inst(61, &[2, 35, 34]), // non_const u32 (UNROOTED)
+            ];
+            let hi_id = match mode {
+                // `hi | (1 << (16 & 31))` -> SAFE
+                "or_shift_and" => {
+                    insts.push(spv_inst(199, &[2, 40, 12, 13])); // 16 & 31
+                    insts.push(spv_inst(196, &[2, 41, 11, 40])); // 1 << (16 & 31)
+                    insts.push(spv_inst(197, &[2, 42, 33, 41])); // hi | mask
+                    42
+                }
+                // `hi & ~(1 << 16)` -> SAFE
+                "and_not_shift" => {
+                    insts.push(spv_inst(196, &[2, 40, 11, 12])); // 1 << 16
+                    insts.push(spv_inst(200, &[2, 41, 40])); // ~(1 << 16)
+                    insts.push(spv_inst(199, &[2, 42, 33, 41])); // hi & mask
+                    42
+                }
+                // Derived constant chain using CopyObject/UConvert/Bitcast/IAdd/ISub/Xor/ShiftRight
+                "derived_chain" => {
+                    insts.push(spv_inst(83, &[2, 40, 12])); // CopyObject(16)
+                    insts.push(spv_inst(128, &[2, 41, 40, 11])); // 16 + 1
+                    insts.push(spv_inst(130, &[2, 42, 41, 11])); // - 1
+                    insts.push(spv_inst(198, &[2, 43, 42, 13])); // xor 31
+                    insts.push(spv_inst(194, &[2, 44, 43, 11])); // >> 1 (logical)
+                    insts.push(spv_inst(195, &[2, 45, 44, 11])); // >> 1 (arith)
+                    insts.push(spv_inst(124, &[2, 46, 45])); // Bitcast u32 -> u32
+                    insts.push(spv_inst(199, &[2, 47, 33, 46])); // hi & mask
+                    47
+                }
+                // `hi | (1 << non_const)` -> UNROOTED
+                "or_non_const" => {
+                    insts.push(spv_inst(196, &[2, 40, 11, 35])); // 1 << non_const
+                    insts.push(spv_inst(197, &[2, 41, 33, 40])); // hi | non_const_mask
+                    41
+                }
+                // `hi & ~non_const` -> UNROOTED
+                "and_not_non_const" => {
+                    insts.push(spv_inst(200, &[2, 40, 35])); // ~non_const
+                    insts.push(spv_inst(199, &[2, 41, 33, 40])); // hi & ~non_const
+                    41
+                }
+                _ => unreachable!(),
+            };
+            insts.extend([
+                spv_inst(113, &[3, 50, 32]),
+                spv_inst(113, &[3, 51, hi_id]),
+                spv_inst(196, &[3, 52, 51, 14]),
+                spv_inst(197, &[3, 53, 52, 50]),
+                spv_inst(120, &[9, 54, 53]),
+                spv_inst(61, &[2, 55, 54, 2, 4]),
+                spv_inst(56, &[]),
+            ]);
+            spv_module(&insts)
+        };
+
+        assert!(!parse_compute_spirv_meta(&build_mask_shader("or_shift_and")).uses_unrooted_bda);
+        assert!(!parse_compute_spirv_meta(&build_mask_shader("and_not_shift")).uses_unrooted_bda);
+        assert!(!parse_compute_spirv_meta(&build_mask_shader("derived_chain")).uses_unrooted_bda);
+        assert!(parse_compute_spirv_meta(&build_mask_shader("or_non_const")).uses_unrooted_bda);
+        assert!(
+            parse_compute_spirv_meta(&build_mask_shader("and_not_non_const")).uses_unrooted_bda
+        );
     }
 }
